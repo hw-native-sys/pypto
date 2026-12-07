@@ -55,7 +55,7 @@ class DistDynSignal:
     def touch(
         self,
         signal: pld.DistributedTensor[[NR, 1], pl.INT32],
-        out: pl.Tensor[[1, 1], pl.INT32],
+        out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
     ) -> pl.Tensor[[1, 1], pl.INT32]:
         pld.system.wait(signal, offsets=[0, 0], expected=0, cmp=pld.WaitCmp.Ge)
         val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])

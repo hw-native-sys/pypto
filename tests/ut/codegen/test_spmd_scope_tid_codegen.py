@@ -307,8 +307,8 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pld.DistributedTensor[[1], pl.INT32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 tile_a_l1 = pl.load(a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
                 tile_b_l1 = pl.load(b, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
@@ -324,11 +324,11 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pld.DistributedTensor[[1], pl.INT32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 with pl.spmd(4):
-                    out = self.kernel(a, b, bias, out, signal)
+                    out = self.kernel(a, b, bias, signal, out)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)
@@ -641,27 +641,27 @@ class TestSpmdScopeTaskIdCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def barrier_step(
                 self,
-                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 peer: pl.Scalar[pl.INT32],
                 tag: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[1, 1], pl.INT32]:
+            ) -> tuple[pld.DistributedTensor[[1, 1], pl.INT32], pl.Tensor[[1, 1], pl.INT32]]:
                 pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=tag, op=pld.NotifyOp.Set)
                 pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
                 val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
                 pl.write(out, [0, 0], val)
-                return out
+                return signal, out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
                 peer: pl.Scalar[pl.INT32],
                 tag: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[1, 1], pl.INT32]:
                 with pl.spmd(2):
-                    out = self.barrier_step(out, signal, peer, tag)
+                    _barrier_step_signal, out = self.barrier_step(signal, out, peer, tag)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)
@@ -694,8 +694,8 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 tile_a_l1 = pl.load(a, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
@@ -713,12 +713,12 @@ class TestSpmdScopeTaskIdCodegen:
                 a: pl.Tensor[[64, 64], pl.FP32],
                 b: pl.Tensor[[64, 64], pl.FP32],
                 bias: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 with pl.spmd(4):
-                    out = self.kernel(a, b, bias, out, signal, peer)
+                    out = self.kernel(a, b, bias, signal, out, peer)
                 return out
 
         transformed = self._mixed_spmd_pipeline(P)

@@ -209,14 +209,19 @@ class TestTimingSlotParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tensor[[1], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[1], pl.FP32], out: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tensor[[1], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[1], pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.FP32]]
+            ) -> pl.Tensor[[1], pl.FP32]:
                 with pl.manual_scope():
-                    out, _ = pl.spmd_submit(self.producer, x, core_num=4, timing_slot=15)
-                return out
+                    producer_out = pl.create_tensor([1], dtype=pl.FP32)
+                    out, _ = pl.spmd_submit(self.producer, x, producer_out, core_num=4, timing_slot=15)
+                return pl.assemble(destination, out, [0])
 
         (submit,) = _main_submits(Prog)
         assert submit.attrs["task_timing_slot"] == 15

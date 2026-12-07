@@ -161,11 +161,10 @@ def test_task_dummy_prints_deps_kwarg_and_roundtrips():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
-                barrier = pl.system.task_dummy(deps=[tids])
-            return barrier
+                _barrier = pl.system.task_dummy(deps=[tids])
 
     text = Prog.as_python()
     assert "pl.system.task_dummy(deps=[tids])" in text, text
@@ -179,10 +178,9 @@ def test_task_dummy_prints_empty_deps_kwarg():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
-                barrier = pl.system.task_dummy(deps=[])
-            return barrier
+                _barrier = pl.system.task_dummy(deps=[])
 
     text = Prog.as_python()
     assert "pl.system.task_dummy(deps=[])" in text, text

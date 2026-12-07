@@ -32,12 +32,11 @@ class TestScalarMin:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.min(a, b)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -54,11 +53,10 @@ class TestScalarMin:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 c: pl.Scalar[pl.INT64] = pl.min(a, 128)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -79,12 +77,11 @@ class TestScalarMax:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.max(a, b)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -105,11 +102,10 @@ class TestScalarCast:
                 self,
                 config: pl.Tensor[[2], pl.INT32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INDEX] = pl.cast(a, pl.INDEX)
                 _ = b + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -126,12 +122,11 @@ class TestScalarCast:
                 self,
                 config: pl.Tensor[[2], pl.INT32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INDEX] = pl.cast(a, pl.INDEX)
                 c: pl.Scalar[pl.INT64] = pl.cast(a, pl.INT64)
                 _ = b + c
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -153,11 +148,10 @@ class TestScalarNot:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.BOOL] = not a
                 _ = b
-                return out
 
         assert isinstance(Before, ir.Program)
         func = list(Before.functions.values())[0]
@@ -179,11 +173,10 @@ class TestScalarNot:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = ~a
                 _ = b + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         func = list(Before.functions.values())[0]
@@ -207,12 +200,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.add(a, b)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -227,12 +219,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.sub(a, b)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -247,12 +238,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.mul(a, b)
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -267,12 +257,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.FP32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.FP32] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.FP32] = pl.div(a, b)
                 _ = c
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -289,12 +278,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = pl.add(a, b)
                 _ = c
-                return out
 
         @pl.program
         class WithOperator:
@@ -303,12 +291,11 @@ class TestScalarArithmetic:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = a + b
                 _ = c
-                return out
 
         ir.assert_structural_equal(WithCall, WithOperator)
 
@@ -326,12 +313,11 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[2], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.INT64] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.INT64] = a // b
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -348,12 +334,11 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[2], pl.FP32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.FP32] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.FP32] = a / b
                 _ = c
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -370,11 +355,10 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[1], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 c: pl.Scalar[pl.INT64] = 100 // a
                 _ = c + 1
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -391,11 +375,10 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[1], pl.FP32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 c: pl.Scalar[pl.FP32] = 100.0 / a
                 _ = c
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -412,12 +395,11 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[1], pl.INT64],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.INT64] = pl.tensor.read(config, [0])
                 c: pl.Scalar[pl.INT64] = 128 // a
                 d: pl.Scalar[pl.INT64] = a // 128
                 _ = c + d
-                return out
 
         assert isinstance(Before, ir.Program)
         printed = Before.as_python()
@@ -435,12 +417,11 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[2], pl.FP32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.FP32] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.FP32] = pl.div(a, b)
                 _ = c
-                return out
 
         @pl.program
         class WithOperator:
@@ -449,12 +430,11 @@ class TestScalarFloorDivTruediv:
                 self,
                 config: pl.Tensor[[2], pl.FP32],
                 out: pl.Tensor[[2, 16, 128], pl.FP32],
-            ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
+            ):
                 a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 b: pl.Scalar[pl.FP32] = pl.tensor.read(config, [1])
                 c: pl.Scalar[pl.FP32] = a / b
                 _ = c
-                return out
 
         ir.assert_structural_equal(WithCall, WithOperator)
 
@@ -474,10 +454,11 @@ class TestScalarUnsupportedOpHint:
                     self,
                     config: pl.Tensor[[1], pl.FP32],
                     out: pl.Tensor[[2, 16, 128], pl.FP32],
+                    destination: pl.Out[pl.Tensor[[2, 16, 128], pl.FP32]],
                 ) -> pl.Tensor[[2, 16, 128], pl.FP32]:
                     a: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                     _ = pl.exp(a)  # pyright: ignore[reportArgumentType]
-                    return out
+                    return pl.assemble(destination, out, [0, 0, 0])
 
             assert Bad is not None  # silence "unused" warnings if reached
 

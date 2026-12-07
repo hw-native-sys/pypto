@@ -9,27 +9,35 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "pypto/backend/950/backend_950.h"
+#include "pypto/backend/ascend/950/backend_950.h"
 
+#include <optional>
 #include <string>
+#include <vector>
 
-#include "pypto/backend/950/backend_950_handler.h"
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_flat_gather_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
+#include "pypto/backend/ascend/ascend_lowering_passes.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
+#include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_reg_spec.h"
 #include "pypto/backend/ascend/ascend_simt_spec.h"
 #include "pypto/backend/ascend/ascend_sync_resources.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
+#include "pypto/backend/ascend/ccu_collective_support.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
+#include "pypto/backend/common/backend_registry.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/ir/program.h"
+#include "pypto/sync/isa_macro_resources.h"
 #include "pypto/sync/resource_catalog.h"
+#include "src/backend/ascend/isa_macro_resources.h"
 
 namespace pypto {
 namespace backend {
@@ -38,9 +46,9 @@ Backend950::Backend950() : Backend(Create950SoC()) {
   RegisterExtension(&GetAscend950TargetSpec());
   RegisterExtension(&GetAscend950CastSpec());
   RegisterExtension(&GetAscend950FlatGatherSpec());
-  static const MatWritebackSupport mat_writeback{/*unboxed_layout=*/true, /*plain_tmov_cast=*/true,
-                                                 /*same_dtype_relu=*/true};
-  RegisterExtension(&mat_writeback);
+  static constexpr AscendFixpipeSpec fixpipe{AscendPtoTarget::kA5, /*unboxed_layout=*/true,
+                                             /*plain_tmov_cast=*/true, /*same_dtype_relu=*/true};
+  RegisterExtension(&fixpipe);
   RegisterExtension(&GetAscend950L0Spec());
   RegisterExtension(&GetAscend950CrossCoreSpec());
   RegisterExtension<sync::ResourceCatalog>(&GetAscend950SyncResourceCatalog());
@@ -59,7 +67,32 @@ Backend950& Backend950::Instance() {
   return instance;
 }
 
-const BackendHandler* Backend950::GetHandler() const { return &Ascend950Handler::Instance(); }
+namespace {
+const bool registered = [] {
+  BackendRegistry::Instance().RegisterSingleton(BackendType::Ascend950, "950", "Ascend950",
+                                                []() -> const Backend* { return &Backend950::Instance(); });
+  return true;
+}();
+}  // namespace
+
+std::string Backend950::GetTargetName() const { return GetAscend950TargetSpec().toolchain.pto_target_arch; }
+
+std::string Backend950::GetDefaultSimPlatform() const {
+  return GetAscend950TargetSpec().toolchain.default_sim_platform;
+}
+
+std::optional<sync::IsaMacroResources> Backend950::FindIsaMacroResources(const std::string& name) const {
+  return FindAscendIsaMacroResources(GetTargetName(), name);
+}
+
+std::vector<std::string> Backend950::GetIsaMacroNames() const {
+  return GetAscendIsaMacroNames(GetTargetName());
+}
+
+void Backend950::PopulateLoweringPasses(ir::PassPipeline& pipeline,
+                                        const BackendLoweringOptions& options) const {
+  PopulateAscendLoweringPasses(*this, pipeline, options);
+}
 
 std::string Backend950::GenerateCode(const ir::ProgramPtr& program) {
   codegen::PTOCodegen codegen(this);

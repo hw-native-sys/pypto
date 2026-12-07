@@ -112,11 +112,10 @@ class _MixedProgram:
         b: pl.Tensor[[16, 32], pl.FP32],
         scratch: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
         out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
-    ) -> pl.Tensor[[16, 1], pl.FP32]:
+    ):
         with pl.manual_scope():
             scratch, first = pl.submit(self.supported, a, b, scratch)
             out, second = pl.submit(self.unsupported, scratch, out, deps=[first])
-        return out
 
 
 @st.cases(

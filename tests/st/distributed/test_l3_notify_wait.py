@@ -58,11 +58,11 @@ def _build_signal_handshake_program():
         @pl.function(type=pl.FunctionType.InCore)
         def barrier_step(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
             tag: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1], pl.INT32]:
+        ):
             # Phase 1: add our tag into the peer's signal cell.
             pld.system.notify(
                 target=signal,
@@ -87,17 +87,16 @@ def _build_signal_handshake_program():
             # INT32 cell would otherwise hit.
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
             pl.write(out, [0, 0], val)
-            return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
             tag: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, 1], pl.INT32]:
-            return self.barrier_step(out, signal, peer, tag)
+        ):
+            self.barrier_step(signal, out, peer, tag)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -109,7 +108,7 @@ def _build_signal_handshake_program():
             for r in pl.range(pld.world_size()):
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
                 # peer = (r + 1) % nranks; tag = r + 1.
-                self.chip_orch(outputs[r], signal, (r + 1) % pld.world_size(), r + 1, device=r)
+                self.chip_orch(signal, outputs[r], (r + 1) % pld.world_size(), r + 1, device=r)
             return outputs
 
     return SignalHandshake

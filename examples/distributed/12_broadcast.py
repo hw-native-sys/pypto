@@ -65,11 +65,11 @@ def build_broadcast(nr: int, use_builtin: bool):
         def hand_step(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             root: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             """Chip kernel: root stages, barrier, then every rank reads root."""
             ctx = pld.get_comm_ctx(data)
             my_rank = pld.rank(ctx)
@@ -101,16 +101,16 @@ def build_broadcast(nr: int, use_builtin: bool):
 
             # Phase 3 — broadcast: pull root's slice into local output.
             recv = pld.tile.remote_load(data, peer=root, offsets=[0, 0], shape=[1, SIZE])
-            return pl.store(recv, [0, 0], y)
+            pl.store(recv, [0, 0], y)
 
         @pl.function(type=pl.FunctionType.InCore)
         def builtin_step(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Chip kernel: the reveal — root stages, then one call broadcasts."""
             ctx = pld.get_comm_ctx(data)
             my_rank = pld.rank(ctx)
@@ -123,30 +123,30 @@ def build_broadcast(nr: int, use_builtin: bool):
             data = pld.tensor.broadcast(data, signal, root=ROOT_RANK)
 
             acc = pl.load(data, [0, 0], [1, SIZE])
-            return pl.store(acc, [0, 0], y)
+            pl.store(acc, [0, 0], y)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch_hand(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             root: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             """Per-device orchestration: the hand-rolled three-phase kernel."""
-            return self.hand_step(x, y, data, signal, root)
+            self.hand_step(x, data, signal, y, root)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch_builtin(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: the reveal kernel."""
-            return self.builtin_step(x, y, data, signal)
+            self.builtin_step(x, data, signal, y)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -162,9 +162,9 @@ def build_broadcast(nr: int, use_builtin: bool):
                 data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
                 if use_builtin:
-                    self.chip_orch_builtin(inputs[r], outputs[r], data, signal, device=r)
+                    self.chip_orch_builtin(inputs[r], data, signal, outputs[r], device=r)
                 else:
-                    self.chip_orch_hand(inputs[r], outputs[r], data, signal, ROOT_RANK, device=r)
+                    self.chip_orch_hand(inputs[r], data, signal, outputs[r], ROOT_RANK, device=r)
             return outputs
 
     return Broadcast

@@ -51,7 +51,7 @@ def _build_repro():
             win: pld.DistributedTensor[[N_RANKS, D], pl.BF16],
             done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
             my_rank: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[N_RANKS, D], pl.BF16]:
+        ):
             peer = (my_rank + 1) % N_RANKS
             row = pl.load(src, [my_rank, 0], [1, D])
             pld.tile.remote_store(row, target=win, peer=peer, offsets=[my_rank, 0])
@@ -64,7 +64,6 @@ def _build_repro():
             for s in pl.range(N_RANKS):
                 if s != my_rank:
                     pld.system.wait(signal=done, offsets=[s, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            return src
 
         # reader: separate kernel that reads the now-filled window
         @pl.function(type=pl.FunctionType.InCore)
@@ -80,9 +79,9 @@ def _build_repro():
         def chip(
             self,
             src: pl.Tensor[[N_RANKS, D], pl.BF16],
-            out: pl.Out[pl.Tensor[[N_RANKS, D], pl.BF16]],
             win: pld.DistributedTensor[[N_RANKS, D], pl.BF16],
             done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[N_RANKS, D], pl.BF16]],
             my_rank: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[N_RANKS, D], pl.BF16]:
             self.push_step(src, win, done, my_rank)
@@ -100,7 +99,7 @@ def _build_repro():
             for r in pl.range(pld.world_size()):
                 win = pld.window(win_buf, [N_RANKS, D], dtype=pl.BF16)
                 done = pld.window(done_buf, [N_RANKS, 1], dtype=pl.INT32)
-                self.chip(srcs[r], outs[r], win, done, r, device=r)
+                self.chip(srcs[r], win, done, outs[r], r, device=r)
             return outs
 
     return Repro

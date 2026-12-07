@@ -319,8 +319,8 @@ def make_kernel_qk_matmul(
     def kernel_qk_matmul(
         qi: pl.Tensor[[Q_HEADS, HEAD_DIM_DYN], pl.BF16],
         key_cache: pl.Tensor[[KEY_CACHE_ROWS_DYN, KV_HEAD_DIM_DYN], pl.BF16],
-        sij_buf: pl.Out[pl.Tensor[[n_unroll_q, BLOCK_SIZE_DYN], pl.FP32]],
         block_indices: pl.Tensor[[n_unroll], pl.INT32],
+        sij_buf: pl.Out[pl.Tensor[[n_unroll_q, BLOCK_SIZE_DYN], pl.FP32]],
         n_blocks: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[n_unroll_q, BLOCK_SIZE_DYN], pl.FP32]:
         """Multi-block QK matmul: sij[i] = qi @ kj[i].T, vertically stacked (CUBE).
@@ -386,8 +386,8 @@ def make_kernel_pv_matmul(
     def kernel_pv_matmul(
         pij_buf: pl.Tensor[[n_unroll_q, BLOCK_SIZE_DYN], pl.BF16],
         value_cache: pl.Tensor[[KEY_CACHE_ROWS_DYN, KV_HEAD_DIM_DYN], pl.BF16],
-        oi_new: pl.Out[pl.Tensor[[Q_HEADS, HEAD_DIM_DYN], pl.FP32]],
         block_indices: pl.Tensor[[n_unroll], pl.INT32],
+        oi_new: pl.Out[pl.Tensor[[Q_HEADS, HEAD_DIM_DYN], pl.FP32]],
         n_blocks: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[Q_HEADS, HEAD_DIM_DYN], pl.FP32]:
         """SplitK PV matmul: first block via matmul, rest via matmul_acc (CUBE).
@@ -559,8 +559,8 @@ def build_paged_attention_multi_config_program(
                         sij_buf = _qk(
                             qi,
                             key_cache,
-                            sij_buf_in,
                             block_indices,
+                            sij_buf_in,
                             n_blocks,
                         )
 
@@ -583,8 +583,8 @@ def build_paged_attention_multi_config_program(
                         oi_new = _pv(
                             pij_buf,
                             value_cache,
-                            oi_new_in,
                             block_indices,
+                            oi_new_in,
                             n_blocks,
                         )
 

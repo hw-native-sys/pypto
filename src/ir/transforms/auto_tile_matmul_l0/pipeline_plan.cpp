@@ -23,7 +23,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -58,9 +57,9 @@ constexpr bool kAutomaticPipelineDbcEnabled = false;
 /// never guess low.
 std::optional<uint64_t> StaticAlignedTileBytes(const TileTypePtr& tile, MemorySpace space,
                                                const MemoryAllocatorPolicy& policy,
-                                               const backend::BackendHandler* handler) {
+                                               const backend::Backend* backend) {
   if (!tile || tile->GetMemorySpace() != space) return std::nullopt;
-  auto bytes = utils::StaticPhysicalAllocationBytes(tile, space, handler);
+  auto bytes = utils::StaticPhysicalAllocationBytes(tile, space, backend);
   if (!bytes) return std::nullopt;
   const uint64_t aligned = policy.AlignAddress(*bytes, space);
   if (aligned < *bytes) return std::nullopt;  // alignment arithmetic overflow
@@ -84,8 +83,8 @@ std::optional<uint64_t> StaticAlignedTileBytes(const TileTypePtr& tile, MemorySp
 /// post-lowering multiplicity was omitted here.
 class AccFootprintCollector : public IRVisitor {
  public:
-  AccFootprintCollector(const MemoryAllocatorPolicy& policy, const backend::BackendHandler* handler)
-      : policy_(policy), handler_(handler) {}
+  AccFootprintCollector(const MemoryAllocatorPolicy& policy, const backend::Backend* backend)
+      : policy_(policy), backend_(backend) {}
 
   bool valid = true;
   uint64_t total_bytes = 0;
@@ -138,7 +137,7 @@ class AccFootprintCollector : public IRVisitor {
     if (!valid || !var || copies == 0) return;
     auto tile = As<TileType>(var->GetType());
     if (!tile || tile->GetMemorySpace() != MemorySpace::Acc) return;
-    auto bytes = StaticAlignedTileBytes(tile, MemorySpace::Acc, policy_, handler_);
+    auto bytes = StaticAlignedTileBytes(tile, MemorySpace::Acc, policy_, backend_);
     if (!bytes || copies > std::numeric_limits<uint64_t>::max() / *bytes) {
       valid = false;
       return;
@@ -164,7 +163,7 @@ class AccFootprintCollector : public IRVisitor {
   }
 
   const MemoryAllocatorPolicy& policy_;
-  const backend::BackendHandler* handler_ = nullptr;
+  const backend::Backend* backend_ = nullptr;
   uint64_t pipeline_depth_ = 1;
   int explicit_dbc_depth_ = 0;
   std::unordered_map<const Var*, Entry> entries_;
@@ -266,8 +265,9 @@ bool IsPipelineAccumulatorProfitable(const PipelineAccumulatorCandidate& candida
 ///
 /// The direct-body scans are disjoint across nested loops, so this remains
 /// linear in program size.
-std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(
-    const ForStmtPtr& loop, const MemoryAllocatorPolicy& policy, const backend::BackendHandler* handler) {
+std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(const ForStmtPtr& loop,
+                                                                       const MemoryAllocatorPolicy& policy,
+                                                                       const backend::Backend* backend) {
   const int stages = loop ? loop->GetAttr<int>(kPipelineStagesAttr, 0) : 0;
   const int64_t trip_count = loop ? transform_utils::EvalConstTripCount(loop).value_or(0) : -1;
   if (!loop || loop->kind_ != ForKind::Pipeline || loop->HasAttr(kPipelineOverlapStoresAttr) ||
@@ -340,7 +340,7 @@ std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(
   if (!IsStatic2DInSpaces(acc_ty, {MemorySpace::Acc}, acc_m, acc_n) || acc_m != M || acc_n != N) {
     return std::nullopt;
   }
-  auto acc_bytes = StaticAlignedTileBytes(acc_ty, MemorySpace::Acc, policy, handler);
+  auto acc_bytes = StaticAlignedTileBytes(acc_ty, MemorySpace::Acc, policy, backend);
   if (!acc_bytes) return std::nullopt;
 
   // Count all uses in the direct body, excluding assignment LHS definitions.
@@ -445,23 +445,23 @@ std::unordered_set<const ForStmt*> BuildPipelineDbCPlan(const FunctionPtr& func)
   auto policy = pypto::backend::GetBackend()->CreateMemoryAllocatorPolicy();
   if (!policy) return {};
 
-  const auto* handler = ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler();
-  const uint64_t l0c_bytes = handler ? handler->GetCapacityBytes(MemorySpace::Acc) : 0;
-  if (!handler || l0c_bytes == 0) return {};
+  const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
+  const uint64_t l0c_bytes = backend ? backend->GetMemSize(MemorySpace::Acc) : 0;
+  if (!backend || l0c_bytes == 0) return {};
 
-  AccFootprintCollector footprint(*policy, handler);
+  AccFootprintCollector footprint(*policy, backend);
   footprint.VisitFunction(func);
   if (!footprint.valid) return {};
 
   class CandidateCollector : public IRVisitor {
    public:
-    CandidateCollector(const MemoryAllocatorPolicy& policy, const backend::BackendHandler* handler)
-        : policy_(policy), handler_(handler) {}
+    CandidateCollector(const MemoryAllocatorPolicy& policy, const backend::Backend* backend)
+        : policy_(policy), backend_(backend) {}
     std::unordered_map<const ForStmt*, PipelineAccumulatorCandidate> candidates;
 
    protected:
     void VisitStmt_(const ForStmtPtr& op) override {
-      if (auto candidate = AnalyzePipelineAccumulator(op, policy_, handler_)) {
+      if (auto candidate = AnalyzePipelineAccumulator(op, policy_, backend_)) {
         candidates.emplace(op.get(), *candidate);
       }
       IRVisitor::VisitStmt_(op);
@@ -469,8 +469,8 @@ std::unordered_set<const ForStmt*> BuildPipelineDbCPlan(const FunctionPtr& func)
 
    private:
     const MemoryAllocatorPolicy& policy_;
-    const backend::BackendHandler* handler_ = nullptr;
-  } candidates(*policy, handler);
+    const backend::Backend* backend_ = nullptr;
+  } candidates(*policy, backend);
   candidates.VisitStmt(func->body_);
   if (candidates.candidates.empty()) return {};
 

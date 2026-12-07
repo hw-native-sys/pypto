@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
@@ -426,8 +425,6 @@ void BindPass(nb::module_& m) {
            "Get whether eligible pipeline loops use explicit software pipelining")
       .def_static("current_backend", &PassContext::CurrentBackend, nb::rv_policy::reference,
                   "Return the backend for the active context or the configured backend")
-      .def_static("current_backend_handler", &PassContext::CurrentBackendHandler, nb::rv_policy::reference,
-                  "Return the backend handler for the active context or the configured backend")
       .def_static("current", &PassContext::Current, nb::rv_policy::reference,
                   "Get the currently active context, or None if no context is active");
 
@@ -777,8 +774,10 @@ void BindPass(nb::module_& m) {
              "+ GM system.fence. Remote write (remote_store / put): only system.fence — its\n"
              "peer-region cacheinvalid is emitted by codegen (peer offset not yet\n"
              "IR-expressible). Opaque write (Submit / unregistered call): a conservative\n"
-             "whole-GM system.cacheinvalid + system.fence. After each wait: a whole-GM\n"
-             "system.cacheinvalid. Notify: nothing. Idempotent. Runs last, after all\n"
+             "whole-GM system.cacheinvalid + system.fence. Signal waits acquire local GM.\n"
+             "Completed GETs share one whole-GM invalidate before the next cached payload access.\n"
+             "A5 HBG also acquires at entry for cached GM accesses.\n"
+             "Notify: nothing. Idempotent. Runs last, after all\n"
              "statement-reordering passes.");
   passes.def("normalize_stmt_structure", &pass::NormalizeStmtStructure,
              "Create a pass that normalizes statement structure");
@@ -971,6 +970,7 @@ void BindPass(nb::module_& m) {
       .def_rw("align_m", &utils::L0TileConfig::align_m)
       .def_rw("align_n", &utils::L0TileConfig::align_n)
       .def_rw("align_k", &utils::L0TileConfig::align_k)
+      .def_rw("n_origin_alignment", &utils::L0TileConfig::n_origin_alignment)
       .def_rw("l0c_align_m", &utils::L0TileConfig::l0c_align_m)
       .def_rw("box_align_m", &utils::L0TileConfig::box_align_m)
       .def_rw("box_align_n", &utils::L0TileConfig::box_align_n)
@@ -983,6 +983,7 @@ void BindPass(nb::module_& m) {
       .def_rw("c_read", &utils::L0TileConfig::c_read)
       .def_rw("bw_a", &utils::L0TileConfig::bw_a)
       .def_rw("bw_b", &utils::L0TileConfig::bw_b)
+      .def_rw("price_direct_store_edges", &utils::L0TileConfig::price_direct_store_edges)
       .def_rw("bw_drain", &utils::L0TileConfig::bw_drain)
       .def_rw("drain_fixed_cycles", &utils::L0TileConfig::drain_fixed_cycles)
       .def_rw("drain_row_cycles", &utils::L0TileConfig::drain_row_cycles)

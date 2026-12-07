@@ -42,20 +42,21 @@ def test_target_lookup_uses_owning_backend(
     queried_backend: backend.BackendType,
     target: str,
 ) -> None:
-    """Both entry points borrow the owning handler's catalog regardless of global selection."""
+    """Both entry points borrow the owning instance's catalog regardless of global selection."""
     # The shared UT fixture resets backend state around each case. Exercise both
     # unconfigured use and a target different from the active compilation target.
     assert not backend.is_backend_configured()
     if configured_backend is not None:
         backend.set_backend_type(configured_backend)
-    handler = backend.get_backend_instance(queried_backend).get_handler()
-    owned = handler.get_sync_resource_catalog()
-    assert owned.target == handler.get_pto_target_arch() == target
-    assert handler.get_sync_resource_catalog() is owned
+    instance = backend.get_backend_instance(queried_backend)
+    owned = instance.get_sync_resource_catalog()
+    assert owned is not None
+    assert owned.target == instance.get_target_name() == target
+    assert instance.get_sync_resource_catalog() is owned
     assert sync.find_resource_catalog(target) is owned
 
     # The buffer-credit difference catches accidental dispatch through the
-    # global handler even if both targets expose identical event capacities.
+    # global instance even if both targets expose identical event capacities.
     credits = owned.find_pool(sync.PoolKey(kind=sync.ResourceKind.BufferCredit))
     assert credits is not None and credits.capacity == (32 if target == "a5" else 0)
     assert backend.is_backend_configured() == (configured_backend is not None)
@@ -65,10 +66,11 @@ def test_target_lookup_uses_owning_backend(
 
 def test_backend_catalogs_are_distinct() -> None:
     """Each backend owns a stable catalog instead of sharing mutable target facts."""
-    h910 = backend.get_backend_instance(backend.BackendType.Ascend910).get_handler()
-    h950 = backend.get_backend_instance(backend.BackendType.Ascend950).get_handler()
+    h910 = backend.get_backend_instance(backend.BackendType.Ascend910)
+    h950 = backend.get_backend_instance(backend.BackendType.Ascend950)
     c910 = h910.get_sync_resource_catalog()
     c950 = h950.get_sync_resource_catalog()
+    assert c910 is not None and c950 is not None
     assert c910 is not c950
     assert c910 is sync.find_resource_catalog("a2a3")
     assert c950 is sync.find_resource_catalog("a5")

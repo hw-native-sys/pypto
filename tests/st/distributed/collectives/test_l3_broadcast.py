@@ -70,11 +70,11 @@ class BroadcastMesh:
     def broadcast_step(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         root: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+    ):
         """Three-phase mesh broadcast on window-bound ``scratch`` / ``signal``."""
         ctx = pld.get_comm_ctx(scratch)
         my_rank = pld.rank(ctx)
@@ -106,19 +106,19 @@ class BroadcastMesh:
 
         # Phase 3: broadcast — read root scratch and write local output.
         recv = pld.tile.remote_load(scratch, peer=root, offsets=[0, 0], shape=[1, SIZE])
-        return pl.store(recv, [0, 0], out)
+        pl.store(recv, [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_orch(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         root: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+    ):
         """Per-device orchestration wrapper around ``broadcast_step``."""
-        return self.broadcast_step(inp, out, scratch, signal, root)
+        self.broadcast_step(inp, scratch, signal, out, root)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(
@@ -135,9 +135,9 @@ class BroadcastMesh:
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
             self.chip_orch(
                 inputs[r],
-                outputs[r],
                 scratch,
                 signal,
+                outputs[r],
                 0,  # root = rank 0
                 device=r,
             )

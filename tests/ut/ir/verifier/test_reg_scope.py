@@ -237,8 +237,8 @@ def test_inline_register_helper_inherits_caller_context():
             return out
 
         @pl.function(type=pl.FunctionType.InCore)
-        def main(self, src: pl.Tile[[64], pl.FP32, pl.Mem.Vec]) -> pl.Tile[[64], pl.FP32, pl.Mem.Vec]:
-            return self.helper(src)
+        def main(self, src: pl.Tile[[64], pl.FP32, pl.Mem.Vec]):
+            _result = self.helper(src)
 
     after = passes.inline_functions()(Before)
     assert all(f.func_type != ir.FunctionType.Inline for f in after.functions.values())

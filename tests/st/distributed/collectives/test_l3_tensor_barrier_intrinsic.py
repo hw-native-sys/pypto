@@ -61,11 +61,11 @@ def _build_barrier_peer_swap_program(n_ranks: int):
         def swap_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             # Stage-in: write my data into the window.
             local = pl.load(inp, [0, 0], [1, SIZE])
             pl.store(local, [0, 0], data)
@@ -75,18 +75,18 @@ def _build_barrier_peer_swap_program(n_ranks: int):
 
             # Read peer's data after the barrier guarantees it's staged.
             recv = pld.tile.remote_load(data, peer=peer, offsets=[0, 0], shape=[1, SIZE])
-            return pl.store(recv, [0, 0], out)
+            pl.store(recv, [0, 0], out)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.swap_step(inp, out, data, signal, peer)
+        ):
+            self.swap_step(inp, data, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -102,9 +102,9 @@ def _build_barrier_peer_swap_program(n_ranks: int):
                 sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
                 self.chip_orch(
                     inputs[r],
-                    outputs[r],
                     data,
                     sig,
+                    outputs[r],
                     (r + 1) % pld.world_size(),
                     device=r,
                 )

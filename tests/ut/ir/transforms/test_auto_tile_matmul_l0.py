@@ -1673,7 +1673,7 @@ class TestAutoTileMatmulL0MNTiling:
                 b1: pl.Tensor[[K, N], pl.INT8],
                 scratch: pl.Out[pl.Tensor[[M, N], pl.INT32]],
                 out: pl.Out[pl.Tensor[[M, N], pl.INT32]],
-            ) -> pl.Tensor[[M, N], pl.INT32]:
+            ) -> tuple[pl.Tensor[[M, N], pl.INT32], pl.Tensor[[M, N], pl.INT32]]:
                 a0_mat = pl.tile.load(a0, [0, 0], [M, K], target_memory=pl.Mem.Mat)
                 b0_mat = pl.tile.load(b0, [0, 0], [K, N], target_memory=pl.Mem.Mat)
                 produced = pl.tile.matmul(a0_mat, b0_mat)
@@ -1683,7 +1683,7 @@ class TestAutoTileMatmulL0MNTiling:
                 b1_mat = pl.tile.load(b1, [0, 0], [K, N], target_memory=pl.Mem.Mat)
                 result = pl.tile.matmul_bias(a1_mat, b1_mat, bias_mat)
                 out = pl.store(result, [0, 0], out)
-                return out
+                return bias_tensor, out
 
         After = passes.auto_tile_matmul_l0()(Before)
         printed = ir.python_print(After)
@@ -2028,8 +2028,7 @@ class TestAutoTileMatmulL0MNTiling:
         (output 256 KB > L0c = 128 KB; operands fit L1) compiles through the
         **full** pass pipeline — M/N tiling makes it pass ``AllocateMemoryAddr``
         with no L0c overflow — and the executed ``torch_codegen`` reference
-        matches ``torch.matmul``.  ChooseL0Tile picks m = 192, n = 160, so the
-        output tiles into a 2×2 grid with partial boundary sub-tiles."""
+        matches ``torch.matmul`` across the output grid."""
 
         torch = pytest.importorskip("torch")
         from pypto.debug import torch_codegen  # noqa: PLC0415
@@ -2845,6 +2844,7 @@ class TestAutoTileMatmulL0MNTiling:
         cfg.allow_a_stationary = cfg.allow_b_stationary = True
         cfg.allow_double_buffer_c = planner == passes.MemoryPlanner.PTOAS
         cfg.allow_k_boundary = True
+        cfg.price_direct_store_edges = True
         choice = passes.l0_tile_chooser.choose_l0_tile(cfg)
         assert f"[{choice.m}, {choice.k}], target_memory=pl.Mem.Left" in printed
         assert f"[{choice.k}, {choice.n}], target_memory=pl.Mem.Right" in printed
@@ -5502,15 +5502,15 @@ class Before:
         b: pl.Tensor[[{K}, 256], pl.BF16],
         identity: pl.Tensor[[64, 64], pl.BF16],
         slot_index: pl.Scalar[pl.INDEX],
-        outc: pl.Out[pl.Tensor[[{M}, 256], pl.FP32]],
         outd: {outd_direction}[pl.Tensor[[{M}, 256], pl.FP32]],
+        outc: pl.Out[pl.Tensor[[{M}, 256], pl.FP32]],
     ) -> tuple[pl.Tensor[[{M}, 256], pl.FP32], pl.Tensor[[{M}, 256], pl.FP32]]:
         at0: pl.Tile[
             [{M}, {K}], pl.BF16, pl.MemRef("input_mat_slots", slots=2)[0], pl.Mem.Mat
         ] = pl.load(a0, [0, 0], [{M}, {K}], target_memory=pl.Mem.Mat)
         bt = pl.load(b, [0, 0], [{K}, 256], target_memory=pl.Mem.Mat)
 {alias}        c = pl.tile.matmul({lhs}, bt)
-{output_alias}{early}{writer}{late}        return oc, od_final
+{output_alias}{early}{writer}{late}        return od_final, oc
 """
     before = passes.convert_to_ssa()(pl.parse_program(source))
     _storage_verify_source(before)

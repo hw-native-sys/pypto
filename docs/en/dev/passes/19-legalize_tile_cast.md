@@ -6,7 +6,7 @@ Expands `tile.cast` `(src, dst)` pairs that the active `pto.tcvt` profile cannot
 
 For each `var = tile.cast(...)`:
 
-1. Ask the active `BackendHandler` for its native-conversion table via `GetTcvtAdjacency()`
+1. Read the active backend’s native-conversion table from `AscendCastSpec::edges`
    (transcribed from pto-isa `tcvt` Supported Conversions). The pass holds no per-architecture
    knowledge of its own, so a new backend ships its own table and needs no change here.
    With no backend configured the pass is a no-op.

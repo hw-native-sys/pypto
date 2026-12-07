@@ -104,10 +104,10 @@ def _build_allreduce_program(
         def reduce_step(
             self,
             inp: pl.Tensor[[1, sz], DTYPE],
-            out: pl.Out[pl.Tensor[[1, sz], DTYPE]],
             data: pl.InOut[pld.DistributedTensor[[1, sz], DTYPE]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, sz], DTYPE]:
+            out: pl.Out[pl.Tensor[[1, sz], DTYPE]],
+        ):
             """One-call mesh allreduce via the ``pld.tensor.allreduce`` composite.
 
             ``LowerCompositeOps`` synthesises the ready barrier and the
@@ -140,19 +140,18 @@ def _build_allreduce_program(
                     valid_shape=[1, valid],
                 )
                 out_iter = pl.store(acc, [0, col], out_iter)
-                staged_out = pl.yield_(out_iter)
-            return staged_out
+                _result = pl.yield_(out_iter)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             inp: pl.Tensor[[1, sz], DTYPE],
-            out: pl.Out[pl.Tensor[[1, sz], DTYPE]],
             data: pl.InOut[pld.DistributedTensor[[1, sz], DTYPE]],
             signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pl.Tensor[[1, sz], DTYPE]:
+            out: pl.Out[pl.Tensor[[1, sz], DTYPE]],
+        ):
             """Per-device orchestration wrapper around ``reduce_step``."""
-            return self.reduce_step(inp, out, data, signal)
+            self.reduce_step(inp, data, signal, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -176,9 +175,9 @@ def _build_allreduce_program(
                 signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
                 self.chip_orch(
                     inputs[r],
-                    outputs[r],
                     data,
                     signal,
+                    outputs[r],
                     device=r,
                 )
             return outputs

@@ -13,7 +13,9 @@ import ast
 import pypto.language as pl
 import pytest
 from pypto import Error, ir
+from pypto.backend.pto_backend import generate
 from pypto.ir import DistributedConfig
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import passes
 from pypto.pypto_core.backend import BackendType
 
@@ -28,12 +30,13 @@ def overlapping_domains(
     if cyclic_order:
         groups = {0: ("a", "z"), 1: ("b", "a", "z"), 2: ("z", "b")}
     for rank, names in groups.items():
-        params = []
+        inputs = []
+        writable = []
         calls = []
         for name in names:
             size = 3 if name == "z" else 2
-            params += [
-                f"{name}_src: pld.DistributedTensor[[1, 64], pl.BF16]",
+            inputs.append(f"{name}_src: pld.DistributedTensor[[1, 64], pl.BF16]")
+            writable += [
                 f"{name}_dst: pl.InOut[pld.DistributedTensor[[{size}, 64], pl.BF16]]",
                 f"{name}_sig: pl.InOut[pld.DistributedTensor[[{size}, 1], pl.INT32]]",
             ]
@@ -46,7 +49,10 @@ def overlapping_domains(
             )
         functions.append(
             "    @pl.function(type=pl.FunctionType.Orchestration)\n"
-            f"    def chip{rank}(self, " + ", ".join(params) + "):\n        " + "\n        ".join(calls)
+            f"    def chip{rank}(self, "
+            + ", ".join(inputs + writable)
+            + "):\n        "
+            + "\n        ".join(calls)
         )
     host = []
     for name in sorted({name for names in groups.values() for name in names}):
@@ -71,7 +77,8 @@ def overlapping_domains(
                     f"{name}_{role}_{rank} = pld.window({name}_{role}_buf, "
                     f"[{rows}, {width}], dtype=pl.{dtype})"
                 )
-        args = [f"{name}_{role}_{rank}" for name in names for role in ("src", "dst", "sig")]
+        args = [f"{name}_src_{rank}" for name in names]
+        args.extend(f"{name}_{role}_{rank}" for name in names for role in ("dst", "sig"))
         if submit:
             host.append(f"task{rank} = pl.submit(self.chip{rank}, " + ", ".join(args) + f", device={rank})")
         else:
@@ -93,6 +100,23 @@ def _compile(program, output):
             dump_passes=True,
             distributed_config=DistributedConfig(device_ids=[0, 1, 2], num_sub_workers=0),
         )
+
+
+def _lower_to_ccu_wrappers(program):
+    """Expose generated definitions before the domain passes bind them to callers."""
+    manager = PassManager.get_strategy(OptimizationStrategy.Default)
+    boundary = manager.pass_names.index("LowerL2TensorCollectives") + 1
+    prefix = passes.PassPipeline()
+    for transform in manager.passes[:boundary]:
+        prefix.add_pass(transform)
+    return prefix.run(program), manager.passes[boundary:]
+
+
+def _generate_ccu_variant(program, remaining_passes, output_dir):
+    with passes.PassContext([passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)]):
+        for transform in remaining_passes:
+            program = transform(program)
+    return generate(program, str(output_dir), skip_ptoas=True)
 
 
 def _assert_local_bindings(source):
@@ -212,9 +236,8 @@ class Shared:
     def chip(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
-    ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
-        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
-        return dst
+    ):
+        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self):
@@ -362,7 +385,7 @@ def test_registration_resolves_callable_local_definition_ids(tmp_path):
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_distinct_rank_local_definition_symbols(tmp_path, ascend_backend):
-    program = passes.lower_l2_tensor_collectives()(passes.convert_to_ssa()(overlapping_domains()))
+    program, remaining = _lower_to_ccu_wrappers(overlapping_domains())
     functions = {func.name: func for func in program.functions.values()}
     definition = next(
         func
@@ -411,8 +434,8 @@ def test_distinct_rank_local_definition_symbols(tmp_path, ascend_backend):
 
     functions["chip2"] = ReplaceWrapper().visit_function(functions["chip2"])
     program = ir.Program([*functions.values(), local_definition, local_wrapper], program.name, program.span)
-    _compile(program, tmp_path)
-    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    files = _generate_ccu_variant(program, remaining, tmp_path)
+    host = files["orchestration/host_orch.py"]
     assert host.count(".get_or_register_ccu(") == 7
     _assert_local_bindings(host)
 
@@ -438,9 +461,9 @@ def test_binding_sequence_has_no_positional_identity(ascend_backend):
 
 def _rank_loop_program(*, submit=False, two_callables=False, repeat_callable=False, fixed_workers=False):
     dispatch = (
-        "dst, task = pl.submit(self.chip, src, dst, sig, device=r)"
+        "(dst, sig), task = pl.submit(self.chip, src, dst, sig, device=r)"
         if submit
-        else "dst = self.chip(src, dst, sig, device=r)"
+        else "dst, sig = self.chip(src, dst, sig, device=r)"
     )
     other = (
         "\n            sig = pld.window(sig_buf, [2, 1], dtype=pl.INT32)"
@@ -465,17 +488,17 @@ class RankLoop:
     def chip(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
-    ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+    ) -> tuple[pld.DistributedTensor[[2, 64], pl.BF16], pld.DistributedTensor[[2, 1], pl.INT32]]:
         dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
-        return dst
+        return dst, sig
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def other(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
               dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
               sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
-    ) -> pld.DistributedTensor[[2, 64], pl.BF16]:
+    ) -> tuple[pld.DistributedTensor[[2, 64], pl.BF16], pld.DistributedTensor[[2, 1], pl.INT32]]:
         dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
-        return dst
+        return dst, sig
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self):
@@ -505,9 +528,7 @@ def test_rank_loop_is_preserved_and_registrations_precede_tasks(tmp_path, submit
 def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_backend, shared, same_module):
     # Independent submissions may bind different definitions to ID 0, or the
     # same definition to different IDs. No registration crosses the calls.
-    program = passes.lower_l2_tensor_collectives()(
-        passes.normalize_return_order()(passes.convert_to_ssa()(_rank_loop_program(two_callables=True)))
-    )
+    program, remaining = _lower_to_ccu_wrappers(_rank_loop_program(two_callables=True))
     functions = {func.name: func for func in program.functions.values()}
     definition = next(f for f in functions.values() if f.func_type == ir.FunctionType.CCU)
     wrapper = next(f for f in functions.values() if f.func_type == ir.FunctionType.AIV)
@@ -556,8 +577,8 @@ def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_b
 
     functions["other"] = ChangeCall().visit_function(functions["other"])
     program = ir.Program([*functions.values(), native, local_wrapper], program.name, span)
-    _compile(program, tmp_path)
-    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    files = _generate_ccu_variant(program, remaining, tmp_path)
+    host = files["orchestration/host_orch.py"]
     _assert_local_bindings(host)
     assert host.count(".get_or_register_ccu(") == (6 if shared and not same_module else 4)
     assert host.rindex(".get_or_register_ccu(") < host.index("_submit_chip(")
@@ -569,7 +590,7 @@ def test_each_dispatch_uses_its_callable_local_definition_ids(tmp_path, ascend_b
     if shared:
         # The second callable reuses ID 0 only for an identical specialization.
         for name, expected in (("chip", 0), ("other", 0 if same_module else 1)):
-            source = (tmp_path / f"next_levels/{name}/kernels/aiv/{wrapper.name}.cpp").read_text()
+            source = files[f"next_levels/{name}/kernels/aiv/{wrapper.name}.cpp"]
             assert f"constexpr uint32_t ccu_id = {expected};" in source
 
 
@@ -650,17 +671,17 @@ def test_ccu_target_from_single_tuple_result(tmp_path, element):
 @pl.program
 class Case:
     @pl.function(type=pl.FunctionType.InCore)
-    def pair(self, other: {window_type}, target: {window_type}) -> pl.Tuple[{window_type}, {window_type}]:
+    def pair(self, other: pl.InOut[{window_type}],
+             target: pl.InOut[{window_type}]) -> pl.Tuple[{window_type}, {window_type}]:
         packed = (other, target)
         return packed
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def chip(self, src: pld.DistributedTensor[[1, 64], pl.BF16], dst: pl.InOut[{window_type}],
-             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], other: {window_type}) -> {window_type}:
+    def chip(self, src: pld.DistributedTensor[[1, 64], pl.BF16], other: pl.InOut[{window_type}],
+             dst: pl.InOut[{window_type}], sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
         packed = self.pair(other, dst)
         selected = packed[{element}]
-        dst = pld.tensor.allgather(src, selected, sig, engine=pld.CommEngine.CCU)
-        return dst
+        pld.tensor.allgather(src, selected, sig, engine=pld.CommEngine.CCU)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self):
@@ -673,7 +694,7 @@ class Case:
             dst = pld.window(pa, [2, 64], dtype=pl.BF16)
             sig = pld.window(pf, [2, 1], dtype=pl.INT32)
             other = pld.window(pb, [2, 64], dtype=pl.BF16)
-            self.chip(src, dst, sig, other, device=r)
+            self.chip(src, other, dst, sig, device=r)
 """)
     _compile(program, tmp_path)
     host = (tmp_path / "orchestration/host_orch.py").read_text()
@@ -690,15 +711,14 @@ def test_unused_ccu_callable_allows_unrelated_conditional_allocation(tmp_path):
 @pl.program
 class Conditional:
     @pl.function(type=pl.FunctionType.Orchestration)
-    def ordinary(self, x: pld.DistributedTensor[[1, 64], pl.BF16]) -> pld.DistributedTensor[[1, 64], pl.BF16]:
-        return x
+    def ordinary(self, x: pld.DistributedTensor[[1, 64], pl.BF16]):
+        return
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def unused_ccu(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
                    dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
                    sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
-        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
-        return dst
+        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self, enabled: pl.Scalar[pl.INT32]):

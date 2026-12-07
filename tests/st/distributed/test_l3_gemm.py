@@ -71,10 +71,10 @@ def _build_gemm_program():
         def anchor_comm_window(
             self,
             scratch: pl.InOut[pld.DistributedTensor[[1, COMM_ANCHOR_COLS], pl.INT32]],
-        ) -> pl.Tensor[[1, COMM_ANCHOR_COLS], pl.INT32]:
+        ):
             """Local store into this rank's comm window (MaterializeCommDomainScopes / InOut)."""
             tile = pl.tile.full([1, COMM_ANCHOR_COLS], dtype=pl.INT32, value=0)
-            return pl.store(tile, [0, 0], scratch)
+            pl.store(tile, [0, 0], scratch)
 
         @pl.function(type=pl.FunctionType.InCore)
         def gemm(
@@ -95,11 +95,11 @@ def _build_gemm_program():
             self,
             a_shard: pl.Tensor[[M0, K], pl.FP32],
             b: pl.Tensor[[K, N], pl.FP32],
-            c_shard: pl.Out[pl.Tensor[[M0, N], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, COMM_ANCHOR_COLS], pl.INT32]],
-        ) -> pl.Tensor[[M0, N], pl.FP32]:
+            c_shard: pl.Out[pl.Tensor[[M0, N], pl.FP32]],
+        ):
             self.anchor_comm_window(scratch)
-            return self.gemm(a_shard, b, c_shard)
+            self.gemm(a_shard, b, c_shard)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -111,7 +111,7 @@ def _build_gemm_program():
             scratch_buf = pld.alloc_window_buffer(COMM_ANCHOR_COLS * pl.INT32.get_byte())
             for r in pl.range(pld.world_size()):
                 scratch = pld.window(scratch_buf, [1, COMM_ANCHOR_COLS], dtype=pl.INT32)
-                self.chip_orch(a[r], b, c[r], scratch, device=r)
+                self.chip_orch(a[r], b, scratch, c[r], device=r)
             return c
 
     return L3GemmTwoRank

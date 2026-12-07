@@ -67,10 +67,10 @@ def build_ring_allreduce(nr: int):
         def ring_step(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Monolithic ring allreduce: stage-in, RS loop, AG loop, stage-out.
 
             ``scratch`` holds ``nr`` chunks laid out flat in ``[1, SIZE]``;
@@ -180,18 +180,16 @@ def build_ring_allreduce(nr: int):
                 src_tile = pl.load(scratch, [0, c * chunk], [1, chunk])
                 y = pl.store(src_tile, [0, c * chunk], y)
 
-            return y
-
         @pl.function(type=pl.FunctionType.Orchestration)
         def per_rank(
             self,
             x: pl.Tensor[[1, SIZE], pl.FP32],
-            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, nr], pl.INT32]],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+            y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+        ):
             """Per-device orchestration: one incore call, on this device."""
-            return self.ring_step(x, y, scratch, signal)
+            self.ring_step(x, scratch, signal, y)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def ring_allreduce(
@@ -205,7 +203,7 @@ def build_ring_allreduce(nr: int):
             for r in pl.range(pld.world_size()):
                 scratch = pld.window(scratch_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [total_rounds, nr], dtype=pl.INT32)
-                self.per_rank(x[r], y[r], scratch, signal, device=r)
+                self.per_rank(x[r], scratch, signal, y[r], device=r)
             return y
 
     return RingAllreduce

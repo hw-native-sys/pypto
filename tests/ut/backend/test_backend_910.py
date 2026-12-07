@@ -16,6 +16,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir
 from pypto.backend import Backend910
+from pypto.pypto_core.backend import get_ascend_l0_spec
 
 
 class TestBackend910Construction:
@@ -143,7 +144,7 @@ class TestBackend910MemoryHierarchy:
 
 
 class TestBackend910L0Tiling:
-    """Tests for the L0-tiling parameters exposed on the 910 BackendHandler.
+    """Tests for the L0-tiling parameters exposed on the 910 backend.
 
     These accessors feed ChooseL0Tile / AutoTileMatmulL0; their values must match
     the 910 SoC AIC core memory layout (Create910SoC).
@@ -151,41 +152,37 @@ class TestBackend910L0Tiling:
 
     def test_l0_capacities_match_soc(self):
         backend = Backend910.instance()
-        handler = backend.get_handler()
 
-        assert handler.get_capacity_bytes(ir.MemorySpace.Left) == 64 * 1024
-        assert handler.get_capacity_bytes(ir.MemorySpace.Right) == 64 * 1024
-        assert handler.get_capacity_bytes(ir.MemorySpace.Acc) == 128 * 1024
-        assert handler.get_capacity_bytes(ir.MemorySpace.Bias) == 1 * 1024
-        assert handler.get_capacity_bytes(ir.MemorySpace.Mat) == 512 * 1024
-
-        # Mirrors Backend.get_mem_size for the corresponding spaces (per-core).
-        assert handler.get_capacity_bytes(ir.MemorySpace.Left) == backend.get_mem_size(ir.MemorySpace.Left)
-        assert handler.get_capacity_bytes(ir.MemorySpace.Right) == backend.get_mem_size(ir.MemorySpace.Right)
-        assert handler.get_capacity_bytes(ir.MemorySpace.Acc) == backend.get_mem_size(ir.MemorySpace.Acc)
-        assert handler.get_capacity_bytes(ir.MemorySpace.Bias) == backend.get_mem_size(ir.MemorySpace.Bias)
-        assert handler.get_capacity_bytes(ir.MemorySpace.Mat) == backend.get_mem_size(ir.MemorySpace.Mat)
+        assert backend.get_mem_size(ir.MemorySpace.Left) == 64 * 1024
+        assert backend.get_mem_size(ir.MemorySpace.Right) == 64 * 1024
+        assert backend.get_mem_size(ir.MemorySpace.Acc) == 128 * 1024
+        assert backend.get_mem_size(ir.MemorySpace.Bias) == 1 * 1024
+        assert backend.get_mem_size(ir.MemorySpace.Mat) == 512 * 1024
 
     def test_l0_fractal_alignment_default(self):
-        handler = Backend910.instance().get_handler()
-        assert handler.get_l0_fractal_alignment() == 16
+        spec = get_ascend_l0_spec(Backend910.instance())
+        assert spec is not None
+        assert spec.l0_fractal_alignment == 16
 
     def test_l0c_physical_m_alignment(self):
-        handler = Backend910.instance().get_handler()
-        assert handler.get_l0c_m_alignment(pl.INT32) == 32
-        assert handler.get_l0c_m_alignment(pl.FP32) == 16
+        spec = get_ascend_l0_spec(Backend910.instance())
+        assert spec is not None
+        assert spec.get_l0c_m_alignment(pl.INT32) == 32
+        assert spec.get_l0c_m_alignment(pl.FP32) == 16
 
     def test_mat_to_bias_move_dtype_contract(self):
-        handler = Backend910.instance().get_handler()
-        assert handler.supports_mat_to_bias_move(pl.INT32, pl.INT32)
-        assert handler.supports_mat_to_bias_move(pl.FP32, pl.FP32)
-        assert handler.supports_mat_to_bias_move(pl.FP16, pl.FP32)
-        assert not handler.supports_mat_to_bias_move(pl.FP16, pl.FP16)
-        assert not handler.supports_mat_to_bias_move(pl.BF16, pl.FP32)
+        spec = get_ascend_l0_spec(Backend910.instance())
+        assert spec is not None
+        assert spec.supports_mat_to_bias_move(pl.INT32, pl.INT32)
+        assert spec.supports_mat_to_bias_move(pl.FP32, pl.FP32)
+        assert spec.supports_mat_to_bias_move(pl.FP16, pl.FP32)
+        assert not spec.supports_mat_to_bias_move(pl.FP16, pl.FP16)
+        assert not spec.supports_mat_to_bias_move(pl.BF16, pl.FP32)
 
     def test_min_l0_tile_dim_default(self):
-        handler = Backend910.instance().get_handler()
-        assert handler.get_min_l0_tile_dim() == 16
+        spec = get_ascend_l0_spec(Backend910.instance())
+        assert spec is not None
+        assert spec.min_l0_tile_dim == 16
 
 
 class TestBackend910Serialization:

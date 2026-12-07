@@ -62,8 +62,8 @@ SIZE = 64
 
 @pl.jit.incore
 def barrier_handrolled(
-    y: pl.Out[pl.Tensor[[N_RANKS, 1], pl.INT32]],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[N_RANKS, 1], pl.INT32]],
 ):
     """Chip kernel: hand-rolled N-rank barrier for one rendezvous, then surface the signal row."""
     ctx = pld.get_comm_ctx(signal)
@@ -105,9 +105,9 @@ def barrier_handrolled(
 @pl.jit.incore
 def barrier_builtin(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: the reveal -- pld.tensor.barrier orders a remote_load."""
     ctx = pld.get_comm_ctx(data)
@@ -127,20 +127,20 @@ def barrier_builtin(
 
 @pl.jit
 def per_rank_hand(
-    y: pl.Out[pl.Tensor[[N_RANKS, 1], pl.INT32]],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[N_RANKS, 1], pl.INT32]],
 ):
-    return barrier_handrolled(y, signal)
+    return barrier_handrolled(signal, y)
 
 
 @pl.jit
 def per_rank_builtin(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
     signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
-    return barrier_builtin(x, y, data, signal)
+    return barrier_builtin(x, data, signal, y)
 
 
 @pl.jit.host
@@ -150,7 +150,7 @@ def barrier_program_hand(
     signal_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
     for r in pl.range(pld.world_size()):
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        per_rank_hand(y[r], signal, device=r)
+        per_rank_hand(signal, y[r], device=r)
 
 
 @pl.jit.host
@@ -163,7 +163,7 @@ def barrier_program_builtin(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        per_rank_builtin(x[r], y[r], data, signal, device=r)
+        per_rank_builtin(x[r], data, signal, y[r], device=r)
 
 
 def expected_barrier(n_ranks: int) -> torch.Tensor:

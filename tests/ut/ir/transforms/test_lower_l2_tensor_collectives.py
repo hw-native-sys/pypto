@@ -52,7 +52,7 @@ def _build_program(core_num: int = 1):
         @pl.function(type=pl.FunctionType.InCore)
         def consume_step(
             self,
-            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
             out: pl.Out[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
         ) -> pl.Tensor[[TOTAL, SIZE], pl.FP32]:
             for row in pl.range(TOTAL):
@@ -64,16 +64,16 @@ def _build_program(core_num: int = 1):
         def chip_pipeline(
             self,
             inp: pl.Tensor[[TOTAL, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
             stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pl.Tensor[[TOTAL, SIZE], pl.FP32]:
+            out: pl.Out[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
+        ):
             stage = self.stage_step(inp, stage)
             data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
-            return self.consume_step(data, out)
+            self.consume_step(data, out)
 
     return L2AllToAllV
 
@@ -206,10 +206,9 @@ def test_one_kernel_is_shared_by_repeated_calls():
             signal_b: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts_b: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv_b: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ):
             data_a = pld.tensor.all_to_all_v(stage, data_a, signal_a, counts_a, recv_a)
             data_b = pld.tensor.all_to_all_v(data_a, data_b, signal_b, counts_b, recv_b)
-            return data_b
 
     result = passes.lower_l2_tensor_collectives()(TwoExchanges)
 
@@ -261,8 +260,8 @@ def test_incore_collective_is_left_alone():
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(inp, data, signal, counts, recv)
+        ):
+            pld.tensor.all_to_all_v(inp, data, signal, counts, recv)
 
     # The composite rail (LowerCompositeOps) owns this one, and it runs 25
     # passes earlier — so by this point in the pipeline an InCore collective is
@@ -295,8 +294,8 @@ def test_kernel_signature_is_canonical_not_call_site_typed():
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
 
     kernel = _get_func(passes.lower_l2_tensor_collectives()(DistributedInput), _KERNEL_NAME)
     assert kernel is not None
@@ -327,13 +326,13 @@ def test_plain_tensor_send_counts_is_rejected():
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
+            counts: pl.Tensor[[NR, 1], pl.INT32],
             stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            counts: pl.Tensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
 
     with pytest.raises(ValueError, match="send_counts must be a DistributedTensor"):
         passes.lower_l2_tensor_collectives()(PlainCounts)
@@ -581,12 +580,11 @@ def test_operand_carried_from_an_earlier_collective_is_traced():
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ):
             r = pld.tensor.all_to_all_v(inp, data, signal, counts, recv)
             for _, (c,) in pl.range(2, init_values=(r,)):
                 d = pld.tensor.all_to_all_v(c, data2, signal, counts, recv)  # noqa: F841
                 _ = pl.yield_(pl.slice(wide, [TOTAL, SIZE], [0, 0]))
-            return r
 
     # The loop reuses its windows without carrying them, which the property verifier
     # would flag after the pass; run without it so the rejection is the operand check's.
@@ -616,8 +614,8 @@ def test_collective_in_a_graph_body_is_lowered():
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
 
     result = passes.lower_l2_tensor_collectives()(GraphBody)
     graph = _get_func(result, "chip_graph")
@@ -644,8 +642,8 @@ def test_unsupported_collective_in_a_chip_body_is_named():
             self,
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
+        ):
+            pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
 
     with pytest.raises(ValueError, match="was not lowered"):
         passes.lower_l2_tensor_collectives()(ChipAllReduce)
@@ -665,8 +663,8 @@ def _build_exchange(nr: int, signal_stride: int, core_num):
             signal: pl.InOut[pld.DistributedTensor[[nr, signal_stride], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[total, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
     return Exchange
 
@@ -792,8 +790,8 @@ def test_dynamic_core_num_is_rejected_with_guidance():
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             n: pl.Scalar[pl.INDEX],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
 
     with pytest.raises(ValueError, match="a runtime core_num is not supported on this rail yet"):
         passes.lower_l2_tensor_collectives()(DynamicRequest)
@@ -812,8 +810,8 @@ def test_int8_synthesizes_int8_variant():
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.INT8]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
 
     result = passes.lower_l2_tensor_collectives()(Int8Exchange)
     kernel = _get_func(result, "__builtin_all_to_all_v__int8")
@@ -830,11 +828,11 @@ def _build_indexed_program(*, incore=False, cores=NR):
         def main(
             self,
             inp: pl.Tensor[[13, SIZE], pl.FP32],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, cores], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
             return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=cores)
 
@@ -936,9 +934,9 @@ def test_indexed_strided_index_is_rejected():
         def main(
             self,
             inp: pl.Tensor[[13, SIZE], pl.FP32],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
             wide = pl.create_tensor([NR, 2 * MAX_RECV], dtype=pl.INT32)
@@ -1124,13 +1122,9 @@ class TestStandaloneCcuLowering:
     @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
     def test_uses_configured_backend(self, ascend_backend):
         assert passes.PassContext.current() is None
-        handler = passes.PassContext.current_backend_handler()
         backend = passes.PassContext.current_backend()
-        assert backend.get_handler() is handler
         with passes.PassContext([]) as ctx:
             assert passes.PassContext.current_backend() is ctx.get_backend() is backend
-            assert passes.PassContext.current_backend_handler() is ctx.get_backend().get_handler()
-            assert passes.PassContext.current_backend_handler() is handler
 
         assert passes.PassContext.current() is None
         program = _ccu_allgather_program()

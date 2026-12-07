@@ -46,11 +46,13 @@ def test_indexing_sugar_lowers_to_array_ops():
     """`arr[i] = v` desugars to update_element; `arr[i]` desugars to get_element."""
 
     @pl.function
-    def kernel(x: pl.Tensor[[16], pl.INT32]) -> pl.Tensor[[16], pl.INT32]:
+    def kernel(
+        x: pl.Tensor[[16], pl.INT32], destination: pl.Out[pl.Tensor[[16], pl.INT32]]
+    ) -> pl.Tensor[[16], pl.INT32]:
         arr = pl.array.create(4, pl.INT32)
         arr[1] = 7
         _ = arr[1]  # Side-effecting read; surfaces as a get_element call.
-        return x
+        return pl.assemble(destination, x, [0])
 
     out = python_print(kernel, format=False)
     assert "pl.array.create(4" in out

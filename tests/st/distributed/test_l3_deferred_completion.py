@@ -72,11 +72,11 @@ def _build_deferred_completion_program(waiter_count: int):
         def chip_orch(
             self,
             inp: pl.Tensor[[1, _PAYLOAD_WIDTH], pl.INT32],
-            out: pl.Out[pl.Tensor[[WAITER_COUNT, _PAYLOAD_WIDTH], pl.INT32]],
             payload: pl.InOut[pld.DistributedTensor[[1, _PAYLOAD_WIDTH], pl.INT32]],
             signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+            out: pl.Out[pl.Tensor[[WAITER_COUNT, _PAYLOAD_WIDTH], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
-        ) -> pl.Tensor[[WAITER_COUNT, _PAYLOAD_WIDTH], pl.INT32]:
+        ):
             # Manual mode is load-bearing: the only waiter -> consumer edge is
             # the explicit TaskId edge, while the later publisher must remain
             # independent so released physical cores can make forward progress.
@@ -114,7 +114,6 @@ def _build_deferred_completion_program(waiter_count: int):
                         value=epoch,
                         op=pld.NotifyOp.Set,
                     )
-            return out
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -130,9 +129,9 @@ def _build_deferred_completion_program(waiter_count: int):
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
                 self.chip_orch(
                     inputs[rank],
-                    outputs[rank],
                     payload,
                     signal,
+                    outputs[rank],
                     (rank + 1) % pld.world_size(),
                     device=rank,
                 )

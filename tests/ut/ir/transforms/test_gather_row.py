@@ -54,7 +54,9 @@ def _build_program(
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, src: pl.Tensor[[nsrc, head_dim], pl.BF16]) -> pl.Tensor[acc_shape, pl.BF16]:
+        def kernel(
+            self, src: pl.Tensor[[nsrc, head_dim], pl.BF16], out: pl.Out[pl.Tensor[acc_shape, pl.BF16]]
+        ) -> pl.Tensor[acc_shape, pl.BF16]:
             kv = pl.create_l1(acc_shape, pl.BF16, transpose=transpose)
             for r in pl.range(rows):
                 if transpose:
@@ -62,11 +64,13 @@ def _build_program(
                     kv = pl.gather_row(kv, src, [0, r], [r, 0], [1, head_dim], transpose=True)
                 else:
                     kv = pl.gather_row(kv, src, [r, 0], [r, 0], [1, head_dim])
-            return kv
+            return pl.assemble(out, kv, [0, 0])
 
         @pl.function
-        def main(self, src: pl.Tensor[[nsrc, head_dim], pl.BF16]) -> pl.Tensor[acc_shape, pl.BF16]:
-            r = self.kernel(src)
+        def main(
+            self, src: pl.Tensor[[nsrc, head_dim], pl.BF16], out: pl.Out[pl.Tensor[acc_shape, pl.BF16]]
+        ) -> pl.Tensor[acc_shape, pl.BF16]:
+            r = self.kernel(src, out)
             return r
 
     return Program
@@ -77,10 +81,7 @@ def _build_straightline(*, transpose: bool):
 
     Mirrors test_paged_gather's convert-only setup so ConvertTensorToTileOps runs
     standalone (no ConvertToSSA needed) and the literal offsets survive printing,
-    making the row-vs-column write distinction assertable. The caller uses the
-    ``r = self.kernel(...); return r`` form so the convert pass injects the
-    DPS ``Out`` argument at the call site (a bare ``return self.kernel(...)`` is
-    not rewritten, leaving an inconsistent call the roundtrip check would reject).
+    making the row-vs-column write distinction assertable.
     """
     acc_shape = [128, 16] if transpose else [16, 128]
     # Branch in Python (not in the traced kernel source — an in-body `if` would
@@ -93,15 +94,20 @@ def _build_straightline(*, transpose: bool):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[acc_shape, pl.BF16]:
+        def kernel(
+            self, src: pl.Tensor[[256, 128], pl.BF16], out: pl.Out[pl.Tensor[acc_shape, pl.BF16]]
+        ) -> pl.Tensor[acc_shape, pl.BF16]:
             kv0 = pl.create_l1(acc_shape, pl.BF16, transpose=transpose)
             kv1 = pl.gather_row(kv0, src, dst0, [0, 0], [1, 128], transpose=transpose)
             kv2 = pl.gather_row(kv1, src, dst1, [1, 0], [1, 128], transpose=transpose)
-            return kv2
+            stored = pl.assemble(out, kv2, [0, 0])
+            return stored
 
         @pl.function
-        def main(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[acc_shape, pl.BF16]:
-            r = self.kernel(src)
+        def main(
+            self, src: pl.Tensor[[256, 128], pl.BF16], out: pl.Out[pl.Tensor[acc_shape, pl.BF16]]
+        ) -> pl.Tensor[acc_shape, pl.BF16]:
+            r = self.kernel(src, out)
             return r
 
     return Program
@@ -168,15 +174,14 @@ def test_tile_gather_row_dsl_interface_roundtrips():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat]:
+        def kernel(self, src: pl.Tensor[[256, 128], pl.BF16]):
             kv0 = pl.tile.create([16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat)
             kv1 = pl.tile.gather_row(kv0, src, [0, 0], [0, 0], [1, 128])
-            kv2 = pl.tile.gather_row(kv1, src, [1, 0], [1, 0], [1, 128], transpose=False)
-            return kv2
+            _kv2 = pl.tile.gather_row(kv1, src, [1, 0], [1, 0], [1, 128], transpose=False)
 
         @pl.function
-        def main(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat]:
-            return self.kernel(src)
+        def main(self, src: pl.Tensor[[256, 128], pl.BF16]):
+            self.kernel(src)
 
     text = ir.python_print(Program, format=False)
     assert "pl.tile.gather_row(" in text
@@ -221,15 +226,20 @@ def test_gather_row_forwards_valid_shape_to_tile_op():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
+        def kernel(
+            self, src: pl.Tensor[[256, 128], pl.BF16], out: pl.Out[pl.Tensor[[16, 128], pl.BF16]]
+        ) -> pl.Tensor[[16, 128], pl.BF16]:
             kv0 = pl.create_l1([16, 128], pl.BF16)
             # Window is 4 rows; only 3 of them are actually transferred.
             kv1 = pl.gather_row(kv0, src, [0, 0], [0, 0], [4, 128], valid_shape=[3, 128])
-            return kv1
+            stored = pl.assemble(out, kv1, [0, 0])
+            return stored
 
         @pl.function
-        def main(self, src: pl.Tensor[[256, 128], pl.BF16]) -> pl.Tensor[[16, 128], pl.BF16]:
-            r = self.kernel(src)
+        def main(
+            self, src: pl.Tensor[[256, 128], pl.BF16], destination: pl.Out[pl.Tensor[[16, 128], pl.BF16]]
+        ) -> pl.Tensor[[16, 128], pl.BF16]:
+            r = self.kernel(src, destination)
             return r
 
     text = _print_after_convert(Program)
@@ -251,19 +261,14 @@ def test_gather_row_valid_shape_roundtrips():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self, src: pl.Tensor[[256, 128], pl.BF16], n: pl.Tensor[[1], pl.INT32]
-        ) -> pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat]:
+        def kernel(self, src: pl.Tensor[[256, 128], pl.BF16], n: pl.Tensor[[1], pl.INT32]):
             rows = pl.cast(pl.read(n, [0]), pl.INDEX)
             kv0 = pl.tile.create([16, 128], dtype=pl.BF16, target_memory=pl.Mem.Mat)
-            kv1 = pl.tile.gather_row(kv0, src, [0, 0], [0, 0], [16, 128], valid_shape=[rows, 128])
-            return kv1
+            _kv1 = pl.tile.gather_row(kv0, src, [0, 0], [0, 0], [16, 128], valid_shape=[rows, 128])
 
         @pl.function
-        def main(
-            self, src: pl.Tensor[[256, 128], pl.BF16], n: pl.Tensor[[1], pl.INT32]
-        ) -> pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat]:
-            return self.kernel(src, n)
+        def main(self, src: pl.Tensor[[256, 128], pl.BF16], n: pl.Tensor[[1], pl.INT32]):
+            self.kernel(src, n)
 
     text = ir.python_print(Program, format=False)
     assert "pl.tile.gather_row(" in text

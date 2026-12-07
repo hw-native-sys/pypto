@@ -32,8 +32,8 @@ class TestTensorSubscript:
             A: pl.Tensor[[64, 128], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Scalar[pl.FP32]:
-            return A[i, j]
+        ):
+            _result = A[i, j]
 
         assert isinstance(read_elem, ir.Function)
         printed = read_elem.as_python()
@@ -45,8 +45,8 @@ class TestTensorSubscript:
         @pl.function
         def slice_tensor(
             A: pl.Tensor[[64, 128], pl.FP32],
-        ) -> pl.Tensor[[16, 128], pl.FP32]:
-            return A[0:16, :]
+        ):
+            _result = A[0:16, :]
 
         assert isinstance(slice_tensor, ir.Function)
         printed = slice_tensor.as_python()
@@ -58,8 +58,8 @@ class TestTensorSubscript:
         @pl.function
         def slice_both(
             A: pl.Tensor[[64, 128], pl.FP32],
-        ) -> pl.Tensor[[16, 32], pl.FP32]:
-            return A[0:16, 0:32]
+        ):
+            _result = A[0:16, 0:32]
 
         assert isinstance(slice_both, ir.Function)
         printed = slice_both.as_python()
@@ -71,8 +71,8 @@ class TestTensorSubscript:
         @pl.function
         def slice_open_end(
             A: pl.Tensor[[64, 128], pl.FP32],
-        ) -> pl.Tensor[[32, 128], pl.FP32]:
-            return A[32:, :]
+        ):
+            _result = A[32:, :]
 
         assert isinstance(slice_open_end, ir.Function)
         printed = slice_open_end.as_python()
@@ -84,8 +84,8 @@ class TestTensorSubscript:
         @pl.function
         def mixed_sub(
             A: pl.Tensor[[64, 128], pl.FP32],
-        ) -> pl.Tensor[[16], pl.FP32]:
-            return A[0:16, 0]
+        ):
+            _result = A[0:16, 0]
 
         assert isinstance(mixed_sub, ir.Function)
         printed = mixed_sub.as_python()
@@ -99,8 +99,8 @@ class TestTensorSubscript:
             A: pl.Tensor[[64, 128], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Scalar[pl.FP32]:
-            return A[i, j]
+        ):
+            _result = A[i, j]
 
         assert isinstance(read_var, ir.Function)
         printed = read_var.as_python()
@@ -123,8 +123,8 @@ class TestTensorSubscript:
             @pl.function
             def too_many(
                 A: pl.Tensor[[64, 128], pl.FP32],
-            ) -> pl.Tensor[[64, 128], pl.FP32]:
-                return A[0, 0, 0]
+            ):
+                _result = A[0, 0, 0]
 
     def test_tensor_partial_index_rank_reduces(self):
         """A[i] on a 2D tensor -> a 1D view (dim 0 dropped)."""
@@ -133,8 +133,8 @@ class TestTensorSubscript:
         def partial(
             A: pl.Tensor[[64, 128], pl.FP32],
             i: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[128], pl.FP32]:
-            return A[i]
+        ):
+            _result = A[i]
 
         printed = partial.as_python()
         assert "tensor.slice" in printed
@@ -148,8 +148,8 @@ class TestTensorSubscript:
             C: pl.Tensor[[64, 64, 64, 64], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 64], pl.FP32]:
-            return C[i][j]
+        ):
+            _result = C[i][j]
 
         printed = chained.as_python()
         # Chained indexing lowers to nested slices (C[i] is a 3D view, then [j]).
@@ -163,8 +163,8 @@ class TestTensorSubscript:
             C: pl.Tensor[[64, 64, 64, 64], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 64], pl.FP32]:
-            return C[i, j]
+        ):
+            _result = C[i, j]
 
         printed = two_index.as_python()
         assert printed.count("tensor.slice") == 1
@@ -178,8 +178,8 @@ class TestTensorSubscript:
             C: pl.Tensor[[64, 64, 64, 64], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[8, 64, 64], pl.FP32]:
-            return C[i : i + 8, j]
+        ):
+            _result = C[i : i + 8, j]
 
         printed = mixed.as_python()
         assert "tensor.slice" in printed
@@ -194,7 +194,7 @@ class TestTileSubscript:
 
         @pl.function
         def slice_tile(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
             sliced: pl.Tile[[16, 128], pl.FP32] = t[0:16, :]
@@ -209,7 +209,7 @@ class TestTileSubscript:
 
         @pl.function
         def slice_tile_dynamic(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             valid_cols: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
@@ -238,7 +238,7 @@ class TestTileSubscript:
 
         @pl.function
         def slice_tile_full(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             valid_cols: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128], valid_shape=[64, valid_cols])
@@ -264,7 +264,7 @@ class TestTileSubscript:
 
         @pl.function
         def slice_tile_capped(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             valid_cols: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128], valid_shape=[64, valid_cols])
@@ -293,7 +293,7 @@ class TestTileSubscript:
 
         @pl.function
         def slice_tile_clamped(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
             sliced: pl.Tile[[64, 128], pl.FP32] = t[:, :256]
@@ -317,7 +317,7 @@ class TestTileSubscript:
 
         @pl.function
         def read_tile_elem(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
             _elem: pl.Scalar[pl.FP32] = t[0, 0]
@@ -332,7 +332,7 @@ class TestTileSubscript:
 
         @pl.function
         def read_var(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
@@ -350,7 +350,7 @@ class TestTileSubscript:
 
             @pl.function
             def too_many(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
                 bad: pl.Tile[[1, 128], pl.FP32] = t[0, 0, 0]
@@ -362,7 +362,7 @@ class TestTileSubscript:
 
             @pl.function
             def partial(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
                 i: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
@@ -378,7 +378,7 @@ class TestTileSubscript:
 
             @pl.function
             def bad_step(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
                 sliced: pl.Tile[[8, 128], pl.FP32] = t[0:16:2, :]
@@ -390,7 +390,7 @@ class TestTileSubscript:
 
             @pl.function
             def bad_dynamic_lower(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
                 start: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
@@ -403,7 +403,7 @@ class TestTileSubscript:
 
             @pl.function
             def bad_empty_static_slice(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
                 sliced: pl.Tile[[64, 128], pl.FP32] = t[:, 10:5]
@@ -419,13 +419,14 @@ class TestTupleSubscript:
         @pl.function
         def tuple_access(
             x: pl.Tensor[[64], pl.FP32],
+            destination: pl.Out[pl.Tensor[[1], pl.FP32]],
         ) -> pl.Tensor[[1], pl.FP32]:
             init: pl.Tensor[[1], pl.FP32] = pl.create_tensor([1], dtype=pl.FP32)
             for i, (acc,) in pl.range(64, init_values=(init,)):
                 elem: pl.Tensor[[1], pl.FP32] = pl.slice(x, [1], [i])
                 new_acc: pl.Tensor[[1], pl.FP32] = pl.add(acc, elem)
                 acc_out: pl.Tensor[[1], pl.FP32] = pl.yield_(new_acc)
-            return acc_out
+            return pl.assemble(destination, acc_out, [0])
 
         # The `for i, (acc,)` unpacking still yields one loop var plus one carry,
         # and the slice offset is the loop var itself.
@@ -461,9 +462,8 @@ class TestTensorSubscriptWrite:
             src: pl.Tensor[[16, 32], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             out[i : i + 16, j : j + 32] = src
-            return out
 
         assert isinstance(write_slice, ir.Function)
         printed = write_slice.as_python()
@@ -476,9 +476,10 @@ class TestTensorSubscriptWrite:
         def write_const(
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[16, 32], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             out[0:16, 0:32] = src
-            return out
+            return pl.assemble(destination, out, [0, 0])
 
         assert isinstance(write_const, ir.Function)
         assert isinstance(write_const.body, ir.SeqStmts)
@@ -499,9 +500,10 @@ class TestTensorSubscriptWrite:
         def write_open(
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[16, 32], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             out[:16, :32] = src
-            return out
+            return pl.assemble(destination, out, [0, 0])
 
         assert isinstance(write_open.body, ir.SeqStmts)
         assemble_stmt = write_open.body.stmts[0]
@@ -533,9 +535,8 @@ class TestTensorSubscriptWrite:
             def too_many(
                 out: pl.Tensor[[64, 128], pl.FP32],
                 src: pl.Tensor[[1, 128], pl.FP32],
-            ) -> pl.Tensor[[64, 128], pl.FP32]:
+            ):
                 out[0, 0, 0] = src
-                return out
 
     def test_tensor_subscript_write_partial(self):
         """A[0:16] = src on a 2D tensor writes rows 0..16 (trailing axis implicit ':')."""
@@ -544,9 +545,8 @@ class TestTensorSubscriptWrite:
         def partial_write(
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[16, 128], pl.FP32],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             out[0:16] = src
-            return out
 
         printed = partial_write.as_python()
         assert "tensor.assemble" in printed
@@ -560,9 +560,8 @@ class TestTensorSubscriptWrite:
             rhs: pl.Tensor[[64, 64], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 64, 64, 64], pl.FP32]:
+        ):
             C[i, j] = rhs
-            return C
 
         printed = reduce_write.as_python()
         assert "tensor.assemble" in printed
@@ -579,9 +578,8 @@ class TestTensorSubscriptWrite:
                 rhs: pl.Tensor[[64, 64, 64], pl.FP32],
                 i: pl.Scalar[pl.INDEX],
                 j: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64, 64, 64, 64], pl.FP32]:
+            ):
                 C[i, j] = rhs
-                return C
 
     def test_tensor_subscript_write_element_form_unsupported(self):
         """A[i, j] = scalar must be rejected for now (no element-write op wiring)."""
@@ -594,9 +592,10 @@ class TestTensorSubscriptWrite:
                 v: pl.Scalar[pl.FP32],
                 i: pl.Scalar[pl.INDEX],
                 j: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 out[i, j] = v
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
     def test_tensor_subscript_write_strict_ssa_rejected(self):
         """Subscript-write must be rejected under strict_ssa=True."""
@@ -619,10 +618,11 @@ class TestTensorSubscriptWrite:
             @pl.function
             def bad_shape(
                 out: pl.Tensor[[64, 128], pl.FP32],
-                src: pl.Tensor[[8, 32], pl.FP32],  # axis 0 should be 16
+                src: pl.Tensor[[8, 32], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],  # axis 0 should be 16
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 out[0:16, 0:32] = src
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
     def test_tensor_subscript_write_full_axis_shape_mismatch(self):
         """`out[:, :] = src` requires src to fill the target shape exactly."""
@@ -632,10 +632,11 @@ class TestTensorSubscriptWrite:
             @pl.function
             def bad_full(
                 out: pl.Tensor[[64, 128], pl.FP32],
-                src: pl.Tensor[[64, 32], pl.FP32],  # axis 1 should be 128
+                src: pl.Tensor[[64, 32], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],  # axis 1 should be 128
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 out[:, :] = src
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
     def test_tensor_subscript_write_rank_mismatch(self):
         """A 1D source on a 2D target must be rejected with a rank-mismatch error."""
@@ -646,9 +647,10 @@ class TestTensorSubscriptWrite:
             def bad_rank_src(
                 out: pl.Tensor[[64, 128], pl.FP32],
                 src: pl.Tensor[[32], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 out[0:1, 0:32] = src
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
     def test_tensor_subscript_write_symbolic_extent_simplifies_match(self):
         """``out[i:i+16, j:j+32] = src`` simplifies (i+16)-i=16 etc. and matches src."""
@@ -659,9 +661,8 @@ class TestTensorSubscriptWrite:
             src: pl.Tensor[[16, 32], pl.FP32],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             out[i : i + 16, j : j + 32] = src
-            return out
 
         assert isinstance(symbolic_match, ir.Function)
         assert "tensor.assemble" in symbolic_match.as_python()
@@ -676,9 +677,10 @@ class TestTensorSubscriptWrite:
                 out: pl.Tensor[[64, 128], pl.FP32],
                 src: pl.Tensor[[16, 32], pl.FP32],  # axis 0 should be 8
                 i: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 out[i : i + 8, 0:32] = src
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
     def test_tensor_subscript_write_unfoldable_extent_skipped(self):
         """Genuinely-symbolic extents (``out[:, :k] = src`` with runtime k) are trusted."""
@@ -688,11 +690,10 @@ class TestTensorSubscriptWrite:
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[64, 128], pl.FP32],
             k: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             # Upper bound `k` cannot be statically reduced — the parser cannot
             # prove a mismatch, so it accepts the write.
             out[:, :k] = src
-            return out
 
         assert isinstance(truly_symbolic, ir.Function)
         assert "tensor.assemble" in truly_symbolic.as_python()
@@ -705,10 +706,9 @@ class TestTensorSubscriptWrite:
         def narrow_write(
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[16, 8], pl.FP32],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             narrowed = pl.set_validshape(src, 16, 4)
             out[0:16, 0:4] = narrowed
-            return out
 
         assert isinstance(narrow_write, ir.Function)
         printed = narrow_write.as_python()
@@ -737,10 +737,9 @@ class TestTensorSubscriptWrite:
             out: pl.Tensor[[64, 128], pl.FP32],
             src: pl.Tensor[[16, 8], pl.FP32],
             valid_cols: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64, 128], pl.FP32]:
+        ):
             narrowed = pl.set_validshape(src, 16, valid_cols)
             out[0:16, 0:4] = narrowed
-            return out
 
         assert isinstance(dynamic_valid, ir.Function)
         assert "tensor.assemble" in dynamic_valid.as_python()
@@ -755,11 +754,10 @@ class TestTensorSubscriptWrite:
             C: pl.Tensor[[32, 8, 8], pl.FP32],
             src: pl.Tensor[[16, 16], pl.FP32],
             i: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[32, 8, 8], pl.FP32]:
+        ):
             # static=[16,16] (ISA-padded), valid=[8,8] matches the [8, 8] window
             narrowed = pl.set_validshape(src, 8, 8)
             C[i, :, :] = narrowed
-            return C
 
         printed = rank_reduce_narrow.as_python()
         # The lift must preserve src's padded [16, 16] and carry [8, 8] forward.
@@ -776,7 +774,7 @@ class TestTileSubscriptWrite:
 
         @pl.function
         def write_tile(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             src: pl.Tile[[16, 32], pl.FP32],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
@@ -806,7 +804,7 @@ class TestTileSubscriptWrite:
 
             @pl.function
             def write_row(
-                x: pl.Tensor[[64, 128], pl.FP32],
+                x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
                 i: pl.Scalar[pl.INDEX],
                 j: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
@@ -826,7 +824,7 @@ class TestTileSubscriptWrite:
 
         @pl.function
         def narrow_tile_write(
-            x: pl.Tensor[[64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 128], pl.FP32]],
             src: pl.Tile[[16, 8], pl.FP32],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             t: pl.Tile[[64, 128], pl.FP32] = pl.load(x, [0, 0], [64, 128])
@@ -844,7 +842,7 @@ class TestTileSubscriptWrite:
 
         @pl.function
         def lift_1d(
-            x: pl.Tensor[[64, 16], pl.FP32],
+            x: pl.InOut[pl.Tensor[[64, 16], pl.FP32]],
             row: pl.Tile[[16], pl.FP32],
             i: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[64, 16], pl.FP32]:
@@ -865,7 +863,7 @@ class TestTileSubscriptWrite:
 
         @pl.function
         def lift_with_lead(
-            x: pl.Tensor[[8, 64, 128], pl.FP32],
+            x: pl.InOut[pl.Tensor[[8, 64, 128], pl.FP32]],
             i: pl.Scalar[pl.INDEX],
             j: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[8, 64, 128], pl.FP32]:
@@ -893,7 +891,7 @@ class TestTileSubscriptWrite:
 
         @pl.function
         def narrow_tile_lift(
-            x: pl.Tensor[[32, 16, 16], pl.FP32],
+            x: pl.InOut[pl.Tensor[[32, 16, 16], pl.FP32]],
             src: pl.Tile[[16, 16], pl.FP32],
             i: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[32, 16, 16], pl.FP32]:

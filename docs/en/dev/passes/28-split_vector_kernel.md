@@ -87,7 +87,7 @@ and rejects an unrecognized conflicting gate before native compilation.
 
 `ProcessNoSplitDualAivFunction` only fires when `RequiresNoSplitDualAivSync(func)`
 is true — the backend is Ascend910 (or any backend whose
-`BackendHandler::RequiresNoSplitDualAivDispatch()` returns true), the function is
+`AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch` returns true), the function is
 AIV, and `attrs["dual_aiv_dispatch"]` is true.
 
 ```text

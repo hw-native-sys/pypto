@@ -41,15 +41,15 @@ def _program(size):
     @pl.jit
     def chip(
         inp: pl.Tensor[[1, size], pl.BF16],
-        out: pl.Out[pl.Tensor[[2, size], pl.BF16]],
         data: pl.InOut[pld.DistributedTensor[[1, size], pl.BF16]],
         target: pl.InOut[pld.DistributedTensor[[2, size], pl.BF16]],
         signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pl.Tensor[[2, size], pl.BF16]:
+        out: pl.Out[pl.Tensor[[2, size], pl.BF16]],
+    ) -> None:
         data = stage_in(inp, data)
         target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
         target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
-        return stage_out(target, out)
+        stage_out(target, out)
 
     @pl.jit.host
     def host(
@@ -63,7 +63,7 @@ def _program(size):
             data = pld.window(input_buf, [1, size], dtype=pl.BF16)
             target = pld.window(target_buf, [2, size], dtype=pl.BF16)
             signal = pld.window(signal_buf, [2, 1], dtype=pl.INT32)
-            chip(inputs[r], outputs[r], data, target, signal, device=r)
+            chip(inputs[r], data, target, signal, outputs[r], device=r)
         return outputs
 
     return host

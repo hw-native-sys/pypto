@@ -1778,7 +1778,7 @@ def test_put_atomic_add_bf16_on_ascend910():
     """A bf16 remote atomic-add is legal on A2/A3 (pto-isa set_atomic_bf16).
 
     TPUT lands its chunks through the same store pipe as ``tile.store``, so the
-    bf16 gate is the shared ``BackendHandler::SupportsBf16AtomicAdd``. The
+    bf16 gate is the shared ``Backend::CheckOpSupport``. The
     Ascend950 rejection lives in the ``AtomicAddDtypeValid`` verifier — see
     ``tests/ut/ir/verifier/test_atomic_add_dtype.py``; here the 910 fixture
     backend must let the put through and emit the combine attr.
@@ -1989,9 +1989,9 @@ def test_mixed_cube_vector_kernel_emits_no_module_level_offset_helper():
             self,
             a: pl.Tensor[[16, 256], pl.BF16],
             w: pl.Tensor[[256, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             acc = pl.matmul(a, w, b_trans=True, out_dtype=pl.FP32)
@@ -2068,9 +2068,9 @@ def test_split_aiv_region_keeps_notify_off_the_cube_lane():
             self,
             a: pl.Tensor[[16, 64], pl.BF16],
             w: pl.Tensor[[64, 256], pl.BF16],
-            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             win: pld.DistributedTensor[[16, 256], pl.FP32],
             sig: pld.DistributedTensor[[4, 4], pl.INT32],
+            out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             with pl.at(level=pl.Level.CORE_GROUP):
@@ -2454,11 +2454,17 @@ def _scatter_get_program(dtype=pl.FP32):
 
 def test_urma_scatter_get_reuses_session_and_destination():
     mlir = _generate_mlir_a5(_scatter_get_program())
-    assert mlir.count("func.call @pypto_urma_make_session") == 1
+    assert mlir.count("pto.comm.build_urma_session") == 1
     calls = re.findall(r"func.call @pypto_urma_scatter_get_f32\(([^)]+)\)", mlir)
     assert len(calls) == 2
     first, second = (args.split(", ") for args in calls)
-    assert first[:-1] == second[:-1]
+    (session,) = re.findall(r"(%\w+), %\w+ = pto.comm.build_urma_session", mlir)
+    for ref in (first[2], second[2]):
+        assert (
+            f"{ref} = builtin.unrealized_conversion_cast {session} : !pto.async_session<urma> "
+            'to !emitc.opaque<"pto::comm::AsyncSession&">' in mlir
+        )
+    assert first[:2] == second[:2] and first[3:-1] == second[3:-1]
     assert first[-1] != second[-1]
     assert "scf.if" in mlir and "scf.for" in mlir
     assert f"{first[5]} = pto.addptr" in mlir
@@ -2566,10 +2572,9 @@ def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
             return result
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]):
             with pl.manual_scope():
                 result, _tid = pl.submit(self.fetch, src)
-            return result
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)

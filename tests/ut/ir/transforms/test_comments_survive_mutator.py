@@ -46,11 +46,10 @@ class TestCommentsSurviveMutator:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # loop annotation
                 for i in pl.range(4):  # trailing
                     x = x + 1.0
-                return x
 
         before = _collect_leading(list(P.functions.values())[0].body)
         assert ["loop annotation", "trailing"] in before
@@ -69,12 +68,11 @@ class TestCommentsSurviveMutator:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # first assign
                 y = x + 1.0
                 # second assign
-                z = y + 2.0
-                return z
+                _z = y + 2.0
 
         P2 = passes.convert_to_ssa()(P)
         after = _collect_leading(list(P2.functions.values())[0].body)

@@ -9,8 +9,12 @@
 
 """Contracts for architecture extensions and the shared Ascend kernel ABI."""
 
+import pickle
+from typing import cast
+
 import pytest
 from pypto import DataType, ir
+from pypto.backend import driver
 from pypto.pypto_core import backend, passes
 
 
@@ -185,6 +189,113 @@ def test_split_fifo_preserves_invalid_kwarg_error(bad_split):
     assert not backend.analyze_ascend_kernel_abi(
         func, _target(backend.BackendType.Ascend950)
     ).needs_runtime_split_fifo_bridge
+
+
+def test_backend_type_serialization():
+    canonical = backend.BackendType.Ascend910
+    assert canonical.name == "Ascend910"
+    assert canonical.value == 0
+    assert backend.BackendType.Ascend950.value == 1
+    assert pickle.loads(pickle.dumps(canonical)) is canonical
+
+
+@pytest.mark.parametrize("is_910", [True, False])
+def test_ascend_extension_values(is_910):
+    arch = backend.BackendType.Ascend910 if is_910 else backend.BackendType.Ascend950
+    target_backend = backend.get_backend_instance(arch)
+    target = backend.get_ascend_target_spec(target_backend)
+    cross_core = backend.get_ascend_cross_core_spec(target_backend)
+    l0 = backend.get_ascend_l0_spec(target_backend)
+    urma = backend.get_ascend_urma_spec(target_backend)
+    assert target is not None and cross_core is not None and l0 is not None
+    # The scatter adapter is supported on 950, which registers the URMA extension.
+    if is_910:
+        assert urma is None
+    else:
+        assert isinstance(urma, backend.AscendUrmaSpec)
+        assert urma.scatter_scratch_bytes > 0
+    assert target.pto_target_arch == target_backend.get_target_name() == ("a2a3" if is_910 else "a5")
+    assert (
+        target.default_sim_platform
+        == target_backend.get_default_sim_platform()
+        == ("a2a3sim" if is_910 else "a5sim")
+    )
+    assert target.launch_spec_core_count_method == "set_block_num"
+    assert target.extra_ptoas_flags == ["--pto-arch", "a3" if is_910 else "a5"]
+    assert target.honors_high_precision_algorithm != is_910
+    assert target.requires_level3_tmp_scratch == is_910
+    assert target.supports_packed_fp4_incore != is_910
+    assert target.l2_cache_line_bytes == 512
+    assert (
+        target.recommended_innermost_dim_bytes
+        == target.gm_access_granularity_bytes
+        == (512 if is_910 else 128)
+    )
+    assert cross_core.requires_gm_pipe_buffer == is_910
+    assert cross_core.supports_local_pipe_depth == is_910
+    assert cross_core.supports_c2v_fixpipe_epilogue != is_910
+    assert cross_core.get_c2v_consumer_ring_slot_count(slot_num=4, local_slot_num=2) == (2 if is_910 else 4)
+    assert cross_core.requires_split_load_tpop_workaround == is_910
+    assert cross_core.requires_vto_c_fractal_adapt != is_910
+    assert cross_core.splits_cube_to_vector_transport_in_hardware != is_910
+    assert l0.acc_to_nz_gm_store_max_cols == (4095 if is_910 else 0)
+    assert l0.requires_low_precision_mat_scratch == is_910
+    assert backend.get_backend_instance(arch) is target_backend
+    assert not backend.is_backend_configured()
+    backend.set_backend_type(arch)
+    assert backend.get_backend() is target_backend
+    assert backend.get_ascend_target_spec() is target
+    assert backend.get_ascend_cross_core_spec() is cross_core
+    assert backend.get_ascend_l0_spec() is l0
+    assert backend.get_ascend_urma_spec() is urma
+
+
+def test_unconfigured_pipeline_inspection_preserves_backend_state():
+    with pytest.raises(ValueError, match="Backend type not configured"):
+        backend.get_backend()
+    fallback = ir.PassManager.get_strategy()
+    explicit = ir.PassManager.get_strategy(backend=backend.Backend910.instance())
+    assert fallback.pass_names == explicit.pass_names
+    assert not backend.is_backend_configured()
+
+
+@pytest.mark.parametrize("configured", [None, backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+@pytest.mark.parametrize("arch", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+def test_capacity_queries_use_owning_soc(configured, arch):
+    if configured is not None:
+        backend.set_backend_type(configured)
+    target_backend = backend.get_backend_instance(arch)
+    capacities = {}
+    for die in target_backend.soc.die_counts:
+        for cluster in die.cluster_counts:
+            for core in cluster.core_counts:
+                for mem in core.mems:
+                    capacities.setdefault(mem.mem_type, mem.mem_size)
+    for space in ir.MemorySpace.__members__.values():
+        assert target_backend.get_mem_size(space) == capacities.get(space, 0)
+    assert target_backend.get_mem_size(ir.MemorySpace.LeftScale) == (
+        4096 if arch == backend.BackendType.Ascend950 else 0
+    )
+    assert target_backend.get_mem_size(ir.MemorySpace.ScalarLocal) == 0
+    assert backend.is_backend_configured() == (configured is not None)
+    if configured is not None:
+        assert backend.get_backend_type() == configured
+
+
+def test_compile_driver_registration(monkeypatch):
+    class OtherBackend:
+        def get_arch_family(self):
+            return "other"
+
+    other = cast(backend.Backend, OtherBackend())
+    monkeypatch.setattr(driver, "_drivers", {})
+    with pytest.raises(ValueError, match="No compile driver registered.*other"):
+        driver.get_compile_driver(other)
+    ascend = driver.get_compile_driver(backend.Backend910.instance())
+    assert isinstance(ascend, driver.AscendPtoCompileDriver)
+    assert driver.get_compile_driver(backend.Backend950.instance()) is ascend
+    driver.register_compile_driver("other", ascend)
+    assert driver.get_compile_driver(other) is ascend
 
 
 if __name__ == "__main__":

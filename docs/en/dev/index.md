@@ -14,7 +14,7 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [Passes](passes/index.md) | The pass framework and every pass in the default pipeline, numbered in execution order |
 | [Language](language/index.md) | The Python DSL syntax specification and external C++ kernel integration |
 | [Code Generation](codegen/index.md) | Lowering IR to PTO-ISA dialect MLIR and to orchestration C++ |
-| [Backend](backend/index.md) | Per-architecture dispatch through `BackendHandler` |
+| [Backend](backend/index.md) | Backend extensions, lowering pipelines and compile drivers |
 | [Debug](debug/index.md) | Lowering IR to an executable PyTorch script for numerical validation |
 
 ## Top-level topics

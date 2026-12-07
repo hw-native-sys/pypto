@@ -285,6 +285,53 @@ class CompareGather:
 
 
 @pytest.mark.parametrize("planner", _PLANNERS)
+@pytest.mark.parametrize(("rotating", "rows"), [("workspace", 8), ("source", 8), ("source", 32)])
+def test_compare_gather_rotating_operand(tmp_path, planner, rotating, rows):
+    # With 32 rows even the count result occupies a full 128 bytes. A rotating
+    # source can therefore fail the addressed overlap proof independently of alignment.
+    scratch_bytes = rows * 1024
+    source_type = (
+        f': pl.Tile[[{rows}, 128], pl.FP32, pl.MemRef("src", slots=2)[i % 2], pl.Mem.Vec]'
+        if rotating == "source"
+        else ""
+    )
+    scratch_type = (
+        f': pl.Tile[[1, {scratch_bytes}], pl.UINT8, pl.MemRef("scratch", slots=2)[i % 2], pl.Mem.Vec]'
+        if rotating == "workspace"
+        else ""
+    )
+    program = pl.parse_program(f"""
+@pl.program
+class RotatingGather:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[{3 * rows}, 128], pl.FP32],
+               out: pl.Out[pl.Tensor[[{3 * rows}, 128], pl.INT32]],
+               counts_out: pl.Out[pl.Tensor[[3, {rows}], pl.INT32]]):
+        for i in pl.range(3):
+            source{source_type} = pl.load(a, [i * {rows}, 0], [{rows}, 128])
+            scratch{scratch_type} = pl.create_tile([1, {scratch_bytes}], dtype=pl.UINT8)
+            indices, counts = pl.tile.gather_compare(source, pl.const(1.0, pl.FP32), scratch,
+                                                     cmp_mode="gt", out_cols=128)
+            pl.store(indices, [i * {rows}, 0], out)
+            pl.store(counts, [i, 0], counts_out)
+""")
+    lowered = _lower(program, planner)
+    # PTOAS plans addressless sources and materializes private scratch.
+    expected = (
+        ir.FunctionIRStage.Buffer if planner == passes.MemoryPlanner.PTOAS else ir.FunctionIRStage.Functional
+    )
+    assert _kernel(lowered).ir_stage == expected
+    if planner == passes.MemoryPlanner.PTOAS:
+        assert "pto.tgather" in _native(lowered, tmp_path, planner)
+    else:
+        generator = codegen.PTOCodegen()
+        tile = _lower(program, planner, enabled=False)
+        assert generator.generate(lowered, emit_tile_addr=True, emit_source_loc=False) == generator.generate(
+            tile, emit_tile_addr=True, emit_source_loc=False
+        )
+
+
+@pytest.mark.parametrize("planner", _PLANNERS)
 @pytest.mark.parametrize("dtype,mode", [("FP32", "gt"), ("FP16", "eq"), ("INT32", "eq")])
 def test_compare_gather_default_two_results_and_complete_workspace(tmp_path, planner, dtype, mode):
     program = _lower(_compare_program(dtype, mode, scratch_bytes=8192), planner)

@@ -107,11 +107,11 @@ def _build_reduce_scatter_chunked_program(n_ranks: int, size: int):
     @pl.jit.incore
     def reduce_step(
         inp: pl.Tensor[[1, nr * sz], pl.FP32],
-        out: pl.Out[pl.Tensor[[2, sz], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, sz], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[2, sz], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[2, sz], pl.FP32]:
+    ) -> None:
         # Stage-in: this rank writes chunk j of its input to window row j.
         # Staged in VEC-sized pieces because a row whose byte width is not
         # 32-byte aligned (SIZE = 4097) cannot be allocated as one tile.
@@ -142,17 +142,16 @@ def _build_reduce_scatter_chunked_program(n_ranks: int, size: int):
         for c in pl.range(0, sz, CHUNK):
             second = pl.load(data, [my_rank, c], [1, CHUNK], [1, pl.min(CHUNK, sz - c)])
             pl.store(second, [1, c], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[1, nr * sz], pl.FP32],
-        out: pl.Out[pl.Tensor[[2, sz], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, sz], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[2, sz], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[2, sz], pl.FP32]:
-        return reduce_step(inp, out, data, signal, my_rank)
+    ) -> None:
+        reduce_step(inp, data, signal, out, my_rank)
 
     @pl.jit.host
     def host_orch(
@@ -165,7 +164,7 @@ def _build_reduce_scatter_chunked_program(n_ranks: int, size: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, sz], dtype=pl.FP32)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, r, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], r, device=r)
         return outputs
 
     return host_orch
@@ -202,11 +201,11 @@ def _build_reduce_scatter_fp16_program(n_ranks: int, size: int):
     @pl.jit.incore
     def reduce_step(
         inp: pl.Tensor[[1, nr * sz], pl.FP16],
-        out: pl.Out[pl.Tensor[[1, sz], pl.FP16]],
         data: pl.InOut[pld.DistributedTensor[[nr, sz], pl.FP16]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, sz], pl.FP16]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, sz], pl.FP16]:
+    ) -> None:
         for j in pl.range(nr):
             for c in pl.range(0, sz, chunk):
                 staged = pl.load(inp, [0, j * sz + c], [1, chunk], [1, pl.min(chunk, sz - c)])
@@ -216,17 +215,16 @@ def _build_reduce_scatter_fp16_program(n_ranks: int, size: int):
         for c in pl.range(0, sz, chunk):
             first = pl.load(data, [my_rank, c], [1, chunk], [1, pl.min(chunk, sz - c)])
             pl.store(first, [0, c], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[1, nr * sz], pl.FP16],
-        out: pl.Out[pl.Tensor[[1, sz], pl.FP16]],
         data: pl.InOut[pld.DistributedTensor[[nr, sz], pl.FP16]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[1, sz], pl.FP16]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, sz], pl.FP16]:
-        return reduce_step(inp, out, data, signal, my_rank)
+    ) -> None:
+        reduce_step(inp, data, signal, out, my_rank)
 
     @pl.jit.host
     def host_orch(
@@ -239,7 +237,7 @@ def _build_reduce_scatter_fp16_program(n_ranks: int, size: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, sz], dtype=pl.FP16)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, r, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], r, device=r)
         return outputs
 
     return host_orch

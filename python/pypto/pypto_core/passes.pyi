@@ -13,7 +13,7 @@ from enum import Enum
 from types import TracebackType
 from typing import Any, overload
 
-from pypto.pypto_core.backend import Backend, BackendHandler
+from pypto.pypto_core.backend import Backend
 from pypto.pypto_core.ir import Function, HardwareLoopProfile, HardwareLoopQualification, Program, Span, Stmt
 
 class IRProperty(Enum):
@@ -391,11 +391,6 @@ class PassContext:
 
     @staticmethod
     def current_backend() -> Backend:
-        """Use the active context or configured backend. Raise ValueError if no backend is configured."""
-        ...
-
-    @staticmethod
-    def current_backend_handler() -> BackendHandler:
         """Use the active context or configured backend. Raise ValueError if no backend is configured."""
         ...
 
@@ -977,9 +972,11 @@ def insert_comm_fence() -> Pass:
     * After each **opaque** publishing write — a ``Submit`` or a call to an
       unregistered user function (no single addressable region) — a conservative
       whole-GM ``system.cacheinvalid`` + ``system.fence``.
-    * After each **wait** — a no-arg (whole-GM) ``system.cacheinvalid``.
+    * Signal waits acquire local GM. Completed GETs share one whole-GM invalidate
+      before the next possibly cached payload access. A5 HOST_BUILD_GRAPH
+      also acquires at entry to kernels using the scalar D-cache.
 
-    The pass carries no control-flow state and is idempotent.
+    The pass is idempotent.
 
     Runs last in the Default pipeline, after all statement-reordering passes, so the
     inserted markers stay adjacent through codegen.
@@ -1101,6 +1098,7 @@ class l0_tile_chooser:
         align_m: int
         align_n: int
         align_k: int
+        n_origin_alignment: int
         l0c_align_m: int
         box_align_m: int
         box_align_n: int
@@ -1113,6 +1111,7 @@ class l0_tile_chooser:
         c_read: bool
         bw_a: float
         bw_b: float
+        price_direct_store_edges: bool
         bw_drain: float
         drain_fixed_cycles: float
         drain_row_cycles: float

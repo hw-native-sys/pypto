@@ -153,7 +153,7 @@ class ColVecIfPhiCarryProgram:
         y: pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32],
         out: pl.Out[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]],
         acc: pl.Out[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]],
-    ) -> pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]:
+    ) -> tuple[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32], pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]]:
         m: pl.Tile[[_COLVEC_ROWS, 1], pl.FP32] = pl.load(x, [0, 0], [_COLVEC_ROWS, 1])
         s: pl.Tile[[_COLVEC_ROWS, 1], pl.FP32] = pl.load(x, [0, 0], [_COLVEC_ROWS, 1])
         for i in pl.range(_COLVEC_STEPS):
@@ -171,7 +171,7 @@ class ColVecIfPhiCarryProgram:
                 m = m_new
         out = pl.store(m, [0, 0], out)
         acc = pl.store(s, [0, 0], acc)
-        return out
+        return out, acc
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def orchestrator(
@@ -180,9 +180,9 @@ class ColVecIfPhiCarryProgram:
         y: pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32],
         out: pl.Out[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]],
         acc: pl.Out[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]],
-    ) -> pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]:
-        out = self.kernel(x, y, out, acc)
-        return out
+    ) -> tuple[pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32], pl.Tensor[[_COLVEC_ROWS, 1], pl.FP32]]:
+        out, acc = self.kernel(x, y, out, acc)
+        return out, acc
 
 
 # Vec multi-buffer: STEPS row tiles of [TR, TC] fp32 — 16 KB per slot.

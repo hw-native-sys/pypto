@@ -164,14 +164,13 @@ class SPMDThreeSubmitProgram:
         t1: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         t2: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
         out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-    ) -> pl.Tensor[[512, 128], pl.FP32]:
+    ):
         with pl.spmd(4):
             t1 = self.spmd_add(a, b, t1)
         with pl.spmd(4):
             t2 = self.spmd_mul(t1, a, t2)
         with pl.spmd(4):
             out = self.spmd_sub(t2, b, out)
-        return out
 
 
 @pl.program

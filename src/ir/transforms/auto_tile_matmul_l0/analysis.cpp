@@ -22,7 +22,6 @@
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -59,16 +58,16 @@ namespace {
 void CheckExplicitL0OperandCapacity(const VarPtr& operand, const TileTypePtr& tile,
                                     MemorySpace expected_space, const char* operand_role,
                                     const char* hardware_name, const char* op_name,
-                                    const backend::BackendHandler* handler) {
-  if (!operand || !tile || !handler || tile->GetMemorySpace() != expected_space) return;
+                                    const backend::Backend* backend) {
+  if (!operand || !tile || !backend || tile->GetMemorySpace() != expected_space) return;
 
-  const auto required = utils::StaticPhysicalAllocationBytes(tile, expected_space, handler);
+  const auto required = utils::StaticPhysicalAllocationBytes(tile, expected_space, backend);
   if (!required) return;  // This targeted diagnostic requires an exact static footprint.
 
   INTERNAL_CHECK_SPAN(expected_space == MemorySpace::Left || expected_space == MemorySpace::Right,
                       operand->span_)
       << "Internal error: explicit matmul operand capacity check only accepts Left or Right";
-  const uint64_t capacity = handler->GetCapacityBytes(expected_space);
+  const uint64_t capacity = backend->GetMemSize(expected_space);
   if (capacity == 0 || *required <= capacity) return;
 
   // This is a user-authored scheduling error, not an internal pass invariant.
@@ -101,7 +100,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
-    const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason) {
+    const ForStmtPtr& source_reduction, const std::optional<DirectGmStoreInfo>& direct_store,
+    const char* full_output_reason) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -160,14 +160,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // space. Failing before MemoryReuse avoids a misleading packing fallback
   // warning for a failure no packing strategy can repair.
   const auto* ctx = PassContext::Current();
-  const auto* diagnostic_handler =
-      pypto::backend::BackendConfig::IsConfigured()
-          ? (ctx ? ctx->GetBackendHandler() : pypto::backend::GetBackend()->GetHandler())
-          : nullptr;
+  const auto* diagnostic_backend = pypto::backend::BackendConfig::IsConfigured()
+                                       ? (ctx ? ctx->GetBackend() : pypto::backend::GetBackend())
+                                       : nullptr;
   CheckExplicitL0OperandCapacity(lhs, lhs_tile, MemorySpace::Left, "left", "L0A", op_name.c_str(),
-                                 diagnostic_handler);
+                                 diagnostic_backend);
   CheckExplicitL0OperandCapacity(rhs, rhs_tile, MemorySpace::Right, "right", "L0B", op_name.c_str(),
-                                 diagnostic_handler);
+                                 diagnostic_backend);
 
   VarPtr bias_var;
   TileTypePtr bias_tile;
@@ -251,8 +250,6 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // explicit-L0 diagnostic above is optional when capacity is unavailable.
   const auto* backend = ctx ? ctx->GetBackend() : pypto::backend::GetBackend();
   const auto& l0 = backend->RequireExtension<backend::AscendL0Spec>();
-  const auto* handler = backend->GetHandler();
-  INTERNAL_CHECK(handler) << "Internal error: BackendHandler is null";
   if (is_bias && bias_tile->GetMemorySpace() == MemorySpace::Mat &&
       !l0.SupportsMatToBiasMove(bias_tile->dtype_, out_tile->dtype_)) {
     hints.emplace_back(DiagnosticSeverity::PerfHint, kPassName, 0, "PH-AT-011",
@@ -268,9 +265,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.M = static_cast<int>(M);
   cfg.N = static_cast<int>(N);
   cfg.K = static_cast<int>(K);
-  const uint64_t l0a_bytes = handler->GetCapacityBytes(MemorySpace::Left);
-  const uint64_t l0b_bytes = handler->GetCapacityBytes(MemorySpace::Right);
-  const uint64_t l0c_bytes = handler->GetCapacityBytes(MemorySpace::Acc);
+  const uint64_t l0a_bytes = backend->GetMemSize(MemorySpace::Left);
+  const uint64_t l0b_bytes = backend->GetMemSize(MemorySpace::Right);
+  const uint64_t l0c_bytes = backend->GetMemSize(MemorySpace::Acc);
   // The general capacity API is 64-bit; the L0 chooser still uses 32-bit limits.
   // Keep that local representation from silently truncating future SoC data.
   INTERNAL_CHECK_SPAN(std::max({l0a_bytes, l0b_bytes, l0c_bytes}) <= std::numeric_limits<uint32_t>::max(),
@@ -297,6 +294,12 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.align_n = l0.fractal_alignment;
   cfg.align_k = l0.fractal_alignment;
   cfg.l0c_align_m = l0.GetL0cMAlignment(out_tile->dtype_);
+  if (rhs_tile->dtype_ == DataType::INT8 &&
+      tile_view_semantics::GetEffectiveTileView(*rhs_tile).slayout == TileLayout::row_major) {
+    // The Right tile has a column-major sublayout. A2/A3 TExtractToBCompact
+    // transposes this source in 32-column units, including for 16-column tails.
+    cfg.n_origin_alignment = l0.int8_transposed_rhs_n_alignment;
+  }
   // Extracts/moves materialize the implicit Left/Right layouts, even when
   // the input lives in Mat or Vec. Their packed K axes are dtype-dependent:
   // INT8 requires 32 elements, not the backend's generic 16-element grid.
@@ -327,7 +330,7 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   }
   int single_bias_max_n = 0;
   if (is_bias) {
-    const uint64_t bias_bytes = handler->GetCapacityBytes(MemorySpace::Bias);
+    const uint64_t bias_bytes = backend->GetMemSize(MemorySpace::Bias);
     INTERNAL_CHECK_SPAN(bias_bytes > 0, assign->span_)
         << "Internal error: backend reports a zero-byte bias table";
     const uint64_t max_bias_n = bias_bytes / bytes_c;
@@ -483,6 +486,22 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     cfg.allow_double_buffer_c = false;
   }
 
+  const int64_t fixed_output_m = direct_store ? direct_store->full_m : 0;
+  const auto input_dtype = lhs_tile->dtype_;
+  const bool has_fp32_drain =
+      out_tile->dtype_ == DataType::FP32 && rhs_tile->dtype_ == input_dtype &&
+      (input_dtype == DataType::BF16 || input_dtype == DataType::FP16 || input_dtype == DataType::FP32);
+  if (cost_model.price_direct_store_edges && direct_store && has_fp32_drain) {
+    const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
+    const auto rows = As<ConstInt>(output_valid_shape[0]);
+    const auto cols = As<ConstInt>(output_valid_shape[1]);
+    // A partial or symbolic valid rectangle may clip the physical chooser grid further.
+    cfg.price_direct_store_edges =
+        dst && dst->dtype_ == DataType::FP32 &&
+        (!dst->tensor_view_ || dst->tensor_view_->layout == TensorLayout::ND || direct_store->is_nz()) &&
+        rows && cols && rows->value_ == M && cols->value_ == N;
+  }
+
   if (fixed_output_m != 0) {
     // An NZ Acc store must cover the entire parent row axis. Restrict the
     // solver before selection, rather than rejecting its unconstrained M/N
@@ -491,6 +510,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     INTERNAL_CHECK_SPAN(fixed_output_m == M && cfg.M == M, assign->span_)
         << "Internal error: NZ output tiling must preserve the complete physical M extent";
     cfg.min_m = static_cast<int>(M);
+    cfg.bw_drain = cost_model.bw_drain_nz.value_or(cost_model.bw_drain);
+    // For the full static FP32 rectangles covered by the 910B2 calibration, both
+    // buffering modes use the NZ width penalty. Only single-C schedules price
+    // each partial store window separately in DrainCycles.
+    if (cfg.price_direct_store_edges && cost_model.drain_penalty_cycles_nz) {
+      cfg.drain_penalty_cycles = *cost_model.drain_penalty_cycles_nz;
+    }
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
     const int max_nz_store_columns = l0.acc_to_nz_gm_store_max_cols;
@@ -573,9 +599,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     // Preserve source-reduction scheduling and NZ store limits in the retry.
     if (!keep_output_shape) {
       std::vector<Diagnostic> fallback_hints;
-      if (auto k_only = AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
-                                      restrict_output_grid, true, source_reduction, fixed_output_m,
-                                      full_output_reason)) {
+      if (auto k_only =
+              AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
+                            restrict_output_grid, true, source_reduction, direct_store, full_output_reason)) {
         for (const auto& hint : fallback_hints) hints.push_back(hint);
         return k_only;
       }

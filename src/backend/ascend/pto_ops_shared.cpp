@@ -26,8 +26,10 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
+#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
+#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -204,7 +206,8 @@ void ValidateFixpipeBuffer(const ir::CallPtr& op, const ir::TileTypePtr& tile, c
 // Scaling allocation, whereas PTOAS cannot enforce the target-specific FBUF capacity.
 ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPtr& scale,
                                          codegen::PTOCodegen& codegen) {
-  const auto* handler = codegen.GetBackendHandler();
+  const auto& backend = codegen.GetBackend();
+  const auto& fixpipe = backend.RequireExtension<AscendFixpipeSpec>();
   CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
       << op->op_->name_ << " requires a PyPTO memory planner to bound its FIXPIPE buffer";
   const auto& entry = ir::OpRegistry::GetInstance().GetEntry(op->op_->name_);
@@ -213,26 +216,24 @@ ir::TypePtr ValidateVectorFixpipeCodegen(const ir::CallPtr& op, const ir::ExprPt
     const auto src = As<ir::TileType>(op->args_[0]->GetType());
     const auto dst = AsTensorTypeLike(result);
     INTERNAL_CHECK_SPAN(src && dst, op->span_) << "Internal error: expected an Acc tile and GM tensor";
-    CHECK_SPAN(
-        handler->SupportsFixpipePreQuant(src->dtype_, dst->dtype_, BackendHandler::FixpipeDest::kGm, true),
-        op->span_)
+    CHECK_SPAN(fixpipe.SupportsFixpipePreQuant(src->dtype_, dst->dtype_, FixpipeDest::kGm, true), op->span_)
         << "tile.store has no per-column FIXPIPE conversion from " << src->dtype_.ToString() << " to "
-        << dst->dtype_.ToString() << " on " << handler->GetPtoTargetArch();
+        << dst->dtype_.ToString() << " on "
+        << backend.RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
   } else if (ir::IsOp(op, "tile.tpush_to_aiv_direct")) {
     // DeduceDirectAivPush checks the explicitly addressed Vec destination,
     // including the source-window restrictions. The call itself has no result.
-    CHECK_SPAN(handler->SupportsC2VFixpipeEpilogue(), op->span_)
+    CHECK_SPAN(backend.RequireExtension<AscendCrossCoreSpec>().supports_c2v_fixpipe_epilogue, op->span_)
         << "Direct tpush_to_aiv with a scale tile requires A5";
   } else {
     const bool insert = ir::IsOp(op, "tile.assemble");
     const auto acc = As<ir::TileType>(op->args_[insert ? 1 : 0]->GetType());
     const auto dst = As<ir::TileType>(result);
-    const auto target = ir::IsOp(op, "tile.extract") ? BackendHandler::FixpipeDest::kExtractMat
-                                                     : BackendHandler::FixpipeDest::kMat;
+    const auto target = ir::IsOp(op, "tile.extract") ? FixpipeDest::kExtractMat : FixpipeDest::kMat;
     INTERNAL_CHECK_SPAN(acc && dst, op->span_) << "Internal error: expected Acc and destination tiles";
-    CHECK_SPAN(handler->SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, target, true), op->span_)
+    CHECK_SPAN(fixpipe.SupportsFixpipePreQuant(acc->dtype_, dst->dtype_, target, true), op->span_)
         << op->op_->name_ << " has no per-column FIXPIPE mode for this conversion on "
-        << handler->GetPtoTargetArch();
+        << backend.RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
   }
   ValidateFixpipeBuffer(op, As<ir::TileType>(scale->GetType()), codegen);
   return result;

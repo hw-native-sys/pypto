@@ -73,9 +73,11 @@ def test_a5_int32_to_fp16_becomes_fp32_bridge():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -432,9 +434,11 @@ def test_a2a3_int32_to_fp16_stays_native():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend910)
     pairs = _cast_pairs(after)
@@ -458,9 +462,11 @@ def test_a5_fp16_to_bf16_via_fp32():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP16]) -> pl.Tensor[[16, 16], pl.BF16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP16], destination: pl.Out[pl.Tensor[[16, 16], pl.BF16]]
+        ) -> pl.Tensor[[16, 16], pl.BF16]:
             o: pl.Tensor[[16, 16], pl.BF16] = pl.create_tensor([16, 16], dtype=pl.BF16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -484,9 +490,11 @@ def test_native_fp32_to_fp16_unchanged_on_a5():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     pairs = _cast_pairs(after)
@@ -512,9 +520,11 @@ def test_idempotent_on_already_bridged_chain():
             return out_t
 
         @pl.function
-        def main(self, x: pl.Tensor[[16, 16], pl.INT32]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(
+            self, x: pl.Tensor[[16, 16], pl.INT32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP16]]
+        ) -> pl.Tensor[[16, 16], pl.FP16]:
             o: pl.Tensor[[16, 16], pl.FP16] = pl.create_tensor([16, 16], dtype=pl.FP16)
-            return self.kernel(x, o)
+            return pl.assemble(destination, self.kernel(x, o), [0, 0])
 
     after = _run(Before, BackendType.Ascend950)
     assert _cast_pairs(after) == [("int32", "fp32"), ("fp32", "fp16")]
@@ -551,8 +561,8 @@ def test_a5_uint32_to_fp32_rejects_narrowing_bridge():
 def test_resolve_arch_without_configured_backend_is_a_noop():
     """With no backend configured the pass must do nothing, not raise.
 
-    The native-cast table belongs to the BackendHandler, so with no backend
-    there is nothing to legalize against. Both PassContext::GetBackendHandler()
+    The native-cast table belongs to the Backend, so with no backend
+    there is nothing to legalize against. Both PassContext::GetBackend()
     and BackendConfig::GetBackend() CHECK-fail when unconfigured, so the pass
     probes IsConfigured() first and returns the function untouched.
 
@@ -594,11 +604,11 @@ def test_resolve_arch_without_configured_backend_is_a_noop():
         (BackendType.Ascend950, "FP16", "INT4", None),
     ],
 )
-def test_native_table_is_owned_by_the_backend_handler(backend_type, src, dst, expected):
-    """Each arch's native-cast table lives on its own BackendHandler.
+def test_native_table_is_owned_by_the_backend_spec(backend_type, src, dst, expected):
+    """Each arch's native-cast table lives on its own Backend.
 
     These four cases are the ones that differ between the two shipped tables,
-    so editing the wrong handler flips exactly this test.
+    so an incorrect target specification changes the expected result here.
     """
     src_dt, dst_dt = getattr(pl, src), getattr(pl, dst)
 

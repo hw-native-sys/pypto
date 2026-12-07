@@ -238,9 +238,9 @@ class TestLoopCarryAliasing:
             def reduce_step(
                 self,
                 inp: pl.Tensor[[1, sz], pl.FP32],
-                out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
                 data: pl.InOut[pld.DistributedTensor[[1, sz], pl.FP32]],
                 signal: pl.InOut[pld.DistributedTensor[[2, nr], pl.INT32]],
+                out: pl.Out[pl.Tensor[[1, sz], pl.FP32]],
             ) -> pl.Tensor[[1, sz], pl.FP32]:
                 for col, (data_iter,) in pl.range(0, sz, 8, init_values=(data,)):
                     local = pl.load(inp, [0, col], [8, 8], valid_shape=[1, 8])

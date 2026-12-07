@@ -10,98 +10,52 @@
 """Enforce the common backend boundary and ratchet existing target dispatch."""
 
 import argparse
+import ast
 import io
 import re
 import sys
 import tokenize
-from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 
-from _cpp_text import strip_cpp_comments
+from _cpp_text import CPP_RAW_STRING_START, strip_cpp_comments
 
 BACKEND_HEADER = "include/pypto/backend/common/backend.h"
 HANDLER_HEADER = "include/pypto/backend/common/backend_handler.h"
-FROZEN_HANDLER_METHODS = {
-    "BuildCrossCoreTransferView",
-    "GetAccToNzGmStoreMaxCols",
-    "GetC2VConsumerRingSlotCount",
-    "GetDefaultSimPlatform",
-    "GetExtraPtoasFlags",
-    "GetGmAccessGranularityBytes",
-    "GetHardwareLoopProfile",
-    "GetL0CostModel",
-    "GetL0FractalAlignment",
-    "GetL0cMAlignment",
-    "GetL2CacheLineBytes",
-    "GetLaunchSpecCoreCountMethod",
-    "GetMinL0TileDim",
-    "GetPtoTargetArch",
-    "GetRecommendedInnermostDimBytes",
-    "GetSimtLimits",
-    "GetSyncResourceCatalog",
-    "GetTcvtAdjacency",
-    "GetUrmaScatterScratchBytes",
-    "HasHardwareLoopEvidence",
-    "HonorsHighPrecisionAlgorithm",
-    "RequiresGMPipeBuffer",
-    "RequiresLevel3TmpScratch",
-    "RequiresLowPrecisionMatScratch",
-    "RequiresNoSplitDualAivDispatch",
-    "RequiresRuntimeSubblockBridge",
-    "RequiresSplitLoadTpopWorkaround",
-    "RequiresVtoCFractalAdapt",
-    "SplitsCubeToVectorTransportInHardware",
-    "SupportsAccToGmDtype",
-    "SupportsBf16AtomicAdd",
-    "SupportsC2VFixpipeEpilogue",
-    "SupportsFixpipePreQuant",
-    "SupportsIncoreDataType",
-    "SupportsLocalPipeDepth",
-    "SupportsMatToBiasMove",
-    "SupportsOrderingCompareDataType",
-    "SupportsRegType",
-    "SupportsRuntimeBoundLocalSoftwarePipeline",
-    "SupportsVecFp8NzGmStore",
-}
+RETIRED_HANDLER = re.compile(r"\b(?:BackendHandler|GetHandler|get_handler)\b")
 COMMON_PREFIXES = ("include/pypto/backend/common/", "src/backend/common/")
-ARCH_PREFIXES = tuple(
-    f"{root}/backend/{arch}/"
-    for root in ("include/pypto", "src", "python/pypto")
-    for arch in ("ascend", "910", "950")
-)
-FACTORY_INCLUDE_ALLOWLIST = {
-    ("src/backend/common/backend.cpp", "pypto/backend/910/backend_910.h"),
-    ("src/backend/common/backend.cpp", "pypto/backend/950/backend_950.h"),
+ARCH_PREFIXES = ("include/pypto/backend/ascend/", "src/backend/ascend/", "python/pypto/backend/ascend/")
+COMMON_HEADERS = {
+    BACKEND_HEADER,
+    "include/pypto/backend/common/op_rules.h",
+    "include/pypto/backend/common/backend_registry.h",
+    "include/pypto/backend/common/lowering_options.h",
 }
 ASCEND_IDENTIFIERS = re.compile(
-    r"\b(?:AscendTargetSpec|AscendKernelAbi|Ascend910Handler|Ascend950Handler|"
+    r"\b(?:Ascend910|Ascend950|AscendTargetSpec|AscendKernelAbi|Ascend910Handler|Ascend950Handler|"
     r"AscendMemorySpec|AscendL0Spec|AscendL0CostModel|AscendCrossCoreSpec|AscendSimtSpec|"
     r"AscendRegSpec|AscendUrmaSpec|AscendMxSpec|AscendBufferIrSpec|AscendLocalSoftwarePipelineSpec|"
-    r"AscendCastSpec|AscendFlatGatherSpec|AscendPtoTarget|pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
+    r"AscendCastSpec|AscendFixpipeSpec|AscendFlatGatherSpec|AscendPtoTarget|pto_target_arch|extra_ptoas_flags|L0CostModel|SimtLimits|TcvtAdjacency)\b"
 )
-
-# (Target getter comparisons, direct C++ BackendType references). A decrease
-# must tighten this baseline so the removed uses cannot be reintroduced.
-LEGACY_ARCH_BRANCH_ALLOWLIST = {
-    "src/backend/common/backend.cpp": (0, 4),
-}
 
 CPP_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tcc"}
 PYTHON_SUFFIXES = {".py", ".pyi"}
-HANDLER_START = re.compile(r"\bclass\s+BackendHandler\s*\{")
-VIRTUAL_METHOD = re.compile(r"\bvirtual\s+[^;{}]*?(?P<name>~?\b\w+)\s*\(")
-ARCH_INCLUDE = re.compile(r'^\s*#\s*include\s*["<](pypto/backend/(?:ascend|910|950)/[^">\n]+)[">]', re.M)
+ARCH_INCLUDE = re.compile(
+    r'^\s*#\s*include\s*["<]((?:pypto|src)/backend/(?:ascend|910|950)/[^">\n]+)[">]',
+    re.M,
+)
 BACKEND_TYPE = re.compile(r"\bBackendType\s*::\s*Ascend(?:910B?|950)\b")
 
 # Keep architecture literals visible to the comparison matcher and mask other
 # literals so examples, document strings and generated code are not counted.
 CPP_LITERAL = re.compile(
-    r'R"(?P<delimiter>[^ ()\\\s]{0,16})\(.*?\)(?P=delimiter)"|"(?:\\.|[^"\\])*"|'
+    rf'{CPP_RAW_STRING_START.pattern}.*?\)(?P=delimiter)"|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\\n])'",
     re.DOTALL,
 )
 ARCH_LITERAL = re.compile(r"""(?:[rRuU])?(?P<quote>['"]{1,3})(?P<arch>a5|a2a3)(?P=quote)""")
-ARCH_CALL = r"\b(?:GetPtoTargetArch|get_pto_target_arch)\s*\(\s*\)"
+FSTRING_TEXT = {getattr(tokenize, name, None) for name in ("FSTRING_START", "FSTRING_MIDDLE", "FSTRING_END")}
+ARCH_CALL = r"\b(?:GetPtoTargetArch|get_pto_target_arch|GetTargetName|get_target_name)\s*\(\s*\)"
 COMPARISON = r"(?:==|!=|<=|>=|<|>|\bis(?:\s+not)?\b)"
 RECEIVER = r"(?:\b[\w:]+(?:\s*\((?:[^();{}\n]|\([^();{}\n]*\))*\))?\s*(?:->|\.|::)\s*)*"
 FORWARD_COMPARISON = re.compile(rf'{ARCH_CALL}\s*\)*\s*{COMPARISON}\s*\(*\s*"(?:a5|a2a3)"')
@@ -112,12 +66,31 @@ def _cpp_code(text: str) -> str:
     return CPP_LITERAL.sub(lambda match: match[0] if ARCH_LITERAL.fullmatch(match[0]) else " @ ", text)
 
 
+def _fstring_values(node: ast.expr | None) -> Iterator[ast.expr]:
+    if isinstance(node, ast.JoinedStr):
+        for field in node.values:
+            if isinstance(field, ast.FormattedValue):
+                yield field.value
+                yield from _fstring_values(field.format_spec)
+
+
 def _python_code(text: str) -> str:
     tokens = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type == tokenize.COMMENT:
             continue
-        if token.type == tokenize.STRING:
+        if token.type in FSTRING_TEXT:
+            tokens.append(" @ ")
+        elif token.type == tokenize.STRING and token.string[:2].lower().startswith(("f", "rf")):
+            # Python 3.10 and 3.11 tokenize each f-string as a single STRING.
+            tokens.append(" @ ")
+            fstring = ast.parse(token.string, mode="eval").body
+            for value in _fstring_values(fstring):
+                segment = ast.get_source_segment(token.string, value)
+                if segment is not None:
+                    # Parentheses keep multiline expressions in their original continuation context.
+                    tokens.extend((_python_code(f"({segment})"), " @ "))
+        elif token.type == tokenize.STRING:
             literal = ARCH_LITERAL.fullmatch(token.string)
             tokens.append(f'"{literal["arch"]}"' if literal else " @ ")
         else:
@@ -125,81 +98,52 @@ def _python_code(text: str) -> str:
     return " ".join(tokens)
 
 
-def _handler_methods(text: str) -> Counter[str]:
-    start = HANDLER_START.search(text)
-    if start is None:
-        return Counter()
-    depth = 1
-    for brace in re.finditer(r"[{}]", text[start.end() :]):
-        depth += 1 if brace[0] == "{" else -1
-        if depth == 0:
-            body = text[start.end() : start.end() + brace.start()]
-            return Counter(
-                method["name"]
-                for method in VIRTUAL_METHOD.finditer(body)
-                if method["name"] != "~BackendHandler"
-            )
-    return Counter()
-
-
-def _check_handler(root: Path) -> list[str]:
-    violations = []
-    handler_path = root / HANDLER_HEADER
-    handler_text = handler_path.read_text(encoding="utf-8") if handler_path.is_file() else ""
-    methods = _handler_methods(_cpp_code(strip_cpp_comments(handler_text)))
-    for name in sorted(methods.keys() - FROZEN_HANDLER_METHODS):
-        violations.append(f"{HANDLER_HEADER}: Rule A: new virtual method {name}")
-    for name in sorted(FROZEN_HANDLER_METHODS - methods.keys()):
-        violations.append(f"{HANDLER_HEADER}: Rule A: stale frozen method {name}")
-    for name, count in sorted(methods.items()):
-        if count > 1:
-            violations.append(
-                f"{HANDLER_HEADER}: Rule A: duplicate virtual method {name} ({count} declarations)"
-            )
-
-    return violations
-
-
 def find_violations(root: Path) -> list[str]:
     """Return diagnostics for all three rules relative to the supplied source root."""
-    violations = _check_handler(root)
-    branch_counts = {}
+    violations = []
+    if (root / HANDLER_HEADER).exists():
+        violations.append(f"{HANDLER_HEADER}: Rule A: retired handler header")
+    retired_dirs = tuple(
+        f"{base}/backend/{arch}/" for base in ("include/pypto", "src") for arch in ("910", "950")
+    )
     for source_root in ("include", "src", "python"):
         for path in sorted((root / source_root).rglob("*")):
-            if path.suffix not in CPP_SUFFIXES | PYTHON_SUFFIXES or not path.is_file():
+            if not path.is_file():
                 continue
             name = path.relative_to(root).as_posix()
-            ascend_pto_ops = path.match("src/backend/ascend/pto_ops_*.cpp")
-            if (
-                name.startswith(ARCH_PREFIXES) and not ascend_pto_ops
-            ) or name == "python/bindings/modules/backend.cpp":
+            retired_dir = name.startswith(retired_dirs)
+            if retired_dir:
+                violations.append(f"{name}: Rule B: architecture files belong under backend/ascend/")
+            if path.suffix not in CPP_SUFFIXES | PYTHON_SUFFIXES:
                 continue
             source = path.read_text(encoding="utf-8")
             if path.suffix in CPP_SUFFIXES:
                 source = strip_cpp_comments(source)
-                if name.startswith(COMMON_PREFIXES):
-                    for match in ARCH_INCLUDE.finditer(source):
-                        if (name, match[1]) not in FACTORY_INCLUDE_ALLOWLIST:
-                            violations.append(f"{name}: Rule B: architecture include {match[1]}")
                 code = _cpp_code(source)
             else:
                 code = _python_code(source)
-            if name in (BACKEND_HEADER, "include/pypto/backend/common/op_rules.h"):
+            if RETIRED_HANDLER.search(code):
+                violations.append(f"{name}: Rule A: retired handler interface")
+            ascend_pto_ops = path.match("src/backend/ascend/pto_ops_*.cpp")
+            if (
+                retired_dir
+                or (name.startswith(ARCH_PREFIXES) and not ascend_pto_ops)
+                or name == "python/bindings/modules/backend.cpp"
+            ):
+                continue
+            if path.suffix in CPP_SUFFIXES and name.startswith(COMMON_PREFIXES):
+                for match in ARCH_INCLUDE.finditer(source):
+                    violations.append(f"{name}: Rule B: architecture include {match[1]}")
+            if name in COMMON_HEADERS:
                 for identifier in sorted(set(ASCEND_IDENTIFIERS.findall(code))):
                     violations.append(f"{name}: Rule B: Ascend-specific identifier {identifier}")
             comparisons = len(FORWARD_COMPARISON.findall(code)) + len(REVERSE_COMPARISON.findall(code))
             references = len(BACKEND_TYPE.findall(code))
             if comparisons or references:
-                branch_counts[name] = (comparisons, references)
-
-    for name in sorted(branch_counts.keys() | LEGACY_ARCH_BRANCH_ALLOWLIST.keys()):
-        current = branch_counts.get(name, (0, 0))
-        expected = LEGACY_ARCH_BRANCH_ALLOWLIST.get(name, (0, 0))
-        if current != expected:
-            violations.append(
-                f"{name}: Rule C: expected {expected[0]} target comparisons and {expected[1]} BackendType "
-                f"references, found {current[0]} and {current[1]}"
-            )
+                violations.append(
+                    f"{name}: Rule C: expected 0 target comparisons and 0 BackendType "
+                    f"references, found {comparisons} and {references}"
+                )
     return violations
 
 

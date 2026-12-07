@@ -29,7 +29,6 @@ namespace pypto {
 
 namespace backend {
 class Backend;
-class BackendHandler;
 }  // namespace backend
 
 namespace ir {
@@ -401,29 +400,11 @@ class PassContext {
   /// backend for standalone passes. Raises ValueError if no backend is configured.
   [[nodiscard]] static const backend::Backend* CurrentBackend();
 
-  /// Resolve the handler through the active context or, for standalone passes,
-  /// the configured backend. Raises ValueError if no backend is configured.
-  [[nodiscard]] static const backend::BackendHandler* CurrentBackendHandler();
-
-  /// Access registered operator rules through the same target resolution as
-  /// GetBackendHandler; this does not introduce per-context target ownership.
+  /// Access the backend configured for pass execution.
   [[nodiscard]] const backend::Backend* GetBackend() const;
 
   /// Return the configured backend, or nullptr when target selection is optional.
   [[nodiscard]] const backend::Backend* TryGetBackend() const;
-
-  /**
-   * @brief Convenience accessor for the currently configured BackendHandler.
-   *
-   * Equivalent to `BackendConfig::GetBackend()->GetHandler()`. Provided so
-   * that passes can dispatch backend-specific behaviour through the
-   * PassContext (per the `pass-context-config` rule) without taking a
-   * direct dependency on the global BackendConfig from every call site.
-   *
-   * @return Pointer to the active backend handler (never null).
-   * @throws pypto::ValueError if backend type has not been configured.
-   */
-  [[nodiscard]] const backend::BackendHandler* GetBackendHandler() const;
 
   /// Host-only codegen may run without a device backend; its profile is unsupported.
   [[nodiscard]] HardwareLoopProfile GetHardwareLoopProfile() const;

@@ -608,11 +608,19 @@ def test_tuple_return_type_materialized():
             self,
             x: pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
             y: pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
+            output_slot0: pl.Out[
+                pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)]
+            ],
+            output_slot1: pl.Out[
+                pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)]
+            ],
         ) -> tuple[
             pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
             pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
         ]:
-            return x, y
+            stored_slot0 = pl.assemble(output_slot0, x, [0, 0])
+            stored_slot1 = pl.assemble(output_slot1, y, [0, 0, 0])
+            return stored_slot0, stored_slot1
 
     @pl.program
     class Expected:
@@ -621,11 +629,19 @@ def test_tuple_return_type_materialized():
             self,
             x: pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)],
             y: pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[32, 1, 4], layout=pl.TensorLayout.DN)],
+            output_slot0: pl.Out[
+                pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)]
+            ],
+            output_slot1: pl.Out[
+                pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[32, 1, 4], layout=pl.TensorLayout.DN)]
+            ],
         ) -> tuple[
             pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)],
             pl.Tensor[[2, 4, 8], pl.FP32, pl.TensorView(stride=[32, 1, 4], layout=pl.TensorLayout.DN)],
         ]:
-            return x, y
+            stored_slot0 = pl.assemble(output_slot0, x, [0, 0])
+            stored_slot1 = pl.assemble(output_slot1, y, [0, 0, 0])
+            return stored_slot0, stored_slot1
 
     ir.assert_structural_equal(_materialize(Before), Expected)
 

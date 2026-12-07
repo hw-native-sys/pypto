@@ -43,8 +43,8 @@ SIZE = 256  # 1 KiB per rank -- below the 4 KiB window floor
 @pl.jit.incore
 def window_roundtrip(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Chip kernel: write this rank's slice into its own window, read it back."""
     local = pl.load(x, [0, 0], [1, SIZE])
@@ -57,11 +57,11 @@ def window_roundtrip(
 @pl.jit
 def per_rank(
     x: pl.Tensor[[1, SIZE], pl.FP32],
-    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
     data: pld.DistributedTensor[[1, SIZE], pl.FP32],
+    y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
 ):
     """Per-device orchestration: one incore call, on this device."""
-    return window_roundtrip(x, y, data)
+    return window_roundtrip(x, data, y)
 
 
 @pl.jit.host
@@ -73,7 +73,7 @@ def window_program(
     data_buf = pld.alloc_window_buffer([1, SIZE], dtype=pl.FP32)
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
-        per_rank(x[r], y[r], data, device=r)
+        per_rank(x[r], data, y[r], device=r)
 
 
 def main() -> int:

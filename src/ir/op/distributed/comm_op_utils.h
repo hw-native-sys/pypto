@@ -438,7 +438,7 @@ inline void ValidateAtomicValue(int atomic_value, const std::string& op_name) {
 // Without this, `atomic=AtomicType.Add` into e.g. a UINT8 window passes the enum
 // check and reaches codegen, which then emits atomic_add for a dtype the
 // hardware cannot combine. bf16 is additionally profile-gated by the
-// AtomicAddDtypeValid property verifier (BackendHandler::SupportsBf16AtomicAdd);
+// AtomicAddDtypeValid property verifier (Backend::CheckOpSupport);
 // this backend-neutral allow-list is the dtype half of the guard.
 inline void ValidateAtomicAddDtype(int atomic_value, const DataType& dtype, const std::string& op_name) {
   if (atomic_value != static_cast<int>(AtomicType::kAdd)) return;

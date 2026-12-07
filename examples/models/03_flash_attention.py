@@ -31,7 +31,7 @@ import pypto.language as pl
 
 
 @pl.jit
-def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor):
+def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor, out: pl.Out[pl.Tensor]):
     with pl.at(level=pl.Level.CORE_GROUP):
         attn_initial = pl.create_tensor([64, 128], dtype=pl.FP32)
         oi_update_initial = pl.create_tensor([64, 128], dtype=pl.FP32)
@@ -115,7 +115,8 @@ def flash_attention(q_13: pl.Tensor, k_16: pl.Tensor, v_19: pl.Tensor):
             mi_final, li_final, attn_final, oi_final = pl.yield_(
                 miUpdate_126, liUpdate_127, attn_128, oiUpdate_129
             )
-    return attn_final
+        out = pl.assemble(out, attn_final, [0, 0])
+    return out
 
 
 if __name__ == "__main__":

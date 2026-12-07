@@ -29,8 +29,8 @@ def _scalar_program() -> ir.Program:
     dtype = ir.ScalarType(DataType.INT64)
     x = ir.Var("x", dtype, span)
     y = ir.Var("y", dtype, span)
-    body = ir.SeqStmts([ir.AssignStmt(y, x, span), ir.ReturnStmt([y], span)], span)
-    fn = ir.Function("main", [x], [dtype], body, span)
+    body = ir.SeqStmts([ir.AssignStmt(y, x, span), ir.ReturnStmt(span)], span)
+    fn = ir.Function("main", [x], [], body, span)
     return ir.Program([fn], "lower_test", span)
 
 

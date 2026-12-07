@@ -64,7 +64,7 @@ def _validate_reference_type(typ: _ir.Type) -> None:
         _validate_reference_type(typ.element_type)
 
 
-def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | None) -> None:
+def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> None:
     _validate_reference_type(op.type)
     op_name = op.op.name
     args = op.args
@@ -97,8 +97,9 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.BackendHandler | No
     ):
         raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
     if backend is not None and op_name == "tile.extract":
-        if error := backend.get_fixpipe_extract_error(op):
-            raise ValueError(error)
+        result = backend.check_op_support(op)
+        if result.status == _backend.OpSupportStatus.Unsupported:
+            raise ValueError(result.reason)
 
 
 # ---------------------------------------------------------------------------
@@ -697,6 +698,10 @@ def _matrix_alloc(pools, space, address, shape, dtype, valid, row_major, inner_r
     storage = (torch.empty(size, dtype=torch.uint8) if address is None
                else pools[space][address:address + size])
     return _MatrixBuffer(storage, shape, dtype, valid, row_major, inner_row_major, fractal)
+
+def _buffer_alloc_slots(allocate, count, stride, pools, space, address, *descriptor):
+    return tuple(allocate(pools, space, None if address is None else address + slot * stride, *descriptor)
+                 for slot in range(count))
 
 def _matrix_reshape(source, shape, dtype, valid, row_major, inner_row_major, fractal):
     return _MatrixBuffer(source.storage.view(torch.uint8), shape, dtype, valid,
@@ -1714,7 +1719,13 @@ class _BufferAllocationSizes(_ir.IRVisitor):
 
     def visit_call(self, op: _ir.Call) -> None:
         descriptor = op.type
-        if op.op.name == _ir.get_op("buffer.alloc").name and isinstance(descriptor, _ir.BufferType):
+        if op.op.name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
+            slots = 1
+            if isinstance(descriptor, _ir.MultiBufferType):
+                slots = descriptor.slot_count
+                descriptor = descriptor.element_type
+            if not isinstance(descriptor, _ir.BufferType):
+                raise ValueError("torch_codegen requires a Buffer descriptor")
             self.has_buffer = True
             if len(op.args) == 2:
                 address = op.args[1]
@@ -1724,7 +1735,7 @@ class _BufferAllocationSizes(_ir.IRVisitor):
                 for extent in descriptor.shape:
                     size *= extent
                 space = descriptor.memory_space.value
-                self.sizes[space] = max(self.sizes.get(space, 0), address.value + size)
+                self.sizes[space] = max(self.sizes.get(space, 0), address.value + slots * size)
         super().visit_call(op)
 
 
@@ -1756,11 +1767,12 @@ class TorchCodegen(_ir.IRVisitor):
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
         if backend_type is None and _backend.is_backend_configured():
             backend_type = _backend.get_backend_type()
-        self._backend_handler: _backend.BackendHandler | None = None
+        self._backend: _backend.Backend | None = None
         self._hardware_c2v_split = False
         if backend_type is not None:
-            self._backend_handler = _backend.get_backend_instance(backend_type).get_handler()
-            self._hardware_c2v_split = self._backend_handler.splits_cube_to_vector_transport_in_hardware()
+            self._backend = _backend.get_backend_instance(backend_type)
+            spec = _backend.get_ascend_cross_core_spec(self._backend)
+            self._hardware_c2v_split = spec is not None and spec.splits_cube_to_vector_transport_in_hardware
 
     # -- helpers --
 
@@ -1998,7 +2010,7 @@ class TorchCodegen(_ir.IRVisitor):
 
     def _buffer_descriptor(self, op: _ir.Call) -> _ir.BufferType:
         """Validate the Vec and ordinary cube descriptors modeled by Torch."""
-        descriptor = op.type
+        descriptor = op.type.element_type if isinstance(op.type, _ir.MultiBufferType) else op.type
         if not isinstance(descriptor, _ir.BufferType):
             raise ValueError("torch_codegen requires a Buffer descriptor")
         if descriptor.memory_space == _ir.MemorySpace.Vec:
@@ -2038,20 +2050,29 @@ class TorchCodegen(_ir.IRVisitor):
 
     def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str]) -> bool:
         op_name = op.op.name
-        if op_name == _ir.get_op("buffer.alloc").name:
+        if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
             address = arg_strs[1] if len(arg_strs) == 2 else "None"
             if descriptor.memory_space == _ir.MemorySpace.Vec:
-                self._expr_result = (
-                    f"_buffer_alloc({self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, "
+                allocate = "_buffer_alloc"
+                args = (
                     f"{tuple(descriptor.shape)!r}, {_torch_buffer_dtype(descriptor.dtype)}, "
-                    f"{tuple(descriptor.valid_shape)!r}, {arg_strs[0]})"
+                    f"{tuple(descriptor.valid_shape)!r}, {arg_strs[0]}"
                 )
             else:
-                self._expr_result = (
-                    f"_matrix_alloc({self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, "
-                    f"{self._matrix_descriptor_args(descriptor)})"
-                )
+                allocate = "_matrix_alloc"
+                args = self._matrix_descriptor_args(descriptor)
+            prefix = f"{allocate}("
+            if isinstance(op.type, _ir.MultiBufferType):
+                stride = descriptor.dtype.get_bit() // 8
+                for extent in descriptor.shape:
+                    stride *= extent
+                prefix = f"_buffer_alloc_slots({allocate}, {op.type.slot_count}, {stride}, "
+            self._expr_result = (
+                f"{prefix}{self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, {args})"
+            )
+        elif op_name == _ir.get_op("buffer.slot").name:
+            self._expr_result = f"{arg_strs[0]}[{arg_strs[1]}]"
         elif op_name == _ir.get_op("buffer.subview").name:
             descriptor = self._buffer_descriptor(op)
             valid = arg_strs[2] if len(arg_strs) == 3 else repr(tuple(descriptor.valid_shape))
@@ -2086,7 +2107,7 @@ class TorchCodegen(_ir.IRVisitor):
         return f"({rows}, {cols})"
 
     def visit_call(self, op: _ir.Call) -> None:
-        _validate_reference_call(op, self._backend_handler)
+        _validate_reference_call(op, self._backend)
         op_name = op.op.name
         handler = _OP_MAP.get(op_name)
 

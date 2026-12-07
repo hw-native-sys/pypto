@@ -25,7 +25,7 @@ def _run_normalize_direct(program):
     """Run normalize_return_order via a direct pass invocation.
 
     ``manual_scope``/``submit`` programs trip the pipeline's PostPipeline
-    perf-hint diagnostic (it needs a configured backend handler), so the
+    perf-hint diagnostic (it needs a configured backend), so the
     Submit-bearing cases call the pass object directly rather than through
     a ``PassPipeline``. The single-pass behaviour is identical; only the
     pipeline's post-run diagnostic checks are skipped.
@@ -296,9 +296,11 @@ class TestNormalizeReturnOrder:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
                 y: pl.Tensor[[16], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(out, y, [0])
 
         After = _run_normalize(Before)
         ir.assert_structural_equal(After, Before)

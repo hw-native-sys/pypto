@@ -157,11 +157,11 @@ def producer(out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]) -> {annotation}:
     ...
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
 def consumer(x: pl.Tensor):
-    return x
+    ...
 @pl.jit
 def entry(out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
     value = producer(out)
-    return consumer(value)
+    consumer(value)
 """)
     spec = importlib.util.spec_from_file_location("singleton_case", path)
     assert spec is not None and spec.loader is not None
@@ -181,18 +181,18 @@ def test_inline_extern_return_reaches_consumer(tmp_path, direct):
     body = "return producer(x)" if direct else "value = producer(x)\nreturn value"
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def producer(x: pl.Tensor):
+def producer(x: pl.InOut[pl.Tensor]):
     return x
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
 def consumer(x: pl.Tensor):
-    return x
+    ...
 @pl.jit.inline
-def helper(x: pl.Tensor):
+def helper(x: pl.InOut[pl.Tensor]):
 {textwrap.indent(body, "    ")}
 @pl.jit
-def entry(x: pl.Tensor[[16, 32], pl.FP32]):
+def entry(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]):
     value = helper(x)
-    return consumer(value)
+    consumer(value)
 """)
     spec = importlib.util.spec_from_file_location("inline_return_case", path)
     assert spec is not None and spec.loader is not None
@@ -485,16 +485,15 @@ def test_sample_scalars_flow_through_bare_helper_and_external(tmp_path):
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(x: pl.Tensor, count: pl.Scalar):
-        return x
+    def external(x: pl.Tensor, count: pl.Scalar): ...
 
     @pl.jit.inline
     def helper(x: pl.Tensor, count: pl.Scalar):
-        return external(x, count)
+        external(x, count)
 
     @pl.jit
     def entry(x: pl.Tensor, n: pl.Scalar[pl.INT32]):
-        return helper(x, n)
+        helper(x, n)
 
     sample = torch.empty(32)
     first = entry.specialize(sample, 1)

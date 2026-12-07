@@ -120,13 +120,22 @@ assemble 目标的对齐，包括带显式 valid shape 的 slice。无法证明�
 `transpose_view`、`matmul` 和 `matmul_acc`。FP16/BF16/FP32 输入以 FP32 累加，
 INT8 输入以 INT32 累加。常量或运行时 `init_cond` 选择初始化或累加写入。
 较宽的 Acc valid 区域通过同一存储上的乘积视图写入。矩阵区域 carry 必须保持
-同一存储别名；任意矩阵 carry 复制、MX、FIFO、槽位、缩放/量化写回和其他 workspace
+同一存储别名；任意矩阵 carry 复制、MX、FIFO、缩放/量化写回和其他 workspace
 操作仍不在默认范围。Torch 调试模拟分形布局及共享的已寻址矩阵存储，保留
 转置重标记和乘积视图；部分有效乘积之外仅完整未触及的 Acc box 保证保留。
 
+均匀的 `pl.MemRef(slots=N)` 可降为一次 `buffer.alloc_multi` 分配。每次使用通过
+`buffer.slot(group, index)` 选择完整槽位，例如 `i % 3` 保留在原循环内。
+PYPTO 和 DSA_RP 保留规划的基址，PTOAS 接收无地址的区域。所有槽位须具有相同的描述符和
+静态有效范围，单槽大小须满足目标对齐要求。循环内多个槽位同时存活、槽位局部视图或
+通过循环传递槽位句柄的 kernel 保留 Tile 表示。
+对于显式地址的多槽区域，同一内存空间中各分配的大小必须保证任意放置顺序下基址均满足原生对齐要求。
+对于源或结果使用动态槽位的 `tile.gather_compare`，显式地址规划器保留 Tile 表示，
+因为存储验证器需要同时使用的操作数具有可确定的地址范围。
+
 A5 在默认流水线保持 Tile，待取得运行时验收后再开放。
 其他 reduction、运行时 offset 的 relabel、窗口区域 carry、非连续 relabel、行距不兼容或目标为窗口的
-assemble、槽位、helper ABI 和跨核资源在正常流水线保持 Tile。同一符号分配需要多个不同形状或
+assemble、helper ABI 和跨核资源在正常流水线保持 Tile。同一符号分配需要多个不同形状或
 类型的窗口父视图时也保持 Tile；对已 relabel 的窗口再 slice 同样尚未开放。已有生产配方可通过显式底层 pass 流水线开发和测试，
 配方存在本身不代表默认支持。
 
@@ -454,7 +463,7 @@ Mat 到 Left/Right 的拷贝与 extract、matmul/matmul_acc 以及 Acc store。
 GM load/store 保留匹配的元素类型，不插入转换。`add`/`mul` 支持 FP16/FP32/INT32；
 BF16 传输支持不代表算术支持。
 
-辅助函数调用、其他布局、多槽位和其他操作转换由后续迁移切片补齐。
+辅助函数调用、其他布局和其他操作转换由后续迁移切片补齐。
 显式底层转换对未支持形式报错；正常流水线将未支持的完整 kernel 保留为 Tile。
 
 二进制序列化保留显式表示和函数阶段。当前 Python 诊断打印器不支持 Buffer DSL 解析往返。

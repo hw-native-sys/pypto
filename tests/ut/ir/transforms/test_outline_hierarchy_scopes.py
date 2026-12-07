@@ -41,10 +41,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -54,9 +56,11 @@ class TestOutlineHierarchyScopes:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -71,10 +75,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.GLOBAL):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -84,9 +90,11 @@ class TestOutlineHierarchyScopes:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = self.main_global_0(x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -102,12 +110,14 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CHIP):
                     a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
                     z: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
@@ -122,10 +132,12 @@ class TestOutlineHierarchyScopes:
                 return z
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = self.main_chip_0(x)
                 z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_1(a)
-                return z
+                return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -142,12 +154,14 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                     with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                         z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
@@ -163,9 +177,11 @@ class TestOutlineHierarchyScopes:
                 return z
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = self.main_global_orch_0(x)
-                return z
+                return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -181,13 +197,16 @@ class TestOutlineHierarchyScopes:
         class Before:
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], y: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, y)
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     c: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return c
+                return pl.assemble(destination, c, [0])
 
         @pl.program
         class Expected:
@@ -200,12 +219,15 @@ class TestOutlineHierarchyScopes:
 
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], y: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                y: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(x, y)
                 c: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(a, b)
-                return c
+                return pl.assemble(destination, c, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -222,13 +244,16 @@ class TestOutlineHierarchyScopes:
         class Before:
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], w: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                w: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator):
                     a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(w, w)
                 y: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -242,11 +267,14 @@ class TestOutlineHierarchyScopes:
 
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], w: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                w: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 a, b = self.main_global_orch_0(x, w)
                 y: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -261,13 +289,15 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
                 e: pl.Tensor[[64], pl.FP32] = pl.add(c, c)
-                return e
+                return pl.assemble(destination, e, [0])
 
         @pl.program
         class Expected:
@@ -277,12 +307,14 @@ class TestOutlineHierarchyScopes:
                 return c
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
                 c: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(b)
                 e: pl.Tensor[[64], pl.FP32] = pl.add(c, c)
-                return e
+                return pl.assemble(destination, e, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -298,14 +330,19 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], cond: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 if cond:
                     with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                         y0: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                     y: pl.Tensor[[64], pl.FP32] = pl.add(y0, x)  # type: ignore[no-redef]
                 else:
                     y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)  # type: ignore[no-redef,unreachable]
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -315,13 +352,18 @@ class TestOutlineHierarchyScopes:
                 return y0
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], cond: pl.Scalar[pl.BOOL]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 if cond:
                     y0: pl.Tensor[[64], pl.FP32] = self.main_host_orch_0(x)
                     y: pl.Tensor[[64], pl.FP32] = pl.add(y0, x)  # type: ignore[no-redef]
                 else:
                     y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)  # type: ignore[no-redef,unreachable]
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -340,12 +382,14 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator, name_hint="s1") as t1:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator, name_hint="s2", deps=[t1]) as _t2:
                     z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         @pl.program
         class Expected:
@@ -360,10 +404,12 @@ class TestOutlineHierarchyScopes:
                 return z
 
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y, t1 = pl.submit(self.s1, x)
                 z, _t2 = pl.submit(self.s2, y, deps=[t1])
-                return z
+                return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -379,10 +425,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.GLOBAL, role=pl.Role.Orchestrator, name_hint="s1") as t1:  # noqa: F841
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         @pl.program
         class Expected:
@@ -392,9 +440,11 @@ class TestOutlineHierarchyScopes:
                 return y
 
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y, t1 = pl.submit(self.s1, x)  # noqa: F841
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -408,10 +458,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -423,10 +475,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.cluster():
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -438,9 +492,11 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -454,10 +510,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -478,10 +536,12 @@ class TestOutlineHierarchyScopes:
                 return y
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -537,10 +597,9 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(pl.Level.POD):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -555,10 +614,12 @@ class TestOutlineHierarchyScopes:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
         After = passes.outline_hierarchy_scopes()(Before)
@@ -583,10 +644,12 @@ class TestHierarchyOutlinedVerifier:
         @pl.program
         class Input:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         program = passes.convert_to_ssa()(Input)
         program = passes.outline_hierarchy_scopes()(program)
@@ -600,10 +663,12 @@ class TestHierarchyOutlinedVerifier:
         @pl.program
         class Input:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.HOST, role=pl.Role.Orchestrator):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         # Don't outline — just convert to SSA, leaving Hierarchy scope intact.
         program = passes.convert_to_ssa()(Input)
@@ -618,9 +683,11 @@ class TestHierarchyOutlinedVerifier:
         @pl.program
         class Input:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         # No hierarchy scopes at all — verification should pass.
         passes.verify_properties(self._hierarchy_outlined_props(), Input, "test")

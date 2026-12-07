@@ -308,8 +308,13 @@ class TestTensorGatherCompareTypes:
                     src: pl.Tensor[[32, 64], pl.FP32],
                     idx: pl.Tensor[[32, 8], pl.INT32],
                     kv: pl.Scalar[pl.FP32],
+                    destination: pl.Out[pl.Tensor[[32, 8], pl.FP32]],
                 ) -> pl.Tensor[[32, 8], pl.FP32]:
-                    return pl.tensor.gather(src, dim=-1, index=idx, kvalue=kv, cmp_mode="eq", out_cols=8)
+                    return pl.assemble(
+                        destination,
+                        pl.tensor.gather(src, dim=-1, index=idx, kvalue=kv, cmp_mode="eq", out_cols=8),
+                        [0, 0],
+                    )
 
     def test_mutually_exclusive_mask_and_compare(self):
         with pytest.raises(InvalidOperationError, match="mutually exclusive"):
@@ -321,8 +326,13 @@ class TestTensorGatherCompareTypes:
                     self,
                     src: pl.Tensor[[32, 64], pl.FP32],
                     kv: pl.Scalar[pl.FP32],
+                    destination: pl.Out[pl.Tensor[[32, 8], pl.INT32]],
                 ) -> pl.Tensor[[32, 8], pl.INT32]:
-                    return pl.tensor.gather(src, mask_pattern=1, kvalue=kv, cmp_mode="eq", out_cols=8)
+                    return pl.assemble(
+                        destination,
+                        pl.tensor.gather(src, mask_pattern=1, kvalue=kv, cmp_mode="eq", out_cols=8),
+                        [0, 0],
+                    )
 
 
 if __name__ == "__main__":

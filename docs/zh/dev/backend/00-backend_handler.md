@@ -1,4 +1,4 @@
-# 后端扩展与 BackendHandler
+# 后端扩展与降级
 
 > 跟踪 issue [#948](https://github.com/hw-native-sys/pypto/issues/948)
 
@@ -15,12 +15,9 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 不可变规格。通过 `PassContext::GetBackend()` 可查询算子规则和扩展。
 未配置目标时，`PassContext::TryGetBackend()` 返回 `nullptr`。
 
-`BackendHandler` 是原有的行为分发接口。`Backend910` 和 `Backend950`
-通过 `GetHandler()` 分别暴露 `Ascend910Handler` 和 `Ascend950Handler` 单例。
-已有 pass 调用通过 `PassContext::GetBackendHandler()` 访问该接口。
-现有的 40 个业务虚方法已冻结。新的后端行为应放在架构专用扩展或已注册的算子规则中。
-`check-backend-boundaries` 钩子强制执行接口冻结、公共后端的头文件依赖边界，
-并逐文件检查仍保留的直接目标判断的确切数量。
+Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
+每个后端向 `BackendRegistry` 注册单例访问函数、序列化类型名及枚举名。
+后端按枚举值顺序列出，顺序与注册先后无关。
 
 ## 如何放置后端契约
 
@@ -64,7 +61,7 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 ## Ascend 内核 ABI
 
 `AscendTargetSpec` 保存 PTOAS 目标与参数、仿真平台、启动 API 以及目标专用的
-内核 ABI 配置。对应的 handler 查询方法读取同一份规格。
+内核 ABI 配置。
 
 `AnalyzeAscendKernelAbi(func, backend)` 遍历一次函数体，返回隐藏参数及包装器
 调整信息。PTO 代码生成与 Python 包装器使用同一份分析结果，确保在用户派生参数后
@@ -73,41 +70,15 @@ Ascend 层在 `backend/ascend/` 中定义 `AscendTargetSpec`，每种目标共�
 符合条件的切分 AIV FIFO 调用使用运行时 lane。在 `Backend950` 上，对于在两个 AIV
 lane 下发且读取运行时 lane 的内核，包装器移除 PTOAS 生成的单 lane 入口保护。
 
-## 原有 handler 接口
+## 构建降级流水线
 
-pass 通过 `PassContext::CurrentBackend()` 查询后端扩展，通过
-`PassContext::CurrentBackendHandler()` 访问 handler。两者在有活动上下文时使用该上下文，
-独立运行 pass 时回退到已配置的后端。未配置后端时，查询会抛出 `ValueError`。
+`PassManager` 创建 17 个前端与张量 pass，随后调用
+`Backend::PopulateLoweringPasses(pipeline, options)`。两种 Ascend 后端共用同一套降级顺序。
+开启 Buffer IR 时，每种规划器都会在地址分配前校验存储。PTOAS 跳过地址分配及分配后校验。
+DSA_RP 和 PTOAS 均跳过旧的内存复用 pass。后端基类默认追加零个 pass。
 
-| 方法 | 用途 | `Backend910` | `Backend950` |
-| ---- | ---- | ------------ | ------------ |
-| `SupportCcu()` | 查询后端注册的 `CcuCollectiveSupport` 扩展 | `false` | `true` |
-| `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
-| `GetSyncResourceCatalog()` | 该后端持有的不可变[同步资源信息](01-sync_resources.md) | A2/A3 资源池 | A5 资源池 |
-| `GetLaunchSpecCoreCountMethod()` | `launch_spec` 上设置逻辑 block 数量的运行时 API 名 | `"set_block_num"` | `"set_block_num"` |
-| `GetDefaultSimPlatform()` | 默认仿真平台名 | `"a2a3sim"` | `"a5sim"` |
-| `GetExtraPtoasFlags()` | ptoas 额外参数 | `["--pto-arch", "a3"]` | `["--pto-arch", "a5"]` |
-| `HonorsHighPrecisionAlgorithm()` | PTO-ISA 是否会根据 `high_precision=True` 生成的 `precisionType` 属性选择不同算法；为 false 时两个 PTO 发射路径（Tile 算子回调与 Buffer IR）都会告警该请求被丢弃 | `false` | `true` |
-| `RequiresGMPipeBuffer()` | `ExpandMixedKernel` 是否注入 GM 槽位缓冲 | `true` | `false` |
-| `GetUrmaScatterScratchBytes()` (`get_urma_scatter_scratch_bytes()`) | 每次派发为 URMA Scatter 描述符预留的 GM 临时缓冲区大小（字节） | `0` | `4608` |
-| `SupportsRuntimeBoundLocalSoftwarePipeline()` | 是否对运行时迭代次数启用本地 Vec 软流水降低 | `true` | `false` |
-| `SupportsLocalPipeDepth()` | 本地消费者深度是否可独立于跨核传输环深度设置 | `true` | `false` |
-| `RequiresSplitLoadTpopWorkaround()` | MemoryReuse 是否做 load + tpop_from_aic 原地复用危害规避 | `true` | `false` |
-| `RequiresLevel3TmpScratch()` | InitMemRef 是否物化 level-3 显式 tmp；codegen static-view 桥接 | `true` | `false` |
-| `RequiresVtoCFractalAdapt()` | AIV 端 V→C tpush 是否需要 fractal 适配 `tile.move` | `false` | `true` |
-| `SupportsVecFp8NzGmStore()` | 是否支持 FP8E4M3FN Vec NZ 到 NZ GM 的普通存储；独立于 Acc/FIXPIPE 存储 | `false` | `true` |
-| `RequiresRuntimeSubblockBridge()` | 拆分 AIV 包装器是否从 runtime 上下文取 subblock id | `true` | `false` |
-| `RequiresNoSplitDualAivDispatch()` | `no_split` 混合 kernel 是否仍需在两个 AIV lane 上同时下发 | `true` | `false` |
-| `SplitsCubeToVectorTransportInHardware()` | 切分的 Cube-to-Vector push 是否由硬件把传输的 extent 各分一半给两个 AIV lane（此时该 extent 即 lane 划分） | `false` | `true` |
-| `GetL0cMAlignment(dtype)` | L0C 切分、dbC 容量与分配共同使用的物理 M 行对齐 | INT32 为 32；其余为 16 | 16 |
-| `BuildCrossCoreTransferView(dest, view)` | 跨核传输边界处的 tile 视图 | Mat/Left/Right 转 NZ；Vec 保持原样 | Mat/Left/Right 转 NZ（a5 硬件要求边界为 fractal）；Vec 保持原样 |
-
-`tile.rsqrt(high_precision=True)` 不适用此告警钩子：它要求 scratch tile，并为 A5 生成 `precisionType`；A2/A3 虽然忽略选择器，但会通过 scratch 重载兑现高精度请求。精度由显式属性选择，不再仅由 scratch 是否存在决定。
-
-`tile.rem(high_precision=True)` 同样不触发该告警：PTO-ISA `83b1b2b52` 已在 A2/A3 上实现 FP32 高精度 TREM 算法，代码生成会先验证它所需的更大 scratch 容量。
-
-`SupportsRuntimeBoundLocalSoftwarePipeline()` 默认返回 `false`，在后端启用这条降低
-路径前保留既有循环回退行为。该查询独立于跨核传输，不表示硬件是否支持相关事件。
+可用 `PassManager.get_strategy(backend=target)` 显式指定后端。
+否则，管理器从活动上下文或全局配置中选择后端。尚未选择目标时，独立构建流水线使用 910 的顺序，并保持全局后端未配置。
 
 ## 注册算子规则
 
@@ -186,36 +157,17 @@ PyPTO 和 DSA-RP 在 `InitMemRef` 中根据返回的规格生成显式临时空�
 分配隐式临时空间。代码生成会为依赖临时空间的转换提供静态有效范围视图。
 调用方显式传入的临时空间保持原样，并沿用既有检查。
 
-## 内存容量来源
+## 内存容量
 
-`BackendHandler::GetCapacityBytes(memory_space)` 调用 handler 所属后端的
-`Backend::GetMemSize()`。SoC 是容量的唯一来源；handler 不重复保存数值，也不乘以核数
-或 die 数。查询返回一个匹配内存组件的字节容量，类型为 `uint64_t`；SoC 未建模该空间
-时返回 `0`。若多个核都有该空间，返回第一个匹配组件的容量。未建模不表示硬件没有该内存。
+`Backend::GetMemSize(space)` 与 `backend.get_mem_size(space)` 返回所属 SoC 中第一个匹配内存组件的字节容量。
+未建模的空间返回零。该值是单个组件的容量，无需乘以核数或 die 数。
 
-L0A、L0B、L0C、Bias、L1 分别使用 `MemorySpace::Left`、`Right`、`Acc`、`Bias`、`Mat`。
-同一个接口也能查询 `Vec` 和 scale 内存。Python 接口为
-`handler.get_capacity_bytes(memory_space)`。两种语言原有的五个独立容量方法均由该统一查询
-替代。即使尚未配置全局目标，或者当前配置了另一种后端，显式查询该后端的 handler 仍能
-返回正确容量。对齐规则、最小 tile 维度和成本模型参数仍与容量分别维护。
+## 新增后端
 
-## 新增后端流程
-
-1. 在 `src/backend/<arch>/backend_<arch>.cpp` 中实现 `Backend<Arch>` 子类，
-   并把源文件加入 `CMakeLists.txt`。实现 `GetArchFamily()`，并在构造期间注册扩展实例。
-2. 在 `src/backend/<arch>/backend_<arch>_handler.cpp` 中实现
-   `Backend<Arch>Handler` 子类。以所属后端引用初始化基类，该后端的生命周期必须长于
-   handler。内置 handler 使用后端单例；后端构造期间不能反过来请求 handler，避免单例
-   初始化重入。
-3. 让 `Backend<Arch>::GetHandler()` 返回你的 handler 单例。
-4. 在 `src/backend/common/backend.cpp` 中给 `GetBackendInstance` 和
-   `BackendTypeToString` 各加一行，并在 `BackendType` 枚举中添加新值。
-   同时将新后端加入同一文件中的 `GetBuiltInBackends()`，并注册其 `sync::ResourceCatalog`，
-   以支持按目标名称查询同步资源目录。
-
-可以用
-`tests/ut/backend/test_backend_handler.py` 配合 `tests/ut/ir/transforms/` 与
-`tests/ut/codegen/` 里的回归测试做验证。
+1. 在架构族目录下添加具体后端，并在其翻译单元中注册单例。
+2. 注册算子规则和不可变扩展，按需覆写降级接口以追加目标 pass。
+3. 使用 `pypto.backend.driver` 中的 `register_compile_driver(arch_family, driver)` 注册编译驱动。
+   `generate` 返回产物文件映射，`multi_chip_orch_names` 返回编排入口名集合。Ascend 驱动按需加载。
 
 ## Python 访问方式
 
@@ -228,7 +180,9 @@ from pypto.pypto_core import backend, passes
 target = backend.get_backend_instance(backend.BackendType.Ascend950)
 target.get_arch_family()  # "ascend"
 target.get_type_name()   # "950"
-target.get_handler().get_pto_target_arch()  # "a5"
+target.get_target_name()  # "a5"
+spec = backend.get_ascend_target_spec(target)
+assert spec is not None and spec.pto_target_arch == "a5"
 
 ctx = passes.PassContext([])
 configured = ctx.try_get_backend()

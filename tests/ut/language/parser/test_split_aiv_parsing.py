@@ -335,10 +335,12 @@ class TestSplitAivBuildsNode:
         with pytest.raises(ParserSyntaxError, match="requires mode="):
 
             @pl.function
-            def bad(a: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def bad(
+                a: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for aiv_id in pl.split_aiv(2):  # type: ignore[call-arg]
                     _ = aiv_id
-                return a
+                return pl.assemble(destination, a, [0])
 
     def test_split_aiv_rejects_nested(self):
         """A pl.split_aiv loop cannot be nested inside another split_aiv body."""
@@ -643,12 +645,10 @@ class TestSplitTransferTensorForm:
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def bad(
-                out: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-                data: pl.InOut[pld.DistributedTensor[[512, 128], pl.FP32]],
-            ) -> pl.Tensor[[512, 128], pl.FP32]:
+                data: pld.DistributedTensor[[512, 128], pl.FP32],
+            ):
                 for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):  # noqa: B007
                     h = pl.aiv_shard(data)  # noqa: F841
-                return out
 
 
 def test_split_scope_yields_bind_enclosing_if_results():

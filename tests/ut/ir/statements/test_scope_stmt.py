@@ -50,10 +50,12 @@ class TestScopeStmt:
         @pl.program
         class TestProgram:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         printed = TestProgram.as_python()
         assert "with pl.at(level=pl.Level.CORE_GROUP):" in printed

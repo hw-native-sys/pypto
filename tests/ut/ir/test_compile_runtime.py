@@ -445,18 +445,20 @@ def test_kernel_multiple_returns_keep_full_parameter_indices(tmp_path):
             a: pl.Tensor[[16, 16], pl.FP32],
             n: pl.Scalar[pl.INT32],
             c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            d: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 tile = pl.load(a, [0, 0], [16, 16])
                 pl.store(tile, [0, 0], c)
-            return c, c
+                pl.store(tile, [0, 0], d)
+            return c, d
 
     kernel = _compile_artifact(
         MultipleReturns, output_dir=str(tmp_path), skip_ptoas=True, contract=ArtifactExecutionMode.KERNEL
     )
     assert isinstance(kernel, CompiledArtifact) and kernel.metadata is not None
     assert kernel.metadata.parameters[1].shape is None
-    assert kernel.metadata.return_aliases == (2, 2)
+    assert kernel.metadata.return_aliases == (2, 3)
 
 
 @pytest.mark.parametrize("contract", ["PROGRAM", "KERNEL"])
@@ -680,6 +682,36 @@ def test_kernel_cannot_return_a_narrowed_external_view(tmp_path):
         _compile_artifact(
             NarrowedReturn, output_dir=str(tmp_path), skip_ptoas=True, contract=ArtifactExecutionMode.KERNEL
         )
+
+
+def test_compile_dispatch_and_partial_output(tmp_path, monkeypatch):
+    # A family override must reach both stages of the public compile entry point.
+    from pypto.backend import driver, pto_backend  # noqa: PLC0415
+
+    calls = []
+
+    class RecordingDriver(driver.AscendPtoCompileDriver):
+        def generate(self, *args, **kwargs):
+            calls.append("generate")
+            return super().generate(*args, **kwargs)
+
+        def multi_chip_orch_names(self, program):
+            calls.append("multi_chip_orch_names")
+            return super().multi_chip_orch_names(program)
+
+    monkeypatch.setattr(driver, "_drivers", {})
+    driver.register_compile_driver("ascend", RecordingDriver())
+    ir_compile(VectorAdd, output_dir=str(tmp_path / "complete"), skip_ptoas=True)
+    assert calls == ["generate", "multi_chip_orch_names"]
+
+    def fail(*args, **kwargs):
+        raise pto_backend.PartialCodegenError("partial output", {"partial.pto": "generated"})
+
+    monkeypatch.setattr(pto_backend, "generate", fail)
+    with pytest.raises(driver.PartialCodegenError) as error:
+        ir_compile(VectorAdd, output_dir=str(tmp_path / "partial"), skip_ptoas=True)
+    assert error.value.report == "partial output"
+    assert (tmp_path / "partial" / "partial.pto").read_text() == error.value.files["partial.pto"]
 
 
 if __name__ == "__main__":

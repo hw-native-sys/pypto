@@ -22,7 +22,6 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -212,7 +211,7 @@ class DisqualifyingUseCollector : public IRVisitor {
 /// allocation from the largest tile bound to any of its slots.
 class PinnedAllocCollector : public IRVisitor {
  public:
-  explicit PinnedAllocCollector(const backend::BackendHandler* handler) : handler_(handler) {}
+  explicit PinnedAllocCollector(const backend::Backend* backend) : backend_(backend) {}
 
   /// Pinned bytes already spoken for, per memory space.
   [[nodiscard]] std::map<MemorySpace, uint64_t> BytesPerSpace() const {
@@ -249,7 +248,7 @@ class PinnedAllocCollector : public IRVisitor {
     if (!memref || !memref->base_ || !memref->is_pinned_) return;
     const auto& space_opt = tile_type->memory_space_;
     if (!space_opt.has_value()) return;
-    auto size = utils::StaticPhysicalAllocationBytes(tile_type, *space_opt, handler_);
+    auto size = utils::StaticPhysicalAllocationBytes(tile_type, *space_opt, backend_);
     if (!size.has_value()) return;
 
     auto& alloc = allocs_[memref->base_.get()];
@@ -259,7 +258,7 @@ class PinnedAllocCollector : public IRVisitor {
     alloc.slot_count = std::max(alloc.slot_count, static_cast<uint64_t>(memref->slot_count_));
   }
 
-  const backend::BackendHandler* handler_;
+  const backend::Backend* backend_;
   std::map<const Var*, Alloc> allocs_;
 };
 
@@ -503,7 +502,7 @@ class SlotBindingMutator : public IRMutator {
   /// can still overflow on their account — that is ptoas' budget to enforce, not a
   /// footprint this pass introduced.
   bool SlotsFitOnChip(const std::vector<Candidate>& candidates, int64_t factor) {
-    const auto* handler = PassContext::CurrentBackendHandler();
+    const auto* backend = PassContext::CurrentBackend();
     std::map<MemorySpace, uint64_t> added;
     for (const auto& candidate : candidates) {
       const auto& space_opt = candidate.tile_type->memory_space_;
@@ -512,7 +511,7 @@ class SlotBindingMutator : public IRMutator {
       // caller-side invariant.
       if (!space_opt.has_value()) return false;
       const MemorySpace space = *space_opt;
-      auto slot_bytes = utils::StaticPhysicalAllocationBytes(candidate.tile_type, space, handler);
+      auto slot_bytes = utils::StaticPhysicalAllocationBytes(candidate.tile_type, space, backend);
       if (!slot_bytes.has_value()) {
         // No compile-time size means no way to prove the region fits.
         LOG_DEBUG << "LowerPipelineToSlots: declining the loop; '" << candidate.var->name_hint_
@@ -529,11 +528,8 @@ class SlotBindingMutator : public IRMutator {
 
     // An unconfigured backend has no capacity to check against. Mirrors MemoryReuse,
     // which leaves a space whose capacity is unknown ungated rather than guessing.
-    const backend::Backend* be = backend::BackendConfig::IsConfigured() ? backend::GetBackend() : nullptr;
-    if (be == nullptr) return true;
-
     for (const auto& [space, bytes] : added) {
-      const uint64_t capacity = be->GetMemSize(space);
+      const uint64_t capacity = backend->GetMemSize(space);
       if (capacity == 0) continue;  // unknown capacity for this space -> ungated
       const uint64_t committed = committed_slot_bytes_[space];
       if (committed >= capacity || bytes > capacity - committed) {
@@ -636,7 +632,7 @@ FunctionPtr TransformLowerPipelineToSlots(const FunctionPtr& func) {
   if (planner != MemoryPlanner::PtoAS) return func;
 
   SlotBindingMutator mutator;
-  PinnedAllocCollector pinned(ctx->GetBackendHandler());
+  PinnedAllocCollector pinned(ctx->GetBackend());
   pinned.VisitStmt(func->body_);
   mutator.SeedCommittedBytes(pinned.BytesPerSpace());
   auto new_body = mutator.VisitStmt(func->body_);

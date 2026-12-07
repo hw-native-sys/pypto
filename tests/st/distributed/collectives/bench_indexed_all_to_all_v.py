@@ -67,24 +67,24 @@ def build_program(nr: int, capacity: int, width: int, cores: int, indexed: bool,
         inp: pl.Tensor[[total, width], pl.FP32],
         ids: pl.Tensor[[nr, capacity], pl.INT32],
         cnt: pl.Tensor[[nr, 1], pl.INT32],
-        out: pl.Out[pl.Tensor[[total, width], pl.FP32]],
-        rc: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         x: pl.InOut[pld.DistributedTensor[[total, width], pl.FP32]],
         counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         target: pl.InOut[pld.DistributedTensor[[total, width], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, cores], pl.INT32]],
         recv_window: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, width], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
+        out: pl.Out[pl.Tensor[[total, width], pl.FP32]],
+        rc: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
+    ) -> None:
         x, counts = stage_step(inp, cnt, x, counts)
         if indexed:
             recv: pl.Tensor[[nr, 1], pl.INT32] = pl.create_tensor([nr, 1], dtype=pl.INT32)
             for _ in pl.range(repetitions):
                 target = pld.tensor.indexed_all_to_all_v(x, target, signal, counts, recv, ids, core_num=cores)
-            return consume_step(target, recv, out, rc)
+            consume_step(target, recv, out, rc)
         else:
             for _ in pl.range(repetitions):
                 target = pld.tensor.all_to_all_v(x, target, signal, counts, recv_window, core_num=cores)
-            return consume_step(target, recv_window, out, rc)
+            consume_step(target, recv_window, out, rc)
 
     @pl.jit.host
     def main(
@@ -106,7 +106,7 @@ def build_program(nr: int, capacity: int, width: int, cores: int, indexed: bool,
             signal = pld.window(sb, [nr, cores], dtype=pl.INT32)
             recv = pld.window(rb, [nr, 1], dtype=pl.INT32)
             chip_pipeline(
-                inputs[r], ids[r], cnt[r], outputs[r], received[r], x, counts, target, signal, recv, device=r
+                inputs[r], ids[r], cnt[r], x, counts, target, signal, recv, outputs[r], received[r], device=r
             )
         return outputs, received
 

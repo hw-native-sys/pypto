@@ -15,7 +15,6 @@
 #include <cstdint>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -62,13 +61,6 @@ inline void ValidateVecFp8NzStoreOperands(const CallPtr& call, const TileTypePtr
                      static_cast<int>(STPhase::kUnspecified),
              call->span_)
       << "Vec NZ tile.store requires a plain store without atomic, epilogue, or st_phase options";
-}
-
-inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source,
-                                  const TensorTypePtr& destination, const backend::BackendHandler* handler) {
-  CHECK_SPAN(handler && handler->SupportsVecFp8NzGmStore(), call->span_)
-      << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
-  ValidateVecFp8NzStoreOperands(call, source, destination);
 }
 
 inline void ValidateVecFp8NzStore(const CallPtr& call, const TileTypePtr& source,

@@ -1,4 +1,4 @@
-# Backend extensions and BackendHandler
+# Backend extensions and lowering
 
 > Tracking issue [#948](https://github.com/hw-native-sys/pypto/issues/948)
 
@@ -18,14 +18,9 @@ one immutable spec per target. The op rules and extensions are available
 through `PassContext::GetBackend()`. `PassContext::TryGetBackend()` returns
 `nullptr` when no target is configured.
 
-`BackendHandler` is the legacy dispatch interface. `Backend910` and
-`Backend950` expose the `Ascend910Handler` and `Ascend950Handler` singletons
-through `GetHandler()`. Existing pass callers use
-`PassContext::GetBackendHandler()`. The 40 business virtual methods are frozen.
-New backend behavior belongs in an architecture-specific extension or a
-registered op rule. The `check-backend-boundaries` hook enforces the freeze,
-the common backend include boundary, and the exact per-file count of
-remaining direct target checks.
+Concrete Ascend backends live in `backend/ascend/910/` and `backend/ascend/950/`.
+Each registers its singleton getter, serialized type name, and enum name with
+`BackendRegistry`. Enumeration follows enum value order independently of registration order.
 
 ## Choosing where a backend contract belongs
 
@@ -78,8 +73,7 @@ Both built-in targets currently use the default unsupported profile.
 ## Ascend kernel ABI
 
 `AscendTargetSpec` holds the PTOAS target and flags, simulator platform,
-launch API, and target-specific kernel ABI choices. The corresponding handler
-getters read the same specs.
+launch API, and target-specific kernel ABI choices.
 
 `AnalyzeAscendKernelAbi(func, backend)` walks the function body once and
 reports the hidden parameters and wrapper adjustments. PTO codegen and the
@@ -91,43 +85,17 @@ split AIV FIFO calls use the runtime lane. On `Backend950`, the wrapper strips
 the PTOAS single-lane prologue guard for dual-dispatched AIV kernels that
 read the runtime lane.
 
-## Legacy handler interface
+## Building the lowering pipeline
 
-Passes use `PassContext::CurrentBackend()` for typed extensions and
-`PassContext::CurrentBackendHandler()` for handler methods. Both use the active
-context when present and the configured backend when a pass runs standalone.
-A lookup without a configured backend raises `ValueError`.
+`PassManager` builds the 17 frontend and tensor passes, then calls
+`Backend::PopulateLoweringPasses(pipeline, options)`. Both Ascend backends share a recipe.
+With Buffer IR enabled, every planner verifies storage before address allocation.
+PTOAS skips allocation and the allocated-storage verifier. DSA_RP and PTOAS both skip
+legacy memory reuse. The default backend implementation appends zero passes.
 
-| Method | Purpose | `Backend910` | `Backend950` |
-| ------ | ------- | ------------ | ------------ |
-| `SupportCcu()` | Queries the `CcuCollectiveSupport` backend extension | `false` | `true` |
-| `GetPtoTargetArch()` | `module attributes {pto.target_arch = "..."}` | `"a2a3"` | `"a5"` |
-| `GetSyncResourceCatalog()` | Immutable [synchronization resource facts](01-sync_resources.md) owned by this backend | A2/A3 pools | A5 pools |
-| `GetLaunchSpecCoreCountMethod()` | runtime API name for the logical block count on `launch_spec` | `"set_block_num"` | `"set_block_num"` |
-| `GetDefaultSimPlatform()` | default simulator platform | `"a2a3sim"` | `"a5sim"` |
-| `GetExtraPtoasFlags()` | extra ptoas flags | `["--pto-arch", "a3"]` | `["--pto-arch", "a5"]` |
-| `HonorsHighPrecisionAlgorithm()` | PTO-ISA selects a distinct algorithm from the `precisionType` attribute that `high_precision=True` emits; when false, both PTO emitters (Tile op callbacks and Buffer IR) warn that the request is dropped | `false` | `true` |
-| `RequiresGMPipeBuffer()` | inject GM-backed pipe slot in `ExpandMixedKernel` | `true` | `false` |
-| `GetUrmaScatterScratchBytes()` (`get_urma_scatter_scratch_bytes()`) | per-dispatch GM scratch size in bytes for URMA Scatter descriptors | `0` | `4608` |
-| `SupportsRuntimeBoundLocalSoftwarePipeline()` | enable local Vec software-pipeline lowering for runtime trip counts | `true` | `false` |
-| `SupportsLocalPipeDepth()` | local consumer depth can differ from the cross-core transport ring depth | `true` | `false` |
-| `RequiresSplitLoadTpopWorkaround()` | MemoryReuse load + tpop_from_aic in-place hazard guard | `true` | `false` |
-| `RequiresLevel3TmpScratch()` | InitMemRef materialize level-3 explicit tmp; codegen static-view bridges | `true` | `false` |
-| `RequiresVtoCFractalAdapt()` | AIV-side V-to-C fractal adapter `tile.move` | `false` | `true` |
-| `SupportsVecFp8NzGmStore()` | Plain FP8E4M3FN Vec NZ to NZ GM stores; independent of Acc/FIXPIPE stores | `false` | `true` |
-| `RequiresRuntimeSubblockBridge()` | split AIV wrappers source subblock id from runtime | `true` | `false` |
-| `RequiresNoSplitDualAivDispatch()` | `no_split` mixed kernels still dispatch on both AIV lanes | `true` | `false` |
-| `SplitsCubeToVectorTransportInHardware()` | a split Cube-to-Vector push hands each AIV lane half of the transported extent, so that extent is the lane partition | `false` | `true` |
-| `GetL0cMAlignment(dtype)` | physical M-row alignment shared by L0C tiling, dbC capacity, and allocation | 32 for INT32; otherwise 16 | 16 |
-| `BuildCrossCoreTransferView(dest, view)` | layout at cross-core transfer boundary | NZ for Mat/Left/Right; preserve for Vec | NZ for Mat/Left/Right; preserve for Vec (a5 hardware also requires fractal at the boundary) |
-
-`tile.rsqrt(high_precision=True)` is excluded from this warning hook: it requires a scratch tile and emits `precisionType` for A5; A2/A3 honour the request through the scratch overload even though they ignore the selector. Precision is selected by the explicit attribute, never by scratch presence alone.
-
-`tile.rem(high_precision=True)` is also excluded: PTO-ISA `83b1b2b52` implements the FP32 high-precision TREM algorithm on A2/A3. Its larger scratch capacity is validated before emission.
-
-`SupportsRuntimeBoundLocalSoftwarePipeline()` defaults to `false`, preserving
-the existing loop fallback until a backend enables this lowering. It is
-independent of cross-core transport and does not describe hardware event support.
+Pass an explicit backend to `PassManager.get_strategy(backend=target)` to select its recipe.
+Otherwise the manager uses the active context or configured backend. Inspecting a standalone
+pipeline before target selection uses the 910 recipe and leaves global configuration unset.
 
 ## Registered operator rules
 
@@ -158,9 +126,7 @@ for widening on both targets and narrowing on A2/A3.
 `BackendOpInfo::scratch_plan_func`; TSELS also registers its existing dtype and
 MemRef alias checks in `validate_func`. `PTOCodegen` invokes the validator before
 Tile PTO emission. Both backends share `pto_ops_select.cpp`, with target-local
-rules bound once at registration. The four select-specific handler virtuals
-(`GetTselScratchSpec`, `GetTselsScratchSpec`, `SupportsTselDataType`, and
-`SupportsTselsDataType`) have been removed.
+rules bound once at registration.
 
 Passes use `PassContext::GetBackend()` to query operator rules. This accessor
 retains the existing global target resolution; it does not introduce per-context
@@ -190,8 +156,7 @@ workspace/alias metadata remain responsible for lifetime and reuse decisions.
 ### Cast scratch rules
 
 `tile.cast` registers its scratch planner with `f_plan_scratch` alongside codegen
-in `pto_ops_cast.cpp`. The target is captured during registration; no cast-specific
-handler virtual is needed. `InitMemRef` and codegen both call
+in `pto_ops_cast.cpp`. The rule captures the target during registration. `InitMemRef` and codegen both call
 `Backend::PlanOpScratch("tile.cast", request)`.
 
 Cast queries take `source_tile` (the immutable physical and valid geometry),
@@ -216,43 +181,19 @@ ownership of implicit scratch. Codegen supplies static-valid views for the
 scratch-backed casts. Caller-provided tmp operands are preserved, rather than
 checked against the compiler's synthesis recipe.
 
-## Memory capacity source
+## Memory capacity
 
-`BackendHandler::GetCapacityBytes(memory_space)` reads `Backend::GetMemSize()`
-on the handler's owning backend. The SoC is the single source for capacities;
-handlers do not repeat numeric limits or multiply them by core/die counts.
-The query returns one matching memory component's byte capacity as `uint64_t`,
-or `0` when the SoC does not model that space. For a space present on multiple
-cores, it returns the first matching component's capacity. An unmodeled space
-is not evidence that the hardware lacks that memory.
+`Backend::GetMemSize(space)` and `backend.get_mem_size(space)` return the byte capacity of the
+first matching memory component in the backend’s SoC, or zero for an unmodeled space.
+Core and die counts do not multiply this per-component limit.
 
-Pass `MemorySpace::Left`, `Right`, `Acc`, `Bias`, or `Mat` for L0A, L0B, L0C,
-Bias, or L1, respectively. The same API also queries `Vec` and the scale memories.
-Python exposes `handler.get_capacity_bytes(memory_space)`. This unified query
-replaces the five separate L0A/L0B/L0C/Bias/Mat capacity methods in both languages.
-Explicit backend queries work even when no global target is configured, or when
-a different target is active. Alignment rules, minimum tile dimensions, and
-cost-model parameters remain separate from capacity.
+## Adding a backend
 
-## Adding a new backend
-
-1. Create `Backend<Arch>` in `src/backend/<arch>/backend_<arch>.cpp` (subclass
-   `Backend`). Add the source to `CMakeLists.txt`. Implement `GetArchFamily()`
-   and register the extension instances during construction.
-2. Implement `Backend<Arch>Handler` in
-   `src/backend/<arch>/backend_<arch>_handler.cpp` (subclass `BackendHandler`).
-   Initialize its base with the owning backend reference, which must outlive the
-   handler. Built-in handlers use their backend singleton; backend constructors
-   must not request the handler while that singleton is being initialized.
-3. Override `Backend<Arch>::GetHandler()` to return your handler singleton.
-4. Append the new backend to `BackendType` and to the factory switch in
-   `src/backend/common/backend.cpp` (`GetBackendInstance` and
-   `BackendTypeToString`). Include it in `GetBuiltInBackends()` in the same file and
-   register its `sync::ResourceCatalog` to enable target-name lookup.
-
-Validate with
-`tests/ut/backend/test_backend_handler.py` plus the regression tests in
-`tests/ut/ir/transforms/` and `tests/ut/codegen/`.
+1. Add a concrete backend under its architecture family and register its singleton in its translation unit.
+2. Register op rules and immutable extensions. Override the lowering hook to append target passes.
+3. Register a Python compile driver using `register_compile_driver(arch_family, driver)` from
+   `pypto.backend.driver`. Its `generate` method returns the artifact file map and
+   `multi_chip_orch_names` identifies orchestration entries. The Ascend driver is loaded on demand.
 
 ## Python access
 
@@ -266,7 +207,9 @@ from pypto.pypto_core import backend, passes
 target = backend.get_backend_instance(backend.BackendType.Ascend950)
 target.get_arch_family()  # "ascend"
 target.get_type_name()   # "950"
-target.get_handler().get_pto_target_arch()  # "a5"
+target.get_target_name()  # "a5"
+spec = backend.get_ascend_target_spec(target)
+assert spec is not None and spec.pto_target_arch == "a5"
 
 ctx = passes.PassContext([])
 configured = ctx.try_get_backend()

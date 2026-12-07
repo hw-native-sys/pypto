@@ -25,7 +25,7 @@ def _make_simple_program():
     x = ir.Var("x", ir.ScalarType(dtype), span)
     z = ir.Var("z", ir.ScalarType(dtype), span)
     assign = ir.AssignStmt(z, x, span)
-    func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+    func = ir.Function("test_func", [x], [], assign, span)
     return ir.Program([func], "test_program", span)
 
 
@@ -86,9 +86,8 @@ def _make_non_ssa_program() -> ir.Program:
     @pl.program
     class NonSSA:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
     return NonSSA
 
@@ -103,10 +102,10 @@ def _make_ssa_violating_program() -> ir.Program:
     # Assign to the same Var pointer twice — genuine SSA violation
     assign1 = ir.AssignStmt(result, x, span)
     assign2 = ir.AssignStmt(result, x, span)
-    return_stmt = ir.ReturnStmt([result], span)
+    return_stmt = ir.ReturnStmt(span)
     body = ir.SeqStmts([assign1, assign2, return_stmt], span)
 
-    func = ir.Function("main", [x], [tensor_type], body, span)
+    func = ir.Function("main", [x], [], body, span)
     return ir.Program([func], "test_program", span)
 
 
@@ -116,9 +115,8 @@ def _make_valid_ssa_program() -> ir.Program:
     @pl.program(strict_ssa=True)
     class ValidSSA:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
     return ValidSSA
 

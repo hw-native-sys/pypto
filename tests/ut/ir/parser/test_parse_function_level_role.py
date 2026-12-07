@@ -20,8 +20,10 @@ def test_function_with_level_and_role():
     """@pl.function(level=HOST, role=Worker) sets both."""
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-    def worker(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def worker(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert worker.level == ir.Level.HOST
     assert worker.role == ir.Role.SubWorker
@@ -31,8 +33,10 @@ def test_function_with_level_only():
     """@pl.function(level=GLOBAL) sets level, role defaults to None."""
 
     @pl.function(level=pl.Level.GLOBAL)
-    def orch(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def orch(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert orch.level == ir.Level.GLOBAL
     assert orch.role is None
@@ -42,8 +46,10 @@ def test_function_with_role_only():
     """@pl.function(role=Worker) sets role without level."""
 
     @pl.function(role=pl.Role.SubWorker)
-    def worker(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def worker(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert worker.level is None
     assert worker.role == ir.Role.SubWorker
@@ -53,8 +59,10 @@ def test_function_with_type_and_level():
     """@pl.function(type=Orchestration, level=CHIP) sets both."""
 
     @pl.function(type=pl.FunctionType.Orchestration, level=pl.Level.CHIP)
-    def orch(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def orch(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert orch.func_type == ir.FunctionType.Orchestration
     assert orch.level == ir.Level.CHIP
@@ -67,8 +75,10 @@ def test_function_backward_compat_no_level():
     """Existing @pl.function without level/role still works."""
 
     @pl.function
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert f.level is None
     assert f.role is None
@@ -79,8 +89,10 @@ def test_function_backward_compat_type_only():
     """Existing @pl.function(type=InCore) still works."""
 
     @pl.function(type=pl.FunctionType.InCore)
-    def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def f(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     assert f.func_type == ir.FunctionType.InCore
     # level/role are now auto-derived from func_type
@@ -97,12 +109,16 @@ def test_program_with_level_role():
     @pl.program
     class P:
         @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-        def worker(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def worker(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, x, [0])
 
         @pl.function(level=pl.Level.POD, role=pl.Role.Orchestrator)
-        def orch(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def orch(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, x, [0])
 
     worker_fn = P.get_function("worker")
     assert worker_fn is not None
@@ -123,12 +139,16 @@ def test_program_mixed_with_and_without_level():
     @pl.program
     class P:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, x, [0])
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-        def worker(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def worker(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(destination, x, [0])
 
     main_fn = P.get_function("main")
     assert main_fn is not None
@@ -148,8 +168,10 @@ def test_function_level_role_in_printer():
     """Function with level/role prints correctly."""
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.SubWorker)
-    def worker(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-        return x
+    def worker(
+        x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+    ) -> pl.Tensor[[64], pl.FP32]:
+        return pl.assemble(destination, x, [0])
 
     printed = str(worker)
     assert "Level.HOST" in printed

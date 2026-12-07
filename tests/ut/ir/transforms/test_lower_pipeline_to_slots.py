@@ -1271,7 +1271,7 @@ class TestSoftwarePipeline:
         @pl.program
         class Before:
             @pl.function
-            def main(self, a: pl.Tensor[[8, 64], pl.FP32]) -> pl.Tensor[[8, 64], pl.FP32]:
+            def main(self, a: pl.InOut[pl.Tensor[[8, 64], pl.FP32]]) -> pl.Tensor[[8, 64], pl.FP32]:
                 for i, (acc,) in pl.pipeline(8, stage=3, init_values=(a,)):
                     x: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec] = pl.load(a, [i, 0], [1, 64])
                     y: pl.Tile[[1, 64], pl.FP32, pl.Mem.Vec] = pl.add(x, 1.0)

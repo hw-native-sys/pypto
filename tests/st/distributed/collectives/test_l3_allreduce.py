@@ -72,10 +72,10 @@ class AllReduceMesh:
     def reduce_step(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Four-phase mesh allreduce on window-bound ``data`` / ``signal``."""
         ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
@@ -114,18 +114,18 @@ class AllReduceMesh:
                 acc = pl.add(acc, recv)
 
         # Phase 4: stage-out — reduced accumulator → local output.
-        return pl.store(acc, [0, 0], out)
+        pl.store(acc, [0, 0], out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def chip_orch(
         self,
         inp: pl.Tensor[[1, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Per-device orchestration wrapper around ``reduce_step``."""
-        return self.reduce_step(inp, out, data, signal)
+        self.reduce_step(inp, data, signal, out)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host_orch(
@@ -142,9 +142,9 @@ class AllReduceMesh:
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
             self.chip_orch(
                 inputs[r],
-                outputs[r],
                 data,
                 signal,
+                outputs[r],
                 device=r,
             )
         return outputs

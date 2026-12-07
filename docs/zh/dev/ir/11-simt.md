@@ -329,7 +329,7 @@ AIV 上，避免在不同核上重复执行。
 
 ## 自动资源推导与实现边界
 
-`infer_simt_resources(launch)` 经 `PassContext` 查询目标 `BackendHandler`。
+`infer_simt_resources(launch)` 经 `PassContext` 查询目标的 `AscendSimtSpec`。
 Ascend950 的三个维度乘积不得超过 2,048，寄存器数量按以下规则推导：
 
 | 线程数 | 最大寄存器数 |

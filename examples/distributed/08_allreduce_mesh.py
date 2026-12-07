@@ -67,10 +67,10 @@ class MeshAllreduce:
     def reduce_step(
         self,
         x: pl.Tensor[[1, SIZE], pl.FP32],
-        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Chip kernel: four-phase mesh allreduce — stage, barrier, accumulate, stage-out."""
         ctx = pld.get_comm_ctx(data)
         my_rank = pld.rank(ctx)
@@ -110,18 +110,18 @@ class MeshAllreduce:
                 acc = pl.add(acc, recv)
 
         # Phase 4 — stage-out: the accumulated result is this rank's output.
-        return pl.store(acc, [0, 0], y)
+        pl.store(acc, [0, 0], y)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def per_rank(
         self,
         x: pl.Tensor[[1, SIZE], pl.FP32],
-        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        y: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
+    ):
         """Per-device orchestration: one incore call, on this device."""
-        return self.reduce_step(x, y, data, signal)
+        self.reduce_step(x, data, signal, y)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def mesh_allreduce(
@@ -135,7 +135,7 @@ class MeshAllreduce:
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
             signal = pld.window(signal_buf, [pld.world_size(), 1], dtype=pl.INT32)
-            self.per_rank(x[r], y[r], data, signal, device=r)
+            self.per_rank(x[r], data, signal, y[r], device=r)
         return y
 
 

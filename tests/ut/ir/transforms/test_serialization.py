@@ -310,12 +310,14 @@ class TestCapturedScopeAttrSerialization:
         @pl.program
         class AtProg:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP) as tid0:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.CORE_GROUP, deps=[tid0]) as tid1:  # noqa: F841
                     z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                return pl.assemble(destination, z, [0])
 
         restored = ir.deserialize(ir.serialize(AtProg))
         ir.assert_structural_equal(AtProg, restored, enable_auto_mapping=True)
@@ -1381,12 +1383,11 @@ class TestLeadingCommentsRoundTrip:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # outer
                 for _i in pl.range(4):  # header
                     # body
                     x = x + 1.0
-                return x
 
         restored = cast(ir.Program, ir.deserialize(ir.serialize(P)))
 

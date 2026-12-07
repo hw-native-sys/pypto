@@ -9,24 +9,54 @@
 
 """Explicit packaging of generated configurations and supported extern sources."""
 
+import json
 import os
-from pathlib import Path
+from collections.abc import Mapping, Sequence
+from pathlib import Path, PurePosixPath
 from types import ModuleType
-from typing import Any
+from typing import Any, cast
 
 from pypto.jit._artifact_manifest import BuildKind, encode_manifest
+from pypto.jit._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
 
 from . import _vpto
 from ._extern_includes import UnsupportedArtifactInput, literal_includes
 from ._prebuilt import _encode_signature, _relative_file, chip_directories
 
 
-def read_kernel_config(path: Path) -> ModuleType:
+def read_kernel_config(path: Path, *, sdk_roots: Mapping[str, SdkRoot] | None = None) -> ModuleType:
     """Execute trusted generated configuration without reading or writing bytecode."""
     module = ModuleType("_pypto_artifact_config")
     module.__file__ = str(path)
+    if sdk_roots is not None:
+        module.__dict__["_SDK_ROOTS"] = sdk_roots
     exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
     return module
+
+
+def resolve_sdk_include_dir(
+    tag: str, relpath: object, *, sdk_roots: Mapping[str, SdkRoot] | None = None
+) -> str:
+    """Expand an artifact SDK reference to an existing directory of the selected installation."""
+    if tag not in ("cann", "pto_isa") or not isinstance(relpath, str) or "\\" in relpath or "\x00" in relpath:
+        raise ValueError(f"Invalid SDK include reference: {tag!r}, {relpath!r}")
+    relative = PurePosixPath(relpath)
+    if relative.is_absolute() or relative.as_posix() != relpath or ".." in relative.parts:
+        raise ValueError(f"Invalid SDK include reference: {tag!r}, {relpath!r}")
+    if sdk_roots is None:
+        sdk_roots = identified_sdk_roots(
+            allow_resolve_pto_isa=tag == "pto_isa", allow_path_lookup=tag == "cann"
+        )
+    sdk = sdk_roots.get(tag)
+    if sdk is None:
+        raise ValueError(f"Cannot identify SDK for extern include: {tag!r}")
+    try:
+        target = (sdk.root / relative).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"Cannot resolve SDK include directory: {tag!r}, {relpath!r}") from exc
+    if not target.is_relative_to(sdk.root) or not target.is_dir():
+        raise ValueError(f"Invalid SDK include directory: {tag!r}, {relpath!r}")
+    return str(target)
 
 
 def _external_path(path: Path) -> Path:
@@ -43,7 +73,8 @@ def _external_path(path: Path) -> Path:
     return path.resolve(strict=True)
 
 
-def _external_files(source: Path, include_dirs: tuple[Path, ...]) -> dict[Path, bytes]:
+def _external_files(source: Path, search_dirs: tuple[tuple[Path, Path | None], ...]) -> dict[Path, bytes]:
+    """Collect local files using compiler include order and SDK roots for containment."""
     files: dict[Path, bytes] = {}
 
     def visit(path: Path) -> None:
@@ -59,30 +90,55 @@ def _external_files(source: Path, include_dirs: tuple[Path, ...]) -> dict[Path, 
                 )
             if Path(name).is_absolute() or "\\" in name:
                 raise UnsupportedArtifactInput(f"Artifact extern includes must be relative: {path}: {name}")
-            candidates = (path.parent / name,) if delimiter == '"' else ()
-            candidates += tuple(root / name for root in include_dirs)
-            dependency = next((p for p in candidates if p.is_file()), None)
-            if dependency is not None:
-                visit(dependency)
-            elif delimiter == '"':
-                raise UnsupportedArtifactInput(f"Unresolved local extern include: {path}: {name}")
+            candidates: list[tuple[Path, Path | None]] = []
+            if delimiter == '"':
+                candidates.append((path.parent / name, None))
+            candidates.extend((directory / name, sdk_root) for directory, sdk_root in search_dirs)
+            for candidate, sdk_root in candidates:
+                if not candidate.is_file():
+                    continue
+                # The SDK version identifies the entire header, including its dependencies.
+                if sdk_root is None:
+                    visit(candidate)
+                elif not candidate.resolve(strict=True).is_relative_to(sdk_root):
+                    raise UnsupportedArtifactInput(
+                        f"Extern include escapes the SDK directory: {path}: {name}"
+                    )
+                break
+            else:
+                if delimiter == '"':
+                    raise UnsupportedArtifactInput(f"Unresolved local extern include: {path}: {name}")
             # Unresolved angle includes belong to the separately identified SDK.
 
     visit(source)
     return files
 
 
-def _package_external(root: Path, kernel: dict[str, Any], index: int) -> None:
+def _package_external(
+    root: Path, kernel: dict[str, Any], index: int, sdk_roots: Mapping[str, SdkRoot] | None = None
+) -> None:
     source = Path(kernel["source"]).absolute()
     includes = tuple(Path(p).absolute() for p in (kernel.get("extra_include_dirs") or ()))
+    if includes and sdk_roots is None:
+        sdk_roots = identified_sdk_roots()
+    entries: dict[Path, str | dict[str, str]] = {}
+    search_dirs: dict[Path, tuple[Path, Path | None]] = {}
+    for path in includes:
+        if sdk_roots and (ref := classify_include_dir(path, sdk_roots)):
+            tag, relpath, _ = ref
+            sdk_dir = Path(resolve_sdk_include_dir(tag, relpath, sdk_roots=sdk_roots))
+            search_dirs[path] = (sdk_dir, sdk_roots[tag].root)
+            entries[path] = {"sdk": tag, "relpath": relpath}
+    local_dirs = tuple(path for path in includes if path not in search_dirs)
     # Resolve the shared packaging root once: workspace/home/automount aliases
     # above it do not change topology. Links below it still require fallback.
-    lexical_root = Path(os.path.commonpath([source.parent, *includes]))
+    lexical_root = Path(os.path.commonpath([source.parent, *local_dirs]))
     canonical_root = lexical_root.resolve(strict=True)
     source = _external_path(canonical_root / source.relative_to(lexical_root))
-    includes = tuple(_external_path(canonical_root / p.relative_to(lexical_root)) for p in includes)
-    files = _external_files(source, includes)
-    common = Path(os.path.commonpath([str(p.parent) for p in files] + [str(p) for p in includes]))
+    canonical_dirs = {p: _external_path(canonical_root / p.relative_to(lexical_root)) for p in local_dirs}
+    search_dirs.update((original, (path, None)) for original, path in canonical_dirs.items())
+    files = _external_files(source, tuple(search_dirs[path] for path in includes))
+    common = Path(os.path.commonpath([p.parent for p in files] + list(canonical_dirs.values())))
     destination = root / "extern" / str(index)
     for path, data in files.items():
         target = destination / path.relative_to(common)
@@ -90,10 +146,11 @@ def _package_external(root: Path, kernel: dict[str, Any], index: int) -> None:
         target.write_bytes(data)
     relocated = destination / source.relative_to(common)
     kernel["source"] = str(relocated.relative_to(root))
-    relocated_includes = [destination / path.relative_to(common) for path in includes]
-    for path in relocated_includes:
-        path.mkdir(parents=True, exist_ok=True)
-    kernel["extra_include_dirs"] = [str(path.relative_to(root)) for path in relocated_includes]
+    for original, path in canonical_dirs.items():
+        target = destination / path.relative_to(common)
+        target.mkdir(parents=True, exist_ok=True)
+        entries[original] = target.relative_to(root).as_posix()
+    kernel["extra_include_dirs"] = [entries[path] for path in includes]
 
 
 def _local_source(root: Path, source: str) -> str:
@@ -105,13 +162,29 @@ def _local_source(root: Path, source: str) -> str:
     return relative
 
 
-def package_generated_sources(directory: Path, kind: BuildKind) -> None:
+def _sdk_include_refs(entries: list[dict[str, Any]]) -> dict[tuple[int, int], tuple[str, str]]:
+    """Index SDK declarations by config entry and compiler search position."""
+    refs: dict[tuple[int, int], tuple[str, str]] = {}
+    for index, entry in enumerate(entries):
+        include_dirs: Sequence[object] = entry.get("extra_include_dirs") or ()
+        for position, value in enumerate(include_dirs):
+            if isinstance(value, dict):
+                fields = cast("dict[str, Any]", value)
+                if fields.keys() != {"sdk", "relpath"} or fields["sdk"] not in ("cann", "pto_isa"):
+                    raise ValueError(f"Invalid SDK include reference: {fields!r}")
+                refs[index, position] = (fields["sdk"], fields["relpath"])
+    return refs
+
+
+def package_generated_sources(
+    directory: Path, kind: BuildKind, *, sdk_roots: Mapping[str, SdkRoot] | None = None
+) -> None:
     """Make a private generated tree self-contained before GENERATED publication.
 
     Literal local extern include graphs are supported. UnsupportedArtifactInput
     identifies packaging limitations for caller-owned private fallback; other
-    failures propagate unchanged. SDK angle includes remain
-    supplied by the explicitly identified toolchain. This mutates only the
+    failures propagate unchanged. Identified SDK include directories are
+    recorded relative to the SDK installation. This mutates only the
     caller's private tree, never an ArtifactHandle's published directory.
     """
     directory = directory.resolve()
@@ -122,7 +195,9 @@ def package_generated_sources(directory: Path, kind: BuildKind) -> None:
         kernels = [dict(k) for k in config.KERNELS]
         for index, kernel in enumerate(kernels):
             if kernel.get("external", False):
-                _package_external(chip, kernel, index)
+                if sdk_roots is None and kernel.get("extra_include_dirs"):
+                    sdk_roots = identified_sdk_roots()
+                _package_external(chip, kernel, index, sdk_roots)
             else:
                 kernel["source"] = _local_source(chip, kernel["source"])
             kernel["signature"] = _encode_signature(kernel.get("signature", []))
@@ -154,18 +229,31 @@ def package_generated_sources(directory: Path, kind: BuildKind) -> None:
         }
         runtime_config = getattr(config, "RUNTIME_CONFIG", {})
         # Reject non-serializable build inputs instead of persisting repr(object).
-        metadata = encode_manifest(
-            {
-                "kernels": kernels,
-                "orchestration": orchestration,
-                "runtime": runtime_config,
-                "ccu_modules": ccu_modules,
-                "ccu_options": ccu_options,
-            }
-        )
-        (chip / "kernel_config.json").write_bytes(metadata)
+        record: dict[str, Any] = {
+            "kernels": kernels,
+            "orchestration": orchestration,
+            "runtime": runtime_config,
+            "ccu_modules": ccu_modules,
+            "ccu_options": ccu_options,
+        }
+        sdk_refs = _sdk_include_refs([orchestration, *kernels])
+        sdk_import = ""
+        expand_include = "str(_ROOT_DIR / p)"
+        if sdk_refs:
+            assert sdk_roots is not None
+            record["sdk_versions"] = {tag: sdk_roots[tag].version for tag, _ in sdk_refs.values()}
+            sdk_import = (
+                "from pypto.runtime._artifact_sources import "
+                "resolve_sdk_include_dir as _resolve_sdk_include_dir\n"
+            )
+            expand_include = (
+                "_resolve_sdk_include_dir(p['sdk'], p['relpath'], sdk_roots=globals().get('_SDK_ROOTS')) "
+                "if isinstance(p, dict) else str(_ROOT_DIR / p)"
+            )
+        (chip / "kernel_config.json").write_bytes(encode_manifest(record))
         text = (
             "from pathlib import Path\n"
+            f"{sdk_import}"
             "from simpler.task_interface import ArgDirection as _D\n"
             "_ROOT_DIR = Path(__file__).parent\n"
             f"KERNELS = {kernels!r}\n"
@@ -177,7 +265,7 @@ def package_generated_sources(directory: Path, kind: BuildKind) -> None:
             "    _entry['signature'] = [getattr(_D, s) for s in _entry['signature']]\n"
             "    if 'extra_include_dirs' in _entry:\n"
             "        _entry['extra_include_dirs'] = [\n"
-            "            str(_ROOT_DIR / p) for p in _entry['extra_include_dirs']]\n"
+            f"            {expand_include} for p in _entry['extra_include_dirs']]\n"
             "    if 'vpto_sources' in _entry:\n"
             "        _entry['vpto_sources'] = [\n"
             "            str(_ROOT_DIR / p) for p in (_entry['vpto_sources'] or [])]\n"
@@ -186,22 +274,52 @@ def package_generated_sources(directory: Path, kind: BuildKind) -> None:
         (chip / "kernel_config.py").write_text(text, encoding="utf-8")
 
 
-def validate_generated_sources(directory: Path, kind: BuildKind) -> None:
+def validate_generated_sources(
+    directory: Path, kind: BuildKind, *, sdk_roots: Mapping[str, SdkRoot] | None = None
+) -> None:
     """Reject generated handles that still depend on an external source tree."""
     directory = directory.resolve()
     for chip in chip_directories(directory, kind).values():
-        config = read_kernel_config(chip / "kernel_config.py")
+        metadata = chip / "kernel_config.json"
+        record: dict[str, Any] = (
+            json.loads(_relative_file(chip, metadata.name).read_bytes()) if metadata.is_file() else {}
+        )
+        refs = _sdk_include_refs([record.get("orchestration", {}), *record.get("kernels", [])])
+        tags = {tag for tag, _ in refs.values()}
+        versions = record.get("sdk_versions", {})
+        if not isinstance(versions, dict) or not all(
+            isinstance(tag, str) and isinstance(version, str)
+            for tag, version in cast("dict[object, object]", versions).items()
+        ):
+            raise ValueError("sdk_versions must be a dictionary mapping SDK tags to version strings")
+        sdk_versions = cast("dict[str, str]", versions)
+        if missing := tags - sdk_versions.keys():
+            raise ValueError(f"sdk_versions is missing referenced SDK tags: {', '.join(sorted(missing))}")
+        roots = sdk_roots
+        if tags and roots is None:
+            roots = identified_sdk_roots(
+                allow_resolve_pto_isa="pto_isa" in tags, allow_path_lookup="cann" in tags
+            )
+        for tag, version in sdk_versions.items():
+            if not roots or tag not in roots or roots[tag].version != version:
+                raise ValueError(
+                    f"Extern SDK version changed since generation: {tag!r}, expected {version!r}"
+                )
+        config = read_kernel_config(chip / "kernel_config.py", sdk_roots=roots)
         for module in getattr(config, "CCU_MODULES", []):
             _local_source(chip, str(chip / module["source"]))
-        for entry in [*config.KERNELS, config.ORCHESTRATION]:
+        for index, entry in enumerate([config.ORCHESTRATION, *config.KERNELS]):
             _local_source(chip, entry["source"])
             for helper in _vpto.source_paths(entry.get("vpto_sources")):
                 _local_source(chip, helper)
-            for include in entry.get("extra_include_dirs") or ():
+            for position, include in enumerate(entry.get("extra_include_dirs") or ()):
                 # Empty include directories have no payload and are intentionally
                 # omitted by ArtifactStore. A missing -I directory is harmless.
                 path = Path(include).resolve()
                 if path != chip and chip not in path.parents:
+                    ref = refs.get((index, position))
+                    if ref and str(path) == resolve_sdk_include_dir(*ref, sdk_roots=roots):
+                        continue
                     raise ValueError(f"External include directory is outside the artifact: {path}")
                 if path.exists() and not path.is_dir():
                     raise ValueError(f"External include path is not a directory: {path}")

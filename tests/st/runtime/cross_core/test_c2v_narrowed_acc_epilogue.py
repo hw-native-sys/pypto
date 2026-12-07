@@ -191,10 +191,9 @@ class _StagedKSplitCase(PTOTestCase):
                 scale: pl.Tensor[[M_TILE, 1], pl.FP32],
                 out: pl.InOut[pl.Tensor[[M_TILE, N_TILE], pl.FP32]],
                 acc_gm: pl.InOut[pl.Tensor[[M_TILE, N_TILE], pl.INT32]],
-            ) -> pl.Tensor[[M_TILE, N_TILE], pl.FP32]:
+            ):
                 acc_gm = self.cube(x, w, acc_gm)
                 out = self.dequant(acc_gm, scale, out)
-                return out
 
         return StagedKSplitProgram
 
@@ -261,10 +260,9 @@ class _CarriedKLoopCase(PTOTestCase):
                 scale: pl.Tensor[[M_TILE, 1], pl.FP32],
                 out: pl.InOut[pl.Tensor[[M_TILE, N_TILE], pl.FP32]],
                 acc_gm: pl.InOut[pl.Tensor[[M_TILE, N_TILE], pl.INT32]],
-            ) -> pl.Tensor[[M_TILE, N_TILE], pl.FP32]:
+            ):
                 acc_gm = self.cube(x, w, acc_gm)
                 out = self.dequant(acc_gm, scale, out)
-                return out
 
         return CarriedKLoopProgram
 

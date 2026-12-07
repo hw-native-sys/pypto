@@ -389,7 +389,7 @@ class TestBasic:
                 input_b: pl.Tensor[[32, 32], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-            ) -> pl.Tensor[[32, 32], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(input_a, [0, 0], [64, 64])
                 _result_a: pl.Tensor[[64, 64], pl.FP32] = pl.store(tile_a, [0, 0], output_a)
                 tile_b: pl.Tile[[32, 32], pl.FP32, pl.MemorySpace.Vec] = pl.load(input_b, [0, 0], [32, 32])
@@ -398,7 +398,7 @@ class TestBasic:
                 tile_f: pl.Tile[[32, 32], pl.FP32, pl.MemorySpace.Vec] = pl.load(input_b, [0, 0], [32, 32])
                 _result_e: pl.Tensor[[64, 64], pl.FP32] = pl.store(tile_e, [0, 0], output_a)
                 result_f: pl.Tensor[[32, 32], pl.FP32] = pl.store(tile_f, [0, 0], output_b)
-                return result_f
+                return _result_e, result_f
 
         # tile_b fits in the dead tile_a allocation; tile_f overlaps tile_e
         # and needs its own smaller allocation.
@@ -411,7 +411,7 @@ class TestBasic:
                 input_b: pl.Tensor[[32, 32], pl.FP32, pl.MemRef("mem_ddr_1", 0, 4096)],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)]],
                 output_b: pl.Out[pl.Tensor[[32, 32], pl.FP32, pl.MemRef("mem_ddr_3", 0, 4096)]],
-            ) -> pl.Tensor[[32, 32], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
                 mem_vec_4: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 mem_vec_5: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 4096)
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemRef(mem_vec_4, 0, 16384), pl.Mem.Vec] = pl.tile.load(
@@ -438,7 +438,7 @@ class TestBasic:
                 result_f: pl.Tensor[[32, 32], pl.FP32, pl.MemRef("mem_ddr_3", 0, 4096)] = pl.tile.store(
                     tile_f, [0, 0], output_b
                 )
-                return result_f
+                return _result_e, result_f
 
         After = _run_pipeline(Before)
         ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
@@ -766,7 +766,7 @@ class TestFillpad:
                 input_a: pl.Tensor[[64, 64], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0], [64, 64], valid_shape=[48, 64]
                 )
@@ -781,7 +781,7 @@ class TestFillpad:
                     tile_b, pad_value=pl.PadValue.min
                 )
                 result: pl.Tensor[[64, 64], pl.FP32] = pl.store(padded_min, [0, 0], output_b)
-                return result
+                return _res_a, result
 
         # All four tiles chain-reuse mem_vec_3: tile_a/tile_b (valid_shape view)
         # and padded_max/padded_min (different pad views) have non-overlapping
@@ -794,7 +794,7 @@ class TestFillpad:
                 input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 tile_a: pl.Tile[
                     [64, 64],
@@ -830,7 +830,7 @@ class TestFillpad:
                 result: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)] = pl.tile.store(
                     padded_min, [0, 0], output_b
                 )
-                return result
+                return _res_a, result
 
         After = _run_pipeline(Before)
         ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
@@ -846,7 +846,7 @@ class TestFillpad:
                 input_a: pl.Tensor[[64, 64], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0], [64, 64], valid_shape=[48, 64]
                 )
@@ -861,7 +861,7 @@ class TestFillpad:
                     tile_b, pad_value=pl.PadValue.max
                 )
                 result: pl.Tensor[[64, 64], pl.FP32] = pl.store(padded_b, [0, 0], output_b)
-                return result
+                return _res_a, result
 
         # All four tiles share mem_vec_3: tile_a/tile_b (valid_shape view) and
         # padded_a/padded_b (identical PadValue.max view) chain-reuse one buffer.
@@ -873,7 +873,7 @@ class TestFillpad:
                 input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 tile_a: pl.Tile[
                     [64, 64],
@@ -909,7 +909,7 @@ class TestFillpad:
                 result: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)] = pl.tile.store(
                     padded_b, [0, 0], output_b
                 )
-                return result
+                return _res_a, result
 
         After = _run_pipeline(Before)
         ir.assert_structural_equal(without_call_memrefs(After), without_call_memrefs(Expected))
@@ -935,7 +935,7 @@ class TestValidShapeDivergence:
                 input_a: pl.Tensor[[64, 64], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0], [64, 64], valid_shape=[48, 64]
                 )
@@ -944,7 +944,7 @@ class TestValidShapeDivergence:
                     input_a, [0, 0], [64, 64], valid_shape=[32, 64]
                 )
                 result: pl.Tensor[[64, 64], pl.FP32] = pl.store(tile_b, [0, 0], output_b)
-                return result
+                return _res_a, result
 
         @pl.program
         class Expected:
@@ -954,7 +954,7 @@ class TestValidShapeDivergence:
                 input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 tile_a: pl.Tile[
                     [64, 64],
@@ -976,7 +976,7 @@ class TestValidShapeDivergence:
                 result: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)] = pl.tile.store(
                     tile_b, [0, 0], output_b
                 )
-                return result
+                return _res_a, result
 
         After = _run_pipeline(Before)
         ir.assert_structural_equal(
@@ -994,7 +994,7 @@ class TestValidShapeDivergence:
                 input_a: pl.Tensor[[4, 64, 64], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[4, 64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[4, 64, 64], pl.FP32]],
-            ) -> pl.Tensor[[4, 64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[4, 64, 64], pl.FP32], pl.Tensor[[4, 64, 64], pl.FP32]]:
                 tile_a: pl.Tile[[4, 64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0, 0], [4, 64, 64], valid_shape=[4, 48, 64]
                 )
@@ -1003,7 +1003,7 @@ class TestValidShapeDivergence:
                     input_a, [0, 0, 0], [4, 64, 64], valid_shape=[4, 32, 64]
                 )
                 result: pl.Tensor[[4, 64, 64], pl.FP32] = pl.store(tile_b, [0, 0, 0], output_b)
-                return result
+                return _res_a, result
 
         After = _run_pipeline(Before)
         # Collect base_ptr names from every tile AssignStmt in the After IR.
@@ -1043,14 +1043,14 @@ class TestValidShapeDivergence:
                 input_a: pl.Tensor[[64, 64], pl.FP32],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 tile_a: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(
                     input_a, [0, 0], [64, 64], valid_shape=[48, 64]
                 )
                 _res_a: pl.Tensor[[64, 64], pl.FP32] = pl.store(tile_a, [0, 0], output_a)
                 tile_b: pl.Tile[[64, 64], pl.FP32, pl.MemorySpace.Vec] = pl.load(input_a, [0, 0], [64, 64])
                 result: pl.Tensor[[64, 64], pl.FP32] = pl.store(tile_b, [0, 0], output_b)
-                return result
+                return _res_a, result
 
         @pl.program
         class Expected:
@@ -1060,7 +1060,7 @@ class TestValidShapeDivergence:
                 input_a: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_0", 0, 16384)],
                 output_a: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_1", 0, 16384)]],
                 output_b: pl.Out[pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)]],
-            ) -> pl.Tensor[[64, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.FP32], pl.Tensor[[64, 64], pl.FP32]]:
                 mem_vec_3: pl.Ptr = pl.tile.alloc(pl.Mem.Vec, 16384)
                 tile_a: pl.Tile[
                     [64, 64],
@@ -1078,7 +1078,7 @@ class TestValidShapeDivergence:
                 result: pl.Tensor[[64, 64], pl.FP32, pl.MemRef("mem_ddr_2", 0, 16384)] = pl.tile.store(
                     tile_b, [0, 0], output_b
                 )
-                return result
+                return _res_a, result
 
         After = _run_pipeline(Before)
         ir.assert_structural_equal(
@@ -1219,7 +1219,7 @@ class TestViewOps:
                 out_dead: pl.Out[pl.Tensor[[16, 8], pl.FP32]],
                 out0: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
-            ) -> pl.Tensor[[16, 1], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 8], pl.FP32], pl.Tensor[[16, 1], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
                 dead: pl.Tile[[16, 8], pl.FP32, pl.MemorySpace.Vec] = pl.load(dead_in, [0, 0], [16, 8])
                 _sd: pl.Tensor[[16, 8], pl.FP32] = pl.store(dead, [0, 0], out_dead)
                 src: pl.Tile[[16, 8], pl.FP32, pl.MemorySpace.Vec] = pl.load(inp, [0, 0], [16, 8])
@@ -1232,7 +1232,7 @@ class TestViewOps:
                 r1: pl.Tile[[16, 1], pl.FP32, pl.MemorySpace.Vec] = pl.reshape(s1, [16, 1])
                 _o0: pl.Tensor[[16, 1], pl.FP32] = pl.store(r0, [0, 0], out0)
                 result: pl.Tensor[[16, 1], pl.FP32] = pl.store(r1, [0, 0], out1)
-                return result
+                return _sd, _o0, result
 
         After = _run_pipeline(Before)
         func = After.get_function("main")
@@ -1278,7 +1278,7 @@ class TestViewOps:
                 dead_in: pl.Tensor[[16, 16], pl.FP32],
                 out_dead: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[1, 16], pl.FP32]]:
                 dead: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
                     dead_in, [0, 0], [16, 16], target_memory=pl.Mem.Vec
                 )
@@ -1288,7 +1288,7 @@ class TestViewOps:
                 )
                 row: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(src, [1, 16], [3, 0])
                 result = pl.tile.store(row, [0, 0], out)
-                return result
+                return _dead_out, result
 
         After = _run_pipeline(Before)
         ranges = _collect_named_tile_memrefs(After, {"dead", "src", "row"})
@@ -1315,7 +1315,7 @@ class TestViewOps:
                 row_index: pl.Scalar[pl.INDEX],
                 out_dead: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 out: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
-            ) -> pl.Tensor[[1, 16], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[1, 16], pl.FP32]]:
                 dead: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tile.load(
                     dead_in, [0, 0], [16, 16], target_memory=pl.Mem.Vec
                 )
@@ -1325,7 +1325,7 @@ class TestViewOps:
                 )
                 row: pl.Tile[[1, 16], pl.FP32, pl.Mem.Vec] = pl.tile.slice(src, [1, 16], [row_index, 0])
                 result = pl.tile.store(row, [0, 0], out)
-                return result
+                return _dead_out, result
 
         Initialized = passes.init_mem_ref()(Before)
         before = _collect_named_tile_memrefs(Initialized, {"row"})["row"]
@@ -4379,7 +4379,7 @@ class SharedSuffix:
                 cond: pl.Scalar[pl.INDEX],
                 bypass_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 64], pl.FP32], pl.Tensor[[16, 64], pl.FP32]]:
                 sa_mat = pl.tile.load(lhs, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
                 sb_mat = pl.tile.load(rhs, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
                 sa = pl.tile.move(sa_mat, target_memory=pl.Mem.Left)
@@ -4395,7 +4395,7 @@ class SharedSuffix:
                     _bypass_result = pl.tile.store(previous, [0, 0], bypass_out)
                     loop_result = pl.yield_(merged)
                 result = pl.tile.store(loop_result, [0, 0], out)
-                return result
+                return bypass_out, result
 
         with pytest.raises(InternalError, match="cannot reconcile divergent L0C accumulator buffers"):
             _run_pipeline(Before)
@@ -6134,7 +6134,9 @@ class TestL0CrossShapeReuse:
                 out_large: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out_small0: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out_small1: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
-            ) -> pl.Tensor[[16, 256], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 256], pl.FP32], pl.Tensor[[16, 256], pl.FP32], pl.Tensor[[16, 256], pl.FP32]
+            ]:
                 large_lhs_mat = pl.tile.load(large_lhs, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
                 large_rhs_mat = pl.tile.load(large_rhs, [0, 0], [128, 256], target_memory=pl.Mem.Mat)
                 large_l = pl.tile.move(large_lhs_mat, target_memory=pl.Mem.Left)
@@ -6152,7 +6154,7 @@ class TestL0CrossShapeReuse:
                 _stored_small0 = pl.tile.store(small_acc0, [0, 0], out_small0)
                 small_acc1 = pl.tile.matmul(small_l, small_r1)
                 stored_small1 = pl.tile.store(small_acc1, [0, 0], out_small1)
-                return stored_small1
+                return _stored_large, _stored_small0, stored_small1
 
         after_reuse = _run_pipeline(Before)
         ranges = _collect_named_tile_memrefs(after_reuse, {"large_r", "small_r0", "small_r1"})
@@ -6199,7 +6201,9 @@ class TestL0CrossShapeReuse:
                 out_large: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out_small0: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out_small1: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
-            ) -> pl.Tensor[[16, 256], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 256], pl.FP32], pl.Tensor[[16, 256], pl.FP32], pl.Tensor[[16, 256], pl.FP32]
+            ]:
                 large_lhs_mat = pl.tile.load(large_lhs, [0, 0], [16, 128], target_memory=pl.Mem.Mat)
                 large_rhs_mat = pl.tile.load(large_rhs, [0, 0], [128, 256], target_memory=pl.Mem.Mat)
                 large_l = pl.tile.move(large_lhs_mat, target_memory=pl.Mem.Left)
@@ -6219,7 +6223,7 @@ class TestL0CrossShapeReuse:
                 small_r1_view = pl.tile.slice(small_r1, [32, 256], [k_offset, 0])
                 small_acc1 = pl.tile.matmul(small_l_view, small_r1_view)
                 stored_small1 = pl.tile.store(small_acc1, [0, 0], out_small1)
-                return stored_small1
+                return _stored_large, _stored_small0, stored_small1
 
         initialized = passes.init_mem_ref()(Before)
         before_view = _collect_named_tile_memrefs(initialized, {"small_r1_view"})["small_r1_view"]
@@ -6310,7 +6314,12 @@ class TestL0CrossShapeReuse:
                 out_small0: pl.Out[pl.Tensor[[96, 1024], pl.BF16]],
                 out_small1: pl.Out[pl.Tensor[[96, 1024], pl.BF16]],
                 out_dynamic: pl.Out[pl.Tensor[[1024, 32], pl.BF16]],
-            ) -> pl.Tensor[[1024, 32], pl.BF16]:
+            ) -> tuple[
+                pl.Tensor[[32, 1024], pl.BF16],
+                pl.Tensor[[96, 1024], pl.BF16],
+                pl.Tensor[[96, 1024], pl.BF16],
+                pl.Tensor[[1024, 32], pl.BF16],
+            ]:
                 large_mat = pl.tile.load(large, [0, 0], [192, 1024], target_memory=pl.Mem.Mat)
                 large_slice = pl.tile.slice(large_mat, [32, 1024], [0, 0])
                 large_vec = pl.tile.move(large_slice, target_memory=pl.Mem.Vec)
@@ -6327,7 +6336,7 @@ class TestL0CrossShapeReuse:
                 _stored_small1 = pl.tile.store(small_vec1, [0, 0], out_small1)
                 dynamic_vec = pl.tile.move(transposed, target_memory=pl.Mem.Vec)
                 stored_dynamic = pl.tile.store(dynamic_vec, [0, 0], out_dynamic)
-                return stored_dynamic
+                return _stored_large, _stored_small0, _stored_small1, stored_dynamic
 
         after_reuse = _run_pipeline(Before)
         ranges = _collect_named_tile_memrefs(
@@ -6357,7 +6366,9 @@ class TestL0CrossShapeReuse:
                 out_large: pl.Out[pl.Tensor[[64, 1024], pl.BF16]],
                 out_small0: pl.Out[pl.Tensor[[64, 1024], pl.BF16]],
                 out_transposed: pl.Out[pl.Tensor[[1024, 64], pl.BF16]],
-            ) -> pl.Tensor[[1024, 64], pl.BF16]:
+            ) -> tuple[
+                pl.Tensor[[64, 1024], pl.BF16], pl.Tensor[[64, 1024], pl.BF16], pl.Tensor[[1024, 64], pl.BF16]
+            ]:
                 large_mat = pl.tile.load(large, [0, 0], [256, 1024], target_memory=pl.Mem.Mat)
                 large_slice = pl.tile.slice(large_mat, [64, 1024], [0, 0])
                 large_vec = pl.tile.move(large_slice, target_memory=pl.Mem.Vec)
@@ -6372,7 +6383,7 @@ class TestL0CrossShapeReuse:
                 _stored_small0 = pl.tile.store(small0_vec, [0, 0], out_small0)
                 transposed_vec = pl.tile.move(transposed, target_memory=pl.Mem.Vec)
                 stored_transposed = pl.tile.store(transposed_vec, [0, 0], out_transposed)
-                return stored_transposed
+                return _stored_large, _stored_small0, stored_transposed
 
         after_reuse = _run_pipeline(Before)
         ranges = _collect_named_tile_memrefs(
@@ -6412,7 +6423,7 @@ class TestL0CrossShapeReuse:
                 d: pl.Tensor[[128, 128], pl.BF16],
                 out1: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 out2: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 256], pl.FP32], pl.Tensor[[16, 128], pl.FP32]]:
                 a_mat: pl.Tile[[16, 64], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     a, [0, 0], [16, 64], target_memory=pl.Mem.Mat
                 )
@@ -6441,7 +6452,7 @@ class TestL0CrossShapeReuse:
                 )
                 m2: pl.Tile[[16, 128], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lc, rd)
                 out2 = pl.store(m2, [0, 0], out2)
-                return out2
+                return out1, out2
 
         After = _run_pipeline(Before)
 
@@ -6560,7 +6571,7 @@ class TestStorageLayoutReuse:
                 inp: pl.Tensor[[64, 64], pl.BF16],
                 out_a: pl.Out[pl.Tensor[[64, 64], pl.BF16]],
                 out_b: pl.Out[pl.Tensor[[64, 64], pl.BF16]],
-            ) -> pl.Tensor[[64, 64], pl.BF16]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.BF16], pl.Tensor[[64, 64], pl.BF16]]:
                 tile_a: pl.Tile[
                     [64, 64],
                     pl.BF16,
@@ -6583,7 +6594,7 @@ class TestStorageLayoutReuse:
                     ),
                 ] = pl.tile.load(inp, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
                 result: pl.Tensor[[64, 64], pl.BF16] = pl.tile.store(tile_b, [0, 0], out_b)
-                return result
+                return _a, result
 
         After = _run_pipeline(Before)
         bases = _collect_tile_memref_bases(After)
@@ -6604,7 +6615,7 @@ class TestStorageLayoutReuse:
                 inp: pl.Tensor[[64, 64], pl.BF16],
                 out_a: pl.Out[pl.Tensor[[64, 64], pl.BF16]],
                 out_b: pl.Out[pl.Tensor[[64, 64], pl.BF16]],
-            ) -> pl.Tensor[[64, 64], pl.BF16]:
+            ) -> tuple[pl.Tensor[[64, 64], pl.BF16], pl.Tensor[[64, 64], pl.BF16]]:
                 tile_a: pl.Tile[[64, 64], pl.BF16, pl.Mem.Vec] = pl.tile.load(
                     inp, [0, 0], [64, 64], target_memory=pl.Mem.Vec
                 )
@@ -6613,7 +6624,7 @@ class TestStorageLayoutReuse:
                     inp, [0, 0], [64, 64], target_memory=pl.Mem.Vec
                 )
                 result: pl.Tensor[[64, 64], pl.BF16] = pl.tile.store(tile_b, [0, 0], out_b)
-                return result
+                return _a, result
 
         After = _run_pipeline(Before)
         bases = _collect_tile_memref_bases(After)
@@ -6990,7 +7001,12 @@ class TestCarryOutputAlias:
                 out_subc: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
                 out_addsc: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
                 out_subsc: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
-            ) -> pl.Tensor[[8, 16], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[8, 16], pl.FP32],
+                pl.Tensor[[8, 16], pl.FP32],
+                pl.Tensor[[8, 16], pl.FP32],
+                pl.Tensor[[8, 16], pl.FP32],
+            ]:
                 addc_src0: pl.Tile[[8, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(a, [0, 0], [8, 16])
                 addc_src1: pl.Tile[[8, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(b, [0, 0], [8, 16])
                 addc_carry: pl.Tile[[8, 16], pl.FP32, pl.MemorySpace.Vec] = pl.load(carry, [0, 0], [8, 16])
@@ -7020,7 +7036,7 @@ class TestCarryOutputAlias:
                     subsc_src0, 1.0, subsc_carry
                 )
                 result: pl.Tensor[[8, 16], pl.FP32] = pl.store(subsc_dst, [0, 0], out_subsc)
-                return result
+                return _stored_addc, _stored_subc, _stored_addsc, result
 
         after = _run_pipeline(Before)
         bases = _collect_tile_memref_bases(after)
@@ -8162,7 +8178,9 @@ class TestCapacityGatedReuse:
                 out0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
                 out2: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32]
+            ]:
                 a0m: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     a0, [0, 0], [16, 128], target_memory=pl.Mem.Mat
                 )
@@ -8199,7 +8217,7 @@ class TestCapacityGatedReuse:
                 )
                 m2: pl.Tile[[16, 128], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(l2, r2)
                 out2 = pl.store(m2, [0, 0], out2)
-                return out2
+                return out0, out1, out2
 
         After = passes.memory_reuse()(passes.init_mem_ref()(Before))
         bases = self._collect_bases(After, ("r0", "r1", "r2"))
@@ -8228,7 +8246,7 @@ class TestCapacityGatedReuse:
                 b1: pl.Tensor[[32, 32], pl.BF16],
                 out0: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-            ) -> pl.Tensor[[32, 32], pl.FP32]:
+            ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
                 a0m: pl.Tile[[32, 32], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     a0, [0, 0], [32, 32], target_memory=pl.Mem.Mat
                 )
@@ -8253,7 +8271,7 @@ class TestCapacityGatedReuse:
                 )
                 m1: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(l1, r1)
                 out1 = pl.store(m1, [0, 0], out1)
-                return out1
+                return out0, out1
 
         After = passes.memory_reuse()(passes.init_mem_ref()(Before))
         bases = self._collect_bases(After, ("r0", "r1"))
@@ -8277,7 +8295,7 @@ class TestCapacityGatedReuse:
                 b1: pl.Tensor[[32, 32], pl.BF16],
                 out0: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
-            ) -> pl.Tensor[[32, 32], pl.FP32]:
+            ) -> tuple[pl.Tensor[[32, 32], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]:
                 a0m: pl.Tile[[32, 32], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     a0, [0, 0], [32, 32], target_memory=pl.Mem.Mat
                 )
@@ -8302,7 +8320,7 @@ class TestCapacityGatedReuse:
                 )
                 m1: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(l1, r1)
                 out1 = pl.store(m1, [0, 0], out1)
-                return out1
+                return out0, out1
 
         After = passes.memory_reuse()(passes.init_mem_ref()(Before))
         bases = self._collect_bases(After, ("r0", "r1"))
@@ -8339,7 +8357,9 @@ class TestCapacityGatedReuse:
                 out0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
                 out2: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[16, 128], pl.FP32]
+            ]:
                 # np0 sourced + defined at the top and consumed last, so it is live
                 # across both pipeline stages — a genuine co-resident that cannot reuse.
                 a2m: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
@@ -8378,7 +8398,7 @@ class TestCapacityGatedReuse:
                 out1 = pl.store(m1, [0, 0], out1)
                 m2: pl.Tile[[16, 128], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(l2, np0)
                 out2 = pl.store(m2, [0, 0], out2)
-                return out2
+                return out0, out1, out2
 
         with passes.PassContext([passes.ReportInstrument(str(tmp_path))], enable_buffer_ir=False):
             after_reuse = passes.memory_reuse()(passes.init_mem_ref()(Before))
@@ -8599,7 +8619,12 @@ class TestCapacityGatedReuse:
                 outa1: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 outb0: pl.Out[pl.Tensor[[16, 96], pl.FP32]],
                 outb1: pl.Out[pl.Tensor[[16, 96], pl.FP32]],
-            ) -> pl.Tensor[[16, 96], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 64], pl.FP32],
+                pl.Tensor[[16, 64], pl.FP32],
+                pl.Tensor[[16, 96], pl.FP32],
+                pl.Tensor[[16, 96], pl.FP32],
+            ]:
                 lam: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     la, [0, 0], [16, 128], target_memory=pl.Mem.Mat
                 )
@@ -8638,7 +8663,7 @@ class TestCapacityGatedReuse:
                 )
                 mb1: pl.Tile[[16, 96], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lt, rb1)
                 outb1 = pl.store(mb1, [0, 0], outb1)
-                return outb1
+                return outa0, outa1, outb0, outb1
 
         after = passes.memory_reuse()(passes.init_mem_ref()(Before))
         bases = self._collect_bases(after, ("ra0", "ra1", "rb0", "rb1"))
@@ -8668,7 +8693,7 @@ class TestCapacityGatedReuse:
                 x1: pl.Tensor[[128, 96], pl.FP32],
                 out0: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
-            ) -> pl.Tensor[[128, 96], pl.FP32]:
+            ) -> tuple[pl.Tensor[[128, 96], pl.FP32], pl.Tensor[[128, 96], pl.FP32]]:
                 pl.reserve_buffer(name="scratch", size=131072)
                 r0: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.load(
                     x0, [0, 0], [128, 96], target_memory=pl.Mem.Vec, attrs={"pipeline_membership": "0:0"}
@@ -8680,7 +8705,7 @@ class TestCapacityGatedReuse:
                 )
                 s1: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.add(r1, r1)
                 out1 = pl.store(s1, [0, 0], out1)
-                return out1
+                return out0, out1
 
         @pl.program
         class NoReserve:
@@ -8691,7 +8716,7 @@ class TestCapacityGatedReuse:
                 x1: pl.Tensor[[128, 96], pl.FP32],
                 out0: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
                 out1: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
-            ) -> pl.Tensor[[128, 96], pl.FP32]:
+            ) -> tuple[pl.Tensor[[128, 96], pl.FP32], pl.Tensor[[128, 96], pl.FP32]]:
                 r0: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.load(
                     x0, [0, 0], [128, 96], target_memory=pl.Mem.Vec, attrs={"pipeline_membership": "0:0"}
                 )
@@ -8702,7 +8727,7 @@ class TestCapacityGatedReuse:
                 )
                 s1: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.add(r1, r1)
                 out1 = pl.store(s1, [0, 0], out1)
-                return out1
+                return out0, out1
 
         no_r = self._collect_bases(passes.memory_reuse()(passes.init_mem_ref()(NoReserve)), ("r0", "r1"))
         with_r = self._collect_bases(passes.memory_reuse()(passes.init_mem_ref()(WithReserve)), ("r0", "r1"))
@@ -8746,7 +8771,9 @@ class TestCapacityGatedReuse:
                 onp: pl.Out[pl.Tensor[[16, 96], pl.FP32]],
                 oa: pl.Out[pl.Tensor[[16, 96], pl.FP32]],
                 ob: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
-            ) -> pl.Tensor[[16, 96], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 96], pl.FP32], pl.Tensor[[16, 96], pl.FP32], pl.Tensor[[16, 64], pl.FP32]
+            ]:
                 lam: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     la, [0, 0], [16, 128], target_memory=pl.Mem.Mat
                 )
@@ -8794,7 +8821,7 @@ class TestCapacityGatedReuse:
                 ob = pl.store(mb1, [0, 0], ob)
                 mnp: pl.Tile[[16, 96], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lt, np0)
                 onp = pl.store(mnp, [0, 0], onp)
-                return onp
+                return onp, oa, ob
 
         # Empty-instruments context suppresses the autouse SSA verification: this kernel
         # intentionally reassigns `oa`/`ob` per stage (non-SSA input) to model the stage clones.
@@ -8825,7 +8852,7 @@ class TestCapacityGatedReuse:
                 x1: pl.Tensor[[128, 96], pl.FP32],
                 o0: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
                 o1: pl.Out[pl.Tensor[[128, 96], pl.FP32]],
-            ) -> pl.Tensor[[128, 96], pl.FP32]:
+            ) -> tuple[pl.Tensor[[128, 96], pl.FP32], pl.Tensor[[128, 96], pl.FP32]]:
                 r0: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.load(
                     x0, [0, 0], [128, 96], target_memory=pl.Mem.Vec, attrs={"pipeline_membership": "0:0"}
                 )
@@ -8836,7 +8863,7 @@ class TestCapacityGatedReuse:
                 )
                 s1: pl.Tile[[128, 96], pl.FP32, pl.Mem.Vec] = pl.tile.add(r1, r1)
                 o1 = pl.store(s1, [0, 0], o1)
-                return o1
+                return o0, o1
 
         bases = self._collect_bases(passes.memory_reuse()(passes.init_mem_ref()(Before)), ("r0", "r1"))
         assert bases["r0"] is not bases["r1"], (
@@ -8866,7 +8893,12 @@ class TestCapacityGatedReuse:
                 o1: pl.Out[pl.Tensor[[16, 80], pl.FP32]],
                 o2: pl.Out[pl.Tensor[[16, 80], pl.FP32]],
                 o3: pl.Out[pl.Tensor[[16, 80], pl.FP32]],
-            ) -> pl.Tensor[[16, 80], pl.FP32]:
+            ) -> tuple[
+                pl.Tensor[[16, 80], pl.FP32],
+                pl.Tensor[[16, 80], pl.FP32],
+                pl.Tensor[[16, 80], pl.FP32],
+                pl.Tensor[[16, 80], pl.FP32],
+            ]:
                 lam: pl.Tile[[16, 128], pl.BF16, pl.Mem.Mat] = pl.tile.load(
                     la, [0, 0], [16, 128], target_memory=pl.Mem.Mat
                 )
@@ -8904,7 +8936,7 @@ class TestCapacityGatedReuse:
                 o2 = pl.store(m2, [0, 0], o2)
                 m3: pl.Tile[[16, 80], pl.FP32, pl.Mem.Acc] = pl.tile.matmul(lt, r3)
                 o3 = pl.store(m3, [0, 0], o3)
-                return o3
+                return o0, o1, o2, o3
 
         names = ("r0", "r1", "r2", "r3")
         bases = self._collect_bases(passes.memory_reuse()(passes.init_mem_ref()(Before)), names)

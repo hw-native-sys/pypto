@@ -196,7 +196,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise addition: output = lhs + rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -210,7 +210,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise subtraction: output = lhs - rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -224,7 +224,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise multiplication: output = lhs * rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -238,7 +238,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise division: output = lhs / rhs."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -254,7 +254,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar addition: output = tensor + scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -267,7 +267,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar subtraction: output = tensor - scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -280,7 +280,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar multiplication: output = tensor * scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -293,7 +293,7 @@ class BlockOperationsTest:
         self,
         tensor: pl.Tensor[[16, 16], pl.FP32],
         scalar: pl.Scalar[pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise scalar division: output = tensor / scalar."""
         tensor_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(tensor, [0, 0], [16, 16])
@@ -307,7 +307,7 @@ class BlockOperationsTest:
     def kernel_neg(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise negation: output = -input."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -319,7 +319,7 @@ class BlockOperationsTest:
     def kernel_exp(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise exponential: output = exp(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -331,7 +331,7 @@ class BlockOperationsTest:
     def kernel_sqrt(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise square root: output = sqrt(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -343,7 +343,7 @@ class BlockOperationsTest:
     def kernel_rsqrt(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise reciprocal square root: output = 1/sqrt(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -355,7 +355,7 @@ class BlockOperationsTest:
     def kernel_recip(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise reciprocal: output = 1/input."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -367,7 +367,7 @@ class BlockOperationsTest:
     def kernel_log(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise natural logarithm: output = log(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -379,7 +379,7 @@ class BlockOperationsTest:
     def kernel_abs(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise absolute value: output = abs(input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -391,7 +391,7 @@ class BlockOperationsTest:
     def kernel_relu(
         self,
         input_tensor: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise ReLU: output = max(0, input)."""
         input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
@@ -406,7 +406,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise maximum: output = max(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -420,7 +420,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise minimum: output = min(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -434,7 +434,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Element-wise comparison: output = cmp(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
@@ -452,7 +452,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Matmul: output = matmul(lhs, rhs)."""
         lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(
@@ -470,7 +470,7 @@ class BlockOperationsTest:
         self,
         lhs: pl.Tensor[[16, 16], pl.FP32],
         rhs: pl.Tensor[[16, 16], pl.FP32],
-        output: pl.Tensor[[16, 16], pl.FP32],
+        output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         """Matmul_acc: output = matmul_acc(matmul(lhs, rhs), lhs, rhs).
 
@@ -571,7 +571,7 @@ class TestCarryFamilyCodegen:
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 src1: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 src1_tile = pl.load(src1, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -585,7 +585,7 @@ class TestCarryFamilyCodegen:
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 src1: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 src1_tile = pl.load(src1, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -598,7 +598,7 @@ class TestCarryFamilyCodegen:
                 self,
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 carry_tile = pl.load(carry, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -610,7 +610,7 @@ class TestCarryFamilyCodegen:
                 self,
                 src0: pl.Tensor[[16, 16], pl.FP32],
                 carry: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src0_tile = pl.load(src0, [0, 0], [16, 16], valid_shape=[11, 13])
                 carry_tile = pl.load(carry, [0, 0], [16, 16], valid_shape=[11, 13])
@@ -667,7 +667,7 @@ class TestBitwiseScalarFamilyCodegen:
             def kernel_ands(
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 src_tile = pl.load(src, [0, 0], [16, 32])
                 return pl.store(pl.tile.ands(src_tile, 0x55), [0, 0], out)
@@ -677,7 +677,7 @@ class TestBitwiseScalarFamilyCodegen:
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
                 scalar_src: pl.Tensor[[1], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 scalar: pl.Scalar[scalar_dtype] = pl.cast(pl.read(scalar_src, [0]), scalar_dtype)
                 src_tile = pl.load(src, [0, 0], [16, 32])
@@ -688,7 +688,7 @@ class TestBitwiseScalarFamilyCodegen:
                 self,
                 src: pl.Tensor[[16, 32], tile_dtype],
                 scalar_src: pl.Tensor[[1], tile_dtype],
-                out: pl.Tensor[[16, 32], tile_dtype],
+                out: pl.Out[pl.Tensor[[16, 32], tile_dtype]],
             ) -> pl.Tensor[[16, 32], tile_dtype]:
                 scalar: pl.Scalar[scalar_dtype] = pl.cast(pl.read(scalar_src, [0]), scalar_dtype)
                 src_tile = pl.load(src, [0, 0], [16, 32])
@@ -747,7 +747,7 @@ class TestRsqrtHighPrecisionCodegen:
             def kernel_rsqrt_hp(
                 self,
                 input_tensor: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[16, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 input_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(input_tensor, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -785,10 +785,11 @@ class TestRsqrtHighPrecisionCodegen:
             def kernel_rsqrt_hp_tensor(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 y: pl.Tensor[[16, 16], pl.FP32] = pl.rsqrt(x, high_precision=True)
-                return y
+                out = pl.assemble(out, y, [0, 0])
+                return out
 
         mlir = self._generate_mlir(Prog, backend_type)
         assert "pto.trsqrt" in mlir
@@ -885,7 +886,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 lhs: pl.Tensor[[16, 16], pl.FP32],
                 rhs: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
                 rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
@@ -899,7 +900,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 lhs: pl.Tensor[[16, 16], pl.FP32],
                 rhs: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 lhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(lhs, [0, 0], [16, 16])
                 rhs_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(rhs, [0, 0], [16, 16])
@@ -954,10 +955,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.log(src, high_precision=True)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         log_line = self._op_line(self._generate_mlir(LogProg), "pto.tlog")
         assert strip_loc(log_line).endswith("{precisionType = #pto<log_precision high_precision>}")
@@ -969,10 +971,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.recip(src)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         @pl.program
         class HighPrecisionProg:
@@ -980,10 +983,11 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.recip(src, high_precision=True)
-                return result
+                out = pl.assemble(out, result, [0, 0])
+                return out
 
         backend_type = BackendType.Ascend950
         default_line = self._op_line(self._generate_mlir(DefaultProg, backend_type), "pto.trecip")
@@ -1003,7 +1007,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row: pl.Tensor[[16, 1], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row, [0, 0], [16, 1])
@@ -1017,7 +1021,7 @@ class TestB01PrecisionAndRowExpandAddCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row: pl.Tensor[[16, 1], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row, [0, 0], [16, 1])
@@ -1085,7 +1089,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.INT32],
-                out: pl.Tensor[[16, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             ) -> pl.Tensor[[16, 16], pl.INT32]:
                 src_tile: pl.Tile[[16, 16], pl.INT32] = pl.load(src, [0, 0], [16, 16])
                 # eq, not an ordering mode: A2/A3 has no int32 ordering compare
@@ -1114,7 +1118,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.UINT32],
-                out: pl.Tensor[[16, 16], pl.UINT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.UINT32]],
             ) -> pl.Tensor[[16, 16], pl.UINT32]:
                 src_tile: pl.Tile[[16, 16], pl.UINT32] = pl.load(src, [0, 0], [16, 16])
                 mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=4)
@@ -1147,7 +1151,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 32], pl.INT8],
-                out: pl.Tensor[[16, 32], pl.INT8],
+                out: pl.Out[pl.Tensor[[16, 32], pl.INT8]],
             ) -> pl.Tensor[[16, 32], pl.INT8]:
                 src_tile: pl.Tile[[16, 32], pl.INT8] = pl.load(src, [0, 0], [16, 32])
                 mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=4)
@@ -1175,7 +1179,7 @@ class TestB02SelectionAndPreluCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     src_tile: pl.Tile[[16, 16], pl.INT32] = pl.load(src, [0, 0], [16, 16])
                     mask: pl.Tile[[16, 32], pl.UINT8] = pl.tile.cmps(src_tile, 0, cmp_type=cmp_type)
@@ -1201,7 +1205,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src_tile: pl.Tile[[2, 16], pl.INT32] = pl.load(src, [0, 0], [2, 16])
@@ -1224,7 +1228,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src_tile: pl.Tile[[2, 16], pl.INT32] = pl.load(src, [0, 0], [2, 16])
@@ -1247,7 +1251,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src: pl.Tensor[[2, 24], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 base: pl.Tile[[2, 24], pl.INT32] = pl.load(src, [0, 0], [2, 24])
@@ -1272,7 +1276,7 @@ class TestB02SelectionAndPreluCodegen:
                 mask_in: pl.Tensor[[2, 16], pl.INT32],
                 src_in: pl.Tensor[[2, 16], pl.INT32],
                 tmp_in: pl.Tensor[[2, 16], pl.INT32],
-                out: pl.Tensor[[2, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.INT32]],
             ) -> pl.Tensor[[2, 16], pl.INT32]:
                 mask: pl.Tile[[2, 16], pl.INT32] = pl.load(mask_in, [0, 0], [2, 16])
                 src: pl.Tile[[2, 16], pl.INT32] = pl.load(src_in, [0, 0], [2, 16])
@@ -1295,7 +1299,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1324,7 +1328,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1347,7 +1351,7 @@ class TestB02SelectionAndPreluCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 24], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 base: pl.Tile[[16, 24], pl.FP32] = pl.load(src, [0, 0], [16, 24])
                 src_view: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(base, [16, 16], [0, 0])
@@ -1379,7 +1383,7 @@ class TestB02SelectionAndPreluCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1408,7 +1412,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 slope_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(slope, [0, 0], [16, 16])
@@ -1433,7 +1437,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 rows: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
@@ -1456,7 +1460,7 @@ class TestB02SelectionAndPreluCodegen:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 slope: pl.Tensor[[16, 16], pl.FP32],
                 tmp_in: pl.Tensor[[17, 32], pl.UINT8],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16], valid_shape=[16, cols])
@@ -1550,7 +1554,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.FP32],
                     rhs: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1570,7 +1574,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.FP32],
                     rhs: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1607,7 +1611,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1628,7 +1632,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     tmp: pl.Tile[[2, 272], dtype] = pl.tile.create(
@@ -1648,7 +1652,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1666,7 +1670,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], dtype],
                     rhs: pl.Tensor[[16, 16], dtype],
-                    out: pl.Tensor[[16, 16], dtype],
+                    out: pl.Out[pl.Tensor[[16, 16], dtype]],
                 ) -> pl.Tensor[[16, 16], dtype]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     result = pl.tile.fmods(lhs_tile, pl.const(3.0, dtype))
@@ -1689,7 +1693,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.INT32],
                     rhs: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [16, 16])
@@ -1710,7 +1714,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[16, 16], pl.INT32],
                     rhs: pl.Tensor[[16, 16], pl.INT32],
-                    out: pl.Tensor[[16, 16], pl.INT32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
                 ) -> pl.Tensor[[16, 16], pl.INT32]:
                     lhs_tile = pl.load(lhs, [0, 0], [16, 16])
                     tmp: pl.Tile[[2, 272], pl.INT32] = pl.tile.create(
@@ -1739,7 +1743,7 @@ class TestRemainderFamilyCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.INT32],
-                out: pl.Tensor[[16, 16], pl.INT32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT32]],
             ) -> pl.Tensor[[16, 16], pl.INT32]:
                 src_tile = pl.load(src, [0, 0], [16, 16])
                 tmp: pl.Tile[[2, 272], pl.INT32] = pl.tile.create(
@@ -1767,7 +1771,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=valid_shape)
                     tmp: pl.Tile[[2, 272], pl.FP32] = pl.tile.create(
@@ -1786,7 +1790,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=valid_shape)
                     result = pl.tile.fmods(src_tile, 3.0)
@@ -1809,7 +1813,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
@@ -1829,7 +1833,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     columns: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[16, columns])
@@ -1849,7 +1853,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[rows, 16])
@@ -1866,7 +1870,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[16, 16], pl.FP32],
-                    out: pl.Tensor[[16, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
                     columns: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[16, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [16, 16], valid_shape=[16, columns])
@@ -1890,7 +1894,7 @@ class TestRemainderFamilyCodegen:
                     lhs: pl.Tensor[[1, 64], pl.FP32],
                     rhs: pl.Tensor[[1, 64], pl.FP32],
                     tmp_in: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[1, 64], pl.FP32],
+                    out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
                     cols: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[1, 64], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [1, 64], valid_shape=[1, cols])
@@ -1911,7 +1915,7 @@ class TestRemainderFamilyCodegen:
                     lhs: pl.Tensor[[8, 16], pl.FP32],
                     rhs: pl.Tensor[[8, 16], pl.FP32],
                     tmp_in: pl.Tensor[[2, 32], pl.FP32],
-                    out: pl.Tensor[[8, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[8, 16], pl.FP32]],
                     tmp_rows: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[8, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [8, 16])
@@ -1932,7 +1936,7 @@ class TestRemainderFamilyCodegen:
                     lhs: pl.Tensor[[8, 64], pl.FP32],
                     rhs: pl.Tensor[[8, 64], pl.FP32],
                     tmp_in: pl.Tensor[[2, 80], pl.FP32],
-                    out: pl.Tensor[[8, 64], pl.FP32],
+                    out: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
                     src_cols: pl.Scalar[pl.INDEX],
                     tmp_cols: pl.Scalar[pl.INDEX],
                 ) -> pl.Tensor[[8, 64], pl.FP32]:
@@ -1960,7 +1964,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[2, 16], pl.FP32],
                     rhs: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[2, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
                 ) -> pl.Tensor[[2, 16], pl.FP32]:
                     lhs_tile = pl.load(lhs, [0, 0], [2, 16])
                     rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -1977,7 +1981,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     src: pl.Tensor[[2, 16], pl.FP32],
-                    out: pl.Tensor[[2, 16], pl.FP32],
+                    out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
                 ) -> pl.Tensor[[2, 16], pl.FP32]:
                     src_tile = pl.load(src, [0, 0], [2, 16])
                     result = pl.tile.rems(src_tile, 3.0, src_tile)
@@ -1997,7 +2001,7 @@ class TestRemainderFamilyCodegen:
                 self,
                 base_in: pl.Tensor[[2, 24], pl.FP32],
                 rhs: pl.Tensor[[2, 16], pl.FP32],
-                out: pl.Tensor[[2, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
             ) -> pl.Tensor[[2, 16], pl.FP32]:
                 base = pl.load(base_in, [0, 0], [2, 24])
                 rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -2019,8 +2023,8 @@ class TestRemainderFamilyCodegen:
             def kernel(
                 self,
                 source: pl.Tensor[[2, 24], dtype],
-                out: pl.Tensor[[2, 16], dtype],
-                source_after: pl.Tensor[[2, 16], dtype],
+                out: pl.Out[pl.Tensor[[2, 16], dtype]],
+                source_after: pl.Out[pl.Tensor[[2, 16], dtype]],
             ) -> tuple[pl.Tensor[[2, 16], dtype], pl.Tensor[[2, 16], dtype]]:
                 base = pl.load(source, [0, 0], [2, 24])
                 a = pl.tile.slice(base, [2, 16], [0, 0])
@@ -2044,7 +2048,7 @@ class TestRemainderFamilyCodegen:
                 self,
                 lhs: pl.Tensor[[2, 16], pl.FP32],
                 rhs: pl.Tensor[[2, 16], pl.FP32],
-                out: pl.Tensor[[2, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[2, 16], pl.FP32]],
             ) -> pl.Tensor[[2, 16], pl.FP32]:
                 lhs_tile = pl.load(lhs, [0, 0], [2, 16])
                 rhs_tile = pl.load(rhs, [0, 0], [2, 16])
@@ -2089,7 +2093,7 @@ class TestRemainderFamilyCodegen:
                     self,
                     lhs: pl.Tensor[[4, width], dtype],
                     rhs: pl.Tensor[[4, width], dtype],
-                    out: pl.Tensor[[4, width], dtype],
+                    out: pl.Out[pl.Tensor[[4, width], dtype]],
                 ) -> pl.Tensor[[4, width], dtype]:
                     a = pl.load(lhs, [0, 0], [4, width])
                     b = pl.load(rhs, [0, 0], [4, width])
@@ -2109,7 +2113,7 @@ class TestRemainderFamilyCodegen:
                 def kernel(
                     self,
                     lhs: pl.Tensor[[4, width], dtype],
-                    out: pl.Tensor[[4, width], dtype],
+                    out: pl.Out[pl.Tensor[[4, width], dtype]],
                 ) -> pl.Tensor[[4, width], dtype]:
                     a = pl.load(lhs, [0, 0], [4, width])
                     tmp = pl.tile.create(
@@ -2241,7 +2245,7 @@ class Window:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 t: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [0, 3])
@@ -2261,7 +2265,7 @@ class Window:
             def kernel(
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [1, 3])
@@ -2281,7 +2285,7 @@ class Window:
             def kernel(
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 val: pl.Scalar[pl.FP32] = pl.tile.read(t, [0, 0])
@@ -2302,7 +2306,7 @@ class Window:
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
                 config: pl.Tensor[[2], pl.INT64],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 row: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2327,7 +2331,7 @@ class Window:
                 self,
                 src: pl.Tensor[[4, 8], pl.FP32],
                 config: pl.Tensor[[2], pl.INT64],
-                dst: pl.Tensor[[4, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 t: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
                 row: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2399,7 +2403,7 @@ class Window:
                 self,
                 src: pl.Tensor[[1, 8], pl.FP32],
                 config: pl.Tensor[[1], pl.INT64],
-                dst: pl.Tensor[[1, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 8], pl.FP32]],
             ) -> pl.Tensor[[1, 8], pl.FP32]:
                 t: pl.Tile[[1, 8], pl.FP32] = pl.load(src, [0, 0], [1, 8])
                 col: pl.Scalar[pl.INT64] = pl.read(config, [0])
@@ -2430,7 +2434,7 @@ class Window:
                 self,
                 src: pl.Tensor[[1, 8], pl.FP32],
                 config: pl.Tensor[[1], pl.INT32],
-                out: pl.Tensor[[1, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 offset: pl.Scalar[pl.INT32] = pl.read(config, [0])
                 ones: pl.Tile[[1, 8], pl.FP32] = pl.load(src, [0, 0], [1, 8])
@@ -2466,7 +2470,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2486,7 +2490,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2506,7 +2510,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2526,7 +2530,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2546,7 +2550,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 col_vec_tensor: pl.Tensor[[1, 16], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 col_tile: pl.Tile[[1, 16], pl.FP32] = pl.load(col_vec_tensor, [0, 0], [1, 16])
@@ -2575,7 +2579,7 @@ class TestBroadcastOpsCodegen:
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
                 row_vec_tensor: pl.Tensor[[16, 1], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(src, [0, 0], [16, 16])
                 row_tile: pl.Tile[[16, 1], pl.FP32] = pl.load(row_vec_tensor, [0, 0], [16, 1])
@@ -2626,7 +2630,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(src_tile, [16, 16], [0, 0])
@@ -2654,7 +2658,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 8], pl.FP32],
-                dst: pl.Tensor[[16, 1], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
             ) -> pl.Tensor[[16, 1], pl.FP32]:
                 local: pl.Tile[[16, 8], pl.FP32] = pl.load(src, [0, 0], [16, 8])
                 head: pl.Tile[[16, 1], pl.FP32] = pl.tile.slice(local, [16, 1], [0, 1])
@@ -2727,7 +2731,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2747,7 +2751,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2767,7 +2771,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2787,7 +2791,7 @@ class TestTileSliceCodegen:
                     scores: pl.Tensor[[16, 256], pl.FP32],
                     gamma: pl.Tensor[[1, 256], pl.FP32],
                     row_off: pl.Scalar[pl.INDEX],
-                    dst: pl.Tensor[[1, 256], pl.FP32],
+                    dst: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
                 ) -> pl.Tensor[[1, 256], pl.FP32]:
                     local: pl.Tile[[16, 256], pl.FP32] = pl.load(scores, [0, 0], [16, 256])
                     gamma_t: pl.Tile[[1, 256], pl.FP32] = pl.load(gamma, [0, 0], [1, 256])
@@ -2851,7 +2855,7 @@ class TestTileSliceCodegen:
                 self,
                 x: pl.Tensor[[16, 128], pl.FP32],
                 gamma: pl.Tensor[[1, 64], pl.FP32],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 t: pl.Tile[[16, 128], pl.FP32] = pl.load(x, [0, 0], [16, 128])
                 gamma_t: pl.Tile[[1, 64], pl.FP32] = pl.load(gamma, [0, 0], [1, 64])
@@ -2909,7 +2913,7 @@ class TestTileSliceCodegen:
                 x: pl.Tensor[[16, 32], pl.FP32],
                 gamma: pl.Tensor[[1, 32], pl.FP32],
                 row: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[1, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 t: pl.Tile[[16, 32], pl.FP32] = pl.load(x, [0, 0], [16, 32])
                 gamma_t: pl.Tile[[1, 32], pl.FP32] = pl.load(gamma, [0, 0], [1, 32])
@@ -2936,7 +2940,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
-                dst: pl.Tensor[[1, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
@@ -2971,7 +2975,7 @@ class TestTileSliceCodegen:
                 self,
                 src: pl.Tensor[[32, 32], pl.FP32],
                 valid_cols: pl.Scalar[valid_dtype],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(
@@ -3018,7 +3022,7 @@ class TestTileSliceCodegen:
                 self,
                 src: pl.Tensor[[16, 64], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src_tile: pl.Tile[[16, 64], pl.FP32] = pl.load(src, [0, 0], [16, 64])
                 sliced: pl.Tile[[16, 64], pl.FP32] = pl.tile.slice(
@@ -3060,7 +3064,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[1, 512], pl.FP32],
-                dst: pl.Tensor[[4, 128], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4, 128], pl.FP32]],
             ) -> pl.Tensor[[4, 128], pl.FP32]:
                 tile_a: pl.Tile[[1, 512], pl.FP32] = pl.load(src, [0, 0], [1, 512])
                 reshaped: pl.Tile[[4, 128], pl.FP32] = pl.tile.reshape(tile_a, [4, 128])
@@ -3099,7 +3103,7 @@ class TestTileSliceCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 row_off: pl.Scalar[pl.INDEX],
                 col_off: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 sliced: pl.Tile[[16, 16], pl.FP32] = pl.tile.slice(src_tile, [16, 16], [row_off, col_off])
@@ -3136,7 +3140,7 @@ class TestTileSliceCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Tensor[[8, 8], pl.FP32],
+                dst: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
             ) -> pl.Tensor[[8, 8], pl.FP32]:
                 narrow_parent: pl.Tile[
                     [16, 16], pl.FP32, pl.MemorySpace.Vec, pl.TileView(valid_shape=[12, 12])
@@ -3174,7 +3178,7 @@ class TestTileSliceCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Tensor[[16, window_cols], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, window_cols], pl.FP32]],
             ) -> pl.Tensor[[16, window_cols], pl.FP32]:
                 sentinel_tile: pl.Tile[
                     [16, 32], pl.FP32, pl.MemorySpace.Vec, pl.TileView(valid_shape=[0, 0])
@@ -3222,7 +3226,7 @@ class TestTileSliceCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[32, 64], pl.FP32],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src_mat = pl.tile.load(src, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
                 sliced = pl.tile.slice(src_mat, [16, 64], [16, 0])
@@ -4411,7 +4415,7 @@ class TestSetValidShapeCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[32, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 narrowed: pl.Tile[[32, 32], pl.FP32] = pl.tile.set_validshape(
@@ -4437,7 +4441,7 @@ class TestSetValidShapeCodegen:
                 self,
                 src: pl.Tensor[[1, 2048], pl.FP32],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[1, 1024], pl.FP32],
+                dst: pl.Out[pl.Tensor[[1, 1024], pl.FP32]],
             ) -> pl.Tensor[[1, 1024], pl.FP32]:
                 src_tile: pl.Tile[[1, 2048], pl.FP32] = pl.load(src, [0, 0], [1, 2048])
                 gathered: pl.Tile[[1, 1024], pl.FP32] = pl.tile.gather_mask(
@@ -4488,7 +4492,7 @@ class TestSetValidShapeCodegen:
                 src: pl.Tensor[[32, 32], pl.FP32],
                 valid_rows: pl.Scalar[pl.INDEX],
                 valid_cols: pl.Scalar[pl.INDEX],
-                dst: pl.Tensor[[32, 32], pl.FP32],
+                dst: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 src_tile: pl.Tile[[32, 32], pl.FP32] = pl.load(src, [0, 0], [32, 32])
                 narrowed: pl.Tile[[32, 32], pl.FP32] = pl.tile.set_validshape(
@@ -4795,8 +4799,8 @@ class TestMrgSortCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                src: pl.Tensor[[1, 256], pl.FP32],
                 idx: pl.Tensor[[1, 256], pl.UINT32],
+                src: pl.InOut[pl.Tensor[[1, 256], pl.FP32]],
             ) -> pl.Tensor[[1, 256], pl.FP32]:
                 src_tile: pl.Tile[[1, 256], pl.FP32] = pl.load(src, [0, 0], [1, 256])
                 idx_tile: pl.Tile[[1, 256], pl.UINT32] = pl.load(idx, [0, 0], [1, 256])
@@ -4830,8 +4834,8 @@ class TestMrgSortCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                src: pl.Tensor[[1, 256], pl.FP32],
                 idx: pl.Tensor[[1, 256], pl.UINT32],
+                src: pl.InOut[pl.Tensor[[1, 256], pl.FP32]],
                 block_len: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[1, 256], pl.FP32]:
                 src_tile: pl.Tile[[1, 256], pl.FP32] = pl.load(src, [0, 0], [1, 256])
@@ -4864,7 +4868,7 @@ class TestMrgSortCodegen:
                 self,
                 src: pl.Tensor[[1, 64], src_dtype],
                 idx: pl.Tensor[[1, 64], pl.UINT32],
-                out: pl.Tensor[[1, output_cols], src_dtype],
+                out: pl.Out[pl.Tensor[[1, output_cols], src_dtype]],
                 valid_cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, output_cols], src_dtype]:
                 src_tile = pl.load(src, [0, 0], [1, 64], valid_shape=[1, valid_cols])
@@ -4898,7 +4902,7 @@ class TestMrgSortCodegen:
                 self,
                 src: pl.Tensor[[1, 64], pl.FP32],
                 idx: pl.Tensor[[1, 64], pl.UINT32],
-                out: pl.Tensor[[1, 128], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
                 src_tile = pl.load(src, [0, 0], [1, 64])
                 idx_tile = pl.load(idx, [0, 0], [1, 64])
@@ -4939,7 +4943,7 @@ class TestConstDtypeCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                a: pl.Tensor[[16, 16], pl.BF16],
+                a: pl.Out[pl.Tensor[[16, 16], pl.BF16]],
             ) -> pl.Tensor[[16, 16], pl.BF16]:
                 t = pl.tile.full([16, 16], dtype=pl.BF16, value=1.0)
                 return pl.store(t, [0, 0], a)
@@ -4958,7 +4962,7 @@ class TestConstDtypeCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
                 self,
-                a: pl.Tensor[[16, 16], pl.FP16],
+                a: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             ) -> pl.Tensor[[16, 16], pl.FP16]:
                 t = pl.tile.full([16, 16], dtype=pl.FP16, value=0.0)
                 return pl.store(t, [0, 0], a)
@@ -4991,7 +4995,7 @@ class TestLevel3StaticViewCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[1, 32], pl.INT32],
+                out: pl.Out[pl.Tensor[[1, 32], pl.INT32]],
             ) -> pl.Tensor[[1, 32], pl.INT32]:
                 tmp: pl.Tile[[1, 192], pl.FP32, pl.Mem.Vec] = pl.tile.create(
                     [1, 192], dtype=pl.FP32, target_memory=pl.Mem.Vec
@@ -5019,7 +5023,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.INT8, mode="trunc", saturation_mode=saturation_mode)
@@ -5044,7 +5048,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.INT8, mode="trunc")
@@ -5074,7 +5078,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.INT32],
-                out: pl.Tensor[[8, 256], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 256], pl.FP16]],
             ) -> pl.Tensor[[8, 256], pl.FP16]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.FP16)
@@ -5099,7 +5103,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.INT32],
-                out: pl.Tensor[[8, 256], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 256], pl.FP16]],
             ) -> pl.Tensor[[8, 256], pl.FP16]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 result = pl.cast(tile_in, pl.FP16, saturation_mode="off")
@@ -5118,7 +5122,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[8, 256], pl.FP16],
-                out: pl.Tensor[[8, 256], pl.INT8],
+                out: pl.Out[pl.Tensor[[8, 256], pl.INT8]],
             ) -> pl.Tensor[[8, 256], pl.INT8]:
                 tile_in = pl.load(src, [0, 0], [8, 256])
                 tmp: pl.Tile[[1, 256], pl.INT8, pl.Mem.Vec] = pl.tile.create(
@@ -5141,7 +5145,7 @@ class TestLevel3StaticViewCodegen:
             def kernel(
                 self,
                 src: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.INT16],
+                out: pl.Out[pl.Tensor[[16, 16], pl.INT16]],
             ) -> pl.Tensor[[16, 16], pl.INT16]:
                 tile_in: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.load(
                     src, [0, 0], [16, 16], target_memory=pl.Mem.Vec
@@ -5165,7 +5169,7 @@ class TestLevel3StaticViewCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -5207,7 +5211,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
                 cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
@@ -5256,7 +5260,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 tmp_tile: pl.Tile[[16, 16], pl.FP32] = pl.tile.create(
@@ -5276,7 +5280,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
                 cols: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in = pl.load(input, [0, 0], [16, 16], valid_shape=[16, cols])
@@ -5298,7 +5302,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_max(tile_in)
@@ -5316,7 +5320,7 @@ class TestColReductionCodegen:
             def main(
                 self,
                 input: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Tensor[[1, 16], pl.FP32],
+                output: pl.Out[pl.Tensor[[1, 16], pl.FP32]],
             ) -> pl.Tensor[[1, 16], pl.FP32]:
                 tile_in: pl.Tile[[16, 16], pl.FP32] = pl.load(input, [0, 0], [16, 16])
                 result: pl.Tile[[1, 16], pl.FP32] = pl.tile.col_min(tile_in)
@@ -5354,7 +5358,7 @@ class TestTileExtractCodegen:
                 x: pl.Tensor[[32, 64], pl.INT8],
                 y: pl.Tensor[[64, 64], pl.INT8],
                 weight: pl.Tensor[[32, 16], pl.FP16],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 x_mat = pl.load(x, [0, 0], [32, 64], target_memory=pl.MemorySpace.Mat)
                 y_mat = pl.load(y, [0, 0], [64, 64], target_memory=pl.MemorySpace.Mat)
@@ -5405,7 +5409,7 @@ class TestTileExtractCodegen:
                 self,
                 x: pl.Tensor[[32, 128], pl.BF16],
                 y: pl.Tensor[[128, 32], pl.BF16],
-                dst: pl.Tensor[[16, 16], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 x_mat = pl.load(x, [0, 0], [32, 128], target_memory=pl.MemorySpace.Mat)
                 y_mat = pl.load(y, [0, 0], [128, 32], target_memory=pl.MemorySpace.Mat)
@@ -5497,7 +5501,7 @@ class TestTileMoveAccAddressInvariant:
                 self,
                 x: pl.Tensor[[16, 1024], pl.BF16],
                 w: pl.Tensor[[1024, 64], pl.BF16],
-                dst: pl.Tensor[[16, 64], pl.FP32],
+                dst: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 # First block: K=512, triggers AutoTileMatmulL0 (K > 256)
                 x0 = pl.load(x, [0, 0], [16, 512], target_memory=pl.MemorySpace.Mat)
@@ -6264,7 +6268,7 @@ class TestScatterCodegen:
                 dst_in: pl.Tensor[[16, 32], pl.FP32],
                 src: pl.Tensor[[4, 32], pl.FP32],
                 idx: pl.Tensor[[4, 32], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 dst_tile: pl.Tile[[16, 32], pl.FP32] = pl.load(dst_in, [0, 0], [16, 32])
                 src_tile: pl.Tile[[4, 32], pl.FP32] = pl.load(src, [0, 0], [4, 32])
@@ -6290,7 +6294,7 @@ class TestScatterCodegen:
                 self,
                 dst_in: pl.Tensor[[4, 16], pl.FP32],
                 src: pl.Tensor[[4, 8], pl.FP32],
-                out: pl.Tensor[[4, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
             ) -> pl.Tensor[[4, 16], pl.FP32]:
                 dst_tile: pl.Tile[[4, 16], pl.FP32] = pl.load(dst_in, [0, 0], [4, 16])
                 src_tile: pl.Tile[[4, 8], pl.FP32] = pl.load(src, [0, 0], [4, 8])
@@ -6341,10 +6345,9 @@ class TestCrossCoreSyncCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+            def kernel(self, x: pl.Tensor[[16], pl.FP32]):
                 pl.system.sync_set(event_id=3, pipe=pl.PipeType.MTE3, ffts_mode=1)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "pto.sync.set <PIPE_MTE3>, 3 {ffts_mode = 1 : i32}" in mlir
@@ -6360,10 +6363,9 @@ class TestCrossCoreSyncCodegen:
                 self,
                 ffts_workspace: pl.Tensor[[256], pl.INT64],
                 x: pl.Tensor[[16], pl.FP32],
-            ) -> pl.Tensor[[16], pl.FP32]:
+            ):
                 pl.system.set_ffts(ffts_workspace)
                 pl.system.sync_wait(event_id=3, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "%arg0: !pto.ptr<i64>" in mlir
@@ -6376,12 +6378,9 @@ class TestCrossCoreSyncCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(
-                self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]
-            ) -> pl.Tensor[[16], pl.FP32]:
+            def kernel(self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]):
                 pl.system.sync_set(event_id, pipe=pl.PipeType.MTE3)
                 pl.system.sync_wait(event_id, pipe=pl.PipeType.MTE2)
-                return x
 
         mlir = self._generate_mlir(Prog)
         assert "pto.sync.set <PIPE_MTE3>, %" in mlir
@@ -6395,14 +6394,11 @@ def test_pipeline_flags_codegen_static_and_dynamic():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.AIV)
-        def kernel(
-            self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]
-        ) -> pl.Tensor[[16], pl.FP32]:
+        def kernel(self, x: pl.Tensor[[16], pl.FP32], event_id: pl.Scalar[pl.INDEX]):
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 3)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, event_id)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, event_id)
-            return x
 
     optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
     func = next(iter(optimized.functions.values()))
@@ -6421,11 +6417,10 @@ def test_pipeline_flags_folded_dynamic_event_round_trip():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.AIV)
-        def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        def kernel(self, x: pl.Tensor[[16], pl.FP32]):
             event_id: pl.Scalar[pl.INDEX] = pl.const(3, pl.INDEX)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, event_id, core_type=pl.KernelType.AIV)
             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event_id, core_type=pl.KernelType.AIV)
-            return x
 
     # Simplify substitutes a ConstInt operand; it does not turn it into the
     # static event_id attribute. RoundtripInstrument must preserve that choice.
@@ -6476,7 +6471,7 @@ class TestSyncAllCodegen:
             def kernel_syncall(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.syncall(core_type=pl.KernelType.AIV)
@@ -6500,7 +6495,7 @@ class TestSyncAllCodegen:
                 x: pl.Tensor[[16, 16], pl.FP32],
                 out: pl.Tensor[[16, 16], pl.FP32],
                 ws: pl.Tensor[[16], pl.INT32],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            ):
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
@@ -6508,8 +6503,7 @@ class TestSyncAllCodegen:
                     gm_workspace=ws,
                     used_cores=4,
                 )
-                updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
-                return updated
+                pl.store(tile, [0, 0], out)
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -6528,14 +6522,13 @@ class TestSyncAllCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel_syncall_soft(self, ws: pl.Tensor[[4, 4], pl.INT32]) -> pl.Tensor[[4, 4], pl.INT32]:
+            def kernel_syncall_soft(self, ws: pl.Tensor[[4, 4], pl.INT32]):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.MIX,
                     gm_workspace=ws,
                     used_cores=0,
                 )
-                return ws
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -6554,14 +6547,13 @@ class TestSyncAllCodegen:
                 self,
                 ws: pl.Tensor[[16], pl.INT32],
                 participants: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[16], pl.INT32]:
+            ):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.AIV,
                     gm_workspace=ws,
                     used_cores=participants,
                 )
-                return ws
 
         mlir = self._generate_mlir(Prog)
         line = next((ln for ln in mlir.splitlines() if "pto.syncall(" in ln), "")
@@ -6575,14 +6567,13 @@ class TestSyncAllCodegen:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel_syncall_soft(self, ws: pl.Tensor[[15], pl.INT32]) -> pl.Tensor[[15], pl.INT32]:
+            def kernel_syncall_soft(self, ws: pl.Tensor[[15], pl.INT32]):
                 pl.system.syncall(
                     mode=pl.SyncAllMode.SOFT,
                     core_type=pl.KernelType.AIV,
                     gm_workspace=ws,
                     used_cores=0,
                 )
-                return ws
 
         with pytest.raises(ValueError, match="at least 16 INT32 elements"):
             self._generate_mlir(Prog)
@@ -6612,7 +6603,7 @@ class TestFenceCodegen:
             def kernel_fence(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.fence()
@@ -6649,7 +6640,7 @@ class TestPipeBarrierCodegen:
             def kernel_bar_all(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.barrier(pipe=pl.PipeType.ALL)
@@ -6668,7 +6659,7 @@ class TestPipeBarrierCodegen:
             def kernel_bar_v(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.barrier(pipe=pl.PipeType.V)
@@ -6687,7 +6678,7 @@ class TestPipeBarrierCodegen:
             def kernel_bar_m(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 pl.system.barrier(pipe=pl.PipeType.M)
@@ -6708,7 +6699,7 @@ class Prog:
     def kernel(
         self,
         x: pl.Tensor[[16, 16], pl.FP32],
-        out: pl.Tensor[[16, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
     ) -> pl.Tensor[[16, 16], pl.FP32]:
         tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
         BARRIER_CALL
@@ -6772,7 +6763,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_region(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -6796,7 +6787,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_dyn(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -6821,7 +6812,7 @@ class TestCacheInvalidCodegen:
             def kernel_cacheinvalid_all(
                 self,
                 x: pl.Tensor[[16, 16], pl.FP32],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 tile: pl.Tile[[16, 16], pl.FP32] = pl.load(x, [0, 0], [16, 16])
                 updated: pl.Tensor[[16, 16], pl.FP32] = pl.store(tile, [0, 0], out)
@@ -6922,7 +6913,7 @@ class TestB03TriAndGatherCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 mask: pl.Tile[[16, 32], pl.FP32] = pl.tile.tri(
                     1, [16, 32], valid_shape=[9, 21], dtype=pl.FP32, upper=True
@@ -6975,7 +6966,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 src: pl.Tensor[[16, 128], pl.FP16],
                 offset: pl.Tensor[[8, 8], pl.UINT32],
-                out: pl.Tensor[[8, 128], pl.FP16],
+                out: pl.Out[pl.Tensor[[8, 128], pl.FP16]],
             ) -> pl.Tensor[[8, 128], pl.FP16]:
                 src_tile: pl.Tile[[16, 128], pl.FP16] = pl.load(src, [0, 0], [16, 128])
                 offset_tile: pl.Tile[[8, 8], pl.UINT32] = pl.load(offset, [0, 0], [8, 8], valid_shape=[5, 5])
@@ -7164,7 +7155,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[64, 32], pl.FP32],
                 idx: pl.Tensor[[1, 16], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 idx_tile: pl.Tile[[1, 16], pl.INT32] = pl.load(idx, [0, 0], [1, 16])
                 gathered: pl.Tile[[16, 32], pl.FP32] = pl.tile.mgather(mem, idx_tile, coalesce="row")
@@ -7191,7 +7182,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[256], pl.FP32],
                 idx: pl.Tensor[[8, 32], pl.INT32],
-                out: pl.Tensor[[8, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
             ) -> pl.Tensor[[8, 32], pl.FP32]:
                 idx_tile: pl.Tile[[8, 32], pl.INT32] = pl.load(idx, [0, 0], [8, 32])
                 gathered: pl.Tile[[8, 32], pl.FP32] = pl.tile.mgather(mem, idx_tile, coalesce="elem")
@@ -7275,7 +7266,7 @@ class TestB03TriAndGatherCodegen:
                 self,
                 mem: pl.Tensor[[64, 32], pl.FP32],
                 idx: pl.Tensor[[1, 16], pl.INT32],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 idx_tile: pl.Tile[[1, 16], pl.INT32] = pl.load(idx, [0, 0], [1, 16])
                 gathered: pl.Tile[[16, 32], pl.FP32] = pl.tile.mgather(
@@ -7304,7 +7295,7 @@ class TestB03TriAndGatherCodegen:
                 mem: pl.Tensor[[64, 32], pl.FP16],
                 idx: pl.Tensor[[1, 16], pl.INT32],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 gathered: pl.Tile[[16, 32], pl.FP16] = pl.tile.mgather(
                     mem,
@@ -7365,7 +7356,7 @@ class TestB03TriAndGatherCodegen:
                 # partial box with no address. This operand is scaffolding for
                 # the mgather under test, so it takes the legal K.
                 eye: pl.Tensor[[32, 32], dtype],
-                out: pl.Tensor[[32, 32], pl.FP32],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 gathered: pl.Tile[[32, 32], dtype] = pl.tile.mgather(
                     mem,
@@ -7411,7 +7402,7 @@ class TestB03TriAndGatherCodegen:
                 mem: pl.Tensor[[512], dtype],
                 idx: pl.Tensor[[16, 32], pl.INT32],
                 scratch: pl.Tensor[[512], dtype],
-                out: pl.Tensor[[16, 32], dtype],
+                out: pl.Out[pl.Tensor[[16, 32], dtype]],
             ) -> pl.Tensor[[16, 32], dtype]:
                 gathered: pl.Tile[[16, 32], dtype] = pl.tile.mgather(
                     mem,
@@ -7480,7 +7471,7 @@ class TestB03TriAndGatherCodegen:
                 idx: pl.Tensor[[16, 16], pl.INT32],
                 scratch: pl.Tensor[[256], pl.FP16],
                 eye: pl.Tensor[[16, 16], pl.FP16],
-                out: pl.Tensor[[16, 16], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 gathered: pl.Tile[[16, 16], pl.FP16] = pl.tile.mgather(
                     mem,

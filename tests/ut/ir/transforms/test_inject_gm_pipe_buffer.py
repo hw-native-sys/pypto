@@ -36,7 +36,7 @@ def _run_inject(program: ir.Program) -> ir.Program:
 
 
 def test_inject_gm_pipe_buffer_is_no_op_on_non_gm_backend():
-    """The pass is gated on BackendHandler::RequiresGMPipeBuffer().
+    """The pass is gated on AscendCrossCoreSpec::requires_gm_pipe_buffer.
 
     Ascend950 has a direct cross-core fabric (RequiresGMPipeBuffer() == false),
     so InjectGMPipeBuffer must leave the IR untouched: no __gm_pipe_buffer

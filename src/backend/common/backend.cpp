@@ -28,11 +28,11 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/910/backend_910.h"
-#include "pypto/backend/950/backend_950.h"
 #include "pypto/backend/common/backend_registry.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/memory_allocator_policy.h"
+#include "pypto/sync/isa_macro_resources.h"
 
 // clang-format off
 #include <msgpack.hpp>
@@ -47,36 +47,32 @@
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/sync/resource_catalog.h"
 
 namespace pypto {
 namespace backend {
 
 const std::vector<const Backend*>& GetBuiltInBackends() {
-  static const std::vector<const Backend*> backends{&Backend910::Instance(), &Backend950::Instance()};
-  return backends;
+  return BackendRegistry::Instance().GetAllSingletons();
 }
 
-const Backend* GetBackendInstance(BackendType type) {
-  switch (type) {
-    case BackendType::Ascend910:
-      return &Backend910::Instance();
-    case BackendType::Ascend950:
-      return &Backend950::Instance();
-    default:
-      CHECK(false) << "GetBackendInstance: unexpected BackendType (must be Ascend910 or Ascend950)";
-      return nullptr;  // unreachable
-  }
-}
+const Backend* GetBackendInstance(BackendType type) { return BackendRegistry::Instance().GetSingleton(type); }
 
 std::string BackendTypeToString(BackendType type) {
-  switch (type) {
-    case BackendType::Ascend910:
-      return "Ascend910";
-    case BackendType::Ascend950:
-      return "Ascend950";
-  }
-  return "Unknown";
+  return BackendRegistry::Instance().GetBackendTypeName(type);
 }
+
+const sync::ResourceCatalog* Backend::GetSyncResourceCatalog() const {
+  return GetExtension<sync::ResourceCatalog>();
+}
+
+void Backend::PopulateLoweringPasses(ir::PassPipeline&, const BackendLoweringOptions&) const {}
+
+std::optional<sync::IsaMacroResources> Backend::FindIsaMacroResources(const std::string&) const {
+  return std::nullopt;
+}
+
+std::vector<std::string> Backend::GetIsaMacroNames() const { return {}; }
 
 void Backend::RegisterExtensionRaw(std::type_index key, const void* ext, const char* type_name) {
   CHECK(ext != nullptr) << "Cannot register a null backend extension: " << DemangleTypeName(type_name);
@@ -95,9 +91,6 @@ const void* Backend::RequireExtensionRaw(std::type_index key, const char* type_n
                         << DemangleTypeName(type_name);
   return ext;
 }
-
-// Forward declaration of registry
-class BackendRegistry;
 
 // ========== Serialization Helpers ==========
 

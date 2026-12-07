@@ -9,27 +9,14 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_
-#define SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_
-
-#include "pypto/backend/ascend/ascend_l0_spec.h"
-#include "pypto/backend/common/backend_handler.h"
+#ifndef PYPTO_BACKEND_ASCEND_CCU_COLLECTIVE_SUPPORT_H_
+#define PYPTO_BACKEND_ASCEND_CCU_COLLECTIVE_SUPPORT_H_
 
 namespace pypto::backend {
 
-[[nodiscard]] inline L0CostModel ToLegacyCostModel(const AscendL0CostModel& model) {
-  return {model.bw_l0a,
-          model.bw_l0b,
-          model.bw_drain,
-          model.drain_fixed_cycles,
-          model.drain_row_cycles,
-          model.drain_penalty_cycles,
-          model.drain_c0_bytes,
-          model.mad_head_cycles,
-          model.mad_k_fractal_bytes,
-          model.mad_fp32_passes};
-}
+/// Presence of this extension enables CCU collective lowering.
+struct CcuCollectiveSupport {};
 
 }  // namespace pypto::backend
 
-#endif  // SRC_BACKEND_ASCEND_LEGACY_L0_COST_MODEL_H_
+#endif  // PYPTO_BACKEND_ASCEND_CCU_COLLECTIVE_SUPPORT_H_

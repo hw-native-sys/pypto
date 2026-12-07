@@ -628,8 +628,7 @@ Pass FlattenTileNdTo2D();
  *
  * Requirements:
  * - Input IR must have 2D tile ops (run FlattenTileNdTo2D first)
- * - A BackendHandler must be configured (PassContext) so the arch table
- *   (``a5`` / ``a2a3``) can be selected via ``GetPtoTargetArch()``
+ * - The configured backend supplies the native conversions via AscendCastSpec
  */
 Pass LegalizeTileCast();
 
@@ -1088,11 +1087,11 @@ Pass StampTfreeSplit();
  *     unregistered user function whose body is not analysed here, so it has no
  *     single addressable region): a conservative no-arg (whole-GM)
  *     `system.cacheinvalid` followed by a GM `system.fence`;
- *   - after each **wait** (`pld.system.wait`): a no-arg (whole-GM)
- *     `system.cacheinvalid`.
+ *   - after signal waits: a whole-GM acquire. Completed GETs share one
+ *     whole-GM invalidate before the next possibly cached payload access. A5 HBG
+ *     kernels using the scalar D-cache also acquire at entry.
  *
- * The pass carries no control-flow state and is idempotent. Runs last, after all
- * statement-reordering passes, so the markers stay adjacent through codegen.
+ * Idempotent. Runs after statement reordering to preserve cache/fence placement.
  */
 Pass InsertCommFence();
 

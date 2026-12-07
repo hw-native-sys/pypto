@@ -9,14 +9,16 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#ifndef PYPTO_BACKEND_950_BACKEND_950_H_
-#define PYPTO_BACKEND_950_BACKEND_950_H_
+#ifndef PYPTO_BACKEND_ASCEND_950_BACKEND_950_H_
+#define PYPTO_BACKEND_ASCEND_950_BACKEND_950_H_
 
+#include <optional>
 #include <string>
+#include <vector>
 
 #include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/ir/program.h"
+#include "pypto/sync/isa_macro_resources.h"
 
 namespace pypto {
 namespace backend {
@@ -49,10 +51,13 @@ class Backend950 : public Backend {
   [[nodiscard]] std::string GetTypeName() const override { return "950"; }
   [[nodiscard]] std::string GetArchFamily() const override { return "ascend"; }
 
-  /**
-   * @brief Get the BackendHandler singleton for this backend.
-   */
-  [[nodiscard]] const BackendHandler* GetHandler() const override;
+  [[nodiscard]] std::string GetTargetName() const override;
+  [[nodiscard]] std::string GetDefaultSimPlatform() const override;
+  [[nodiscard]] std::optional<sync::IsaMacroResources> FindIsaMacroResources(
+      const std::string& name) const override;
+  [[nodiscard]] std::vector<std::string> GetIsaMacroNames() const override;
+  void PopulateLoweringPasses(ir::PassPipeline& pipeline,
+                              const BackendLoweringOptions& options) const override;
 
   /**
    * @brief Generate PTO MLIR code for program
@@ -75,4 +80,4 @@ class Backend950 : public Backend {
 }  // namespace backend
 }  // namespace pypto
 
-#endif  // PYPTO_BACKEND_950_BACKEND_950_H_
+#endif  // PYPTO_BACKEND_ASCEND_950_BACKEND_950_H_

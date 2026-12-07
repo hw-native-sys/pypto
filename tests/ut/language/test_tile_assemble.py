@@ -21,7 +21,7 @@ class TestTileAssemble:
         """tile.assemble with zero offset survives print → parse round-trip."""
 
         @pl.function
-        def original(x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+        def original(x: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
             target: pl.Tile[[16, 128], pl.FP32] = pl.load(x, [0, 0], [16, 128])
             source: pl.Tile[[16, 64], pl.FP32] = pl.load(x, [0, 0], [16, 64])
             result: pl.Tile[[16, 128], pl.FP32] = pl.tile.assemble(target, source, [0, 0])
@@ -35,7 +35,7 @@ class TestTileAssemble:
         """tile.assemble with non-zero offset survives print → parse round-trip."""
 
         @pl.function
-        def original(x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+        def original(x: pl.InOut[pl.Tensor[[16, 128], pl.FP32]]) -> pl.Tensor[[16, 128], pl.FP32]:
             target: pl.Tile[[16, 128], pl.FP32] = pl.load(x, [0, 0], [16, 128])
             source: pl.Tile[[16, 64], pl.FP32] = pl.load(x, [0, 64], [16, 64])
             result: pl.Tile[[16, 128], pl.FP32] = pl.tile.assemble(target, source, [0, 64])

@@ -1058,8 +1058,7 @@ class AssembleParentStridesOptimizer {
 ///
 /// This rewrite turns an in-loop assemble into a store, which changes both the
 /// destination *class* (an on-chip tile becomes a GM tensor, and the legal
-/// scale-bearing dtype pairs are keyed on exactly that -- see
-/// `BackendHandler::FixpipeDest`) and the destination *dtype* (the accumulator
+/// scale-bearing dtype pairs depend on the destination) and the destination *dtype* (the accumulator
 /// tile's, versus the output tensor's, which is what
 /// `codegen::EncodeFixpipePreQuant` reads for the signedness field). Carrying
 /// the kwargs across unchanged would therefore re-target an epilogue validated

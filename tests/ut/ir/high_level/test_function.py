@@ -653,8 +653,8 @@ class TestParamDirectionDSL:
         """Default parameter direction is In."""
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         assert isinstance(f, ir.Function)
         assert len(f.params) == 1
@@ -691,8 +691,8 @@ class TestParamDirectionDSL:
             output: pl.InOut[pl.Tensor[[16, 128], pl.FP32]],
             result: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             scale: pl.Scalar[pl.FP32],
-        ) -> pl.Tensor[[16, 128], pl.FP32]:
-            return qi
+        ):
+            pass
 
         assert len(kernel.params) == 4
         assert kernel.param_directions[0] == ir.ParamDirection.In
@@ -745,12 +745,12 @@ class TestParamDirectionDSL:
         """DSL functions with different directions are not structurally equal."""
 
         @pl.function
-        def f1(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f1(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         @pl.function
-        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+            pass
 
         assert not ir.structural_equal(f1, f2)
 
@@ -758,12 +758,12 @@ class TestParamDirectionDSL:
         """DSL functions with different directions produce different hashes."""
 
         @pl.function
-        def f1(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f1(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         @pl.function
-        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f2(x: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+            pass
 
         assert ir.structural_hash(f1) != ir.structural_hash(f2)
 
@@ -775,8 +775,8 @@ class TestParamDirectionPrinting:
         """In direction prints without wrapper."""
 
         @pl.function
-        def f(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def f(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         printed = str(f)
         assert "x: pl.Tensor[[64], pl.FP32]" in printed
@@ -811,8 +811,8 @@ class TestParamDirectionRoundTrip:
         """Parse -> print -> parse preserves default In direction."""
 
         @pl.function
-        def original(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def original(x: pl.Tensor[[64], pl.FP32]):
+            pass
 
         printed = str(original)
         reparsed = pl.parse(printed)
@@ -848,8 +848,8 @@ class TestParamDirectionRoundTrip:
             a: pl.Tensor[[64], pl.FP32],
             b: pl.InOut[pl.Tensor[[64], pl.FP32]],
             c: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            return a
+        ):
+            pass
 
         printed = str(original)
         reparsed = pl.parse(printed)

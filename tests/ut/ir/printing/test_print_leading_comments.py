@@ -19,10 +19,9 @@ class TestPrintLeadingComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # annotate
-                y = x
-                return y
+                _y = x
 
         out = ir.python_print(P)
         assert "# annotate" in out
@@ -35,11 +34,10 @@ class TestPrintLeadingComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # main loop
                 for i in pl.range(16):  # tiles
                     x = x + 1.0
-                return x
 
         out = ir.python_print(P)
         # Both comments appear above the for header
@@ -53,14 +51,13 @@ class TestPrintLeadingComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 # cond
                 if x > 0.0:  # positive
-                    y = x
+                    _y = x
                 # fallback
                 else:
-                    y = -x
-                return y
+                    _y = -x
 
         out = ir.python_print(P)
         assert "# cond" in out
@@ -75,10 +72,9 @@ class TestPrintLeadingComments:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Scalar[pl.FP32]) -> pl.Scalar[pl.FP32]:
+            def main(self, x: pl.Scalar[pl.FP32]):
                 """preserved docstring"""
-                y = x
-                return y
+                _y = x
 
         out = ir.python_print(P)
         assert "# preserved docstring" in out

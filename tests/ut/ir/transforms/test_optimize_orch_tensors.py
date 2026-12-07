@@ -137,8 +137,8 @@ class TestIterArgReuse:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
+                acc: pl.Tensor[[64], pl.FP32],
                 ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 acc__tile: pl.Tile[[64], pl.FP32] = pl.load(acc, [0], [64])
@@ -153,7 +153,7 @@ class TestIterArgReuse:
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (acc,) in pl.range(10, init_values=(acc0,)):
                     ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                    result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, x, ret0__out)
+                    result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, acc, ret0__out)
                     new_acc = pl.yield_(result)
                 return new_acc
 
@@ -162,8 +162,8 @@ class TestIterArgReuse:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                acc: pl.InOut[pl.Tensor[[64], pl.FP32]],
                 x: pl.Tensor[[64], pl.FP32],
+                acc: pl.InOut[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 acc__tile = pl.load(acc, [0], [64])
                 x__tile = pl.load(x, [0], [64])
@@ -176,7 +176,7 @@ class TestIterArgReuse:
                 self, acc0: pl.Tensor[[64], pl.FP32], x: pl.Tensor[[64], pl.FP32]
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (acc,) in pl.range(10, init_values=(acc0,)):
-                    result = self.main_incore_0(acc, x)
+                    result = self.main_incore_0(x, acc)
                     new_acc = pl.yield_(result)
                 return new_acc
 
@@ -210,14 +210,17 @@ class TestIterArgReuse:
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
-                self, acc0: pl.Tensor[[64], pl.FP32], x: pl.Tensor[[64], pl.FP32]
+                self,
+                acc0: pl.Tensor[[64], pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 pl.dump_tag(x)
                 for i, (acc,) in pl.range(10, init_values=(acc0,)):
                     ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                     result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, x, ret0__out)
                     new_acc = pl.yield_(result)
-                return new_acc
+                return pl.assemble(destination, new_acc, [0])
 
         After = _run_to_optimize_orch_tensors(Before)
 
@@ -263,6 +266,8 @@ class TestIterArgReuse:
                 self,
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
@@ -273,7 +278,9 @@ class TestIterArgReuse:
                     new_a: pl.Tensor[[64], pl.FP32] = result[0]
                     new_b: pl.Tensor[[64], pl.FP32] = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         @pl.program
         class Expected:
@@ -296,13 +303,17 @@ class TestIterArgReuse:
                 self,
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     result = self.main_incore_0(a, b)
                     new_a = result[0]
                     new_b = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -341,6 +352,8 @@ class TestIterArgReuse:
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
@@ -351,7 +364,9 @@ class TestIterArgReuse:
                     new_a: pl.Tensor[[64], pl.FP32] = result[0]
                     new_b: pl.Tensor[[64], pl.FP32] = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         @pl.program
         class Expected:
@@ -382,13 +397,17 @@ class TestIterArgReuse:
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     result = self.main_incore_0(a, b, n)
                     new_a = result[0]
                     new_b = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -406,8 +425,8 @@ class TestIterArgReuse:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
+                acc: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
                 ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
@@ -425,18 +444,19 @@ class TestIterArgReuse:
                 acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
-                result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, x, n, ret0__out)
-                return result
+                result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, acc, n, ret0__out)
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                acc: pl.InOut[pl.Tensor[[64], pl.FP32]],
                 x: pl.Tensor[[64], pl.FP32],
+                acc: pl.InOut[pl.Tensor[[64], pl.FP32]],
                 n: pl.Scalar[pl.INT64],
             ) -> pl.Tensor[[64], pl.FP32]:
                 acc__tile = pl.load(acc, [0], [64])
@@ -453,9 +473,10 @@ class TestIterArgReuse:
                 acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                result = self.main_incore_0(acc, x, n)
-                return result
+                result = self.main_incore_0(x, acc, n)
+                return pl.assemble(destination, result, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -497,12 +518,13 @@ class TestIterArgReuse:
                 self,
                 acc: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 _unused: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, n, ret0__out)
                 ret1__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 result: pl.Tensor[[64], pl.FP32] = self.reader(acc, ret1__out)
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         # acc is read again by reader — merging main_incore_0's In/Out would
@@ -537,6 +559,7 @@ class TestIterArgReuse:
                 self,
                 acc: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 # First call: acc is read again below → unsafe to merge.
                 ret_a: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
@@ -544,7 +567,7 @@ class TestIterArgReuse:
                 # Second call: uses acc again (this is the "unsafe" sibling).
                 ret_b: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, n, ret_b)
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         # Any rewrite here would silently corrupt at least one of the two
@@ -570,10 +593,12 @@ class TestIterArgReuse:
                 return ret0__store
 
             @pl.function
-            def main(self, src: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, src: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 result: pl.Tensor[[64], pl.FP32] = self.kernel_copy(src, ret0__out)
-                return result
+                return pl.assemble(destination, result, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         # kernel_copy has no iter_arg loop → no merge expected.
@@ -596,10 +621,12 @@ class TestIterArgReuse:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         # No iter-arg loop → should be unchanged
@@ -626,11 +653,13 @@ class TestLoopHoisting:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(10):
                     ret0__out: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                     y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         # Loop hoisting disabled: tensor.create should remain unchanged
@@ -877,10 +906,12 @@ class TestAssembleLoopRewrite:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[1, 32], pl.FP32], destination: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+            ) -> pl.Tensor[[1, 64], pl.FP32]:
                 ret0__out: pl.Tensor[[1, 64], pl.FP32] = pl.create_tensor([1, 64], dtype=pl.FP32)
                 y: pl.Tensor[[1, 64], pl.FP32] = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class Expected:
@@ -898,10 +929,12 @@ class TestAssembleLoopRewrite:
                 return result
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[1, 32], pl.FP32], destination: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+            ) -> pl.Tensor[[1, 64], pl.FP32]:
                 ret0__out = pl.create_tensor([1, 64], dtype=pl.FP32)
                 y = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -941,10 +974,12 @@ class TestAssembleLoopRewrite:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[1, 32], pl.FP32], destination: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+            ) -> pl.Tensor[[1, 64], pl.FP32]:
                 ret0__out: pl.Tensor[[1, 64], pl.FP32] = pl.create_tensor([1, 64], dtype=pl.FP32)
                 y: pl.Tensor[[1, 64], pl.FP32] = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         After = passes.optimize_orch_tensors()(Before)
 
@@ -983,10 +1018,12 @@ class TestAssembleLoopRewrite:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[1, 32], pl.FP32], destination: pl.Out[pl.Tensor[[1, 64], pl.FP32]]
+            ) -> pl.Tensor[[1, 64], pl.FP32]:
                 ret0__out: pl.Tensor[[1, 64], pl.FP32] = pl.create_tensor([1, 64], dtype=pl.FP32)
                 y: pl.Tensor[[1, 64], pl.FP32] = self.main_incore_0(x, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Before)
@@ -3040,10 +3077,9 @@ class Program:
             def main(
                 self,
                 data: pl.Tensor[[32, 32], pl.FP32],
-            ) -> pl.Tensor[[32, 32], pl.FP32]:
+            ):
                 ret0__out: pl.Tensor[[32, 32], pl.FP32] = pl.create_tensor([32, 32], dtype=pl.FP32)
-                result: pl.Tensor[[32, 32], pl.FP32] = self.main_incore_0(data, ret0__out)
-                return result
+                _result: pl.Tensor[[32, 32], pl.FP32] = self.main_incore_0(data, ret0__out)
 
         After = _run_to_optimize_orch_tensors(Before)
         ir.assert_structural_equal(After, Before)
@@ -3483,9 +3519,10 @@ class Program:
                 self,
                 score: pl.Tensor[[64, 128], pl.FP32],
                 row_offset: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
             ) -> pl.Tensor[[32, 64], pl.FP32]:
                 block: pl.Tensor[[32, 64], pl.FP32] = pl.tensor.slice(score, [32, 64], [row_offset, 0])
-                return block
+                return pl.assemble(out, block, [0, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -3495,7 +3532,8 @@ class Program:
             ) -> pl.Tensor[[32, 64], pl.FP32]:
                 for i, (result,) in pl.range(2, init_values=(seed,)):
                     row: pl.Scalar[pl.INDEX] = i * 32
-                    block: pl.Tensor[[32, 64], pl.FP32] = self.consume(score, row)
+                    consume_out = pl.create_tensor([32, 64], dtype=pl.FP32)
+                    block: pl.Tensor[[32, 64], pl.FP32] = self.consume(score, row, consume_out)
                     result_rv = pl.yield_(block)
                 return result_rv
 
@@ -3626,17 +3664,16 @@ class Program:
                 self,
                 score: pl.Tensor[[64, 128], pl.FP32],
                 row_offset: pl.Scalar[pl.INDEX],
-            ) -> tuple[pl.Tensor[[32, 64], pl.FP32], pl.Tensor[[64, 128], pl.FP32]]:
-                block: pl.Tensor[[32, 64], pl.FP32] = pl.tensor.slice(score, [32, 64], [row_offset, 0])
-                return block, score
+            ):
+                _block: pl.Tensor[[32, 64], pl.FP32] = pl.tensor.slice(score, [32, 64], [row_offset, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 score: pl.Tensor[[64, 128], pl.FP32],
-            ) -> tuple[pl.Tensor[[32, 64], pl.FP32], pl.Tensor[[64, 128], pl.FP32]]:
+            ):
                 row: pl.Scalar[pl.INDEX] = 32
-                return self.consume(score, row)
+                self.consume(score, row)
 
         After = _run_to_optimize_orch_tensors(Before)
 
@@ -3679,9 +3716,9 @@ class Program:
             def main(
                 self,
                 src: pl.Tensor[[64, 128], pl.FP32],
-            ) -> pl.Tensor[[64, 128], pl.FP32]:
+            ):
                 acc: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
-                return self.consume(src, acc)
+                self.consume(src, acc)
 
         start = time.perf_counter()
         After = _run_to_optimize_orch_tensors(Before)
@@ -3744,9 +3781,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def topk_like(
                 self,
-                topk: pl.Out[pl.Tensor[[4, 16], pl.INT32]],
-                t0: pl.Scalar[pl.INDEX],
                 score: pl.Tensor[[4, 16], pl.FP32],
+                t0: pl.Scalar[pl.INDEX],
+                topk: pl.Out[pl.Tensor[[4, 16], pl.INT32]],
             ) -> pl.Tensor[[4, 16], pl.INT32]:
                 invalid: pl.Tile[[1, 16], pl.INT32] = pl.tile.full([1, 16], dtype=pl.INT32, value=-1)
                 topk_init: pl.Tensor[[4, 16], pl.INT32] = pl.tile.store(invalid, [t0, 0], topk)
@@ -3768,7 +3805,7 @@ class Program:
                         cache0: pl.Scalar[pl.INDEX] = cb * 4
                         score_next: pl.Tensor[[4, 16], pl.FP32] = self.score_writer(score_iter2, t0, cache0)
                         score_rv = pl.yield_(score_next)
-                    topk_next: pl.Tensor[[4, 16], pl.INT32] = self.topk_like(topk_iter, t0, score_rv)
+                    topk_next: pl.Tensor[[4, 16], pl.INT32] = self.topk_like(score_rv, t0, topk_iter)
                     score_out, topk_out = pl.yield_(score_rv, topk_next)
                 return score_out, topk_out
 
@@ -3840,9 +3877,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def topk_like(
                 self,
-                topk: pl.Out[pl.Tensor[[4, 16], pl.INT32]],
-                t0: pl.Scalar[pl.INDEX],
                 score: pl.Tensor[[4, 16], pl.FP32],
+                t0: pl.Scalar[pl.INDEX],
+                topk: pl.Out[pl.Tensor[[4, 16], pl.INT32]],
             ) -> pl.Tensor[[4, 16], pl.INT32]:
                 invalid: pl.Tile[[1, 16], pl.INT32, pl.Mem.Vec] = pl.tile.full(
                     [1, 16], dtype=pl.INT32, value=-1
@@ -3883,7 +3920,7 @@ class Program:
                         )
                         score_rv = pl.yield_(score_next)
                     # Full `score_rv` handed to the reader -- no slice, no clone.
-                    topk_next: pl.Tensor[[4, 16], pl.INT32] = self.topk_like(topk_iter, t0, score_rv)
+                    topk_next: pl.Tensor[[4, 16], pl.INT32] = self.topk_like(score_rv, t0, topk_iter)
                     score_out, topk_out = pl.yield_(score_rv, topk_next)
                 return score_out, topk_out
 
@@ -3896,8 +3933,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1024, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -3907,9 +3944,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     pbid_i32: pl.Scalar[pl.INT32] = pl.tensor.read(block_table, [sb])
@@ -3923,15 +3960,15 @@ class Program:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> tuple[pl.Tensor[[1024, 64], pl.FP32], pl.Tensor[[4, 64], pl.FP32]]:
                 for _, (cache_iter,) in pl.range(1, init_values=(cache,)):
-                    cache_next: pl.Tensor[[1024, 64], pl.FP32] = self.cache_write(cache_iter, data, 7)
+                    cache_next: pl.Tensor[[1024, 64], pl.FP32] = self.cache_write(data, cache_iter, 7)
                     cache_rv = pl.yield_(cache_next)
-                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(out, cache_rv, block_table)
+                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(cache_rv, block_table, out)
                 return cache_rv, result
 
         @pl.program
@@ -3940,8 +3977,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1024, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -3951,10 +3988,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write__windowed(
                 self,
+                data: pl.Tensor[[1, 64], pl.FP32],
                 cache: pl.Out[
                     pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]
                 ],
-                data: pl.Tensor[[1, 64], pl.FP32],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -3969,9 +4006,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     pbid_i32: pl.Scalar[pl.INT32] = pl.tensor.read(block_table, [sb])
@@ -3985,9 +4022,9 @@ class Program:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> tuple[pl.Tensor[[1024, 64], pl.FP32], pl.Tensor[[4, 64], pl.FP32]]:
                 # The trip-count-1 loop of ``Before`` is gone -- UnrollLoops (a
@@ -3995,10 +4032,10 @@ class Program:
                 cache_win: pl.Tensor[[1, 64], pl.FP32] = pl.tensor.slice(cache, [1, 64], [7, 0])
                 windowed: pl.Tensor[
                     [1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)
-                ] = self.cache_write__windowed(cache_win, data, 7)
+                ] = self.cache_write__windowed(data, cache_win, 7)
                 cache_next: pl.Tensor[[1024, 64], pl.FP32] = pl.tensor.assemble(cache, windowed, [7, 0])
                 # Full parent passed to the reader -- no slice, no windowed clone.
-                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(out, cache_next, block_table)
+                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(cache_next, block_table, out)
                 return cache_next, result
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -4010,8 +4047,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1024, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -4021,8 +4058,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def unrelated_write(
                 self,
-                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
                 result: pl.Tensor[[16, 64], pl.FP32] = pl.tile.store(src, [3, 0], other)
@@ -4031,9 +4068,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     pbid_i32: pl.Scalar[pl.INT32] = pl.tensor.read(block_table, [sb])
@@ -4047,19 +4084,19 @@ class Program:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
-                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
+                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> tuple[
                 pl.Tensor[[1024, 64], pl.FP32],
                 pl.Tensor[[16, 64], pl.FP32],
                 pl.Tensor[[4, 64], pl.FP32],
             ]:
-                cache_next: pl.Tensor[[1024, 64], pl.FP32] = self.cache_write(cache, data, 7)
-                other_next: pl.Tensor[[16, 64], pl.FP32] = self.unrelated_write(other, data)
-                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(out, cache_next, block_table)
+                cache_next: pl.Tensor[[1024, 64], pl.FP32] = self.cache_write(data, cache, 7)
+                other_next: pl.Tensor[[16, 64], pl.FP32] = self.unrelated_write(data, other)
+                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(cache_next, block_table, out)
                 return cache_next, other_next, result
 
         @pl.program
@@ -4068,8 +4105,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1024, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -4079,10 +4116,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_write__windowed(
                 self,
+                data: pl.Tensor[[1, 64], pl.FP32],
                 cache: pl.Out[
                     pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]
                 ],
-                data: pl.Tensor[[1, 64], pl.FP32],
                 slot: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -4094,8 +4131,8 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def unrelated_write(
                 self,
-                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
                 result: pl.Tensor[[16, 64], pl.FP32] = pl.tile.store(src, [3, 0], other)
@@ -4104,10 +4141,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def unrelated_write__windowed(
                 self,
+                data: pl.Tensor[[1, 64], pl.FP32],
                 other: pl.Out[
                     pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]
                 ],
-                data: pl.Tensor[[1, 64], pl.FP32],
             ) -> pl.Tensor[[1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]:
                 src: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
                 result: pl.Tensor[
@@ -4122,9 +4159,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     pbid_i32: pl.Scalar[pl.INT32] = pl.tensor.read(block_table, [sb])
@@ -4138,10 +4175,10 @@ class Program:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
-                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                cache: pl.Out[pl.Tensor[[1024, 64], pl.FP32]],
+                other: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> tuple[
                 pl.Tensor[[1024, 64], pl.FP32],
@@ -4151,15 +4188,15 @@ class Program:
                 cache_win: pl.Tensor[[1, 64], pl.FP32] = pl.tensor.slice(cache, [1, 64], [7, 0])
                 cache_windowed: pl.Tensor[
                     [1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)
-                ] = self.cache_write__windowed(cache_win, data, 7)
+                ] = self.cache_write__windowed(data, cache_win, 7)
                 cache_next: pl.Tensor[[1024, 64], pl.FP32] = pl.tensor.assemble(cache, cache_windowed, [7, 0])
                 other_win: pl.Tensor[[1, 64], pl.FP32] = pl.tensor.slice(other, [1, 64], [3, 0])
                 other_windowed: pl.Tensor[
                     [1, 64], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)
-                ] = self.unrelated_write__windowed(other_win, data)
+                ] = self.unrelated_write__windowed(data, other_win)
                 other_next: pl.Tensor[[16, 64], pl.FP32] = pl.tensor.assemble(other, other_windowed, [3, 0])
                 # Full parent to the dynamic reader -- no slice, no windowed clone.
-                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(out, cache_next, block_table)
+                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(cache_next, block_table, out)
                 return cache_next, other_next, result
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -4171,9 +4208,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     if sb < 0:
@@ -4197,7 +4234,7 @@ class Program:
                 block_table: pl.Tensor[[4], pl.INT32],
                 out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
-                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(out, cache, block_table)
+                result: pl.Tensor[[4, 64], pl.FP32] = self.cache_read(cache, block_table, out)
                 return result
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -4212,9 +4249,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def cache_read(
                 self,
-                out: pl.Out[pl.Tensor[[4, 1], pl.FP32]],
                 cache: pl.Tensor[[1024, 64], pl.FP32],
                 block_table: pl.Tensor[[4], pl.INT32],
+                out: pl.Out[pl.Tensor[[4, 1], pl.FP32]],
             ) -> pl.Tensor[[4, 1], pl.FP32]:
                 for sb, (out_iter,) in pl.range(0, 4, init_values=(out,)):
                     pbid_i32: pl.Scalar[pl.INT32] = pl.tensor.read(block_table, [sb])
@@ -4232,7 +4269,7 @@ class Program:
                 block_table: pl.Tensor[[4], pl.INT32],
                 out: pl.Out[pl.Tensor[[4, 1], pl.FP32]],
             ) -> pl.Tensor[[4, 1], pl.FP32]:
-                result: pl.Tensor[[4, 1], pl.FP32] = self.cache_read(out, cache, block_table)
+                result: pl.Tensor[[4, 1], pl.FP32] = self.cache_read(cache, block_table, out)
                 return result
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -4357,10 +4394,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def qk_norm_like(
                 self,
-                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
-                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 q_proj: pl.Tensor[[16, 5120], pl.FP32],
                 k_proj: pl.Tensor[[16, 1024], pl.FP32],
+                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
+                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> tuple[pl.Tensor[[16, 5120], pl.FP32], pl.Tensor[[16, 1024], pl.FP32]]:
                 for h, (q_iter, k_iter) in pl.range(8, init_values=(q_out, k_out)):
@@ -4382,7 +4419,7 @@ class Program:
                 k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
             ) -> tuple[pl.Tensor[[16, 5120], pl.FP32], pl.Tensor[[16, 1024], pl.FP32]]:
                 row: pl.Scalar[pl.INDEX] = 0
-                return self.qk_norm_like(q_out, k_out, q_proj, k_proj, row)
+                return self.qk_norm_like(q_proj, k_proj, q_out, k_out, row)
 
         After = _run_to_optimize_orch_tensors(Before)
 
@@ -4412,10 +4449,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def qk_norm_like(
                 self,
-                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
-                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 q_proj: pl.Tensor[[16, 5120], pl.FP32],
                 k_proj: pl.Tensor[[16, 1024], pl.FP32],
+                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
+                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> tuple[pl.Tensor[[16, 5120], pl.FP32], pl.Tensor[[16, 1024], pl.FP32]]:
                 for h, (q_iter, k_iter) in pl.range(8, init_values=(q_out, k_out)):
@@ -4439,17 +4476,17 @@ class Program:
                 for i, (q_iter, k_iter) in pl.range(1, init_values=(q_proj, k_proj)):
                     q_rv, k_rv = pl.yield_(q_iter, k_iter)
                 row: pl.Scalar[pl.INDEX] = 0
-                return self.qk_norm_like(q_out, k_out, q_rv, k_rv, row)
+                return self.qk_norm_like(q_rv, k_rv, q_out, k_out, row)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def qk_norm_like(
                 self,
-                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
-                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 q_proj: pl.Tensor[[16, 5120], pl.FP32],
                 k_proj: pl.Tensor[[16, 1024], pl.FP32],
+                q_out: pl.Out[pl.Tensor[[16, 5120], pl.FP32]],
+                k_out: pl.Out[pl.Tensor[[16, 1024], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> tuple[pl.Tensor[[16, 5120], pl.FP32], pl.Tensor[[16, 1024], pl.FP32]]:
                 for h, (q_iter, k_iter) in pl.range(8, init_values=(q_out, k_out)):
@@ -4470,17 +4507,17 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def qk_norm_like__windowed(
                 self,
-                q_out: pl.Out[
-                    pl.Tensor[[16, 5120], pl.FP32, pl.TensorView(stride=[5120, 1], layout=pl.TensorLayout.ND)]
-                ],
-                k_out: pl.Out[
-                    pl.Tensor[[16, 1024], pl.FP32, pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND)]
-                ],
                 q_proj: pl.Tensor[
                     [16, 5120], pl.FP32, pl.TensorView(stride=[5120, 1], layout=pl.TensorLayout.ND)
                 ],
                 k_proj: pl.Tensor[
                     [16, 1024], pl.FP32, pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND)
+                ],
+                q_out: pl.Out[
+                    pl.Tensor[[16, 5120], pl.FP32, pl.TensorView(stride=[5120, 1], layout=pl.TensorLayout.ND)]
+                ],
+                k_out: pl.Out[
+                    pl.Tensor[[16, 1024], pl.FP32, pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND)]
                 ],
                 row: pl.Scalar[pl.INDEX],
             ) -> tuple[
@@ -4527,7 +4564,7 @@ class Program:
                     pl.Tensor[
                         [16, 1024], pl.FP32, pl.TensorView(stride=[1024, 1], layout=pl.TensorLayout.ND)
                     ],
-                ] = self.qk_norm_like__windowed(q_out_win, k_out_win, q_win, k_win, 0)
+                ] = self.qk_norm_like__windowed(q_win, k_win, q_out_win, k_out_win, 0)
                 q_w: pl.Tensor[
                     [16, 5120], pl.FP32, pl.TensorView(stride=[5120, 1], layout=pl.TensorLayout.ND)
                 ] = windowed[0]
@@ -4635,9 +4672,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def aggregate_with_header(
                 self,
-                out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 data: pl.Tensor[[16, 256], pl.FP32],
                 header: pl.Tensor[[16, 256], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 256], pl.FP32]:
                 header_tile: pl.Tile[[16, 64], pl.FP32] = pl.load(header, [row, 0], [16, 64])
@@ -4657,16 +4694,16 @@ class Program:
                 out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
             ) -> pl.Tensor[[16, 256], pl.FP32]:
                 row: pl.Scalar[pl.INDEX] = 0
-                return self.aggregate_with_header(out, data, header, row)
+                return self.aggregate_with_header(data, header, out, row)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def aggregate_with_header(
                 self,
-                out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 data: pl.Tensor[[16, 256], pl.FP32],
                 header: pl.Tensor[[16, 256], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 256], pl.FP32]],
                 row: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 256], pl.FP32]:
                 header_tile: pl.Tile[[16, 64], pl.FP32] = pl.tile.load(header, [row, 0], [16, 64], [16, 64])
@@ -4681,14 +4718,14 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def aggregate_with_header__windowed(
                 self,
-                out: pl.Out[
-                    pl.Tensor[[16, 256], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)]
-                ],
                 data: pl.Tensor[
                     [16, 256], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)
                 ],
                 header: pl.Tensor[
                     [16, 64], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)
+                ],
+                out: pl.Out[
+                    pl.Tensor[[16, 256], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)]
                 ],
                 row: pl.Scalar[pl.INDEX],
             ) -> pl.Tensor[[16, 256], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)]:
@@ -4721,7 +4758,7 @@ class Program:
                 out_win: pl.Tensor[[16, 256], pl.FP32] = pl.tensor.slice(out, [16, 256], [0, 0])
                 windowed: pl.Tensor[
                     [16, 256], pl.FP32, pl.TensorView(stride=[256, 1], layout=pl.TensorLayout.ND)
-                ] = self.aggregate_with_header__windowed(out_win, data_win, header_win, 0)
+                ] = self.aggregate_with_header__windowed(data_win, header_win, out_win, 0)
                 result: pl.Tensor[[16, 256], pl.FP32] = pl.tensor.assemble(out, windowed, [0, 0])
                 return result
 
@@ -5359,11 +5396,12 @@ class Program:
             def main(
                 self,
                 data: pl.Tensor[[256, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[256, 64], pl.FP32]],
             ) -> pl.Tensor[[256, 64], pl.FP32]:
                 out: pl.Tensor[[256, 64], pl.FP32] = pl.full([256, 64], dtype=pl.FP32, value=0.0)
                 row: pl.Scalar[pl.INDEX] = 64
                 out_next: pl.Tensor[[256, 64], pl.FP32] = self.kernel_stripe(data, row, out)
-                return self.consume_full(out_next)
+                return pl.assemble(destination, self.consume_full(out_next), [0, 0])
 
         After = _run_to_optimize_orch_tensors(Before)
 
@@ -5379,9 +5417,9 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel_rows(
                 self,
-                out: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
-                row_base: pl.Scalar[pl.INDEX],
                 data: pl.Tensor[[128, 64], pl.FP32],
+                row_base: pl.Scalar[pl.INDEX],
+                out: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
             ) -> pl.Tensor[[128, 64], pl.FP32]:
                 for i, (out_iter,) in pl.range(2, init_values=(out,)):
                     row: pl.Scalar[pl.INDEX] = row_base + i * 32
@@ -5404,7 +5442,7 @@ class Program:
                 out: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
             ) -> pl.Tensor[[128, 64], pl.FP32]:
                 row_base: pl.Scalar[pl.INDEX] = 32
-                out_next: pl.Tensor[[128, 64], pl.FP32] = self.kernel_rows(out, row_base, data)
+                out_next: pl.Tensor[[128, 64], pl.FP32] = self.kernel_rows(data, row_base, out)
                 return self.consume_full(out_next)
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -5600,12 +5638,12 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def kv_proj(
                 self,
-                k_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                v_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                ob_chunk: pl.Scalar[pl.INDEX],
                 normed_tile: pl.Tensor[[16, 512], pl.BF16],
                 wk: pl.Tensor[[512, 512], pl.BF16],
+                ob_chunk: pl.Scalar[pl.INDEX],
                 wv: pl.Tensor[[512, 512], pl.BF16],
+                k_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
+                v_proj: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]]:
                 for ob, (k_proj_iter, v_proj_iter) in pl.range(
                     ob_chunk, ob_chunk + 4, init_values=(k_proj, v_proj)
@@ -5630,7 +5668,7 @@ class Program:
                 normed_tile: pl.Tensor[[16, 512], pl.BF16],
                 wk: pl.Tensor[[512, 512], pl.BF16],
                 wv: pl.Tensor[[512, 512], pl.BF16],
-            ) -> tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]]:
+            ):
                 final_k: pl.Tensor[[16, 512], pl.FP32] = pl.tensor.create(
                     [16, 512], dtype=pl.FP32, layout=pl.TensorLayout.ND
                 )
@@ -5648,15 +5686,14 @@ class Program:
                         0, 8, 4, init_values=(k_proj, v_proj)
                     ):
                         result: tuple[pl.Tensor[[16, 512], pl.FP32], pl.Tensor[[16, 512], pl.FP32]] = (
-                            self.kv_proj(k_proj_iter, v_proj_iter, ob_chunk, normed_tile, wk, wv)
+                            self.kv_proj(normed_tile, wk, ob_chunk, wv, k_proj_iter, v_proj_iter)
                         )
                         k_proj_next: pl.Tensor[[16, 512], pl.FP32] = result[0]
                         v_proj_next: pl.Tensor[[16, 512], pl.FP32] = result[1]
                         k_proj_rv, v_proj_rv = pl.yield_(k_proj_next, v_proj_next)
                     final_k_next: pl.Tensor[[16, 512], pl.FP32] = k_proj_rv
                     final_v_next: pl.Tensor[[16, 512], pl.FP32] = v_proj_rv
-                    final_k_rv, final_v_rv = pl.yield_(final_k_next, final_v_next)
-                return final_k_rv, final_v_rv
+                    _final_k_rv, _final_v_rv = pl.yield_(final_k_next, final_v_next)
 
         After = _run_to_optimize_orch_tensors(Before)
 
@@ -5664,7 +5701,7 @@ class Program:
         printed_main = ir.python_print(_get_function(After, "main"))
         assert "pl.tensor.slice(k_proj_iter" in printed_main
         assert "pl.tensor.slice(v_proj_iter" in printed_main
-        assert "kv_proj__windowed(k_proj_iter__window, v_proj_iter__window" in printed_main
+        assert "k_proj_iter__window, v_proj_iter__window)" in printed_main
 
     def test_aggregate_out_with_bypass_read_stays_baseline(self):
         @pl.program
@@ -5672,10 +5709,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def k_proj(
                 self,
-                k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                ob_chunk: pl.Scalar[pl.INDEX],
                 normed_tile: pl.Tensor[[16, 512], pl.BF16],
+                ob_chunk: pl.Scalar[pl.INDEX],
                 wk: pl.Tensor[[512, 512], pl.BF16],
+                k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> pl.Tensor[[16, 512], pl.FP32]:
                 k_acc: pl.Tile[[16, 64], pl.FP32] = pl.tile.load(k_out, [0, 0], [16, 64], [16, 64])
                 for ob, (k_iter,) in pl.range(ob_chunk, ob_chunk + 4, init_values=(k_out,)):
@@ -5698,7 +5735,7 @@ class Program:
                 k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> pl.Tensor[[16, 512], pl.FP32]:
                 for ob_chunk, (k_iter,) in pl.range(0, 8, 4, init_values=(k_out,)):
-                    k_next: pl.Tensor[[16, 512], pl.FP32] = self.k_proj(k_iter, ob_chunk, normed_tile, wk)
+                    k_next: pl.Tensor[[16, 512], pl.FP32] = self.k_proj(normed_tile, ob_chunk, wk, k_iter)
                     k_rv = pl.yield_(k_next)
                 return k_rv
 
@@ -5707,10 +5744,10 @@ class Program:
             @pl.function(type=pl.FunctionType.InCore)
             def k_proj(
                 self,
-                k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
-                ob_chunk: pl.Scalar[pl.INDEX],
                 normed_tile: pl.Tensor[[16, 512], pl.BF16],
+                ob_chunk: pl.Scalar[pl.INDEX],
                 wk: pl.Tensor[[512, 512], pl.BF16],
+                k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> pl.Tensor[[16, 512], pl.FP32]:
                 k_acc: pl.Tile[[16, 64], pl.FP32] = pl.tile.load(k_out, [0, 0], [16, 64], [16, 64])
                 for ob, (k_iter, k_acc_iter) in pl.range(ob_chunk, ob_chunk + 4, init_values=(k_out, k_acc)):
@@ -5733,7 +5770,7 @@ class Program:
                 k_out: pl.Out[pl.Tensor[[16, 512], pl.FP32]],
             ) -> pl.Tensor[[16, 512], pl.FP32]:
                 for ob_chunk, (k_iter,) in pl.range(0, 8, 4, init_values=(k_out,)):
-                    k_next = self.k_proj(k_iter, ob_chunk, normed_tile, wk)
+                    k_next = self.k_proj(normed_tile, ob_chunk, wk, k_iter)
                     k_rv = pl.yield_(k_next)
                 return k_rv
 
@@ -5856,9 +5893,11 @@ class TestEdgeCases:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Before)
@@ -5901,11 +5940,14 @@ class TestPattern3WhileLoop:
 
             @pl.function
             def main(
-                self, x: pl.Tensor[[1, 32], pl.FP32], n: pl.Scalar[pl.INDEX]
+                self,
+                x: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
             ) -> pl.Tensor[[1, 64], pl.FP32]:
                 ret0__out: pl.Tensor[[1, 64], pl.FP32] = pl.create_tensor([1, 64], dtype=pl.FP32)
                 y: pl.Tensor[[1, 64], pl.FP32] = self.main_incore_0(x, n, ret0__out)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         After = passes.optimize_orch_tensors()(Before)
         # Pattern 3 only matches ForStmt; the WhileStmt assemble loop is left
@@ -5972,8 +6014,8 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.InCore)
             def overflow_store(
                 self,
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for i, (out_iter,) in pl.range(0, 2, init_values=(out,)):
                     tile: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -5985,10 +6027,10 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
-                result: pl.Tensor[[16, 64], pl.FP32] = self.overflow_store(out, data)
+                result: pl.Tensor[[16, 64], pl.FP32] = self.overflow_store(data, out)
                 return result
 
         After = _run_to_optimize_orch_tensors(Before)
@@ -6004,8 +6046,8 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.InCore)
             def overflow_volume(
                 self,
-                out: pl.Out[pl.Tensor[[8, huge_extent], pl.FP32]],
                 data: pl.Tensor[[2, huge_extent], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, huge_extent], pl.FP32]],
             ) -> pl.Tensor[[8, huge_extent], pl.FP32]:
                 for i, (out_iter,) in pl.range(0, 2, init_values=(out,)):
                     tile = pl.tile.load(data, [0, 0], [2, huge_extent], [2, huge_extent])
@@ -6016,10 +6058,10 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                out: pl.Out[pl.Tensor[[8, huge_extent], pl.FP32]],
                 data: pl.Tensor[[2, huge_extent], pl.FP32],
+                out: pl.Out[pl.Tensor[[8, huge_extent], pl.FP32]],
             ) -> pl.Tensor[[8, huge_extent], pl.FP32]:
-                return self.overflow_volume(out, data)
+                return self.overflow_volume(data, out)
 
         After = passes.optimize_orch_tensors()(_with_incore_windowize(Before))
 
@@ -6035,8 +6077,8 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.InCore)
             def update(
                 self,
-                acc: pl.InOut[pl.Tensor[[128, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                acc: pl.InOut[pl.Tensor[[128, 64], pl.FP32]],
             ) -> pl.Tensor[[128, 64], pl.FP32]:
                 _full: pl.Tile[[128, 64], pl.FP32] = pl.tile.load(acc, [0, 0], [128, 64], [128, 64])
                 tile: pl.Tile[[1, 64], pl.FP32] = pl.tile.load(data, [0, 0], [1, 64], [1, 64])
@@ -6046,10 +6088,10 @@ class TestOutWindowSubmitCall:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                acc: pl.InOut[pl.Tensor[[128, 64], pl.FP32]],
                 data: pl.Tensor[[1, 64], pl.FP32],
+                acc: pl.InOut[pl.Tensor[[128, 64], pl.FP32]],
             ) -> pl.Tensor[[128, 64], pl.FP32]:
-                result: pl.Tensor[[128, 64], pl.FP32] = self.update(acc, data)
+                result: pl.Tensor[[128, 64], pl.FP32] = self.update(data, acc)
                 return result
 
         After = _run_to_optimize_orch_tensors(Before)

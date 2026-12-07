@@ -68,18 +68,21 @@ def test_submit_dumps_records_arg_vars_on_submit() -> None:
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def orch(
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
+            destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.manual_scope():
-                out, _ = pl.submit(self.kernel, a, b, dumps=[a, b])
-            return out
+                kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                out, _ = pl.submit(self.kernel, a, b, kernel_out, dumps=[a, b])
+            return pl.assemble(destination, out, [0, 0])
 
     submits = _submit_nodes(P)
     assert len(submits) == 1
@@ -94,14 +97,16 @@ def test_submit_dumps_absent_when_unused() -> None:
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]):
             with pl.manual_scope():
-                out, _ = pl.submit(self.kernel, a)
-            return out
+                kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                _out, _ = pl.submit(self.kernel, a, kernel_out)
 
     submits = _submit_nodes(P)
     assert len(submits) == 1
@@ -115,14 +120,19 @@ def test_submit_dumps_dedups_repeated_arg() -> None:
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def orch(
+            self, a: pl.Tensor[[16, 16], pl.FP32], destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.manual_scope():
-                out, _ = pl.submit(self.kernel, a, dumps=[a, a])
-            return out
+                kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                out, _ = pl.submit(self.kernel, a, kernel_out, dumps=[a, a])
+            return pl.assemble(destination, out, [0, 0])
 
     submits = _submit_nodes(P)
     assert len(submits) == 1
@@ -137,14 +147,16 @@ def test_submit_dumps_roundtrips_through_printer() -> None:
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return a
+        def kernel(
+            self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
+        ) -> pl.Tensor[[16, 16], pl.FP32]:
+            return pl.assemble(out, a, [0, 0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def orch(self, a: pl.Tensor[[16, 16], pl.FP32]):
             with pl.manual_scope():
-                out, _ = pl.submit(self.kernel, a, dumps=[a])
-            return out
+                kernel_out = pl.create_tensor([16, 16], dtype=pl.FP32)
+                _out, _ = pl.submit(self.kernel, a, kernel_out, dumps=[a])
 
     printed = P.as_python()
     assert "dumps=[a]" in printed, printed

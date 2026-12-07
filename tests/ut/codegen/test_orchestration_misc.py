@@ -1147,12 +1147,12 @@ class TestScalarScopeOutputCodegen:
                 out: pl.Out[pl.Tensor[[64], pl.FP32]],
                 tail: pl.Out[pl.Tensor[[32], pl.FP32]],
                 base: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[32], pl.FP32]:
+            ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[32], pl.FP32]]:
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="scaled"):
                     off: pl.Scalar[pl.INDEX] = base * 32
                     out = self.produce(x, out)
                 tail = self.consume(x, off, tail)
-                return tail
+                return out, tail
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         code = _generate_orch_code(pm.run_passes(ScopeScalarProg))

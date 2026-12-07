@@ -163,6 +163,16 @@ struct GraphPlan {
   std::unordered_map<const Var*, size_t> definition_index;
   /// Scalar aliases the body rewrite deletes, in SSA definition order.
   std::vector<std::pair<const Var*, VarPtr>> scalar_aliases;
+  /// Pure bare tensor aliases (`alias = target`) made dead by hoisting, erased
+  /// by `HoistedValueRewriter` so they do not pin dead parent tensor params.
+  std::unordered_set<const Var*> dead_tensor_aliases;
+  /// Original Graph parameters before dead-boundary pruning (indexed by
+  /// original call-site argument position so `CallSiteExtender` can bind all
+  /// hoisted expressions against the caller's original arguments).
+  std::vector<VarPtr> original_params;
+  /// Parallel to `original_params`: false for original parameters made dead by
+  /// hoisting and pruned from both the Graph signature and every call site.
+  std::vector<bool> keep_original_param;
 };
 
 /// Collects scalar variables a Graph body derives from its own scalar params.
@@ -231,6 +241,11 @@ class DerivedScalarCollector : public IRVisitor {
   /// `alias = <var>` bindings in definition order, alias -> what it names.
   [[nodiscard]] const std::vector<std::pair<const Var*, VarPtr>>& passthrough() const {
     return passthrough_order_;
+  }
+
+  /// Pure bare tensor alias assignments (`alias = target`) in definition order.
+  [[nodiscard]] const std::vector<std::pair<VarPtr, VarPtr>>& tensor_aliases() const {
+    return tensor_aliases_;
   }
 
   /// Position in the body of every hoisted and aliased variable.
@@ -483,6 +498,7 @@ class DerivedScalarCollector : public IRVisitor {
         // matters because the alias may name an earlier hoisted view.
         definition_index_[var.get()] = next_definition_++;
         passthrough_order_.emplace_back(var.get(), aliased);
+        tensor_aliases_.emplace_back(var, aliased);
       }
       return;
     }
@@ -839,6 +855,7 @@ class DerivedScalarCollector : public IRVisitor {
   std::unordered_set<const Var*> passthrough_;
   std::vector<std::pair<const Var*, VarPtr>> passthrough_order_;
   std::vector<std::pair<const Var*, VarPtr>> scalar_aliases_;
+  std::vector<std::pair<VarPtr, VarPtr>> tensor_aliases_;
   std::unordered_map<const Var*, size_t> definition_index_;
   size_t next_definition_ = 0;
   std::vector<std::pair<VarPtr, ExprPtr>> derived_;
@@ -998,6 +1015,9 @@ class HoistedValueRewriter : public IRMutator {
       auto replacement = replacement_.find(target.get());
       replacement_.emplace(alias, replacement == replacement_.end() ? target : replacement->second);
     }
+    for (const auto* alias : plan.dead_tensor_aliases) {
+      erased_assigns_.insert(alias);
+    }
   }
 
   TypePtr RewriteType(const TypePtr& type) { return RemapTypeViaVisitor(type); }
@@ -1063,11 +1083,23 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
   return true;
 }
 
-/// Appends the hoisted scalars to a Graph function's signature.
+/// Rewrites a Graph function's signature: drops original parameters made dead
+/// by hoisting and appends the exposed hoisted tensor and scalar parameters.
 [[nodiscard]] FunctionPtr ExtendGraphSignature(const FunctionPtr& func, const GraphPlan& plan,
                                                const StmtPtr& new_body) {
-  std::vector<VarPtr> params = func->params_;
-  std::vector<ParamDirection> dirs = func->param_directions_;
+  std::vector<VarPtr> params;
+  std::vector<ParamDirection> dirs;
+  params.reserve(func->params_.size() + plan.hoisted.size());
+  dirs.reserve(func->param_directions_.size() + plan.hoisted.size());
+  for (size_t i = 0; i < func->params_.size(); ++i) {
+    if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
+    params.push_back(func->params_[i]);
+    if (i < func->param_directions_.size()) {
+      dirs.push_back(func->param_directions_[i]);
+    } else if (!func->param_directions_.empty()) {
+      dirs.push_back(ParamDirection::In);
+    }
+  }
   // Appended, not prepended, and tensors before scalars within the appended
   // group — `CoreTaskArgs` requires every tensor argument to precede every
   // scalar one. BuildPlan already orders `hoisted` that way.
@@ -1714,11 +1746,13 @@ class GraphCallSiteChecker : public IRVisitor {
       CHECK_SPAN(!op->HasAttr(kAttrCalendarHash), op->span_)
           << "Call to non-Graph target '" << (op->op_ ? op->op_->name_ : "<null>")
           << "' carries calendar_hash. calendar_hash is only valid on FunctionType.Graph calls/submits.";
+      CHECK_SPAN(!op->HasAttr(kAttrPrestageRoots), op->span_)
+          << "prestage_roots is only valid on FunctionType.Graph calls/submits.";
       return;
     }
     CheckArity(op->args_, callee, op->span_);
     CheckDirections(op->GetArgDirections(), callee, op->span_);
-    CheckCalendarHash(op, callee);
+    CheckGraphHints(op, callee);
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
@@ -1728,11 +1762,13 @@ class GraphCallSiteChecker : public IRVisitor {
       CHECK_SPAN(!op->HasAttr(kAttrCalendarHash), op->span_)
           << "Submit to non-Graph target '" << (op->op_ ? op->op_->name_ : "<null>")
           << "' carries calendar_hash. calendar_hash is only valid on FunctionType.Graph calls/submits.";
+      CHECK_SPAN(!op->HasAttr(kAttrPrestageRoots), op->span_)
+          << "prestage_roots is only valid on FunctionType.Graph calls/submits.";
       return;
     }
     CheckArity(op->args_, callee, op->span_);
     CheckDirections(op->GetArgDirections(), callee, op->span_);
-    CheckCalendarHash(op, callee);
+    CheckGraphHints(op, callee);
 
     // Explicit predecessors order the outer shell. SPMD metadata instead
     // changes a kernel launch and has no meaning for this composite Graph.
@@ -1749,7 +1785,13 @@ class GraphCallSiteChecker : public IRVisitor {
 
  private:
   template <typename CallT>
-  void CheckCalendarHash(const std::shared_ptr<const CallT>& op, const FunctionPtr& callee) const {
+  void CheckGraphHints(const std::shared_ptr<const CallT>& op, const FunctionPtr& callee) const {
+    for (const auto& [key, value] : op->attrs_) {
+      if (key == kAttrPrestageRoots) {
+        CHECK_SPAN(std::any_cast<bool>(&value) != nullptr, op->span_)
+            << "Graph function '" << callee->name_ << "' has invalid prestage_roots; expected bool.";
+      }
+    }
     if (!op->HasAttr(kAttrCalendarHash)) return;
     auto expr = op->template GetAttr<ExprPtr>(kAttrCalendarHash, nullptr);
     CHECK_SPAN(IsValidCalendarHashExpr(expr), op->span_)
@@ -1900,20 +1942,45 @@ class GraphCallSiteChecker : public IRVisitor {
   }
   plan.definition_index = collector.definition_index();
   plan.scalar_aliases = collector.scalar_aliases();
+  plan.original_params = func->params_;
+  plan.keep_original_param.assign(func->params_.size(), true);
 
-  // Prune intermediate hoisted scalars that have no remaining uses inside the
-  // surviving Graph body or surviving hoisted tensor shapes. They are still
+  // Track which variables were transitively consumed by hoisted computations.
+  // Only original parameters in this set become candidates for dead-boundary
+  // pruning, so pre-existing unused parameters on hand-written Graph functions
+  // are left untouched while parent tensors/indices made dead by hoisting are
+  // removed. Keeping a dead parent tensor alongside its per-layer hoisted slice
+  // causes `pypto_graph_boundary_layout` to record a varying intra-partition
+  // offset between the dead parent and live slice, splitting Graph cache keys
+  // across iterations and defeating replay.
+  var_collectors::VarDefUseCollector hoist_refs;
+  for (const auto& h : plan.hoisted) hoist_refs.VisitExpr(h.value);
+  for (const auto& hif : plan.hoisted_scalar_ifs) hoist_refs.VisitStmt(hif.stmt);
+  for (const auto& inv : plan.local_invariants) hoist_refs.VisitExpr(inv.second);
+  std::unordered_set<const Var*> hoist_consumed(hoist_refs.var_uses.begin(), hoist_refs.var_uses.end());
+  for (auto it = plan.passthrough.rbegin(); it != plan.passthrough.rend(); ++it) {
+    if (hoist_consumed.count(it->first) != 0) hoist_consumed.insert(it->second.get());
+  }
+  for (auto it = plan.scalar_aliases.rbegin(); it != plan.scalar_aliases.rend(); ++it) {
+    if (hoist_consumed.count(it->first) != 0) hoist_consumed.insert(it->second.get());
+  }
+
+  // Prune intermediate hoisted values (tensors and scalars) and original
+  // parameters made dead by hoisting. Pruned intermediate hoists are still
   // computed at the call site in `CallSiteExtender` so downstream hoists can
-  // read them, without consuming GraphTaskArgs scalar slots.
-  std::unordered_set<const Var*> erased_assigns;
-  for (const auto& h : plan.hoisted) erased_assigns.insert(h.original.get());
-  for (const auto& [alias, target] : plan.scalar_aliases) erased_assigns.insert(alias);
+  // read them, without occupying GraphTaskArgs slots or polluting boundary
+  // alias partitions.
+  const auto& tensor_aliases = collector.tensor_aliases();
+  std::unordered_set<const Var*> skipped_assigns;
+  for (const auto& h : plan.hoisted) skipped_assigns.insert(h.original.get());
+  for (const auto& [alias, target] : plan.scalar_aliases) skipped_assigns.insert(alias);
+  for (const auto& [alias, target] : tensor_aliases) skipped_assigns.insert(alias.get());
 
   class SurvivingUseCollector : public IRVisitor {
    public:
-    SurvivingUseCollector(const std::unordered_set<const Var*>& erased_assigns,
+    SurvivingUseCollector(const std::unordered_set<const Var*>& skipped_assigns,
                           const std::unordered_set<const IfStmt*>& erased_ifs)
-        : erased_assigns_(erased_assigns), erased_ifs_(erased_ifs) {}
+        : skipped_assigns_(skipped_assigns), erased_ifs_(erased_ifs) {}
     std::unordered_set<const Var*> used;
 
     void VisitTypeExtents(const TypePtr& type) {
@@ -1929,7 +1996,7 @@ class GraphCallSiteChecker : public IRVisitor {
    protected:
     void VisitStmt_(const AssignStmtPtr& op) override {
       auto v = AsVarLike(op->var_);
-      if (v && erased_assigns_.count(v.get()) != 0) return;
+      if (v && skipped_assigns_.count(v.get()) != 0) return;
       if (v) VisitTypeExtents(v->GetType());
       IRVisitor::VisitStmt_(op);
     }
@@ -1948,14 +2015,122 @@ class GraphCallSiteChecker : public IRVisitor {
     void VisitVarLike_(const VarPtr& op) override { used.insert(op.get()); }
 
    private:
-    const std::unordered_set<const Var*>& erased_assigns_;
+    const std::unordered_set<const Var*>& skipped_assigns_;
     const std::unordered_set<const IfStmt*>& erased_ifs_;
   };
 
-  SurvivingUseCollector surviving(erased_assigns, plan.hoisted_scalar_if_stmts);
+  SurvivingUseCollector surviving(skipped_assigns, plan.hoisted_scalar_if_stmts);
   surviving.VisitStmt(func->body_);
+  for (const auto& ret_type : func->return_types_) surviving.VisitTypeExtents(ret_type);
+  // Resolve pure bare tensor aliases backwards: keep live aliases (and mark
+  // their targets and type extents used), and erase dead ones so they do not
+  // keep dead parent tensors alive.
+  for (auto it = tensor_aliases.rbegin(); it != tensor_aliases.rend(); ++it) {
+    if (surviving.used.count(it->first.get()) != 0) {
+      surviving.used.insert(it->second.get());
+      surviving.VisitTypeExtents(it->first->GetType());
+    } else {
+      plan.dead_tensor_aliases.insert(it->first.get());
+    }
+  }
+
+  // Decide surviving tensor parameters first (both hoisted and original).
+  for (auto& h : plan.hoisted) {
+    if (h.is_tensor) h.expose_param = surviving.used.count(h.original.get()) != 0;
+  }
+  for (size_t i = 0; i < func->params_.size(); ++i) {
+    const auto& param = func->params_[i];
+    if (IsBoundaryScalarType(param->GetType())) continue;
+    if (hoist_consumed.count(param.get()) != 0 && surviving.used.count(param.get()) == 0) {
+      plan.keep_original_param[i] = false;
+    }
+  }
+
+  // Preserve any pruned original tensor parameter that is the sole provider of
+  // a dynamic-dimension symbol referenced directly in the surviving Graph body
+  // (needed by `GenerateDynamicDimDefs` during orchestration codegen).
+  {
+    var_collectors::VarDefUseCollector body_defs;
+    body_defs.VisitStmt(func->body_);
+    std::unordered_set<const Var*> orig_param_set;
+    std::unordered_set<std::string> provided_dim_names;
+    for (size_t i = 0; i < func->params_.size(); ++i) {
+      orig_param_set.insert(func->params_[i].get());
+      if (!plan.keep_original_param[i]) continue;
+      if (IsBoundaryScalarType(func->params_[i]->GetType())) {
+        provided_dim_names.insert(func->params_[i]->name_hint_);
+      } else if (auto t = AsTensorTypeLike(func->params_[i]->GetType())) {
+        for (const auto& ext : t->shape_) {
+          if (auto v = As<Var>(ext)) provided_dim_names.insert(v->name_hint_);
+        }
+      }
+    }
+    for (const auto& h : plan.hoisted) {
+      if (!h.is_tensor || !h.expose_param) continue;
+      if (auto t = AsTensorTypeLike(h.param->GetType())) {
+        for (const auto& ext : t->shape_) {
+          if (auto v = As<Var>(ext)) provided_dim_names.insert(v->name_hint_);
+        }
+      }
+    }
+    std::unordered_set<std::string> needed_free_dims;
+    for (const auto* u : surviving.used) {
+      if (body_defs.var_defs.count(u) != 0 || orig_param_set.count(u) != 0) continue;
+      if (provided_dim_names.count(u->name_hint_) == 0) needed_free_dims.insert(u->name_hint_);
+    }
+    if (!needed_free_dims.empty()) {
+      for (size_t i = 0; i < func->params_.size(); ++i) {
+        if (plan.keep_original_param[i] || IsBoundaryScalarType(func->params_[i]->GetType())) continue;
+        auto t = AsTensorTypeLike(func->params_[i]->GetType());
+        if (!t) continue;
+        bool provides_needed = false;
+        for (const auto& ext : t->shape_) {
+          if (auto v = As<Var>(ext); v && needed_free_dims.count(v->name_hint_) != 0) {
+            provides_needed = true;
+            break;
+          }
+        }
+        if (provides_needed) {
+          plan.keep_original_param[i] = true;
+          for (const auto& ext : t->shape_) {
+            if (auto v = As<Var>(ext)) needed_free_dims.erase(v->name_hint_);
+          }
+          if (needed_free_dims.empty()) break;
+        }
+      }
+    }
+  }
+
+  // `CheckGraphSignature` requires at least one tensor parameter on the boundary.
+  {
+    size_t kept_tensors = 0;
+    for (size_t i = 0; i < func->params_.size(); ++i) {
+      if (plan.keep_original_param[i] && !IsBoundaryScalarType(func->params_[i]->GetType())) {
+        ++kept_tensors;
+      }
+    }
+    for (const auto& h : plan.hoisted) {
+      if (h.is_tensor && h.expose_param) ++kept_tensors;
+    }
+    if (kept_tensors == 0) {
+      for (size_t i = 0; i < func->params_.size(); ++i) {
+        if (!IsBoundaryScalarType(func->params_[i]->GetType())) {
+          plan.keep_original_param[i] = true;
+          break;
+        }
+      }
+    }
+  }
+
+  // Collect scalar uses from the types of all kept tensor parameters before
+  // deciding scalar liveness.
+  for (size_t i = 0; i < func->params_.size(); ++i) {
+    if (plan.keep_original_param[i] && !IsBoundaryScalarType(func->params_[i]->GetType())) {
+      surviving.VisitTypeExtents(func->params_[i]->GetType());
+    }
+  }
   for (const auto& h : plan.hoisted) {
-    if (h.is_tensor) surviving.VisitTypeExtents(h.param->GetType());
+    if (h.is_tensor && h.expose_param) surviving.VisitTypeExtents(h.param->GetType());
   }
   // Propagate liveness backwards through scalar aliases.
   for (auto it = plan.scalar_aliases.rbegin(); it != plan.scalar_aliases.rend(); ++it) {
@@ -1970,11 +2145,12 @@ class GraphCallSiteChecker : public IRVisitor {
     }
   }
 
-  // Rewrite hoisted tensor parameter types so any shape extent referencing a
-  // hoisted scalar points to the new scalar parameter rather than the erased local.
+  // Rewrite exposed hoisted tensor parameter types so any shape extent
+  // referencing a hoisted scalar points to the new scalar parameter rather than
+  // the erased local.
   HoistedValueRewriter param_type_rewriter(plan);
   for (auto& h : plan.hoisted) {
-    if (!h.is_tensor) continue;
+    if (!h.is_tensor || !h.expose_param) continue;
     auto new_type = param_type_rewriter.RewriteType(h.param->GetType());
     if (new_type.get() != h.param->GetType().get()) {
       h.param = std::make_shared<Var>(h.param->name_hint_, std::move(new_type), h.param->span_);
@@ -2098,8 +2274,8 @@ class CallSiteExtender : public IRMutator {
 
     // Hoists and their intervening aliases can both depend on Graph-local constants.
     auto binding = plan.constant_scalars;
-    const size_t bound = std::min(old_args.size(), callee->params_.size());
-    for (size_t i = 0; i < bound; ++i) binding[callee->params_[i].get()] = old_args[i];
+    const size_t bound = std::min(old_args.size(), plan.original_params.size());
+    for (size_t i = 0; i < bound; ++i) binding[plan.original_params[i].get()] = old_args[i];
 
     // Replay every hoist and every alias in **definition order**.
     //
@@ -2258,7 +2434,12 @@ class CallSiteExtender : public IRMutator {
       }
     }
 
-    std::vector<ExprPtr> args = old_args;
+    std::vector<ExprPtr> args;
+    args.reserve(old_args.size() + plan.hoisted.size());
+    for (size_t i = 0; i < old_args.size(); ++i) {
+      if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
+      args.push_back(old_args[i]);
+    }
     for (const auto& h : plan.hoisted) {
       if (!h.expose_param) continue;
       args.push_back(local_for.at(h.param.get()));
@@ -2276,7 +2457,12 @@ class CallSiteExtender : public IRMutator {
   /// in the same order `AppendHoistedArgs` appends the arguments.
   [[nodiscard]] static std::vector<ArgDirection> AppendHoistedDirections(
       const std::vector<ArgDirection>& old_dirs, const GraphPlan& plan) {
-    std::vector<ArgDirection> dirs = old_dirs;
+    std::vector<ArgDirection> dirs;
+    dirs.reserve(old_dirs.size() + plan.hoisted.size());
+    for (size_t i = 0; i < old_dirs.size(); ++i) {
+      if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
+      dirs.push_back(old_dirs[i]);
+    }
     for (const auto& h : plan.hoisted) {
       if (!h.expose_param) continue;
       if (!h.is_tensor) {

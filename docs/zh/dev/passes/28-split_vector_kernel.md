@@ -76,7 +76,7 @@ AIV0；AIV1 完成初始化后返回输出参数。返回独立计算值的程�
 ## 算法 —— 无拆分双 AIV 派发
 
 `ProcessNoSplitDualAivFunction` 仅当 `RequiresNoSplitDualAivSync(func)` 为真时触发
-——后端为 Ascend910（或任何 `BackendHandler::RequiresNoSplitDualAivDispatch()` 返回
+——后端为 Ascend910（或任何 `AscendKernelAbiSpec::requires_no_split_dual_aiv_dispatch` 返回
 真的后端），函数为 AIV，且 `attrs["dual_aiv_dispatch"]` 为真。
 
 ```text
