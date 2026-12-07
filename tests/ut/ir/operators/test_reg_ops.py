@@ -164,6 +164,20 @@ def test_row_plus_one_panel_geometry(start_offset):
         ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Mat)
 
 
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.BF16, DataType.FP8E4M3FN])
+@pytest.mark.parametrize("stride", [[128, 1], [256, 1]])
+def test_row_plus_one_rejects_explicit_stride(dtype, stride):
+    view = ir.TileView(
+        stride=stride,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    with pytest.raises(ValueError, match="RowPlusOne.*stride"):
+        ir.TileType([16, 128], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
+
+
 @pytest.mark.parametrize("start_offset", [1, 16, -1, "dynamic"])
 @pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP32])
 def test_row_plus_one_rejects_nonzero_view_origin(start_offset, dtype):

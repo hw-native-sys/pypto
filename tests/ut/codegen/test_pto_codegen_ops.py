@@ -3300,6 +3300,7 @@ class TestTileAssembleCodegen:
         [
             ("        narrowed = pl.tile.set_validshape(source, 16, 255)\n", ""),
             ("        narrowed = pl.tile.set_validshape(source, 16, width)\n", ""),
+            ("        narrowed = pl.tile.set_validshape(source, width, 1)\n", ""),
             (
                 "        if width > 0:\n"
                 "            pl.tile.set_validshape(source, 16, 255)\n"
@@ -3309,7 +3310,7 @@ class TestTileAssembleCodegen:
             ),
             ("", "        narrowed = pl.tile.set_validshape(source, 16, 255)\n"),
         ],
-        ids=["original_alias", "dynamic_width", "branch", "loop_backedge"],
+        ids=["original_alias", "dynamic_width", "dynamic_rows", "branch", "loop_backedge"],
     )
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("dtype, block_cols", [("BF16", 16), ("FP32", 8)])
@@ -3418,20 +3419,22 @@ class TestTileAssembleCodegen:
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize(
-        "before_insert,loop_update",
+        "valid_shape,before_insert,loop_update",
         [
-            ("        if width > 0:\n            pl.tile.set_validshape(source, 16, 128)\n", ""),
-            ("", "        pl.tile.set_validshape(source, 16, 128)\n"),
+            ((16, 0), "        if width > 0:\n            pl.tile.set_validshape(source, 16, 128)\n", ""),
+            ((0, 1), "", "        pl.tile.set_validshape(source, 16, 128)\n"),
+            ((16, 128), "        if width > 0:\n            pl.tile.set_validshape(source, 0, 1)\n", ""),
+            ((16, 128), "        if width > 0:\n            pl.tile.set_validshape(source, 0, width)\n", ""),
         ],
-        ids=["branch", "loop_backedge"],
+        ids=["reopen_branch", "reopen_backedge", "empty_unaligned", "empty_dynamic_width"],
     )
     def test_a5_nz_vec_mat_assemble_checks_live_empty_window(
-        self, tmp_path, planner, before_insert, loop_update
+        self, tmp_path, planner, valid_shape, before_insert, loop_update
     ):
-        """An alias can reopen the window in a branch or on the next iteration."""
+        """Only the live, nonempty window needs a whole number of NZ panels."""
         backend.set_backend_type(BackendType.Ascend950)
         program = self._nz_vec_mat_program(
-            valid_shape=(16, 0),
+            valid_shape=valid_shape,
             dtype="FP32",
             before_insert=before_insert,
             loop_update=loop_update,

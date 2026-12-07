@@ -317,8 +317,9 @@ In an explicit A5 `FunctionType.AIV` function, `tile.assemble` lowers a same-dty
 BF16 or FP32 Vec-to-Mat insert to MTE3 `pto.tinsert`. Both tiles use NZ
 (`col_major`, `row_major`, fractal 512). The Mat target uses the standard
 non-compact layout. A fully valid Vec source with zero origin can use
-`CompactMode.row_plus_one` to add one 32-byte row to the pitch of each panel. A
-`[16, 512]` FP32 source with this layout occupies 34,816 bytes. Inserting it at
+`CompactMode.row_plus_one` to add one 32-byte row to the pitch of each panel.
+Omit `TileView.stride` for this layout so the descriptor uses the padded panel pitch.
+A `[16, 512]` FP32 source with this layout occupies 34,816 bytes. Inserting it at
 `[16, 0]` in a `[32, 512]` Mat tile writes rows 16–31 and preserves rows 0–15.
 
 The result must reuse the Mat target. A zero valid row or column count leaves
@@ -327,10 +328,11 @@ live descriptor when its emptiness depends on a runtime extent or an alias updat
 For a transfer, the source valid column count and the
 column offset must each be a compile-time multiple of one 32-byte block
 (8 FP32 or 16 BF16 elements). Both offsets must fit in 16 bits and a transfer
-can cover at most 4095 column blocks. The same width limits apply to every
-`set_validshape` update of the source handle, including updates through aliases
-and across loop backedges. The mixed kernel manages shared L1 lifetime and
-synchronization with the Cube consumer.
+can cover at most 4095 column blocks. The same width limits apply to any
+`set_validshape` update that can leave the source nonempty, including updates
+through aliases and across loop backedges. An update with a known zero extent
+can use any valid width, including a runtime value. The mixed kernel manages
+shared L1 lifetime and synchronization with the Cube consumer.
 
 **FIXPIPE epilogue on the Acc writeback.**  A *converting* `Acc → Mat` assemble
 and every `Acc → GM` store are the cube's fix-pipe draining L0C, which can

@@ -2012,16 +2012,15 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   ValidateFixpipeInsertShapes();
 
   // A later textual update may execute before an insertion on a loop backedge.
-  // Conservatively require every update to a consumed descriptor to be aligned;
-  // an aligned write in another branch must not erase an unsafe possibility.
+  // Check every potentially nonempty update to the consumed descriptor. An
+  // aligned write in another branch must not erase an unsafe possibility.
   for (const auto& node : fs_.shape_nodes) {
     const auto insert = fs_.nz_insert_sources.find(node.descriptor);
     if (insert == fs_.nz_insert_sources.end()) continue;
     const auto& [column_block, span] = insert->second;
-    const auto width = As<ir::ConstInt>(node.shape.back());
-    CHECK_SPAN(width && backend::IsValidA5NZInsertWidth(width->value_, column_block), span)
-        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update to its "
-           "source handle (including aliases) to be a compile-time multiple of "
+    CHECK_SPAN(backend::IsValidA5NZInsertWindow(node.shape, column_block), span)
+        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update for a potentially "
+           "nonempty source window (including updates through aliases) to be a compile-time multiple of "
         << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
   }
 

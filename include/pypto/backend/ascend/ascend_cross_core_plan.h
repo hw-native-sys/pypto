@@ -13,6 +13,7 @@
 #define PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_
 
 #include <cstdint>
+#include <vector>
 
 #include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
@@ -46,9 +47,7 @@ struct AscendCrossCoreSpec {
 
 /// MTE3 encodes the number of 32-byte-wide NZ panels in a 12-bit burst count.
 inline constexpr int kMaxA5NZInsertPanels = 4095;
-[[nodiscard]] inline bool IsValidA5NZInsertWidth(int64_t cols, int64_t block_cols) {
-  return cols >= 0 && cols % block_cols == 0 && cols / block_cols <= kMaxA5NZInsertPanels;
-}
+[[nodiscard]] bool IsValidA5NZInsertWindow(const std::vector<ir::ExprPtr>& valid_shape, int64_t block_cols);
 
 [[nodiscard]] int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num,
                                                     int local_slot_num);

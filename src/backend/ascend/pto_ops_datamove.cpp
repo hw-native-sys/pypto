@@ -215,9 +215,8 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
         << diagnostic << "two-dimensional tiles";
     // Each DMA burst covers a whole 32-byte NZ column block.
     const int64_t block_cols = ir::tensor_view_semantics::NzC0Elems(source_tile_type->dtype_);
-    const auto valid_cols = ir::As<ir::ConstInt>(source_view.valid_shape[1]);
     const auto col_offset = ir::As<ir::ConstInt>(offset_tuple->elements_[1]);
-    CHECK_SPAN(valid_cols && col_offset && IsValidA5NZInsertWidth(valid_cols->value_, block_cols) &&
+    CHECK_SPAN(IsValidA5NZInsertWindow(source_view.valid_shape, block_cols) && col_offset &&
                    col_offset->value_ % block_cols == 0,
                op->span_)
         << diagnostic << "a compile-time valid column count and column offset that are each a multiple of "

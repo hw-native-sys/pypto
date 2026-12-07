@@ -143,6 +143,8 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
         (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
         view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
       << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+  // The native NZ descriptor derives its padded panel pitch from the tile shape.
+  CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
   CHECK(shape.size() == 2) << "RowPlusOne requires a static 2D tile shape";
   const auto rows = As<ConstInt>(shape[0]);
   const auto cols = As<ConstInt>(shape[1]);
