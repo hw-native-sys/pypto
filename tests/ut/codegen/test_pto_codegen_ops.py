@@ -3808,6 +3808,9 @@ class TestFixpipeEpilogueCodegen:
             if per_column
             else "0.5"
         )
+        # Exercise both parameter and explicitly reshaped convolution views.
+        reshaped = layout == "NCHW" and not per_column
+        destination = "pl.tensor.view(out, shape=[1, 32, 1, 32])" if reshaped else "out"
         program = pl.parse_program(f"""
 @pl.program
 class ConvStore:
@@ -3815,10 +3818,18 @@ class ConvStore:
     def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64],
              out: pl.Out[pl.Tensor[{shape}, pl.FP16, pl.{layout}]]):
         acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
-        return pl.tile.store(acc, {[0] * len(shape)}, out, pre_quant={scale})
+        return pl.tile.store(acc, {[0] * len(shape)}, {destination}, pre_quant={scale})
 """)
         mlir = self._generate_mlir_all_incore(program, backend_type=arch)
         assert f"#pto.conv_layout<{layout.lower()}>" in mlir
+        if reshaped:
+            assert (
+                sum(
+                    "pto.make_tensor_view" in line and "#pto.conv_layout<nchw>" in line
+                    for line in mlir.splitlines()
+                )
+                == 2
+            )
         if find_ptoas_binary() is not None:
             source = tmp_path / "store.pto"
             output = tmp_path / "store.cpp"
