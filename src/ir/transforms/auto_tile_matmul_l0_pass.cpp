@@ -211,6 +211,7 @@ using auto_tile_matmul_l0::AnalyzeDelayedInputHazards;
 using auto_tile_matmul_l0::AnalyzeMatmul;
 using auto_tile_matmul_l0::BuildPipelineDbCPlan;
 using auto_tile_matmul_l0::DirectDefMap;
+using auto_tile_matmul_l0::DirectGmStoreInfo;
 using auto_tile_matmul_l0::DTypeBytes;
 using auto_tile_matmul_l0::IsStatic2DInSpaces;
 using auto_tile_matmul_l0::IsStatic2DTuple;
@@ -774,17 +775,6 @@ ExprPtr AddOffset(const ExprPtr& base, const ExprPtr& delta, const Span& sp) {
   }
   return MakeAdd(base, delta, sp);
 }
-
-/// The direct-store forms whose output windows the grid can reconstruct.
-/// A nonzero full_m denotes NZ: its row axis is indivisible, while its GM
-/// coordinates may already be blocked by BlockNzTensorViews.
-struct DirectGmStoreInfo {
-  CallPtr call;
-  bool blocked_nz = false;
-  int64_t full_m = 0;
-
-  [[nodiscard]] bool is_nz() const { return full_m != 0; }
-};
 
 std::optional<DirectGmStoreInfo> AnalyzeDirectGmStore(const CallPtr& call) {
   if (!IsOp(call, "tile.store") || (call->args_.size() != 3 && call->args_.size() != 4)) {
@@ -1648,7 +1638,7 @@ std::optional<CanonicalSplitKFold> TryFoldCanonicalSplitKAcc(const CanonicalSpli
   auto tiling =
       AnalyzeMatmul(match.shape_source(), hints, /*force_output_stationary=*/true, output_box_alignment,
                     /*direct_defs=*/nullptr, /*restrict_output_grid=*/false, /*keep_output_shape=*/false,
-                    preserve_selected_k ? match.loop : nullptr, store_info->full_m);
+                    preserve_selected_k ? match.loop : nullptr, store_info);
   if (!tiling || (!preserve_selected_k && !tiling->needs_mn_tiling())) return std::nullopt;
   if (preserve_selected_k) {
     INTERNAL_CHECK_SPAN(
@@ -2137,7 +2127,7 @@ struct MatmulOutputConsumer {
   const Var* extra_remap = nullptr;
   const AssignStmt* store_stmt = nullptr;
   bool supports_output_grid = false;
-  int64_t fixed_output_m = 0;  ///< NZ placement keeps all parent rows in every output tile.
+  std::optional<DirectGmStoreInfo> direct_store = std::nullopt;
 };
 
 std::optional<MatmulOutputConsumer> AnalyzeMatmulOutputConsumer(const AssignStmtPtr& assign,
@@ -2196,7 +2186,7 @@ std::optional<MatmulOutputConsumer> AnalyzeMatmulOutputConsumer(const AssignStmt
                                     (bias && bias->GetMemorySpace() == MemorySpace::Bias);
     if (store_info) {
       plan.supports_output_grid = bias_snapshot_safe;
-      plan.fixed_output_m = store_info->full_m;
+      plan.direct_store = store_info;
     }
   }
   if (plan.result_uses >= 1 && plan.operand_uses == plan.result_uses &&
@@ -2555,7 +2545,7 @@ class AutoTileMutator : public IRMutator {
                 AnalyzeMatmul(assign, hints, /*force_output_stationary=*/false,
                               /*output_box_alignment=*/std::nullopt, &direct_defs,
                               consumer && consumer->supports_output_grid, /*keep_output_shape=*/false,
-                              /*source_reduction=*/nullptr, consumer ? consumer->fixed_output_m : 0,
+                              /*source_reduction=*/nullptr, consumer ? consumer->direct_store : std::nullopt,
                               full_output_reason.empty() ? nullptr : full_output_reason.c_str())) {
           auto emit_k_only = [&](const MatmulTiling& plan) {
             // AnalyzeMatmul skips a full M/N/K fit, so a shape-preserving plan
@@ -2602,7 +2592,8 @@ class AutoTileMutator : public IRMutator {
           std::optional<MatmulTiling> os_tiling;
           const auto* ctx = PassContext::Current();
           const MemoryPlanner planner = ctx ? ctx->GetMemoryPlanner() : MemoryPlanner::PyPTO;
-          if (planner == MemoryPlanner::PyPTO && consumer->fixed_output_m == 0 &&
+          if (planner == MemoryPlanner::PyPTO &&
+              (!consumer->direct_store || !consumer->direct_store->is_nz()) &&
               tiling->stationarity != utils::Stationarity::kOutputStationary) {
             std::vector<Diagnostic> discard;  // the first AnalyzeMatmul already emitted the hints
             os_tiling = AnalyzeMatmul(assign, discard, /*force_output_stationary=*/true,
@@ -2686,7 +2677,7 @@ class AutoTileMutator : public IRMutator {
             if (auto k_only = AnalyzeMatmul(assign, fallback_hints, /*force_output_stationary=*/true,
                                             /*output_box_alignment=*/std::nullopt, &direct_defs,
                                             /*restrict_output_grid=*/false, /*keep_output_shape=*/true,
-                                            /*source_reduction=*/nullptr, consumer->fixed_output_m)) {
+                                            /*source_reduction=*/nullptr, consumer->direct_store)) {
               // The rejected grid's deferral no longer applies. Diagnostic spans
               // are immutable, so remove by destruction and append by construction.
               while (hints.size() > mn_hint_start) hints.pop_back();

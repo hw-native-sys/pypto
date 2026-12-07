@@ -30,7 +30,9 @@ from pypto.pypto_core.passes import MemoryPlanner
 PLATFORMS_DBC = ["a2a3", "a2a3sim"]
 
 
-def _choose_a2a3_dbc(m: int, k: int, n: int, *, planner: MemoryPlanner, bytes_a: int, bytes_b: int):
+def _choose_a2a3_dbc(
+    m: int, k: int, n: int, *, planner: MemoryPlanner, bytes_a: int, bytes_b: int, direct_store: bool
+):
     """Mirror the planner-specific 910 choice for a historical dbC problem."""
     cfg = _core_passes.l0_tile_chooser.L0TileConfig()
     cfg.M, cfg.K, cfg.N = m, k, n
@@ -41,11 +43,12 @@ def _choose_a2a3_dbc(m: int, k: int, n: int, *, planner: MemoryPlanner, bytes_a:
     cfg.allow_b_stationary = True
     cfg.allow_double_buffer_c = planner == MemoryPlanner.PTOAS
     cfg.allow_k_boundary = True
+    cfg.price_direct_store_edges = direct_store
     return _core_passes.l0_tile_chooser.choose_l0_tile(cfg)
 
 
 def _choose_a2a3_fp32_dbc(m: int, n: int, *, planner: MemoryPlanner):
-    return _choose_a2a3_dbc(m, 64, n, planner=planner, bytes_a=4, bytes_b=4)
+    return _choose_a2a3_dbc(m, 64, n, planner=planner, bytes_a=4, bytes_b=4, direct_store=True)
 
 
 def _printed_after_auto_tile(test_case: PTOTestCase, planner: MemoryPlanner) -> str:
@@ -326,7 +329,7 @@ class TestDbc2DoubleBuffer:
     )
     def test_mat_scratch_dbc(self, test_runner, platform, planner):
         """Retain the Mat-scratch chain under each planner's accumulator policy."""
-        choice = _choose_a2a3_dbc(256, 64, 256, planner=planner, bytes_a=2, bytes_b=2)
+        choice = _choose_a2a3_dbc(256, 64, 256, planner=planner, bytes_a=2, bytes_b=2, direct_store=False)
         assert choice.double_buffer_c == (planner == MemoryPlanner.PTOAS)
         case = _DbcMatScratch(planner=planner, platform=platform)
         printed = _printed_after_auto_tile(case, planner)

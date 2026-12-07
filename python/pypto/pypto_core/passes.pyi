@@ -1098,6 +1098,7 @@ class l0_tile_chooser:
         align_m: int
         align_n: int
         align_k: int
+        n_origin_alignment: int
         l0c_align_m: int
         box_align_m: int
         box_align_n: int
@@ -1110,6 +1111,7 @@ class l0_tile_chooser:
         c_read: bool
         bw_a: float
         bw_b: float
+        price_direct_store_edges: bool
         bw_drain: float
         drain_fixed_cycles: float
         drain_row_cycles: float

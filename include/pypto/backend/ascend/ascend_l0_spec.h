@@ -12,6 +12,8 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_L0_SPEC_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_L0_SPEC_H_
 
+#include <optional>
+
 #include "pypto/core/dtype.h"
 
 namespace pypto::backend {
@@ -65,6 +67,9 @@ namespace pypto::backend {
  * 4-byte) is derived from the operand byte width in the chooser.
  */
 struct AscendL0CostModel {
+  /// Initial NZ drain estimate, retained by AutoLayout on targets without NZ calibration.
+  static constexpr double kInitialNzDrainBytesPerCycle = 122.0;
+
   double bw_l0a;  ///< L1->L0A bytes/cycle (a2a3 on-device MTE1 sweep, R^2 0.993; was op-sim 200).
   double bw_l0b;  ///< L1->L0B bytes/cycle (a2a3 on-device MTE1 sweep; ~1.52:1 vs L0A, same ratio as before).
   double bw_drain;  ///< FIXPIPE per-row byte throughput, L0C bytes/cycle (a2a3 sweep; dominates wide N).
@@ -88,6 +93,13 @@ struct AscendL0CostModel {
                             ///< fuller decomposition; the fractal WIDTH kt is C0-derived and
                             ///< arch-invariant, so this pass count is the only fp32 cube knob).
                             ///< bf16 and other <=2-byte inputs are 1 pass (unaffected).
+  /// FP32 Acc -> NZ GM store throughput in L0C bytes/cycle. Targets without a
+  /// route-specific estimate use bw_drain for every supported destination.
+  std::optional<double> bw_drain_nz = std::nullopt;
+  /// Cycles per row per extra burst pass for a direct NZ store with known window geometry.
+  std::optional<double> drain_penalty_cycles_nz = std::nullopt;
+  bool price_direct_store_edges =
+      false;  ///< Use the emitted window sizes for direct FP32 accumulator stores.
 };
 
 struct AscendL0Spec {
@@ -95,6 +107,8 @@ struct AscendL0Spec {
   int fractal_alignment = 16;
   /// Physical M-row alignment of INT32 accumulators.
   int int32_l0c_m_alignment = 16;
+  /// Column-origin alignment for an INT8 transposing Mat-to-Right extract.
+  int int8_transposed_rhs_n_alignment = 16;
   /// Minimum legal cube work dimension, in elements.
   int min_l0_tile_dim = 16;
   /// Acc-to-Mat scratch must use a narrowed element type.

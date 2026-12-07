@@ -281,6 +281,7 @@ def _choose_a2a3_l0(
     reduction_iterations: int = 1,
     reduction_pipeline_stages: int = 1,
     independent_output_tiles: bool = False,
+    direct_store: bool = False,
 ) -> _core_passes.l0_tile_chooser.L0TileResult:
     """Mirror AutoTileMatmulL0's calibrated 910 chooser configuration.
 
@@ -296,6 +297,7 @@ def _choose_a2a3_l0(
     cfg.reduction_iterations = reduction_iterations
     cfg.reduction_pipeline_stages = reduction_pipeline_stages
     cfg.independent_output_tiles = independent_output_tiles
+    cfg.price_direct_store_edges = direct_store
     cfg.allow_a_stationary = True
     cfg.allow_b_stationary = True
     cfg.allow_double_buffer_c = planner == MemoryPlanner.PTOAS
@@ -1784,7 +1786,7 @@ class TestMatmulOperations:
     @pytest.mark.parametrize("m,k,n,l0_k", _AUTOL0_K_SPLIT_SHAPES)
     def test_matmul_autol0(self, test_runner, platform, planner, m, k, n, l0_k):
         """910 FP32 operands — calibrated K-split schedules under every planner."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=4, bytes_b=4)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=4, bytes_b=4, direct_store=True)
         assert (choice.m, choice.n, choice.k) == (m, n, l0_k)
         assert choice.stationarity == _core_passes.l0_tile_chooser.Stationarity.OutputStationary
         assert not choice.double_buffer_c
@@ -1851,7 +1853,7 @@ class TestMatmulOperations:
     )
     def test_matmul_autol0_a_stationary(self, test_runner, platform, planner, m, k, n, expected_tile):
         """Keep the historical shapes with planner-specific accumulator policy."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2, direct_store=True)
         assert (choice.m, choice.n, choice.k) == expected_tile
         expected_stationarity = (
             _core_passes.l0_tile_chooser.Stationarity.AStationary
@@ -1951,7 +1953,7 @@ class TestMatmulOperations:
     )
     def test_matmul_autol0_b_stationary(self, test_runner, platform, planner, m, k, n, expected_tile):
         """Keep the historical shapes with planner-specific accumulator policy."""
-        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2)
+        choice = _choose_a2a3_l0(m, k, n, planner=planner, bytes_a=2, bytes_b=2, direct_store=True)
         assert (choice.m, choice.n, choice.k) == expected_tile
         expected_stationarity = (
             _core_passes.l0_tile_chooser.Stationarity.BStationary

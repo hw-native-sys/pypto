@@ -53,6 +53,17 @@ enum class MatmulKind {
   kBias,
 };
 
+/// The direct-store forms whose output windows the grid can reconstruct.
+/// A nonzero full_m denotes NZ: its row axis is indivisible, while its GM
+/// coordinates may already be blocked by BlockNzTensorViews.
+struct DirectGmStoreInfo {
+  CallPtr call;
+  bool blocked_nz = false;
+  int64_t full_m = 0;
+
+  [[nodiscard]] bool is_nz() const { return full_m != 0; }
+};
+
 /// Operands + chosen L0 tile shape for a tileable matmul.  Produced by
 /// ``AnalyzeMatmul``; the caller dispatches on ``needs_mn_tiling()`` to build
 /// either the whole-output K-loop or the unrolled M/N grid of sub-tiles.
@@ -166,7 +177,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary = false,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment = std::nullopt,
     const DirectDefMap* direct_defs = nullptr, bool restrict_output_grid = false,
-    bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr, int64_t fixed_output_m = 0,
+    bool keep_output_shape = false, const ForStmtPtr& source_reduction = nullptr,
+    const std::optional<DirectGmStoreInfo>& direct_store = std::nullopt,
     const char* full_output_reason = nullptr);
 
 /// Matmuls whose deferred direct-store grid would read an overwritten operand.

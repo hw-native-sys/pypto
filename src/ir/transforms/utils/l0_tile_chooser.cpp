@@ -348,15 +348,29 @@ int64_t OddPart(int64_t x) {
 // odd(12)=3 even though 96%32==0; aligned pow2 N1 (n=64->8, n=128->16) pays nothing.
 // So a misaligned-N tile is priced drain-heavy and is not over-picked. The drain is
 // write-side, so no gamma_c (C read-back rides the load traffic, not the writeback).
-double DrainCycles(int m, int n, const L0TileConfig& cfg) {
-  const double num_drains = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
+double StoreWindowCycles(int m, int n, const L0TileConfig& cfg) {
   const int64_t n0 = std::max<int64_t>(1, cfg.drain_c0_bytes / static_cast<int64_t>(cfg.bytes_c));
   const int64_t n1 = CeilDiv(static_cast<int64_t>(n), n0);  // N-fractal count
   const double throughput = static_cast<double>(cfg.bytes_c) * n / cfg.bw_drain;
   const double per_row = std::max(cfg.drain_row_cycles, throughput) +
                          cfg.drain_penalty_cycles * static_cast<double>(OddPart(n1) - 1);
-  const double per_tile = cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
-  return num_drains * per_tile;
+  return cfg.drain_fixed_cycles + static_cast<double>(m) * per_row;
+}
+
+double DrainCycles(int m, int n, const L0TileConfig& cfg, bool double_buffer_c) {
+  const int tail_m = cfg.M % m;
+  const int tail_n = cfg.N % n;
+  const double full = StoreWindowCycles(m, n, cfg);
+  if (!cfg.price_direct_store_edges || double_buffer_c || (tail_m == 0 && tail_n == 0)) {
+    return static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n)) * full;
+  }
+  const int full_m = cfg.M / m;
+  const int full_n = cfg.N / n;
+  double cycles = static_cast<double>(full_m) * full_n * full;
+  if (tail_n) cycles += full_m * StoreWindowCycles(m, tail_n, cfg);
+  if (tail_m) cycles += full_n * StoreWindowCycles(tail_m, n, cfg);
+  if (tail_m && tail_n) cycles += StoreWindowCycles(tail_m, tail_n, cfg);
+  return cycles;
 }
 
 // Roofline wall in cycles. With a single L0C (drain_hidden=false) the FIXPIPE
@@ -373,14 +387,13 @@ double DrainCycles(int m, int n, const L0TileConfig& cfg) {
 // all-drains-hidden form dropped, so dbC is not over-picked on small grids and is
 // not biased toward drain-heavy tiles whose exposed tail otherwise read as free.
 // The exposed pipe is the drain when compute-bound and the compute (fill) when
-// drain-bound; min() is whichever is exposed either way. The bubble uses the
-// average tile (C_tile=compute/T, D_tile=drain/T); on a peeled-tail grid the actual
-// exposed tile is smaller, so this is a slight -- and safe (conservative) --
-// over-correction. Tail-accurate pricing is a follow-up (see docs).
+// drain-bound. The bubble uses average tile costs (C_tile=compute/T,
+// D_tile=drain/T). A narrower tail can have a higher irregular-width penalty,
+// so the uniform-window estimate can underprice or overprice a peeled tail.
 int64_t WallCycles(int m, int n, int k, const L0TileConfig& cfg, const Regime& r) {
   const double compute = std::max(LoadCycles(m, n, k, cfg, r) * ReductionRepetitions(cfg),
                                   static_cast<double>(MadCycles(m, n, k, cfg)));
-  const double drain = DrainCycles(m, n, cfg);
+  const double drain = DrainCycles(m, n, cfg, r.dbc);
   double wall;
   if (r.dbc) {
     const double num_tiles = static_cast<double>(CeilDiv(cfg.M, m) * CeilDiv(cfg.N, n));
@@ -503,6 +516,7 @@ std::optional<Candidate> EnumerateBest(const L0TileConfig& cfg, const Regime& re
     if (physical_m > C0 / static_cast<int64_t>(*boxed_min_n)) break;
     const int64_t n_max = std::min<int64_t>(n_hi, C0 / physical_m);
     for (int64_t n = n_min; n <= n_max; n += cfg.align_n) {
+      if (n < cfg.N && n % cfg.n_origin_alignment != 0) continue;
       if (require_inner_pair &&
           PipelinedInnerFullTiles(static_cast<int>(m), static_cast<int>(n), cfg, regime.stat) < 2) {
         continue;
@@ -582,6 +596,7 @@ L0TileResult ChooseL0Tile(const L0TileConfig& cfg) {
   CHECK(cfg.align_m > 0 && cfg.align_n > 0 && cfg.align_k > 0 && cfg.l0c_align_m > 0 && cfg.box_align_m > 0 &&
         cfg.box_align_n > 0)
       << "ChooseL0Tile: tile and physical L0C alignments must be positive";
+  CHECK(cfg.n_origin_alignment > 0) << "ChooseL0Tile: N extraction origin alignment must be positive";
   CHECK(cfg.bw_a > 0.0 && cfg.bw_b > 0.0 && cfg.bw_drain > 0.0)
       << "ChooseL0Tile: roofline bandwidths must be strictly positive (got bw_a=" << cfg.bw_a
       << ", bw_b=" << cfg.bw_b << ", bw_drain=" << cfg.bw_drain << ") -- they divide the load/drain cost.";

@@ -2028,8 +2028,7 @@ class TestAutoTileMatmulL0MNTiling:
         (output 256 KB > L0c = 128 KB; operands fit L1) compiles through the
         **full** pass pipeline — M/N tiling makes it pass ``AllocateMemoryAddr``
         with no L0c overflow — and the executed ``torch_codegen`` reference
-        matches ``torch.matmul``.  ChooseL0Tile picks m = 192, n = 160, so the
-        output tiles into a 2×2 grid with partial boundary sub-tiles."""
+        matches ``torch.matmul`` across the output grid."""
 
         torch = pytest.importorskip("torch")
         from pypto.debug import torch_codegen  # noqa: PLC0415
@@ -2845,6 +2844,7 @@ class TestAutoTileMatmulL0MNTiling:
         cfg.allow_a_stationary = cfg.allow_b_stationary = True
         cfg.allow_double_buffer_c = planner == passes.MemoryPlanner.PTOAS
         cfg.allow_k_boundary = True
+        cfg.price_direct_store_edges = True
         choice = passes.l0_tile_chooser.choose_l0_tile(cfg)
         assert f"[{choice.m}, {choice.k}], target_memory=pl.Mem.Left" in printed
         assert f"[{choice.k}, {choice.n}], target_memory=pl.Mem.Right" in printed

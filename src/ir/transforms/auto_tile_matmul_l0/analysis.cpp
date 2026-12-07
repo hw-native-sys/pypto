@@ -100,7 +100,8 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     const AssignStmtPtr& assign, std::vector<Diagnostic>& hints, bool force_output_stationary,
     std::optional<tile_view_semantics::BoxedTileAlignment> output_box_alignment,
     const DirectDefMap* direct_defs, bool restrict_output_grid, bool keep_output_shape,
-    const ForStmtPtr& source_reduction, int64_t fixed_output_m, const char* full_output_reason) {
+    const ForStmtPtr& source_reduction, const std::optional<DirectGmStoreInfo>& direct_store,
+    const char* full_output_reason) {
   auto call = As<Call>(assign->value_);
   if (!call || !call->op_) return std::nullopt;
 
@@ -293,6 +294,12 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   cfg.align_n = l0.fractal_alignment;
   cfg.align_k = l0.fractal_alignment;
   cfg.l0c_align_m = l0.GetL0cMAlignment(out_tile->dtype_);
+  if (rhs_tile->dtype_ == DataType::INT8 &&
+      tile_view_semantics::GetEffectiveTileView(*rhs_tile).slayout == TileLayout::row_major) {
+    // The Right tile has a column-major sublayout. A2/A3 TExtractToBCompact
+    // transposes this source in 32-column units, including for 16-column tails.
+    cfg.n_origin_alignment = l0.int8_transposed_rhs_n_alignment;
+  }
   // Extracts/moves materialize the implicit Left/Right layouts, even when
   // the input lives in Mat or Vec. Their packed K axes are dtype-dependent:
   // INT8 requires 32 elements, not the backend's generic 16-element grid.
@@ -479,6 +486,22 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     cfg.allow_double_buffer_c = false;
   }
 
+  const int64_t fixed_output_m = direct_store ? direct_store->full_m : 0;
+  const auto input_dtype = lhs_tile->dtype_;
+  const bool has_fp32_drain =
+      out_tile->dtype_ == DataType::FP32 && rhs_tile->dtype_ == input_dtype &&
+      (input_dtype == DataType::BF16 || input_dtype == DataType::FP16 || input_dtype == DataType::FP32);
+  if (cost_model.price_direct_store_edges && direct_store && has_fp32_drain) {
+    const auto dst = AsTensorTypeLike(direct_store->call->args_[2]->GetType());
+    const auto rows = As<ConstInt>(output_valid_shape[0]);
+    const auto cols = As<ConstInt>(output_valid_shape[1]);
+    // A partial or symbolic valid rectangle may clip the physical chooser grid further.
+    cfg.price_direct_store_edges =
+        dst && dst->dtype_ == DataType::FP32 &&
+        (!dst->tensor_view_ || dst->tensor_view_->layout == TensorLayout::ND || direct_store->is_nz()) &&
+        rows && cols && rows->value_ == M && cols->value_ == N;
+  }
+
   if (fixed_output_m != 0) {
     // An NZ Acc store must cover the entire parent row axis. Restrict the
     // solver before selection, rather than rejecting its unconstrained M/N
@@ -487,6 +510,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     INTERNAL_CHECK_SPAN(fixed_output_m == M && cfg.M == M, assign->span_)
         << "Internal error: NZ output tiling must preserve the complete physical M extent";
     cfg.min_m = static_cast<int>(M);
+    cfg.bw_drain = cost_model.bw_drain_nz.value_or(cost_model.bw_drain);
+    // For the full static FP32 rectangles covered by the 910B2 calibration, both
+    // buffering modes use the NZ width penalty. Only single-C schedules price
+    // each partial store window separately in DrainCycles.
+    if (cfg.price_direct_store_edges && cost_model.drain_penalty_cycles_nz) {
+      cfg.drain_penalty_cycles = *cost_model.drain_penalty_cycles_nz;
+    }
     // This argument denotes the NZ full-row store contract, whose FIXPIPE
     // nSize field is 12 bits. The 16-column grid makes 4080 the largest tile.
     const int max_nz_store_columns = l0.acc_to_nz_gm_store_max_cols;
@@ -569,9 +599,9 @@ std::optional<MatmulTiling> AnalyzeMatmul(
     // Preserve source-reduction scheduling and NZ store limits in the retry.
     if (!keep_output_shape) {
       std::vector<Diagnostic> fallback_hints;
-      if (auto k_only = AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
-                                      restrict_output_grid, true, source_reduction, fixed_output_m,
-                                      full_output_reason)) {
+      if (auto k_only =
+              AnalyzeMatmul(assign, fallback_hints, true, output_box_alignment, direct_defs,
+                            restrict_output_grid, true, source_reduction, direct_store, full_output_reason)) {
         for (const auto& hint : fallback_hints) hints.push_back(hint);
         return k_only;
       }
