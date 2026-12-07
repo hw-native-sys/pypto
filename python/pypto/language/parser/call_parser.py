@@ -30,6 +30,7 @@ from .type_resolver import (
 )
 from .type_semantics import (
     InlineReturnProvenanceCollector,
+    ParameterReturnDims,
     derive_return_types_from_body,
     inline_argument_return_type,
     inline_immutable_aliases,
@@ -587,6 +588,14 @@ class CallParser:
         cached = self.derived_return_types_cache.get(func)
         if cached is None:
             cached = derive_return_types_from_body(func.body)
+            if func.func_type == ir.FunctionType.Inline and any(
+                isinstance(typ, (ir.TensorType, ir.TupleType)) for typ in cached
+            ):
+                # A local size such as n = dim(x, 0) belongs to this callee.
+                # Express it in parameter dimensions before binding the result
+                # at a call site, just as for inferred JIT Submit results.
+                dims = ParameterReturnDims(func, self.bindings.gvar_to_func)
+                cached = [dims.return_type(typ) for typ in cached]
             self.derived_return_types_cache[func] = cached
         return list(cached)
 
