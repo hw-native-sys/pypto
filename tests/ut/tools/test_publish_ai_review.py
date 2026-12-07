@@ -12,6 +12,7 @@ import ast
 import importlib.util
 import json
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -1301,26 +1302,56 @@ def test_close_cleanup_is_independent_of_review_eligibility():
     """Every close reaches trusted cleanup even with reviews disabled or the PR in draft."""
     workflow = load_workflow("ai-review-cleanup")
     assert workflow["on"] == {"pull_request_target": {"types": ["closed"]}}
-    assert set(workflow["jobs"]) == {"gemini-cleanup-sessions"}
-    job = workflow["jobs"]["gemini-cleanup-sessions"]
-    checkout, verify = job["steps"][:2]
-    assert checkout["uses"].startswith("actions/checkout@")
-    assert {"ref", "repository"}.isdisjoint(checkout["with"])
-    assert not checkout["with"].get("allow-unsafe-pr-checkout")
-    assert checkout["with"]["persist-credentials"] is False
-    assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
-    assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
-    assert "if" not in job and "concurrency" not in job
-    gemini, legacy = job["steps"][-2:]
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"gemini-cleanup-sessions", "legacy-cleanup-sessions"}
+    for job in jobs.values():
+        assert {"needs", "if", "concurrency"}.isdisjoint(job)
+        assert job["timeout-minutes"] == 30
+        assert job["permissions"]["actions"] == "read"
+        checkout, verify = job["steps"][:2]
+        assert checkout["uses"].startswith("actions/checkout@")
+        assert {"ref", "repository"}.isdisjoint(checkout["with"])
+        assert not checkout["with"].get("allow-unsafe-pr-checkout")
+        assert checkout["with"]["persist-credentials"] is False
+        assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
+        assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
+        assert all("if" not in step and not step.get("continue-on-error") for step in job["steps"])
+    gemini = jobs["gemini-cleanup-sessions"]["steps"][-1]
+    legacy = jobs["legacy-cleanup-sessions"]["steps"][-1]
     assert "run_gemini_review.py cleanup" in gemini["run"]
-    assert legacy["if"] == "${{ !cancelled() && steps.verify.outcome == 'success' }}"
     assert legacy["env"] == gemini["env"]
-    run = legacy["run"]
-    assert run.index('if [ -f "$lock" ]; then') < run.index("flock --exclusive 9")
-    assert run.index("flock --exclusive 9") < run.index(
-        "python .github/scripts/cleanup_ai_review_resources.py"
+    assert 'if [ -f "$lock" ]; then' in legacy["run"]
+
+
+@pytest.mark.parametrize("resource_exit,volume_exit", [(0, 0), (17, 0), (0, 23), (17, 23)])
+def test_legacy_cleanup_runs_both_operations_under_lock(tmp_path, monkeypatch, resource_exit, volume_exit):
+    job = load_workflow("ai-review-cleanup")["jobs"]["legacy-cleanup-sessions"]
+    run = job["steps"][-1]["run"].replace("/home/ci-runner/.codex-ci/auth.lock", "auth.lock")
+    (tmp_path / "auth.lock").touch()
+    monkeypatch.setenv("RESOURCE_EXIT", str(resource_exit))
+    monkeypatch.setenv("VOLUME_EXIT", str(volume_exit))
+    stub = """
+python() {
+    if flock --nonblock auth.lock true; then
+        echo "cleanup ran without the legacy lock" >&2
+        return 99
+    fi
+    echo "$*"
+    case "$1" in
+        .github/scripts/cleanup_ai_review_resources.py) return "$RESOURCE_EXIT" ;;
+        .github/scripts/manage_ai_review_session.py) return "$VOLUME_EXIT" ;;
+        *) return 99 ;;
+    esac
+}
+"""
+    result = subprocess.run(
+        ["bash", "-c", stub + run], cwd=tmp_path, capture_output=True, text=True, timeout=5, check=False
     )
-    assert run.index("cleanup_ai_review_resources.py") < run.index("manage_ai_review_session.py cleanup")
+    assert result.stdout.splitlines() == [
+        ".github/scripts/cleanup_ai_review_resources.py",
+        ".github/scripts/manage_ai_review_session.py cleanup",
+    ], result.stderr
+    assert result.returncode == (volume_exit or resource_exit)
 
 
 def test_auth_maintenance_only_runs_on_schedule_or_dispatch():

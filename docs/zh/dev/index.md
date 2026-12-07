@@ -348,8 +348,9 @@ Gemini 在专用 runner 上使用两个 Docker 卷，按目标仓库 ID 和 PR �
 
 关闭 PR 时，`AI Review Cleanup` 删除 `pypto-gemini-sessions-<repository-id>-<pr-number>`
 卷及其 `-index` 卷。草稿、已合并的 PR 以及已禁用审查的仓库也会执行清理。
-如果 runner 上仍有旧 Codex 锁，清理任务会在该锁下先回收已结束的 Codex 运行遗留的容器和私有网络，
-再回收这个 PR 的旧会话卷。
+Gemini 和旧 Codex 的清理任务独立运行，各有 30 分钟的超时限制。
+如果 runner 上仍有旧 Codex 锁，任务会在同一把锁下先回收已结束的运行遗留的容器和私有网络，
+再清理这个 PR 的旧会话卷。即使前一步失败，任务仍会尝试清理卷。任一步失败，任务都会报告失败。
 Gemini 审查和清理按仓库 ID 和 PR 编号加独占锁，直到写完检查点或移除会话卷。
 不同 PR 可以并行。创建或恢复卷之前，可信宿主机查询会检查当前 PR 状态、
 head 和最近一次关闭事件；卷标签记录该关闭事件，使重新打开的 PR 开始新会话，

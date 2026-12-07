@@ -10,7 +10,7 @@ jobs:
   gemini-cleanup-sessions:
     runs-on: [self-hosted, Linux, ARM64, cpu-codex]
     timeout-minutes: 30
-    permissions:
+    permissions: &cleanup_permissions
       actions: read
       contents: read
       pull-requests: read
@@ -18,13 +18,14 @@ jobs:
     steps:
       # On a fork merge, the trusted event commit can also be the PR's merge_commit_sha.
       # Use checkout's default event revision and verify it before running cleanup.
-      - name: Check out trusted cleanup scripts
+      - &checkout_cleanup_scripts
+        name: Check out trusted cleanup scripts
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - name: Verify cleanup scripts match the workflow revision
-        id: verify
+      - &verify_cleanup_revision
+        name: Verify cleanup scripts match the workflow revision
         env:
           TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"
@@ -35,8 +36,15 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPOSITORY_ID: ${{ github.repository_id }}
         run: python .github/scripts/run_gemini_review.py cleanup
+
+  legacy-cleanup-sessions:
+    runs-on: [self-hosted, Linux, ARM64, cpu-codex]
+    timeout-minutes: 30
+    permissions: *cleanup_permissions
+    steps:
+      - *checkout_cleanup_scripts
+      - *verify_cleanup_revision
       - name: Reclaim resources left by legacy Codex runs
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
         env: *cleanup_env
         run: |
           set -euo pipefail
@@ -50,6 +58,8 @@ jobs:
             exec 9<>"$lock"
             flock --exclusive 9
             # A leftover container can still have the closed PR's session volume mounted.
-            python .github/scripts/cleanup_ai_review_resources.py
-            python .github/scripts/manage_ai_review_session.py cleanup
+            status=0
+            python .github/scripts/cleanup_ai_review_resources.py || status=$?
+            python .github/scripts/manage_ai_review_session.py cleanup || status=$?
+            exit "$status"
           fi

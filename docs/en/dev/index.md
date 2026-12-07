@@ -448,8 +448,10 @@ fresh full-PR review. The full Git history and current discussion remain availab
 
 When a PR closes, `AI Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
 and its `-index` volume, including for drafts, merged PRs and when reviews are disabled.
-On installations with a legacy Codex lock, cleanup reclaims containers and private networks from
-completed Codex attempts before retiring that PR's old volumes under the original lock.
+Gemini cleanup and legacy Codex cleanup run as independent jobs, each with a 30-minute timeout.
+On runners with the legacy lock, the Codex job holds it while reclaiming containers and private
+networks from completed attempts, then cleaning up the PR's old volumes. It attempts volume
+cleanup even if the first operation fails and reports failure if either operation fails.
 Gemini review and cleanup hold an exclusive lock per repository ID and PR number
 through the checkpoint update or volume removal. Different PRs can run concurrently.
 
