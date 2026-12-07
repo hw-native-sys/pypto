@@ -2265,6 +2265,12 @@ def _check_gather_put_payloads(
 def test_gather_put_payload_control(test_config, device_ids, pattern):
     """Check peer payloads from read-only, aliased, and repeatedly read GM."""
     _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
+_SCRATCH_DST_CASES = (
+    "get_plain_dst",
+    "scatter_get_plain_dst",
+    "scatter_get_nocqe_final",
+    "scatter_get_batch_commit",
+)
 
 
 @pytest.mark.platforms("a5", reason="URMA async transfers require the A5 backend")
@@ -2272,12 +2278,12 @@ def test_gather_put_payload_control(test_config, device_ids, pattern):
     "case",
     [
         "put_plain_src",
-        "get_plain_dst",
         "scatter_get_registered_dst",
         "scatter_get_plain_dst",
         "gather_put_registered_src",
         "scatter_get_nocqe_final",
         "scatter_get_batch_commit",
+        *_SCRATCH_DST_CASES,
     ],
 )
 def test_plain_local_async_endpoint(test_config, device_ids, case):
@@ -2302,12 +2308,7 @@ def test_plain_local_async_endpoint(test_config, device_ids, case):
         outputs.zero_()
         compiled(inputs, scratch, outputs, config=RunConfig(platform=test_config.platform))
         assert torch.equal(outputs, inputs.flip(0)), f"round {round_index}: local endpoint mismatch"
-        if case in (
-            "get_plain_dst",
-            "scatter_get_plain_dst",
-            "scatter_get_nocqe_final",
-            "scatter_get_batch_commit",
-        ):
+        if case in _SCRATCH_DST_CASES:
             assert torch.equal(scratch, inputs.flip(0)), f"round {round_index}: GET destination mismatch"
 
 
@@ -2327,7 +2328,7 @@ def _replay_plain_local_async(
         ):
             compiled(inputs, scratch, outputs, config=RunConfig(platform="a5"))
             assert torch.equal(outputs, expected), f"{name} round {round_index}: output mismatch"
-            if name != "put_plain_src":
+            if name in _SCRATCH_DST_CASES:
                 assert torch.equal(scratch, expected), f"GET round {round_index}: destination mismatch"
             result = dict(
                 case=name,

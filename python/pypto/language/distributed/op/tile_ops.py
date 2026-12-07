@@ -85,7 +85,7 @@ def get_async(
         session: AIV-local URMA session created by pld.system.make_session.
         cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
         submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call uint32 publication threshold. Omit all controls to use defer_wait_event.
+        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
 
     Returns:
         The destination alias and event. Wait on a covering Final before using NoCqe results.

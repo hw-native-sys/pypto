@@ -1165,10 +1165,6 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       } else {
         stream_ << "'" << str_val << "'";
       }
-    } else if (key == "batch_size" && value.type() == typeid(ExprPtr)) {
-      const auto n = As<ConstInt>(AnyCast<ExprPtr>(value, key));
-      CHECK_SPAN(n, op->span_) << "batch_size must be a constant integer";
-      stream_ << n->value_;
     } else if (value.type() == typeid(AccPushEpilogue)) {
       PrintAttrValue(value, op->span_);
     } else if (value.type() == typeid(double)) {

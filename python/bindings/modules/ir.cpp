@@ -185,12 +185,6 @@ std::vector<std::pair<std::string, std::any>> ConvertKwargsDict(const nb::dict& 
       kwargs.emplace_back(key, nb::cast<ExprPtr>(item.second));
     } else if (nb::isinstance<nb::bool_>(item.second)) {
       kwargs.emplace_back(key, nb::cast<bool>(item.second));
-    } else if (key == "batch_size" && nb::isinstance<nb::int_>(item.second)) {
-      // Scatter thresholds span the full uint32 range; the generic integer kwarg is a signed int.
-      uint32_t n;
-      if (!nb::try_cast<uint32_t>(item.second, n))
-        throw pypto::ValueError("batch_size requires a uint32 literal");
-      kwargs.emplace_back(key, ExprPtr(std::make_shared<ConstInt>(n, DataType::UINT32, Span::unknown())));
     } else if (nb::isinstance<nb::int_>(item.second)) {
       kwargs.emplace_back(key, nb::cast<int>(item.second));
     } else if (nb::isinstance<nb::str>(item.second)) {

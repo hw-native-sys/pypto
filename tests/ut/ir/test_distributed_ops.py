@@ -3418,6 +3418,14 @@ def test_tile_put_async_returns_dst_alias_and_event():
     assert isinstance(call.type.types[1], ir.AsyncEventType)
 
 
+def test_tile_get_rejects_batch_size_above_int_max():
+    span = ir.Span.unknown()
+    dst = _make_tensor_var("dst", [32], DataType.FP32, span)
+    src = _make_distributed_tensor_var("src", [32], DataType.FP32, span)
+    with pytest.raises(ValueError, match="INT32_MAX"):
+        dist_tile_ops.get_async(dst, 1, src, _make_session(span), batch_size=1 << 31, span=span)
+
+
 def test_tile_put_async_requires_session_handle():
     """The session operand must be a handle even when the peer is a valid rank."""
     span = ir.Span.unknown()
@@ -3452,7 +3460,7 @@ def test_tile_async_rejects_engine_kwarg(operation):
         ({"cqe_policy": 3}, "cqe_policy"),
         ({"submit_mode": -1}, "submit_mode"),
         ({"submit_mode": 1, "batch_size": 0}, "nonzero"),
-        ({"batch_size": 1 << 32}, "uint32"),
+        ({"batch_size": -1}, "nonnegative"),
     ],
 )
 def test_tile_get_validates_raw_submission_controls(controls, message):

@@ -162,8 +162,8 @@ void PTOCodegen::EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put) {
   std::string attrs =
       std::string("cqe_policy = #pto.urma_cqe_policy<") + policies[op->GetKwarg<int>("cqe_policy", 0)] +
       ">, submit_mode = #pto.async_submit_mode<" + modes[op->GetKwarg<int>("submit_mode", 0)] + ">";
-  if (auto batch = op->GetKwarg<ir::ExprPtr>("batch_size")) {
-    attrs += ", batch_size = " + std::to_string(GetConstIntValue(batch)) + " : ui32";
+  if (op->HasKwarg("batch_size")) {
+    attrs += ", batch_size = " + std::to_string(op->GetKwarg<int>("batch_size")) + " : ui32";
   }
   const auto event = NewTemp(), ok = NewTemp();
   const auto count = ", " + one + " : " + desc_type + ", ui32)";

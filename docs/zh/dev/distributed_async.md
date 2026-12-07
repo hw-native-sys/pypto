@@ -28,7 +28,7 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 `pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。每个 AIV 在 task 的 GM 临时缓冲中独占一条描述符缓存行。
 
-原生提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的 uint32 `batch_size`。默认值依次为 OneCqe、Immediate、UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
+原生提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。

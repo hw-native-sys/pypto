@@ -325,7 +325,7 @@ class P:
     def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
         session = pld.system.make_session(pld.system.get_comm_ctx(src))
         _, event = pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.{policy},
-                                      submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=4294967295)
+                                      submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=2147483647)
         {done}
 """)
     ir.assert_structural_equal(program, pl.parse_program(str(program)))

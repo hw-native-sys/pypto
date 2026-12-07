@@ -64,7 +64,7 @@ def get_async(
         session: AIV-local URMA session created by pld.system.make_session.
         cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
         submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call uint32 publication threshold. Omit all controls to use defer_wait_event.
+        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
         span: Source location for the call. Captured from the caller when omitted.
 
     Returns:
@@ -82,8 +82,8 @@ def get_async(
             _check_enum(submit_mode, AsyncSubmitMode, "submit_mode", "pld.tile.get_async")
         )
     if batch_size is not None:
-        if type(batch_size) is not int or not 0 <= batch_size <= 0xFFFFFFFF:
-            raise ValueError("batch_size requires a uint32 literal")
+        if type(batch_size) is not int or not 0 <= batch_size < (1 << 31):
+            raise ValueError("batch_size must be an integer in [0, INT32_MAX]")
         controls["batch_size"] = batch_size
     return _ir_core.create_op_call(
         "pld.tile.get_async", [dst, peer_expr, src, session], controls, actual_span
