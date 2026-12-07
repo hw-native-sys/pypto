@@ -2962,12 +2962,10 @@ class PostInferInstanceExtractor {
     const MemorySpace space = tile_type->GetMemorySpace().value_or(MemorySpace::Vec);
     const LayoutSpec cur_layout = EffectiveTileLayout(tile_type);
     std::vector<LayoutSpec> admissible;
-    if (space == MemorySpace::Vec && GetDeclaredAlloc(tile_type)) {
-      // Other handles of this declared slot observe its physical representation.
-      admissible = {cur_layout};
-    } else if (is_strided_subview && model_.TargetArch() == "a2a3") {
-      // A view retains its source layout. Keep consumer configurations from
-      // requesting a layout that would require a compact copy of the view.
+    // A pinned slot exposes its representation to other handles. Strided
+    // views also retain it when the target cannot materialize the relayout.
+    if ((space == MemorySpace::Vec && GetDeclaredAlloc(tile_type)) ||
+        (is_strided_subview && model_.TargetArch() == "a2a3")) {
       admissible = {cur_layout};
     } else if (space == MemorySpace::Vec) {
       admissible = AdmissibleVecTileLayouts(var);

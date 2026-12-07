@@ -584,7 +584,7 @@ class DeclaredAllocCollector : public IRVisitor {
   DeclaredAllocCollector(const backend::Backend* target, const VectorCastAlignment& align_vectors)
       : backend_(target), align_vectors_(align_vectors) {}
 
-  uint64_t VecBytes() const {
+  [[nodiscard]] uint64_t VecBytes() const {
     uint64_t bytes = 0;
     for (const auto& [base, space] : spaces_) {
       if (space == MemorySpace::Vec) {

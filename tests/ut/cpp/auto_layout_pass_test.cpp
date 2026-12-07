@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/auto_layout/writer.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/type.h"
 
 namespace ir = pypto::ir;
 namespace al = ir::auto_layout;
