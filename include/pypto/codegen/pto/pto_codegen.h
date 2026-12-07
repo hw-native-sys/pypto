@@ -371,6 +371,9 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] ir::VarPtr GetCurrentResultVar() const;
 
+  /// Find a named parameter (including hidden kernel ABI inputs) in the current function.
+  [[nodiscard]] ir::VarPtr FindFunctionParam(const std::string& name) const;
+
   static std::string GetTensorViewLayoutAttr(ir::TensorLayout layout);
 
   /**
@@ -736,11 +739,11 @@ class PTOCodegen : public CodegenBase {
    */
   std::string RegisterUrmaTransferAdapter(bool is_put, DataType dtype);
 
-  void EmitUrmaMakeSession(const ir::CallPtr& op);
-  void EmitUrmaWaitEvent(const ir::CallPtr& op);
-  void EmitUrmaScatterGet(const ir::CallPtr& op);
-  void EmitUrmaGatherPut(const ir::CallPtr& op);
-  void EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put);
+  /// Declare a wrapper-defined URMA helper once per emitted module.
+  void RegisterUrmaAdapter(const std::string& symbol, const std::string& signature);
+
+  /// Record the borrowed tensor returned in element zero of the current Scatter GET.
+  void RegisterUrmaGetDestination(const ir::VarPtr& destination);
 
   /**
    * @brief SSA name of the synthetic SPMD block_idx param.

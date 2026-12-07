@@ -1274,9 +1274,17 @@ std::string PTOCodegen::RegisterUrmaTransferAdapter(bool is_put, DataType dtype)
       << "URMA async transfer does not support element type '" << element << "'";
   const std::string symbol = std::string("pypto_urma_") + (is_put ? "put" : "get") + "_async_" + element;
   const std::string ptr = "!pto.ptr<" + element + ">";
-  urma_adapter_signatures_[symbol] =
-      "(!pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64, i64, i64, i64, i64)";
+  RegisterUrmaAdapter(
+      symbol, "(!pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64, i64, i64, i64, i64)");
   return symbol;
+}
+
+void PTOCodegen::RegisterUrmaAdapter(const std::string& symbol, const std::string& signature) {
+  urma_adapter_signatures_[symbol] = signature;
+}
+
+void PTOCodegen::RegisterUrmaGetDestination(const ir::VarPtr& destination) {
+  if (auto result = GetCurrentResultVar()) fs_.urma_transfer_destinations[result.get()] = destination;
 }
 
 void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
@@ -3642,6 +3650,14 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
 // ========================================================================
 
 std::string PTOCodegen::GetCurrentResultTarget() const { return fs_.current_result_buf; }
+
+ir::VarPtr PTOCodegen::FindFunctionParam(const std::string& name) const {
+  if (!fs_.current_function) return nullptr;
+  for (const auto& param : fs_.current_function->params_) {
+    if (param->name_hint_ == name) return param;
+  }
+  return nullptr;
+}
 
 ir::VarPtr PTOCodegen::GetCurrentResultVar() const { return fs_.current_result_var; }
 
