@@ -26,6 +26,7 @@
  */
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -227,15 +228,15 @@ void CheckRawWorkspaceCapacity(const TileTypePtr& type, const char* role, int64_
                                const std::string& op_name, const Span& span) {
   CHECK_SPAN(type->shape_.size() == 2, span) << "The operator " << op_name << " requires a 2D " << role;
   const auto physical = GetStaticPhysicalElementCount(type, role, op_name, span);
-  CHECK_SPAN(physical <= std::numeric_limits<int64_t>::max() / static_cast<int64_t>(type->dtype_.GetByte()),
-             span)
+  const auto bytes = static_cast<int64_t>(type->dtype_.GetByte());
+  CHECK_SPAN(bytes > 0 && physical <= std::numeric_limits<int64_t>::max() / bytes, span)
       << "The operator " << op_name << " " << role << " capacity overflows int64 in bytes";
   CHECK_SPAN(physical >= required, span) << "The operator " << op_name << " requires " << role
                                          << " capacity for " << required << " elements, but got " << physical;
   const auto view = tile_view_semantics::GetEffectiveTileView(*type);
   CHECK_SPAN(view.valid_shape.size() == 2, span)
       << "The operator " << op_name << " requires a 2D " << role << " valid_shape";
-  for (size_t dim = 0; dim < 2; ++dim) {
+  for (std::size_t dim = 0; dim < 2; ++dim) {
     const auto extent = As<ConstInt>(view.valid_shape[dim]);
     CHECK_SPAN(!extent || (extent->value_ >= 0 && extent->value_ <= As<ConstInt>(type->shape_[dim])->value_),
                span)
