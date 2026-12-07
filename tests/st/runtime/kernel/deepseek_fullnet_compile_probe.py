@@ -39,13 +39,17 @@ def main():
         # of reserving the model's default four tiles per segment.
         sys.argv.extend(["--num-tokens", "128"])
     config = importlib.import_module("config")
-    config.PREFILL_HOST_PLAN = args.phase == "prefill" and args.runtime == "hbg"
     if args.phase == "decode":
         config.DECODE_BATCH, config.DECODE_SEQ, config.DECODE_TOKENS = 8, 1, 8
         config.MOE_TOKENS, config.DECODE_RECV_MAX, config.RECV_MAX = 8, 64, 64
-    module = importlib.import_module("lm_head" if args.phase == "lm_head" else args.phase + "_fwd")
     import pypto.language as pl  # noqa: PLC0415
     from pypto import ir, passes  # noqa: PLC0415
+
+    runtime = getattr(
+        passes.RuntimeKind, {"hbg": "HOST_BUILD_GRAPH", "tmr": "TENSORMAP_AND_RINGBUFFER"}[args.runtime]
+    )
+    with passes.PassContext([], runtime=runtime):
+        module = importlib.import_module("lm_head" if args.phase == "lm_head" else args.phase + "_fwd")
     from pypto._artifact_contract import (  # noqa: PLC0415
         ArtifactExecutionMode,
     )
@@ -70,20 +74,17 @@ def main():
 
     device_runner.ThreadPoolExecutor = bounded_compiler_pool
 
-    runtime = getattr(
-        passes.RuntimeKind, {"hbg": "HOST_BUILD_GRAPH", "tmr": "TENSORMAP_AND_RINGBUFFER"}[args.runtime]
-    )
     args.output.mkdir(parents=True, exist_ok=True)
     sources = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in args.model_source.glob("*.py")}
     (args.output / "source-manifest.json").write_text(json.dumps(sources, indent=2) + "\n")
     entry_name = (
         ("l3_" + args.phase + "_fwd")
         if args.execution == "program"
-        else ("_prefill_request" if args.phase == "prefill" else "l2_decode_kernel_fwd")
+        else ("_prefill_request" if args.phase == "prefill" else "l2_decode_fwd")
     )
     if args.phase == "lm_head":
         assert args.execution == "kernel"
-        entry_name = "lm_head_kernel"
+        entry_name = "l2_lm_head"
     if args.fuse_head:
         assert args.execution == "kernel" and args.phase == "prefill"
         entry_name = "l2_prefill_kernel"

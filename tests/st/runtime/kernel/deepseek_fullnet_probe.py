@@ -124,16 +124,7 @@ def prepare(args):
         if spec.name in CACHES:
             cache_specs[spec.name] = {"shape": list(spec.shape), "dtype": spec.dtype}
             continue
-        # The compiled prefill entry receives request geometry as host scalars,
-        # not checkpoint tensors. Both the PROGRAM and KERNEL runners bind it.
-        if spec.name in {
-            "freqs_cos",
-            "freqs_sin",
-            "x_hc",
-            "request_length",
-            "request_start",
-            "active_request_owner",
-        }:
+        if spec.name in {"freqs_cos", "freqs_sin", "x_hc"}:
             continue
         host[spec.name] = spec.create_tensor()
     rope_rows = module.MAX_SEQ_LEN if args.phase == "prefill" else 256
@@ -254,16 +245,13 @@ def check_abi(args):
             scalars = {
                 "my_rank",
                 "num_tokens",
-                "group_base",
-                "tp_rank",
-                "done_epoch",
                 "request_length",
                 "request_start",
                 "active_request_owner",
             }
             for param in params:
                 name = param.name.removesuffix("__ssa_v0")
-                if name in windows or name in scalars:
+                if name in windows or (mode == "kernel" and name in scalars):
                     continue
                 assert name in actual, (mode, phase, name, "missing")
                 shape = actual[name]
@@ -429,7 +417,6 @@ def execute(args):
             shards = [worker.alloc_tensor(zero.shape, zero.dtype, init=zero, worker_id=r) for r in range(8)]
             resident[name] = StackedDeviceTensor(shards, spec["shape"], range(8))
         values = {phase: {**resident, **data} for phase, data in host.items()}
-        values["prefill"].update(request_length=128, request_start=0, active_request_owner=0)
         rows = []
         for trial in range(args.warmups + args.rounds):
             reset_program_request(worker, resident, zeros, host, prepared, reset_caches=bool(trial))

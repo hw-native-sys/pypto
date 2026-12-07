@@ -189,9 +189,6 @@ class Runner:
                 "active_request_owner": 0,
                 "x_out": buffers["hidden_out"],
                 "hidden_states": buffers["hidden_out"],
-                "group_base": 0,
-                "tp_rank": self.rank,
-                "done_epoch": 1,
             }
             logical = metadata.parameters[: bindings[0][0]]
             self.args[phase] = tuple(values[p.name] for p in logical)

@@ -629,6 +629,11 @@ Prefill 编译使用 `deepseek_fullnet_compile_probe.py --phase prefill
 将两阶段合为一个入口，可避免 ACL Graph 录图时为 LM head 单独保留完整大小的
 运行时 arena。
 
+PROGRAM 入口接收 serving 调用方的张量参数。请求计数和位置保存在 CPU 张量中，
+供 HOST 编排在提交前读取。两种运行时分别在独立的编译进程中通过 PassContext
+选择。KERNEL prefill 要求所有 rank 传入相同的固定请求参数，KERNEL decode
+接收当前有效 token 数标量。
+
 独立 persistent PROGRAM 验证中，`deepseek_fullnet_probe.py run` 为该固定用例
 设置 HBG 堆为 8 GiB，TMR 各深度堆为 2/2/4/2 GiB。可通过 `--ring-heap-gib`
 覆盖，结果文件记录实际预算。这些是该用例的验证配置，并非通用运行时默认值。

@@ -100,6 +100,39 @@ def _lower_host_collectives(program):
 # ---------------------------------------------------------------------------
 
 
+def test_host_orch_reads_cpu_input_metadata():
+    import torch  # noqa: PLC0415
+    from pypto.runtime.distributed_args import read_host_scalar  # noqa: PLC0415
+
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, lengths: pl.Tensor[[2, 3], pl.INT32]):
+            count = pl.read(lengths, [1, 2])
+            for token in pl.range(count):
+                _step = token + 1
+
+    code = _lower(Prog, convert_to_ssa=True)
+    assert 'read_host_scalar(tensors["lengths__ssa_v0"], 1, 2)' in code
+    compile(code, "<host_orch>", "exec")
+    assert read_host_scalar(torch.arange(6).reshape(2, 3), 1, 2) == 5
+    with pytest.raises(TypeError, match="CPU tensor"):
+        read_host_scalar(torch.empty(3, device="meta"), 0)
+
+
+def test_host_orch_rejects_scalar_read_from_writable_tensor():
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, signal: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+            count = pl.read(signal, [1])
+            for token in pl.range(count):
+                _step = token + 1
+
+    with pytest.raises(ValueError, match="read-only entry tensor"):
+        _lower(Prog, convert_to_ssa=True)
+
+
 def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
     @pl.program
     class Prog:

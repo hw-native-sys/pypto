@@ -794,6 +794,12 @@ The prefill compilation uses `deepseek_fullnet_compile_probe.py --phase prefill
 Combining the two stages in one entry avoids retaining a separate full-size
 runtime arena for LM head during ACL graph capture.
 
+The PROGRAM entries take the serving caller's tensor arguments. Keep request
+counts and positions in CPU tensors so the HOST orchestrator can read them
+before dispatch. Compile each runtime in its own preparation process under its
+pass context. KERNEL prefill takes the same fixed request geometry on every
+rank. KERNEL decode takes the live token count as a scalar.
+
 For standalone persistent PROGRAM validation, `deepseek_fullnet_probe.py run`
 uses an 8-GiB HBG heap or TMR per-depth heaps of 2/2/4/2 GiB for this fixed
 workload. Override them with `--ring-heap-gib`; the result records the budget.
