@@ -164,7 +164,7 @@ The supported write scope is narrower than the read scope:
 | Leading axes | Exactly one panel per store; a nonzero batch offset is allowed |
 | Column offset | Non-negative and provably a multiple of `c0 = 32 / sizeof(output element)` |
 | Unknown alignment or sign | Rejected; existing offset facts are reused rather than assuming validity |
-| FIXPIPE controls | A Python factor, runtime FP32 factor, or INT64/UINT64 packed word selects a quantizing store. A packed Scaling tile supplies one word per active Acc column. Fused ReLU, supported atomic add and target cache settings apply to both scaled and unscaled stores. A packed Scaling tile requires the default store phase. |
+| FIXPIPE controls | A Python factor, runtime FP32 factor, or INT64/UINT64 packed word selects a quantizing store. A packed Scaling tile supplies one word per active Acc column. Fused ReLU, supported atomic add and target cache settings apply to both scaled and unscaled stores. On A2/A3 and A5, PyPTO preserves `Partial` and `Final` on per-column NZ stores. PTOAS 0.79 can assemble these stores only with the default phase. |
 | Mutable Acc descriptors | The valid shape reaching the store must match its partition on every branch and loop iteration. Use the handle returned by the most recent `pl.tile.set_validshape` |
 | Source pitch | Ordinary Acc tiles use the physical row pitch. Compact Acc tiles use the valid row pitch rounded up to 16 |
 

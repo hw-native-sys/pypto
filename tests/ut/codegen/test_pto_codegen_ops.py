@@ -3866,6 +3866,36 @@ class ConvStore:
         with pytest.raises((ValueError, InvalidOperationError), match=error):
             self._generate_mlir_all_incore(pl.parse_program(source), backend_type=arch)
 
+    def test_a5_per_column_extract_to_hif8(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.FP16],
+                y: pl.Tensor[[64, 32], pl.FP16],
+                scale: pl.Tensor[[1, 32], pl.UINT64],
+                weights: pl.Tensor[[32, 32], pl.HF8],
+                output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+            ):
+                a = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(y, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                words = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                fp = pl.tile.move(words, pl.Mem.Scaling)
+                window = pl.tile.extract(
+                    acc, 16, 0, [16, 32], target_memory=pl.Mem.Mat, dtype=pl.HF8, pre_quant=fp
+                )
+                w = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), pl.tile.move(w, pl.Mem.Right))
+                return pl.tile.store(result, [0, 0], output)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        extract = next(line for line in mlir.splitlines() if "pto.textract ins(" in line and " fp " in line)
+        assert "loc=acc, dtype=f32" in extract
+        assert "loc=scaling, dtype=ui64" in extract
+        assert "loc=mat, dtype=!pto.hif8" in extract
+
     @pytest.fixture
     def vector_fixpipe_program(self):
         @pl.program

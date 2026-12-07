@@ -224,7 +224,9 @@ or column-major (DN) `blayout`; the destination pitch must be a multiple of 32 b
 A whole Acc-to-Mat move can consume a final accumulator with `st_phase=pl.STPhase.Partial`
 to leave its unit flag set, or `pl.STPhase.Final` to clear it. PTO-ISA exposes phased Acc-to-Mat TINSERT and TEXTRACT.
 PTOAS 0.79 discards their phase; PyPTO therefore exposes it only on the whole-tile move.
-The same assembler rejects scaled FP32-to-HiF8 TEXTRACT on A5, which PTO-ISA supports with scalar and per-column controls.
+On A5, PyPTO emits FP32-to-HiF8 TEXTRACT for an Acc window written to Mat with `tile.extract`,
+or to a single Vec lane with `tpush_to_aiv(..., split=0, src_offset=...)`. Both take a scalar
+or per-column Scaling tile through `pre_quant`. PTOAS 0.79 rejects these conversions during assembly.
 See [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) and [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810).
 
 On Ascend910 and Ascend950, pass a scalar such as `pre_quant=0.25` to apply the same scale across the accumulator when moving INT32 Acc to FP16 Mat.

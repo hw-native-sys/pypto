@@ -198,8 +198,9 @@ NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [
 Ascend910 的 INT32→INT16 写回读取 INT64/UINT64 控制字的第 35 至 32 位，算术右移位数为该字段加一。Python 数字及 FP32 标量用作乘数。
 在 Ascend950 上，`tile.move` 设置 `slayout=pl.TileLayout.none_box` 并指定行主或列主 `blayout` 即可输出 ND 或 DN Mat，目标行距或列距须按 32 字节对齐。
 对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。PTO-ISA 的 Acc→Mat TINSERT 和 TEXTRACT 也支持这两个阶段。
-PTOAS 0.79 会丢弃它们的阶段，因此 PyPTO 仅在整块移动上公开该参数。A5 的 PTO-ISA 支持用标量或
-逐列控制将 FP32 累加器以 TEXTRACT 写为 HiF8，同一汇编器会拒绝这种转换。
+PTOAS 0.79 会丢弃它们的阶段，因此 PyPTO 仅在整块移动上公开该参数。在 A5 上，PyPTO 可用 TEXTRACT 将 FP32 累加器窗口转换为 HiF8，通过 `tile.extract` 写到 Mat，
+或通过 `tpush_to_aiv(..., split=0, src_offset=...)` 写到单个 Vec 通道。
+两种写法的 `pre_quant` 均接受标量或逐列 Scaling tile。PTOAS 0.79 会在汇编阶段拒绝这两种转换。
 见 [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) 和 [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810)。
 
 在 Ascend910 和 Ascend950 上，INT32 Acc 移动到 FP16 Mat 时可传入 `pre_quant=0.25` 等标量，为所有列应用同一缩放系数。

@@ -2321,10 +2321,9 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     }
     if (channel_scale) {
       const auto expected = pto_ops_detail::ValidateVectorFixpipeCodegen(op, channel_scale, codegen);
-      CHECK_SPAN(result_tile && ir::structural_equal(ir::CloneTypeWithoutMemRef(result_tile), expected) &&
-                     result_tile->dtype_ != DataType::HF8,
+      CHECK_SPAN(result_tile && ir::structural_equal(ir::CloneTypeWithoutMemRef(result_tile), expected),
                  op->span_)
-          << "tile.extract per-column scale requires a supported NZ Mat destination (PTOAS rejects HF8)";
+          << "tile.extract per-column scale requires a supported NZ Mat destination";
       oss << " fp " << codegen.GetExprAsCode(channel_scale) << " : "
           << codegen.GetExprTypeAnnotation(channel_scale);
     }

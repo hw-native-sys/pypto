@@ -149,7 +149,7 @@ store call 的返回值仍是目标 tensor 的别名。重建 call 时保留 kwa
 | 前导轴 | 每条 store 只写一个 panel；允许非零 batch 偏移 |
 | 列偏移 | 非负，且可证明是 `c0 = 32 / sizeof(目标元素)` 的倍数 |
 | 对齐或符号未知 | 拒绝；复用现有 offset 事实，不假设坐标有效 |
-| FIXPIPE 后处理 | `pre_quant` 可用 Python 数字、运行时 FP32 系数，或 INT64/UINT64 控制字。Scaling tile 提供逐列系数。有无系数均可与 `pre_relu`、后端支持的 atomic add 和缓存策略合用。逐列系数要求默认的 store phase。 |
+| FIXPIPE 后处理 | `pre_quant` 可用 Python 数字、运行时 FP32 系数，或 INT64/UINT64 控制字。Scaling tile 提供逐列系数。有无系数均可与 `pre_relu`、后端支持的 atomic add 和缓存策略合用。在 A2/A3 和 A5 上，PyPTO 会保留逐列 NZ 写回的 `Partial` 和 `Final`。PTOAS 0.79 只能汇编使用默认 phase 的逐列 NZ 写回。 |
 | 可变 Acc 描述符 | 每条分支和每次循环到达写回时，有效形状须与 GM 分区一致。应使用最近一次 `pl.tile.set_validshape` 返回的句柄 |
 | 源行跨度 | 普通 Acc 以物理行数为跨度，紧凑 Acc 以向上对齐到 16 的有效行数为跨度 |
 
