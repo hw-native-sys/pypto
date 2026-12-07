@@ -242,6 +242,27 @@ def test_ascend_extension_values(is_910):
     assert backend.get_ascend_l0_spec() is l0
 
 
+@pytest.mark.parametrize("configured", [None, backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+def test_urma_spec_queries_use_owning_backend(configured):
+    if configured is not None:
+        backend.set_backend_type(configured)
+    assert backend.get_ascend_urma_spec(_target(backend.BackendType.Ascend910)) is None
+    urma = backend.get_ascend_urma_spec(_target(backend.BackendType.Ascend950))
+    assert urma is not None
+    # The A5 runtime supports 72 physical AIV senders; each needs its own
+    # 64-byte descriptor cache line, independent of the configured target.
+    assert urma.scatter_scratch_bytes == 72 * 64
+    assert backend.is_backend_configured() == (configured is not None)
+    if configured is None:
+        with pytest.raises(ValueError, match="Backend type not configured"):
+            backend.get_ascend_urma_spec()
+    else:
+        assert backend.get_backend_type() == configured
+        assert backend.get_ascend_urma_spec() is (
+            urma if configured == backend.BackendType.Ascend950 else None
+        )
+
+
 def test_unconfigured_pipeline_inspection_preserves_backend_state():
     with pytest.raises(ValueError, match="Backend type not configured"):
         backend.get_backend()

@@ -1078,8 +1078,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
     if scatter_wrappers:
-        scratch_bytes = _backend_core.get_handler().get_urma_scatter_scratch_bytes()
-        adapter = _URMA_SCATTER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", str(scratch_bytes))
+        spec = _backend_core.get_ascend_urma_spec()
+        if spec is None:
+            raise ValueError("URMA Scatter GET requires an Ascend URMA specification")
+        # Share the C++ scratch-injection contract so the wrapper's slot bound
+        # cannot exceed the descriptor tensor allocated for this target.
+        adapter = _URMA_SCATTER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", str(spec.scatter_scratch_bytes))
         parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
     return "\n".join(parts)
 

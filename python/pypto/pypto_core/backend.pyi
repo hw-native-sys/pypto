@@ -164,6 +164,22 @@ class AscendL0Spec:
     def supports_mat_to_bias_move(self, source_dtype: ir.DataType, output_dtype: ir.DataType) -> bool: ...
 
 def get_ascend_l0_spec(backend: Backend | None = None) -> AscendL0Spec | None: ...
+
+class AscendUrmaSpec:
+    """Read-only URMA descriptor scratch contract for an Ascend target."""
+
+    @property
+    def scatter_scratch_bytes(self) -> int:
+        """Descriptor scratch capacity in bytes, covering every physical AIV sender."""
+        ...
+
+def get_ascend_urma_spec(backend: Backend | None = None) -> AscendUrmaSpec | None:
+    """Return the target's URMA specification, or None when the extension is absent.
+
+    Omitting backend uses the configured target and raises ValueError if none is configured.
+    """
+    ...
+
 def get_buffer_elementwise_recipe_names() -> list[str]:
     """Return sorted logical names from the actual Buffer elementwise recipe table.
 
