@@ -1897,6 +1897,10 @@ class JITFunction:
             ],
         ] = {entry_key: (tensor_meta, scalar_dtypes)}
 
+        # Return summaries are pure for the keyed wrapper, tensor metadata,
+        # and constexpr values. Share completed summaries within this build;
+        # each caller still walks its own source-ordered bindings.
+        dep_summaries = _tensor_meta._DepSummaries({})
         contexts: list[SpecializeContext] = []
         for key in reversed(plan.order):
             dep = plan.jit_func[key]
@@ -1948,6 +1952,7 @@ class JITFunction:
                 caller_constexpr=plan.binding[caller_key],
                 discover_deps=_discover_dep_bindings,
                 caller_identity=id(caller),
+                dep_summaries=dep_summaries,
             )
             resolved[key] = (dep_meta, dep_sd)
             contexts.append(

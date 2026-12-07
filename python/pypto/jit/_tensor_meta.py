@@ -2786,6 +2786,7 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
     *,
     discover_deps: _call_binding.DiscoverDeps,
     caller_identity: int | None = None,
+    dep_summaries: _DepSummaries | None = None,
 ) -> tuple[
     dict[str, TensorMeta],
     dict[str, DataType],
@@ -2859,7 +2860,10 @@ def resolve_dep_call_metadata(  # noqa: PLR0913 — carries the caller's wrapper
             discover_deps=discover_deps,
             visible_only=True,
             dep_analysis=(
-                _DepAnalysis(frozenset({caller_identity}), _DepSummaries({}))
+                _DepAnalysis(
+                    frozenset({caller_identity}),
+                    dep_summaries if dep_summaries is not None else _DepSummaries({}),
+                )
                 if caller_identity is not None
                 else None
             ),
