@@ -2469,10 +2469,11 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
       return tile && tile->GetMemorySpace() == ir::MemorySpace::Vec &&
              ir::tile_view_semantics::IsMxScaleView(*tile);
     };
-    if (is_vec_scale(src_tile) && is_vec_scale(result_tile) && pto_target == AscendPtoTarget::kA5) {
-      // PTOAS accepts the direct boxed E8M0 transpose only in Mat. Both Vec
-      // orientations alias the same packed bytes: transpose a uint8 view,
-      // then bind the result's E8M0 type over those bytes.
+    // PTOAS v0.80 accepts a direct Vec E8M0 reshape with positive static valid
+    // extents. Empty extents also use dynamic descriptors in PTO-ISA. Keep the
+    // byte-view path for descriptors that need their validity set at runtime.
+    if (pto_target == AscendPtoTarget::kA5 && is_vec_scale(src_tile) && is_vec_scale(result_tile) &&
+        view_type.find('?') != std::string::npos) {
       for (const auto& scale : {src_tile, result_tile}) {
         auto bytes = std::make_shared<ir::TileType>(scale->shape_, DataType::UINT8, scale->memref_,
                                                     scale->tile_view_, scale->memory_space_);

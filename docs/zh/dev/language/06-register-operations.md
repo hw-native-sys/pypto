@@ -192,7 +192,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 | `add` | `lhs + rhs` | `T` |
 | `sub` | `lhs - rhs` | `T` |
 | `mul` | `lhs * rhs` | FP16、BF16、FP32、INT16、UINT16、INT32、UINT32 |
-| `div` | `lhs / rhs` | `F` |
+| `div` | `lhs / rhs` | `F + I16_32` |
 | `minimum` | 逐元素最小值 | `T` |
 | `maximum` | 逐元素最大值 | `T` |
 
@@ -497,9 +497,10 @@ A5 回归覆盖两个直方图算子的 128/256-bin 原地更新，包括累加�
 范围为 `[0, group_size]`。支持动态数量，由调用者保证范围；常量数量会在构造时检查。
 这四个 API 均无 `pmode` 参数，自身不访问 UB 内存。
 
-PTOAS 0.70 的**动态**分组掩码要求 `group_size` 为 2 的幂，且消费者使用
-32 位元素（b32 掩码粒度）。字节和半字消费者（包括直方图）必须使用常量活动数量；
-其他动态粒度会被 PTOAS lowering 拒绝。VF helper 支持混合 Tile dtype：
+在 A5 上，动态分组掩码要求 `group_size` 为 2 的幂，支持 8、16 和 32 位元素，
+包括直方图的 UINT8 输入。对于其他正整数组大小，请传入常量活动数量。
+
+VF helper 支持混合 Tile dtype：
 从同一 UB 基址派生对应类型的指针，偏移按各 Tile 自身的元素位宽计算。
 
 可选 `base_offset` 是以源/目标元素为单位的 INDEX 标量偏移，在应用无符号向量索引之前

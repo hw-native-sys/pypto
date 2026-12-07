@@ -255,10 +255,12 @@ TypePtr Binary(const Args& a, const Kwargs& k, const std::string& name) {
     CHECK(Register(a[2], RegKind::MaskReg)->GetShape() == x->GetShape()) << "Mask lane mismatch";
   }
   CHECK(GetStringKwarg(k, "pmode", "zero") == "zero") << "P0 pmode must be zero (merge unsupported)";
-  CHECK(name != "mul" || (x->GetDType() != DataType::INT8 && x->GetDType() != DataType::UINT8))
+  const auto dtype = x->GetDType();
+  CHECK(name != "mul" || (dtype != DataType::INT8 && dtype != DataType::UINT8))
       << "reg.mul rejects 8-bit dtype";
-  CHECK(name != "div" || x->GetDType() == DataType::FP16 || x->GetDType() == DataType::FP32)
-      << "reg.div requires FP16/FP32 dtype";
+  CHECK(name != "div" || dtype == DataType::FP16 || dtype == DataType::FP32 ||
+        (dtype.IsInt() && (dtype.GetBit() == 16 || dtype.GetBit() == 32)))
+      << "reg.div requires FP16, FP32, or a signed or unsigned 16- or 32-bit integer";
   return x;
 }
 
@@ -702,7 +704,9 @@ REGISTER_OP("reg.create_group_mask")
         CHECK_SPAN(active->value_ >= 0 && active->value_ <= size, a[0]->span_)
             << "active_elems_per_group must be in [0, group_size]";
       } else {
-        CHECK((size & (size - 1)) == 0) << "Dynamic grouped mask requires power-of-two group_size";
+        CHECK_SPAN((size & (size - 1)) == 0, a[0]->span_)
+            << "reg.create_group_mask with a runtime count requires a power-of-two group_size, got " << size
+            << ". Use a constant active_elems_per_group for this group_size.";
       }
       return std::make_shared<RegType>(groups * size, DataType::BOOL, RegKind::MaskReg);
     });

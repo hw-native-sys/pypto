@@ -279,6 +279,15 @@ class TestQuantMxCodegen:
             compiled = kernel.compile(config=config)
         mlir = "\n".join(path.read_text() for path in Path(compiled.output_dir).rglob("*.pto"))
         assert "pto.tmatmul.mx" in mlir
+        if case == "direct" and planner == passes.MemoryPlanner.PTOAS:
+            # Both Vec descriptors alias the packed scale bytes through one typed reshape.
+            assert any(
+                "pto.treshape" in line
+                and line.count("loc=vec, dtype=!pto.f8E8M0") == 2
+                and "blayout=row_major, slayout=row_major" in line
+                and "blayout=col_major, slayout=col_major" in line
+                for line in mlir.splitlines()
+            )
         scale_pops = [line for line in mlir.splitlines() if "pto.tpop" in line and "f8E8M0" in line]
         assert len(scale_pops) == (1 if case == "split" else 2)
         assert all("fractal=32" in line for line in scale_pops)
