@@ -352,12 +352,29 @@ class InitializationChecker : public IRVisitor {
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
-        const auto active = ActiveLanes(effect.mask, reg->GetShape());
+        const auto mask = ActiveLanes(effect.mask, reg->GetShape());
+        const auto active = mask.active;
         const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
         const int64_t block = 32 / bytes;
         // Credit only written blocks; the enclosing interval contains gaps.
         // Bounds inference has already checked this arithmetic for all lanes.
-        if (stride == 1) {
+        if (mask.group && active > 0) {
+          const auto groups = reg->GetShape() / mask.group;
+          size_t ranges = 0;
+          for (int64_t group = 0; group < groups && ranges < kMaxTrackedStoreBlocks; ++group) {
+            auto lane = group * mask.group;
+            const auto end_lane = lane + active;
+            while (lane < end_lane && ranges < kMaxTrackedStoreBlocks) {
+              const auto count =
+                  stride == 1 ? end_lane - lane : std::min(block - lane % block, end_lane - lane);
+              const auto start = stride == 1 ? begin + lane * bytes
+                                             : begin + (lane / block) * stride * 32 + lane % block * bytes;
+              Add(root, start, start + count * bytes);
+              lane += count;
+              ++ranges;
+            }
+          }
+        } else if (stride == 1) {
           Add(root, begin, begin + active * bytes);
         } else {
           // Lane counts are numeric IR attributes, not IR nodes. Expanding an
@@ -412,6 +429,10 @@ class InitializationChecker : public IRVisitor {
       // just identical store boundaries, and leave else-only bytes unproved.
       std::vector<Change> common;
       for (const auto& [root, ranges] : then_changes) {
+        if (IsCallerManaged(root)) {
+          for (const auto& [begin, end] : ranges) common.push_back({root, begin, end, true});
+          continue;
+        }
         auto state = initialized_.find(root);
         if (state == initialized_.end()) continue;
         for (const auto& [begin, end] : ranges) {
@@ -423,6 +444,11 @@ class InitializationChecker : public IRVisitor {
             if (overlap_begin < overlap_end) common.push_back({root, overlap_begin, overlap_end, true});
           }
         }
+      }
+      const std::set<const Var*> managed_in_then(then_managed.begin(), then_managed.end());
+      for (size_t i = checkpoint; i < journal_.size(); ++i) {
+        const auto& change = journal_[i];
+        if (change.inserted && managed_in_then.count(change.root)) common.push_back(change);
       }
       std::vector<const Var*> common_managed;
       for (const auto* root : then_managed) {
@@ -605,6 +631,17 @@ class InitializationChecker : public IRVisitor {
       AddIncomingStore(call, incoming);
       return incoming;
     }
+    if (IsOp(call, "tile.move")) {
+      const auto& source = call->args_[0];
+      const auto bytes = DenseMoveBytes(As<TileType>(source->GetType()), tile);
+      auto incoming = ReadIncoming(source, budget);
+      return {nullptr,
+              TileByteOrigin(tile, /*logical=*/true),
+              std::min(incoming.prefix, bytes),
+              incoming.caller_managed || bytes <= 0,
+              tile,
+              {}};
+    }
     if (IsOp(call, "tile.create") || IsOp(call, "tile.alloc")) {
       return {nullptr, TileByteOrigin(tile, /*logical=*/true), 0, false, tile, {}};
     }
@@ -620,13 +657,18 @@ class InitializationChecker : public IRVisitor {
     return {};
   }
 
-  [[nodiscard]] int64_t ActiveLanes(const ExprPtr& mask, int64_t lanes) const {
+  struct StoreMask {
+    int64_t active;
+    int64_t group = 0;
+  };
+
+  [[nodiscard]] StoreMask ActiveLanes(const ExprPtr& mask, int64_t lanes) const {
     size_t budget = kMaxValueLookups;
     return ActiveLanes(mask, lanes, budget);
   }
 
-  [[nodiscard]] int64_t ActiveLanes(const ExprPtr& mask, int64_t lanes, size_t& budget) const {
-    if (!mask || budget == 0) return lanes;
+  [[nodiscard]] StoreMask ActiveLanes(const ExprPtr& mask, int64_t lanes, size_t& budget) const {
+    if (!mask || budget == 0) return {lanes};
     --budget;
     auto var = AsVarLike(mask);
     if (var) {
@@ -636,16 +678,28 @@ class InitializationChecker : public IRVisitor {
         const auto& inputs = branch != roots_.branches.end() ? branch->second : loop->second;
         auto left = ActiveLanes(inputs.first, lanes, budget);
         auto right = ActiveLanes(inputs.second, lanes, budget);
-        // The largest possible prefix bounds writes on every runtime choice.
-        return std::max(left, right);
+        if (left.group == right.group) return {std::max(left.active, right.active), left.group};
+        if (left.active == 0) return right;
+        if (right.active == 0) return left;
+        // Distinct patterns require an upper bound on their union.
+        auto last_lane = [lanes](const StoreMask& pattern) {
+          return pattern.group ? lanes - pattern.group + pattern.active : pattern.active;
+        };
+        return {std::max(last_lane(left), last_lane(right))};
       }
       auto definition = roots_.definitions.find(var.get());
       if (definition != roots_.definitions.end()) return ActiveLanes(definition->second, lanes, budget);
     }
-    if (auto call = As<Call>(mask); IsOp(call, "reg.active_mask")) {
-      if (auto active = As<ConstInt>(call->args_[0])) return active->value_;
+    auto call = As<Call>(mask);
+    if (IsOp(call, "reg.active_mask") || IsOp(call, "reg.create_group_mask")) {
+      if (auto active = As<ConstInt>(call->args_[0])) {
+        if (IsOp(call, "reg.active_mask")) return {active->value_};
+        auto group = GetKwargOr<int>(call->kwargs_, "group_size", 1);
+        if (active->value_ == group) return {lanes};
+        return {active->value_, group};
+      }
     }
-    return lanes;
+    return {lanes};
   }
 
   void AddIncomingStore(const CallPtr& call, YieldRegion& incoming) const {
@@ -663,7 +717,13 @@ class InitializationChecker : public IRVisitor {
     }
     const auto begin = *effect.begin * bytes;
     if (begin < *origin || begin - *origin > incoming.prefix) return;
-    const auto active = ActiveLanes(effect.mask, As<RegType>(call->args_[2]->GetType())->GetShape());
+    const auto mask = ActiveLanes(effect.mask, As<RegType>(call->args_[2]->GetType())->GetShape());
+    auto active = mask.active;
+    if (mask.group && incoming.prefix > (begin - *origin)) {
+      const auto contiguous = incoming.prefix - (begin - *origin);
+      const auto group = contiguous / bytes / mask.group;
+      active = std::min(*effect.end - *effect.begin, group * mask.group + mask.active);
+    }
     const auto end = (*effect.begin + std::min(active, *effect.end - *effect.begin)) * bytes;
     incoming.prefix = std::min(DenseTileBytes(tile), std::max(incoming.prefix, end - *origin));
     incoming.origin = origin;
@@ -694,6 +754,17 @@ class InitializationChecker : public IRVisitor {
     return incoming;
   }
 
+  [[nodiscard]] static int64_t DenseMoveBytes(const TileTypePtr& source, const TileTypePtr& dest) {
+    if (!source || !dest || source->dtype_ != dest->dtype_ || HasDynamicExtents(source) ||
+        HasDynamicExtents(dest))
+      return 0;
+    const auto bytes = DenseTileBytes(dest);
+    return DenseTileBytes(source) == bytes && InitializedTilePrefix(source) == bytes &&
+                   InitializedTilePrefix(dest) == bytes
+               ? bytes
+               : 0;
+  }
+
   void CopyInitialization(const ExprPtr& source, const VarPtr& result) {
     auto dst_root = Root(result);
     if (!TracksWrites(result, dst_root)) return;
@@ -702,13 +773,9 @@ class InitializationChecker : public IRVisitor {
     auto dst_tile = As<TileType>(result->GetType());
     auto src_origin = TileByteOrigin(src_tile, SelectionRoot(source) != nullptr);
     auto dst_origin = TileByteOrigin(dst_tile);
-    const auto bytes = DenseTileBytes(dst_tile);
-    // Dense moves of the same dtype preserve byte positions within the Tile.
-    // Nonlinear layouts, conversions and partial rectangles need a different transfer.
-    if (!src_root || !src_origin || !dst_origin || IsCallerManaged(src_root) || HasDynamicExtents(src_tile) ||
-        HasDynamicExtents(dst_tile) || src_tile->dtype_ != dst_tile->dtype_ || bytes <= 0 ||
-        DenseTileBytes(src_tile) != bytes || InitializedTilePrefix(src_tile) != bytes ||
-        InitializedTilePrefix(dst_tile) != bytes ||
+    const auto bytes = DenseMoveBytes(src_tile, dst_tile);
+    // A dense move with equal dtype preserves positions relative to the Tile origin.
+    if (!src_root || !src_origin || !dst_origin || IsCallerManaged(src_root) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - std::max(*src_origin, *dst_origin)) {
       MarkCallerManaged(dst_root);
       return;

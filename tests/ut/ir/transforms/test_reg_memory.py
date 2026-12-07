@@ -229,6 +229,95 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("offset,lanes,valid", [(0, 64, False), (1, 1, False), (16, 1, True)])
+def test_group_mask_preserves_holes_in_store(offset, lanes, valid):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        buf = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            mask = pl.reg.create_group_mask(1, num_groups=4, group_size=16)
+            written = pl.reg.store(buf, value=value, mask=mask)
+            loaded = pl.reg.load(written, {offset}, lanes={lanes})
+""")
+    if valid:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("dynamic_first", [False, True])
+@pytest.mark.parametrize("write_static", [False, True])
+def test_same_root_join_meets_dynamic_and_static_writes(dynamic_first, write_static):
+    dynamic = """            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                _ = pl.reg.store(buf, offset, value)"""
+    static = (
+        """            with pl.reg_scope():
+                static_value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+                _ = pl.reg.store(buf, value=static_value)"""
+        if write_static
+        else "            pass"
+    )
+    then, otherwise = (dynamic, static) if dynamic_first else (static, dynamic)
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL], offset: pl.Scalar[pl.INDEX]):
+        buf = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        if condition:
+{then}
+        else:
+{otherwise}
+        with pl.reg_scope():
+            loaded = pl.reg.load(buf, lanes=64)
+""")
+    if write_static:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize("initialized", [False, True])
+def test_loop_carry_reads_dense_move_backedge(initialized):
+    source = (
+        "pl.tile.full([1, 64], pl.FP32, 1.0)"
+        if initialized
+        else "pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)"
+    )
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([1, 64], pl.FP32, 0.0)
+        source = {source}
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            flat = pl.reshape(carry, [64])
+            with pl.reg_scope():
+                loaded = pl.reg.load(flat, lanes=64)
+            moved = pl.tile.move(source, target_memory=pl.Mem.Vec)
+            result = pl.yield_(moved)
+""")
+    if initialized:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 def test_fresh_tile_is_not_initialized_by_valid_shape():
     with pytest.raises(ValueError, match="uninitialized") as error:
         initialize(memory_program())
