@@ -433,10 +433,9 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       reserved_start = reserved_it->second;
     }
     SpaceFootprint footprint(space, policy, reserved_start);
-    for (const Var* base_key : base_order) {
+    auto buffer_capacity = [&](const Var* base_key) {
       const auto& group = base_groups.at(base_key);
-
-      // Slot size = max member.size_.  The root MemRef (byte_offset == 0) is
+      // Slot size = max member.size_. The root MemRef (byte_offset == 0) is
       // sized to the full alloc; views are sub-regions and never exceed it.
       uint64_t slot_size = 0;
       for (const auto& ref : group) {
@@ -452,8 +451,17 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       if (declared_size != reserved_alloc_sizes.end()) {
         buffer_size = std::max(buffer_size, declared_size->second);
       }
+      return buffer_size;
+    };
+    auto allocation_key = [&](const Var* key) {
+      return std::make_pair(mx_bases.count(key) ? uint64_t{1024} : uint64_t{1}, buffer_capacity(key));
+    };
+    SpaceFootprint::OrderBuffers(base_order, allocation_key);
+    for (const Var* base_key : base_order) {
+      const auto& group = base_groups.at(base_key);
+      const auto [alignment, buffer_size] = allocation_key(base_key);
       // Reserve this base-group's physical buffer; base_addr is where its members land.
-      const uint64_t base_addr = footprint.OpenBuffer(buffer_size, mx_bases.count(base_key) ? 1024 : 1);
+      const uint64_t base_addr = footprint.OpenBuffer(buffer_size, alignment);
 
       // Bump the whole group to `current_addr`, then preserve each member's
       // own offset within the slot: new byte_offset = base_addr + old offset.

@@ -922,6 +922,10 @@ def test_packed_fp4_left_one_row_reserved_for_gemv_vector(dtype):
     mat = ir.Var("mat", ir.TileType([2, 512], dtype, None, row_view, pl.Mem.Mat), span)
     with pytest.raises(ValueError, match="cannot produce a one-row packed FP4 Left tile from a matrix"):
         ir.op.tile.move(mat, target_memory=pl.Mem.Left)
+    # The source window has two logical rows, but ND-to-Left repacking
+    # halves the carrier-row count. This must not become the GEMV encoding.
+    with pytest.raises(ValueError, match="cannot produce a one-row packed FP4 Left tile from a matrix"):
+        ir.op.tile.extract(mat, 0, 0, [2, 128], target_memory=pl.Mem.Left)
 
     boxed_view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major)
     lhs = ir.Var("lhs", ir.TileType([32, 128], dtype, None, boxed_view, pl.Mem.Left), span)

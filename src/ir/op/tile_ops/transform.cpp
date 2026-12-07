@@ -991,13 +991,6 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
   if (src_type->dtype_.IsPackedFp4()) {
     const auto src_view = tile_view_semantics::GetEffectiveTileView(*src_type);
     const auto source_rows = As<ConstInt>(src_type->shape_[0]);
-    const auto result_rows = As<ConstInt>(dst_shape[0]);
-    CHECK_SPAN(
-        target != MemorySpace::Left || !result_rows || result_rows->value_ != 1 ||
-            (src_type->GetMemorySpace() == MemorySpace::Left && source_rows && source_rows->value_ == 1),
-        args[0]->span_)
-        << "tile.extract cannot produce a one-row packed FP4 Left tile from a matrix; "
-        << "use a row-major one-row Mat vector with tile.move";
     const bool source_vec =
         !src_type->memory_space_.has_value() || src_type->memory_space_ == MemorySpace::Vec;
     CHECK_SPAN(!source_vec || target != MemorySpace::Vec, args[0]->span_)
@@ -1016,6 +1009,15 @@ TypePtr DeduceTileExtractType(const std::vector<ExprPtr>& args,
           args[0]->span_)
           << "tile.extract cannot change the packed FP4 packing axis for this window";
     }
+    // The origin conversion can halve the row count. Check the final carrier
+    // geometry so a two-row matrix cannot acquire the K-packed vector encoding.
+    const auto result_rows = As<ConstInt>(dst_shape[0]);
+    CHECK_SPAN(
+        target != MemorySpace::Left || !result_rows || result_rows->value_ != 1 ||
+            (src_type->GetMemorySpace() == MemorySpace::Left && source_rows && source_rows->value_ == 1),
+        args[0]->span_)
+        << "tile.extract cannot produce a one-row packed FP4 Left tile from a matrix; "
+        << "use a row-major one-row Mat vector with tile.move";
     const size_t packed_axis = src_view.blayout == TileLayout::col_major ? 0 : 1;
     const auto packed_offset = As<ConstInt>(args[packed_axis + 1]);
     CHECK_SPAN(packed_offset && packed_offset->value_ == 0, args[packed_axis + 1]->span_)

@@ -1122,6 +1122,34 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
+  // Collect storage potentially affected by set_validshape before emission.
+  // Loop backedges and phi aliases cannot be resolved from the current
+  // emission prefix alone. Over-approximating aliases by base is safe.
+  {
+    class CubeValidityUpdates : public ir::IRVisitor {
+     public:
+      std::set<const ir::Var*> bases;
+      bool has_unbound = false;
+
+     protected:
+      void VisitExpr_(const ir::CallPtr& call) override {
+        if (ir::IsOp(call, "tile.set_validshape")) {
+          const auto tile = As<ir::TileType>(call->args_[0]->GetType());
+          const auto ref = tile ? tile->memref_.value_or(nullptr) : nullptr;
+          if (ref && ref->base_) {
+            bases.insert(ref->base_.get());
+          } else {
+            has_unbound = true;
+          }
+        }
+        ir::IRVisitor::VisitExpr_(call);
+      }
+    } updates;
+    updates.VisitStmt(func->body_);
+    fs_.cube_validity_mutated_bases = std::move(updates.bases);
+    fs_.has_unbound_validity_update = updates.has_unbound;
+  }
+
   std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
   // Resolve MX consumer pairs before emitting the scale writes.
   {
@@ -2416,8 +2444,12 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   RegisterTileBufType(tile_buf, fields.type_str, tile_type);
   RegisterMutableTileName(tile_buf);
-  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc) {
-    // A loop-local alloc_tile initializes the descriptor on every iteration.
+  // A loop-local alloc_tile initializes the descriptor on every iteration.
+  // Track all Cube operand allocations so an update inside only one branch
+  // cannot obscure the allocation-time definition on other paths.
+  const auto space = tile_type->GetMemorySpace();
+  if (space == ir::MemorySpace::Left || space == ir::MemorySpace::Right || space == ir::MemorySpace::Acc ||
+      space == ir::MemorySpace::Bias) {
     RecordTileShapeDefinition(tile_buf, ir::GetValidShape(tile_type));
   }
 }
@@ -2691,7 +2723,8 @@ void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span&
 }
 
 std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::string& descriptor,
-                                                                size_t position) const {
+                                                                size_t position,
+                                                                bool* has_undefined_path) const {
   std::vector<size_t> definitions;
   std::vector<size_t> pending{position};
   std::unordered_set<size_t> visited;
@@ -2704,10 +2737,43 @@ std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::strin
       // This definition supersedes earlier writes to the same descriptor on this path.
       definitions.push_back(current);
     } else {
+      // The codegen-time query must also consider unfinished loop backedges.
+      // A dominating update in this iteration stops the walk before the header.
+      if (has_undefined_path &&
+          (node.predecessors.empty() || fs_.cube_shape_open_loop_headers.count(current))) {
+        *has_undefined_path = true;
+      }
       pending.insert(pending.end(), node.predecessors.begin(), node.predecessors.end());
     }
   }
   return definitions;
+}
+
+std::shared_ptr<const ir::TileType> PTOCodegen::GetStaticCubeOperandType(const ir::ExprPtr& operand) {
+  auto tile = As<ir::TileType>(operand->GetType());
+  if (!tile) return nullptr;
+  const auto ref = tile->memref_.value_or(nullptr);
+  const bool may_be_mutated =
+      fs_.has_unbound_validity_update || (ref && fs_.cube_validity_mutated_bases.count(ref->base_.get()));
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  if (may_be_mutated) {
+    bool undefined = false;
+    const auto definitions =
+        GetReachingTileShapeDefinitions(GetExprAsCode(operand), fs_.shape_position, &undefined);
+    if (undefined || definitions.empty()) return nullptr;
+    view.valid_shape = fs_.shape_nodes[definitions.front()].shape;
+    for (size_t pos : definitions) {
+      if (!ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, fs_.shape_nodes[pos].shape)) {
+        return nullptr;
+      }
+    }
+  }
+  if (!std::all_of(view.valid_shape.begin(), view.valid_shape.end(),
+                   [](const auto& extent) { return As<ir::ConstInt>(extent) != nullptr; })) {
+    return nullptr;
+  }
+  if (!may_be_mutated) return tile;
+  return std::make_shared<ir::TileType>(tile->shape_, tile->dtype_, tile->memref_, view, tile->memory_space_);
 }
 
 void PTOCodegen::ValidateFixpipeWritebackShapes() const {
@@ -2887,8 +2953,13 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   auto extent = [&](size_t index, size_t axis) -> Extent {
     const auto& arg = op->args_[index];
     std::optional<int64_t> value;
-    if (auto tile = As<ir::TileType>(arg->GetType())) {
-      value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
+    bool observes_updated_extent = false;
+    if (auto original = As<ir::TileType>(arg->GetType())) {
+      if (auto tile = GetStaticCubeOperandType(arg)) {
+        value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
+        observes_updated_extent =
+            value != ir::GetConstantDimension(ir::GetMatmulLogicalShape(original, true)[axis]);
+      }
     } else {
       const auto buffer = As<ir::BufferType>(arg->GetType());
       INTERNAL_CHECK(buffer) << "Internal error: matrix instruction operand must be a tile or buffer";
@@ -2896,8 +2967,11 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     }
     if (value) {
       // MX type deduction owns the constant range and alignment contract.
-      CHECK_SPAN(mx || (*value > 0 && *value <= 4095), op->span_)
+      CHECK_SPAN((mx && !observes_updated_extent) || (*value > 0 && *value <= 4095), op->span_)
           << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
+      if (mx && observes_updated_extent && ((index == lhs && axis == 1) || (index == rhs && axis == 0))) {
+        CHECK_SPAN(*value % 64 == 0, op->span_) << "MAD_MX valid K must be divisible by 64";
+      }
       return {value, ""};
     }
     const auto dim = live_dimension(index, axis);
@@ -2918,8 +2992,11 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   };
   if (const auto bias = As<ir::TileType>(last->GetType());
       bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
-    const auto width = ir::GetConstantDimension(ir::GetValidShape(bias)[1]);
-    if (!n.value || !width) {
+    const auto known_bias = GetStaticCubeOperandType(last);
+    const auto width = known_bias ? ir::GetConstantDimension(ir::GetValidShape(known_bias)[1]) : std::nullopt;
+    if (n.value && width) {
+      CHECK_SPAN(*width >= *n.value, op->span_) << op->op_->name_ << " bias row must cover MAD valid N";
+    } else {
       const size_t bias_index = op->args_.size() - 1;
       const auto bias_width =
           width ? GetOrEmitConstant(*width, DataType::INDEX) : live_dimension(bias_index, 1);
@@ -3213,7 +3290,9 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     fs_.shape_position = header;
     const bool outer_repeating = fs_.inside_repeating_shape_loop;
     fs_.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
+    fs_.cube_shape_open_loop_headers.insert(header);
     ir::IRVisitor::VisitStmt(stmt);
+    fs_.cube_shape_open_loop_headers.erase(header);
     fs_.inside_repeating_shape_loop = outer_repeating;
     if (trip_count == 0) {
       fs_.shape_position = entry;

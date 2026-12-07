@@ -338,11 +338,13 @@ using TileOperand = std::pair<std::string, std::string>;
 // A5 GEMV compares valid extents from operand types. Use a local descriptor
 // for each narrowed input, including K-packed FP4, and for its one-row result.
 static TileOperand GemvInput(const ExprPtr& arg, codegen::PTOCodegen& codegen) {
-  const auto tile = As<ir::TileType>(arg->GetType());
-  // Scaling descriptors already carry their runtime validity and paired L0 address.
-  if (tile->dtype_ != DataType::FP8E8M0 && HasStaticValidShape(tile) &&
+  const auto tile = codegen.GetStaticCubeOperandType(arg);
+  // Scaling descriptors already carry runtime validity and paired L0 addresses.
+  // Never overwrite live validity from an old alias's TileType.
+  if (tile && tile->dtype_ != DataType::FP8E8M0 &&
       !ir::tile_view_semantics::ShapeExprListsEquivalent(ir::GetValidShape(tile), tile->shape_)) {
-    auto name = EnsureStaticViewTileSsa(arg, codegen, "gemv_operand_view");
+    auto name = codegen.EnsureTileView(codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg), tile,
+                                       "gemv_operand_view");
     return {name, codegen.GetSSATileBufType(name)};
   }
   return {codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg)};
@@ -358,31 +360,71 @@ static TileOperand GemvResult(codegen::PTOCodegen& codegen) {
   return {name, codegen.GetSSATileBufType(name)};
 }
 
-// Bias storage is a contiguous row. MX GEMV requires its instruction operand
-// to carry exactly the output column box and validity, even for a larger backing row.
-static TileOperand MxGemvBias(const ExprPtr& arg, codegen::PTOCodegen& codegen) {
+// PTOAS requires MX GEMV's Bias and Acc descriptors to have identical column
+// geometry. Both are zero-origin windows of their owning allocations.
+static TileOperand GemvColumnWindow(const TileOperand& operand,
+                                    const std::shared_ptr<const ir::TileType>& tile, int64_t columns,
+                                    const std::vector<ir::ExprPtr>& valid, const std::string& name_hint,
+                                    codegen::PTOCodegen& codegen,
+                                    const std::optional<TileOperand>& dynamic_valid) {
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  view.valid_shape = valid;
+  auto shape = tile->shape_;
+  shape[1] = std::make_shared<ir::ConstInt>(columns, DataType::INDEX, shape[1]->span_);
+  auto window = std::make_shared<ir::TileType>(shape, tile->dtype_, tile->memref_, view, tile->memory_space_);
+  const auto name = codegen.NewNamedTemp(name_hint);
+  const auto type = codegen.GetViewTileBufTypeStringFromTileType(window);
+  const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+  const auto rows = ir::GetConstantDimension(shape[0]);
+  INTERNAL_CHECK(rows) << "Internal error: GEMV window requires a static row count";
+  const auto valid_clause =
+      dynamic_valid ? " valid [" + dynamic_valid->first + ", " + dynamic_valid->second + "]" : "";
+  codegen.Emit(name + " = pto.subview " + operand.first + "[" + zero + ", " + zero + "] sizes [" +
+               std::to_string(*rows) + ", " + std::to_string(columns) + "]" + valid_clause + " : " +
+               operand.second + " -> " + type);
+  codegen.RegisterTileBufType(name, type, window);
+  codegen.RegisterTileViewName(name);
+  return {name, type};
+}
+
+// Narrow the instruction-local Acc box when the Bias backing allocation is
+// smaller. The 16-row Acc pitch is unchanged, so the original result remains
+// usable for later operations; no Bias descriptor extends beyond its source.
+static TileOperand MxGemvBias(const ExprPtr& arg, TileOperand& result_operand, codegen::PTOCodegen& codegen) {
   const auto bias = As<ir::TileType>(arg->GetType());
   const auto result = codegen.GetCurrentResultTileType();
   const auto valid = ir::GetValidShape(result);
-  if (ir::DimensionsEqual(bias->shape_[1], result->shape_[1]) &&
-      ir::DimensionsEqual(ir::GetValidShape(bias)[1], valid[1])) {
+  const auto bias_n = ir::GetConstantDimension(bias->shape_[1]);
+  const auto result_n = ir::GetConstantDimension(result->shape_[1]);
+  INTERNAL_CHECK(bias_n && result_n) << "Internal error: MX GEMV requires static physical columns";
+  constexpr int64_t kAccColumns = 16;
+  const int64_t columns = std::min(*bias_n, *result_n) / kAccColumns * kAccColumns;
+  const auto valid_n = ir::GetConstantDimension(valid[1]);
+  CHECK_SPAN(columns > 0 && (!valid_n || *valid_n <= columns), arg->span_)
+      << "MX GEMV bias storage must cover the active output rounded to a 64-byte Bias block";
+  std::optional<TileOperand> dynamic_valid;
+  if (!HasStaticValidShape(result)) {
+    // Dynamic subview result types must carry explicit live validity operands.
+    // This also keeps the windows consistent with the original Acc handle.
+    dynamic_valid = TileOperand{codegen.NewTemp(), codegen.NewTemp()};
+    codegen.Emit(dynamic_valid->first + ", " + dynamic_valid->second + " = pto.get_validshape " +
+                 result_operand.first + " : " + result_operand.second);
+    const auto ok = codegen.NewTemp();
+    codegen.Emit(ok + " = arith.cmpi sle, " + dynamic_valid->second + ", " +
+                 codegen.GetOrEmitConstant(columns, DataType::INDEX) + " : index");
+    codegen.Emit("pto.assert " + ok + " {message = \"MX GEMV Bias window must cover active N\"} : i1");
+  }
+  if (columns != *result_n) {
+    result_operand =
+        GemvColumnWindow(result_operand, result, columns, valid, "gemv_acc_window", codegen, dynamic_valid);
+  }
+  const auto live_bias = codegen.GetStaticCubeOperandType(arg);
+  if (columns == *bias_n && live_bias &&
+      ir::tile_view_semantics::ShapeExprListsEquivalent(ir::GetValidShape(live_bias), valid)) {
     return GemvInput(arg, codegen);
   }
-  auto view = ir::tile_view_semantics::GetEffectiveTileView(*bias);
-  view.valid_shape = valid;
-  auto shape = bias->shape_;
-  shape[1] = result->shape_[1];
-  auto tile = std::make_shared<ir::TileType>(shape, bias->dtype_, bias->memref_, view, bias->memory_space_);
-  const auto name = codegen.NewNamedTemp("gemv_bias_window");
-  const auto type = codegen.GetViewTileBufTypeStringFromTileType(tile);
-  const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-  const auto cols = ir::GetConstantDimension(shape[1]);
-  INTERNAL_CHECK(cols) << "Internal error: bias descriptor requires a static column count";
-  codegen.Emit(name + " = pto.subview " + codegen.GetExprAsCode(arg) + "[" + zero + ", " + zero +
-               "] sizes [1, " + std::to_string(*cols) + "] : " + codegen.GetExprTypeAnnotation(arg) + " -> " +
-               type);
-  codegen.RegisterTileBufType(name, type, tile);
-  return {name, type};
+  return GemvColumnWindow({codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg)}, bias, columns,
+                          valid, "gemv_bias_window", codegen, dynamic_valid);
 }
 
 static std::string MakePhasedMatmulCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
@@ -1585,14 +1627,14 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
 
       const size_t lhs = accumulates ? 1 : 0;
       codegen.CheckCubeInstruction(op, lhs, lhs + 2, true);
-      const auto [result, result_type] = GemvResult(codegen);
+      auto result = GemvResult(codegen);
       std::vector<TileOperand> ins;
-      if (accumulates) ins.emplace_back(result, result_type);
+      if (accumulates) ins.push_back(result);
       for (size_t i = lhs; i < arity; ++i) {
-        ins.push_back(i == lhs + 4 ? MxGemvBias(op->args_[i], codegen) : GemvInput(op->args_[i], codegen));
+        ins.push_back(i == lhs + 4 ? MxGemvBias(op->args_[i], result, codegen)
+                                   : GemvInput(op->args_[i], codegen));
       }
-      codegen.Emit(pto_op + " " + pto_ops_detail::FormatInsOutsClause(ins, {{result, result_type}}) +
-                   AccPhaseAttr(op));
+      codegen.Emit(pto_op + " " + pto_ops_detail::FormatInsOutsClause(ins, {result}) + AccPhaseAttr(op));
       return "";
     };
   };

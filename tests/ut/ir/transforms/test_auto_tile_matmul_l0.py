@@ -1458,6 +1458,31 @@ class TestAutoTileMatmulL0MNTiling:
             f"mismatches={(out != expected).sum().item()}, max_abs={(out - expected).abs().max().item()}"
         )
 
+    @pytest.mark.parametrize("bias_n", [32, 128])
+    def test_matmul_bias_accepts_different_backing_width(self, bias_n, tmp_path):
+        """The bias only needs to cover active N; no output-grid reload may widen it."""
+        _backend.reset_for_testing()
+        _backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[16, 64], pl.FP16],
+                b: pl.Tensor[[64, 64], pl.FP16],
+                bias: pl.Tensor[[1, bias_n], pl.FP32],
+                out: pl.Out[pl.Tensor[[16, 24], pl.FP32]],
+            ) -> pl.Tensor[[16, 24], pl.FP32]:
+                at = pl.load(a, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+                bt = pl.load(b, [0, 0], [64, 64], valid_shape=[64, 24], target_memory=pl.Mem.Mat)
+                bias_tile = pl.load(bias, [0, 0], [1, bias_n], valid_shape=[1, 24], target_memory=pl.Mem.Mat)
+                return pl.store(pl.matmul_bias(at, bt, bias_tile), [0, 0], out)
+
+        after = passes.auto_tile_matmul_l0()(Before)
+        _assert_ssa_valid(after, "test_matmul_bias_accepts_different_backing_width")
+        _storage_native(Before, passes.MemoryPlanner.PYPTO, BackendType.Ascend950, tmp_path)
+
     def test_matmul_bias_n_tiling_with_partial_valid_load_is_deferred(self):
         """A narrowed bias snapshot cannot be widened by reconstructed N-window loads."""
         _backend.reset_for_testing()

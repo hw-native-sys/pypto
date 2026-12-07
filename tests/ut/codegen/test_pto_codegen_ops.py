@@ -8413,6 +8413,76 @@ class TestA5GemvCodegen:
         if find_ptoas_binary() is not None:
             assert "TGEMV(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
+    @pytest.mark.parametrize("active_k", [64, 128])
+    def test_a5_gemv_preserves_updated_operand_validity(self, tmp_path, active_k):
+        # Both old aliases still have typed K=128. The same live descriptors
+        # were subsequently narrowed, so the instruction must see the update.
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]):
+                left = pl.tile.create([1, 256], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([256, 64], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 1, 128)
+                b = pl.tile.set_validshape(right, 128, 64)
+                pl.tile.set_validshape(a, 1, active_k)
+                pl.tile.set_validshape(b, active_k, 64)
+                pl.store(pl.tile.gemv(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        assert f"v_row=1, v_col={active_k}" in gemv.split("outs(")[0]
+        assert f"v_row={active_k}, v_col=64" in gemv.split("outs(")[0]
+        if find_ptoas_binary() is not None:
+            assert "TGEMV(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+    def test_a5_gemv_uses_live_validity_at_control_flow_join(self):
+        # Different updates reach the same handle through the two branches.
+        # A static re-view would replace one of those runtime extents with the
+        # original K=128. Keep its live descriptor even if PTOAS cannot yet
+        # verify every genuinely dynamic GEMV configuration.
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, take_tail: pl.Scalar[pl.BOOL], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]):
+                left = pl.tile.create([1, 256], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([256, 64], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 1, 128)
+                b = pl.tile.set_validshape(right, 128, 64)
+                if take_tail:
+                    pl.tile.set_validshape(a, 1, 64)
+                    pl.tile.set_validshape(b, 64, 64)
+                pl.store(pl.tile.gemv(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        inputs = gemv.split("outs(")[0]
+        assert "gemv_operand_view" not in inputs
+        assert inputs.count("v_row=?, v_col=?") >= 2
+        assert "pto.get_validshape" in mlir
+        assert "MAD operands require matching valid K" in mlir
+
+    @pytest.mark.parametrize("active_k", [64, 128])
+    def test_cube_instruction_reads_current_descriptor_k(self, tmp_path, active_k):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, k: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
+                left = pl.tile.create([16, 128], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([128, 32], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 16, 64)
+                b = pl.tile.set_validshape(right, k, 32)
+                pl.tile.set_validshape(a, 16, active_k)
+                pl.store(pl.tile.matmul(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        assert "MAD operands require matching valid K" in mlir
+        # The K-equality guard uses the precise reaching update, even when
+        # the argument remains the earlier alias.
+        assert re.search(rf"arith.cmpi eq, .*%c{active_k}_index", mlir)
+        if find_ptoas_binary() is not None:
+            assert "TMATMUL(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_fp8_gemv_is_rejected_on_a2a3(self, form):
         """A2/A3 has no FP8 Cube operand, so the pair must fail before PTOAS."""

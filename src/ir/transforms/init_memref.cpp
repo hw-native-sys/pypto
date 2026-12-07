@@ -672,6 +672,9 @@ class DeclaredAllocCollector : public IRVisitor {
                                      space == MemorySpace::Acc || space == MemorySpace::Bias)) {
       DefaultMemoryAllocatorPolicy policy;
       auto alignment = policy.AlignAddress(1, space);
+      // Collection precedes alias resolution, so an unbound MX-FP8 operand
+      // may alias any eligible allocation. Conservatively align those slots
+      // as well: slot_size is the stride, and every slot must start at 1024 B.
       if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
           (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
         alignment = 1024;
