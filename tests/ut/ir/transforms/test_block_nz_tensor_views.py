@@ -1739,7 +1739,10 @@ def test_fp32_nz_store_channel_split_c0(c0):
     assert _shape_values(store.args[2]) == [1, 64 // c0, 2, 16, c0]
     assert _values(_elements(store.args[1])) == [0, 32 // c0, 0, 0, 0]
     assert _values(_elements(store.args[3])) == [1, 32 // c0, 2, 16, c0]
-    assert store.args[2].type.tensor_view.c0 == c0
+    tensor_type = store.args[2].type
+    assert isinstance(tensor_type, ir.TensorType)
+    assert tensor_type.tensor_view is not None
+    assert tensor_type.tensor_view.c0 == c0
     text = ir.python_print(after)
     assert f"c0={c0}" in text
     ir.assert_structural_equal(pl.parse_program(text), after)

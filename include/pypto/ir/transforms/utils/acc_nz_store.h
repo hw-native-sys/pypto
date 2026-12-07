@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
@@ -109,8 +110,9 @@ inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source
       << "NZ Acc tile.store is unsupported on this backend";
   CHECK_SPAN(source->GetMemorySpace() == MemorySpace::Acc, call->span_)
       << "NZ tile.store requires an Acc source for FIXPIPE writeback";
+  const auto c0 = destination->tensor_view_ ? destination->tensor_view_->c0 : std::nullopt;
   if (destination->dtype_ == DataType::FP32 &&
-      tensor_view_semantics::NzC0Elems(destination->dtype_, destination->tensor_view_->c0) == 8) {
+      tensor_view_semantics::NzC0Elems(destination->dtype_, c0) == 8) {
     CHECK_SPAN(source->dtype_ == DataType::FP32, call->span_)
         << "FP32 NZ C0=8 requires an FP32 Acc source to enable Channel Split; use c0=16";
   }

@@ -537,7 +537,10 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
       if (*want == TensorLayout::NZ) {
         const auto expected_type = AsTensorTypeLike(param->GetType());
         const auto actual_type = AsTensorTypeLike(args[i]->GetType());
-        if (expected_type->tensor_view_->c0.value_or(8) != actual_type->tensor_view_->c0.value_or(8)) {
+        const auto expected_c0 =
+            expected_type->tensor_view_ ? expected_type->tensor_view_->c0.value_or(8) : 8;
+        const auto actual_c0 = actual_type->tensor_view_ ? actual_type->tensor_view_->c0.value_or(8) : 8;
+        if (expected_c0 != actual_c0) {
           RecordError(
               typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH,
               "NZ C0 width mismatch at argument " + std::to_string(i) + " of call to '" + callee->name_ + "'",
