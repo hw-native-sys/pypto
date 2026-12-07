@@ -427,10 +427,10 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 | IR / DSL | Contract |
 | -------- | -------- |
 | `tile.load`, `tile.move` | Load non-strided FP8E8M0 scales with TensorLayout `MX_A_ZZ` or `MX_B_NN` into Mat. `pl.load` defaults to Mat. Raw IR must specify `target_memory=Mat`. Move to `LeftScale` or `RightScale` instead of creating a tile there. The source and layout overrides must match row/row/32 (left) or col/col/32 (right). |
-| `tile.matmul_mx` / `pl.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`. Use distinct FP8E8M0 scales of logical shape `[M, ceil(K/32)]` / `[ceil(K/32), N]` and FP32 Acc `[M,N]`. Logical physical M/K/N must align to 16/64/16 (FP4: 16/64/64), with additional boxed tile alignment. Valid K must preserve the physical scale-group count. PyPTO checks constant extents. PTOAS verifies symbolic geometry. |
-| `tensor.matmul_mx` | Static oriented 2D data, loaded to Mat before Left/Right staging. M/K/N align to 16/64/16 (FP4: 32/64/64); FP8 RHS data and scales are padded to 32-column staging boxes when needed. For FP4, the contiguous axis counts packed bytes: ND shapes `[M,K/2]` / `[K,N/2]`, DN `[M/2,K]` / `[K/2,N]`. Scales and FP32 output retain their logical shapes. The canonical M/K/N of 128/64/64 uses `[128,2]` / `[2,64]` scales in ZZ/NN for both FP8 and FP4. |
+| `tile.matmul_mx` / `pl.matmul_mx` | `Left, LeftScale, Right, RightScale → Acc`. Use distinct FP8E8M0 scales of logical shape `[M, K/32]` / `[K/32, N]` and FP32 Acc `[M,N]`. Physical M/K/N align to 16/64/16, with the current FP4 implementation requiring N aligned to 64 and additional boxed tile alignment. Valid K must be a multiple of 64 and equal physical K under the current scale-binding contract. Valid M/N need not be aligned. PyPTO checks constant extents. |
+| `tensor.matmul_mx` | Static oriented 2D data, loaded to Mat before Left/Right staging. Physical logical M/K/N align to 16/64/16 (FP4 staging: 32/64/64); FP8 RHS data and scales are padded to 32-column staging boxes when needed. For FP4, the contiguous axis counts packed bytes: ND shapes `[M,K/2]` / `[K,N/2]`, DN `[M/2,K]` / `[K/2,N]`. Scales and FP32 output retain their logical shapes. The canonical M/K/N of 128/64/64 uses `[128,2]` / `[2,64]` scales in ZZ/NN for both FP8 and FP4. |
 | `tile.matmul_mx_acc` / `pl.matmul_mx_acc`, `tile.matmul_mx_bias` / `pl.matmul_mx_bias` | Acc prepends an accumulator and updates it in place via `set_output_reuses_input(0)`. Its physical and valid M/N must match the result. Bias appends an FP32 `[1,N]` operand. |
-| `tile.gemv_mx`, `tile.gemv_mx_acc`, `tile.gemv_mx_bias` | A5 MX GEMV. The left operand has one physical and valid row. FP8E4M3FN / FP8E5M2 pairs and packed FP4 pairs are supported. The Mat-to-Left row vector moves in 512-byte blocks. Packed FP4 packs along K and requires full valid K/N. The distinct FP8E8M0 scales have shapes `[1, ceil(valid_K/32)]` and `[ceil(valid_K/32), physical_N]`. Load a row-major GM left scale with `MX_A_ND`. The FP32 result uses a 16-row Acc buffer with one valid row. Acc shares input storage and Bias takes FP32 `[1,N]`. |
+| `tile.gemv_mx`, `tile.gemv_mx_acc`, `tile.gemv_mx_bias` | A5 MX GEMV. The left operand has one physical and valid row. FP8E4M3FN / FP8E5M2 pairs and packed FP4 pairs are supported. The Mat-to-Left row vector moves in 512-byte blocks. Packed FP4 packs along K and requires full valid K/N. The distinct FP8E8M0 scales have shapes `[1, valid_K/32]` and `[valid_K/32, physical_N]`. Load a row-major GM left scale with `MX_A_ND`. The FP32 result uses a 16-row Acc buffer with one valid row. Acc shares input storage and Bias takes FP32 `[1,N]`. |
 | `tile.bind_scale_addr` | Creates an empty scale handle at the address derived from an MX payload. |
 | `tile.extract_into` | Writes a Mat window into a bound MX scale or dense, full-valid L0 data destination and returns its SSA alias. |
 | `tile.tget_scale_addr` | Internal DPS binding that updates `dst_scale` in place (`LeftScale↔Left`, `RightScale↔Right`). `InsertMxScaleAddr` inserts it after `InferTileMemorySpace`. |
@@ -448,6 +448,17 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
   The UINT8 exponent tile has valid shape `[valid_rows, valid_cols/32]` and 32-byte row alignment.
   Both FP32 workspaces hold a compact prefix, using either a grouped descriptor with
   full, aligned rows or a single aligned row. Omitting the flag preserves the flat exponent shape `[1, valid_rows*valid_cols/32]`.
+
+#### MX / Ascend950: Ascend C requirements
+
+The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html) defines the hardware contract in logical element counts, not packed FP4 carrier bytes.
+
+- Instruction M/N are valid extents; only their storage dimensions are rounded up to multiples of 16. The instruction K must be aligned to 64. For a K tail, zero-pad A and B, use the padded K as the valid K, and provide scales for all K/32 groups.
+- The instruction fields accept 0 through 4095; zero is a hardware NOP. PyPTO requires nonempty valid extents (1–4095, with K a multiple of 64). Symbolic valid extents must obey the same contract.
+- L0A/L0B data fractals are 16×32 / 32×16 for FP8, and 16×64 / 64×16 for FP4. FP32 Acc uses 16×16, and E8M0 scales use 16×2 / 2×16. FP4's stricter PyPTO staging constraints are not hardware M/N alignment requirements.
+- A/B addresses require 1024-byte alignment for FP8 or 512 for FP4; Acc requires 1024 and Bias 64. Each scale address is the paired data byte address divided by 16. L0A/L0B each have 64 KiB, their scale buffers each 4 KiB, L0C 256 KiB, and Bias 4 KiB. These storage requirements apply to allocation and placement, not shape deduction.
+
+For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
 
 #### MX / Ascend950: pto-isa constraints
 

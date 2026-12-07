@@ -1863,6 +1863,41 @@ class Program:
             assert f"Tile<TileType::Right, {_ISA_FP8_SPELLING[rhs_dtype]}" in cpp
             assert cpp.count("TMATMUL_MX(") == 1
 
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize("rhs_dtype", [pl.FP8E4M3FN, pl.FP8E5M2])
+    def test_tensor_matmul_mx_boxes_cast_rhs(self, n, rhs_dtype, tmp_path):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                b: pl.Tensor[[64, n], pl.FP16],
+                b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+            ) -> pl.Tensor[[16, n], pl.FP32]:
+                return pl.matmul_mx(a, a_s, pl.cast(b, rhs_dtype), b_s)
+
+        physical_n = (n + 31) // 32 * 32
+        optimized = _run_default_pipeline(Program)
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype={_PTO_FP8_SPELLING[rhs_dtype]}, rows=64, cols={physical_n}" in matmul
+        assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}" in matmul
+        _assemble_mx(mlir, tmp_path)
+
 
 class TestMxANDScaleCodegen:
     @pytest.mark.parametrize("row_offset", [0, 5])

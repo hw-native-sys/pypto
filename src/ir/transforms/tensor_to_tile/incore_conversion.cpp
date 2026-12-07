@@ -1114,6 +1114,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto [bridged_args, bridge_stmts] =
         BridgeInputSpaces(call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0));
 
+    PadFp8CastForCubeConsumer(op->var_, call, bridged_args, bridge_stmts);
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
     auto conv_result = ConvertWithCoefficientLayout(*entry, op->var_, call, bridged_args);
 
@@ -1357,6 +1358,32 @@ class TensorToTileMutator : public TypePropagatingMutator {
     for (const auto& iter : op->iter_args_) var_remap_.erase(iter.get());
     yield_tile_targets_ = std::move(saved_targets);
     return SeqStmts::Flatten(std::move(stmts), op->span_);
+  }
+
+  void PadFp8CastForCubeConsumer(const VarPtr& result, const CallPtr& call, std::vector<ExprPtr>& args,
+                                 std::vector<StmtPtr>& stmts) {
+    if (!IsOp(call, "tensor.cast") || args.empty()) return;
+    const auto tensor = AsTensorTypeLike(result->GetType());
+    const auto req = consumer_collector_.GetConsumerReq(result.get());
+    const auto src = As<TileType>(args[0]->GetType());
+    if (!tensor || !IsMxFp8DataType(tensor->dtype_) || !req || req->space != MemorySpace::Mat ||
+        req->cube_m_align != 32 || req->cube_m_axis != 1 || !src || src->dtype_.GetBit() < 16 ||
+        src->shape_.size() != 2) {
+      return;
+    }
+    const auto boxed = BoxCubeMAxis(src->shape_, req->cube_m_align, req->cube_m_axis, call->span_);
+    if (AreExprVectorsEqual(boxed, src->shape_)) return;
+
+    // Box before narrowing the dtype so the FP8 Vec result has a legal pitch.
+    const auto valid = GetValidShape(src);
+    auto expand = op_registry_.Create("tile.fillpad_expand", {args[0], MakeShapeTuple(boxed, call->span_)},
+                                      {}, call->span_);
+    auto padded = std::make_shared<Var>("cube_cast_padded", expand->GetType(), call->span_);
+    stmts.push_back(std::make_shared<AssignStmt>(padded, expand, call->span_));
+    auto narrow = op_registry_.Create("tile.set_validshape", {padded, valid[0], valid[1]}, {}, call->span_);
+    auto active = std::make_shared<Var>("cube_cast_active", narrow->GetType(), call->span_);
+    stmts.push_back(std::make_shared<AssignStmt>(active, narrow, call->span_));
+    args[0] = std::move(active);
   }
 
   ExprPtr LoadTensorOperand(const ExprPtr& source, const Span& span, std::vector<StmtPtr>& stmts) {

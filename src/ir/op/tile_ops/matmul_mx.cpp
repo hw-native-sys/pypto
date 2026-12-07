@@ -76,7 +76,7 @@ static void CheckMxScaleTile(const TileTypePtr& scale_type, const ExprPtr& phys_
   CheckDimMatch(valid_cols, scale_valid[1], op_name, scale_name, "valid", "cols");
 }
 
-/// MX scale groups along K: ceil(K / 32). Valid K need not be a multiple of 32.
+/// Scale groups along K for MX operands and scale-address binding.
 static ExprPtr MxScaleKCeil(const ExprPtr& k_dim) {
   auto k_const = As<ConstInt>(k_dim);
   if (!k_const) return nullptr;
@@ -151,17 +151,6 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
            ProveValidExtentEqual(k_valid_rhs, k_phys_rhs) == ProofResult::kTrue &&
            ProveValidExtentEqual(n_valid, n_phys) == ProofResult::kTrue))
         << "The operator " << op_name << " requires full valid K and N for packed FP4";
-    // A5 PTO-ISA's TGEMV_MX_IMPL takes K and N from the operand valid columns,
-    // checks MMAD_MAX_SUPPORT_LENGTH (4095), and passes them to mad_mx.
-    // These are active logical element counts, including the two values per
-    // packed FP4 carrier expanded by GetMatmulLogicalShape. The padded physical
-    // extents describe storage pitch and can be larger than the active region.
-    constexpr int64_t kMaxValidExtent = 4095;
-    for (const auto& dim : {k_valid_lhs, k_valid_rhs, n_valid}) {
-      const auto extent = As<ConstInt>(dim);
-      CHECK(!extent || (extent->value_ > 0 && extent->value_ <= kMaxValidExtent))
-          << "The operator " << op_name << " requires valid K and N between 1 and " << kMaxValidExtent;
-    }
     // The standard one-row Mat-to-Left path loads a complete 512-byte block.
     const int64_t k_align = lhs_type->dtype_.IsPackedFp4() ? 1024 : 512;
     CHECK(!k_phys_lhs_c || (k_phys_lhs_c->value_ > 0 && k_phys_lhs_c->value_ % k_align == 0))
@@ -209,20 +198,27 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
         << " requires matching valid K, but got lhs valid K=" << k_valid_lhs_c->value_
         << " and rhs valid K=" << k_valid_rhs_c->value_;
   }
-  if (k_valid_lhs_c) {
-    CHECK(k_valid_lhs_c->value_ > 0) << "The operator " << op_name
-                                     << " requires positive valid K, but got lhs valid K="
-                                     << k_valid_lhs_c->value_;
-  }
-  if (k_valid_rhs_c) {
-    CHECK(k_valid_rhs_c->value_ > 0) << "The operator " << op_name
-                                     << " requires positive valid K, but got rhs valid K="
-                                     << k_valid_rhs_c->value_;
+  // Ascend C asc_mmad_mx requires k (the instruction's valid K) aligned to 64.
+  constexpr int64_t kMaxValidExtent = 4095;
+  auto check_valid_k = [&](const ExprPtr& dim, const char* side) {
+    const auto extent = GetConstantDimension(dim);
+    if (!extent) return;
+    CHECK(*extent > 0) << "The operator " << op_name << " requires positive valid K, but got " << side
+                       << " valid K=" << *extent;
+    CHECK(*extent <= kMaxValidExtent && *extent % 64 == 0)
+        << "The operator " << op_name << " requires valid K divisible by 64 and at most " << kMaxValidExtent
+        << ", but got " << side << " valid K=" << *extent;
+  };
+  check_valid_k(k_valid_lhs, "lhs");
+  check_valid_k(k_valid_rhs, "rhs");
+  for (const auto& dim : {m_valid, n_valid}) {
+    const auto extent = GetConstantDimension(dim);
+    CHECK(!extent || (*extent > 0 && *extent <= kMaxValidExtent))
+        << "The operator " << op_name << " requires valid M and N between 1 and " << kMaxValidExtent;
   }
   // PTOAS v0.48: matmul_mx derives the scale physical group count from physical K
   // (ceil(K/32)), while tget_scale_addr derives it from valid K (ceil(validK/32)).
-  // They must agree, otherwise no scale tile satisfies both verifiers — valid K
-  // must round up to the same scale-group count as physical K.
+  // They must agree; aligned valid K therefore equals physical K.
   auto check_scale_group_agreement = [&](const ConstIntPtr& phys_c, const ConstIntPtr& valid_c,
                                          const char* side) {
     if (!phys_c || !valid_c) return;

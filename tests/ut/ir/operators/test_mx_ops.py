@@ -246,7 +246,8 @@ class TestTensorMatmulMx:
             ),
             rhs.span,
         )
-        assert isinstance(ir.op.tensor.matmul_mx(lhs, lhs_scale, rhs_matching, rhs_scale).type, ir.TensorType)
+        with pytest.raises(ValueError, match="valid K divisible by 64"):
+            ir.op.tensor.matmul_mx(lhs, lhs_scale, rhs_matching, rhs_scale)
 
         rhs_mismatched = ir.Var(
             "rhs",
@@ -383,6 +384,34 @@ class TestTensorMatmulMx:
     def test_rejects_unaligned_fp8_n(self):
         with pytest.raises(ValueError, match="N divisible by 16"):
             ir.op.tensor.matmul_mx(*self._mx_tensors(n=8))
+
+    @pytest.mark.parametrize(
+        "valid_k,message",
+        [
+            (0, "requires positive logical valid K"),
+            (64, "same scale-group count as physical K"),
+            (96, "valid K divisible by 64"),
+        ],
+    )
+    def test_fp8_valid_k_requires_aligned_physical_extent(self, valid_k, message):
+        lhs, lhs_scale, rhs, rhs_scale = self._mx_tensors(k=128)
+        lhs = self._with_valid_shape(lhs, pl.ND, [16, valid_k])
+        rhs = self._with_valid_shape(rhs, pl.ND, [valid_k, 32])
+        with pytest.raises(ValueError, match=message):
+            ir.op.tensor.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
+
+    @pytest.mark.parametrize(
+        "shape,message",
+        [
+            ((4096, 64, 32), "valid M and N between 1 and 4095"),
+            ((16, 64, 4096), "valid M and N between 1 and 4095"),
+            ((16, 4096, 32), "valid K divisible by 64 and at most 4095"),
+        ],
+    )
+    def test_fp8_valid_extents_instruction_range(self, shape, message):
+        m, k, n = shape
+        with pytest.raises(ValueError, match=message):
+            ir.op.tensor.matmul_mx(*self._mx_tensors(m=m, k=k, n=n))
 
     @pytest.mark.parametrize(
         ("lhs_dtype", "rhs_dtype"),
@@ -604,19 +633,16 @@ class TestMatmulMxTypes:
 
     def test_valid_shape_contract(self):
         span = ir.Span.unknown()
-        # valid K not multiple of 32 is OK when scale-group count matches physical K
-        call = ir.op.tile.matmul_mx(*self._mx_operands(span, valid=(16, 48, 32)), span)
-        call_type = call.type
-        assert isinstance(call_type, ir.TileType)
-        assert call_type.dtype == DataType.FP32
+        with pytest.raises(ValueError, match="valid K divisible by 64"):
+            ir.op.tile.matmul_mx(*self._mx_operands(span, valid=(16, 48, 32)), span)
 
         # propagate contracted M/N valid into Acc output
-        call = ir.op.tile.matmul_mx(*self._mx_operands(span, valid=(8, 64, 16)), span)
+        call = ir.op.tile.matmul_mx(*self._mx_operands(span, valid=(7, 64, 17)), span)
         call_type = call.type
         assert isinstance(call_type, ir.TileType)
         valid_rows, valid_cols = call_type.get_effective_tile_view().valid_shape
-        assert isinstance(valid_rows, ir.ConstInt) and valid_rows.value == 8
-        assert isinstance(valid_cols, ir.ConstInt) and valid_cols.value == 16
+        assert isinstance(valid_rows, ir.ConstInt) and valid_rows.value == 7
+        assert isinstance(valid_cols, ir.ConstInt) and valid_cols.value == 17
 
         with pytest.raises(ValueError, match="matching valid K"):
             lhs = _tile("lhs", [16, 64], DataType.FP8E4M3FN, valid_shape=[16, 48])
@@ -632,9 +658,9 @@ class TestMatmulMxTypes:
             )
 
         with pytest.raises(ValueError, match="valid cols"):
-            lhs = _tile("lhs", [16, 64], DataType.FP8E4M3FN, valid_shape=[16, 48])
+            lhs = _tile("lhs", [16, 64], DataType.FP8E4M3FN, valid_shape=[16, 64])
             lhs_scale = _tile("ls", [16, 2], DataType.FP8E8M0, valid_shape=[16, 1])
-            rhs = _tile("rhs", [64, 32], DataType.FP8E4M3FN, valid_shape=[48, 32])
+            rhs = _tile("rhs", [64, 32], DataType.FP8E4M3FN, valid_shape=[64, 32])
             rhs_scale = _tile("rs", [2, 32], DataType.FP8E8M0, valid_shape=[2, 32])
             ir.op.tile.matmul_mx(lhs, lhs_scale, rhs, rhs_scale, span)
 
@@ -643,12 +669,27 @@ class TestMatmulMxTypes:
 
         # ceil(validK/32) must equal ceil(physicalK/32) (PTOAS matmul_mx vs tget)
         with pytest.raises(ValueError, match="scale-group count"):
-            ir.op.tile.matmul_mx(*self._mx_operands(span, valid=(16, 31, 32)), span)
+            ir.op.tile.matmul_mx(*self._mx_operands(span, k=128, valid=(16, 64, 32)), span)
 
         # acc valid_shape must match MX output valid M/N
         acc = _tile("acc", [16, 32], DataType.FP32, valid_shape=[16, 32])
         with pytest.raises(ValueError, match="acc valid rows"):
             ir.op.tile.matmul_mx_acc(acc, *self._mx_operands(span, valid=(8, 64, 16)), span)
+
+    @pytest.mark.parametrize(
+        "shape,valid,message",
+        [
+            ((16, 64, 32), (0, 64, 32), "valid M and N between 1 and 4095"),
+            ((16, 64, 32), (16, 64, 0), "valid M and N between 1 and 4095"),
+            ((4096, 64, 32), (4096, 64, 32), "valid M and N between 1 and 4095"),
+            ((16, 64, 4096), (16, 64, 4096), "valid M and N between 1 and 4095"),
+            ((16, 4096, 32), (16, 4096, 32), "valid K divisible by 64 and at most 4095"),
+        ],
+    )
+    def test_valid_extents_instruction_range(self, shape, valid, message):
+        m, k, n = shape
+        with pytest.raises(ValueError, match=message):
+            ir.op.tile.matmul_mx(*self._mx_operands(ir.Span.unknown(), m=m, k=k, n=n, valid=valid))
 
     def test_narrowed_rows_stamp_compact_and_full_rows_do_not(self):
         """Issue #2470: MX shares the L0C stride contract of the plain matmuls.
@@ -798,6 +839,15 @@ def test_gemv_mx_uses_valid_k_for_scale_geometry():
     extra_groups = _tile("extra_groups", [1, 8], pl.FP8E8M0)
     with pytest.raises(ValueError, match="requires lhs_scale physical cols=4"):
         ir.op.tile.gemv_mx(lhs, extra_groups, rhs, rhs_scale)
+
+
+def test_gemv_mx_requires_aligned_valid_k():
+    lhs = _tile("lhs", [1, 512], pl.FP8E4M3FN, valid_shape=[1, 96], memory=pl.Mem.Left)
+    lhs_scale = _tile("lhs_scale", [1, 3], pl.FP8E8M0, memory=pl.Mem.LeftScale)
+    rhs = _tile("rhs", [128, 32], pl.FP8E5M2, valid_shape=[96, 32], memory=pl.Mem.Right)
+    rhs_scale = _tile("rhs_scale", [3, 32], pl.FP8E8M0, memory=pl.Mem.RightScale)
+    with pytest.raises(ValueError, match="valid K divisible by 64"):
+        ir.op.tile.gemv_mx(lhs, lhs_scale, rhs, rhs_scale)
 
 
 def test_gemv_mx_rejects_matrix_lhs():
