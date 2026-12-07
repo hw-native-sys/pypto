@@ -228,7 +228,7 @@ kernel。让当前 PyPTO 前端的路径位于 Python 搜索路径首位，将�
 
 ```python
 import pypto.language as pl
-from pypto.pypto_core import passes
+from pypto import passes
 from my_pro_kernels import pro_double
 
 @pl.jit
@@ -237,7 +237,8 @@ def program(x: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-    program(x, out, config=a5_config)
+    compiled = program.compile(x, out, config=a5_config)
+compiled(x, out, config=a5_config)
 ```
 
 首版支持单个逻辑 block、静态正整数 shape 的连续 ND tensor 和运行时标量。

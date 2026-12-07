@@ -42,7 +42,7 @@ _ABI = "pypto_pro.device_callable"
 
 
 def _native_abi(request: KernelRequest) -> NativeABI:
-    fields = []
+    fields: list[ABIParameter] = []
     for index, parameter in enumerate(request.parameters):
         if isinstance(parameter.type, TensorSpec):
             fields.append(ABIParameter(index, ABIValue.VIEW_POINTER, 8, 8))
@@ -61,8 +61,8 @@ def prepare_task(request: KernelRequest, export: Any) -> ExternalTask:
     cores = topologies.get(export.cores)
     if cores is None:
         raise ContractError("unsupported PyPTO Pro core topology")
-    effects = []
-    writebacks = []
+    effects: list[TensorEffect] = []
+    writebacks: list[WritebackBinding] = []
     for i, (parameter, native) in enumerate(zip(request.parameters, export.parameters, strict=True)):
         spec = parameter.type
         if parameter.name != native.name or spec.dtype.to_c_type_string() != native.dtype:
@@ -141,7 +141,7 @@ def lower(prepared: PreparedKernel, target: RuntimeTarget) -> ExternalTask:
         '"Pro entry signature mismatch");',
         "__aicore__ inline void pro_invoke(__gm__ int64_t* args) {",
     ]
-    arguments = []
+    arguments: list[str] = []
     for i, param in enumerate(prepared.contract.parameters):
         ctype = param.type.dtype.to_c_type_string()
         if i in tensors:

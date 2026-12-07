@@ -257,7 +257,7 @@ installation). Both import orders use one Python process.
 
 ```python
 import pypto.language as pl
-from pypto.pypto_core import passes
+from pypto import passes
 from my_pro_kernels import pro_double
 
 @pl.jit
@@ -266,7 +266,8 @@ def program(x: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-    program(x, out, config=a5_config)
+    compiled = program.compile(x, out, config=a5_config)
+compiled(x, out, config=a5_config)
 ```
 
 The first interface supports a single logical A5 block, packed ND tensors of
