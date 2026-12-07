@@ -3399,6 +3399,69 @@ class TestTileAssembleCodegen:
             codegen.PTOCodegen().generate(self._nz_vec_mat_program(function_type="AIC"))
 
     @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dtype", ["FP32", "BF16"])
+    @pytest.mark.parametrize(
+        "valid_shape,col_offset", [((0, 128), 0), ((16, 0), 0), ((0, 0), 0), ((0, 1), 1)]
+    )
+    def test_a5_nz_vec_mat_assemble_skips_empty_window(self, tmp_path, dtype, valid_shape, col_offset):
+        """An empty source preserves the Mat tile even at an unaligned offset."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(((16, col_offset),), valid_shape, dtype=dtype, source_cols=128)
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert all(op not in mlir for op in ("pto.tinsert", "pto.tmov", "pto.subview")), mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert "TINSERT(" not in cpp
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    @pytest.mark.parametrize(
+        "before_insert,loop_update",
+        [
+            ("        if width > 0:\n            pl.tile.set_validshape(source, 16, 128)\n", ""),
+            ("", "        pl.tile.set_validshape(source, 16, 128)\n"),
+        ],
+        ids=["branch", "loop_backedge"],
+    )
+    def test_a5_nz_vec_mat_assemble_checks_live_empty_window(
+        self, tmp_path, planner, before_insert, loop_update
+    ):
+        """An alias can reopen the window in a branch or on the next iteration."""
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            valid_shape=(16, 0),
+            dtype="FP32",
+            before_insert=before_insert,
+            loop_update=loop_update,
+        )
+        with passes.PassContext([], memory_planner=planner):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
+        update = re.search(r"pto.set_validshape (%\w+),", mlir)
+        assert update and f"pto.get_validshape {update[1]} :" in mlir
+        assert re.search(rf"scf\.if %\w+ \{{\s*pto\.tinsert ins\({update[1]},", mlir), mlir
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "GetValidRow()" in cpp and "GetValidCol()" in cpp and "TINSERT(" in cpp
+
+    def test_a5_nz_empty_source_ignores_unrelated_descriptor_update(self):
+        backend.set_backend_type(BackendType.Ascend950)
+        program = self._nz_vec_mat_program(
+            ((16, 1),),
+            (16, 0),
+            dtype="FP32",
+            source_cols=128,
+            before_insert="        other = pl.tile.create([16, 128], dtype=pl.FP32)\n"
+            "        pl.tile.set_validshape(other, 16, 64)\n",
+        )
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        mlir = codegen.PTOCodegen().generate(optimized)
+        assert "pto.set_validshape" in mlir and "pto.tinsert" not in mlir
+
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize(
         ("offsets", "valid_shape", "source_cols"),
         [

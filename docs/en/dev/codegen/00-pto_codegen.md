@@ -321,7 +321,10 @@ non-compact layout. A fully valid Vec source with zero origin can use
 `[16, 512]` FP32 source with this layout occupies 34,816 bytes. Inserting it at
 `[16, 0]` in a `[32, 512]` Mat tile writes rows 16–31 and preserves rows 0–15.
 
-The result must reuse the Mat target. The source valid column count and the
+The result must reuse the Mat target. A zero valid row or column count leaves
+the target unchanged. Codegen skips a statically empty window and checks the
+live descriptor when its emptiness depends on a runtime extent or an alias update.
+For a transfer, the source valid column count and the
 column offset must each be a compile-time multiple of one 32-byte block
 (8 FP32 or 16 BF16 elements). Both offsets must fit in 16 bits and a transfer
 can cover at most 4095 column blocks. The same width limits apply to every

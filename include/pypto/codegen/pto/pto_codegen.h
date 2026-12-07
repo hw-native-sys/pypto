@@ -565,6 +565,10 @@ class PTOCodegen : public CodegenBase {
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);
   bool IsMutableTileName(const std::string& ssa_name) const;
+  /// Whether a window is empty on every path. A descriptor update through an
+  /// alias can make the IR type inconclusive, including across loop backedges.
+  std::optional<bool> GetStaticTileWindowEmptiness(const std::string& descriptor, DataType dtype,
+                                                   const std::vector<ir::ExprPtr>& valid_shape) const;
   /// NZ Vec inserts only require a column block. Scaled Acc inserts also write
   /// the physical rows and must stay inside the verified insertion/scale window.
   struct NZInsertShape {
@@ -1285,6 +1289,11 @@ class PTOCodegen : public CodegenBase {
     std::map<std::string, std::string> tile_view_names;
     /// Handles whose runtime valid extents can be updated by pto.set_validshape.
     std::set<std::string> mutable_tile_names;
+    /// Seen mutations use emitted descriptor identity, including through aliases.
+    std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
+    /// A later textual update can reach an insertion through a loop backedge.
+    std::map<uint8_t, std::optional<bool>> loop_update_emptiness;
+    bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
     struct NZInsertAlignment {
@@ -1467,6 +1476,9 @@ class PTOCodegen : public CodegenBase {
       truncating_floor_div_mod.clear();
       tile_view_names.clear();
       mutable_tile_names.clear();
+      descriptor_update_emptiness.clear();
+      loop_update_emptiness.clear();
+      inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;

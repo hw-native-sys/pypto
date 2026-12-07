@@ -330,10 +330,10 @@ std::vector<std::string> GetSizeCodes(const std::vector<ir::ExprPtr>& exprs, cod
 bool BeginNonEmptyRegion(const std::vector<ir::ExprPtr>& extents, codegen::PTOCodegen& codegen,
                          const std::vector<std::string>& index_values) {
   std::string condition;
-  for (size_t i = 0; i < extents.size(); ++i) {
-    const auto& extent = extents[i];
-    if (As<ir::ConstInt>(extent)) continue;
-    const auto value = index_values.empty() ? GetSizeCodes({extent}, codegen).front() : index_values[i];
+  const size_t rank = extents.empty() ? index_values.size() : extents.size();
+  for (size_t i = 0; i < rank; ++i) {
+    if (!extents.empty() && As<ir::ConstInt>(extents[i])) continue;
+    const auto value = index_values.empty() ? GetSizeCodes({extents[i]}, codegen).front() : index_values[i];
     const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
     const auto positive = codegen.NewTemp();
     codegen.Emit(positive + " = arith.cmpi sgt, " + value + ", " + zero + " : index");

@@ -860,6 +860,22 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
   return CollectTensorShapeDynVarsImpl(func);
 }
 
+static std::optional<bool> StaticWindowEmptiness(const std::vector<ir::ExprPtr>& extents) {
+  if (ir::tile_view_semantics::HasZeroValidExtent(extents)) return true;
+  for (const auto& extent : extents) {
+    if (!As<ir::ConstInt>(extent)) return std::nullopt;
+  }
+  return false;
+}
+
+template <typename Key>
+static void RecordWindowEmptiness(std::map<Key, std::optional<bool>>& updates, const Key& key,
+                                  const std::vector<ir::ExprPtr>& shape) {
+  const auto empty = StaticWindowEmptiness(shape);
+  auto [it, inserted] = updates.emplace(key, empty);
+  if (!inserted && it->second != empty) it->second = std::nullopt;
+}
+
 // Visitor to collect all MemRef objects from TileType variables. Also
 // piggy-backs synthetic-parameter detection (prefetch.make_context and the
 // SPMD identity ops) on the same body walk so callers do not need a separate
@@ -867,6 +883,8 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
 class MemRefCollectorVisitor : public ir::IRVisitor {
  public:
   MemRefCollectorVisitor() = default;
+
+  std::map<uint8_t, std::optional<bool>> valid_shape_update_emptiness;
 
   [[nodiscard]] const std::vector<MemRefPtr>& GetMemRefs() const { return memrefs_; }
   [[nodiscard]] const std::map<const ir::Var*, std::shared_ptr<const TileType>>& GetMemRefTileTypes() const {
@@ -889,6 +907,12 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
 
   void VisitExpr_(const ir::CallPtr& op) override {
     if (op->op_) {
+      if (ir::IsOp(op, "tile.set_validshape") && op->args_.size() == 3) {
+        if (const auto tile = As<TileType>(op->args_[0]->GetType())) {
+          RecordWindowEmptiness(valid_shape_update_emptiness, tile->dtype_.Code(),
+                                {op->args_[1], op->args_[2]});
+        }
+      }
       if (ir::IsOp(op, "system.set_ffts") && op->args_.size() == 1) {
         if (auto workspace = As<ir::Var>(op->args_[0])) {
           ffts_workspace_vars_.insert(workspace.get());
@@ -1687,6 +1711,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     collector.VisitStmt(func->body_);
   }
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
+  fs_.loop_update_emptiness = std::move(collector.valid_shape_update_emptiness);
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
@@ -2944,6 +2969,7 @@ void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                             const ir::ExprPtr& cols) {
+  RecordWindowEmptiness(fs_.descriptor_update_emptiness, ssa_name, {rows, cols});
   RecordTileShapeDefinition(ssa_name, {rows, cols});
 }
 
@@ -3015,6 +3041,20 @@ void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
 
 bool PTOCodegen::IsMutableTileName(const std::string& ssa_name) const {
   return fs_.mutable_tile_names.count(ssa_name) > 0;
+}
+
+std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
+    const std::string& descriptor, DataType dtype, const std::vector<ir::ExprPtr>& valid_shape) const {
+  const auto empty = StaticWindowEmptiness(valid_shape);
+  const auto may_change = [&](const auto& updates, const auto& key) {
+    const auto update = updates.find(key);
+    return update != updates.end() && update->second != empty;
+  };
+  if (may_change(fs_.descriptor_update_emptiness, descriptor) ||
+      (fs_.inside_repeating_shape_loop && may_change(fs_.loop_update_emptiness, dtype.Code()))) {
+    return std::nullopt;
+  }
+  return empty;
 }
 
 void PTOCodegen::RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe) {
@@ -3306,7 +3346,10 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     const size_t first_insert = fs_.scaled_insert_shapes.size();
     fs_.shape_nodes.push_back({{}, {}, {entry}});
     fs_.shape_position = header;
+    const bool outer_repeating = fs_.inside_repeating_shape_loop;
+    fs_.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
     ir::IRVisitor::VisitStmt(stmt);
+    fs_.inside_repeating_shape_loop = outer_repeating;
     if (trip_count == 0) {
       fs_.shape_position = entry;
       while (fs_.scaled_move_shapes.size() > first_move) fs_.scaled_move_shapes.pop_back();

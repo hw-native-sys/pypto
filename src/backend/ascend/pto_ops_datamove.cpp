@@ -196,13 +196,19 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
       << "Internal error: tile.assemble carries a FIXPIPE epilogue (pre_quant / pre_relu) but does not "
          "lower to pto.tinsert; the epilogue would be dropped";
 
+  bool guard_nz_insert = false;
   if (a5_nz_mat_insert) {
     const auto diagnostic = "tile.assemble: A5 " + DataTypeToString(source_tile_type->dtype_) +
                             " NZ Vec->Mat insertion requires ";
-    CHECK_SPAN(codegen.IsAIVFunction(), op->span_) << diagnostic << "an explicit FunctionType.AIV function";
     // MTE3 inserts into the parent Mat handle at an offset. Keeping that handle
     // preserves the destination rows and columns outside the insertion window.
     CHECK_SPAN(target == dst, op->span_) << diagnostic << "the result to reuse the Mat target in-place";
+    // An empty window leaves the reused Mat tile intact and needs no MTE3 transfer.
+    const auto empty =
+        codegen.GetStaticTileWindowEmptiness(src, source_tile_type->dtype_, source_view.valid_shape);
+    if (empty == true) return "";
+    guard_nz_insert = !empty.has_value();
+    CHECK_SPAN(codegen.IsAIVFunction(), op->span_) << diagnostic << "an explicit FunctionType.AIV function";
     CHECK_SPAN(source_tile_type->shape_.size() == 2 && source_view.valid_shape.size() == 2 &&
                    target_tile_type->shape_.size() == 2,
                op->span_)
@@ -436,7 +442,16 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
     if (!dst_type.empty()) tins << " : " << dst_type;
     tins << ")";
     if (pre_relu) tins << " {reluPreMode = #pto<relu_pre_mode normal_relu>}";
+    if (guard_nz_insert) {
+      // TINSERT consumes the live descriptor, which set_validshape can mutate
+      // through an older alias after its IR type was established.
+      const auto rows = codegen.NewTemp();
+      const auto cols = codegen.NewTemp();
+      codegen.Emit(rows + ", " + cols + " = pto.get_validshape " + src + " : " + src_type);
+      pto_ops_detail::BeginNonEmptyRegion({}, codegen, {rows, cols});
+    }
     codegen.Emit(tins.str());
+    pto_ops_detail::EndNonEmptyRegion(guard_nz_insert, codegen);
     return "";
   }
 
