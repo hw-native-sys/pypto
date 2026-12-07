@@ -1,4 +1,5 @@
 ---
+template: pypto-home.html
 hide:
   - navigation
   - toc
