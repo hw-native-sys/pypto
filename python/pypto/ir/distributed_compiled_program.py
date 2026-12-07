@@ -20,7 +20,7 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard
 
@@ -140,6 +140,12 @@ class DistributedConfig:
             )
 
 
+def _copy_distributed_config(value: object) -> DistributedConfig:
+    if not isinstance(value, DistributedConfig):
+        raise TypeError(f"distributed_config must be a DistributedConfig, got {type(value).__name__}")
+    return replace(value, device_ids=list(value.device_ids))
+
+
 def _distributed_config_from_dict(meta: dict[str, Any], meta_path: Path) -> DistributedConfig:
     """Rebuild the :class:`DistributedConfig` a sidecar recorded.
 
@@ -255,7 +261,10 @@ class DistributedCompiledProgram:
             if execution_mode is None
             else _platform_string(*_resolve_target(backend_type, execution_mode, platform))
         )
-        self._distributed_config = distributed_config or DistributedConfig()
+        # Fresh compiles can receive the caller's mutable device list. The
+        # reload path already owns its configuration.
+        dc = distributed_config if distributed_config is not None else DistributedConfig()
+        self._distributed_config = replace(dc, device_ids=list(dc.device_ids)) if program is not None else dc
         self._param_infos = _param_infos
         self._output_indices = _output_indices
         self._return_types = _return_types
@@ -367,6 +376,7 @@ class DistributedCompiledProgram:
                 predates this feature or is not a distributed build).
             ValueError: ``distributed_meta.json`` is unreadable, malformed, or
                 records a ``schema`` version incompatible with this pypto build.
+            TypeError: ``distributed_config`` is not a ``DistributedConfig`` instance.
         """
         if platform is not None:
             _warn_deprecated_platform("DistributedCompiledProgram.from_dir")
@@ -412,7 +422,8 @@ class DistributedCompiledProgram:
         # ``return_types`` contents are never inspected at runtime — only the
         # count matters (has_return = len(...) > 0), so placeholders suffice.
         return_types: list[Any] = [None] * meta["num_return_types"]
-        dc = distributed_config or _distributed_config_from_dict(meta["raw"], meta_path)
+        persisted_dc = _distributed_config_from_dict(meta["raw"], meta_path)
+        dc = persisted_dc if distributed_config is None else _copy_distributed_config(distributed_config)
         return cls(
             None,
             str(output_dir),

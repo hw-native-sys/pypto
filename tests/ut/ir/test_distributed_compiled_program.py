@@ -390,9 +390,44 @@ def test_from_dir_overrides_platform_and_config(compiled, tmp_path):
     """Explicit platform / distributed_config override the persisted defaults."""
     dc = DistributedConfig(device_ids=[0, 1], aicpu_thread_num=3)
     reloaded = DistributedCompiledProgram.from_dir(tmp_path, platform="a2a3", distributed_config=dc)
+    dc.device_ids.append(2)
     assert reloaded.platform == "a2a3"
     assert reloaded._distributed_config.device_ids == [0, 1]
     assert reloaded._distributed_config.aicpu_thread_num == 3
+
+
+def test_compile_copies_distributed_config_device_ids(tmp_path):
+    dc = DistributedConfig(device_ids=[0, 1])
+    compiled = ir.compile(
+        _L3AddProgram,
+        output_dir=str(tmp_path),
+        execution_mode=ExecutionMode.SIM,
+        skip_ptoas=True,
+        dump_passes=False,
+        distributed_config=dc,
+    )
+    dc.device_ids.append(2)
+    assert isinstance(compiled, DistributedCompiledProgram)
+    assert compiled._distributed_config.device_ids == [0, 1]
+
+
+def test_from_dir_validates_persisted_config_before_override(compiled, tmp_path):
+    meta_path = tmp_path / _DISTRIBUTED_META_FILENAME
+    meta = json.loads(meta_path.read_text())
+    meta["distributed_config"]["device_ids"] = []
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match=r"distributed_meta\.json.*device_ids"):
+        DistributedCompiledProgram.from_dir(tmp_path, distributed_config=DistributedConfig())
+
+
+def test_from_dir_rejects_invalid_config_override(compiled, tmp_path):
+    with pytest.raises(TypeError, match="distributed_config must be a DistributedConfig"):
+        DistributedCompiledProgram.from_dir(tmp_path, distributed_config={})  # pyright: ignore[reportArgumentType]
+
+    dc = DistributedConfig(device_ids=[0, 1])
+    dc.device_ids.clear()
+    with pytest.raises(ValueError, match="device_ids must not be empty"):
+        DistributedCompiledProgram.from_dir(tmp_path, distributed_config=dc)
 
 
 def test_from_dir_output_indices_match_out_params(compiled, tmp_path):
