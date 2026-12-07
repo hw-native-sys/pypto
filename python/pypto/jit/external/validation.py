@@ -244,7 +244,12 @@ def _validate_abi(prepared: PreparedKernel) -> None:
             )
         else:
             _require(physical.axis is None, f"ABI argument {position}: unexpected axis")
-        if physical.value in (ABIValue.SCALAR, ABIValue.DATA_POINTER, ABIValue.DESCRIPTOR):
+        if physical.value in (
+            ABIValue.SCALAR,
+            ABIValue.DATA_POINTER,
+            ABIValue.VIEW_POINTER,
+            ABIValue.DESCRIPTOR,
+        ):
             _require(i not in represented, f"ABI: multiple primary representations for parameter {i}")
             represented.add(i)
     _require(
@@ -258,14 +263,19 @@ def _validate_abi(prepared: PreparedKernel) -> None:
     effects = {effect.parameter: effect.access for effect in prepared.contract.effects}
     for i, parameter in enumerate(prepared.contract.parameters):
         spec = parameter.type
+        view_pointer = (i, ABIValue.VIEW_POINTER, None) in fields_seen
+        if view_pointer:
+            _require(
+                (i, ABIValue.OFFSET, None) not in fields_seen, "ABI: view pointer already includes offset"
+            )
         if (
             not isinstance(spec, TensorSpec)
-            or (i, ABIValue.DATA_POINTER, None) not in fields_seen
             or effects[i] == Access.NONE
+            or not (view_pointer or (i, ABIValue.DATA_POINTER, None) in fields_seen)
         ):
             continue
         required: list[tuple[ABIValue, int | None]] = []
-        if spec.offset is None or isinstance(spec.offset, str):
+        if not view_pointer and not isinstance(spec.offset, int):
             required.append((ABIValue.OFFSET, None))
         for axis, extent in enumerate(spec.shape):
             if isinstance(extent, str):

@@ -246,3 +246,33 @@ is recorded explicitly; use an explicit return to declare another result.
   one group is rejected.
 
 See [Internal external-kernel contract](07-external-kernel-contract.md) for the provider/bridge interface baseline.
+
+## PyPTO Pro tasks on A5 HBG
+
+A PyPTO Pro `@pypto_pro.language.jit` kernel can be called by name inside
+`@pl.jit`, alongside native PyPTO and CANNBotDSL kernels. Put the PyPTO
+frontend first on the Python import path and keep the CANN distribution
+providing `pypto_pro.interop` on a separate import path (for example the CANN
+installation). Both import orders use one Python process.
+
+```python
+import pypto.language as pl
+from pypto.pypto_core import passes
+from my_pro_kernels import pro_double
+
+@pl.jit
+def program(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+    pro_double(x, out)
+    return out
+
+with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+    program(x, out, config=a5_config)
+```
+
+The first interface supports a single logical A5 block, packed ND tensors of
+known positive shape and runtime scalars. Tensor views must start on a 64-byte
+boundary and occupy whole cache lines. The Pro compiler reports GM read/write
+effects from its IR so HBG can track dependencies, including writes through
+unannotated output arguments. An exported callable is prepared afresh for each
+compilation. See the three-frontend A5 test in
+`tests/st/runtime/external_kernel/test_pypto_pro.py`.

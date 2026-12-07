@@ -218,3 +218,30 @@ JIT 对只有签名的单返回值声明仍使用已有的首个 `Out` 默认值
   与 DSL 成员。
 
 Provider/bridge 接口基线见[内部外部 kernel 契约](07-external-kernel-contract.md)。
+
+## 在 A5 HBG 中调用 PyPTO Pro
+
+可以在同一个 `@pl.jit` 函数里直接调用 PyPTO、PyPTO Pro 和 CANNBotDSL 的
+kernel。让当前 PyPTO 前端的路径位于 Python 搜索路径首位，将提供
+`pypto_pro.interop` 的 CANN 包保留在独立目录（例如 CANN 安装目录）。
+两种导入顺序均在同一个 Python 进程执行。
+
+```python
+import pypto.language as pl
+from pypto.pypto_core import passes
+from my_pro_kernels import pro_double
+
+@pl.jit
+def program(x: pl.Tensor, out: pl.Out[pl.Tensor]):
+    pro_double(x, out)
+    return out
+
+with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+    program(x, out, config=a5_config)
+```
+
+首版支持单个逻辑 block、静态正整数 shape 的连续 ND tensor 和运行时标量。
+tensor view 首地址须 64 字节对齐，长度须为整条 cache line。Pro 从设备 IR
+提取 tensor 的读写方向，HBG 据此记录前后依赖，包含没有标注输出方向的写入。
+每次编译重新导出设备函数。三种前端混用的 A5 用例见
+`tests/st/runtime/external_kernel/test_pypto_pro.py`。

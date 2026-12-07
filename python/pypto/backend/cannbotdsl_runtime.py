@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, cast
 from pypto.jit.external.contracts import Core, PreparedKernel, SourceArtifact
 from pypto.jit.external.validation import ContractError
 
+from ._a5_device_callable import callback_source
 from .cannbotdsl_abi import _manifest, build_binding_checker, build_call_adapter
 from .cannbotdsl_submit import build_ordered_submitter
 from .external_bridge import ExternalTask, RuntimeTarget, validate_target
@@ -201,56 +202,7 @@ def lower(prepared: PreparedKernel, target: RuntimeTarget) -> ExternalTask:
     host_graph = target.runtime == "host_build_graph"
     adapter = build_call_adapter(prepared, host_graph=host_graph)
     checker = build_binding_checker(prepared)
-    lines = [
-        '#include "c_api/asc_simd.h"',
-        f'#include "{adapter.entry}"',
-        'extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {',
-        # The runtime's scalar executor does not use UB/L1/L0 or sync events
-        # while the callback runs. Drain inherited work before acquiring them.
-        "    pipe_barrier(PIPE_ALL);",
-        "    asc_dcci_entire_out();",
-        "    dsb(DSB_DDR);",
-        "    set_atomic_none();",
-        "    uint64_t saved_ctrl = asc_get_ctrl();",
-        "#if defined(__DAV_CUBE__)",
-        "    asc_set_ctrl(saved_ctrl & ~(1ULL << 46)); // Clear inherited HF32 on AIC.",
-        "#endif",
-        f"    {adapter.symbol}(args);",
-        # Return is the executor's permission to publish task completion and run
-        # the next callback. No async operations or writes may outlive this point.
-        "    pipe_barrier(PIPE_ALL);",
-        "    asc_dcci_entire_out();",
-        "    dsb(DSB_DDR);",
-        # Re-establish the same public ASC defaults used at export entry. The
-        # following task must not inherit DMA/padding/mask configuration.
-        "    asc_init();",
-        "    asc_set_gm2l1_loop_size(1, 1);",
-        "    asc_set_gm2ub_loop_size(1, 1);",
-        "    asc_set_ub2gm_loop_size(1, 1);",
-        "    asc_set_l0c2gm_config(0, 0, false);",
-        "    asc_set_l0c2gm_nz2nd(0, 0, 0);",
-        "    asc_set_l0c_copy_prequant(0);",
-        "    asc_set_l0c2gm_quant_post(0);",
-        "    asc_set_l0c2gm_relu_alpha(0);",
-        "    float lrelu_alpha = 0.0f;",
-        "    asc_set_l0c2gm_lrelu_alpha(lrelu_alpha);",
-        "    asc_set_l0c2gm_channel_para(0);",
-        "    asc_set_copy_pad_val(static_cast<uint32_t>(0));",
-        "    asc_set_ndim_pad_value(static_cast<uint32_t>(0));",
-        "    asc_set_gm2l1_pad(static_cast<uint32_t>(0));",
-        "    asc_set_l13d_padding(static_cast<uint64_t>(0));",
-        "    asc_set_l12l0_padding_val(static_cast<uint64_t>(0));",
-        "    set_atomic_none();",
-        "    asc_set_ctrl(saved_ctrl);",
-        "}",
-        "",
-    ]
-    source = SourceArtifact(
-        (*adapter.files, _file("bridge.cpp", "\n".join(lines).encode())),
-        "bridge.cpp",
-        "kernel_entry",
-        adapter.include_dirs,
-    )
+    source = callback_source(adapter)
     return ExternalTask(
         source,
         prepared,
