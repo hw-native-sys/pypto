@@ -9,6 +9,8 @@
 
 """Register stores establish initialized byte intervals, not Tile snapshots."""
 
+from contextlib import ExitStack, contextmanager, nullcontext
+
 import pytest
 from pypto import DataType, backend, ir, passes
 from pypto import language as pl
@@ -364,6 +366,472 @@ def test_huge_strided_store_keeps_analysis_bounded_and_conservative(initialized,
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+@contextmanager
+def _case(valid, name="RegisterJoin"):
+    ib = IRBuilder()
+    with ib.function(name, span=SPAN, type=ir.FunctionType.AIV) as f:
+        flag = f.param("flag", ir.ScalarType(DataType.BOOL), SPAN)
+        yield ib, f, flag
+    program = ir.Program([f.get_result()], name, SPAN)
+    with nullcontext() if valid else pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+def _tile(ib, name, initialized=False, shape=(128,)):
+    if initialized:
+        return ib.let(name, tile.full(shape, DataType.FP32, 0.0))
+    return ib.let(name, tile.create(shape, DataType.FP32, ir.MemorySpace.Vec))
+
+
+def _join(ib, condition, lhs, rhs):
+    with ib.if_stmt(condition, SPAN) as branch:
+        branch.return_var("joined", lhs.type, SPAN)
+        ib.set_yield([lhs], SPAN)
+        branch.else_(SPAN)
+        ib.set_yield([rhs], SPAN)
+    return branch.output(0)
+
+
+def _read(ib, target, offset=0, lanes=64, stride=1):
+    attrs = {"lanes": lanes}
+    if stride != 1:
+        attrs["block_stride"] = stride
+    with ib.reg_scope(SPAN):
+        ib.emit_reg("read", "reg.load", [target, ir.ConstInt(offset, DataType.INDEX, SPAN)], attrs)
+
+
+def _store(ib, target, lanes=64, offset: int | ir.Expr = 0):
+    with ib.reg_scope(SPAN):
+        scalar = ir.ConstFloat(1, DataType.FP32, SPAN)
+        value = ib.emit_reg("value", "reg.broadcast", [scalar], {"lanes": lanes, "dtype": DataType.FP32})
+        ib.emit_reg_store("written", target, value, offset=offset, span=SPAN)
+
+
+def _for(ib, stop, name="i", start=0, step=1):
+    return ib.for_loop(ib.var(name, ir.ScalarType(DataType.INDEX), SPAN), start, stop, step, span=SPAN)
+
+
+def _carry(loop, value, name="carry"):
+    return loop.iter_arg(name, value, span=SPAN), loop.return_var(f"{name}_out", span=SPAN)
+
+
+def _flat(ib, value, size):
+    return ib.let("flat", tile.reshape(value, [size]))
+
+
+@pytest.mark.parametrize("kind", ["if", "sliced_if", "loop_body", "loop_exit", "coupled_exit"])
+@pytest.mark.parametrize("other", ["partial", "dense", "empty"])
+def test_cross_buffer_rectangle_yield(kind, other):
+    with _case(other != "empty") as (ib, f, flag):
+        source = f.param("source", ir.TensorType([512, 16], DataType.FP32), SPAN)
+
+        def load(name, cols):
+            return ib.let(name, tile.load(source, [0, 0], [512, 16], [512, cols], ir.MemorySpace.Vec))
+
+        loaded = load("loaded", 8)
+        empty = _tile(ib, "empty", shape=[512, 16])
+        rhs = empty if other == "empty" else load("rhs", 8 if other == "partial" else 16)
+        if kind == "sliced_if":
+            loaded = ib.let("lhs_rows", tile.slice(loaded, [384, 16], [64, 0]))
+            rhs = ib.let("rhs_rows", tile.slice(rhs, [384, 16], [128, 0]))
+        if kind in ("if", "sliced_if"):
+            out = _join(ib, flag, loaded, rhs)
+        else:
+            copy = load("copy", 8) if kind == "coupled_exit" else None
+            with _for(ib, 2) as loop:
+                carry, out = _carry(loop, loaded)
+                if kind == "loop_body":
+                    _read(ib, carry, offset=300 * 16, lanes=16, stride=2)
+                if copy is not None:
+                    _, out = _carry(loop, copy, "copied")
+                ib.set_yield([rhs, carry] if kind == "coupled_exit" else [rhs], SPAN)
+        if kind != "loop_body":
+            _read(ib, out, offset=300 * 16, lanes=16, stride=2)
+
+
+def test_conditional_full_load_reshape():
+    with _case(True) as (ib, f, flag):
+        x = f.param("x", ir.TensorType([32, 256], DataType.BF16), SPAN)
+        fallback = ib.let("fallback", tile.full([32, 256], DataType.BF16, 0.0))
+        with ib.if_stmt(flag, SPAN) as branch:
+            branch.return_var("joined", fallback.type, SPAN)
+            loaded = ib.let("loaded", tile.load(x, [0, 0], [32, 256], [32, 256], ir.MemorySpace.Vec))
+            ib.set_yield([loaded], SPAN)
+            branch.else_(SPAN)
+            ib.set_yield([fallback], SPAN)
+        _read(ib, _flat(ib, branch.output(0), 8192), lanes=128)
+
+
+@pytest.mark.parametrize("constant", [False, True])
+@pytest.mark.parametrize("initialized", [False, True])
+def test_conditional_yield_replaces_destination(constant, initialized):
+    with _case(initialized) as (ib, _, flag):
+        lhs = _tile(ib, "lhs", not constant or not initialized)
+        rhs = _tile(ib, "rhs", initialized)
+        _read(ib, _join(ib, ir.ConstBool(False, SPAN) if constant else flag, lhs, rhs))
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("managed_first", [True, False])
+def test_dynamic_yield_checks_both_arms(full, managed_first):
+    with _case(full) as (ib, f, flag):
+        a, b = _tile(ib, "a", full), _tile(ib, "b")
+        _store(ib, b, offset=f.param("offset", ir.ScalarType(DataType.INDEX), SPAN))
+        lhs, rhs = (b, a) if managed_first else (a, b)
+        _read(ib, _join(ib, flag, lhs, rhs))
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_dynamic_proof_starts_at_taken_yield(early):
+    with _case(not early) as (ib, f, _):
+        dst, managed = _tile(ib, "dst"), _tile(ib, "managed")
+        _store(ib, managed, offset=f.param("offset", ir.ScalarType(DataType.INDEX), SPAN))
+        if early:
+            _read(ib, dst)
+        _read(ib, _join(ib, ir.ConstBool(False, SPAN), dst, managed))
+
+
+@pytest.mark.parametrize("kind", ["if", "for", "while"])
+def test_unreachable_dynamic_store(kind):
+    with _case(False) as (ib, f, _):
+        offset = f.param("offset", ir.ScalarType(DataType.INDEX), SPAN)
+        empty = _tile(ib, "empty")
+        never = ir.ConstBool(False, SPAN)
+        if kind == "if":
+            scope = ib.if_stmt(never, SPAN)
+        else:
+            scope = _for(ib, 0) if kind == "for" else ib.while_loop(never, SPAN)
+        with scope:
+            _store(ib, empty, offset=offset)
+        _read(ib, empty)
+
+
+@pytest.mark.parametrize("kind", ["zero", "one", "multi", "dynamic", "while", "false_while"])
+@pytest.mark.parametrize("initial,yielded", [(False, True), (True, False), (True, True)])
+def test_cross_buffer_carry(kind, initial, yielded):
+    valid = {"zero": initial, "false_while": initial, "one": yielded, "multi": yielded}
+    with _case(valid.get(kind, initial and yielded)) as (ib, f, flag):
+        a, b = _tile(ib, "a", initial), _tile(ib, "b", yielded)
+        count = f.param("count", ir.ScalarType(DataType.INDEX), SPAN)
+        if kind in ("while", "false_while"):
+            scope = ib.while_loop(flag if kind == "while" else ir.ConstBool(False, SPAN), SPAN)
+        else:
+            scope = _for(ib, {"zero": 0, "one": 1, "multi": 2, "dynamic": count}[kind])
+        with scope as loop:
+            _, out = _carry(loop, a)
+            ib.set_yield([b], SPAN)
+        _read(ib, out)
+
+
+@pytest.mark.parametrize(
+    "start,stop,step,valid", [(0, 1, 1, True), (0, 2, 1, False), (2**63 - 1, -(2**63), -(2**63), False)]
+)
+def test_coupled_carries(start, stop, step, valid):
+    with _case(valid) as (ib, _, _flag):
+        a, b, c = _tile(ib, "a"), _tile(ib, "b", True), _tile(ib, "c")
+        with _for(ib, stop, start=start, step=step) as loop:
+            _, out = _carry(loop, a)
+            carry, _ = _carry(loop, b, "source")
+            ib.set_yield([carry, c], SPAN)
+        _read(ib, out)
+
+
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize("offset", [0, 64])
+def test_partial_backedge_loss_keeps_prefix_at_exit(inside, offset):
+    with _case(offset == 0) as (ib, _, _flag):
+        full, prefix = _tile(ib, "full", True), _tile(ib, "prefix")
+        _store(ib, prefix)
+        with _for(ib, 2) as loop:
+            carry, out = _carry(loop, full)
+            if inside:
+                _read(ib, carry, offset)
+            ib.set_yield([prefix], SPAN)
+        if not inside:
+            _read(ib, out, offset)
+
+
+@pytest.mark.parametrize("trips", [2, 3, 1_000_000, None])
+@pytest.mark.parametrize("inside", [True, False])
+@pytest.mark.parametrize("slot", [0, 1, 2])
+def test_finite_carry_chain(trips, inside, slot):
+    # The empty tile reaches c, b and a on yields one, two and three.
+    valid = trips is not None and trips - int(inside) < 3 - slot
+    with _case(valid) as (ib, f, _flag):
+        values = [_tile(ib, name, name != "d") for name in "abcd"]
+        count = f.param("count", ir.ScalarType(DataType.INDEX), SPAN) if trips is None else trips
+        with _for(ib, count) as loop:
+            args, outputs = zip(*[_carry(loop, v, name) for name, v in zip("abc", values)])
+            if inside:
+                _read(ib, args[slot])
+            ib.set_yield([args[1], args[2], values[3]], SPAN)
+        if not inside:
+            _read(ib, outputs[slot])
+
+
+@pytest.mark.parametrize("restore_c", [False, True])
+def test_nested_finite_carry_chain(restore_c):
+    with _case(restore_c) as (ib, _, _flag):
+        a, b, c, d = (_tile(ib, n, n != "d") for n in "abcd")
+        with _for(ib, 2, "outer") as outer:
+            outer_a, out = _carry(outer, a)
+            with _for(ib, 2) as inner:
+                _, inner_out = _carry(inner, outer_a)
+                src_b, _ = _carry(inner, b, "b")
+                src_c, _ = _carry(inner, c, "c")
+                ib.set_yield([src_b, src_c, d], SPAN)
+            _store(ib, b, lanes=128)
+            if restore_c:
+                _store(ib, c, lanes=128)
+            ib.set_yield([inner_out], SPAN)
+        _read(ib, out)
+
+
+@pytest.mark.parametrize("offset", [0, 64])
+def test_coupled_carry_keeps_prefix(offset):
+    with _case(offset == 0) as (ib, _, _flag):
+        a, b, c = (_tile(ib, n, n != "c") for n in "abc")
+        _store(ib, c)
+        with _for(ib, 2) as loop:
+            _, out = _carry(loop, a)
+            src, _ = _carry(loop, b, "src")
+            ib.set_yield([src, c], SPAN)
+        _read(ib, out, offset)
+
+
+@pytest.mark.parametrize("slot", [0, 1])
+def test_disjoint_loop_copy_sources(slot):
+    with _case(slot == 0) as (ib, _, _flag):
+        buf = _tile(ib, "buf", True, [192])
+        left, right = (ib.let(n, tile.slice(buf, [64], [i])) for n, i in [("left", 0), ("right", 64)])
+        dst, empty = (_tile(ib, n, shape=[64]) for n in ("dst", "empty"))
+        with _for(ib, 2) as loop:
+            _, out = _carry(loop, dst)
+            src, _ = _carry(loop, right, "right")
+            _read(ib, left)
+            _read(ib, buf, lanes=16, stride=16)  # The two blocks straddle the lost slice.
+            ib.set_yield([left if slot == 0 else src, empty], SPAN)
+        _read(ib, out)
+
+
+@pytest.mark.parametrize("trips,offset,valid", [(2, 61, True), (2, 62, False), (64, 0, False)])
+def test_offset_shifting_self_copy(trips, offset, valid):
+    with _case(valid) as (ib, _, _flag):
+        buf = _tile(ib, "buf")
+        _store(ib, buf)
+        left, shifted = (ib.let(n, tile.slice(buf, [64], [i])) for n, i in [("left", 0), ("shift", 1)])
+        with _for(ib, trips) as loop:
+            _, out = _carry(loop, left)
+            ib.set_yield([shifted], SPAN)
+        _read(ib, out, offset, 1)
+
+
+@pytest.mark.parametrize("read_at", ["before_store", "same_arm", "after_if", "unaffected_exit"])
+def test_lossy_carry_read_dominance(read_at):
+    with _case(read_at in ("same_arm", "unaffected_exit")) as (ib, _, flag):
+        a, empty, buf = _tile(ib, "a", True), _tile(ib, "empty"), _tile(ib, "buf")
+        with _for(ib, 2) as loop:
+            carry, _ = _carry(loop, a)
+            if read_at == "before_store":
+                _read(ib, carry)
+            with ib.if_stmt(flag, SPAN):
+                _store(ib, carry)
+                if read_at == "same_arm":
+                    _read(ib, carry)
+            if read_at == "after_if":
+                _read(ib, carry)
+            _store(ib, buf)
+            ib.set_yield([empty], SPAN)
+        _read(ib, buf)
+
+
+@pytest.mark.parametrize("geometry", ["borrowed", "strided", "dynamic_valid"])
+@pytest.mark.parametrize("offset", [0, 32])
+def test_yield_window_geometry(geometry, offset):
+    with _case(offset == 0 or geometry == "dynamic_valid") as (ib, f, flag):
+        cols = f.param("cols", ir.ScalarType(DataType.INDEX), SPAN)
+        shape = [2, 32]
+        dst = ib.let("dst", tile.full(shape, DataType.FP32, 0.0))
+        valid = [1, 32] if geometry == "borrowed" else [2, cols if geometry == "dynamic_valid" else 32]
+        view = ir.TileView(
+            valid, [64 if geometry == "strided" else 32, 1], ir.ConstInt(0, DataType.INDEX, SPAN)
+        )
+        src_type = ir.TileType(shape, DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec)
+        if geometry == "borrowed":
+            src = ib.let("received", tile.tpop_from_aic(result_type=src_type), type=src_type)
+        elif geometry == "strided":
+            # Even an initialized physical gap ends the transferable prefix.
+            backing = ib.let("backing", tile.full([2, 64], DataType.FP32, 0.0))
+            src = ib.let("strided", tile.slice(backing, shape, [0, 0]), type=src_type)
+        else:
+            src = ib.let("dynamic", tile.create(shape, DataType.FP32, ir.MemorySpace.Vec), type=src_type)
+        flat = ib.let("flat", tile.reshape(_join(ib, flag, dst, src), [64]))
+        _read(ib, flat, offset=offset, lanes=32)
+
+
+def test_dense_tile_in_oversized_declared_allocation():
+    with _case(True) as (ib, _, _flag):
+        allocation = ir.MemRef("shared", SPAN)
+
+        def bound(shape):
+            return ir.TileType(shape, DataType.FP32, memref=allocation, memory_space=ir.MemorySpace.Vec)
+
+        ib.let("large", tile.create([2, 64], DataType.FP32, ir.MemorySpace.Vec), type=bound([2, 64]))
+        dense = ib.let("dense", tile.full([2, 32], DataType.FP32, 1.0), type=bound([2, 32]))
+        _read(ib, ib.let("flat", tile.reshape(dense, [64])), offset=32, lanes=32)
+
+
+def _full_tile_slots(ib):
+    buf = pl.MemRef("buf", slots=2)
+
+    def slot(index):
+        bound = ir.TileType([2, 64], DataType.FP32, memref=buf[index], memory_space=ir.MemorySpace.Vec)
+        return ib.let(f"slot{index}", tile.full([2, 64], DataType.FP32, 1.0), type=bound)
+
+    return slot(0), slot(1)
+
+
+@pytest.mark.parametrize("drop_column", [False, True])
+@pytest.mark.parametrize("first_row", [False, True])
+def test_nested_pitched_slice_preserves_strides_after_rank_reduction(drop_column, first_row):
+    with _case(first_row) as (ib, _, flag):
+        parent = ib.let("parent", tile.full([2, 1, 64], DataType.FP32, 0.0))
+        width = 1 if drop_column else 32
+        # Dropping both unit axes restores a leading unit axis, giving [1, 2]
+        # with a 64-element step between its two logical elements.
+        shape = [1, 2] if drop_column else [2, width]
+        narrow = ib.let(
+            "narrow", tile.slice(parent, [2, 1, width], [0, 0, 0], drop_dims=[1, 2] if drop_column else [1])
+        )
+        nested = ib.let("nested", tile.slice(narrow, shape, [0, 0]))
+        dense = ib.let("dense", tile.full(shape, DataType.FP32, 0.0))
+        flat = ib.let("flat", tile.reshape(_join(ib, flag, dense, nested), [2 * width]))
+        _read(ib, flat, offset=0 if first_row else width, lanes=1)
+
+
+@pytest.mark.parametrize("write_lost,write_stable", [(True, True), (True, False), (False, True)])
+@pytest.mark.parametrize("written", [64, 128])
+@pytest.mark.parametrize("read_inside", [True, False])
+def test_conditional_yield_keeps_each_arms_write_stamp(write_lost, write_stable, read_inside, written):
+    with _case(write_lost) as (ib, _, flag):
+        a, stable = _tile(ib, "a", True), _tile(ib, "stable", True)
+        empty, result = _tile(ib, "empty"), _tile(ib, "result")
+        with _for(ib, 2) as loop:
+            carry, _ = _carry(loop, a)
+            _, out = _carry(loop, result, "result")
+            if write_lost:
+                _store(ib, carry, lanes=written)
+            if write_stable:
+                _store(ib, stable, lanes=written)
+            selected = _join(ib, flag, stable, carry)
+            if read_inside:
+                _read(ib, selected)
+            ib.set_yield([empty, selected], SPAN)
+        if not read_inside:
+            _read(ib, out)
+
+
+@pytest.mark.parametrize("read_at", ["before_store", "after_store", "chained_copy"])
+def test_transient_copy_loss_survives_intervening_store(read_at):
+    with _case(read_at == "after_store") as (ib, _, flag):
+        a, b, c = (_tile(ib, name, True) for name in ("a", "b", "c"))
+        empty = _tile(ib, "empty")
+        with _for(ib, 2) as loop:
+            carry, _ = _carry(loop, a)
+            copied_b = _join(ib, flag, b, carry)
+            copied_c = _join(ib, flag, c, copied_b)
+            if read_at == "before_store":
+                _read(ib, copied_b)
+            _store(ib, copied_b)
+            if read_at == "chained_copy":
+                _read(ib, copied_c)
+            ib.set_yield([empty], SPAN)
+        if read_at == "after_store":
+            _read(ib, b)
+
+
+@pytest.mark.parametrize("view", ["slice", "identity", "validshape", "reshape"])
+@pytest.mark.parametrize("offset", [0, 32])
+@pytest.mark.parametrize("written", [32, 64])
+def test_pitched_yield_source(view, offset, written):
+    with _case((view == "reshape" and written == 64) or offset == 0, "PitchedReshape2D") as (ib, _, flag):
+        parent = _tile(ib, "parent", shape=[2, 64])
+        _store(ib, _flat(ib, parent, 128), lanes=written)
+        narrow = ib.let("slice", tile.slice(parent, [2, 32], [0, 0]))
+        shape = [4, 16] if view == "reshape" else [2, 32]
+        if view in ("identity", "reshape"):
+            narrow = ib.let("reshape", tile.reshape(narrow, shape))
+        elif view == "validshape":
+            narrow = ib.let("valid", tile.set_validshape(narrow, 2, 32))
+        dense = _tile(ib, "dense", True, shape)
+        _read(ib, _flat(ib, _join(ib, flag, dense, narrow), 64), offset, 32)
+
+
+@pytest.mark.parametrize(
+    "view,element,valid",
+    [
+        ("reshape", 128, True),
+        ("reinterpret", 128, True),
+        ("transpose", 95, False),
+        ("transpose", 96, True),
+        ("nested", 64, False),
+        ("nested", 80, True),
+        ("nested", 128, True),
+    ],
+)
+def test_pitched_yield_destination(view, element, valid):
+    with _case(valid, "MultiSlotAliasOverflow") as (ib, _, flag):
+        parent, adjacent = _full_tile_slots(ib)
+        narrow = ib.let("narrow", tile.slice(parent, [2, 32], [0, 0]))
+        empty = _tile(ib, "empty", shape=[2, 32])
+
+        def alias(value):
+            if view == "nested":
+                return tile.slice(value, [2, 16], [0, 0])
+            if view == "transpose":
+                return tile.transpose_view(value)
+            if view == "reinterpret":
+                return tile.reinterpret_view(value, dtype=DataType.FP16, shape=[8, 16])
+            return tile.reshape(value, [4, 16])
+
+        _join(ib, flag, ib.let("dst", alias(narrow)), ib.let("src", alias(empty)))
+        _read(ib, _flat(ib, adjacent if element == 128 else parent, 128), element % 128, 1)
+
+
+@pytest.mark.parametrize("scope", ["if", "for"])
+def test_nested_losses(scope):
+    with _case(False) as (ib, _, flag):
+        roots = [_tile(ib, f"root{i}", True) for i in range(24)]
+        empty = _tile(ib, "empty")
+        with ExitStack() as stack:
+            for i, root in enumerate(roots):
+                stack.enter_context(ib.if_stmt(flag, SPAN) if scope == "if" else _for(ib, 2, f"i{i}"))
+                _join(ib, flag, root, empty)
+        _read(ib, roots[-1])
+
+
+@pytest.mark.parametrize("offset", [510, 511, 512])
+def test_fragmented_destination(offset):
+    with _case(offset == 510) as (ib, _, flag):
+        dense = _tile(ib, "dense", True, [514])
+        sparse = _tile(ib, "sparse", shape=[514])
+        for i in range(257):
+            _store(ib, sparse, lanes=1, offset=2 * i)
+        target = _join(ib, flag, dense, sparse)
+        _read(ib, _join(ib, flag, target, sparse), offset, 1)
+
+
+@pytest.mark.parametrize("offset,valid", [(0, False), (32, True), (64, False)])
+def test_sliced_join_intersects_relative_offsets(offset, valid):
+    with _case(valid) as (ib, _, flag):
+        a, b = (_tile(ib, name, shape=[256]) for name in ("a", "b"))
+        _store(ib, a, offset=32)
+        _store(ib, b, offset=128)
+        lhs = ib.let("lhs", tile.slice(a, [128], [32]))
+        rhs = ib.let("rhs", tile.slice(b, [128], [96]))
+        _read(ib, _join(ib, flag, lhs, rhs), offset, 32)
 
 
 if __name__ == "__main__":
