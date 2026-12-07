@@ -352,18 +352,19 @@ class InitializationChecker : public IRVisitor {
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
-        const auto mask = ActiveLanes(effect.mask, reg->GetShape());
-        const auto active = mask.active;
+        const auto patterns = StoreMasks(effect.mask, reg->GetShape());
         const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
         const int64_t block = 32 / bytes;
         // Credit only written blocks; the enclosing interval contains gaps.
         // Bounds inference has already checked this arithmetic for all lanes.
-        if (mask.group && active > 0) {
-          const auto groups = reg->GetShape() / mask.group;
-          size_t ranges = 0;
+        for (const auto& mask : patterns) {
+          if (mask.active == 0) continue;
+          const auto group_size = mask.group ? mask.group : reg->GetShape();
+          const auto groups = reg->GetShape() / group_size;
+          int64_t ranges = 0;
           for (int64_t group = 0; group < groups && ranges < kMaxTrackedStoreBlocks; ++group) {
-            auto lane = group * mask.group;
-            const auto end_lane = lane + active;
+            auto lane = group * group_size;
+            const auto end_lane = lane + mask.active;
             while (lane < end_lane && ranges < kMaxTrackedStoreBlocks) {
               const auto count =
                   stride == 1 ? end_lane - lane : std::min(block - lane % block, end_lane - lane);
@@ -373,18 +374,6 @@ class InitializationChecker : public IRVisitor {
               lane += count;
               ++ranges;
             }
-          }
-        } else if (stride == 1) {
-          Add(root, begin, begin + active * bytes);
-        } else {
-          // Lane counts are numeric IR attributes, not IR nodes. Expanding an
-          // arbitrary count would violate the pass's O(N log N) budget. Keep
-          // a fixed-size prefix proof; omitted blocks remain unproved, never
-          // initialized gaps or a reason to disable checking this allocation.
-          const int64_t tracked_lanes = std::min(active, kMaxTrackedStoreBlocks * block);
-          for (int64_t lane = 0; lane < tracked_lanes; lane += block) {
-            const int64_t start = begin + (lane / block) * stride * 32;
-            Add(root, start, start + std::min(block, active - lane) * bytes);
           }
         }
       }
@@ -554,20 +543,46 @@ class InitializationChecker : public IRVisitor {
     const auto checkpoint = journal_.size();
     const auto managed_checkpoint = caller_managed_journal_.size();
     std::vector<bool> rebound(stmt->return_vars_.size());
+    std::map<const Var*, size_t> carry_indices;
+    std::vector<YieldRegion> seeds;
+    for (size_t i = 0; i < rebound.size(); ++i) {
+      carry_indices.emplace(stmt->iter_args_[i].get(), i);
+      seeds.push_back(ReadRegion(stmt->iter_args_[i]->initValue_));
+    }
+    std::vector<YieldRegion> headers;
+    headers.reserve(rebound.size());
+    for (size_t i = 0; i < rebound.size(); ++i) {
+      auto header = seeds[i];
+      size_t budget = kMaxValueLookups;
+      auto next = i;
+      auto edges = trips ? std::max(int64_t{0}, *trips - 1) : static_cast<int64_t>(budget);
+      std::set<size_t> visited_carries{i};
+      while (edges > 0 && budget > 0) {
+        const auto& backedge = stmt->body_->yield_values_[next];
+        auto source = carry_indices.find(roots_.StorageSource(backedge));
+        if (source == carry_indices.end()) {
+          header = Meet(header, ReadIncoming(backedge, budget));
+          break;
+        }
+        next = source->second;
+        if (!visited_carries.insert(next).second) break;
+        header = Meet(header, seeds[next]);
+        --edges;
+        --budget;
+      }
+      if (edges > 0 && budget == 0) header = Meet(header, YieldRegion{});
+      headers.push_back(std::move(header));
+    }
     for (size_t i = 0; i < rebound.size(); ++i) {
       const auto& carry = stmt->iter_args_[i];
       const auto& backedge = stmt->body_->yield_values_[i];
       if (trips == 0 || roots_.StorageSource(backedge) == carry.get()) {
         BindSelectionAlias(carry, carry->initValue_);
         BindSelectionAlias(stmt->return_vars_[i], carry);
-        continue;
+      } else {
+        rebound[i] = true;
+        BindRegion(carry, headers[i], /*reuse_root=*/false);
       }
-      rebound[i] = true;
-      auto seed = ReadRegion(carry->initValue_);
-      size_t budget = kMaxValueLookups;
-      auto incoming = trips == 1 ? seed : ReadIncoming(backedge, budget);
-      // Keep loop writes on a separate analysis root until the exit is known.
-      BindRegion(carry, Meet(seed, incoming), /*reuse_root=*/false);
     }
     if (trips == 0) return;
     IRVisitor::VisitStmt_(stmt);
@@ -662,44 +677,54 @@ class InitializationChecker : public IRVisitor {
     int64_t group = 0;
   };
 
-  [[nodiscard]] StoreMask ActiveLanes(const ExprPtr& mask, int64_t lanes) const {
+  [[nodiscard]] std::vector<StoreMask> StoreMasks(const ExprPtr& mask, int64_t lanes) const {
     size_t budget = kMaxValueLookups;
-    return ActiveLanes(mask, lanes, budget);
+    std::map<int64_t, int64_t> active_by_group;
+    CollectStoreMasks(mask, lanes, budget, active_by_group);
+    std::vector<StoreMask> patterns;
+    if (active_by_group[0] == lanes) return {{lanes}};
+    for (const auto& [group, active] : active_by_group) {
+      if (active > 0) patterns.push_back({active, group});
+    }
+    return patterns;
   }
 
-  [[nodiscard]] StoreMask ActiveLanes(const ExprPtr& mask, int64_t lanes, size_t& budget) const {
-    if (!mask || budget == 0) return {lanes};
+  void CollectStoreMasks(const ExprPtr& mask, int64_t lanes, size_t& budget,
+                         std::map<int64_t, int64_t>& active_by_group) const {
+    if (!mask || budget == 0) {
+      active_by_group[0] = lanes;
+      return;
+    }
     --budget;
-    auto var = AsVarLike(mask);
-    if (var) {
+    if (auto var = AsVarLike(mask)) {
       auto branch = roots_.branches.find(var.get());
       auto loop = roots_.mask_loops.find(var.get());
       if (branch != roots_.branches.end() || loop != roots_.mask_loops.end()) {
         const auto& inputs = branch != roots_.branches.end() ? branch->second : loop->second;
-        auto left = ActiveLanes(inputs.first, lanes, budget);
-        auto right = ActiveLanes(inputs.second, lanes, budget);
-        if (left.group == right.group) return {std::max(left.active, right.active), left.group};
-        if (left.active == 0) return right;
-        if (right.active == 0) return left;
-        // Distinct patterns require an upper bound on their union.
-        auto last_lane = [lanes](const StoreMask& pattern) {
-          return pattern.group ? lanes - pattern.group + pattern.active : pattern.active;
-        };
-        return {std::max(last_lane(left), last_lane(right))};
+        CollectStoreMasks(inputs.first, lanes, budget, active_by_group);
+        CollectStoreMasks(inputs.second, lanes, budget, active_by_group);
+        return;
       }
       auto definition = roots_.definitions.find(var.get());
-      if (definition != roots_.definitions.end()) return ActiveLanes(definition->second, lanes, budget);
+      if (definition != roots_.definitions.end()) {
+        CollectStoreMasks(definition->second, lanes, budget, active_by_group);
+        return;
+      }
     }
     auto call = As<Call>(mask);
     if (IsOp(call, "reg.active_mask") || IsOp(call, "reg.create_group_mask")) {
       if (auto active = As<ConstInt>(call->args_[0])) {
-        if (IsOp(call, "reg.active_mask")) return {active->value_};
-        auto group = GetKwargOr<int>(call->kwargs_, "group_size", 1);
-        if (active->value_ == group) return {lanes};
-        return {active->value_, group};
+        auto group = IsOp(call, "reg.active_mask") ? 0 : GetKwargOr<int>(call->kwargs_, "group_size", 1);
+        if (group == active->value_ && group > 0) {
+          active_by_group[0] = lanes;
+        } else {
+          auto& largest = active_by_group[group];
+          largest = std::max(largest, active->value_);
+        }
+        return;
       }
     }
-    return {lanes};
+    active_by_group[0] = lanes;
   }
 
   void AddIncomingStore(const CallPtr& call, YieldRegion& incoming) const {
@@ -717,15 +742,16 @@ class InitializationChecker : public IRVisitor {
     }
     const auto begin = *effect.begin * bytes;
     if (begin < *origin || begin - *origin > incoming.prefix) return;
-    const auto mask = ActiveLanes(effect.mask, As<RegType>(call->args_[2]->GetType())->GetShape());
-    auto active = mask.active;
-    if (mask.group && incoming.prefix > (begin - *origin)) {
-      const auto contiguous = incoming.prefix - (begin - *origin);
-      const auto group = contiguous / bytes / mask.group;
-      active = std::min(*effect.end - *effect.begin, group * mask.group + mask.active);
+    const auto patterns = StoreMasks(effect.mask, As<RegType>(call->args_[2]->GetType())->GetShape());
+    for (const auto& mask : patterns) {
+      auto active = mask.active;
+      if (mask.group) {
+        const auto contiguous = incoming.prefix - (begin - *origin);
+        active += contiguous / bytes / mask.group * mask.group;
+      }
+      const auto end = (*effect.begin + std::min(active, *effect.end - *effect.begin)) * bytes;
+      incoming.prefix = std::min(DenseTileBytes(tile), std::max(incoming.prefix, end - *origin));
     }
-    const auto end = (*effect.begin + std::min(active, *effect.end - *effect.begin)) * bytes;
-    incoming.prefix = std::min(DenseTileBytes(tile), std::max(incoming.prefix, end - *origin));
     incoming.origin = origin;
     incoming.tile = tile;
   }
@@ -797,10 +823,7 @@ class InitializationChecker : public IRVisitor {
       const auto begin = std::max(it->first, *src_origin);
       const auto end = std::min(it->second, src_end);
       if (begin >= end) continue;
-      if (++copied > kMaxTrackedStoreBlocks) {
-        MarkCallerManaged(dst_root);
-        break;
-      }
+      if (++copied > kMaxTrackedStoreBlocks) break;
       Add(dst_root, *dst_origin + (begin - *src_origin), *dst_origin + (end - *src_origin));
     }
   }
