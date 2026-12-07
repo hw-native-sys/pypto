@@ -440,6 +440,10 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 
 FP8 B 侧转置搬运的粒度受 [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) 约束，比 MX 指令本身更严格。Tensor 路径保留所需的 32 列物理 padding；Tile 路径在兼容搬运布局下可使用 16 列存储。
 
+在 Vec 中 cast 得到窄 FP8 RHS 时，MX 运算保留其补齐后的物理行跨度。
+若还需紧凑的 FP8 reshape 结果，应先 reshape 较宽 dtype 的源数据再 cast；
+平坦 FP8 tile 的物理行跨度必须是 32 字节的倍数。
+
 #### MX / Ascend950：pto-isa 约束
 
 | 约束 | 要点 |

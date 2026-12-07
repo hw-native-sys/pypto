@@ -584,6 +584,19 @@ class ConsumerSpaceCollector : public IRVisitor {
     coefficient_edges_[target].push_back(source);
   }
 
+  void AddFp8ValueFlow(const Var* source, const Var* target) {
+    const auto src = AsTensorTypeLike(source->GetType());
+    const auto dst = AsTensorTypeLike(target->GetType());
+    if (!src || !dst || !IsMxFp8DataType(src->dtype_) || src->dtype_ != dst->dtype_ ||
+        src->shape_.size() != 2 || !AreExprVectorsEqual(src->shape_, dst->shape_)) {
+      return;
+    }
+    const auto cols = GetConstantDimension(src->shape_[1]);
+    if (!cols || *cols % 32 != 16) return;
+    fp8_value_edges_[source].push_back(target);
+    fp8_value_edges_[target].push_back(source);
+  }
+
   /// Second phase: propagate collected requirements backward through
   ///   (a) ops registered with `set_output_memory_inherit_input()` — output
   ///       memory equals the first tile/tensor-typed input's, so a demand on
@@ -620,6 +633,7 @@ class ConsumerSpaceCollector : public IRVisitor {
       // reach first (see MergeConsumerReq).
       if (!inserted) MergeConsumerReq(&ins_it->second, req);
     }
+    PropagateFp8Boxing();
   }
 
  protected:
@@ -760,6 +774,30 @@ class ConsumerSpaceCollector : public IRVisitor {
   }
 
  private:
+  void PropagateFp8Boxing() {
+    const ConsumerSpaceReq boxed{MemorySpace::Mat, 32, 1};
+    const auto needs_box = [&](const ConsumerSpaceReq& req) {
+      return req.space == boxed.space && req.cube_m_align == boxed.cube_m_align &&
+             req.cube_m_axis == boxed.cube_m_axis;
+    };
+    std::vector<const Var*> pending;
+    std::unordered_set<const Var*> seen;
+    for (const auto& [var, req] : consumer_reqs_) {
+      if (needs_box(req) && fp8_value_edges_.count(var) && seen.insert(var).second) pending.push_back(var);
+    }
+    // Phi inputs and outputs share one descriptor, including loop backedges.
+    while (!pending.empty()) {
+      const auto* var = pending.back();
+      pending.pop_back();
+      for (const auto* next : fp8_value_edges_.at(var)) {
+        if (!seen.insert(next).second) continue;
+        auto [it, inserted] = consumer_reqs_.try_emplace(next, boxed);
+        if (!inserted) MergeConsumerReq(&it->second, boxed);
+        if (needs_box(it->second)) pending.push_back(next);
+      }
+    }
+  }
+
   const OpConversionRegistry& registry_;
   const backend::AscendCrossCoreSpec* mat_spec_;
   bool in_resident_region_ = false;
@@ -767,6 +805,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
   std::unordered_set<const Var*> row_coefficients_;
   std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
+  std::unordered_map<const Var*, std::vector<const Var*>> fp8_value_edges_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -792,7 +831,10 @@ class TensorConversionAnalysis : public IRVisitor {
     // Reuse the same value flows for coefficient storage. In particular,
     // tuple projections are now resolved and each branch has its own yield.
     for (const auto& [source, targets] : users_) {
-      for (const auto* target : targets) consumers.AddColumnValueFlow(source, target);
+      for (const auto* target : targets) {
+        consumers.AddColumnValueFlow(source, target);
+        consumers.AddFp8ValueFlow(source, target);
+      }
     }
     while (!worklist_.empty()) {
       const auto* value = worklist_.back();
@@ -1117,6 +1159,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     PadFp8CastForCubeConsumer(op->var_, call, bridged_args, bridge_stmts);
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
     auto conv_result = ConvertWithCoefficientLayout(*entry, op->var_, call, bridged_args);
+    RestoreWideCastShape(op->var_, call, bridged_args, conv_result);
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
     std::vector<StmtPtr> stmts;
@@ -1384,6 +1427,32 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto active = std::make_shared<Var>("cube_cast_active", narrow->GetType(), call->span_);
     stmts.push_back(std::make_shared<AssignStmt>(active, narrow, call->span_));
     args[0] = std::move(active);
+  }
+
+  void RestoreWideCastShape(const VarPtr& result, const CallPtr& call, const std::vector<ExprPtr>& args,
+                            ConversionResult& conversion) {
+    if (!IsOp(call, "tensor.cast") || args.empty()) return;
+    const auto logical = AsTensorTypeLike(result->GetType());
+    const auto src = As<TileType>(args[0]->GetType());
+    const auto tile = As<TileType>(conversion.result->GetType());
+    if (!logical || logical->dtype_.GetBit() < 16 || !src || !IsMxFp8DataType(src->dtype_) || !tile ||
+        logical->shape_.size() != 2 || tile->shape_.size() != 2 ||
+        AreExprVectorsEqual(tile->shape_, logical->shape_) ||
+        !AreExprVectorsEqual(tile->shape_, BoxCubeMAxis(logical->shape_, 32, 1, call->span_))) {
+      return;
+    }
+
+    const auto cols = GetConstantDimension(logical->shape_[1]);
+    if (!cols || *cols % 16 != 0) return;
+
+    // A widening cast can restore the declared pitch for non-cube consumers.
+    const auto storage = std::make_shared<Var>("wide_cast_storage", tile, call->span_);
+    conversion.prologue.push_back(std::make_shared<AssignStmt>(storage, conversion.result, call->span_));
+    conversion.result = op_registry_.Create(
+        "tile.slice",
+        {storage, MakeShapeTuple(logical->shape_, call->span_), MakeZeroOffsets(2, call->span_),
+         MakeShapeTuple(GetValidShape(logical), call->span_)},
+        call->span_);
   }
 
   ExprPtr LoadTensorOperand(const ExprPtr& source, const Span& span, std::vector<StmtPtr>& stmts) {

@@ -460,6 +460,10 @@ The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_
 
 For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
 
+For a narrow FP8 RHS cast in Vec, the padded pitch is retained for the MX operation.
+To also obtain a compact reshaped FP8 value, reshape the wider source before casting;
+a flat FP8 tile's physical row pitch must be a multiple of 32 bytes.
+
 #### MX / Ascend950: pto-isa constraints
 
 Cube uses separate `TileType::ScaleLeft` and `TileType::ScaleRight` buffers. The logical scale fractal is 32. Loads use `TLoadMxCube*` (AZZ2ZZ) for row-major `mx_a_zz` or col-major `mx_b_nn`. `TMov` `CommonCheckMX` allows UINT8 Mat to FP8E8M0 scale moves. Fill scales only after the destination has been bound to the corresponding Left/Right address. At level3 the scale allocation uses the corresponding payload byte address shifted right by four.
