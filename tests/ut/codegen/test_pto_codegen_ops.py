@@ -29,6 +29,7 @@ from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.diagnostics import InvalidOperationError
 
 # ============================================================================
 # Operation to PTO API Mapping
@@ -3790,6 +3791,64 @@ class TestFixpipeEpilogueCodegen:
             for func in optimized.functions.values()
             if ir.is_incore_type(func.func_type)
         )
+
+    @pytest.mark.parametrize(
+        "layout,shape,arch",
+        [
+            ("NHWC", [1, 2, 16, 32], BackendType.Ascend950),
+            ("NCHW", [1, 32, 2, 16], BackendType.Ascend950),
+            ("NCDHW", [1, 32, 1, 2, 16], BackendType.Ascend950),
+            ("NC1HWC0", [1, 2, 2, 16, 16], BackendType.Ascend910),
+        ],
+    )
+    @pytest.mark.parametrize("per_column", [False, True])
+    def test_conv_store_preserves_destination_layout(self, layout, shape, arch, per_column, tmp_path):
+        scale = (
+            "pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)"
+            if per_column
+            else "0.5"
+        )
+        program = pl.parse_program(f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64],
+             out: pl.Out[pl.Tensor[{shape}, pl.FP16, pl.{layout}]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, {[0] * len(shape)}, out, pre_quant={scale})
+""")
+        mlir = self._generate_mlir_all_incore(program, backend_type=arch)
+        assert f"#pto.conv_layout<{layout.lower()}>" in mlir
+        if find_ptoas_binary() is not None:
+            source = tmp_path / "store.pto"
+            output = tmp_path / "store.cpp"
+            source.write_text(mlir)
+            pto_arch = "a5" if arch == BackendType.Ascend950 else "a3"
+            pto_backend._run_ptoas(str(source), str(output), [f"--pto-arch={pto_arch}", "--pto-level=level3"])
+            cpp = output.read_text()
+            store = re.search(r"TSTORE(?:_FP|<[^\n]+>)\((\w+),", cpp)
+            assert store and f"Layout::{layout}> {store[1]} =" in cpp
+
+    @pytest.mark.parametrize(
+        "arch,layout,gm,window,offsets,error",
+        [
+            (BackendType.Ascend910, "NHWC", [1, 2, 16, 32], [1, 2, 16, 32], [0, 0, 0, 0], "target"),
+            (BackendType.Ascend950, "NCHW", [1, 32, 2, 32], [1, 16, 2, 16], [0, 0, 0, 0], "valid Acc"),
+            (BackendType.Ascend950, "NHWC", [1, 2, 32, 32], [1, 2, 16, 32], [0, 0, 0, 0], "full GM width"),
+            (BackendType.Ascend950, "NCHW", [1, 32, 2, 16], [1, 32, 2, 16], [0, 1, 0, 0], "exceeds"),
+        ],
+    )
+    def test_invalid_conv_store(self, arch, layout, gm, window, offsets, error):
+        source = f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(self, out: pl.Out[pl.Tensor[{gm}, pl.FP16, pl.{layout}]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, {offsets}, out, shapes={window}, pre_quant=0.5)
+"""
+        with pytest.raises((ValueError, InvalidOperationError), match=error):
+            self._generate_mlir_all_incore(pl.parse_program(source), backend_type=arch)
 
     @pytest.fixture
     def vector_fixpipe_program(self):

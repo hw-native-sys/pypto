@@ -501,9 +501,16 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     shapes_tuple = As<ir::MakeTuple>(op->args_[3]);
   }
 
-  if (shapes_tuple) {
-    // N-rank partition path: use the explicit shapes tuple from FlattenTileNdTo2D.
-    const auto& shape_elems = shapes_tuple->elements_;
+  const bool conv_store =
+      tensor_type->tensor_view_ && ir::IsConvTensorLayout(tensor_type->tensor_view_->layout);
+  if (shapes_tuple || conv_store) {
+    const auto& shape_elems = shapes_tuple ? shapes_tuple->elements_ : tensor_type->shape_;
+    if (conv_store) {
+      const bool blocked = tensor_type->tensor_view_->layout == ir::TensorLayout::NC1HWC0;
+      CHECK_SPAN((pto_target == AscendPtoTarget::kA2A3) == blocked, op->span_)
+          << "Convolution GM writeback requires a destination layout supported by the target: "
+          << "NC1HWC0 on A2/A3, NCHW, NHWC or NCDHW on A5";
+    }
     const auto& offset_elems = offsets_tuple->elements_;
     auto partition_dims = GetDimStrings(shape_elems);
     auto offset_codes = GetIndexOffsetCodes(offset_elems, codegen);

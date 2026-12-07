@@ -493,7 +493,8 @@ inline std::vector<ExprPtr> BuildLogicalStridesFromLayout(const std::vector<Expr
   if (ndim == 0) return {};
 
   // NZ / MX join the row-major family once their shapes are blocked.
-  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout)) {
+  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout) ||
+      IsConvTensorLayout(layout)) {
     return BuildRowMajorStrides(shape);
   }
 

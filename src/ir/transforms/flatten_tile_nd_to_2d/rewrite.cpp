@@ -1051,7 +1051,9 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       }
 
       auto out_tensor_type = As<TensorType>(new_args[2]->GetType());
-      if (orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2) {
+      const bool conv_store = out_tensor_type && out_tensor_type->tensor_view_ &&
+                              IsConvTensorLayout(out_tensor_type->tensor_view_->layout);
+      if (!conv_store && orig_tile_type && out_tensor_type && out_tensor_type->shape_.size() > 2) {
         // Inject the tensor-rank partition shape tuple as the 4th argument. It
         // must be a box the destination actually contains, and the offsets are
         // part of deciding that — see ComputeStorePartitionShape for why

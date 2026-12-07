@@ -211,6 +211,10 @@ class TypeResolver:
         "MX_A_ZZ": ir.TensorLayout.MX_A_ZZ,
         "MX_B_NN": ir.TensorLayout.MX_B_NN,
         "MX_A_ND": ir.TensorLayout.MX_A_ND,
+        "NCHW": ir.TensorLayout.NCHW,
+        "NHWC": ir.TensorLayout.NHWC,
+        "NCDHW": ir.TensorLayout.NCDHW,
+        "NC1HWC0": ir.TensorLayout.NC1HWC0,
     }
 
     _MEMORY_SPACE_MAP: dict[str, "ir.MemorySpace"] = {

@@ -1214,5 +1214,60 @@ def test_unboxed_mat_writebacks(case_run):
     case_run.assert_passed()
 
 
+def _conv_store_case(layout, gm, offsets, window):
+    @pl.jit
+    def conv_store(
+        a: pl.Tensor[[32, 32], pl.INT8],
+        b: pl.Tensor[[32, 32], pl.INT8],
+        out: pl.InOut[pl.Tensor[gm, pl.FP16, layout]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            out = pl.tile.store(acc, offsets, out, shapes=window, pre_quant=0.5)
+        return out
+
+    gen = torch.Generator().manual_seed(49)
+    a = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    b = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    output = torch.full(gm, 101, dtype=torch.float16)
+    expected = output.clone()
+    hwc = ((a.float() @ b.float()) * 0.5).reshape(2, 16, 32)
+    if layout == pl.NHWC:
+        panel = hwc
+    elif layout == pl.NC1HWC0:
+        panel = hwc.reshape(2, 16, 2, 16).permute(2, 0, 1, 3)
+    else:
+        panel = hwc.permute(2, 0, 1)
+    region = tuple(slice(start, start + size) for start, size in zip(offsets, window, strict=True))
+    expected[region] = panel.reshape(window)
+    return st.case(
+        conv_store, a, b, output, name=f"conv_store_{layout.name}", golden=lambda _: expected, rtol=0, atol=0
+    )
+
+
+@st.cases(
+    pytest.param(
+        _conv_store_case(pl.NHWC, [1, 2, 16, 64], [0, 0, 0, 16], [1, 2, 16, 32]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NCHW, [1, 64, 2, 32], [0, 16, 0, 8], [1, 32, 2, 16]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NCDHW, [1, 64, 2, 2, 32], [0, 16, 1, 0, 8], [1, 32, 1, 2, 16]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NC1HWC0, [1, 4, 2, 16, 16], [0, 1, 0, 0, 0], [1, 2, 2, 16, 16]),
+        marks=pytest.mark.platforms("a2a3", "a2a3sim"),
+    ),
+)
+def test_quantized_conv_store(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

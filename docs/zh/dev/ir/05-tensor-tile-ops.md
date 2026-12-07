@@ -149,6 +149,14 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
 ### 按列 FIXPIPE 写回 {#per-column-fixpipe-writeback}
 
+向卷积布局的 GM 张量写回时，在目标张量上声明物理布局。Ascend950 支持
+`pl.NHWC`、`pl.NCHW`、`pl.NCDHW`，Ascend910 支持按完整内部通道块写回
+`pl.NC1HWC0`。例如，给定形状为 `[32, 32]` 的 INT32 Acc 和
+`out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`，
+`pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
+写入第 16–47 个通道和第 8–23 列（从 0 开始计数）。偏移与窗口大小均按声明的轴顺序填写；
+省略 `shapes` 时取整个目标张量的形状。
+
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
 Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
 NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)`

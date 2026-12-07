@@ -163,6 +163,14 @@ See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
 ### Per-column FIXPIPE writeback {#per-column-fixpipe-writeback}
 
+For convolution GM output, declare the physical layout on the destination tensor.
+Ascend950 accepts `pl.NHWC`, `pl.NCHW`, and `pl.NCDHW`. Ascend910 accepts
+`pl.NC1HWC0` with a complete inner channel block. For example, given a
+`[32, 32]` INT32 Acc and `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`,
+`pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
+writes channels 16–47 and columns 8–23. Offsets and sizes follow the declared
+axis order. Omitting `shapes` selects the full destination shape.
+
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
 writes a converted NZ Mat tile for reuse by Cube. Use

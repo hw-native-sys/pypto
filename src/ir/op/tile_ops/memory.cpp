@@ -180,6 +180,9 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
                      << " requires first argument to be a TensorType or DistributedTensorType, but got "
                      << args[0]->GetType()->TypeName();
 
+  CHECK_SPAN(!tensor_type->tensor_view_ || !IsConvTensorLayout(tensor_type->tensor_view_->layout),
+             args[0]->span_)
+      << "tile.load from convolution GM requires a convolution tile";
   ValidateDmaInnerStride(tensor_type, args[0]->span_, op_name);
 
   // Second argument must be TupleType (offsets)
@@ -569,6 +572,77 @@ TypePtr DeduceFixpipeMoveType(const TileTypePtr& acc, const ExprPtr& scale_opera
 
 }  // namespace
 
+void ValidateConvStore(const Span& span, const TileType& tile, const TensorType& dst,
+                       const MakeTuple& offsets, const std::vector<ExprPtr>& sizes) {
+  const auto layout = dst.tensor_view_->layout;
+  const bool nhwc = layout == TensorLayout::NHWC;
+  const bool blocked = layout == TensorLayout::NC1HWC0;
+  const bool depth = layout == TensorLayout::NCDHW;
+  const size_t rank = blocked || depth ? 5 : 4;
+  CHECK_SPAN(tile.GetMemorySpace() == MemorySpace::Acc, span)
+      << "Convolution GM writeback requires an Acc source";
+  CHECK_SPAN(dst.shape_.size() == rank && sizes.size() == rank && offsets.elements_.size() == rank, span)
+      << "Expected rank-" << rank << " shape, partition and offsets for " << TensorLayoutToString(layout);
+  const auto& strides = dst.tensor_view_->stride;
+  CHECK_SPAN(strides.empty() || tile_view_semantics::ShapeExprListsEquivalent(
+                                    strides, tensor_view_semantics::BuildRowMajorStrides(dst.shape_)),
+             span)
+      << "Convolution GM writeback requires dense physical tensor strides";
+  const auto valid = tile_view_semantics::GetEffectiveTileView(tile).valid_shape;
+  CHECK_SPAN(tile.shape_.size() == 2, span) << "Convolution TSTORE requires a matrix Acc source";
+  const auto physical_rows = As<ConstInt>(tile.shape_[0]);
+  const auto physical_cols = As<ConstInt>(tile.shape_[1]);
+  CHECK_SPAN(physical_rows && physical_cols && physical_rows->value_ > 0 && physical_rows->value_ <= 65535 &&
+                 physical_cols->value_ > 0 && physical_cols->value_ <= 4095 &&
+                 physical_cols->value_ % 16 == 0,
+             span)
+      << "Convolution TSTORE needs static Acc rows in [1, 65535] and columns divisible by 16 in [16, 4095]";
+
+  for (size_t axis = 0; axis < rank; ++axis) {
+    const auto size = As<ConstInt>(sizes[axis]);
+    const auto parent = As<ConstInt>(dst.shape_[axis]);
+    const auto offset = As<ConstInt>(offsets.elements_[axis]);
+    CHECK_SPAN((!size || size->value_ > 0) && (!offset || offset->value_ >= 0) &&
+                   (!parent || !size ||
+                    (size->value_ <= parent->value_ &&
+                     (!offset || offset->value_ <= parent->value_ - size->value_))),
+               span)
+        << "Convolution TSTORE partition exceeds the GM tensor at axis " << axis;
+  }
+
+  const size_t h = depth ? 3 : (nhwc ? 1 : 2);
+  const size_t w = h + 1;
+  const size_t c = nhwc ? 3 : 1;
+  auto rows = tensor_view_semantics::MakeIndexMul(sizes[h], sizes[w]);
+  auto cols = sizes[c];
+  if (nhwc) {
+    // FIXPIPE advances by one pixel stride across the flattened spatial window.
+    CHECK_SPAN(IsConstValue(sizes[1], 1) || AreExprsEqual(sizes[w], dst.shape_[w]), span)
+        << "Multi-row NHWC stores must span the full GM width";
+    CHECK_SPAN(IsConstValue(sizes[0], 1) ||
+                   (AreExprsEqual(sizes[h], dst.shape_[h]) && AreExprsEqual(sizes[w], dst.shape_[w])),
+               span)
+        << "Multi-batch NHWC stores must span the full spatial plane";
+    rows = tensor_view_semantics::MakeIndexMul(sizes[0], rows);
+  } else {
+    CHECK_SPAN(IsConstValue(sizes[0], 1) && (!depth || IsConstValue(sizes[2], 1)), span)
+        << "Channel-first convolution TSTORE writes one batch and one depth slice per partition";
+    if (blocked) {
+      const auto c0 = As<ConstInt>(sizes[4]);
+      const int64_t block = dst.dtype_ == DataType::INT32 ? 16 : tensor_view_semantics::NzC0Elems(dst.dtype_);
+      CHECK_SPAN(c0 && (c0->value_ == block || (dst.dtype_ == DataType::FP32 && c0->value_ == 16)) &&
+                     AreExprsEqual(sizes[4], dst.shape_[4]) && IsConstValue(offsets.elements_[4], 0),
+                 span)
+          << "NC1HWC0 TSTORE requires complete channel blocks at C0 offset zero";
+      CHECK_SPAN(IsConstValue(sizes[h], 1) || AreExprsEqual(sizes[w], dst.shape_[w]), span)
+          << "Multi-row NC1HWC0 stores must span the full GM width";
+      cols = tensor_view_semantics::MakeIndexMul(cols, sizes[4]);
+    }
+  }
+  CHECK_SPAN(valid.size() == 2 && AreExprsEqual(valid[0], rows) && AreExprsEqual(valid[1], cols), span)
+      << "Convolution GM partition must match the valid Acc rows and channels";
+}
+
 TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
@@ -599,6 +673,11 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
+  if (output_tensor_type->tensor_view_ && IsConvTensorLayout(output_tensor_type->tensor_view_->layout)) {
+    const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
+    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *offsets_tuple,
+                      sizes ? sizes->elements_ : output_tensor_type->shape_);
+  }
   // MX scale tensors are written in their logical 2-D coordinates here. The
   // LegalizeMxScaleTensorViews validates alignment while preserving these
   // coordinates; PTOAS v0.74 constructs the packed physical SFractal descriptor.
@@ -643,11 +722,14 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   MakeTuplePtr shapes_tuple;
   const auto scale = args.size() == 4 ? As<TileType>(args[3]->GetType()) : nullptr;
   if (scale) {
-    CHECK_SPAN(output_tensor_type->shape_.size() == 2 && offsets_tuple->elements_.size() == 2 &&
-                   (!output_tensor_type->tensor_view_ ||
-                    output_tensor_type->tensor_view_->layout == TensorLayout::ND),
+    const auto layout =
+        output_tensor_type->tensor_view_ ? output_tensor_type->tensor_view_->layout : TensorLayout::ND;
+    CHECK_SPAN((IsConvTensorLayout(layout) ||
+                (layout == TensorLayout::ND && output_tensor_type->shape_.size() == 2)) &&
+                   offsets_tuple->elements_.size() == output_tensor_type->shape_.size(),
                args[2]->span_)
-        << op_name << " with a FIXPIPE scale requires a rank-2 ND tensor and two offsets";
+        << op_name
+        << " with a FIXPIPE scale requires a rank-2 ND tensor or a convolution tensor with matching offsets";
     CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant") && GetIntKwarg(kwargs, "atomic", 0) == 0 &&
                    GetIntKwarg(kwargs, "st_phase", 0) == 0 && GetIntKwarg(kwargs, "cache", 0) == 0,
                args[3]->span_)
