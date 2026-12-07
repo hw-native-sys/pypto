@@ -209,6 +209,110 @@ class Before:
     initialize(program)
 
 
+@pytest.mark.parametrize("slot", [0, 1])
+def test_caller_managed_producer_is_scoped_to_its_slot(slot):
+    target = "produced" if slot == 0 else "empty"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([1, 64], pl.FP32, 1.0)
+        produced: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[0], pl.Mem.Vec] = pl.tile.add(seed, seed)
+        empty: pl.Tile[[1, 64], pl.FP32, pl.MemRef("pool", slots=2)[1], pl.Mem.Vec] = pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)
+        flat = pl.reshape({target}, [64])
+        with pl.reg_scope():
+            loaded = pl.reg.load(flat, lanes=64)
+""")
+    if slot == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+@pytest.mark.parametrize(
+    "mask_setup",
+    [
+        "pair = (seed, 0)\n            mask = pair[0]",
+        "for i, (carry,) in pl.range(0, init_values=(seed,)):\n"
+        "                full = pl.reg.active_mask(64, lanes=64)\n"
+        "                mask = pl.yield_(full)",
+    ],
+    ids=["tuple-projection", "zero-trip-loop"],
+)
+def test_all_false_mask_through_tuple_or_loop(mask_setup):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        storage = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            seed = pl.reg.active_mask(0, lanes=64)
+            {mask_setup}
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            written = pl.reg.store(storage, value=value, mask=mask)
+            loaded = pl.reg.load(written, lanes=64)
+""")
+    with pytest.raises(ValueError, match="uninitialized"):
+        initialize(program)
+
+
+@pytest.mark.parametrize("read_view", [False, True])
+def test_dynamic_remote_write_on_selected_view(read_view):
+    target = "view" if read_view else "original"
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, flag: pl.Scalar[pl.BOOL], valid: pl.Scalar[pl.INDEX]):
+        left = pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)
+        right = pl.tile.create([1, 64], pl.FP32, pl.Mem.Vec)
+        if flag:
+            selected = pl.yield_(left)
+        else:
+            selected = pl.yield_(right)
+        window = pl.tile.set_validshape(selected, 1, valid)
+        view = pl.reshape(window, [64])
+        original = pl.reshape(left, [64])
+        pl.tile.mark_remote_written(view)
+        with pl.reg_scope():
+            loaded = pl.reg.load({target}, lanes=1)
+""")
+    if read_view:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+def test_loop_backedge_store_in_constant_branch():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([64], pl.FP32, 1.0)
+        scratch = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, lanes=64)
+                if True:
+                    written = pl.reg.store(scratch, value=value)
+            result = pl.yield_(scratch)
+""")
+    initialize(program)
+
+
 def test_dynamic_store_does_not_hide_earlier_read():
     program = parse_program("""
 import pypto.language as pl

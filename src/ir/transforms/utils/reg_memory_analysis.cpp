@@ -245,8 +245,9 @@ class RegisterRoots : public IRVisitor {
       auto backedge = body->yield_values_[i];
       auto seed = carries[i]->initValue_;
       if (backedge == carries[i]) backedge = seed;
-      mask_loops.emplace(carries[i].get(), std::make_pair(seed, backedge));
-      mask_loops.emplace(results[i].get(), std::make_pair(seed, backedge));
+      mask_loops.emplace(carries[i].get(), std::make_pair(seed, trips && *trips <= 1 ? seed : backedge));
+      mask_loops.emplace(results[i].get(),
+                         std::make_pair(trips && *trips > 0 ? backedge : seed, trips == 0 ? seed : backedge));
     }
     for (const auto& carry : carries) TrackSource(carry->initValue_);
     for (const auto& value : body->yield_values_) TrackSource(value);
@@ -270,7 +271,11 @@ class InitializationChecker : public IRVisitor {
     if (!TracksWrites(expr, root)) return;
     auto begin = TileByteOrigin(tile, SelectionRoot(expr) != nullptr);
     if (!begin || HasDynamicExtents(tile)) {
-      if (caller_managed) MarkCallerManaged(root);
+      if (caller_managed) {
+        MarkViewManaged(expr);
+      } else if (auto view = AsVarLike(expr)) {
+        MarkCallerManaged(view.get());
+      }
       return;
     }
     const auto prefix = InitializedTilePrefix(tile);
@@ -309,7 +314,7 @@ class InitializationChecker : public IRVisitor {
       CopyInitialization(call->args_[0], stmt->var_);
     } else if (auto root = Root(stmt->var_); TracksWrites(stmt->var_, root)) {
       // Transfer semantics for other producers are outside this analysis.
-      MarkCallerManaged(root);
+      MarkViewManaged(stmt->var_);
     }
   }
   void VisitExpr_(const CallPtr& call) override {
@@ -338,7 +343,7 @@ class InitializationChecker : public IRVisitor {
       }
       if (!effect.begin || !effect.end) {
         // Unknown writes delegate initialization to the caller on this path.
-        if (effect.access != ArgEffect::Read) MarkCallerManaged(Root(effect.target));
+        if (effect.access != ArgEffect::Read) MarkViewManaged(effect.target);
         IRVisitor::VisitExpr_(call);
         return;
       }
@@ -351,8 +356,8 @@ class InitializationChecker : public IRVisitor {
       auto root = Root(effect.target);
       if (effect.access == ArgEffect::Read) {
         const bool tracked = selection || roots_.roots.count(effect.root.get());
-        CHECK_SPAN(!tracked || IsCallerManaged(root) || (!selection && HasDynamicExtents(tile)) ||
-                       Contains(root, begin, end),
+        CHECK_SPAN(!tracked || IsCallerManaged(root) || IsCallerManaged(AsVarLike(effect.target).get()) ||
+                       (!selection && HasDynamicExtents(tile)) || Contains(root, begin, end),
                    call->span_)
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
@@ -476,7 +481,19 @@ class InitializationChecker : public IRVisitor {
   [[nodiscard]] bool IsCallerManaged(const Var* root) const { return caller_managed_.count(root) != 0; }
 
   void MarkCallerManaged(const Var* root) {
-    if (caller_managed_.insert(root).second) caller_managed_journal_.push_back(root);
+    if (root && caller_managed_.insert(root).second) caller_managed_journal_.push_back(root);
+  }
+
+  void MarkViewManaged(const ExprPtr& view) {
+    auto tile = As<TileType>(view->GetType());
+    auto root = Root(view);
+    auto origin = TileByteOrigin(tile, SelectionRoot(view) != nullptr);
+    const auto bytes = DenseTileBytes(tile);
+    if (root && origin && bytes > 0 && bytes <= std::numeric_limits<int64_t>::max() - *origin) {
+      Add(root, *origin, *origin + bytes);
+    } else {
+      MarkCallerManaged(AsVarLike(view).get());
+    }
   }
 
   std::vector<const Var*> RollbackCallerManaged(size_t checkpoint) {
@@ -741,6 +758,22 @@ class InitializationChecker : public IRVisitor {
     if (!visited.insert(mask.get()).second) return true;
     if (budget == 0) return false;
     --budget;
+    if (auto field = ProjectField(mask))
+      return CollectStoreMasks(field, lanes, budget, visited, active_by_group);
+    if (auto item = As<TupleGetItemExpr>(mask)) {
+      auto tuple = item->tuple_;
+      while (auto var = AsVarLike(tuple)) {
+        if (budget == 0) return false;
+        --budget;
+        auto definition = roots_.definitions.find(var.get());
+        if (definition == roots_.definitions.end()) break;
+        tuple = definition->second;
+      }
+      if (auto fields = As<MakeTuple>(tuple)) {
+        return CollectStoreMasks(fields->elements_.at(static_cast<size_t>(item->index_)), lanes, budget,
+                                 visited, active_by_group);
+      }
+    }
     if (auto var = AsVarLike(mask)) {
       auto branch = roots_.branches.find(var.get());
       auto loop = roots_.mask_loops.find(var.get());
@@ -811,6 +844,11 @@ class InitializationChecker : public IRVisitor {
     } else if (auto scope = As<RegScopeStmt>(stmt)) {
       ApplyBodyStores(scope->body_, target, incoming, budget);
     } else if (auto branch = As<IfStmt>(stmt)) {
+      if (auto condition = As<ConstBool>(branch->condition_)) {
+        const auto& arm = condition->value_ ? branch->then_body_ : branch->else_body_;
+        ApplyBodyStores(arm->stmts_, target, incoming, budget);
+        return;
+      }
       auto left = incoming;
       auto right = incoming;
       ApplyBodyStores(branch->then_body_->stmts_, target, left, budget);
@@ -872,13 +910,14 @@ class InitializationChecker : public IRVisitor {
     auto dst_origin = TileByteOrigin(dst_tile);
     const auto bytes = DenseMoveBytes(src_tile, dst_tile);
     // A dense move with equal dtype preserves positions relative to the Tile origin.
-    if (!src_root || !src_origin || !dst_origin || IsCallerManaged(src_root) || bytes <= 0 ||
+    if (!src_root || !src_origin || !dst_origin || IsCallerManaged(src_root) ||
+        IsCallerManaged(AsVarLike(source).get()) || bytes <= 0 ||
         bytes > std::numeric_limits<int64_t>::max() - std::max(*src_origin, *dst_origin)) {
-      MarkCallerManaged(dst_root);
+      MarkViewManaged(result);
       return;
     }
     if (src_root == dst_root) {
-      if (src_origin != dst_origin) MarkCallerManaged(dst_root);
+      if (src_origin != dst_origin) MarkViewManaged(result);
       return;
     }
     auto state = initialized_.find(src_root);
@@ -915,10 +954,13 @@ class InitializationChecker : public IRVisitor {
     auto tile = As<TileType>(value->GetType());
     auto root = Root(value);
     auto origin = TileByteOrigin(tile, SelectionRoot(value) != nullptr);
-    YieldRegion region{
-        root, origin,
-        0,    !root || !origin || IsCallerManaged(root) || (!SelectionRoot(value) && HasDynamicExtents(tile)),
-        tile, {}};
+    YieldRegion region{root,
+                       origin,
+                       0,
+                       !root || !origin || IsCallerManaged(root) || IsCallerManaged(AsVarLike(value).get()) ||
+                           (!SelectionRoot(value) && HasDynamicExtents(tile)),
+                       tile,
+                       {}};
     if (root && origin) region.prefix = InitializedPrefix(root, *origin, tile);
     return region;
   }
