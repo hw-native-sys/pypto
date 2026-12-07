@@ -1078,7 +1078,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
     if scatter_wrappers:
-        scratch_bytes = _backend_core.get_handler().get_urma_scatter_scratch_bytes()
+        scratch_bytes = _get_urma_scatter_scratch_bytes()
         adapter = _URMA_SCATTER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", str(scratch_bytes))
         parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
     return "\n".join(parts)
@@ -1874,6 +1874,13 @@ def _get_extra_ptoas_flags() -> list[str]:
     if spec is None:
         raise ValueError("PTO assembly requires an Ascend target specification")
     return spec.extra_ptoas_flags
+
+
+def _get_urma_scatter_scratch_bytes() -> int:
+    spec = _backend_core.get_ascend_urma_spec()
+    if spec is None:
+        raise ValueError("URMA scatter adapter requires an Ascend URMA specification")
+    return spec.scatter_scratch_bytes
 
 
 def _get_ptoas_flags(

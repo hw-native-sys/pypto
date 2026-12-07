@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Compile the URMA async transfer adapter against the A5 runtime headers."""
+"""Verify generated URMA async transfer adapters with device headers and host stubs."""
 
 import os
 import shutil
@@ -16,11 +16,124 @@ import subprocess
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
+from pypto.backend import pto_backend
 from pypto.backend.pto_backend import (
     _URMA_TRANSFER_ADAPTER_TEMPLATE,
     _URMA_TRANSFER_INCLUDE,
     _generate_urma_transfer_adapter,
 )
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.pypto_core import backend
+
+
+@pytest.fixture
+def scatter_get_program():
+    @pl.program
+    class ScatterGet:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            dst: pl.InOut[pl.Tensor[[32], pl.FP32]],
+            src: pld.DistributedTensor[[32], pl.FP32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            session = pld.system.make_session(pld.get_comm_ctx(src))
+            _dst, event = pld.tile.get_async(dst, peer, src, session)
+            pld.system.defer_wait_event(event, session)
+
+    return ScatterGet
+
+
+@pytest.fixture
+def lowered_scatter_get_program(scatter_get_program):
+    backend.set_backend_type(backend.BackendType.Ascend950)
+    return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(scatter_get_program)
+
+
+def test_urma_scatter_adapter_uses_target_scratch_bytes(lowered_scatter_get_program):
+    spec = backend.get_ascend_urma_spec()
+    assert spec is not None
+    func = lowered_scatter_get_program.get_function("kernel")
+    assert func is not None
+    adapter = _generate_urma_transfer_adapter(func)
+    slots_expr = f"{spec.scatter_scratch_bytes} / sizeof(PyptoScatterDescriptors)"
+    assert "__PYPTO_SCATTER_BYTES__" not in adapter
+    assert f"constexpr auto slots = {slots_expr};" in adapter
+    assert "pypto_urma_scatter_get_f32" in adapter
+
+
+def test_urma_scatter_adapter_requires_urma_spec(scatter_get_program):
+    backend.set_backend_type(backend.BackendType.Ascend910)
+    func = scatter_get_program.get_function("kernel")
+    assert func is not None
+    with pytest.raises(ValueError, match="URMA scatter adapter requires an Ascend URMA specification"):
+        _generate_urma_transfer_adapter(func)
+
+
+def test_generate_urma_scatter_wrapper(lowered_scatter_get_program, tmp_path, monkeypatch):
+    spec = backend.get_ascend_urma_spec()
+    assert spec is not None
+
+    def compile_stub(pto_code, name, *_args):
+        assert "func.call @pypto_urma_scatter_get_f32(" in pto_code
+        return f"__global__ AICORE void {name}() {{}}"
+
+    monkeypatch.setattr(pto_backend, "_compile_pto_module", compile_stub)
+    files = pto_backend.generate(lowered_scatter_get_program, str(tmp_path), skip_ptoas=False)
+    cpp = files["kernels/aiv/kernel.cpp"]
+    assert "__PYPTO_SCATTER_BYTES__" not in cpp
+    assert f"constexpr auto slots = {spec.scatter_scratch_bytes} / sizeof(PyptoScatterDescriptors);" in cpp
+    assert 'extern "C" { static __aicore__ void pypto_urma_scatter_get_f32(' in cpp
+
+
+def test_urma_scatter_adapter_compiles_with_host_stubs(lowered_scatter_get_program, tmp_path):
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("A C++ compiler is required")
+    func = lowered_scatter_get_program.get_function("kernel")
+    assert func is not None
+    # Enable the adapter and instantiate its template through the generated f32 wrapper.
+    preamble = """\
+#include <cstdint>
+#define __aicore__
+#define __gm__
+#define __CPU_SIM
+#define PTO_URMA_SUPPORTED
+constexpr int SIMPLER_ERROR_ASYNC_COMPLETION_INVALID = 1;
+struct AsyncCtx {};
+AsyncCtx get_async_ctx(int64_t*);
+struct CommContext { uint32_t rankNum, rankId; uint64_t windowsIn[2], winSize; };
+struct Workspace { uint64_t addr; };
+enum class CommWorkspaceKind { URMA };
+template <CommWorkspaceKind> Workspace& comm_workspace(CommContext&);
+namespace simpler::urma { bool valid_domain_workspace(const Workspace&); }
+namespace pto2::detail {
+void set_urma_error(AsyncCtx&, int);
+void defer_flush(AsyncCtx&);
+}
+namespace pto2::urma_backend {
+template <typename T> T* peer_mr_ptr(uint8_t*, uint32_t, uint64_t);
+}
+namespace pto::comm {
+struct ScatterSegment { uint8_t* addr; uint32_t length; };
+struct ScatterSource { uint8_t* addr; uint32_t segCount, peer; };
+struct AsyncSession {
+  bool valid;
+  struct { struct { uint32_t qpCount; } urma; } cfg;
+  uint32_t qpIdxBase;
+  uint8_t* contextGm;
+};
+}
+struct Request {};
+Request UrmaTget(pto::comm::ScatterSegment*, int, pto::comm::ScatterSource*, int);
+void send_request_entry(AsyncCtx&, Request, pto::comm::AsyncSession&);
+"""
+    source = tmp_path / "urma_scatter_adapter.cpp"
+    source.write_text(preamble + _generate_urma_transfer_adapter(func))
+    result = subprocess.run(
+        [compiler, "-std=c++17", "-fsyntax-only", str(source)], capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_urma_adapter_compiles_with_a5_runtime(tmp_path):
