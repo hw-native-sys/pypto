@@ -200,6 +200,35 @@ class Before:
             initialize(program)
 
 
+@pytest.mark.parametrize("lanes", [32, 64])
+def test_static_mask_through_branch_and_copy(lanes):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        buf = pl.tile.create([64], pl.FP32, pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            if condition:
+                left = pl.reg.active_mask(32, lanes=64)
+                mask = pl.yield_(left)
+            else:
+                right = pl.reg.active_mask(16, lanes=64)
+                mask = pl.yield_(right)
+            alias = mask
+            written = pl.reg.store(buf, value=value, mask=alias)
+            loaded = pl.reg.load(written, lanes={lanes})
+""")
+    if lanes == 32:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 def test_fresh_tile_is_not_initialized_by_valid_shape():
     with pytest.raises(ValueError, match="uninitialized") as error:
         initialize(memory_program())
@@ -703,6 +732,38 @@ class Before:
     else:
         with pytest.raises(ValueError, match="uninitialized"):
             initialize(program)
+
+
+def test_join_tracks_both_vf_tuple_sources():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.VF)
+    def pair(
+        self, x: pl.Tile[[64], pl.FP32, pl.Mem.Vec], y: pl.Tile[[64], pl.FP32, pl.Mem.Vec]
+    ) -> tuple[pl.Tile[[64], pl.FP32, pl.Mem.Vec], pl.Tile[[64], pl.FP32, pl.Mem.Vec]]:
+        with pl.reg_scope():
+            unused = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        return x, y
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, condition: pl.Scalar[pl.BOOL]):
+        companion = pl.tile.full([64], pl.FP32, 0.0)
+        if condition:
+            left = pl.tile.full([64], pl.FP32, 1.0)
+            pair_left = self.pair(left, companion)
+            selected = pl.yield_(pair_left)
+        else:
+            right = pl.tile.full([64], pl.FP32, 2.0)
+            pair_right = self.pair(right, companion)
+            selected = pl.yield_(pair_right)
+        field = selected[0]
+        with pl.reg_scope():
+            loaded = pl.reg.load(field, lanes=64)
+""")
+    initialize(program)
 
 
 def test_join_allows_received_tile_without_memref():

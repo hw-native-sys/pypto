@@ -151,6 +151,7 @@ class RegisterRoots : public IRVisitor {
   std::map<const Var*, std::pair<ExprPtr, ExprPtr>> branches;
   std::set<const Var*> sources;
   std::set<const Var*> loop_results;
+  std::map<const Var*, std::pair<ExprPtr, ExprPtr>> mask_loops;
   [[nodiscard]] const Var* StorageSource(const ExprPtr& value) const {
     auto var = AsVarLike(value);
     auto found = aliases_.find(var.get());
@@ -165,6 +166,9 @@ class RegisterRoots : public IRVisitor {
     }
     if (auto call = As<Call>(stmt->value_)) {
       if (IsOp(call, "tile.move")) TrackSource(call->args_[0]);
+      if (auto helper = ResolveVFCall(call, program)) {
+        for (const auto& argument : VFReturnedArguments(helper, call)) TrackSource(argument);
+      }
     }
     auto source = op_predicates::GetBufferAliasSource(stmt->value_);
     if (auto var = AsVarLike(source)) {
@@ -230,7 +234,15 @@ class RegisterRoots : public IRVisitor {
 
   void TrackLoop(const std::vector<IterArgPtr>& carries, const std::vector<VarPtr>& results,
                  const ControlFlowBodyPtr& body) {
-    for (const auto& result : results) loop_results.insert(result.get());
+    for (size_t i = 0; i < results.size(); ++i) {
+      loop_results.insert(results[i].get());
+      if (!As<RegType>(carries[i]->GetType())) continue;
+      auto backedge = body->yield_values_[i];
+      auto seed = carries[i]->initValue_;
+      if (backedge == carries[i]) backedge = seed;
+      mask_loops.emplace(carries[i].get(), std::make_pair(seed, backedge));
+      mask_loops.emplace(results[i].get(), std::make_pair(seed, backedge));
+    }
     for (const auto& carry : carries) TrackSource(carry->initValue_);
     for (const auto& value : body->yield_values_) TrackSource(value);
   }
@@ -278,15 +290,6 @@ class InitializationChecker : public IRVisitor {
         tuple_fields_[stmt->var_.get()] = std::move(returned);
       }
       return;
-    }
-    if (IsOp(call, "reg.full_mask")) {
-      masks_[stmt->var_.get()] = As<RegType>(stmt->var_->GetType())->GetShape();
-    } else if (IsOp(call, "reg.active_mask")) {
-      // Runtime counts may be zero, so they establish no definite initialized
-      // prefix. Keep them unknown instead of assuming a constant operand.
-      if (auto active = As<ConstInt>(call->args_[0])) {
-        masks_[stmt->var_.get()] = active->value_;
-      }
     }
     auto tile = As<TileType>(stmt->var_->GetType());
     if (!tile) return;
@@ -349,14 +352,7 @@ class InitializationChecker : public IRVisitor {
             << "reg.load reads an uninitialized interval";
       } else if (TracksWrites(effect.target, root)) {
         const auto reg = As<RegType>(call->args_[2]->GetType());
-        int64_t active = reg->GetShape();
-        if (effect.mask) {
-          auto mask = AsVarLike(effect.mask);
-          auto it = masks_.find(mask.get());
-          // A runtime mask may enable any lane in the store footprint.
-          // Only a known mask can rule out writes to its inactive lanes.
-          if (it != masks_.end()) active = it->second;
-        }
+        const auto active = ActiveLanes(effect.mask, reg->GetShape());
         const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
         const int64_t block = 32 / bytes;
         // Credit only written blocks; the enclosing interval contains gaps.
@@ -624,6 +620,34 @@ class InitializationChecker : public IRVisitor {
     return {};
   }
 
+  [[nodiscard]] int64_t ActiveLanes(const ExprPtr& mask, int64_t lanes) const {
+    size_t budget = kMaxValueLookups;
+    return ActiveLanes(mask, lanes, budget);
+  }
+
+  [[nodiscard]] int64_t ActiveLanes(const ExprPtr& mask, int64_t lanes, size_t& budget) const {
+    if (!mask || budget == 0) return lanes;
+    --budget;
+    auto var = AsVarLike(mask);
+    if (var) {
+      auto branch = roots_.branches.find(var.get());
+      auto loop = roots_.mask_loops.find(var.get());
+      if (branch != roots_.branches.end() || loop != roots_.mask_loops.end()) {
+        const auto& inputs = branch != roots_.branches.end() ? branch->second : loop->second;
+        auto left = ActiveLanes(inputs.first, lanes, budget);
+        auto right = ActiveLanes(inputs.second, lanes, budget);
+        // The largest possible prefix bounds writes on every runtime choice.
+        return std::max(left, right);
+      }
+      auto definition = roots_.definitions.find(var.get());
+      if (definition != roots_.definitions.end()) return ActiveLanes(definition->second, lanes, budget);
+    }
+    if (auto call = As<Call>(mask); IsOp(call, "reg.active_mask")) {
+      if (auto active = As<ConstInt>(call->args_[0])) return active->value_;
+    }
+    return lanes;
+  }
+
   void AddIncomingStore(const CallPtr& call, YieldRegion& incoming) const {
     const auto tile = As<TileType>(call->args_[0]->GetType());
     auto effect = GetRegMemoryEffect(call);
@@ -639,16 +663,7 @@ class InitializationChecker : public IRVisitor {
     }
     const auto begin = *effect.begin * bytes;
     if (begin < *origin || begin - *origin > incoming.prefix) return;
-    auto active = As<RegType>(call->args_[2]->GetType())->GetShape();
-    if (effect.mask) {
-      auto mask = roots_.definitions.find(AsVarLike(effect.mask).get());
-      if (mask != roots_.definitions.end()) {
-        auto generator = As<Call>(mask->second);
-        if (IsOp(generator, "reg.active_mask")) {
-          if (auto count = As<ConstInt>(generator->args_[0])) active = count->value_;
-        }
-      }
-    }
+    const auto active = ActiveLanes(effect.mask, As<RegType>(call->args_[2]->GetType())->GetShape());
     const auto end = (*effect.begin + std::min(active, *effect.end - *effect.begin)) * bytes;
     incoming.prefix = std::min(DenseTileBytes(tile), std::max(incoming.prefix, end - *origin));
     incoming.origin = origin;
@@ -840,11 +855,6 @@ class InitializationChecker : public IRVisitor {
   ProgramPtr program_;
   // Bytes that may be initialized on each reaching path, shared by Tile aliases of a MemRef base.
   std::map<const Var*, Intervals> initialized_;
-  // Known true-prefix lane counts for direct full_mask/active_mask results.
-  // Not rolled back: SSA identity and scope/dominance validation prevent a
-  // branch-local definition from being used outside its legal scope. Carries
-  // and mask expressions are not propagated and remain unknown here.
-  std::map<const Var*, int64_t> masks_;
   // Reversible interval edits; checkpoints avoid copying the entire state.
   std::vector<Change> journal_;
 
