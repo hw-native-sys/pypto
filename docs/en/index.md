@@ -137,9 +137,19 @@ Write thread-level computation inside an AIV kernel for irregular access and con
 
 </div>
 
+<div class="home-doc-card home-runtime-card" markdown="1">
+
+### Simpler runtime
+
+Schedules tasks, manages dependencies and executes compiled PyPTO programs on the device.
+
+[Explore Simpler documentation →](https://www.pypto.ai/simpler/)
+
+</div>
+
 <div class="home-more" markdown="1">
 
-[Developer documentation](dev/index.md) · [PTO ISA reference](reference/index.md) · [Simpler runtime](https://www.pypto.ai/simpler/) · [GitHub](https://github.com/hw-native-sys/pypto)
+[Developer documentation](dev/index.md) · [PTO ISA reference](reference/index.md) · [GitHub](https://github.com/hw-native-sys/pypto)
 
 </div>
 </div>

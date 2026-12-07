@@ -137,9 +137,19 @@ def add(a: pl.Tensor,
 
 </div>
 
+<div class="home-doc-card home-runtime-card" markdown="1">
+
+### Simpler 运行时
+
+负责 PyPTO 编译产物的任务调度、依赖管理和设备执行。
+
+[进入 Simpler 文档 →](https://www.pypto.ai/simpler/)
+
+</div>
+
 <div class="home-more" markdown="1">
 
-[开发者文档](dev/index.md) · [PTO ISA 参考](reference/index.md) · [Simpler 运行时](https://www.pypto.ai/simpler/) · [GitHub](https://github.com/hw-native-sys/pypto)
+[开发者文档](dev/index.md) · [PTO ISA 参考](reference/index.md) · [GitHub](https://github.com/hw-native-sys/pypto)
 
 </div>
 </div>
