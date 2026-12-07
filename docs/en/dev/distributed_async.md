@@ -36,7 +36,7 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
 
-`pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a window in the destination domain. For an ordinary GM source, the compiler emits GM cache maintenance and a fence before submitting the transfer.
+`pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a window in the destination domain. For an ordinary GM source, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
 
 Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. For dynamic extents and view offsets, the caller must ensure at execution time that the byte count stays within the limit and both endpoint ranges remain valid; the adapter does not perform runtime capacity or bounds checks.
 

@@ -44,6 +44,10 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
 
+## Gather PUT 的普通 GM 源
+
+A5 上的 `pld.tile.put_async` 读取普通 GM 源之前，该 pass 检查当前直线代码块中的前序写入。GM 栅栏等待尚未完成的 Vec 到 GM 的 MTE3 Tile 写入。没有再次发生可能与源别名的写入时，后续 PUT 可以复用该栅栏。内核入口的只读源无需额外发布。即便输入 GM 张量具有不同的 IR 标识，也可能共享存储，因此可能别名的写入共享发布状态。对于控制流边界以及未知或 Scalar 写入，无法证明源已发布时，该 pass 会保守地生成整 GM 缓存维护和 GM 栅栏。描述符发布仍由 Gather 适配器执行单缓存行清理和 DDR 屏障。
+
 ## 本 pass 插入什么
 
 发布和信号等待的结构遍历插入以下标记。
