@@ -20,11 +20,13 @@ def test_nested_scope_propagates_external_use():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.cluster():
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="kernel"):
                     y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
     @pl.program
     class Expected:
@@ -34,10 +36,12 @@ def test_nested_scope_propagates_external_use():
             return y
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.cluster():
                 y = self.kernel(x)
-            return y
+            return pl.assemble(destination, y, [0])
 
     after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
     ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
@@ -130,7 +134,7 @@ def test_live_write_alias_remains_an_output():
     class Before:
         @pl.function
         def main(
-            self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Tensor[[16, 32], pl.FP32]
+            self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
         ) -> pl.Tensor[[16, 32], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="kernel"):
                 updated = pl.assemble(dst, x, [0, 0])
@@ -147,7 +151,7 @@ def test_live_write_alias_remains_an_output():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
-            self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Tensor[[16, 32], pl.FP32]
+            self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
         ) -> pl.Tensor[[16, 32], pl.FP32]:
             updated = self.kernel(dst, x)
             return updated

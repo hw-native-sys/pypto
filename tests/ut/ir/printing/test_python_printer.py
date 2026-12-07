@@ -1777,8 +1777,8 @@ def test_generic_attr_in_attrs_dict_roundtrips():
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(
+        ):
+            _r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(
                 a,
                 b,
                 attrs={
@@ -1786,7 +1786,6 @@ def test_generic_attr_in_attrs_dict_roundtrips():
                     "arg_direction_overrides": [1],
                 },
             )
-            return r
 
     printed = python_print(Prog)
     assert "arg_direction_overrides" in printed, printed
@@ -1831,9 +1830,8 @@ def test_generic_empty_vector_attr_roundtrips():
             self,
             a: pl.Tensor[[16, 16], pl.FP32],
             b: pl.Tensor[[16, 16], pl.FP32],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(a, b, attrs={"arg_direction_overrides": []})
-            return r
+        ):
+            _r: pl.Tensor[[16, 16], pl.FP32] = self.kernel(a, b, attrs={"arg_direction_overrides": []})
 
     reparsed = pl.parse_program(python_print(Prog))
     ir.assert_structural_equal(Prog, reparsed)
@@ -2088,7 +2086,7 @@ def test_keyword_named_tile_op_round_trips(dsl_name):
             self,
             a: pl.Tensor[[128, 128], pl.INT32],
             b: pl.Tensor[[128, 128], pl.INT32],
-            output: pl.Tensor[[128, 128], pl.INT32],
+            output: pl.Out[pl.Tensor[[128, 128], pl.INT32]],
         ) -> pl.Tensor[[128, 128], pl.INT32]:
             tile_a: pl.Tile[[32, 32], pl.INT32] = pl.load(a, [0, 0], [32, 32])
             tile_b: pl.Tile[[32, 32], pl.INT32] = pl.load(b, [0, 0], [32, 32])
@@ -2112,10 +2110,11 @@ def test_keyword_named_tensor_op_round_trips(dsl_name):
             self,
             x: pl.Tensor[[128, 128], pl.INT16],
             mask: pl.Tensor[[128, 128], pl.INT16],
+            destination: pl.Out[pl.Tensor[[128, 128], pl.INT16]],
         ) -> pl.Tensor[[128, 128], pl.INT16]:
             masked: pl.Tensor[[128, 128], pl.INT16] = pl.tensor.and_(x, mask)
             merged: pl.Tensor[[128, 128], pl.INT16] = pl.tensor.or_(masked, mask)
-            return pl.tensor.not_(merged)
+            return pl.assemble(destination, pl.tensor.not_(merged), [0, 0])
 
     printed = python_print(Program, format=False)
     assert f"pl.tensor.{dsl_name}(" in printed

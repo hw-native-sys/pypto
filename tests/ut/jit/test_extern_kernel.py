@@ -204,11 +204,11 @@ def test_signature_only_extern_tuple_outputs_feed_later_kernels(tmp_path, core_t
     @pl.jit
     def entry(
         a: pl.Tensor,
-        y: pl.Out[pl.Tensor],
-        z: pl.Out[pl.Tensor],
         y_result: pl.Out[pl.Tensor],
         z_result: pl.Out[pl.Tensor],
     ):
+        y = pl.create_tensor([_PAIR_ROWS, _PAIR_COLS], dtype=_PAIR_DTYPE)
+        z = pl.create_tensor([_PAIR_ROWS, 1], dtype=pl.FP32)
         quantized, scales = pair(a, y, z)
         y_result = consume_y(quantized, y_result)
         z_result = consume_z(scales, z_result)
@@ -219,9 +219,7 @@ def test_signature_only_extern_tuple_outputs_feed_later_kernels(tmp_path, core_t
     a = torch.empty(_PAIR_ROWS, _PAIR_COLS, dtype=torch.float32)
     y = torch.empty(_PAIR_ROWS, _PAIR_COLS, dtype=torch.int8)
     z = torch.empty(_PAIR_ROWS, 1, dtype=torch.float32)
-    config, program = _generate_external_config(
-        entry, (a, y, z, torch.empty_like(y), torch.empty_like(z)), tmp_path
-    )
+    config, program = _generate_external_config(entry, (a, y, z), tmp_path)
     assert config
 
     expected = [ir.TensorType([16, 16], pl.INT8), ir.TensorType([16, 1], pl.FP32)]
@@ -981,8 +979,14 @@ def test_extern_return_metadata_reaches_incore_consumer(tmp_path, core_type, key
         "subset": ("second",),
         "repeated": ("second", "second"),
     }[case]
-    second_annotation = "pl.Tensor" if case == "readonly-scratch" else "pl.Out[pl.Tensor]"
-    call_args = "second=second, first=first" if keyword_args else "first, second"
+    readonly = case == "readonly-scratch"
+    parameters = (
+        "second: pl.Tensor, first: pl.Out[pl.Tensor]"
+        if readonly
+        else "first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]"
+    )
+    positional = "second, first" if readonly else "first, second"
+    call_args = "second=second, first=first" if keyword_args else positional
     targets = [f"result{i}" for i in range(len(returned))]
     consumers = "\n".join(
         f"    output{i} = consume{i}({target}, output{i})" for i, target in enumerate(targets)
@@ -1000,18 +1004,24 @@ def consume{i}(value: pl.Tensor, output: pl.Out[pl.Tensor]):
         for i in range(len(returned))
     )
     outputs = ", ".join(f"output{i}: pl.Out[pl.Tensor]" for i in range(len(returned)))
+    second_buffer = (
+        "second_sample" if readonly else "pl.create_tensor(second_sample.shape, second_sample.dtype)"
+    )
+    output_names = ", ".join(f"output{i}" for i in range(len(returned)))
     module_path = tmp_path / "extern_return_metadata.py"
     module_path.write_text(
         f"""import pypto.language as pl
 @pl.jit.extern(core_type={core_type!r}, {source_arg})
-def producer(first: pl.Out[pl.Tensor], second: {second_annotation}):
+def producer({parameters}):
     return {", ".join(returned)}
 {consumer_defs}
 @pl.jit
-def entry(first: pl.Out[pl.Tensor], second: {second_annotation}, {outputs}):
+def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
+    first = pl.create_tensor(first_sample.shape, first_sample.dtype)
+    second = {second_buffer}
     {", ".join(targets)} = producer({call_args})
 {consumers}
-    return {", ".join(f"output{i}" for i in range(len(returned)))}
+    return {output_names}
 """
     )
     entry = _load_jit_module(module_path).entry

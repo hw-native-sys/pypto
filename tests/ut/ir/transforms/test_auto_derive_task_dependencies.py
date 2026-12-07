@@ -152,15 +152,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced)
-                return out
+                    (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -180,15 +179,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced)
-                return out
+                    (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -201,19 +199,18 @@ class TestAutoDeriveTaskDependencies:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def read1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def read1(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
-            def read2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def read2(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
-                    _a, _tid = pl.submit(self.read1, x)
-                    b, _ = pl.submit(self.read2, x)
-                return b
+                    (), _tid = pl.submit(self.read1, x)
+                    (), _ = pl.submit(self.read2, x)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         read2_call = _user_calls(out, "read2")[0]
@@ -234,11 +231,10 @@ class TestAutoDeriveTaskDependencies:
                 self,
                 first: pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 0, 256)],
                 second: pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 0, 256)],
-            ) -> pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 0, 256)]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     _first, first_tid = pl.submit(self.fill, first)
-                    out, _ = pl.submit(self.fill, second)
-                return out
+                    _out, _ = pl.submit(self.fill, second)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         second_fill = _user_calls(out, "fill")[1]
@@ -250,8 +246,8 @@ class TestAutoDeriveTaskDependencies:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def read(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def read(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
             def fill(
@@ -261,11 +257,10 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
-                    _seen, reader_tid = pl.submit(self.read, scratch)
-                    out, _ = pl.submit(self.fill, scratch)
-                return out
+                    (), reader_tid = pl.submit(self.read, scratch)
+                    _out, _ = pl.submit(self.fill, scratch)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         fill_call = _user_calls(out, "fill")[0]
@@ -284,14 +279,13 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced, _producer_tid = pl.submit(self.fill, scratch)
-                out, _ = pl.submit(self.consume, produced)
-                return out
+                (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog)
         assert "compiler_manual_dep_edges" not in _printed(out)
@@ -307,15 +301,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced)
-                return out
+                    (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -335,15 +328,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced = self.fill(scratch)
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -364,15 +356,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced)
-                return out
+                    (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -391,15 +382,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced, allow_early_resolve=True)
-                return out
+                    (), _ = pl.submit(self.consume, produced, allow_early_resolve=True)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -423,11 +413,10 @@ class TestAutoDeriveTaskDependencies:
                 return x
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.mutate, produced)
-                return out
+                    _out, _ = pl.submit(self.mutate, produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         mutate_call = _user_calls(out, "mutate")[0]
@@ -477,8 +466,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -486,13 +475,12 @@ class TestAutoDeriveTaskDependencies:
                 scratch: pl.Tensor[[64], pl.FP32],
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
                     produced = self.fill(produced)
                     gathered = pl.tensor.gather(src, -1, index)
-                    out, _ = pl.submit(self.consume, gathered)
-                return out
+                    (), _ = pl.submit(self.consume, gathered)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -512,24 +500,23 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def unrelated(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def unrelated(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 other: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, producer_tid = pl.submit(self.fill, scratch)
-                    _unused, user_tid = pl.submit(self.unrelated, other)
-                    out, _ = pl.submit(self.consume, produced, deps=[user_tid])
-                return out
+                    (), user_tid = pl.submit(self.unrelated, other)
+                    (), _ = pl.submit(self.consume, produced, deps=[user_tid])
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -549,15 +536,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, producer_tid = pl.submit(self.fill, scratch)
-                    out, _ = pl.submit(self.consume, produced, deps=[producer_tid])
-                return out
+                    (), _ = pl.submit(self.consume, produced, deps=[producer_tid])
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -603,17 +589,16 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[32], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     left = scratch[0:32]
                     right = scratch[32:64]
                     _produced, producer_tid = pl.submit(self.fill, left)
-                    out, _ = pl.submit(self.consume, right)
-                return out
+                    (), _ = pl.submit(self.consume, right)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         assert "compiler_manual_dep_edges" not in _printed(out)
@@ -646,12 +631,8 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND),
                 ],
-            ) -> pl.Tensor[
-                [32, 32],
-                pl.FP32,
-                pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND),
-            ]:
-                return x
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -661,17 +642,12 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND),
                 ],
-            ) -> pl.Tensor[
-                [32, 32],
-                pl.FP32,
-                pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND),
-            ]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     top = scratch[0:32, 0:32]
                     bottom = scratch[32:64, 0:32]
                     _produced, producer_tid = pl.submit(self.fill, top)
-                    out, _ = pl.submit(self.consume, bottom)
-                return out
+                    (), _ = pl.submit(self.consume, bottom)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         assert "compiler_manual_dep_edges" not in _printed(out)
@@ -704,12 +680,8 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND),
-            ]:
-                return x
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -719,17 +691,12 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND),
-            ]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     top = scratch[0:16, 0:32]
                     bottom = scratch[16:32, 0:32]
                     _produced, producer_tid = pl.submit(self.fill, top)
-                    out, _ = pl.submit(self.consume, bottom)
-                return out
+                    (), _ = pl.submit(self.consume, bottom)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -765,12 +732,8 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN),
-            ]:
-                return x
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -780,17 +743,12 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[1, 32], layout=pl.TensorLayout.DN),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[1, 16], layout=pl.TensorLayout.DN),
-            ]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     top = scratch[0:16, 0:32]
                     bottom = scratch[16:32, 0:32]
                     _produced, producer_tid = pl.submit(self.fill, top)
-                    out, _ = pl.submit(self.consume, bottom)
-                return out
+                    (), _ = pl.submit(self.consume, bottom)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -826,12 +784,8 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND, valid_shape=[15, 32]),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND, valid_shape=[15, 32]),
-            ]:
-                return x
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -841,17 +795,12 @@ class TestAutoDeriveTaskDependencies:
                     pl.FP32,
                     pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND, valid_shape=[31, 32]),
                 ],
-            ) -> pl.Tensor[
-                [16, 32],
-                pl.FP32,
-                pl.TensorView(stride=[32, 1], layout=pl.TensorLayout.ND, valid_shape=[15, 32]),
-            ]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     top = scratch[0:16, 0:32]
                     bottom = scratch[16:32, 0:32]
                     _produced, producer_tid = pl.submit(self.fill, top)
-                    out, _ = pl.submit(self.consume, bottom)
-                return out
+                    (), _ = pl.submit(self.consume, bottom)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -871,17 +820,16 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[32], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     left = scratch[0:32]
                     mid = scratch[16:48]
                     _produced, producer_tid = pl.submit(self.fill, left)
-                    out, _ = pl.submit(self.consume, mid)
-                return out
+                    (), _ = pl.submit(self.consume, mid)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -900,17 +848,16 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[32], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     left = scratch[0:32]
                     mid = scratch[16:48]
                     _produced, producer_tid = pl.submit(self.fill, left)
-                    out, _ = pl.submit(self.consume, mid)
-                return out
+                    (), _ = pl.submit(self.consume, mid)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -930,21 +877,20 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[32], pl.FP32]) -> pl.Tensor[[32], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[32], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 offset: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[32], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     left = scratch[0:32]
                     dynamic = pl.slice(scratch, [32], [offset])
                     _produced, producer_tid = pl.submit(self.fill, left)
-                    out, _ = pl.submit(self.consume, dynamic)
-                return out
+                    (), _ = pl.submit(self.consume, dynamic)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -999,8 +945,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -1008,7 +954,7 @@ class TestAutoDeriveTaskDependencies:
                 left: pl.Tensor[[64], pl.FP32],
                 right: pl.Tensor[[64], pl.FP32],
                 cond: pl.Scalar[pl.BOOL],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced_left, left_tid = pl.submit(self.fill, left)
                     produced_right, right_tid = pl.submit(self.fill, right)
@@ -1016,8 +962,7 @@ class TestAutoDeriveTaskDependencies:
                         selected = pl.yield_(produced_left)
                     else:
                         selected = pl.yield_(produced_right)
-                    out, _ = pl.submit(self.consume, selected)
-                return out
+                    (), _ = pl.submit(self.consume, selected)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1035,22 +980,21 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 left: pl.Tensor[[64], pl.FP32],
                 right: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced_left, left_tid = pl.submit(self.fill, left)
                     produced_right, right_tid = pl.submit(self.fill, right)
                     for _i, (selected_iter,) in pl.range(0, 4, init_values=(produced_left,)):
                         selected = pl.yield_(produced_right)
-                    out, _ = pl.submit(self.consume, selected)
-                return out
+                    (), _ = pl.submit(self.consume, selected)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1068,8 +1012,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -1078,7 +1022,7 @@ class TestAutoDeriveTaskDependencies:
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
                 cond: pl.Scalar[pl.BOOL],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
                     dynamic = pl.tensor.gather(src, -1, index)
@@ -1086,8 +1030,7 @@ class TestAutoDeriveTaskDependencies:
                         selected = pl.yield_(produced)
                     else:
                         selected = pl.yield_(dynamic)
-                    out, _ = pl.submit(self.consume, selected)
-                return out
+                    (), _ = pl.submit(self.consume, selected)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1105,8 +1048,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -1114,14 +1057,13 @@ class TestAutoDeriveTaskDependencies:
                 scratch: pl.Tensor[[4, 8], pl.FP32],
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
                     dynamic = pl.tensor.gather(src, -1, index)
                     for _i, (selected_iter,) in pl.range(0, 4, init_values=(produced,)):
                         selected = pl.yield_(dynamic)
-                    out, _ = pl.submit(self.consume, selected)
-                return out
+                    (), _ = pl.submit(self.consume, selected)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1142,19 +1084,18 @@ class TestAutoDeriveTaskDependencies:
             def consume(
                 self,
                 x: pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 128, 256)],
-            ) -> pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 128, 256)]:
-                return x
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 left: pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 0, 256)],
                 right: pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 128, 256)],
-            ) -> pl.Tensor[[64], pl.FP32, pl.MemRef("shared_ddr", 128, 256)]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     _produced, producer_tid = pl.submit(self.fill, left)
-                    out, _ = pl.submit(self.consume, right)
-                return out
+                    (), _ = pl.submit(self.consume, right)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1173,15 +1114,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced = self.fill(scratch)
-                    out, _ = pl.submit(self.consume, produced)
-                return out
+                    (), _ = pl.submit(self.consume, produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1196,19 +1136,18 @@ class TestAutoDeriveTaskDependencies:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[4, 8], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     gathered = pl.tensor.gather(src, -1, index)
-                    out, _ = pl.submit(self.consume, gathered)
-                return out
+                    (), _ = pl.submit(self.consume, gathered)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1226,17 +1165,16 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     carried = scratch
                     for _i in pl.range(0, 4):
                         carried, _producer_tid = pl.submit(self.fill, carried)
-                    out, _ = pl.submit(self.consume, carried)
-                return out
+                    (), _ = pl.submit(self.consume, carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1254,11 +1192,11 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried, last_tid) in pl.range(
@@ -1268,8 +1206,7 @@ class TestAutoDeriveTaskDependencies:
                 ):
                     carried, last_tid = pl.submit(self.fill, carried)
                     carried, last_tid = pl.yield_(carried, last_tid)
-                out = self.consume(carried)
-                return out
+                self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1288,15 +1225,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried, last_tid) in pl.range(
@@ -1306,8 +1243,7 @@ class TestAutoDeriveTaskDependencies:
                 ):
                     carried, last_tid = pl.submit(self.fill, carried)
                     carried, last_tid = pl.yield_(carried, last_tid)
-                out = self.consume(carried)
-                return out
+                self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1362,22 +1298,21 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced = self.fill(scratch)
                     carried = produced
                     for _i, (carried,) in pl.range(0, n_steps, init_values=(carried,)):
                         carried = pl.yield_(carried)
-                    out = self.consume(carried)
-                return out
+                    self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1405,14 +1340,13 @@ class TestAutoDeriveTaskDependencies:
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     carried = scratch
                     for _i, (carried,) in pl.range(0, n_steps, init_values=(carried,)):
                         produced = self.fill(carried)
                         carried = self.consume(produced)
                         carried = pl.yield_(carried)
-                return carried
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1432,15 +1366,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 for _i, (carried,) in pl.range(
                     0,
@@ -1449,8 +1383,7 @@ class TestAutoDeriveTaskDependencies:
                 ):
                     carried = self.fill(carried)
                     carried = pl.yield_(carried)
-                out = self.consume(carried)
-                return out
+                self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1468,15 +1401,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 for _i, (carried,) in pl.parallel(
                     0,
@@ -1485,8 +1418,7 @@ class TestAutoDeriveTaskDependencies:
                 ):
                     carried = self.fill(carried)
                     carried = pl.yield_(carried)
-                out = self.consume(carried)
-                return out
+                self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1506,15 +1438,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 for _i, (carried,) in pl.range(0, 4, init_values=(carried,)):
                     for _j, (inner_carried,) in pl.parallel(
@@ -1525,8 +1457,7 @@ class TestAutoDeriveTaskDependencies:
                         produced = self.fill(inner_carried)
                         inner_carried = pl.yield_(produced)
                     carried = pl.yield_(inner_carried)
-                out = self.consume(carried)
-                return out
+                self.consume(carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1545,8 +1476,8 @@ class TestAutoDeriveTaskDependencies:
                 return a, b
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -1554,7 +1485,7 @@ class TestAutoDeriveTaskDependencies:
                 left: pl.Tensor[[64], pl.FP32],
                 right: pl.Tensor[[64], pl.FP32],
                 n_steps: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 for _i, (left_carried, right_carried) in pl.range(
                     0,
                     n_steps,
@@ -1562,8 +1493,7 @@ class TestAutoDeriveTaskDependencies:
                 ):
                     left_carried, right_carried = self.fill_pair(left_carried, right_carried)
                     left_carried, right_carried = pl.yield_(left_carried, right_carried)
-                out = self.consume(right_carried)
-                return out
+                self.consume(right_carried)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1581,17 +1511,16 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     carried = scratch
                     for _i in pl.range(0, 4):
                         carried, producer_tid = pl.submit(self.fill, carried)
-                    out, _ = pl.submit(self.consume, carried, deps=[producer_tid])
-                return out
+                    (), _ = pl.submit(self.consume, carried, deps=[producer_tid])
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1615,11 +1544,11 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     carried = scratch
                     last_tid = None
@@ -1630,8 +1559,7 @@ class TestAutoDeriveTaskDependencies:
                     ):
                         carried, last_tid = pl.submit(self.fill, carried)
                         carried, last_tid = pl.yield_(carried, last_tid)
-                    out, _ = pl.submit(self.consume, carried, deps=[last_tid])
-                return out
+                    (), _ = pl.submit(self.consume, carried, deps=[last_tid])
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -1655,18 +1583,17 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
                         _produced, producer_tid = pl.submit(self.fill, scratch)
                         tids[n] = producer_tid
-                    out, _ = pl.submit(self.consume, scratch, deps=[tids[k] for k in range(4)])
-                return out
+                    (), _ = pl.submit(self.consume, scratch, deps=[tids[k] for k in range(4)])
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -1688,18 +1615,17 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
                         _produced, producer_tid = pl.submit(self.fill, scratch)
                         tids[n] = producer_tid
-                    out, _ = pl.submit(self.consume, scratch, deps=[tids[k] for k in range(4)])
-                return out
+                    (), _ = pl.submit(self.consume, scratch, deps=[tids[k] for k in range(4)])
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1721,11 +1647,11 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
@@ -1735,8 +1661,7 @@ class TestAutoDeriveTaskDependencies:
                     dep1 = tids[1]
                     dep2 = tids[2]
                     dep3 = tids[3]
-                    out, _ = pl.submit(self.consume, scratch, deps=[dep0, dep1, dep2, dep3])
-                return out
+                    (), _ = pl.submit(self.consume, scratch, deps=[dep0, dep1, dep2, dep3])
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -1758,19 +1683,18 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
                         _produced, producer_tid = pl.submit(self.fill, scratch)
                         tids[n] = producer_tid
                     dep0 = tids[0]
-                    out, _ = pl.submit(self.consume, scratch, deps=[dep0])
-                return out
+                    (), _ = pl.submit(self.consume, scratch, deps=[dep0])
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -1792,18 +1716,17 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
                         _produced, producer_tid = pl.submit(self.fill, scratch)
                         tids[n] = producer_tid
-                    out, _ = pl.submit(self.consume, scratch, deps=[tids[0], tids[1]])
-                return out
+                    (), _ = pl.submit(self.consume, scratch, deps=[tids[0], tids[1]])
 
         out = _run_auto_deps(Prog)
         scopes = _runtime_scopes(out)
@@ -1824,27 +1747,26 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def unrelated(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def unrelated(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 other: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     carried = scratch
                     for _i in pl.range(0, 4):
                         carried, _producer_tid = pl.submit(self.fill, carried)
-                    _unrelated0, unrelated_tid0 = pl.submit(self.unrelated, other)
-                    _unrelated1, unrelated_tid1 = pl.submit(self.unrelated, other)
-                    out, _ = pl.submit(self.consume, carried, deps=[unrelated_tid0, unrelated_tid1])
-                return out
+                    (), unrelated_tid0 = pl.submit(self.unrelated, other)
+                    (), unrelated_tid1 = pl.submit(self.unrelated, other)
+                    (), _ = pl.submit(self.consume, carried, deps=[unrelated_tid0, unrelated_tid1])
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1865,8 +1787,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -1874,13 +1796,12 @@ class TestAutoDeriveTaskDependencies:
                 scratch: pl.Tensor[[64], pl.FP32],
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     produced, _producer_tid = pl.submit(self.fill, scratch)
-                    _first, _ = pl.submit(self.consume, produced)
+                    (), _ = pl.submit(self.consume, produced)
                     gathered = pl.tensor.gather(src, -1, index)
-                    out, _ = pl.submit(self.consume, gathered)
-                return out
+                    (), _ = pl.submit(self.consume, gathered)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)
@@ -1901,14 +1822,13 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         out = _run_auto_deps(Prog)
         consume_call = _user_calls(out, "consume")[0]
@@ -1925,14 +1845,13 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         printed = _printed(out)
@@ -1949,16 +1868,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope():
                     produced = self.fill(scratch)
                 with pl.scope():
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -1978,16 +1896,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 for _, (carried,) in pl.range(1, init_values=(scratch,)):
                     produced = self.fill(carried)
                     carried_next = pl.yield_(produced)
-                out = self.consume(carried_next)
-                return out
+                self.consume(carried_next)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2006,12 +1923,12 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume_gather(self, x: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return x
+            def consume_gather(self, x: pl.Tensor[[4, 8], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -2019,12 +1936,11 @@ class TestAutoDeriveTaskDependencies:
                 src: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 8], pl.INT32],
                 scratch: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 gathered = pl.tensor.gather(src, -1, index)
-                _unused = self.consume_gather(gathered)
+                self.consume_gather(gathered)
                 produced = self.fill(scratch)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2043,15 +1959,14 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 produced = self.fill(scratch)
                 self.consume(produced)
-                out = self.fill(produced)
-                return out
+                _out = self.fill(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2070,16 +1985,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[4, 16], pl.FP32]) -> pl.Tensor[[4, 16], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[4, 16], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope():
                     produced = self.fill(scratch)
                 with pl.scope():
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2098,16 +2012,15 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 with pl.scope():
                     with pl.scope():
                         produced = self.fill(scratch)
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2119,20 +2032,19 @@ class TestAutoDeriveTaskDependencies:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def read_a(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def read_a(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.InCore)
-            def read_b(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def read_b(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.scope():
-                    _a = self.read_a(x)
+                    self.read_a(x)
                 with pl.scope():
-                    b = self.read_b(x)
-                return b
+                    self.read_b(x)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         read_b_call = _user_calls(out, "read_b")[0]
@@ -2149,20 +2061,19 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[4, 16], pl.FP32],
                 index: pl.Tensor[[4, 16], pl.INT32],
-            ) -> pl.Tensor[[4, 16], pl.FP32]:
+            ):
                 with pl.scope():
                     dynamic = pl.tensor.gather(scratch, -1, index)
                     produced = self.fill(dynamic)
-                out = self.consume(produced)
-                return out
+                self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2183,22 +2094,21 @@ class TestAutoDeriveTaskDependencies:
                 self,
                 manual_value: pl.Tensor[[32], pl.FP32],
                 local_value: pl.Tensor[[32], pl.FP32],
-            ) -> pl.Tensor[[32], pl.FP32]:
-                return local_value
+            ):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[32], pl.FP32]:
+            ):
                 with pl.manual_scope():
                     manual_view = scratch[0:32]
                     manual_produced = self.fill(manual_view)
                 with pl.scope():
                     local_view = scratch[32:64]
                     local_produced, _local_tid = pl.submit(self.fill, local_view)
-                    out, _ = pl.submit(self.consume_pair, manual_produced, local_produced)
-                return out
+                    (), _ = pl.submit(self.consume_pair, manual_produced, local_produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume_pair")[0]
@@ -2218,19 +2128,18 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 temp = pl.create_tensor([64], dtype=pl.FP32)
                 for _i, (carried,) in pl.range(0, 16, 16, init_values=(temp,)):
                     with pl.scope():
                         produced = self.fill(carried)
                     produced = pl.yield_(produced)
                 with pl.scope():
-                    out = self.consume(produced)
-                return out
+                    self.consume(produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         consume_call = _user_calls(out, "consume")[0]
@@ -2249,23 +2158,22 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 later: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 loop_buf = pl.create_tensor([64], dtype=pl.FP32)
                 for _i, (carried,) in pl.range(0, 4, init_values=(loop_buf,)):
                     loop_produced = self.fill(carried)
                     loop_produced = pl.yield_(loop_produced)
                 self.consume(loop_produced)
                 later_produced = self.fill(later)
-                out = self.consume(later_produced)
-                return out
+                self.consume(later_produced)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         printed = str(out)
@@ -2291,8 +2199,8 @@ class TestAutoDeriveTaskDependencies:
                 return out
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
             def main(
@@ -2306,7 +2214,7 @@ class TestAutoDeriveTaskDependencies:
                 c1: pl.Scalar[pl.BOOL],
                 c2: pl.Scalar[pl.BOOL],
                 c3: pl.Scalar[pl.BOOL],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.scope(mode=pl.ScopeMode.AUTO):
                     p0, _tid0 = pl.submit(self.fill, t0)
                     p1, _tid1 = pl.submit(self.fill, t1)
@@ -2329,8 +2237,7 @@ class TestAutoDeriveTaskDependencies:
                         selected = pl.yield_(selected_c)
                     else:
                         selected = pl.yield_(p4)
-                    out, _ = pl.submit(self.consume, selected)
-                return out
+                    (), _ = pl.submit(self.consume, selected)
 
         out = _run_auto_deps(Prog, analyze_auto_scopes=True)
         scopes = _runtime_scopes(out)

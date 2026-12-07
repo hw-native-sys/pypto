@@ -164,10 +164,11 @@ def test_tensor_quant_mx_feeds_tensor_matmul_mx_as_tiles():
             self,
             lhs: pl.Tensor[[16, 64], pl.FP16],
             rhs: pl.Tensor[[32, 64], pl.BF16],
+            destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
         ) -> pl.Tensor[[16, 32], pl.FP32]:
             lhs_data, lhs_scale = pl.quant_mx(lhs, group_axis=1)
             rhs_data, rhs_scale = pl.quant_mx(rhs, group_axis=0)
-            return pl.matmul_mx(lhs_data, lhs_scale, rhs_data, rhs_scale)
+            return pl.assemble(destination, pl.matmul_mx(lhs_data, lhs_scale, rhs_data, rhs_scale), [0, 0])
 
     result = _run(Input)
     (matmul,) = _calls_named(result, "tile.matmul_mx")

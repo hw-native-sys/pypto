@@ -73,8 +73,8 @@ def test_tensor_dim_dynamic_extent_is_preserved():
     @pl.program
     class Before:
         @pl.function
-        def main(self, x: pl.Tensor[[rows, 16], pl.FP32]) -> pl.Scalar[pl.INDEX]:
-            return pl.tensor.dim(x, 0)
+        def main(self, x: pl.Tensor[[rows, 16], pl.FP32], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+            return pl.write(destination, [0], pl.tensor.dim(x, 0))
 
     ir.assert_structural_equal(passes.simplify()(Before), Before)
 
@@ -234,14 +234,14 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return pl.const(3, pl.INDEX) + pl.const(4, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], pl.const(3, pl.INDEX) + pl.const(4, pl.INDEX))
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return pl.const(7, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], pl.const(7, pl.INDEX))
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -252,14 +252,14 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return pl.const(3, pl.INDEX) * pl.const(4, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], pl.const(3, pl.INDEX) * pl.const(4, pl.INDEX))
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return pl.const(12, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], pl.const(12, pl.INDEX))
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -270,14 +270,16 @@ class TestConstantFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return (pl.const(2, pl.INDEX) + pl.const(3, pl.INDEX)) * pl.const(4, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(
+                    destination, [0], (pl.const(2, pl.INDEX) + pl.const(3, pl.INDEX)) * pl.const(4, pl.INDEX)
+                )
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self) -> pl.Scalar[pl.INDEX]:
-                return pl.const(20, pl.INDEX)
+            def main(self, destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], pl.const(20, pl.INDEX))
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -414,10 +416,11 @@ class _SingleLoop:
         a: pl.Tensor[[16, 64], pl.BF16],
         b: pl.Tensor[[64, 64], pl.BF16],
         acc: pl.Tensor[[16, 64], pl.FP32],
+        destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
     ) -> pl.Tensor[[16, 64], pl.FP32]:
         for i in pl.range(0, 8):
             acc = pl.matmul_acc(acc, a, b, init_cond=(i == 0))
-        return acc
+        return pl.assemble(destination, acc, [0, 0])
 
 
 def _single_loop():
@@ -562,9 +565,10 @@ class TestProvableComparisonFold:
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
                 x: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 r = pl.matmul_acc(acc, a, b, init_cond=(x == -9223372036854775808))
-                return r
+                return pl.assemble(destination, r, [0, 0])
 
         _assert_simplified(Before)
 
@@ -579,10 +583,11 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for i in pl.range(2, 4):
                     acc = pl.matmul_acc(acc, a, b, init_cond=(0 < i * 4611686018427387903))
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         _assert_simplified(Before)
 
@@ -612,12 +617,13 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for i in pl.range(0, 8):
                     for j in pl.range(0, 2):  # noqa: B007
                         acc = pl.matmul_acc(acc, a, b, init_cond=(i < 8))
                         i = 100
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         _assert_simplified(Before, ssa=False)
 
@@ -633,13 +639,14 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for k in pl.range(0, 1):  # noqa: B007
                     for i in pl.range(0, 8):
                         for j in pl.range(0, 2):  # noqa: B007
                             r = pl.matmul_acc(acc, a, b, init_cond=(i < 8))  # noqa: F841
                             i = 100
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         # Fold B inlines the single-trip `k` loop, so the expected program is the input
         # with that loop replaced by its (cloned) body; the predicate must survive.
@@ -666,6 +673,7 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for j in pl.range(120, 136):
                     for i in pl.range(120, 128):
@@ -673,7 +681,7 @@ class TestProvableComparisonFold:
                             c: pl.Scalar[pl.INT8] = pl.cast(i, pl.INT8)
                             if j >= pl.cast(c + pl.const(1, pl.INT8), pl.INDEX):
                                 acc = pl.matmul_acc(acc, a, b, init_cond=(j == 125))
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         # The ordinary rewrite rules canonicalize the wrapping `j >= cast(...)` guard to
         # `cast(...) <= j`; encode that rewrite so the full program can be compared.
@@ -700,13 +708,14 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for i in pl.range(
                     pl.const(2147483647, pl.INT32) + pl.const(1, pl.INT32),
                     pl.const(2147483647, pl.INT32) + pl.const(3, pl.INT32),
                 ):
                     acc = pl.matmul_acc(acc, a, b, init_cond=(i == -2147483647))
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         # Simplify folds the INT32 bound arithmetic; encode that so the whole program
         # (including the untouched predicate) can be compared structurally.
@@ -747,11 +756,12 @@ class TestProvableComparisonFold:
                 a: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 for i in pl.range(0, 4):  # noqa: B007
                     for j in pl.range(10, 20):
                         acc = pl.matmul_acc(acc, a, b, init_cond=(j == 15))
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         func = next(iter(Before.functions.values()))
         func_body = func.body
@@ -782,6 +792,7 @@ class TestProvableComparisonFold:
                 b: pl.Tensor[[64, 64], pl.BF16],
                 acc: pl.Tensor[[16, 64], pl.FP32],
                 n: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 k: pl.Scalar[pl.INDEX] = 3
                 if k > 0:
@@ -790,7 +801,7 @@ class TestProvableComparisonFold:
                     r: pl.Scalar[pl.INDEX] = pl.yield_(pl.const(5, pl.INDEX))
                 for i in pl.range(0, 4):  # noqa: B007
                     acc = pl.matmul_acc(acc, a, b, init_cond=(r == 7))
-                return acc
+                return pl.assemble(destination, acc, [0, 0])
 
         func = next(iter(Before.functions.values()))
         func_body = func.body
@@ -1625,16 +1636,14 @@ class TestScalarConstantPropagation:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[n + 0, 4], pl.FP32]) -> pl.Tensor[[n, 4], pl.FP32]:
-                y: pl.Tensor[[n + 0, 4], pl.FP32] = x
-                return y
+            def main(self, x: pl.Tensor[[n + 0, 4], pl.FP32]):
+                _y: pl.Tensor[[n + 0, 4], pl.FP32] = x
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[n + 0, 4], pl.FP32]) -> pl.Tensor[[n, 4], pl.FP32]:
-                y: pl.Tensor[[n + 0, 4], pl.FP32] = x
-                return y
+            def main(self, x: pl.Tensor[[n + 0, 4], pl.FP32]):
+                _y: pl.Tensor[[n + 0, 4], pl.FP32] = x
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2500,12 +2509,12 @@ class TestScalarDCE:
         @pl.program
         class Before:
             @pl.function
-            def helper(self) -> pl.Scalar[pl.INT64]:
-                return pl.const(0, pl.INT64)
+            def helper(self):
+                pl.const(0, pl.INT64)
 
             @pl.function
             def main(self):
-                y: pl.Scalar[pl.INT64] = self.helper()  # noqa: F841
+                self.helper()  # noqa: F841
 
         # y is scalar-typed and unused, but the direct-Call RHS keeps it.
         after = passes.simplify()(Before)
@@ -2580,30 +2589,30 @@ class TestUnreachableBranchArithmetic:
                 return owner
 
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 width = pl.cast(pl.const(0, pl.INT64), pl.INDEX)
                 owner = self.lookup(query, width)
-                return owner
+                return pl.write(destination, [0], owner)
 
         if ssa:
 
             @pl.program
             class Expected:
                 @pl.function
-                def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
-                    return pl.const(0, pl.INDEX)
+                def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                    return pl.write(destination, [0], pl.const(0, pl.INDEX))
 
         else:
 
             @pl.program
             class Expected:
                 @pl.function
-                def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+                def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                     # Pre-SSA multi-assignment bindings are deliberately not propagated.
                     value: pl.Scalar[pl.INDEX] = -1
                     value = 0
                     owner: pl.Scalar[pl.INDEX] = value
-                    return owner
+                    return pl.write(destination, [0], owner)
 
         before = passes.inline_functions()(Before)
         if ssa:
@@ -2618,19 +2627,19 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     owner: pl.Scalar[pl.INDEX] = query
                 else:
                     owner = query // pl.const(0, pl.INDEX)
-                return owner
+                return pl.write(destination, [0], owner)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 owner: pl.Scalar[pl.INDEX] = query
-                return owner
+                return pl.write(destination, [0], owner)
 
         before = passes.convert_to_ssa()(Before) if ssa else Before
         after = passes.simplify()(before)
@@ -2642,16 +2651,16 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if False:
                     _unused: pl.Scalar[pl.INDEX] = query % pl.const(0, pl.INDEX)
-                return query
+                return pl.write(destination, [0], query)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
-                return query
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
+                return pl.write(destination, [0], query)
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -2714,12 +2723,12 @@ class TestUnreachableBranchArithmetic:
         @pl.program
         class Before:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, query: pl.Scalar[pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if take_then:
                     owner: pl.Scalar[pl.INDEX] = query // pl.const(0, pl.INDEX)
                 else:
                     owner = query % pl.const(0, pl.INDEX)
-                return owner
+                return pl.write(destination, [0], owner)
 
         message = "Floor division by zero" if take_then else "Floor modulo by zero"
         with pytest.raises(ValueError, match=message):
@@ -3351,12 +3360,17 @@ class Before:
         @pl.program
         class Before:
             @pl.function
-            def main(self, query: pl.Scalar[pl.INDEX], cond: pl.Scalar[pl.BOOL]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                query: pl.Scalar[pl.INDEX],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 if cond:
                     owner: pl.Scalar[pl.INDEX] = query
                 else:
                     owner = query // pl.const(0, pl.INDEX)
-                return owner
+                return pl.write(destination, [0], owner)
 
         with pytest.raises(ValueError, match="Floor division by zero"):
             passes.simplify()(Before)
@@ -3658,7 +3672,9 @@ class TestSingleTripLoopCollapse:
         @pl.program
         class Before:
             @pl.function
-            def main(self, source: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+            def main(
+                self, source: pl.Tensor[[8], pl.FP32], destination: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> pl.Tensor[[8], pl.FP32]:
                 for layer, (x,) in pl.range(2, init_values=(source,)):
                     for c, (first_iter,) in pl.range(0, 8, 16, init_values=(x,)):
                         first_value = pl.add(x, x)
@@ -3667,17 +3683,19 @@ class TestSingleTripLoopCollapse:
                         second_value = pl.add(x, second_iter)
                         second = pl.yield_(second_value)
                     result = pl.yield_(second)
-                return result
+                return pl.assemble(destination, result, [0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, source: pl.Tensor[[8], pl.FP32]) -> pl.Tensor[[8], pl.FP32]:
+            def main(
+                self, source: pl.Tensor[[8], pl.FP32], destination: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> pl.Tensor[[8], pl.FP32]:
                 for layer, (x,) in pl.range(2, init_values=(source,)):
                     first = pl.add(x, x)
                     second = pl.add(x, first)
                     result = pl.yield_(second)
-                return result
+                return pl.assemble(destination, result, [0])
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -3996,20 +4014,24 @@ class TestTensorViewFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[8, 4], pl.FP32]) -> pl.Tensor[[8, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 4], pl.FP32], destination: pl.Out[pl.Tensor[[8, 4], pl.FP32]]
+            ) -> pl.Tensor[[8, 4], pl.FP32]:
                 # x is bare ND [8, 4]; flipping to ND is identity.
                 same: pl.Tensor[[8, 4], pl.FP32] = pl.tensor.view(x, layout=pl.TensorLayout.ND)
-                return same
+                return pl.assemble(destination, same, [0, 0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[8, 4], pl.FP32]) -> pl.Tensor[[8, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 4], pl.FP32], destination: pl.Out[pl.Tensor[[8, 4], pl.FP32]]
+            ) -> pl.Tensor[[8, 4], pl.FP32]:
                 # 21f11ecb dropped the alias-fold: the view Call still folds
                 # to ``x``, but the ``same = x`` residual is no longer removed.
                 # ``same`` takes ``x``'s type so the assignment stays symmetric.
                 same: pl.Tensor[[8, 4], pl.FP32] = x
-                return same
+                return pl.assemble(destination, same, [0, 0])
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -4021,18 +4043,22 @@ class TestTensorViewFolding:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[8, 4], pl.FP32]) -> pl.Tensor[[8, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 4], pl.FP32], destination: pl.Out[pl.Tensor[[8, 4], pl.FP32]]
+            ) -> pl.Tensor[[8, 4], pl.FP32]:
                 pair = (pl.tensor.view(x, layout=pl.TensorLayout.ND), x)
                 first = pair[0]
-                return first
+                return pl.assemble(destination, first, [0, 0])
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[8, 4], pl.FP32]) -> pl.Tensor[[8, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 4], pl.FP32], destination: pl.Out[pl.Tensor[[8, 4], pl.FP32]]
+            ) -> pl.Tensor[[8, 4], pl.FP32]:
                 pair: pl.Tuple[pl.Tensor[[8, 4], pl.FP32], pl.Tensor[[8, 4], pl.FP32]] = (x, x)
                 first: pl.Tensor[[8, 4], pl.FP32] = pair[0]
-                return first
+                return pl.assemble(destination, first, [0, 0])
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -4045,12 +4071,16 @@ class TestTensorViewFolding:
         class Before:
             @pl.function
             def main(
-                self, x: pl.Tensor[[8, 4], pl.FP32]
+                self,
+                x: pl.Tensor[[8, 4], pl.FP32],
+                destination: pl.Out[
+                    pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)]
+                ],
             ) -> pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)]:
                 y: pl.Tensor[[4, 8], pl.FP32, pl.TensorView(stride=[1, 4], layout=pl.TensorLayout.DN)] = (
                     pl.tensor.view(x, layout=pl.TensorLayout.DN)
                 )
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         after = passes.simplify()(Before)
         # Substantive flip is not a layout-tag identity, so it is preserved.
@@ -4145,12 +4175,17 @@ class TestManualScopeSubmit:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return t
+            def kernel(
+                self, t: pl.Tensor[[4, 8], pl.FP32], out: pl.Out[pl.Tensor[[4, 8], pl.FP32]]
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
+                return pl.assemble(out, t, [0, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
-                self, t: pl.Tensor[[4, 8], pl.FP32], gates: pl.Tensor[[4, 8], pl.INT32]
+                self,
+                t: pl.Tensor[[4, 8], pl.FP32],
+                gates: pl.Tensor[[4, 8], pl.INT32],
+                destination: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 initial: pl.Scalar[pl.INDEX] = 0
                 seed: pl.Scalar[pl.INDEX] = initial
@@ -4159,10 +4194,11 @@ class TestManualScopeSubmit:
                     dependency_seed: pl.Scalar[pl.TASK_ID] = first_tid
                     for _i, (count, dependency) in pl.range(2, init_values=(seed, dependency_seed)):
                         with pl.spmd(4, deps=[dependency], predicate=(gates[count, 0] > 0)) as next_tid:
-                            self.kernel(t)
+                            kernel_out = pl.create_tensor([4, 8], dtype=pl.FP32)
+                            self.kernel(t, kernel_out)
                         final_count, _final_tid = pl.yield_(count + 1, next_tid)
                 pl.tensor.write(t, [final_count, 0], pl.const(1.0, pl.FP32))
-                return t
+                return pl.assemble(destination, t, [0, 0])
 
         properties = passes.IRPropertySet()
         properties.insert(passes.IRProperty.SSAForm)
@@ -4273,27 +4309,33 @@ class TestManualScopeSubmit:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return t
+            def kernel(
+                self, t: pl.Tensor[[4, 8], pl.FP32], out: pl.Out[pl.Tensor[[4, 8], pl.FP32]]
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
+                return pl.assemble(out, t, [0, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self):
                 N: pl.Scalar[pl.INDEX] = 4
                 t: pl.Tensor[[N, 8], pl.FP32] = pl.tensor.create([N, 8], dtype=pl.FP32)
                 with pl.manual_scope():
-                    res = pl.submit(self.kernel, t)  # noqa: F841
+                    kernel_out = pl.create_tensor([4, 8], dtype=pl.FP32)
+                    res = pl.submit(self.kernel, t, kernel_out)  # noqa: F841
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return t
+            def kernel(
+                self, t: pl.Tensor[[4, 8], pl.FP32], out: pl.Out[pl.Tensor[[4, 8], pl.FP32]]
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
+                return pl.assemble(out, t, [0, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self):
                 t: pl.Tensor[[4, 8], pl.FP32] = pl.tensor.create([4, 8], dtype=pl.FP32)
                 with pl.manual_scope():
-                    res = pl.submit(self.kernel, t)  # noqa: F841
+                    kernel_out = pl.create_tensor([4, 8], dtype=pl.FP32)
+                    res = pl.submit(self.kernel, t, kernel_out)  # noqa: F841
 
         after = passes.simplify()(Before)
         ir.assert_structural_equal(after, Expected)
@@ -4313,15 +4355,19 @@ class TestManualScopeSubmit:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, t: pl.Tensor[[4, 8], pl.FP32]) -> pl.Tensor[[4, 8], pl.FP32]:
-                return t
+            def kernel(
+                self, t: pl.Tensor[[4, 8], pl.FP32], out: pl.Out[pl.Tensor[[4, 8], pl.FP32]]
+            ) -> pl.Tensor[[4, 8], pl.FP32]:
+                return pl.assemble(out, t, [0, 0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self):
                 t: pl.Tensor[[4, 8], pl.FP32] = pl.tensor.create([4, 8], dtype=pl.FP32)
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.kernel, t)
-                    res2 = pl.submit(self.kernel, a, deps=[a_tid])  # noqa: F841
+                    kernel_out = pl.create_tensor([4, 8], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.kernel, t, kernel_out)
+                    kernel_out_2 = pl.create_tensor([4, 8], dtype=pl.FP32)
+                    res2 = pl.submit(self.kernel, a, kernel_out_2, deps=[a_tid])  # noqa: F841
 
         after = passes.simplify()(Before)
         # No foldable exprs; a_tid is kept alive solely by the second Submit's
@@ -4489,12 +4535,17 @@ class TestDeadIfReturnVarsDCE:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, t: pl.Tensor[[1], pl.INDEX], cond: pl.Scalar[pl.BOOL]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(
+                self,
+                t: pl.Tensor[[1], pl.INDEX],
+                cond: pl.Scalar[pl.BOOL],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ) -> pl.Tensor[[1], pl.INDEX]:
                 if cond:
                     c: pl.Scalar[pl.INDEX] = pl.yield_(pl.tensor.read(t, [0]))  # noqa: F841
                 else:
                     c: pl.Scalar[pl.INDEX] = pl.yield_(pl.tensor.read(t, [0]))  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0])
 
         after = passes.simplify()(Before)
         func_after = next(iter(after.functions.values()))
@@ -4583,10 +4634,12 @@ class TestDeadLoopCarryDCE:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, t: pl.Tensor[[1], pl.INDEX]) -> pl.Tensor[[1], pl.INDEX]:
+            def main(
+                self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]
+            ) -> pl.Tensor[[1], pl.INDEX]:
                 for _i, (c_1,) in pl.range(4, init_values=(pl.tensor.read(t, [0]),)):
                     c: pl.Scalar[pl.INDEX] = pl.yield_(pl.tensor.read(t, [0]))  # noqa: F841
-                return t
+                return pl.assemble(destination, t, [0])
 
         after = passes.simplify()(Before)
         for_stmt = self._only_for_stmt(after)
@@ -5074,22 +5127,22 @@ class TestEffectfulYieldsKeepControlFlow:
         @pl.program
         class Before:
             @pl.function
-            def main(self, t: pl.Tensor[[1], pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     value = pl.yield_(pl.tensor.read(t, [0]) + 1)
                 else:
                     value = pl.yield_(pl.const(0, pl.INDEX))
-                return value + value
+                return pl.write(destination, [0], value + value)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, t: pl.Tensor[[1], pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, t: pl.Tensor[[1], pl.INDEX], destination: pl.Out[pl.Tensor[[1], pl.INDEX]]):
                 if True:
                     value = pl.yield_(pl.tensor.read(t, [0]) + 1)
                 else:
                     value = pl.yield_(pl.const(0, pl.INDEX))
-                return value * 2
+                return pl.write(destination, [0], value * 2)
 
         # Reusing an expression would duplicate the read; the whole IfStmt stays.
         After = passes.simplify()(Before)
@@ -5113,30 +5166,37 @@ class TestEffectfulYieldsKeepControlFlow:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
-                return x
+            def kernel(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, x: pl.Tensor[[16], pl.FP32], dep: pl.Scalar[pl.TASK_ID]):
                 with pl.manual_scope():
                     if True:
-                        out, tid = pl.submit(self.kernel, x, deps=[dep])
+                        kernel_out = pl.create_tensor([16], dtype=pl.FP32)
+                        out, tid = pl.submit(self.kernel, x, kernel_out, deps=[dep])
                         result, ready = pl.yield_(out, tid)
                     else:
-                        other, other_tid = pl.submit(self.kernel, x, deps=[dep])
+                        kernel_out_2 = pl.create_tensor([16], dtype=pl.FP32)
+                        other, other_tid = pl.submit(self.kernel, x, kernel_out_2, deps=[dep])
                         result, ready = pl.yield_(other, other_tid)
                     return result, ready
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
-                return x
+            def kernel(
+                self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+            ) -> pl.Tensor[[16], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, x: pl.Tensor[[16], pl.FP32], dep: pl.Scalar[pl.TASK_ID]):
                 with pl.manual_scope():
-                    out, tid = pl.submit(self.kernel, x, deps=[dep])
+                    kernel_out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.submit(self.kernel, x, kernel_out, deps=[dep])
                     return out, tid
 
         # The launch has already been evaluated: folding reuses its two values,

@@ -503,8 +503,8 @@ def test_hand_written_group_submit_remaps_no_dep_override():
             self,
             q: pl.Tensor[[16, 16], pl.FP32],
             task: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[16, 16], pl.FP32]:
-            return q
+        ):
+            pass
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec_side(
@@ -521,7 +521,7 @@ def test_hand_written_group_submit_remaps_no_dep_override():
             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             task: pl.Scalar[pl.INDEX],
         ) -> pl.Tensor[[16, 16], pl.FP32]:
-            _cube_out, _cube_tid = pl.submit(self.cube_side, q, task)
+            (), _cube_tid = pl.submit(self.cube_side, q, task)
             vec_out, _vec_tid = pl.submit(
                 self.vec_side,
                 pl.no_dep(out),
@@ -752,8 +752,8 @@ def test_hand_written_group_substitutes_member_extents_once(shared_symbol, use_s
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIC)
-        def cube_side(self, marker: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return marker
+        def cube_side(self, marker: pl.Tensor[[16, 16], pl.FP32]):
+            pass
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec_side(
@@ -768,7 +768,7 @@ def test_hand_written_group_substitutes_member_extents_once(shared_symbol, use_s
             marker: pl.Tensor[[16, 16], pl.FP32],
             work: pl.InOut[pl.Tensor[[8, actual_cols], pl.FP32]],
         ) -> pl.Tensor[[8, actual_cols], pl.FP32]:
-            _marker = self.cube_side(marker)
+            self.cube_side(marker)
             result = self.vec_side(work)
             alias = result
             return alias
@@ -779,7 +779,7 @@ def test_hand_written_group_substitutes_member_extents_once(shared_symbol, use_s
             marker: pl.Tensor[[16, 16], pl.FP32],
             work: pl.InOut[pl.Tensor[[8, actual_cols], pl.FP32]],
         ) -> pl.Tensor[[8, actual_cols], pl.FP32]:
-            _marker, _cube_tid = pl.submit(self.cube_side, marker)
+            (), _cube_tid = pl.submit(self.cube_side, marker)
             result, _vec_tid = pl.submit(self.vec_side, work)
             alias = result
             return alias
@@ -827,8 +827,8 @@ def test_hand_written_group_rebinds_scalar_parameter_used_as_extent():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIC)
-        def cube_side(self, marker: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
-            return marker
+        def cube_side(self, marker: pl.Tensor[[16, 16], pl.FP32]):
+            pass
 
         @pl.function(type=pl.FunctionType.AIV)
         def vec_side(
@@ -847,7 +847,7 @@ def test_hand_written_group_rebinds_scalar_parameter_used_as_extent():
             marker: pl.Tensor[[16, 16], pl.FP32],
             work: pl.InOut[pl.Tensor[[8, width], pl.FP32]],
         ):
-            _marker = self.cube_side(marker)
+            self.cube_side(marker)
             work = self.vec_side(width, work)
             return work
 
@@ -1465,11 +1465,12 @@ def test_explicit_sync_core_type_routes_each_event_to_one_lane():
             self,
             workspace: pl.Tensor[[256], pl.INT64],
             x: pl.Tensor[[16], pl.FP32],
+            destination: pl.Out[pl.Tensor[[16], pl.FP32]],
         ) -> pl.Tensor[[16], pl.FP32]:
             pl.system.set_ffts(workspace)
             pl.system.sync_set(4, pipe=pl.PipeType.MTE3, ffts_mode=2, core_type=pl.KernelType.AIV)
             pl.system.sync_wait(4, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
-            return x
+            return pl.assemble(destination, x, [0])
 
     after = _run_pipeline(Before)
     aic = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.AIC)
@@ -1489,12 +1490,14 @@ def test_pipeline_flags_core_type_routes_pairs_to_matching_lane():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
-        def explicit_flags(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        def explicit_flags(
+            self, x: pl.Tensor[[16], pl.FP32], destination: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
             pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0, core_type=pl.KernelType.AIV)
             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
-            return x
+            return pl.assemble(destination, x, [0])
 
     after = _run_pipeline(Before)
     aic = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.AIC)
@@ -2463,7 +2466,7 @@ def test_aiv_gm_write_consumed_by_cube_straightline_resolves_to_param():
             b: pl.Tensor[[128, 128], pl.BF16],
             scratch: pl.Out[pl.Tensor[[16, 128], pl.BF16]],
             out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
-        ) -> pl.Tensor[[16, 128], pl.FP32]:
+        ) -> tuple[pl.Tensor[[16, 128], pl.BF16], pl.Tensor[[16, 128], pl.FP32]]:
             # AIV lane: produce a GM scratch tensor (vector store).
             a_tile = pl.load(a, [0, 0], [16, 128])
             s = pl.add(a_tile, a_tile)
@@ -2476,7 +2479,7 @@ def test_aiv_gm_write_consumed_by_cube_straightline_resolves_to_param():
             z = pl.matmul(s_left, b_right)
             z_vec = pl.move(z, target_memory=pl.MemorySpace.Vec)
             out_0 = pl.store(z_vec, [0, 0], out_0)
-            return out_0
+            return scratch, out_0
 
     After = _expand_no_verify(Before)
     _assert_no_free_var(After)

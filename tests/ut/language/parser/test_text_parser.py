@@ -314,16 +314,18 @@ class TestIntegration:
 
         # Using decorator
         @pl.function
-        def func_decorator(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def func_decorator(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-            return result
+            return pl.assemble(destination, result, [0])
 
         # Using parse
         code = """
 @pl.function
-def func_parse(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+def func_parse(x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]) -> pl.Tensor[[64], pl.FP32]:
     result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-    return result
+    return pl.assemble(destination, result, [0])
 """
         func_parsed = pl.parse(code)
 
@@ -643,10 +645,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(n):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         # Verify the printed output contains the Scalar parameter in range
@@ -670,10 +671,9 @@ class TestScalarRangeRoundTrip:
                 n: pl.Scalar[pl.INT64],
                 s: pl.Scalar[pl.INT64],
                 x: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 for i in pl.range(0, n, s):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "pl.range(" in printed
@@ -690,10 +690,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(n * 2):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "n * 2" in printed
@@ -708,12 +707,11 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 for i, (acc,) in pl.range(n, init_values=(init,)):
                     new_acc: pl.Tensor[[64], pl.FP32] = pl.add(acc, x)
-                    result = pl.yield_(new_acc)
-                return result
+                    _result = pl.yield_(new_acc)
 
         printed = Before.as_python()
         assert "pl.range(" in printed
@@ -729,10 +727,9 @@ class TestScalarRangeRoundTrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.parallel(n):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
 
         printed = Before.as_python()
         assert "pl.parallel(" in printed

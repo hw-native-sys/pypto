@@ -79,11 +79,11 @@ def _build_ring_allreduce_program(n_ranks: int):
         def ring_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, n_ranks], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             chunk_elems: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             """Monolithic ring allreduce: stage-in → RS loop → AG loop → stage-out.
 
             *scratch* holds ``NR`` chunks laid out flat in ``[1, SIZE]``;
@@ -180,19 +180,17 @@ def _build_ring_allreduce_program(n_ranks: int):
                 src_tile = pl.load(scratch, [0, c * chunk_elems], [1, chunk])
                 pl.store(src_tile, [0, c * chunk_elems], out)
 
-            return out
-
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             scratch: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[total_rounds, n_ranks], pl.INT32]],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             chunk_elems: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ):
             """Per-device orchestration wrapper around ``ring_step``."""
-            return self.ring_step(inp, out, scratch, signal, chunk_elems)
+            self.ring_step(inp, scratch, signal, out, chunk_elems)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -210,9 +208,9 @@ def _build_ring_allreduce_program(n_ranks: int):
                 signal = pld.window(signal_buf, [total_rounds, n_ranks], dtype=pl.INT32)
                 self.chip_orch(
                     inputs[r],
-                    outputs[r],
                     scratch,
                     signal,
+                    outputs[r],
                     chunk_elems,
                     device=r,
                 )

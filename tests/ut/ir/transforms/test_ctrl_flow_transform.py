@@ -33,17 +33,27 @@ class TestBreakOnly:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         break
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INDEX] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 while i < n and not brk:
@@ -55,7 +65,7 @@ class TestBreakOnly:
                         pl.yield_()
                     if not brk:
                         i = i + 1
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -66,16 +76,26 @@ class TestBreakOnly:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 0:
                         break
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INDEX] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 while i < n and not brk:
@@ -86,7 +106,7 @@ class TestBreakOnly:
                         pl.yield_()
                     if not brk:
                         i = i + 1
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -101,23 +121,33 @@ class TestContinueOnly:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         continue
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         pass
                     else:
                         x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -132,7 +162,12 @@ class TestBreakAndContinue:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 10:
                         break
@@ -140,12 +175,17 @@ class TestBreakAndContinue:
                     if i > 5:
                         continue
                     x = pl.mul(x, 2.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INDEX] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 while i < n and not brk:
@@ -161,7 +201,7 @@ class TestBreakAndContinue:
                         pl.yield_()
                     if not brk:
                         i = i + 1
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -176,19 +216,29 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INT64] = 0
                 while i < n:
                     if i > 5:
                         break
                     x = pl.add(x, 1.0)
                     i = i + 1
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INT64] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 while i < n and not brk:
@@ -199,7 +249,7 @@ class TestWhileLoops:
                         x = pl.add(x, 1.0)
                         i = i + 1
                         pl.yield_()
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -210,19 +260,29 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INT64] = 0
                 while i < n:
                     i = i + 1
                     if i > 5:
                         continue
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INT64] = 0
                 while i < n:
                     i = i + 1
@@ -230,7 +290,7 @@ class TestWhileLoops:
                         pass
                     else:
                         x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -241,7 +301,9 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 for cnt, x_iter in pl.while_(init_values=(n, x_0)):
                     pl.cond(cnt < 10)
@@ -250,12 +312,14 @@ class TestWhileLoops:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                     c2: pl.Scalar[pl.INT64] = cnt + 1
                     cnt, x_iter = pl.yield_(c2, y)
-                return x_iter
+                return pl.assemble(destination, x_iter, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 for cnt, x_iter in pl.while_(init_values=(n, x_0)):
@@ -268,7 +332,7 @@ class TestWhileLoops:
                         c2 = cnt + 1
                         cnt_phi, x_phi = pl.yield_(c2, y)
                     cnt, x_iter = pl.yield_(cnt_phi, x_phi)
-                return x_iter
+                return pl.assemble(destination, x_iter, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -283,7 +347,9 @@ class TestWhileLoops:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 for cnt, x_iter in pl.while_(init_values=(n, x_0)):
                     pl.cond(cnt < 10)
@@ -291,12 +357,14 @@ class TestWhileLoops:
                         break
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                     cnt, x_iter = pl.yield_(cnt + 1, y)
-                return x_iter
+                return pl.assemble(destination, x_iter, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-            def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INT64] = 0
                 brk: pl.Scalar[pl.BOOL] = False
                 for cnt, x_iter in pl.while_(init_values=(n, x_0)):
@@ -308,7 +376,7 @@ class TestWhileLoops:
                         y = pl.add(x_iter, x_iter)
                         cnt_phi, x_phi = pl.yield_(cnt + 1, y)
                     cnt, x_iter = pl.yield_(cnt_phi, x_phi)
-                return x_iter
+                return pl.assemble(destination, x_iter, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -323,10 +391,15 @@ class TestIdentity:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Before)
@@ -337,10 +410,12 @@ class TestIdentity:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.parallel(64):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Before)
@@ -351,12 +426,17 @@ class TestIdentity:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         break
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Before)
@@ -372,20 +452,28 @@ class TestNestedLoops:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], m: pl.Scalar[pl.INT64], n: pl.Scalar[pl.INT64]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                m: pl.Scalar[pl.INT64],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for j in pl.range(m):
                     for i in pl.range(n):
                         if i > 5:
                             break
                         x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], m: pl.Scalar[pl.INT64], n: pl.Scalar[pl.INT64]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                m: pl.Scalar[pl.INT64],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for j in pl.range(m):
                     i: pl.Scalar[pl.INDEX] = 0
@@ -399,7 +487,7 @@ class TestNestedLoops:
                             pl.yield_()
                         if not brk:
                             i = i + 1
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -414,12 +502,17 @@ class TestEndToEnd:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         break
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         After = passes.convert_to_ssa()(After)
@@ -428,7 +521,10 @@ class TestEndToEnd:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main(
-                self, x__ssa_v0: pl.Tensor[[64], pl.FP32], n__ssa_v0: pl.Scalar[pl.INT64]
+                self,
+                x__ssa_v0: pl.Tensor[[64], pl.FP32],
+                n__ssa_v0: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 i__ssa_v0: pl.Scalar[pl.INDEX] = 0
                 break__ssa_v0: pl.Scalar[pl.BOOL] = False
@@ -448,7 +544,7 @@ class TestEndToEnd:
                     else:
                         i__phi_v4 = pl.yield_(i__iter_v1)
                     break__rv_v2, i__rv_v2, x__rv_v2 = pl.yield_(break__phi_v4, i__phi_v4, x__phi_v4)
-                return x__rv_v2
+                return pl.assemble(destination, x__rv_v2, [0])
 
         ir.assert_structural_equal(After, Expected)
 
@@ -458,12 +554,17 @@ class TestEndToEnd:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(n):
                     if i > 5:
                         continue
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         After = passes.ctrl_flow_transform()(Before)
         After = passes.convert_to_ssa()(After)
@@ -472,7 +573,10 @@ class TestEndToEnd:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
             def main(
-                self, x_0: pl.Tensor[[64], pl.FP32], n_0: pl.Scalar[pl.INT64]
+                self,
+                x_0: pl.Tensor[[64], pl.FP32],
+                n_0: pl.Scalar[pl.INT64],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (x_iter,) in pl.range(n_0, init_values=(x_0,)):
                     if i > 5:
@@ -481,7 +585,7 @@ class TestEndToEnd:
                         x_1 = pl.add(x_iter, 1.0)
                         x_phi = pl.yield_(x_1)
                     x_rv = pl.yield_(x_phi)
-                return x_rv
+                return pl.assemble(destination, x_rv, [0])
 
         ir.assert_structural_equal(After, Expected)
 
@@ -518,18 +622,22 @@ def test_continue_in_for():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 5:
                     continue
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 if i < 5:
                     phi = pl.yield_(x_iter)
@@ -537,7 +645,7 @@ def test_continue_in_for():
                     y = pl.add(x_iter, x_iter)
                     phi = pl.yield_(y)
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -549,18 +657,22 @@ def test_break_in_for():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 5:
                     break
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
             for (x_iter,) in pl.while_(init_values=(x_0,)):
@@ -574,7 +686,7 @@ def test_break_in_for():
                 if not brk:
                     i_idx = i_idx + 1
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -586,7 +698,9 @@ def test_break_and_continue_in_for():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 3:
                     continue
@@ -594,12 +708,14 @@ def test_break_and_continue_in_for():
                 if i > 7:
                     break
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i__idx_v1: pl.Scalar[pl.INDEX] = 0
             break__tmp_v0: pl.Scalar[pl.BOOL] = False
             for (x_iter_1,) in pl.while_(init_values=(x_0,)):
@@ -617,7 +733,7 @@ def test_break_and_continue_in_for():
                 if not break__tmp_v0:
                     i__idx_v1 = i__idx_v1 + 1
                 x_iter = pl.yield_(x_iter__phi_v4)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -629,11 +745,13 @@ def test_no_break_continue_noop():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Before)
@@ -649,6 +767,7 @@ def test_continue_multiple_iter_args():
             self,
             a_0: pl.Tensor[[64], pl.FP32],
             b_0: pl.Tensor[[64], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             for i, (a_iter, b_iter) in pl.range(0, 10, 1, init_values=(a_0, b_0)):
                 if i < 5:
@@ -656,7 +775,7 @@ def test_continue_multiple_iter_args():
                 a_new: pl.Tensor[[64], pl.FP32] = pl.add(a_iter, b_iter)
                 b_new: pl.Tensor[[64], pl.FP32] = pl.add(b_iter, a_iter)
                 a_iter, b_iter = pl.yield_(a_new, b_new)
-            return a_iter
+            return pl.assemble(destination, a_iter, [0])
 
     @pl.program
     class Expected:
@@ -665,6 +784,7 @@ def test_continue_multiple_iter_args():
             self,
             a_0: pl.Tensor[[64], pl.FP32],
             b_0: pl.Tensor[[64], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             for i, (a_iter, b_iter) in pl.range(10, init_values=(a_0, b_0)):
                 if i < 5:
@@ -674,7 +794,7 @@ def test_continue_multiple_iter_args():
                     b_new = pl.add(b_iter, a_iter)
                     a_phi, b_phi = pl.yield_(a_new, b_new)
                 a_iter, b_iter = pl.yield_(a_phi, b_phi)
-            return a_iter
+            return pl.assemble(destination, a_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -686,19 +806,23 @@ def test_continue_with_pre_continue_assignment():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 if i < 5:
                     continue
                 z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 x_iter = pl.yield_(z)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 y = pl.add(x_iter, x_iter)
                 if i < 5:
@@ -707,7 +831,7 @@ def test_continue_with_pre_continue_assignment():
                     z = pl.add(y, y)
                     phi = pl.yield_(z)
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -719,18 +843,22 @@ def test_break_negative_step():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, 0, -1, init_values=(x_0,)):
                 if i < 3:
                     break
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 10
             brk: pl.Scalar[pl.BOOL] = False
             for (x_iter,) in pl.while_(init_values=(x_0,)):
@@ -744,7 +872,7 @@ def test_break_negative_step():
                 if not brk:
                     i_idx = i_idx + -1
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -756,18 +884,22 @@ def test_aic_function_type():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.AIC, strict_ssa=True)
-        def aic_kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def aic_kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 5:
                     continue
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.AIC, strict_ssa=True)
-        def aic_kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def aic_kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 if i < 5:
                     phi = pl.yield_(x_iter)
@@ -775,7 +907,7 @@ def test_aic_function_type():
                     y = pl.add(x_iter, x_iter)
                     phi = pl.yield_(y)
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -787,23 +919,27 @@ def test_continue_no_iter_args():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i in pl.range(0, 10, 1):
                 if i < 5:
                     continue
                 _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
-            return x_0
+            return pl.assemble(destination, x_0, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i in pl.range(10):
                 if i < 5:
                     pass
                 else:
                     _y = pl.add(x_0, x_0)
-            return x_0
+            return pl.assemble(destination, x_0, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -815,17 +951,21 @@ def test_break_no_iter_args():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i in pl.range(0, 10, 1):
                 if i > 5:
                     break
                 _y: pl.Tensor[[64], pl.FP32] = pl.add(x_0, x_0)
-            return x_0
+            return pl.assemble(destination, x_0, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
             while i_idx < 10 and not brk:
@@ -837,7 +977,7 @@ def test_break_no_iter_args():
                     pl.yield_()
                 if not brk:
                     i_idx = i_idx + 1
-            return x_0
+            return pl.assemble(destination, x_0, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -849,7 +989,9 @@ def test_multiple_continues_in_body():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 2:
                     continue
@@ -858,12 +1000,14 @@ def test_multiple_continues_in_body():
                     continue
                 z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 x_iter = pl.yield_(z)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter_1,) in pl.range(10, init_values=(x_0,)):
                 if i < 2:
                     x_iter__phi_v1 = pl.yield_(x_iter_1)
@@ -876,7 +1020,7 @@ def test_multiple_continues_in_body():
                         x_iter__phi_v0 = pl.yield_(z)
                     x_iter__phi_v1 = pl.yield_(x_iter__phi_v0)
                 x_iter = pl.yield_(x_iter__phi_v1)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -888,7 +1032,9 @@ def test_back_to_back_breaks():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 8:
                     break
@@ -896,12 +1042,14 @@ def test_back_to_back_breaks():
                 if i > 5:
                     break
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i__idx_v1: pl.Scalar[pl.INDEX] = 0
             break__tmp_v0: pl.Scalar[pl.BOOL] = False
             for (x_iter_1,) in pl.while_(init_values=(x_0,)):
@@ -920,7 +1068,7 @@ def test_back_to_back_breaks():
                 if not break__tmp_v0:
                     i__idx_v1 = i__idx_v1 + 1
                 x_iter = pl.yield_(x_iter__phi_v3)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -932,7 +1080,9 @@ def test_break_then_continue():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 8:
                     break
@@ -941,12 +1091,14 @@ def test_break_then_continue():
                     continue
                 z: pl.Tensor[[64], pl.FP32] = pl.add(y, y)
                 x_iter = pl.yield_(z)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i__idx_v1: pl.Scalar[pl.INDEX] = 0
             break__tmp_v0: pl.Scalar[pl.BOOL] = False
             for (x_iter_1,) in pl.while_(init_values=(x_0,)):
@@ -966,7 +1118,7 @@ def test_break_then_continue():
                 if not break__tmp_v0:
                     i__idx_v1 = i__idx_v1 + 1
                 x_iter = pl.yield_(x_iter__phi_v3)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -982,6 +1134,7 @@ def test_multiple_iter_args_with_break():
             self,
             a_0: pl.Tensor[[64], pl.FP32],
             b_0: pl.Tensor[[64], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             for i, (a_iter, b_iter) in pl.range(0, 10, 1, init_values=(a_0, b_0)):
                 if i > 5:
@@ -989,7 +1142,7 @@ def test_multiple_iter_args_with_break():
                 a_new: pl.Tensor[[64], pl.FP32] = pl.add(a_iter, b_iter)
                 b_new: pl.Tensor[[64], pl.FP32] = pl.add(b_iter, a_iter)
                 a_iter, b_iter = pl.yield_(a_new, b_new)
-            return a_iter
+            return pl.assemble(destination, a_iter, [0])
 
     @pl.program
     class Expected:
@@ -998,6 +1151,7 @@ def test_multiple_iter_args_with_break():
             self,
             a_0: pl.Tensor[[64], pl.FP32],
             b_0: pl.Tensor[[64], pl.FP32],
+            destination: pl.Out[pl.Tensor[[64], pl.FP32]],
         ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
@@ -1013,7 +1167,7 @@ def test_multiple_iter_args_with_break():
                 if not brk:
                     i_idx = i_idx + 1
                 a_iter, b_iter = pl.yield_(a_phi, b_phi)
-            return a_iter
+            return pl.assemble(destination, a_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1030,16 +1184,20 @@ def test_unconditional_break():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 break
                 x_iter = pl.yield_(x_iter)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
             for (x_iter,) in pl.while_(init_values=(x_0,)):
@@ -1048,7 +1206,7 @@ def test_unconditional_break():
                 if not brk:
                     i_idx = i_idx + 1
                 x_iter = pl.yield_(x_iter)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1060,19 +1218,23 @@ def test_unconditional_continue():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 continue
                 x_iter = pl.yield_(x_iter)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 x_iter = pl.yield_(x_iter)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1089,7 +1251,9 @@ def test_nested_loops_only_inner():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 for j, (x_inner,) in pl.range(0, 8, 1, init_values=(x_outer,)):
                     if j < 2:
@@ -1097,12 +1261,14 @@ def test_nested_loops_only_inner():
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_inner, x_inner)
                     x_inner = pl.yield_(y)
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(4, init_values=(x_0,)):
                 for j, (x_inner,) in pl.range(8, init_values=(x_outer,)):
                     if j < 2:
@@ -1112,7 +1278,7 @@ def test_nested_loops_only_inner():
                         phi = pl.yield_(y)
                     x_inner = pl.yield_(phi)
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1124,7 +1290,9 @@ def test_both_outer_and_inner_loop_have_break():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 for j, (x_inner,) in pl.range(0, 8, 1, init_values=(x_outer,)):
                     if j > 3:
@@ -1134,14 +1302,16 @@ def test_both_outer_and_inner_loop_have_break():
                 if i > 2:
                     break
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk_o: pl.Scalar[pl.BOOL] = False
             for (x_outer,) in pl.while_(init_values=(x_0,)):
@@ -1167,7 +1337,7 @@ def test_both_outer_and_inner_loop_have_break():
                 if not brk_o:
                     i_idx = i_idx + 1
                 o_rv = pl.yield_(o_phi)
-            return o_rv
+            return pl.assemble(destination, o_rv, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1178,7 +1348,9 @@ def test_nested_continue_outer_break_inner():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 for j, (x_inner,) in pl.range(0, 8, 1, init_values=(x_outer,)):
                     if j > 3:
@@ -1188,14 +1360,16 @@ def test_nested_continue_outer_break_inner():
                 if i < 2:
                     continue
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(4, init_values=(x_0,)):
                 j_idx: pl.Scalar[pl.INDEX] = 0
                 brk_i: pl.Scalar[pl.BOOL] = False
@@ -1215,7 +1389,7 @@ def test_nested_continue_outer_break_inner():
                 else:
                     o_phi = pl.yield_(x_outer)
                 x_outer = pl.yield_(o_phi)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1226,7 +1400,9 @@ def test_nested_continue_both_loops():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 if i < 1:
                     continue
@@ -1236,14 +1412,16 @@ def test_nested_continue_both_loops():
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_inner, x_inner)
                     x_inner = pl.yield_(y)
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(4, init_values=(x_0,)):
                 if i < 1:
                     x_outer_phi = pl.yield_(x_outer)
@@ -1257,7 +1435,7 @@ def test_nested_continue_both_loops():
                         x_inner = pl.yield_(x_inner_phi)
                     x_outer_phi = pl.yield_(x_outer)
                 x_outer = pl.yield_(x_outer_phi)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1268,7 +1446,9 @@ def test_nested_break_and_continue_inner():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 for j, (x_inner,) in pl.range(0, 8, 1, init_values=(x_outer,)):
                     if j < 2:
@@ -1278,14 +1458,16 @@ def test_nested_break_and_continue_inner():
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_inner, x_inner)
                     x_inner = pl.yield_(y)
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(4, init_values=(x_0,)):
                 j_idx: pl.Scalar[pl.INDEX] = 0
                 brk_i: pl.Scalar[pl.BOOL] = False
@@ -1305,7 +1487,7 @@ def test_nested_break_and_continue_inner():
                         j_idx = j_idx + 1
                     x_rv = pl.yield_(x_phi2)
                 x_outer = pl.yield_(x_rv)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1316,7 +1498,9 @@ def test_nested_loop_both_have_break_and_continue():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_outer,) in pl.range(0, 4, 1, init_values=(x_0,)):
                 if i < 1:
                     continue
@@ -1330,14 +1514,16 @@ def test_nested_loop_both_have_break_and_continue():
                 if i > 2:
                     break
                 x_outer = pl.yield_(x_inner)
-            return x_outer
+            return pl.assemble(destination, x_outer, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk_o: pl.Scalar[pl.BOOL] = False
             for (x_outer,) in pl.while_(init_values=(x_0,)):
@@ -1371,7 +1557,7 @@ def test_nested_loop_both_have_break_and_continue():
                 if not brk_o:
                     i_idx = i_idx + 1
                 o_rv = pl.yield_(o_phi2)
-            return o_rv
+            return pl.assemble(destination, o_rv, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1382,7 +1568,9 @@ def test_three_level_nesting_break_at_each():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_l1,) in pl.range(0, 3, 1, init_values=(x_0,)):
                 for j, (x_l2,) in pl.range(0, 4, 1, init_values=(x_l1,)):
                     for k, (x_l3,) in pl.range(0, 5, 1, init_values=(x_l2,)):
@@ -1396,14 +1584,16 @@ def test_three_level_nesting_break_at_each():
                 if i > 0:
                     break
                 x_l1 = pl.yield_(x_l2)
-            return x_l1
+            return pl.assemble(destination, x_l1, [0])
 
     After = passes.ctrl_flow_transform()(Before)
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk1: pl.Scalar[pl.BOOL] = False
             for (x_l1,) in pl.while_(init_values=(x_0,)):
@@ -1441,7 +1631,7 @@ def test_three_level_nesting_break_at_each():
                 if not brk1:
                     i_idx = i_idx + 1
                 l1_rv = pl.yield_(l1_phi)
-            return l1_rv
+            return pl.assemble(destination, l1_rv, [0])
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1457,19 +1647,23 @@ def test_continue_in_else_branch():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=False)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 5:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 else:
                     continue
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 if i > 5:
                     y = pl.add(x_iter, x_iter)
@@ -1477,7 +1671,7 @@ def test_continue_in_else_branch():
                 else:
                     phi = pl.yield_(x_iter)
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1489,19 +1683,23 @@ def test_break_in_else_branch():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=False)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 7:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 else:
                     break
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
             for (x_iter,) in pl.while_(init_values=(x_0,)):
@@ -1515,7 +1713,7 @@ def test_break_in_else_branch():
                 if not brk:
                     i_idx = i_idx + 1
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1527,7 +1725,9 @@ def test_if_else_continue_then_break_else():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 if i < 3:
@@ -1535,12 +1735,14 @@ def test_if_else_continue_then_break_else():
                 elif i > 7:
                     break
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i__idx_v1: pl.Scalar[pl.INDEX] = 0
             break__tmp_v0: pl.Scalar[pl.BOOL] = False
             for (x_iter_1,) in pl.while_(init_values=(x_0,)):
@@ -1558,7 +1760,7 @@ def test_if_else_continue_then_break_else():
                 if not break__tmp_v0:
                     i__idx_v1 = i__idx_v1 + 1
                 x_iter = pl.yield_(y__phi_v4)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1570,7 +1772,9 @@ def test_normal_if_else_before_continue():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 5:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
@@ -1579,12 +1783,14 @@ def test_normal_if_else_before_continue():
                 if i < 2:
                     continue
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 if i < 5:
                     _y = pl.add(x_iter, x_iter)
@@ -1595,7 +1801,7 @@ def test_normal_if_else_before_continue():
                 else:
                     phi = pl.yield_(x_iter)
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1607,7 +1813,9 @@ def test_deeply_nested_if_with_continue():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i < 8:
                     if i < 5:
@@ -1615,12 +1823,14 @@ def test_deeply_nested_if_with_continue():
                             continue
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter_1,) in pl.range(10, init_values=(x_0,)):
                 if i < 8:
                     if i < 5:
@@ -1636,7 +1846,7 @@ def test_deeply_nested_if_with_continue():
                     x_iter__phi_v2 = pl.yield_(x_iter_1)
                 y = pl.add(x_iter_1, x_iter_1)
                 x_iter = pl.yield_(x_iter__phi_v2)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1648,7 +1858,9 @@ def test_deeply_nested_if_with_break():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 3:
                     if i > 5:
@@ -1656,12 +1868,14 @@ def test_deeply_nested_if_with_break():
                             break
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i__idx_v1: pl.Scalar[pl.INDEX] = 0
             break__tmp_v0: pl.Scalar[pl.BOOL] = False
             for (x_iter_1,) in pl.while_(init_values=(x_0,)):
@@ -1687,7 +1901,7 @@ def test_deeply_nested_if_with_break():
                 if not break__tmp_v0:
                     i__idx_v1 = i__idx_v1 + 1
                 x_iter = pl.yield_(x_iter__phi_v5)
-            return x_iter
+            return pl.assemble(destination, x_iter, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1704,23 +1918,30 @@ def test_multi_function_program():
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def incore_kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def incore_kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(0, 10, 1, init_values=(x_0,)):
                 if i > 5:
                     break
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x_iter, x_iter)
                 x_iter = pl.yield_(y)
-            return x_iter
+            return pl.assemble(out, x_iter, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            y: pl.Tensor[[64], pl.FP32] = self.incore_kernel(x)
-            return y
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            incore_kernel_out = pl.create_tensor([64], dtype=pl.FP32)
+            y: pl.Tensor[[64], pl.FP32] = self.incore_kernel(x, incore_kernel_out)
+            return pl.assemble(destination, y, [0])
 
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def incore_kernel(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def incore_kernel(
+            self, x_0: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             i_idx: pl.Scalar[pl.INDEX] = 0
             brk: pl.Scalar[pl.BOOL] = False
             for (x_iter,) in pl.while_(init_values=(x_0,)):
@@ -1734,12 +1955,15 @@ def test_multi_function_program():
                 if not brk:
                     i_idx = i_idx + 1
                 x_iter = pl.yield_(phi)
-            return x_iter
+            return pl.assemble(out, x_iter, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            y = self.incore_kernel(x)
-            return y
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            incore_kernel_out = pl.create_tensor([64], dtype=pl.FP32)
+            y = self.incore_kernel(x, incore_kernel_out)
+            return pl.assemble(destination, y, [0])
 
     After = passes.ctrl_flow_transform()(Before)
     ir.assert_structural_equal(After, Expected)
@@ -1751,13 +1975,16 @@ def test_pipeline_integration():
     @pl.program
     class Input:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 for i in pl.range(10):
                     if i < 5:
                         continue
                     x = pl.add(x, x)
-            return x
+                out = pl.assemble(out, x, [0])
+            return out
 
     after_ssa = passes.convert_to_ssa()(Input)
     after_outline = passes.outline_incore_scopes()(after_ssa)
@@ -1766,7 +1993,9 @@ def test_pipeline_integration():
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore, strict_ssa=True)
-        def main_incore_0(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main_incore_0(
+            self, x_0: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             for i, (x_iter,) in pl.range(10, init_values=(x_0,)):
                 if i < 5:
                     phi = pl.yield_(x_iter)
@@ -1774,12 +2003,15 @@ def test_pipeline_integration():
                     x_new = pl.add(x_iter, x_iter)
                     phi = pl.yield_(x_new)
                 x_rv = pl.yield_(phi)
-            return x_rv
+            stored = pl.assemble(out, x_rv, [0])
+            return out
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x_0: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            x_rv = self.main_incore_0(x_0)
-            return x_rv
+        def main(
+            self, x_0: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            output = self.main_incore_0(x_0, out)
+            return output
 
     ir.assert_structural_equal(After, Expected)
 
@@ -1789,7 +2021,7 @@ def test_pipeline_integration():
     x = torch.full((64,), 2.0)
     namespace = {}
     exec(torch_codegen(After), namespace)  # noqa: S102
-    torch.testing.assert_close(namespace["main"](x), x * 32)
+    torch.testing.assert_close(namespace["main"](x, torch.empty_like(x)), x * 32)
 
 
 if __name__ == "__main__":

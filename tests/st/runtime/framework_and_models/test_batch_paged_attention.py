@@ -119,8 +119,8 @@ class BatchQKMatmulTestCase(PTOTestCase):
                 self,
                 query: pl.Tensor[[query_rows, head_dim], pl.BF16],
                 key_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
-                sij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.FP32]],
                 block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
+                sij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.FP32]],
                 batch_count: pl.Scalar[pl.INDEX],
                 block_idx: pl.Scalar[pl.INDEX],
                 q_offset: pl.Scalar[pl.INDEX],
@@ -169,8 +169,8 @@ class BatchQKMatmulTestCase(PTOTestCase):
                 sij_batch = self.KernelQkMatmul(
                     query,
                     key_cache,
-                    sij_batch,
                     block_table,
+                    sij_batch,
                     batch_count,
                     block_idx,
                     q_offset,
@@ -290,11 +290,11 @@ class BatchSoftmaxPrepareTestCase(PTOTestCase):
             def KernelSoftmaxPrepare(
                 self,
                 sij_batch: pl.Tensor[[batch_q_tile, block_size], pl.FP32],
+                context_lens: pl.Tensor[[batch], pl.INT32],
                 pij_batch: pl.Out[pl.Tensor[[batch_q_tile, block_size], pl.BF16]],
                 mij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
-                lij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
                 scale_value: pl.Scalar[pl.FP32],
-                context_lens: pl.Tensor[[batch], pl.INT32],
+                lij_batch: pl.Out[pl.Tensor[[batch_q_tile, 1], pl.FP32]],
             ) -> tuple[
                 pl.Tensor[[batch_q_tile, block_size], pl.BF16],
                 pl.Tensor[[batch_q_tile, 1], pl.FP32],
@@ -352,11 +352,11 @@ class BatchSoftmaxPrepareTestCase(PTOTestCase):
 
                 pij_batch, mij_batch, lij_batch = self.KernelSoftmaxPrepare(
                     sij_batch,
+                    context_lens,
                     pij_batch,
                     mij_batch,
-                    lij_batch,
                     scale_value,
-                    context_lens,
+                    lij_batch,
                 )
                 return pij_batch, mij_batch, lij_batch
 
@@ -475,8 +475,8 @@ class BatchPVMatmulTestCase(PTOTestCase):
                 self,
                 pij_batch: pl.Tensor[[batch_q_tile, block_size], pl.BF16],
                 value_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
-                oi_new_batch: pl.Out[pl.Tensor[[batch_q_tile, head_dim], pl.FP32]],
                 block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
+                oi_new_batch: pl.Out[pl.Tensor[[batch_q_tile, head_dim], pl.FP32]],
                 batch_count: pl.Scalar[pl.INDEX],
                 block_idx: pl.Scalar[pl.INDEX],
                 block_num_p: pl.Scalar[pl.INDEX],
@@ -519,8 +519,8 @@ class BatchPVMatmulTestCase(PTOTestCase):
                 oi_new_batch = self.KernelPvMatmul(
                     pij_batch,
                     value_cache,
-                    oi_new_batch,
                     block_table,
+                    oi_new_batch,
                     batch_count,
                     block_idx,
                     block_num_p,
@@ -916,7 +916,6 @@ class BatchPagedAttentionTestCase(PTOTestCase):
             TensorSpec("value_cache", [total_pool_rows, d], DataType.BF16, init_value=torch.randn),
             TensorSpec("block_table", [b * max_blocks], DataType.INT32, init_value=block_table),
             TensorSpec("context_lens", [b], DataType.INT32, init_value=context_lens),
-            TensorSpec("out", [b * h, d], DataType.FP32, is_output=True),
             TensorSpec("config", [7], DataType.INT64, init_value=config),
             TensorSpec(
                 "size_query",
@@ -936,6 +935,7 @@ class BatchPagedAttentionTestCase(PTOTestCase):
                 DataType.INT64,
                 init_value=torch.tensor([total_pool_rows * d * 2], dtype=torch.int64),
             ),
+            TensorSpec("out", [b * h, d], DataType.FP32, is_output=True),
         ]
 
     def get_program(self) -> Any:

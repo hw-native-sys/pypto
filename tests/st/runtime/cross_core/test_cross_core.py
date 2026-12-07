@@ -205,7 +205,7 @@ class V2CNoSplitTest(PTOTestCase):
 def c2v_lr(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """C2V left-right-split cross-core program.
 
@@ -256,7 +256,7 @@ class C2VLRTest(PTOTestCase):
 def c2v_ud(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """C2V updown-split cross-core program.
 
@@ -307,7 +307,7 @@ class C2VUDTest(PTOTestCase):
 def c2v_nosplit(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """C2V no-split cross-core program.
 
@@ -354,7 +354,7 @@ class C2VNoSplitTest(PTOTestCase):
 def bidirect_ud(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """Bidirectional (V→C→V) updown-split cross-core program.
 
@@ -407,7 +407,7 @@ class BiDirectUDTest(PTOTestCase):
 def bidirect_lr(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """Bidirectional (V→C→V) left-right-split cross-core program.
 
@@ -460,7 +460,7 @@ class BiDirectLRTest(PTOTestCase):
 def bidirect_nosplit(
     a: pl.Tensor[[M, K], pl.FP32],
     b: pl.Tensor[[K, N], pl.FP32],
-    c: pl.Tensor[[M, N], pl.FP32],
+    c: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
 ) -> pl.Tensor[[M, N], pl.FP32]:
     """Bidirectional (V→C→V) no-split cross-core program.
 
@@ -521,7 +521,7 @@ class BidirectSpmdNoSplitProgram:
         self,
         a: pl.Tensor[[M, K], pl.FP32],
         b: pl.Tensor[[K, SPMD_N], pl.FP32],
-        out: pl.Tensor[[M, SPMD_N], pl.FP32],
+        out: pl.Out[pl.Tensor[[M, SPMD_N], pl.FP32]],
     ) -> pl.Tensor[[M, SPMD_N], pl.FP32]:
         for ob in pl.spmd(M // SPMD_ROW_TILE, name_hint="bidirect_spmd"):
             m0 = ob * SPMD_ROW_TILE

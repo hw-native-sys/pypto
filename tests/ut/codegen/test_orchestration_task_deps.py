@@ -55,30 +55,29 @@ def test_array_slot_task_id_usable_as_submit_dep():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k3(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
             x: pl.Tensor[[64], pl.FP32],
             out: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             tids = pl.array.create(1, pl.TASK_ID)
-            _seed, seed_tid = pl.submit(self.k1, x)
-            _a, tid = pl.submit(self.k2, x)
+            (), seed_tid = pl.submit(self.k1, x)
+            (), tid = pl.submit(self.k2, x)
             tids[0] = tid
             prev = tids[0]
-            b, _ = pl.submit(self.k3, x, deps=[seed_tid, prev])
-            return b
+            _ = pl.submit(self.k3, x, deps=[seed_tid, prev])
 
     code = _generate_orch_full_pipeline(P, allow_relaxed_verification=True)
 
@@ -111,18 +110,17 @@ def test_direct_producer_dep_skips_is_valid_guard():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            _a, prod_tid = pl.submit(self.k1, x)
-            b, _ = pl.submit(self.k2, x, deps=[prod_tid])
-            return b
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
+            (), prod_tid = pl.submit(self.k1, x)
+            _ = pl.submit(self.k2, x, deps=[prod_tid])
 
     code = _generate_orch_full_pipeline(P, allow_relaxed_verification=True)
 
@@ -156,23 +154,22 @@ def test_user_dep_edge_across_closed_scope_is_rejected():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
             self,
             x: pl.Tensor[[64], pl.FP32],
             out: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             with pl.scope():
-                _a, scoped_tid = pl.submit(self.k1, x)
-            b, _ = pl.submit(self.k2, x, deps=[scoped_tid])
-            return b
+                (), scoped_tid = pl.submit(self.k1, x)
+            _ = pl.submit(self.k2, x, deps=[scoped_tid])
 
     msg = _assert_dep_edge_rejected(P, "scoped_tid")
     # The diagnostic also explains the fix.
@@ -196,16 +193,15 @@ def test_cross_scope_task_id_is_hoisted_for_set_dependencies():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, scratch: pl.Tensor[[64], pl.FP32]):
             with pl.scope():
                 produced, scoped_tid = pl.submit(self.k1, scratch)
             with pl.scope():
-                b = self.k2(produced, attrs={"compiler_manual_dep_edges": [scoped_tid]})
-            return b
+                self.k2(produced, attrs={"compiler_manual_dep_edges": [scoped_tid]})
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)
@@ -239,17 +235,16 @@ def test_cross_scope_plain_auto_call_captures_task_id_when_hoisted():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, scratch: pl.Tensor[[64], pl.FP32]):
             local = pl.create_tensor([64], dtype=pl.FP32)
             with pl.scope():
                 produced = self.k1(local)
             with pl.scope():
-                out = self.k2(produced)
-            return out
+                self.k2(produced)
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)
@@ -281,17 +276,16 @@ def test_compiler_derived_deps_for_fire_and_forget_call_capture_task_id_when_hoi
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self) -> pl.Tensor[[64], pl.FP32]:
+        def main(self):
             local = pl.create_tensor([64], dtype=pl.FP32)
             with pl.scope():
                 self.fill(local)
             with pl.scope():
-                out = self.consume(local)
-            return out
+                self.consume(local)
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)
@@ -351,17 +345,16 @@ def test_compiler_derived_deps_for_mixed_group_call_capture_task_id_when_hoisted
             return updated
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[16, 16], pl.FP16]) -> pl.Tensor[[16, 16], pl.FP16]:
-            return x
+        def consume(self, x: pl.Tensor[[16, 16], pl.FP16]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
-        def main(self, x: pl.Tensor[[16, 16], pl.FP16]) -> pl.Tensor[[16, 16], pl.FP16]:
+        def main(self, x: pl.Tensor[[16, 16], pl.FP16]):
             scratch = pl.create_tensor([16, 16], dtype=pl.FP16)
             with pl.scope():
                 produced = self.mixed(x, scratch)
             with pl.scope():
-                out = self.consume(produced)
-            return out
+                self.consume(produced)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -390,11 +383,11 @@ def test_compiler_derived_deps_for_fixed_trip_loop_fan_in_capture_task_ids():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, scratch: pl.Tensor[[64], pl.FP32]):
             carried = scratch
             last_tid = pl.system.task_invalid()
             for _i, (carried, last_tid) in pl.range(
@@ -404,8 +397,7 @@ def test_compiler_derived_deps_for_fixed_trip_loop_fan_in_capture_task_ids():
             ):
                 carried, last_tid = pl.submit(self.fill, carried)
                 carried, last_tid = pl.yield_(carried, last_tid)
-            out = self.consume(carried)
-            return out
+            self.consume(carried)
 
     code = _generate_orch_full_pipeline(
         P,
@@ -440,15 +432,15 @@ def test_compiler_derived_deps_for_dynamic_trip_loop_fan_in_falls_back():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
             scratch: pl.Tensor[[64], pl.FP32],
             n_steps: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             carried = scratch
             last_tid = pl.system.task_invalid()
             for _i, (carried, last_tid) in pl.range(
@@ -458,8 +450,7 @@ def test_compiler_derived_deps_for_dynamic_trip_loop_fan_in_falls_back():
             ):
                 carried, last_tid = pl.submit(self.fill, carried)
                 carried, last_tid = pl.yield_(carried, last_tid)
-            out = self.consume(carried)
-            return out
+            self.consume(carried)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -485,15 +476,15 @@ def test_compiler_derived_deps_for_dynamic_trip_tensor_carrier_falls_back():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
             scratch: pl.Tensor[[64], pl.FP32],
             n_steps: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             carried = scratch
             for _i, (carried,) in pl.range(
                 0,
@@ -502,8 +493,7 @@ def test_compiler_derived_deps_for_dynamic_trip_tensor_carrier_falls_back():
             ):
                 carried = self.fill(carried)
                 carried = pl.yield_(carried)
-            out = self.consume(carried)
-            return out
+            self.consume(carried)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -536,16 +526,16 @@ def test_descending_parallel_loop_emits_descending_cpp_loop():
                 return out
 
             @pl.function(type=pl.FunctionType.AIV)
-            def consume(self, q: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return q
+            def consume(self, q: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, q: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, q: pl.Tensor[[64], pl.FP32]):
                 q_c = q
                 for _i, (q_c,) in pl.parallel(start, stop, step, init_values=(q_c,)):
                     q_c = self.fill(q_c)
                     q_c = pl.yield_(q_c)
-                return self.consume(q_c)
+                self.consume(q_c)
 
         return P
 
@@ -588,16 +578,16 @@ def test_zero_step_loop_emits_a_terminating_condition():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, q: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return q
+        def consume(self, q: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, q: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, q: pl.Tensor[[64], pl.FP32]):
             q_c = q
             for _i, (q_c,) in pl.parallel(0, 4, 0, init_values=(q_c,)):
                 q_c = self.fill(q_c)
                 q_c = pl.yield_(q_c)
-            return self.consume(q_c)
+            self.consume(q_c)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -642,8 +632,8 @@ def test_compiler_derived_deps_for_dynamic_parallel_tensor_carriers_share_phase_
             q: pl.Tensor[[64], pl.FP32],
             k: pl.Tensor[[64], pl.FP32],
             v: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
-            return q
+        ):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -652,7 +642,7 @@ def test_compiler_derived_deps_for_dynamic_parallel_tensor_carriers_share_phase_
             k: pl.Tensor[[64], pl.FP32],
             v: pl.Tensor[[64], pl.FP32],
             n_steps: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             q_carried = q
             k_carried = k
             v_carried = v
@@ -665,8 +655,7 @@ def test_compiler_derived_deps_for_dynamic_parallel_tensor_carriers_share_phase_
                 k_carried = self.fill_k(k_carried)
                 v_carried = self.fill_v(v_carried)
                 q_carried, k_carried, v_carried = pl.yield_(q_carried, k_carried, v_carried)
-            out = self.consume(q_carried, k_carried, v_carried)
-            return out
+            self.consume(q_carried, k_carried, v_carried)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -710,8 +699,8 @@ def test_compiler_derived_deps_for_dynamic_trip_tuple_output_tensor_carrier_fall
             return left, right
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -719,7 +708,7 @@ def test_compiler_derived_deps_for_dynamic_trip_tuple_output_tensor_carrier_fall
             left: pl.Tensor[[64], pl.FP32],
             right: pl.Tensor[[64], pl.FP32],
             n_steps: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             for _i, (left_carried, right_carried) in pl.range(
                 0,
                 n_steps,
@@ -727,8 +716,7 @@ def test_compiler_derived_deps_for_dynamic_trip_tuple_output_tensor_carrier_fall
             ):
                 left_carried, right_carried = self.fill_pair(left_carried, right_carried)
                 left_carried, right_carried = pl.yield_(left_carried, right_carried)
-            out = self.consume(right_carried)
-            return out
+            self.consume(right_carried)
 
     code = _generate_orch_full_pipeline(P, analyze_auto_scopes_for_deps=True)
 
@@ -773,8 +761,8 @@ def test_compiler_auto_manual_scope_is_not_tied_to_function_name():
             return all_q, k_cache
 
         @pl.function(type=pl.FunctionType.AIV)
-        def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consume(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -786,7 +774,7 @@ def test_compiler_auto_manual_scope_is_not_tied_to_function_name():
             all_q: pl.Tensor[[64], pl.FP32],
             k_cache: pl.Tensor[[64], pl.FP32],
             n_steps: pl.Scalar[pl.INDEX],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             q_norm_buf, k_norm_buf = self.qk_norm(q_src, k_src, q_norm_buf, k_norm_buf)
             for _i, (all_q_carried, k_cache_carried) in pl.parallel(
                 0,
@@ -797,8 +785,7 @@ def test_compiler_auto_manual_scope_is_not_tied_to_function_name():
                     q_norm_buf, k_norm_buf, all_q_carried, k_cache_carried
                 )
                 all_q_carried, k_cache_carried = pl.yield_(all_q_carried, k_cache_carried)
-            out = self.consume(k_cache_carried)
-            return out
+            self.consume(k_cache_carried)
 
     code = _generate_orch_full_pipeline(
         P,
@@ -849,28 +836,27 @@ def test_mixed_in_and_out_of_scope_deps_reports_user_error():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k3(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k3(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
             self,
             x: pl.Tensor[[64], pl.FP32],
             out: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             with pl.scope():
-                _a, scoped_tid = pl.submit(self.k1, x)
-            _seed, seed_tid = pl.submit(self.k2, x)
-            b, _ = pl.submit(self.k3, x, deps=[seed_tid, scoped_tid])
-            return b
+                (), scoped_tid = pl.submit(self.k1, x)
+            (), seed_tid = pl.submit(self.k2, x)
+            _ = pl.submit(self.k3, x, deps=[seed_tid, scoped_tid])
 
     # The unsatisfiable edge is named, not the satisfiable ``seed_tid``.
     msg = _assert_dep_edge_rejected(P, "scoped_tid")
@@ -892,24 +878,23 @@ def test_user_dep_edge_on_loop_carried_task_id_after_range_is_honored():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
             x: pl.Tensor[[64], pl.FP32],
             out: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             loop_tid = pl.system.task_invalid()
             for _i in pl.range(2):
-                _a, loop_tid = pl.submit(self.k1, x)
-            b, _ = pl.submit(self.k2, x, deps=[loop_tid])
-            return b
+                (), loop_tid = pl.submit(self.k1, x)
+            _ = pl.submit(self.k2, x, deps=[loop_tid])
 
     code = _generate_orch_full_pipeline(P, allow_relaxed_verification=True)
 
@@ -957,12 +942,11 @@ def test_spmd_grid_tid_dep_across_manual_scope_boundary_is_rejected():
             x: pl.Tensor[[64, 64], pl.FP32],
             scratch: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-        ) -> pl.Tensor[[64, 64], pl.FP32]:
+        ):
             with pl.manual_scope():
                 with pl.spmd(4) as grid_tid:
                     scratch = self.producer(x, scratch)
             out, _ = pl.submit(self.reader, scratch, out, deps=[grid_tid])
-            return out
 
     _assert_dep_edge_rejected(P, "grid_tid")
 
@@ -1001,12 +985,11 @@ def test_grid_tid_dep_inside_producing_manual_scope_still_wires():
             x: pl.Tensor[[64, 64], pl.FP32],
             scratch: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
-        ) -> pl.Tensor[[64, 64], pl.FP32]:
+        ):
             with pl.manual_scope():
                 with pl.spmd(4) as grid_tid:
                     scratch = self.producer(x, scratch)
                 out, _ = pl.submit(self.reader, scratch, out, deps=[grid_tid])
-            return out
 
     code = _generate_orch_full_pipeline(P, allow_relaxed_verification=True)
     assert re.search(r"TaskId grid_tid = task_0_outs\.task_id\(\);", code), code
@@ -1193,8 +1176,8 @@ def test_submit_async_transfer_allow_early_resolve_emits_hint():
             dst: pld.DistributedTensor[[16, 64], pl.FP16],
             src: pld.DistributedTensor[[16, 64], pl.FP16],
             peer: pl.Scalar[pl.INT32],
-        ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
-            return pld.tensor.put_async(dst, peer, src)
+        ):
+            pld.tensor.put_async(dst, peer, src)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -1202,10 +1185,9 @@ def test_submit_async_transfer_allow_early_resolve_emits_hint():
             dst: pld.DistributedTensor[[16, 64], pl.FP16],
             src: pld.DistributedTensor[[16, 64], pl.FP16],
             peer: pl.Scalar[pl.INT32],
-        ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
+        ):
             with pl.manual_scope():
-                out, _ = pl.submit(self.k, dst, src, peer, allow_early_resolve=True)
-            return out
+                _ = pl.submit(self.k, dst, src, peer, allow_early_resolve=True)
 
     code = _generate_orch_full_pipeline(P, allow_relaxed_verification=True)
     assert "params_t0.set_allow_early_resolve(true);" in code, code
@@ -1441,11 +1423,11 @@ def test_compiler_dep_carry_array_sized_by_outer_loop_trip_count():
             return out
 
         @pl.function(type=pl.FunctionType.AIV)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:  # pyright: ignore[reportReturnType] — DSL body: the parser collects the return paths; pyright cannot see them all
+        def main(self, scratch: pl.Tensor[[64], pl.FP32]):  # pyright: ignore[reportReturnType] — DSL body: the parser collects the return paths; pyright cannot see them all
             with pl.manual_scope():
                 prev = pl.system.task_invalid()
                 for _i in pl.range(M):
@@ -1457,7 +1439,6 @@ def test_compiler_dep_carry_array_sized_by_outer_loop_trip_count():
                     # return_var.
                     self.k2(scratch, attrs={"compiler_manual_dep_edges": [prev]})
                     prev = pl.system.task_invalid()
-                return scratch
 
     pm = PassManager.get_strategy(OptimizationStrategy.Default)
     transformed = pm.run_passes(Prog)
@@ -1491,25 +1472,24 @@ def test_user_written_task_dummy_dep_across_closed_scope_is_rejected():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
         def main(
             self,
             x: pl.Tensor[[64], pl.FP32],
             out: pl.Out[pl.Tensor[[64], pl.FP32]],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             with pl.scope():
-                _a, scoped_tid = pl.submit(self.k1, x)
+                (), scoped_tid = pl.submit(self.k1, x)
             # The barrier's fanin names a TaskId whose scope has closed.
             barrier = pl.system.task_dummy(deps=[scoped_tid])
-            b, _ = pl.submit(self.k2, x, deps=[barrier])
-            return b
+            _ = pl.submit(self.k2, x, deps=[barrier])
 
     _assert_dep_edge_rejected(P, "scoped_tid")
 
@@ -1524,20 +1504,19 @@ def test_user_written_task_dummy_with_in_scope_dep_still_wires():
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
-        def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k1(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.InCore)
-        def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def k2(self, x: pl.Tensor[[64], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(self, x: pl.Tensor[[64], pl.FP32]):
             with pl.manual_scope():
-                _a, tid = pl.submit(self.k1, x)
+                (), tid = pl.submit(self.k1, x)
                 barrier = pl.system.task_dummy(deps=[tid])
-                b, _ = pl.submit(self.k2, x, deps=[barrier])
-            return b
+                _ = pl.submit(self.k2, x, deps=[barrier])
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)

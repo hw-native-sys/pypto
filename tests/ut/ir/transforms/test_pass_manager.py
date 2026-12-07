@@ -162,7 +162,7 @@ class TestPassManagerExecution:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         pm = ir.PassManager.get_strategy()
         program = ir.Program([func], "test_run_with_implicit_default_strategy", ir.Span.unknown())
         result = pm.run_passes(program)
@@ -202,13 +202,13 @@ class TestPassManagerWithProgram:
         x1 = ir.Var("x", ir.ScalarType(dtype), span)
         z1 = ir.Var("z", ir.ScalarType(dtype), span)
         assign1 = ir.AssignStmt(z1, x1, span)
-        func1 = ir.Function("func1", [x1], [ir.ScalarType(dtype)], assign1, span)
+        func1 = ir.Function("func1", [x1], [], assign1, span)
 
         # Create second function
         x2 = ir.Var("x", ir.ScalarType(dtype), span)
         z2 = ir.Var("z", ir.ScalarType(dtype), span)
         assign2 = ir.AssignStmt(z2, x2, span)
-        func2 = ir.Function("func2", [x2], [ir.ScalarType(dtype)], assign2, span)
+        func2 = ir.Function("func2", [x2], [], assign2, span)
 
         # Create program with both functions
         program = ir.Program([func1, func2], "test_program", span)
@@ -234,7 +234,7 @@ class TestPassManagerWithProgram:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("single_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("single_func", [x], [], assign, span)
 
         # Create program with single function
         program = ir.Program([func], "single_func_program", span)
@@ -265,7 +265,7 @@ class TestPassManagerPlannerGate:
         dt = DataType.INT64
         x = ir.Var("x", ir.ScalarType(dt), span)
         z = ir.Var("z", ir.ScalarType(dt), span)
-        func = ir.Function("f", [x], [ir.ScalarType(dt)], ir.AssignStmt(z, x, span), span)
+        func = ir.Function("f", [x], [], ir.AssignStmt(z, x, span), span)
         return ir.Program([func], "p", span)
 
     def test_construct_pypto_run_ptoas_raises(self):
@@ -321,7 +321,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
@@ -347,7 +347,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         pm = ir.PassManager.get_strategy(ir.OptimizationStrategy.Default)
@@ -361,7 +361,7 @@ class TestPassManagerDumpIR:
         x = ir.Var("x", ir.ScalarType(dtype), span)
         z = ir.Var("z", ir.ScalarType(dtype), span)
         assign = ir.AssignStmt(z, x, span)
-        func = ir.Function("test_func", [x], [ir.ScalarType(dtype)], assign, span)
+        func = ir.Function("test_func", [x], [], assign, span)
         program = ir.Program([func], "dump_test", span)
 
         log: list[str] = []
@@ -395,8 +395,8 @@ class TestPassManagerDumpIR:
         acc = ir.TileType(dims, DataType.FP32, None, None, ir.MemorySpace.Acc)
         t = ir.Var("t", acc, span)
         z = ir.Var("z", acc, span)
-        body = ir.SeqStmts([ir.AssignStmt(z, t, span), ir.ReturnStmt([z], span)], span)
-        func = ir.Function("main", [t], [acc], body, span)
+        body = ir.SeqStmts([ir.AssignStmt(z, t, span), ir.ReturnStmt(span)], span)
+        func = ir.Function("main", [t], [], body, span)
         return ir.Program([func], "acc_dump_test", span)
 
     @pytest.mark.parametrize("dump_arg", [True, ir.PassDumpLevel.CONCISE])

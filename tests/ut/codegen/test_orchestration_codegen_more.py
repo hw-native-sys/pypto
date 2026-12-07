@@ -299,7 +299,7 @@ int main() {{
                 self,
                 a: pl.Tensor[[M_DYN, K], pl.FP32],
                 b: pl.Tensor[[K, SPMD_N], pl.FP32],
-                out: pl.Tensor[[M_DYN, SPMD_N], pl.FP32],
+                out: pl.Out[pl.Tensor[[M_DYN, SPMD_N], pl.FP32]],
             ) -> pl.Tensor[[M_DYN, SPMD_N], pl.FP32]:
                 m = pl.tensor.dim(a, 0)
                 for ob in pl.spmd(m // ROW_TILE, name_hint="hc"):
@@ -363,7 +363,7 @@ int main() {{
                 self,
                 a: pl.Tensor[[M_DYN, K], pl.FP32],
                 b: pl.Tensor[[K, SPMD_N], pl.FP32],
-                out: pl.Tensor[[M_DYN, SPMD_N], pl.FP32],
+                out: pl.Out[pl.Tensor[[M_DYN, SPMD_N], pl.FP32]],
             ) -> pl.Tensor[[M_DYN, SPMD_N], pl.FP32]:
                 m = pl.tensor.dim(a, 0)
                 if m > CAP:
@@ -427,7 +427,7 @@ int main() {{
             def main(
                 self,
                 a: pl.Tensor[[M_DYN, N], pl.FP32],
-            ) -> pl.Tensor[[16, N], pl.FP32]:
+            ):
                 m = pl.tensor.dim(a, 0)
                 if m > CAP:
                     m_clamped: pl.Scalar[pl.INDEX] = pl.yield_(CAP)
@@ -437,7 +437,6 @@ int main() {{
                 a_slice = pl.slice(a, [16, N], [0, 0])
                 s_slice = pl.slice(scratch, [16, N], [0, 0])
                 s_slice = self.kernel(a_slice, s_slice)
-                return s_slice
 
         code = _generate_orch_code(ClampedCreateProgram)
 
@@ -773,9 +772,10 @@ int main() {{
             def orch_view(
                 self,
                 data: pl.Tensor[[2, 16], pl.FP16],
+                out: pl.Out[pl.Tensor[[4, 8], pl.FP16]],
             ) -> pl.Tensor[[4, 8], pl.FP16]:
                 viewed: pl.Tensor[[4, 8], pl.FP16] = pl.tensor.view(data, [4, 8])
-                return viewed
+                return pl.assemble(out, viewed, [0, 0])
 
         program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(ShapeViewProgram)
         orch_func = next(
@@ -1172,7 +1172,7 @@ int main() {{
             def add_one(
                 self,
                 input_tensor: pl.Tensor[[1024, 256], pl.FP32],
-                output_tensor: pl.Tensor[[1024, 256], pl.FP32],
+                output_tensor: pl.Out[pl.Tensor[[1024, 256], pl.FP32]],
             ) -> pl.Tensor[[1024, 256], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     for rc in pl.range(0, 1024 // 64):
@@ -1394,10 +1394,9 @@ int main() {{
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 y: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 first: pl.Tensor[[64], pl.FP32] = self.kernel_add(x, y)
-                second: pl.Tensor[[64], pl.FP32] = self.kernel_add(first, y)
-                return second
+                _second: pl.Tensor[[64], pl.FP32] = self.kernel_add(first, y)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(RepeatedAutoOutputProgram)
@@ -1430,8 +1429,8 @@ int main() {{
             @pl.function(type=pl.FunctionType.InCore)
             def kernel_op(
                 self,
-                a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
                 b: pl.Tensor[[16, 16], pl.FP32],
+                a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 t: pl.Tile[[16, 16], pl.FP32] = pl.load(b, [0, 0], [16, 16])
                 result: pl.Tensor[[16, 16], pl.FP32] = pl.store(t, [0, 0], a)
@@ -1440,10 +1439,10 @@ int main() {{
             @pl.function(type=pl.FunctionType.Orchestration)
             def orch_unused(
                 self,
-                a: pl.Tensor[[16, 16], pl.FP32],
                 b: pl.Tensor[[16, 16], pl.FP32],
+                a: pl.InOut[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
-                result: pl.Tensor[[16, 16], pl.FP32] = self.kernel_op(a, b)
+                result: pl.Tensor[[16, 16], pl.FP32] = self.kernel_op(b, a)
                 return result
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
@@ -2193,14 +2192,13 @@ int main() {{
         @pl.program
         class DepsOrderProgram:
             @pl.function(type=pl.FunctionType.InCore)
-            def k(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                x, tid = pl.submit(self.k, x)
-                x, _ = pl.submit(self.k, x, deps=[tid])
-                return x
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                (), tid = pl.submit(self.k, x)
+                _ = pl.submit(self.k, x, deps=[tid])
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         transformed = pm.run_passes(DepsOrderProgram)
@@ -2365,9 +2363,9 @@ def test_nz_entry_temporary_names_do_not_collide_with_later_parameters():
             w: pl.Tensor[[3, 256, 512], pl.INT8, pl.NZ],
             w_logical: pl.Tensor[[256, 512], pl.INT8],
             w_nz_shapes: pl.Tensor[[256, 512], pl.INT8],
-        ) -> pl.Tensor[[256 * 512], pl.INT8]:
+        ):
             layer = pl.slice(w, [1, 256, 512], [1, 0, 0])
-            return pl.reshape(layer, [256 * 512])
+            _result = pl.reshape(layer, [256 * 512])
 
     with passes.PassContext([]):
         blocked = passes.block_nz_tensor_views()(Before)

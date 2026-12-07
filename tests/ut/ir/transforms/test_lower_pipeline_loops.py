@@ -43,24 +43,22 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for step, (old,) in pl.range(3, init_values=(0,)):
                     for chunk in pl.pipeline(3, stage=2):
                         _value: pl.Scalar[pl.INDEX] = old + chunk
                     _result = pl.yield_(old + 16)
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for step, (old,) in pl.range(3, init_values=(0,)):
                     for chunk in pl.range(0, 2, 2):
                         _value: pl.Scalar[pl.INDEX] = old + chunk
                         _value_1: pl.Scalar[pl.INDEX] = old + (chunk + 1)
                     _value_2: pl.Scalar[pl.INDEX] = old + 2
                     _result = pl.yield_(old + 16)
-                return x
 
         after = _run_pass(Before)
         ir.assert_structural_equal(after, Expected)
@@ -102,21 +100,19 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 8, 1, stage=4):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(0, 8, 4):
                     _y: pl.Scalar[pl.INDEX] = i
                     _y_1: pl.Scalar[pl.INDEX] = i + 1
                     _y_2: pl.Scalar[pl.INDEX] = i + 2
                     _y_3: pl.Scalar[pl.INDEX] = i + 3
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -130,15 +126,14 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 10, 1, stage=4):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(0, 8, 4):
                     _y: pl.Scalar[pl.INDEX] = i
                     _y_1: pl.Scalar[pl.INDEX] = i + 1
@@ -146,7 +141,6 @@ class TestLowerPipelineMechanics:
                     _y_3: pl.Scalar[pl.INDEX] = i + 3
                 _y_4: pl.Scalar[pl.INDEX] = 8
                 _y_5: pl.Scalar[pl.INDEX] = 9
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -157,19 +151,17 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 8, 1, stage=1):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # Same range as Before, attr dropped.
                 for i in pl.range(0, 8, 1):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -180,21 +172,19 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 4, 1, stage=4):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(0, 4, 4):
                     _y: pl.Scalar[pl.INDEX] = i
                     _y_1: pl.Scalar[pl.INDEX] = i + 1
                     _y_2: pl.Scalar[pl.INDEX] = i + 2
                     _y_3: pl.Scalar[pl.INDEX] = i + 3
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -287,23 +277,21 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]):
                 for i, (a,) in pl.pipeline(0, 8, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
-                    r = pl.yield_(b)
-                return r
+                    _r = pl.yield_(b)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]):
                 for i, (a,) in pl.range(0, 8, 4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     b_1: pl.Scalar[pl.INDEX] = b + (i + 1)
                     b_2: pl.Scalar[pl.INDEX] = b_1 + (i + 2)
                     b_3: pl.Scalar[pl.INDEX] = b_2 + (i + 3)
-                    r = pl.yield_(b_3)
-                return r
+                    _r = pl.yield_(b_3)
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -316,16 +304,26 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                s0: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 for i, (a,) in pl.pipeline(0, 10, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
-                return r
+                return pl.write(destination, [0], r)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                s0: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 for i, (a,) in pl.range(0, 8, 4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     b_1: pl.Scalar[pl.INDEX] = b + (i + 1)
@@ -337,7 +335,7 @@ class TestLowerPipelineMechanics:
                 b_5: pl.Scalar[pl.INDEX] = b_4 + 9
                 # Bind the original return_var to the tail's final yield.
                 r: pl.Scalar[pl.INDEX] = b_5
-                return r
+                return pl.write(destination, [0], r)
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -355,11 +353,12 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Scalar[pl.INDEX]:
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 for i, (a,) in pl.pipeline(0, n, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
-                return r
+                return pl.write(destination, [0], r)
 
         @pl.program
         class Expected:
@@ -369,7 +368,8 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Scalar[pl.INDEX]:
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 unroll_main_end: pl.Scalar[pl.INDEX] = 0 + (n - 0) // 4 * 4
                 for i, (a,) in pl.range(0, unroll_main_end, 4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
@@ -402,7 +402,7 @@ class TestLowerPipelineMechanics:
                             r_rem3 = pl.yield_(r_main)
                         r_rem2 = pl.yield_(r_rem3)
                     r = pl.yield_(r_rem2)
-                return r
+                return pl.write(destination, [0], r)
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -423,19 +423,17 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 0, 1, stage=4):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # Same empty range as Before; kind demoted, attr dropped, body kept.
                 for i in pl.range(0, 0, 1):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -457,19 +455,17 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 2, 1, stage=4):
                     _y: pl.Scalar[pl.INDEX] = i
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # No outer loop at all — just the two tail clones at offsets 0, 1.
                 _y: pl.Scalar[pl.INDEX] = 0
                 _y_1: pl.Scalar[pl.INDEX] = 1
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -491,23 +487,33 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                s0: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 for i, (a,) in pl.pipeline(0, 3, 1, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
-                return r
+                return pl.write(destination, [0], r)
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32], s0: pl.Scalar[pl.INDEX]) -> pl.Scalar[pl.INDEX]:
+            def main(
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                s0: pl.Scalar[pl.INDEX],
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 # Tail-only: iter-arg `a` seeds from init value s0 (clone 0 at i=0).
                 b: pl.Scalar[pl.INDEX] = s0 + 0
                 b_1: pl.Scalar[pl.INDEX] = b + 1
                 b_2: pl.Scalar[pl.INDEX] = b_1 + 2
                 # Bind original return_var to the tail's final yield.
                 r: pl.Scalar[pl.INDEX] = b_2
-                return r
+                return pl.write(destination, [0], r)
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -529,16 +535,15 @@ class TestLowerPipelineMechanics:
         @pl.program
         class Before:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.pipeline(0, 2, 1, stage=2):
                     for j in pl.pipeline(0, 2, 1, stage=2):
                         _y: pl.Scalar[pl.INDEX] = j
-                return x
 
         @pl.program
         class Expected:
             @pl.function(strict_ssa=True)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i in pl.range(0, 2, 2):
                     # Outer clone 0: inner pipeline lowered to a 2-clone main loop.
                     for j in pl.range(0, 2, 2):
@@ -548,7 +553,6 @@ class TestLowerPipelineMechanics:
                     for j2 in pl.range(0, 2, 2):
                         _y2: pl.Scalar[pl.INDEX] = j2
                         _y3: pl.Scalar[pl.INDEX] = j2 + 1
-                return x
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)
@@ -579,11 +583,12 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Scalar[pl.INDEX]:
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 for i, (a,) in pl.pipeline(0, n, 2, stage=4, init_values=(s0,)):
                     b: pl.Scalar[pl.INDEX] = a + i
                     r = pl.yield_(b)
-                return r
+                return pl.write(destination, [0], r)
 
         @pl.program
         class Expected:
@@ -593,7 +598,8 @@ class TestLowerPipelineMechanics:
                 x: pl.Tensor[[64], pl.FP32],
                 s0: pl.Scalar[pl.INDEX],
                 n: pl.Scalar[pl.INDEX],
-            ) -> pl.Scalar[pl.INDEX]:
+                destination: pl.Out[pl.Tensor[[1], pl.INDEX]],
+            ):
                 # main_end = 0 + ceil_div(n-0, 2)//4 * (4*2) = 0 + (n-0+1)//2//4 * 8
                 unroll_main_end: pl.Scalar[pl.INDEX] = 0 + (n - 0 + 1) // 2 // 4 * 8
                 for i, (a,) in pl.range(0, unroll_main_end, 8, init_values=(s0,)):
@@ -622,7 +628,7 @@ class TestLowerPipelineMechanics:
                             r_rem3 = pl.yield_(r_main)
                         r_rem2 = pl.yield_(r_rem3)
                     r = pl.yield_(r_rem2)
-                return r
+                return pl.write(destination, [0], r)
 
         After = _run_pass(Before)
         ir.assert_structural_equal(After, Expected)

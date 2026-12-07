@@ -85,7 +85,7 @@ class ElementwiseProg:
         self,
         a: pl.Tensor[[128, 128], pl.FP32],
         b: pl.Tensor[[128, 128], pl.FP32],
-        out: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         ta: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128])
         tb: pl.Tile[[128, 128], pl.FP32] = pl.load(b, [0, 0], [128, 128])
@@ -108,7 +108,7 @@ class MultiLineProg:
         self,
         a: pl.Tensor[[128, 128], pl.FP32],
         b: pl.Tensor[[128, 128], pl.FP32],
-        out: pl.Tensor[[128, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         ta: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128])
         tb: pl.Tile[[128, 128], pl.FP32] = pl.load(b, [0, 0], [128, 128])
@@ -135,7 +135,7 @@ class PrologueProg:
     def kernel_prologue(  # PROLOGUE_DEF_LINE
         self,
         a: pl.Tensor[[128, 128], pl.FP32],  # PROLOGUE_PARAM_LINE
-        o: pl.Tensor[[128, 128], pl.FP32],
+        o: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128])
         return pl.store(t, [0, 0], o)
@@ -178,7 +178,7 @@ class ControlFlowProg:
     def kernel_loop(
         self,
         a: pl.Tensor[[256, 128], pl.FP32],
-        out: pl.Tensor[[256, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[256, 128], pl.FP32]],
     ) -> pl.Tensor[[256, 128], pl.FP32]:
         acc: pl.Tensor[[256, 128], pl.FP32] = out
         for i in pl.range(2):
@@ -402,7 +402,7 @@ class TestPathEscaping:
             "class P:\n"
             "    @pl.function(type=pl.FunctionType.InCore)\n"
             "    def k(self, a: pl.Tensor[[128, 128], pl.FP32],\n"
-            "          o: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
+            "          o: pl.Out[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
             "        t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128])\n"
             "        e: pl.Tile[[128, 128], pl.FP32] = pl.exp(t)\n"
             "        u: pl.Tensor[[128, 128], pl.FP32] = pl.store(e, [0, 0], o)\n"

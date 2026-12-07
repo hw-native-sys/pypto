@@ -128,16 +128,14 @@ class TestFillpadSugarMatchesEnum:
         @pl.program
         class Sugared:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
-                y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=literal)
-                return y
+            def main(self, x: pl.Tensor[[8, 32], pl.FP32]):
+                _y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=literal)
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
-                y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=enum)
-                return y
+            def main(self, x: pl.Tensor[[8, 32], pl.FP32]):
+                _y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=enum)
 
         ir.assert_structural_equal(Sugared, Expected)
 
@@ -156,16 +154,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalEnum:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pl.PadValue.zero)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordEnum:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.zero)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalEnum, KeywordEnum)
 
@@ -173,16 +175,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalZeroInt:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, 0)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordZeroInt:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.zero)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalZeroInt, KeywordZeroInt)
 
@@ -190,16 +196,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalZeroFloat:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, 0.0)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordZeroFloat:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.zero)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalZeroFloat, KeywordZeroFloat)
 
@@ -207,16 +217,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalInf:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, math.inf)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordMax:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.max)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalInf, KeywordMax)
 
@@ -224,16 +238,14 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalNegInf:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
-                y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, -math.inf)
-                return y
+            def main(self, x: pl.Tensor[[8, 32], pl.FP32]):
+                _y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, -math.inf)
 
         @pl.program
         class KeywordMin:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
-                y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.min)
-                return y
+            def main(self, x: pl.Tensor[[8, 32], pl.FP32]):
+                _y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=pl.PadValue.min)
 
         ir.assert_structural_equal(PositionalNegInf, KeywordMin)
 
@@ -241,16 +253,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalClosureName:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, CLOSURE_PAD)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordClosureName:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pad_value=CLOSURE_PAD)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalClosureName, KeywordClosureName)
 
@@ -258,22 +274,26 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalTileFillpad:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 out = pl.create_tensor([8, 32], pl.FP32)
                 t = pl.load(x, [0, 0], [8, 32], target_memory=pl.MemorySpace.Vec)
                 p = pl.tile.fillpad(t, pl.PadValue.min)
                 pl.store(p, [0, 0], out)
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         @pl.program
         class KeywordTileFillpad:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
                 out = pl.create_tensor([8, 32], pl.FP32)
                 t = pl.load(x, [0, 0], [8, 32], target_memory=pl.MemorySpace.Vec)
                 p = pl.tile.fillpad(t, pad_value=pl.PadValue.min)
                 pl.store(p, [0, 0], out)
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         ir.assert_structural_equal(PositionalTileFillpad, KeywordTileFillpad)
 
@@ -281,16 +301,20 @@ class TestFillpadPositionalPadValue:
         @pl.program
         class PositionalExpand:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
+            ) -> pl.Tensor[[16, 32], pl.FP32]:
                 y: pl.Tensor[[16, 32], pl.FP32] = pl.fillpad_expand(x, [16, 32], pl.PadValue.max)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         @pl.program
         class KeywordExpand:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[16, 32], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
+            ) -> pl.Tensor[[16, 32], pl.FP32]:
                 y: pl.Tensor[[16, 32], pl.FP32] = pl.fillpad_expand(x, [16, 32], pad_value=pl.PadValue.max)
-                return y
+                return pl.assemble(destination, y, [0, 0])
 
         ir.assert_structural_equal(PositionalExpand, KeywordExpand)
 
@@ -308,9 +332,11 @@ class TestFillpadPositionalRejection:
             @pl.program
             class BadPositionalInt:
                 @pl.function(type=pl.FunctionType.InCore)
-                def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+                ) -> pl.Tensor[[8, 32], pl.FP32]:
                     y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, 7)
-                    return y
+                    return pl.assemble(destination, y, [0, 0])
 
         assert "ConstInt" not in str(exc.value)
 
@@ -320,9 +346,11 @@ class TestFillpadPositionalRejection:
             @pl.program
             class BadPositionalFloat:
                 @pl.function(type=pl.FunctionType.InCore)
-                def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+                ) -> pl.Tensor[[8, 32], pl.FP32]:
                     y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, 3.14)
-                    return y
+                    return pl.assemble(destination, y, [0, 0])
 
         assert "ConstFloat" not in str(exc.value)
 
@@ -332,9 +360,11 @@ class TestFillpadPositionalRejection:
             @pl.program
             class BadPositionalNull:
                 @pl.function(type=pl.FunctionType.InCore)
-                def main(self, x: pl.Tensor[[8, 32], pl.FP32]) -> pl.Tensor[[8, 32], pl.FP32]:
+                def main(
+                    self, x: pl.Tensor[[8, 32], pl.FP32], destination: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+                ) -> pl.Tensor[[8, 32], pl.FP32]:
                     y: pl.Tensor[[8, 32], pl.FP32] = pl.fillpad(x, pl.PadValue.null)
-                    return y
+                    return pl.assemble(destination, y, [0, 0])
 
 
 class TestFillpadEndToEndRejection:

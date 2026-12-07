@@ -138,9 +138,8 @@ class TestPythonPrinterProgram:
         @pl.program
         class Original:
             @pl.function
-            def add(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
-                return result
+            def add(self, x: pl.Tensor[[64], pl.FP32]):
+                pl.add(x, 1.0)
 
         # Print to code
         code = Original.as_python()
@@ -210,7 +209,7 @@ class TestPythonPrinterProgram:
             def main(
                 self,
                 x: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 # This test runs only InitMemRef/AllocateMemoryAddr, never InferTileMemorySpace,
                 # so the load's memory space has to be pinned here.
@@ -238,9 +237,8 @@ class TestPythonPrinterConstDtypeRoundtrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, pl.const(42, pl.INT32))
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, pl.const(42, pl.INT32))
 
         code = Before.as_python()
         assert "pl.const(42, pl.INT32)" in code
@@ -254,9 +252,8 @@ class TestPythonPrinterConstDtypeRoundtrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP16]) -> pl.Tensor[[64], pl.FP16]:
-                y: pl.Tensor[[64], pl.FP16] = pl.tensor.add(x, pl.const(1.0, pl.FP16))
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP16]):
+                _y: pl.Tensor[[64], pl.FP16] = pl.tensor.add(x, pl.const(1.0, pl.FP16))
 
         code = Before.as_python()
         assert "pl.const(1.0, pl.FP16)" in code
@@ -270,9 +267,8 @@ class TestPythonPrinterConstDtypeRoundtrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, 1.0)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = pl.tensor.add(x, 1.0)
 
         code = Before.as_python()
         # Default FP32 should print as bare 1.0
@@ -287,9 +283,8 @@ class TestPythonPrinterConstDtypeRoundtrip:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP16]) -> pl.Tensor[[64], pl.FP16]:
-                y: pl.Tensor[[64], pl.FP16] = pl.tensor.add(x, pl.const(-2.5, pl.FP16))
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP16]):
+                _y: pl.Tensor[[64], pl.FP16] = pl.tensor.add(x, pl.const(-2.5, pl.FP16))
 
         code = Before.as_python()
         assert "pl.const(-2.5, pl.FP16)" in code
@@ -363,8 +358,10 @@ class TestDynVarAndSSARename:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[N], pl.FP32]) -> pl.Tensor[[N], pl.FP32]:
-                return x
+            def main(
+                self, x: pl.Tensor[[N], pl.FP32], destination: pl.Out[pl.Tensor[[N], pl.FP32]]
+            ) -> pl.Tensor[[N], pl.FP32]:
+                return pl.assemble(destination, x, [0])
 
         src = Prog.as_python()
         assert 'N = pl.dynamic("N")' in src
@@ -441,10 +438,12 @@ class TestDynVarAndSSARename:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(4):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         after_ssa = passes.convert_to_ssa()(Prog)
         src = python_print(after_ssa)
@@ -513,8 +512,10 @@ class TestOpOutputNormalization:
         @pl.program
         class Prog:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return pl.add(x, 1.0)
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(destination, pl.add(x, 1.0), [0])
 
         src = python_print(Prog)
         assert "pl.tensor.adds(" in src
@@ -524,9 +525,8 @@ class TestOpOutputNormalization:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def main(self, x: pl.Tile[[64], pl.FP32]) -> pl.Tile[[64], pl.FP32]:
-                y: pl.Tile[[64], pl.FP32] = pl.tile.full([64], dtype=pl.FP32, value=0.0)
-                return y
+            def main(self, x: pl.Tile[[64], pl.FP32]):
+                _y: pl.Tile[[64], pl.FP32] = pl.tile.full([64], dtype=pl.FP32, value=0.0)
 
         src = python_print(Prog)
         assert "dtype=pl.FP32" in src

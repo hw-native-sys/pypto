@@ -38,33 +38,31 @@ def test_profitable_parallel_array_dep_inserts_dummy_and_rewrites_consumers():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -79,33 +77,31 @@ def test_profitable_parallel_submit_dep_inserts_dummy_and_rewrites_submits():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, atid = pl.submit(self.kernel, deps=[tids])
-                    b, btid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), atid = pl.submit(self.kernel, deps=[tids])
+                    (), btid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(4):
-                    a, atid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    b, btid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                    (), atid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), btid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -114,34 +110,32 @@ def test_parallel_iter_arg_dep_falls_back_even_with_visible_init_value():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_iter,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_iter,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -150,32 +144,30 @@ def test_parallel_iter_arg_without_visible_init_is_not_hoisted():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 for p, (tids_iter,) in pl.parallel(4, init_values=(pl.array.create(4, pl.TASK_ID),)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 for p, (tids_iter,) in pl.parallel(4, init_values=(pl.array.create(4, pl.TASK_ID),)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -184,34 +176,32 @@ def test_sequential_iter_arg_dep_falls_back_even_with_visible_init_value():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_iter,) in pl.range(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_iter,) in pl.range(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_iter])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_iter])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_iter])
                     tids_out = pl.yield_(tids_iter)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -220,34 +210,32 @@ def test_parallel_loop_local_dep_array_is_not_moved_before_definition():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
                     local_tids = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
                     local_tids = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     _assert_expands(Before, Expected)
 
@@ -256,34 +244,32 @@ def test_sequential_loop_local_dep_array_is_not_moved_before_definition():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     local_tids = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     local_tids = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     _assert_expands(Before, Expected)
 
@@ -292,34 +278,32 @@ def test_same_carrier_dep_array_update_in_body_falls_back():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_after_a = pl.array.update_element(tids, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_after_a = pl.array.update_element(tids, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_after_a = pl.array.update_element(tids, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_after_a = pl.array.update_element(tids, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -328,36 +312,34 @@ def test_parallel_iter_arg_alias_update_of_dep_array_falls_back():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_branch,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     tids_out = pl.yield_(tids_branch_after_a)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_branch,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     tids_out = pl.yield_(tids_branch_after_a)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -366,36 +348,34 @@ def test_sequential_iter_arg_alias_update_of_dep_array_falls_back():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_branch,) in pl.range(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     tids_out = pl.yield_(tids_branch_after_a)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (tids_branch,) in pl.range(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_branch_after_a = pl.array.update_element(tids_branch, 0, a_tid)
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     tids_out = pl.yield_(tids_branch_after_a)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -404,40 +384,38 @@ def test_nested_iter_arg_alias_update_of_dep_array_falls_back():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (outer_tids,) in pl.parallel(4, init_values=(tids,)):
                     for q, (inner_tids,) in pl.parallel(4, init_values=(outer_tids,)):
-                        a, a_tid = pl.submit(self.kernel, deps=[tids])
-                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a)
-                        b, b_tid = pl.submit(self.kernel, deps=[tids])
+                        (), a_tid = pl.submit(self.kernel, deps=[tids])
+                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a_tid)
+                        (), b_tid = pl.submit(self.kernel, deps=[tids])
                         inner_out = pl.yield_(inner_tids_after_a)
                     outer_out = pl.yield_(inner_out)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (outer_tids,) in pl.parallel(4, init_values=(tids,)):
                     for q, (inner_tids,) in pl.parallel(4, init_values=(outer_tids,)):
-                        a, a_tid = pl.submit(self.kernel, deps=[tids])
-                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a)
-                        b, b_tid = pl.submit(self.kernel, deps=[tids])
+                        (), a_tid = pl.submit(self.kernel, deps=[tids])
+                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a_tid)
+                        (), b_tid = pl.submit(self.kernel, deps=[tids])
                         inner_out = pl.yield_(inner_tids_after_a)
                     outer_out = pl.yield_(inner_out)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -446,40 +424,38 @@ def test_outer_dep_array_consumers_fall_back_when_nested_loop_updates_alias():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (outer_tids,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
                     for q, (inner_tids,) in pl.parallel(4, init_values=(outer_tids,)):
-                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a)
+                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a_tid)
                         inner_out = pl.yield_(inner_tids_after_a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     outer_out = pl.yield_(inner_out)
-            return pl.system.task_invalid()
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p, (outer_tids,) in pl.parallel(4, init_values=(tids,)):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
                     for q, (inner_tids,) in pl.parallel(4, init_values=(outer_tids,)):
-                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a)
+                        inner_tids_after_a = pl.array.update_element(inner_tids, 0, a_tid)
                         inner_out = pl.yield_(inner_tids_after_a)
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
                     outer_out = pl.yield_(inner_out)
-            return pl.system.task_invalid()
 
     _assert_expands(Before, Expected)
 
@@ -488,37 +464,35 @@ def test_double_buffered_dep_array_update_remains_compressible():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
                     tids_new = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-                    tids_new_after_a = pl.array.update_element(tids_new, 0, a)
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
+                    tids_new_after_a = pl.array.update_element(tids_new, 0, a_tid)
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(4):
                     tids_new = tids
-                    a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    tids_new_after_a = pl.array.update_element(tids_new, 0, a)
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    tids_new_after_a = pl.array.update_element(tids_new, 0, a_tid)
 
     _assert_expands(Before, Expected)
 
@@ -527,11 +501,11 @@ def test_nested_if_return_dep_array_is_not_moved_before_definition():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
@@ -539,18 +513,17 @@ def test_nested_if_return_dep_array_is_not_moved_before_definition():
                         local_tids = pl.yield_(tids)
                     else:
                         local_tids = pl.yield_(tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
@@ -558,9 +531,8 @@ def test_nested_if_return_dep_array_is_not_moved_before_definition():
                         local_tids = pl.yield_(tids)
                     else:
                         local_tids = pl.yield_(tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     _assert_expands(Before, Expected)
 
@@ -569,36 +541,34 @@ def test_parallel_nested_for_return_dep_array_is_not_moved_before_definition():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
                     for q, (iter_tids,) in pl.range(1, init_values=(tids,)):
                         local_tids = pl.yield_(iter_tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
                     for q, (iter_tids,) in pl.range(1, init_values=(tids,)):
                         local_tids = pl.yield_(iter_tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     _assert_expands(Before, Expected)
 
@@ -607,36 +577,34 @@ def test_sequential_nested_for_return_dep_array_is_not_moved_before_definition()
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     for q, (iter_tids,) in pl.range(1, init_values=(tids,)):
                         local_tids = pl.yield_(iter_tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     for q, (iter_tids,) in pl.range(1, init_values=(tids,)):
                         local_tids = pl.yield_(iter_tids)
-                    a, a_tid = pl.submit(self.kernel, deps=[local_tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[local_tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[local_tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[local_tids])
 
     _assert_expands(Before, Expected)
 
@@ -645,8 +613,8 @@ def test_non_orchestration_function_is_ignored():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         # A device function may not declare a Scalar return, TASK_ID included
         # (IRProperty.NoScalarKernelReturn) -- the handle rides the call, not
@@ -657,22 +625,22 @@ def test_non_orchestration_function_is_ignored():
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.AIV)
         def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -681,32 +649,30 @@ def test_scalar_dep_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tid = pl.system.task_invalid()
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[tid])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tid = pl.system.task_invalid()
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[tid])
 
     _assert_expands(Before, Expected)
 
@@ -715,34 +681,32 @@ def test_mixed_array_scalar_deps_do_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 tid = pl.system.task_invalid()
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids, tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids, tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids, tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids, tid])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 tid = pl.system.task_invalid()
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids, tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids, tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids, tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids, tid])
 
     _assert_expands(Before, Expected)
 
@@ -751,34 +715,32 @@ def test_partial_slot_dep_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 slot = pl.array.get_element(tids, 0)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[slot])
-                    b, b_tid = pl.submit(self.kernel, deps=[slot])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[slot])
+                    (), b_tid = pl.submit(self.kernel, deps=[slot])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 slot = pl.array.get_element(tids, 0)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[slot])
-                    b, b_tid = pl.submit(self.kernel, deps=[slot])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[slot])
+                    (), b_tid = pl.submit(self.kernel, deps=[slot])
 
     _assert_expands(Before, Expected)
 
@@ -787,30 +749,28 @@ def test_two_by_two_low_benefit_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(2, pl.TASK_ID)
                 for p in pl.parallel(2):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(2, pl.TASK_ID)
                 for p in pl.parallel(2):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -819,30 +779,28 @@ def test_sequential_two_by_two_low_benefit_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(2, pl.TASK_ID)
                 for p in pl.range(2):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(2, pl.TASK_ID)
                 for p in pl.range(2):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -851,32 +809,30 @@ def test_known_zero_sequential_loop_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 a = pl.system.task_invalid()
                 for p in pl.range(0, 0, 1):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 a = pl.system.task_invalid()
                 for p in pl.range(0, 0, 1):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -885,35 +841,33 @@ def test_three_by_three_min_profitable_inserts_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(3, pl.TASK_ID)
                 for p in pl.parallel(3):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-                    c, c_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
+                    (), c_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(3, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(3):
-                    a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    c, c_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), c_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -922,35 +876,33 @@ def test_user_dummy_and_auto_phase_fence_can_mix_on_same_array():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 user_barrier = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[user_barrier])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[user_barrier])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 user_barrier = pl.system.task_dummy(deps=[tids])
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[user_barrier])
-                    b, b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[user_barrier])
+                    (), b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -959,31 +911,29 @@ def test_sequential_stable_outer_dep_hoists_barrier_once():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.range(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -992,33 +942,31 @@ def test_nested_sequential_stable_outer_dep_hoists_barrier_once():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     for q in pl.range(2):
-                        a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                        (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.range(4):
                     for q in pl.range(2):
-                        a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                        (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -1027,33 +975,31 @@ def test_nested_parallel_fanout_in_sequential_loop_hoists_barrier_once():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.range(4):
                     for q in pl.parallel(4):
-                        a, a_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                        (), a_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids])
                 for p in pl.range(4):
                     for q in pl.parallel(4):
-                        a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-            return pl.system.task_invalid()
+                        (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
 
     _assert_expands(Before, Expected)
 
@@ -1067,36 +1013,34 @@ def test_two_distinct_dep_arrays_insert_two_barriers():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids_a = pl.array.create(4, pl.TASK_ID)
                 tids_b = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_a])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_b])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_a])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_b])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids_a = pl.array.create(4, pl.TASK_ID)
                 tids_b = pl.array.create(4, pl.TASK_ID)
                 phase_fence_barrier_0_tid = pl.system.task_dummy(deps=[tids_a])
                 phase_fence_barrier_1_tid = pl.system.task_dummy(deps=[tids_b])
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
-                    b, b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_1_tid])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_0_tid])
+                    (), b_tid = pl.submit(self.kernel, deps=[phase_fence_barrier_1_tid])
 
     _assert_expands(Before, Expected)
 
@@ -1110,32 +1054,30 @@ def test_dynamic_trip_parallel_loop_does_not_insert_dummy():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.TASK_ID]:
+        def main(self, n: pl.Scalar[pl.INT64]):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(n):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.TASK_ID]:
+        def main(self, n: pl.Scalar[pl.INT64]):
             with pl.manual_scope():
                 tids = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(n):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids])
 
     _assert_expands(Before, Expected)
 
@@ -1148,34 +1090,32 @@ def test_two_array_dep_edge_stays_direct():
     @pl.program
     class Before:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids_a = pl.array.create(4, pl.TASK_ID)
                 tids_b = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
 
     @pl.program
     class Expected:
         @pl.function
-        def kernel(self) -> pl.Scalar[pl.TASK_ID]:
-            return pl.system.task_invalid()
+        def kernel(self):
+            pass
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self) -> pl.Scalar[pl.TASK_ID]:
+        def main(self):
             with pl.manual_scope():
                 tids_a = pl.array.create(4, pl.TASK_ID)
                 tids_b = pl.array.create(4, pl.TASK_ID)
                 for p in pl.parallel(4):
-                    a, a_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
-                    b, b_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
-            return pl.system.task_invalid()
+                    (), a_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
+                    (), b_tid = pl.submit(self.kernel, deps=[tids_a, tids_b])
 
     _assert_expands(Before, Expected)
 

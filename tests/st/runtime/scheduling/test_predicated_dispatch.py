@@ -76,10 +76,10 @@ def _build_program():
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
-            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             gate: pl.Tensor[[R, C], pl.INT32],
+            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             out: pl.Out[pl.Tensor[[R, C], pl.FP32]],
-        ) -> pl.Tensor[[R, C], pl.FP32]:
+        ):
             with pl.manual_scope():
                 x, xp_tid = pl.spmd_submit(self.x_producer, x, core_num=1)
                 # Predicated clobber: reads gate[0, 0] at the dispatch point.
@@ -93,7 +93,6 @@ def _build_program():
                 # Consumer depends on the clobber TaskId even when the clobber is
                 # predicate-skipped — the retired task still settles fanout.
                 out, _ = pl.spmd_submit(self.consumer, x, out, core_num=1, deps=[clobber_tid])
-            return out
 
     return PredicatedDispatchProgram
 
@@ -118,8 +117,8 @@ class _PredicatedDispatchPTO(PTOTestCase):
 
     def define_tensors(self) -> list[TensorSpec]:
         return [
-            TensorSpec("x", [_R, _C], DataType.FP32, init_value=-1.0),
             TensorSpec("gate", [_R, _C], DataType.INT32, init_value=self._gate_value),
+            TensorSpec("x", [_R, _C], DataType.FP32, init_value=-1.0),
             TensorSpec("out", [_R, _C], DataType.FP32, init_value=-1.0, is_output=True),
         ]
 
@@ -177,10 +176,10 @@ def _build_scope_program():
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
-            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             gate: pl.Tensor[[R, C], pl.INT32],
+            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             out: pl.Out[pl.Tensor[[R, C], pl.FP32]],
-        ) -> pl.Tensor[[R, C], pl.FP32]:
+        ):
             with pl.spmd(1) as xp_tid:
                 x = self.x_producer(x)
             # Predicated clobber authored as a scope: the predicate rides on the
@@ -191,7 +190,6 @@ def _build_scope_program():
                 x = self.clobber(x)
             with pl.spmd(1, deps=[clobber_tid]) as _:
                 out = self.consumer(x, out)
-            return out
 
     return ScopePredicatedDispatchProgram
 
@@ -243,10 +241,10 @@ def _build_at_program():
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
-            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             gate: pl.Tensor[[R, C], pl.INT32],
+            x: pl.Out[pl.Tensor[[R, C], pl.FP32]],
             out: pl.Out[pl.Tensor[[R, C], pl.FP32]],
-        ) -> pl.Tensor[[R, C], pl.FP32]:
+        ):
             with pl.at(level=pl.Level.CORE_GROUP) as xp_tid:
                 t: pl.Tile[[R, C], pl.FP32] = pl.tile.full([R, C], dtype=pl.FP32, value=SENTINEL)
                 x = pl.store(t, [0, 0], x)
@@ -258,7 +256,6 @@ def _build_at_program():
             with pl.at(level=pl.Level.CORE_GROUP, deps=[clobber_tid]):
                 c: pl.Tile[[R, C], pl.FP32] = pl.load(x, [0, 0], [R, C])
                 out = pl.store(c, [0, 0], out)
-            return out
 
     return AtPredicatedDispatchProgram
 

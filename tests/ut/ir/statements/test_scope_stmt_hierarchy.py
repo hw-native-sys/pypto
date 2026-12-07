@@ -179,10 +179,12 @@ def test_outline_incore_works_with_normal_program():
     @pl.program
     class P:
         @pl.function
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 y = pl.add(x, x)
-            return y
+            return pl.assemble(destination, y, [0])
 
     After = passes.outline_incore_scopes()(P)
     assert After is not None

@@ -302,11 +302,11 @@ class TestPhaseFenceDepCompressionCodegen:
                 return out
 
             @pl.function(type=pl.FunctionType.AIV)
-            def consume(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consume(self, x: pl.Tensor[[64], pl.FP32]):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, scratch: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, scratch: pl.Tensor[[64], pl.FP32]):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried_iter, last_tid_iter) in pl.range(
@@ -317,8 +317,7 @@ class TestPhaseFenceDepCompressionCodegen:
                     carried_iter, last_tid_iter = pl.submit(self.fill, carried_iter)
                     carried, last_tid = pl.yield_(carried_iter, last_tid_iter)
                 for _j in pl.range(0, 4):
-                    carried = self.consume(carried)
-                return carried
+                    self.consume(carried)
 
         code = _compile_program_with_auto_deps(Prog)
 
@@ -343,15 +342,15 @@ class TestPhaseFenceDepCompressionCodegen:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 gate: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            ):
+                return
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
                 scratch: pl.Tensor[[64], pl.FP32],
                 gate_scratch: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 carried = scratch
                 last_tid = pl.system.task_invalid()
                 for _i, (carried_iter, last_tid_iter) in pl.range(
@@ -364,8 +363,7 @@ class TestPhaseFenceDepCompressionCodegen:
 
                 gate, _gate_tid = pl.submit(self.fill, gate_scratch)
                 for _j in pl.range(0, 4):
-                    carried = self.consume(carried, gate)
-                return carried
+                    self.consume(carried, gate)
 
         code = _compile_program_with_auto_deps(Prog)
 

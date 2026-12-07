@@ -281,8 +281,8 @@ def build_paged_attention_program(
             value_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
             block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
             context_lens: pl.Tensor[[batch], pl.INT32],
-            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
             config: pl.Tensor[[7], pl.INT64],
+            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
         ) -> pl.Tensor[[out_rows, head_dim], pl.FP32]:
             """Paged attention orchestration.
 
@@ -403,8 +403,8 @@ def build_paged_attention_unaligned_program(
             value_cache: pl.Tensor[[key_cache_rows, head_dim], pl.BF16],
             block_table: pl.Tensor[[block_table_flat_size], pl.INT32],
             context_lens: pl.Tensor[[batch], pl.INT32],
-            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
             config: pl.Tensor[[7], pl.INT64],
+            out: pl.Out[pl.Tensor[[out_rows, head_dim], pl.FP32]],
         ) -> pl.Tensor[[out_rows, head_dim], pl.FP32]:
             batch_cfg = pl.tensor.read(config, [0])
             num_heads_cfg = pl.tensor.read(config, [1])
@@ -631,8 +631,8 @@ def main():
         value_cache,
         block_table,
         context_lens,
-        out,
         config,
+        out,
         config=run_config,
     )
 

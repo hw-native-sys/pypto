@@ -169,18 +169,16 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         @pl.program
         class Expected:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -194,11 +192,10 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                     y = pl.mul(y, y)
-                return y
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -216,12 +213,11 @@ class TestConvertToSSAScope:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 a: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 with pl.at(level=pl.Level.CORE_GROUP):
                     b: pl.Tensor[[64], pl.FP32] = pl.mul(a, a)
-                c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
-                return c
+                _c: pl.Tensor[[64], pl.FP32] = pl.add(b, b)
 
         # Apply SSA conversion
         After = passes.convert_to_ssa()(Before)
@@ -573,11 +569,10 @@ class TestValidScopePatterns:
         @pl.program
         class Before:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 result: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
                 for i in pl.range(5):
                     result = pl.mul(result, result)
-                return result
 
         After = passes.convert_to_ssa()(Before)
         passes.run_verifier()(After)
@@ -604,7 +599,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m, n], pl.FP32],
-                output: pl.Tensor[[m, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m, n], pl.FP32]],
             ) -> pl.Tensor[[m, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128])
                 out = pl.store(a_tile, [0, 0], output)
@@ -629,7 +624,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m * 2, n], pl.FP32],
-                output: pl.Tensor[[m * 2, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m * 2, n], pl.FP32]],
             ) -> pl.Tensor[[m * 2, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128])
                 out = pl.store(a_tile, [0, 0], output)
@@ -655,7 +650,7 @@ class TestCompositeShapeDimVerification:
             def main(
                 self,
                 a: pl.Tensor[[m * 2, n], pl.FP32],
-                output: pl.Tensor[[m * 2, n], pl.FP32],
+                output: pl.Out[pl.Tensor[[m * 2, n], pl.FP32]],
             ) -> pl.Tensor[[m * 2, n], pl.FP32]:
                 a_tile = pl.load(a, [0, 0], [128, 128], valid_shape=[m, n])
                 out = pl.store(a_tile, [0, 0], output)

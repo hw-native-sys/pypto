@@ -28,11 +28,11 @@ ROOT = Path(__file__).resolve().parents[4]
 
 @pl.jit.aiv
 def interface_kernel(
-    state: pl.InOut[pl.Tensor[[6, 32], pl.INT32]],
     values: pl.Tensor[[1, 32], pl.INT32],
+    state: pl.InOut[pl.Tensor[[6, 32], pl.INT32]],
     old: pl.InOut[pl.Tensor[[12, 32], pl.INT32]],
-    copied: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     output: pl.InOut[pl.Tensor[[12, 32], pl.INT32]],
+    copied: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
 ):
     tile = pl.load(state, (0, 0), (6, 32))
     with pl.simt_scope(dims=(32, 1, 1)):
@@ -77,24 +77,24 @@ def interface_kernel(
         bits = pl.simt.bitcast(floating, pl.INT32)
         pl.simt.store(output, (11, tid), bits)
     pl.store(tile, (0, 0), copied)
-    return state, old, copied, output
+    return state, old, output, copied
 
 
 @pl.jit
 def interface_entry(
-    state: pl.InOut[pl.Tensor[[6, 32], pl.INT32]],
     values: pl.Tensor[[1, 32], pl.INT32],
+    state: pl.InOut[pl.Tensor[[6, 32], pl.INT32]],
     old: pl.InOut[pl.Tensor[[12, 32], pl.INT32]],
-    copied: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
     output: pl.InOut[pl.Tensor[[12, 32], pl.INT32]],
+    copied: pl.Out[pl.Tensor[[6, 32], pl.INT32]],
 ):
-    return interface_kernel(state, values, old, copied, output)
+    return interface_kernel(values, state, old, output, copied)
 
 
 @pl.jit.aiv
 def subtraction_kernel(
-    state: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
     values: pl.Tensor[[1, 32], pl.FP32],
+    state: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
     old: pl.InOut[pl.Tensor[[2, 32], pl.FP32]],
     copied: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
 ):
@@ -115,12 +115,12 @@ def subtraction_kernel(
 
 @pl.jit
 def subtraction_entry(
-    state: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
     values: pl.Tensor[[1, 32], pl.FP32],
+    state: pl.InOut[pl.Tensor[[1, 32], pl.FP32]],
     old: pl.InOut[pl.Tensor[[2, 32], pl.FP32]],
     copied: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
 ):
-    return subtraction_kernel(state, values, old, copied)
+    return subtraction_kernel(values, state, old, copied)
 
 
 @pl.jit.aiv
@@ -282,7 +282,7 @@ def acceptance(output: Path, device: int | None):
             old = torch.zeros((12, 32), dtype=torch.int32)
             copied = state.clone()
             observed = torch.zeros((12, 32), dtype=torch.int32)
-            handle(state, values.reshape(1, 32), old, copied, observed)
+            handle(values.reshape(1, 32), state, old, observed, copied)
             unsigned_initial = initial.to(torch.int64) & 0xFFFFFFFF
             unsigned_values = values.to(torch.int64) & 0xFFFFFFFF
             expected = torch.stack(
@@ -329,7 +329,7 @@ def acceptance(output: Path, device: int | None):
             updates_f = torch.full((1, 32), 0.5, dtype=torch.float32)
             state_f, copied_f = initial_f.clone(), initial_f.clone()
             old_f = torch.zeros((2, 32), dtype=torch.float32)
-            float_handle(state_f, updates_f, old_f, copied_f)
+            float_handle(updates_f, state_f, old_f, copied_f)
             torch.testing.assert_close(old_f, initial_f.repeat(2, 1), rtol=0, atol=0)
             for actual in (state_f, copied_f):
                 torch.testing.assert_close(actual, initial_f - 2 * updates_f, rtol=0, atol=0)

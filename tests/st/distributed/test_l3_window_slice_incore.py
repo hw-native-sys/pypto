@@ -67,8 +67,8 @@ def _build_window_source_slice_program():
         def slice_step(
             self,
             inp: pl.Tensor[[N, W], pl.FP32],
-            out: pl.Out[pl.Tensor[[HALF, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP32],
+            out: pl.Out[pl.Tensor[[HALF, W], pl.FP32]],
         ) -> pl.Tensor[[HALF, W], pl.FP32]:
             # Stage the local input into this rank's own window (load/store path).
             staged = pl.load(inp, [0, 0], [N, W])
@@ -83,10 +83,10 @@ def _build_window_source_slice_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[N, W], pl.FP32],
-            out: pl.Out[pl.Tensor[[HALF, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP32],
+            out: pl.Out[pl.Tensor[[HALF, W], pl.FP32]],
         ) -> pl.Tensor[[HALF, W], pl.FP32]:
-            return self.slice_step(inp, out, win)
+            return self.slice_step(inp, win, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -98,7 +98,7 @@ def _build_window_source_slice_program():
 
             for r in pl.range(pld.world_size()):
                 win = pld.window(win_buf, [N, W], dtype=pl.FP32)
-                self.chip_orch(inputs[r], outputs[r], win, device=r)
+                self.chip_orch(inputs[r], win, outputs[r], device=r)
             return outputs
 
     return WindowSourceSlice
@@ -119,8 +119,8 @@ def _build_window_target_slice_program():
         def stage_step(
             self,
             inp: pl.Tensor[[N, W], pl.FP32],
-            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP32],
+            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
         ) -> pl.Tensor[[N, W], pl.FP32]:
             # Issue #1694: stage the local input into the window via a
             # slice-assign whose target is the window (no pl.store fallback).
@@ -133,10 +133,10 @@ def _build_window_target_slice_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[N, W], pl.FP32],
-            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP32],
+            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
         ) -> pl.Tensor[[N, W], pl.FP32]:
-            return self.stage_step(inp, out, win)
+            return self.stage_step(inp, win, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -148,7 +148,7 @@ def _build_window_target_slice_program():
 
             for r in pl.range(pld.world_size()):
                 win = pld.window(win_buf, [N, W], dtype=pl.FP32)
-                self.chip_orch(inputs[r], outputs[r], win, device=r)
+                self.chip_orch(inputs[r], win, outputs[r], device=r)
             return outputs
 
     return WindowTargetSlice
@@ -170,8 +170,8 @@ def _build_window_compute_reduce_program():
             self,
             sh: pl.Tensor[[N, W], pl.FP32],
             routed_in: pl.Tensor[[N, W], pl.FP16],
-            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP16],
+            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
         ) -> pl.Tensor[[N, W], pl.FP32]:
             # Stage the FP16 routed input into this rank's own window.
             staged = pl.load(routed_in, [0, 0], [N, W])
@@ -188,10 +188,10 @@ def _build_window_compute_reduce_program():
             self,
             sh: pl.Tensor[[N, W], pl.FP32],
             routed_in: pl.Tensor[[N, W], pl.FP16],
-            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
             win: pld.DistributedTensor[[N, W], pl.FP16],
+            out: pl.Out[pl.Tensor[[N, W], pl.FP32]],
         ) -> pl.Tensor[[N, W], pl.FP32]:
-            return self.reduce_step(sh, routed_in, out, win)
+            return self.reduce_step(sh, routed_in, win, out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -204,7 +204,7 @@ def _build_window_compute_reduce_program():
 
             for r in pl.range(pld.world_size()):
                 win = pld.window(win_buf, [N, W], dtype=pl.FP16)
-                self.chip_orch(sh_in[r], routed_in[r], outputs[r], win, device=r)
+                self.chip_orch(sh_in[r], routed_in[r], win, outputs[r], device=r)
             return outputs
 
     return WindowComputeReduce

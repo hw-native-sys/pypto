@@ -192,6 +192,7 @@ class TestFlashAttention:
         @pl.function
         def multi_iter_attn(
             q: pl.Tensor[[64, 128], pl.FP16],
+            destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
         ) -> pl.Tensor[[64, 128], pl.FP32]:
             attn: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
             scale: pl.Tensor[[64, 1], pl.FP32] = pl.create_tensor([64, 1], dtype=pl.FP32)
@@ -203,7 +204,7 @@ class TestFlashAttention:
 
                 attn_out, scale_out = pl.yield_(new_attn, new_scale)
 
-            return attn_out
+            return pl.assemble(destination, attn_out, [0, 0])
 
         # Both accumulators survive as separate carries with their own shapes
         for_stmt = next(s for s in _top_level_stmts(multi_iter_attn.body) if isinstance(s, ir.ForStmt))
@@ -219,7 +220,9 @@ class TestFlashAttention:
         """Test individual operations used in flash attention."""
 
         @pl.function
-        def test_ops(x: pl.Tensor[[64, 128], pl.FP16]) -> pl.Tensor[[64, 128], pl.FP32]:
+        def test_ops(
+            x: pl.Tensor[[64, 128], pl.FP16], destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]]
+        ) -> pl.Tensor[[64, 128], pl.FP32]:
             # Test operations used in flash attention
 
             # Cast
@@ -243,7 +246,7 @@ class TestFlashAttention:
             # Div
             result: pl.Tensor[[64, 128], pl.FP32] = pl.div(exped, row_sum_val)
 
-            return result
+            return pl.assemble(destination, result, [0, 0])
 
         # Every op in the flash-attention chain lowered, in source order
         assert _op_names(test_ops) == [
@@ -269,8 +272,9 @@ class TestParserRobustness:
         @pl.function
         def large_shapes(
             x: pl.Tensor[[1024, 2048, 512], pl.FP32],
+            destination: pl.Out[pl.Tensor[[1024, 2048, 512], pl.FP32]],
         ) -> pl.Tensor[[1024, 2048, 512], pl.FP32]:
-            return x
+            return pl.assemble(destination, x, [0, 0, 0])
 
         param_type = large_shapes.params[0].type
         assert isinstance(param_type, ir.TensorType)
@@ -286,12 +290,11 @@ class TestParserRobustness:
             c: pl.Tensor[[64], pl.FP32],
             d: pl.Tensor[[64], pl.FP32],
             e: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             temp1: pl.Tensor[[64], pl.FP32] = pl.add(a, b)
             temp2: pl.Tensor[[64], pl.FP32] = pl.add(c, d)
             temp3: pl.Tensor[[64], pl.FP32] = pl.add(temp1, temp2)
-            result: pl.Tensor[[64], pl.FP32] = pl.add(temp3, e)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.add(temp3, e)
 
         assert len(many_params.params) == 5
 
@@ -299,7 +302,9 @@ class TestParserRobustness:
         """Test deeply nested control flow."""
 
         @pl.function
-        def deep_nesting(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
+        def deep_nesting(
+            n: pl.Tensor[[1], pl.INT32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             init: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
             for i, (v1,) in pl.range(2, init_values=(init,)):
@@ -318,7 +323,7 @@ class TestParserRobustness:
 
                 ir_out = pl.yield_(jr)
 
-            return ir_out
+            return pl.assemble(destination, ir_out, [0])
 
         # The four nesting levels (for > for > if > if) all survive parsing
         outer_for = next(s for s in _top_level_stmts(deep_nesting.body) if isinstance(s, ir.ForStmt))
@@ -332,7 +337,9 @@ class TestParserRobustness:
         """Test function with many statements."""
 
         @pl.function
-        def long_function(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def long_function(
+            x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             v1: pl.Tensor[[64], pl.FP32] = pl.add(x, 1.0)
             v2: pl.Tensor[[64], pl.FP32] = pl.add(v1, 1.0)
             v3: pl.Tensor[[64], pl.FP32] = pl.add(v2, 1.0)
@@ -343,7 +350,7 @@ class TestParserRobustness:
             v8: pl.Tensor[[64], pl.FP32] = pl.add(v7, 1.0)
             v9: pl.Tensor[[64], pl.FP32] = pl.add(v8, 1.0)
             v10: pl.Tensor[[64], pl.FP32] = pl.add(v9, 1.0)
-            return v10
+            return pl.assemble(destination, v10, [0])
 
         # All ten statements survive — none merged or dropped
         assert _op_names(long_function) == [ir.get_op("tensor.adds").name] * 10

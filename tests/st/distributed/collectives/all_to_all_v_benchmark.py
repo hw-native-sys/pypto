@@ -872,17 +872,17 @@ def build_l2_program(shape: BenchShape, core_num: int):
             self,
             inp: pl.Tensor[[total, width], pl.INT8],
             counts_row: pl.Tensor[[nr, 1], pl.INT32],
-            out: pl.Out[pl.Tensor[[total, width], pl.INT8]],
-            recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
             stage: pl.InOut[pld.DistributedTensor[[total, width], pl.INT8]],
             data: pl.InOut[pld.DistributedTensor[[total, width], pl.INT8]],
             signal: pl.InOut[pld.DistributedTensor[[nr, sig_s], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-        ) -> tuple[pl.Tensor[[total, width], pl.INT8], pl.Tensor[[nr, 1], pl.INT32]]:
+            out: pl.Out[pl.Tensor[[total, width], pl.INT8]],
+            recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
+        ):
             stage, counts = self.stage_step(inp, counts_row, stage, counts)
             data = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
-            return self.consume_step(data, recv, out, recv_out)
+            self.consume_step(data, recv, out, recv_out)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -907,13 +907,13 @@ def build_l2_program(shape: BenchShape, core_num: int):
                 self.chip_pipeline(
                     inputs[r],
                     send_counts[r],
-                    outputs[r],
-                    recv_outputs[r],
                     stage,
                     data,
                     sig,
                     counts,
                     recv,
+                    outputs[r],
+                    recv_outputs[r],
                     device=r,
                 )
             return outputs, recv_outputs

@@ -808,10 +808,12 @@ class TestGlobalDependencies:
         block = 32
 
         @pl.jit
-        def kernel(x: pl.Tensor[[128], pl.FP32]) -> pl.Tensor[[128], pl.FP32]:
+        def kernel(
+            x: pl.Tensor[[128], pl.FP32], destination: pl.Out[pl.Tensor[[128], pl.FP32]]
+        ) -> pl.Tensor[[128], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 y = pl.add(x, block)
-            return y
+            return pl.assemble(destination, y, [0])
 
         first = kernel.compile()
         block = 64
@@ -824,10 +826,12 @@ class TestGlobalDependencies:
         block = 32
 
         @pl.jit
-        def kernel(x: pl.Tensor[[128], pl.FP32]) -> pl.Tensor[[128], pl.FP32]:
+        def kernel(
+            x: pl.Tensor[[128], pl.FP32], destination: pl.Out[pl.Tensor[[128], pl.FP32]]
+        ) -> pl.Tensor[[128], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 y = pl.add(x, block)
-            return y
+            return pl.assemble(destination, y, [0])
 
         source_hash = kernel._get_source_hash
 
@@ -953,10 +957,12 @@ class TestGlobalDependencies:
         helper = add_impl
 
         @pl.jit
-        def entry(x: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 128], pl.FP32]:
+        def entry(
+            x: pl.Tensor[[128, 128], pl.FP32], destination: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 y = helper(x)
-            return y
+            return pl.assemble(destination, y, [0, 0])
 
         initial_hash = entry._get_source_hash()
         expected_first = entry.specialize().as_python()

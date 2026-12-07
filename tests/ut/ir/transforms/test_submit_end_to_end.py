@@ -74,19 +74,27 @@ def test_submit_with_deps_visible_in_mid_pipeline_dump():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def producer(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.InCore)
-        def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consumer(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.manual_scope():
-                a, a_tid = pl.submit(self.producer, x)
-                b, _ = pl.submit(self.consumer, a, deps=[a_tid])
-            return b
+                producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                a, a_tid = pl.submit(self.producer, x, producer_out)
+                consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                b, _ = pl.submit(self.consumer, a, consumer_out, deps=[a_tid])
+            return pl.assemble(destination, b, [0])
 
     text = _ssa_then_print(Prog)
     assert "pl.submit(self.producer" in text
@@ -102,19 +110,27 @@ def test_submit_with_dumps_visible_in_mid_pipeline_dump():
     @pl.program
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
-        def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def producer(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.InCore)
-        def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-            return x
+        def consumer(
+            self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
+            return pl.assemble(out, x, [0])
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def main(
+            self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             with pl.manual_scope():
-                a, a_tid = pl.submit(self.producer, x)
-                b, _ = pl.submit(self.consumer, a, deps=[a_tid], dumps=[a])
-            return b
+                producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                a, a_tid = pl.submit(self.producer, x, producer_out)
+                consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                b, _ = pl.submit(self.consumer, a, consumer_out, deps=[a_tid], dumps=[a])
+            return pl.assemble(destination, b, [0])
 
     text = _ssa_then_print(Prog)
     assert "pl.submit(self.consumer" in text

@@ -108,7 +108,7 @@ def _build_program():
             x: pl.Tensor[[ROWS, COLS], pl.FP32],
             scratch: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
             out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+        ):
             with pl.manual_scope():
                 for i in pl.range(M):
                     row: pl.Scalar[pl.INDEX] = i * TILE_R
@@ -132,7 +132,6 @@ def _build_program():
                             )
                             r2: pl.Tile[[TILE_R, TILE_C], pl.FP32] = pl.add(t2, 1.0)
                             out = pl.store(r2, [row, col], out)
-            return out
 
     return PlAtDepsPipelineProgram
 

@@ -19,13 +19,12 @@ def test_flags_inside_pipeline_rejected_before_scheduling():
     @pl.program
     class FlaggedPipeline:
         @pl.function(strict_ssa=True)
-        def main(self, x: pl.Tensor[[16, 16], pl.FP32]) -> pl.Tensor[[16, 16], pl.FP32]:
+        def main(self, x: pl.Tensor[[16, 16], pl.FP32]):
             for _ in pl.pipeline(0, 4, stage=2):
                 _tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.load(x, [0, 0], [16, 16])
                 for _ in pl.range(1):
                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
                     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-            return x
 
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.PipelineLoopValid)
@@ -122,11 +121,10 @@ def test_flags_in_ordinary_loop_are_allowed():
     @pl.program
     class OrdinaryLoop:
         @pl.function(strict_ssa=True)
-        def main(self, x: pl.Tensor[[16], pl.FP32]) -> pl.Tensor[[16], pl.FP32]:
+        def main(self, x: pl.Tensor[[16], pl.FP32]):
             for _ in pl.range(4):
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-            return x
 
     pipeline = passes.PassPipeline()
     pipeline.add_pass(passes.skew_cross_core_pipeline())

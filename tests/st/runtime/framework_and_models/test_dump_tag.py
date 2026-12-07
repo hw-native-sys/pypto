@@ -338,13 +338,12 @@ def _build_submit_dumps_program():
             x: pl.Tensor[[ROWS, COLS], pl.FP32],
             scratch: pl.InOut[pl.Tensor[[ROWS, COLS], pl.FP32]],
             out: pl.Out[pl.Tensor[[ROWS, COLS], pl.FP32]],
-        ) -> pl.Tensor[[ROWS, COLS], pl.FP32]:
+        ):
             with pl.manual_scope():
                 # stage1 dumps its input x and inout scratch; stage2 dumps
                 # nothing, so selective dump must filter stage2 out entirely.
                 scratch, stage1_tid = pl.submit(self.stage1, x, scratch, dumps=[x, scratch])
                 out, _ = pl.submit(self.stage2, scratch, out, deps=[stage1_tid])
-            return out
 
     return SubmitDumpsProgram
 

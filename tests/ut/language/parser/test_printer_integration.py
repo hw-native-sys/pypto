@@ -48,9 +48,8 @@ class TestPrinterIntegration:
         """Test that function parameters use subscript notation."""
 
         @pl.function
-        def test_func(x: pl.Tensor[[64, 128], pl.FP16]) -> pl.Tensor[[64, 128], pl.FP32]:
-            result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32)
-            return result
+        def test_func(x: pl.Tensor[[64, 128], pl.FP16]):
+            _result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32)
 
         # Print the function
         printed = test_func.as_python()
@@ -68,10 +67,9 @@ class TestPrinterIntegration:
         def round_trip(
             x: pl.Tensor[[64], pl.FP32],
             y: pl.Tensor[[64], pl.FP32],
-        ) -> pl.Tensor[[64], pl.FP32]:
+        ):
             sum_val: pl.Tensor[[64], pl.FP32] = pl.add(x, y)
-            result: pl.Tensor[[64], pl.FP32] = pl.mul(sum_val, 2.0)
-            return result
+            _result: pl.Tensor[[64], pl.FP32] = pl.mul(sum_val, 2.0)
 
         # Print and check syntax
         printed = round_trip.as_python()
@@ -85,7 +83,7 @@ class TestPrinterIntegration:
         """Test that type annotations on yield assignments are printed (issue #185)."""
 
         @pl.function
-        def func_with_if_yield(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64, 128], pl.FP32]:
+        def func_with_if_yield(n: pl.Tensor[[1], pl.INT32]):
             init: pl.Tensor[[64, 128], pl.FP32] = pl.create_tensor([64, 128], dtype=pl.FP32)
 
             for i, (acc,) in pl.range(5, init_values=(init,)):
@@ -95,9 +93,7 @@ class TestPrinterIntegration:
                 else:
                     val: pl.Tensor[[64, 128], pl.FP32] = pl.yield_(acc)
 
-                result = pl.yield_(val)
-
-            return result
+                _result = pl.yield_(val)
 
         # Print and verify type annotation is present
         printed = func_with_if_yield.as_python()
@@ -109,7 +105,7 @@ class TestPrinterIntegration:
         """Test that tuple yields don't print type annotations (not valid Python syntax)."""
 
         @pl.function
-        def func_with_tuple_yield(n: pl.Tensor[[1], pl.INT32]) -> pl.Tensor[[64], pl.FP32]:
+        def func_with_tuple_yield(n: pl.Tensor[[1], pl.INT32]):
             init1: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             init2: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
 
@@ -121,9 +117,7 @@ class TestPrinterIntegration:
                 else:
                     val1, val2 = pl.yield_(a1, a2)
 
-                out1, out2 = pl.yield_(val1, val2)
-
-            return out1
+                _out1, out2 = pl.yield_(val1, val2)
 
         # Print and verify tuple yields don't have type annotations
         printed = func_with_tuple_yield.as_python()
@@ -142,9 +136,8 @@ class TestCastModeRoundTrip:
         """Test that printer outputs mode='round' instead of mode=2."""
 
         @pl.function
-        def cast_func(x: pl.Tensor[[64, 128], pl.FP16]) -> pl.Tensor[[64, 128], pl.FP32]:
-            result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode="round")
-            return result
+        def cast_func(x: pl.Tensor[[64, 128], pl.FP16]):
+            _result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode="round")
 
         printed = cast_func.as_python()
 
@@ -158,9 +151,8 @@ class TestCastModeRoundTrip:
 
         def _make_cast_func(mode_name: str):
             @pl.function
-            def cast_func(x: pl.Tensor[[64], pl.FP16]) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode=mode_name)
-                return result
+            def cast_func(x: pl.Tensor[[64], pl.FP16]):
+                _result: pl.Tensor[[64], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode=mode_name)
 
             return cast_func
 
@@ -187,9 +179,8 @@ class TestCastModeRoundTrip:
         """Test parse → print → re-parse round-trip with mode='round'."""
 
         @pl.function
-        def original(x: pl.Tensor[[64, 128], pl.FP16]) -> pl.Tensor[[64, 128], pl.FP32]:
-            result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode="round")
-            return result
+        def original(x: pl.Tensor[[64, 128], pl.FP16]):
+            _result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32, mode="round")
 
         # Print to string
         printed = original.as_python()
@@ -204,9 +195,8 @@ class TestCastModeRoundTrip:
         """Test that cast with default mode (no explicit mode) round-trips correctly."""
 
         @pl.function
-        def original(x: pl.Tensor[[64, 128], pl.FP16]) -> pl.Tensor[[64, 128], pl.FP32]:
-            result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32)
-            return result
+        def original(x: pl.Tensor[[64, 128], pl.FP16]):
+            _result: pl.Tensor[[64, 128], pl.FP32] = pl.cast(x, target_type=pl.FP32)
 
         printed = original.as_python()
 
@@ -224,11 +214,10 @@ class TestWhileLoopRoundTrip:
         """Test that natural while loop can be parsed and printed."""
 
         @pl.function
-        def while_natural(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def while_natural(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             while x < n:
                 x = x + 1
-            return x
 
         # Print the function
         printed = while_natural.as_python()
@@ -245,13 +234,12 @@ class TestWhileLoopRoundTrip:
         """Test while loop with multiple variable updates."""
 
         @pl.function
-        def while_multi(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def while_multi(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             y: pl.Scalar[pl.INT64] = 1
             while x < n:
                 x = x + 1
                 y = y * 2
-            return y
 
         # Print the function
         printed = while_multi.as_python()
@@ -265,14 +253,13 @@ class TestWhileLoopRoundTrip:
         """Test nested while loops round-trip."""
 
         @pl.function
-        def nested_while(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def nested_while(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             while x < n:
                 y: pl.Scalar[pl.INT64] = 0
                 while y < 3:
                     y = y + 1
                 x = x + 1
-            return x
 
         # Print the function
         printed = nested_while.as_python()
@@ -284,7 +271,7 @@ class TestWhileLoopRoundTrip:
         """Test while loop inside for loop round-trip."""
 
         @pl.function
-        def while_in_for(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def while_in_for(n: pl.Scalar[pl.INT64]):
             init_sum: pl.Scalar[pl.INT64] = 0
 
             for i, (sum_val,) in pl.range(5, init_values=(init_sum,)):
@@ -292,9 +279,7 @@ class TestWhileLoopRoundTrip:
                 while x < i:
                     x = x + 1
                 new_sum: pl.Scalar[pl.INT64] = sum_val + x
-                sum_out = pl.yield_(new_sum)
-
-            return sum_out
+                _sum_out = pl.yield_(new_sum)
 
         # Print the function
         printed = while_in_for.as_python()
@@ -307,7 +292,7 @@ class TestWhileLoopRoundTrip:
         """Test for loop inside while loop round-trip."""
 
         @pl.function
-        def for_in_while(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def for_in_while(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             while x < n:
                 init_acc: pl.Scalar[pl.INT64] = x
@@ -315,7 +300,6 @@ class TestWhileLoopRoundTrip:
                     new_acc: pl.Scalar[pl.INT64] = acc + 1
                     acc_out = pl.yield_(new_acc)
                 x = acc_out
-            return x
 
         # Print the function
         printed = for_in_while.as_python()
@@ -328,11 +312,10 @@ class TestWhileLoopRoundTrip:
         """Test that while loop structure is preserved after printing."""
 
         @pl.function
-        def original(n: pl.Scalar[pl.INT64]) -> pl.Scalar[pl.INT64]:
+        def original(n: pl.Scalar[pl.INT64]):
             x: pl.Scalar[pl.INT64] = 0
             while x < n:
                 x = x + 1
-            return x
 
         # Find the while statement
         body = original.body
@@ -360,13 +343,12 @@ class TestWhileLoopRoundTrip:
         """Test while loop with tensor operations."""
 
         @pl.function
-        def while_tensors(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def while_tensors(n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]):
             i: pl.Scalar[pl.INT64] = 0
             acc: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
             while i < n:
                 i = i + 1
                 acc = pl.add(acc, x)
-            return acc
 
         # Print the function
         printed = while_tensors.as_python()
@@ -379,9 +361,8 @@ class TestWhileLoopRoundTrip:
         """Test that pl.tensor.create round-trips through printer and parser."""
 
         @pl.function
-        def func() -> pl.Tensor[[16, 1], pl.FP32]:
-            y: pl.Tensor[[16, 1], pl.FP32] = pl.create_tensor([16, 1], dtype=pl.FP32)
-            return y
+        def func():
+            _y: pl.Tensor[[16, 1], pl.FP32] = pl.create_tensor([16, 1], dtype=pl.FP32)
 
         printed = func.as_python()
         assert "pl.tensor.create(" in printed
@@ -393,11 +374,10 @@ class TestWhileLoopRoundTrip:
         """Test that pl.tile.create round-trips through printer and parser."""
 
         @pl.function
-        def func(t: pl.Tensor[[64, 64], pl.FP32]) -> pl.Tensor[[64, 64], pl.FP32]:
+        def func(t: pl.Tensor[[64, 64], pl.FP32]):
             _tile: pl.Tile[[64, 16], pl.FP32] = pl.create_tile(
                 [64, 16], dtype=pl.FP32, target_memory=pl.MemorySpace.Vec
             )
-            return t
 
         printed = func.as_python()
         assert "pl.tile.create(" in printed

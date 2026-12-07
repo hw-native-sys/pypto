@@ -197,12 +197,12 @@ class Views:
     @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
     def main(
         self, root: pl.InOut[pl.Tensor[[32], pl.FP32]], out: pl.Out[pl.Tensor[[32], pl.FP32]]
-    ) -> pl.Tensor[[32], pl.FP32]:
+    ) -> tuple[pl.Tensor[[32], pl.FP32], pl.Tensor[[32], pl.FP32]]:
         with pl.scope(mode=pl.ScopeMode.AUTO):
             view = pl.slice(root, [16], [8])
             updated, writer = pl.submit(self.update, view)
             result, reader = pl.submit(self.consume, root, out)
-        return result
+        return root, result
 
 """)
     assert isinstance(Views, ir.Program)

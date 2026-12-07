@@ -82,11 +82,11 @@ def _build_runtime_size_program(n_ranks: int):
     @pl.jit.incore
     def reduce_step(
         inp: pl.Tensor[[nr, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[2, SIZE], pl.FP32]:
+    ) -> None:
         # A dynamic symbol is resolvable in a body only when the body binds it
         # locally; the annotations above read the module-level constant.
         SIZE = pl.dynamic("SIZE")
@@ -118,17 +118,16 @@ def _build_runtime_size_program(n_ranks: int):
         for c in pl.range(0, SIZE, CHUNK):
             second = pl.load(data, [my_rank, c], [1, CHUNK], [1, pl.min(CHUNK, SIZE - c)])
             pl.store(second, [1, c], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[nr, SIZE], pl.FP32],
-        out: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
         data: pl.InOut[pld.DistributedTensor[[nr, SIZE], pl.FP32]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[2, SIZE], pl.FP32]],
         my_rank: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[2, SIZE], pl.FP32]:
-        return reduce_step(inp, out, data, signal, my_rank)
+    ) -> None:
+        reduce_step(inp, data, signal, out, my_rank)
 
     @pl.jit.host
     def host_orch(
@@ -143,7 +142,7 @@ def _build_runtime_size_program(n_ranks: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, SIZE], dtype=pl.FP32)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, r, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], r, device=r)
         return outputs
 
     return host_orch

@@ -99,7 +99,7 @@ def test_no_warning_ptr_used_in_memref_annotation():
         def main(
             self,
             x: pl.Tensor[[64, 64], pl.FP32],
-            out: pl.Tensor[[64, 64], pl.FP32],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
         ) -> pl.Tensor[[64, 64], pl.FP32]:
             tile_a: pl.Tile[[64, 64], pl.FP32] = pl.tile.load(x, [0, 0], [64, 64], target_memory=pl.Mem.Vec)
             tile_b: pl.Tile[[64, 64], pl.FP32] = pl.tile.add(tile_a, tile_a)
@@ -250,10 +250,9 @@ def test_pipeline_disabled_diagnostics_no_output():
     ib = builder.IRBuilder()
 
     with ib.function("pipeline_test") as f:
-        a = f.param("a", ir.ScalarType(DataType.INT64))
-        f.return_type(ir.ScalarType(DataType.INT64))
+        f.param("a", ir.ScalarType(DataType.INT64))
         _unused = ib.let("unused", ir.ConstInt(42, DataType.INT64, ir.Span.unknown()))
-        ib.return_stmt(a)
+        ib.return_stmt()
 
     program = ir.Program([f.get_result()], "prog", ir.Span.unknown())
 

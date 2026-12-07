@@ -48,7 +48,7 @@ TensorBody = Callable[..., ir.Expr]  # (ib, in_vars[, extras]) -> final tensor v
 TileBody = Callable[..., ir.Expr]  # (ib, tile_vars[, extras]) -> final tile var
 
 
-def _zeros(rank: int) -> list[int]:
+def _zeros(rank: int) -> list[int | ir.Expr]:
     return [0] * rank
 
 
@@ -59,10 +59,9 @@ def _build_orch(
     out_shape: list[int],
     out_dtype: DataType,
     *,
-    pass_out_arg: bool,
     extra_specs: list[ExtraSpec] | None = None,
 ) -> ir.Function:
-    """Build the `main` orchestrator that forwards inputs (and optionally an Out tensor)."""
+    """Forward the input tensors and caller-owned output to the InCore function."""
     in_types = [ir.TensorType(s, d) for _, s, d in in_specs]
     out_type = ir.TensorType(out_shape, out_dtype)
     extra_specs = extra_specs or []
@@ -70,11 +69,8 @@ def _build_orch(
         params = [f.param(name, t) for (name, _, _), t in zip(in_specs, in_types, strict=False)]
         extras = [f.param(name, t) for name, t in extra_specs]
         f.return_type(out_type)
-        if pass_out_arg:
-            out_var = ib.let("out_0", tensor_ops.create(out_shape, out_dtype))
-            call_args = [*params, *extras, out_var]
-        else:
-            call_args = [*params, *extras]
+        out_var = f.param("out", out_type, direction=ir.ParamDirection.Out)
+        call_args = [*params, *extras, out_var]
         y = ib.let("y", ir.Call(incore_gvar, call_args, ir.Span.unknown()))
         ib.return_stmt(y)
     return f.get_result()
@@ -101,7 +97,10 @@ def _make_before(
             params = [f.param(name, t) for (name, _, _), t in zip(in_specs, in_types, strict=False)]
             extras = [f.param(name, t) for name, t in extra_specs]
             f.return_type(out_type)
-            ib.return_stmt(body(ib, list(params), extras) if extras else body(ib, list(params)))
+            out_var = f.param("out_0", out_type, direction=ir.ParamDirection.Out)
+            result = body(ib, list(params), extras) if extras else body(ib, list(params))
+            stored = ib.let("out_0_store", tensor_ops.assemble(out_var, result, _zeros(len(out_shape))))
+            ib.return_stmt(stored)
         prog.add_function(f.get_result())
         prog.add_function(
             _build_orch(
@@ -110,7 +109,6 @@ def _make_before(
                 in_specs,
                 out_shape,
                 out_dtype,
-                pass_out_arg=False,
                 extra_specs=extra_specs,
             )
         )
@@ -186,7 +184,6 @@ def _make_expected(
                 in_specs,
                 out_shape,
                 out_dtype,
-                pass_out_arg=True,
                 extra_specs=extra_specs,
             )
         )
@@ -606,9 +603,11 @@ class TestConvertTensorToTileOps:
         @pl.program
         class Before:
             @pl.function
-            def helper(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def helper(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                return pl.assemble(destination, y, [0])
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Before)
@@ -619,11 +618,9 @@ class TestConvertTensorToTileOps:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self, x: pl.Tensor[[2, 16], pl.FP32]
-            ) -> pl.Tensor[[32], pl.FP32, pl.TensorView(stride=[1], layout=pl.TensorLayout.ND)]:
-                viewed = pl.tensor.view(x, [32])
-                return viewed
+            def kernel(self, x: pl.Tensor[[2, 16], pl.FP32]):
+                _viewed = pl.tensor.view(x, [32])
+                return  # noqa: PLR1711 - match the explicit IR terminator emitted by conversion
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Before)
@@ -642,9 +639,13 @@ class TestConvertTensorToTileOps:
             def kernel(
                 self,
                 x: pl.Tensor[[3, 64], pl.FP32, pl.TensorView(valid_shape=[3, 12], layout=pl.TensorLayout.ND)],
+                ret0__out: pl.Out[
+                    pl.Tensor[[64], pl.FP32, pl.TensorView(valid_shape=[12], layout=pl.TensorLayout.ND)]
+                ],
             ) -> pl.Tensor[[64], pl.FP32, pl.TensorView(valid_shape=[12], layout=pl.TensorLayout.ND)]:
                 sliced = pl.tensor.slice(x, [1, 64], [1, 0], drop_dims=[0])
-                return sliced
+                stored_output = pl.assemble(ret0__out, sliced, [0])
+                return stored_output
 
         @pl.program
         class Expected:
@@ -782,8 +783,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
                 pld.tensor.put(dst, peer=peer, src=src, atomic=pld.AtomicType.None_)
@@ -796,8 +797,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ):
                 tput_stage: pl.Tile[[16, 64], pl.FP16, pl.Mem.Vec] = pl.tile.create(
@@ -823,8 +824,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
                 pld.tensor.put(
@@ -838,8 +839,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ):
                 tput_stage: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.create(
@@ -861,8 +862,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
                 pld.tensor.put(
@@ -880,8 +881,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ):
                 tput_stage_ping: pl.Tile[[4, 32], pl.FP16, pl.Mem.Vec] = pl.tile.create(
@@ -911,8 +912,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
                 pld.tensor.get(dst, peer=peer, src=src)
@@ -922,8 +923,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.Out[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ):
                 tget_stage: pl.Tile[[16, 64], pl.FP16, pl.Mem.Vec] = pl.tile.create(
@@ -948,8 +949,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
                 _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
@@ -960,8 +961,8 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
                 _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
@@ -977,9 +978,9 @@ class TestConvertTensorToTileOps:
         assert call is not None
         assert call.kwargs["engine"] == int(ir.CommEngine.URMA)
         # The result aliases dst and the ReadWrite destination upgrades the param.
-        ir.assert_structural_equal(call.type, kernel.params[0].type)
-        assert kernel.param_directions[0] == ir.ParamDirection.InOut
-        assert kernel.param_directions[1] == ir.ParamDirection.In
+        ir.assert_structural_equal(call.type, kernel.params[1].type)
+        assert kernel.param_directions[1] == ir.ParamDirection.InOut
+        assert kernel.param_directions[0] == ir.ParamDirection.In
         assert "pld.CommEngine.URMA" in str(After)
 
     def test_allreduce_upgrades_target_and_signal_to_inout(self):
@@ -1412,17 +1413,19 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, x: pl.Tensor[lhs_shape, pl.FP32], y: pl.Tensor[rhs_shape, pl.FP32]
+                self,
+                x: pl.Tensor[lhs_shape, pl.FP32],
+                y: pl.Tensor[rhs_shape, pl.FP32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
             ) -> pl.Tensor[[8, 32], pl.FP32]:
                 product = pl.mul(x, y)
-                return product
+                stored_output = pl.assemble(out, product, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, x: pl.Tensor[lhs_shape, pl.FP32], y: pl.Tensor[rhs_shape, pl.FP32]
-            ) -> pl.Tensor[[8, 32], pl.FP32]:
-                result = self.kernel(x, y)
-                return result
+            def main(self, x: pl.Tensor[lhs_shape, pl.FP32], y: pl.Tensor[rhs_shape, pl.FP32]):
+                out = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _result = self.kernel(x, y, out)
 
         @pl.program
         class Expected:
@@ -1440,12 +1443,9 @@ class TestConvertTensorToTileOps:
                 return stored
 
             @pl.function
-            def main(
-                self, x: pl.Tensor[lhs_shape, pl.FP32], y: pl.Tensor[rhs_shape, pl.FP32]
-            ) -> pl.Tensor[[8, 32], pl.FP32]:
+            def main(self, x: pl.Tensor[lhs_shape, pl.FP32], y: pl.Tensor[rhs_shape, pl.FP32]):
                 out = pl.create_tensor([8, 32], dtype=pl.FP32)
-                result = self.kernel(x, y, out)
-                return result
+                _result = self.kernel(x, y, out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1507,9 +1507,12 @@ class TestConvertTensorToTileOps:
                     [8, 16], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[7, 16])
                 ],
                 rhs: pl.Tensor[[8, 1], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[6, 1])],
+                destination: pl.Out[
+                    pl.Tensor[[8, 16], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[7, 16])]
+                ],
             ) -> pl.Tensor[[8, 16], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[7, 16])]:
                 result = pl.div(lhs, rhs)
-                return result
+                return pl.assemble(destination, result, [0, 0])
 
         with pytest.raises(ValueError, match=r"divisor valid rows to cover the dividend"):
             passes.convert_tensor_to_tile_ops()(Before)
@@ -1911,18 +1914,20 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
+                self,
+                a: pl.Tensor[[17, 128], pl.FP16],
+                b: pl.Tensor[[128, 64], pl.FP16],
+                ret0_out: pl.Out[pl.Tensor[[17, 64], pl.FP32]],
             ) -> pl.Tensor[[17, 64], pl.FP32]:
                 av: pl.Tensor[[17, 128], pl.FP16] = pl.tensor.set_validshape(a, 17, 128)
                 y: pl.Tensor[[17, 64], pl.FP32] = pl.matmul(av, b, out_dtype=pl.FP32)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-            ) -> pl.Tensor[[17, 64], pl.FP32]:
-                y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b)
-                return y
+            def main(self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
+                ret0_out = pl.create_tensor([17, 64], dtype=pl.FP32)
+                _y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         @pl.program
         class Expected:
@@ -1947,12 +1952,9 @@ class TestConvertTensorToTileOps:
                 return out_store
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-            ) -> pl.Tensor[[17, 64], pl.FP32]:
+            def main(self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
                 ret0_out: pl.Tensor[[17, 64], pl.FP32] = pl.create_tensor([17, 64], dtype=pl.FP32)
-                y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
-                return y
+                _y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         _assert_convert_equal(Before, Expected)
 
@@ -2023,18 +2025,20 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[32, 128], pl.FP16], b: pl.Tensor[[128, 17], pl.FP16]
+                self,
+                a: pl.Tensor[[32, 128], pl.FP16],
+                b: pl.Tensor[[128, 17], pl.FP16],
+                ret0_out: pl.Out[pl.Tensor[[32, 17], pl.FP32]],
             ) -> pl.Tensor[[32, 17], pl.FP32]:
                 bv: pl.Tensor[[128, 17], pl.FP16] = pl.tensor.set_validshape(b, 128, 17)
                 y: pl.Tensor[[32, 17], pl.FP32] = pl.matmul(a, bv, out_dtype=pl.FP32)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[32, 128], pl.FP16], b: pl.Tensor[[128, 17], pl.FP16]
-            ) -> pl.Tensor[[32, 17], pl.FP32]:
-                y: pl.Tensor[[32, 17], pl.FP32] = self.main_incore_0(a, b)
-                return y
+            def main(self, a: pl.Tensor[[32, 128], pl.FP16], b: pl.Tensor[[128, 17], pl.FP16]):
+                ret0_out = pl.create_tensor([32, 17], dtype=pl.FP32)
+                _y: pl.Tensor[[32, 17], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         @pl.program
         class Expected:
@@ -2059,12 +2063,9 @@ class TestConvertTensorToTileOps:
                 return out_store
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[32, 128], pl.FP16], b: pl.Tensor[[128, 17], pl.FP16]
-            ) -> pl.Tensor[[32, 17], pl.FP32]:
+            def main(self, a: pl.Tensor[[32, 128], pl.FP16], b: pl.Tensor[[128, 17], pl.FP16]):
                 ret0_out: pl.Tensor[[32, 17], pl.FP32] = pl.create_tensor([32, 17], dtype=pl.FP32)
-                y: pl.Tensor[[32, 17], pl.FP32] = self.main_incore_0(a, b, ret0_out)
-                return y
+                _y: pl.Tensor[[32, 17], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         _assert_convert_equal(Before, Expected)
 
@@ -2137,18 +2138,20 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[rows, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
+                self,
+                a: pl.Tensor[[rows, 128], pl.FP16],
+                b: pl.Tensor[[128, 64], pl.FP16],
+                ret0_out: pl.Out[pl.Tensor[[rows, 64], pl.FP32]],
             ) -> pl.Tensor[[rows, 64], pl.FP32]:
                 acc: pl.Tensor[[rows, 64], pl.FP32] = pl.create_tensor([rows, 64], dtype=pl.FP32)
                 y: pl.Tensor[[rows, 64], pl.FP32] = pl.matmul_acc(acc, a, b)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[rows, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-            ) -> pl.Tensor[[rows, 64], pl.FP32]:
-                y: pl.Tensor[[rows, 64], pl.FP32] = self.main_incore_0(a, b)
-                return y
+            def main(self, a: pl.Tensor[[rows, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
+                ret0_out = pl.create_tensor([rows, 64], dtype=pl.FP32)
+                _y: pl.Tensor[[rows, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         @pl.program
         class Expected:
@@ -2177,12 +2180,9 @@ class TestConvertTensorToTileOps:
                 return out_store
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[rows, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-            ) -> pl.Tensor[[rows, 64], pl.FP32]:
+            def main(self, a: pl.Tensor[[rows, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
                 ret0_out: pl.Tensor[[rows, 64], pl.FP32] = pl.create_tensor([rows, 64], dtype=pl.FP32)
-                y: pl.Tensor[[rows, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
-                return y
+                _y: pl.Tensor[[rows, 64], pl.FP32] = self.main_incore_0(a, b, ret0_out)
 
         _assert_convert_equal(Before, Expected)
 
@@ -2213,18 +2213,20 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[128, cols], dtype], b: pl.Tensor[[128, 64], dtype]
+                self,
+                a: pl.Tensor[[128, cols], dtype],
+                b: pl.Tensor[[128, 64], dtype],
+                ret0_out: pl.Out[pl.Tensor[[cols, 64], acc_dtype]],
             ) -> pl.Tensor[[cols, 64], acc_dtype]:
                 acc: pl.Tensor[[cols, 64], acc_dtype] = pl.create_tensor([cols, 64], dtype=acc_dtype)
                 y: pl.Tensor[[cols, 64], acc_dtype] = pl.matmul_acc(acc, a, b, a_trans=True)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[128, cols], dtype], b: pl.Tensor[[128, 64], dtype]
-            ) -> pl.Tensor[[cols, 64], acc_dtype]:
-                y: pl.Tensor[[cols, 64], acc_dtype] = self.main_incore_0(a, b)
-                return y
+            def main(self, a: pl.Tensor[[128, cols], dtype], b: pl.Tensor[[128, 64], dtype]):
+                ret0_out = pl.create_tensor([cols, 64], dtype=acc_dtype)
+                _y: pl.Tensor[[cols, 64], acc_dtype] = self.main_incore_0(a, b, ret0_out)
 
         @pl.program
         class Expected:
@@ -2253,12 +2255,9 @@ class TestConvertTensorToTileOps:
                 return out_store
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[128, cols], dtype], b: pl.Tensor[[128, 64], dtype]
-            ) -> pl.Tensor[[cols, 64], acc_dtype]:
+            def main(self, a: pl.Tensor[[128, cols], dtype], b: pl.Tensor[[128, 64], dtype]):
                 ret0_out: pl.Tensor[[cols, 64], acc_dtype] = pl.create_tensor([cols, 64], dtype=acc_dtype)
-                y: pl.Tensor[[cols, 64], acc_dtype] = self.main_incore_0(a, b, ret0_out)
-                return y
+                _y: pl.Tensor[[cols, 64], acc_dtype] = self.main_incore_0(a, b, ret0_out)
 
         _assert_convert_equal(Before, Expected)
 
@@ -2277,20 +2276,22 @@ class TestConvertTensorToTileOps:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
+                self,
+                a: pl.Tensor[[17, 128], pl.FP16],
+                b: pl.Tensor[[128, 64], pl.FP16],
+                out: pl.Out[pl.Tensor[[17, 64], pl.FP32]],
             ) -> pl.Tensor[[17, 64], pl.FP32]:
                 seed: pl.Tensor[[17, 64], pl.FP32] = pl.create_tensor([17, 64], dtype=pl.FP32)
                 for _k, (carry,) in pl.range(2, init_values=(seed,)):
                     step: pl.Tensor[[17, 64], pl.FP32] = pl.matmul_acc(carry, a, b)
                     acc: pl.Tensor[[17, 64], pl.FP32] = pl.yield_(step)
-                return acc
+                stored_output = pl.assemble(out, acc, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]
-            ) -> pl.Tensor[[17, 64], pl.FP32]:
-                y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b)
-                return y
+            def main(self, a: pl.Tensor[[17, 128], pl.FP16], b: pl.Tensor[[128, 64], pl.FP16]):
+                main_incore_0_out = pl.create_tensor([17, 64], dtype=pl.FP32)
+                _y: pl.Tensor[[17, 64], pl.FP32] = self.main_incore_0(a, b, main_incore_0_out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         printed = ir.python_print(After)
@@ -2330,12 +2331,13 @@ class TestConvertTensorToTileOps:
                     a: pl.Tensor[[rows, k_dim], pl.INT8],
                     at: pl.Tensor[[k_dim, rows], pl.INT8],
                     b: pl.Tensor[[k_dim, n_dim], pl.INT8],
+                    destination: pl.Out[pl.Tensor[[rows, n_dim], pl.INT32]],
                 ) -> pl.Tensor[[rows, n_dim], pl.INT32]:
                     acc: pl.Tensor[[rows, n_dim], pl.INT32] = pl.create_tensor([rows, n_dim], dtype=pl.INT32)
                     accv: pl.Tensor[[rows, n_dim], pl.INT32] = pl.tensor.set_validshape(acc, rows, n_dim)
                     y: pl.Tensor[[rows, n_dim], pl.INT32] = pl.matmul_acc(acc, at, b, a_trans=True)
                     x: pl.Tensor[[rows, n_dim], pl.INT32] = pl.matmul_acc(accv, a, b)
-                    return pl.tensor.add(x, y)
+                    return pl.assemble(destination, pl.tensor.add(x, y), [0, 0])
         else:
 
             @pl.program
@@ -2346,12 +2348,13 @@ class TestConvertTensorToTileOps:
                     a: pl.Tensor[[rows, k_dim], pl.INT8],
                     at: pl.Tensor[[k_dim, rows], pl.INT8],
                     b: pl.Tensor[[k_dim, n_dim], pl.INT8],
+                    destination: pl.Out[pl.Tensor[[rows, n_dim], pl.INT32]],
                 ) -> pl.Tensor[[rows, n_dim], pl.INT32]:
                     acc: pl.Tensor[[rows, n_dim], pl.INT32] = pl.create_tensor([rows, n_dim], dtype=pl.INT32)
                     accv: pl.Tensor[[rows, n_dim], pl.INT32] = pl.tensor.set_validshape(acc, rows, n_dim)
                     x: pl.Tensor[[rows, n_dim], pl.INT32] = pl.matmul_acc(accv, a, b)
                     y: pl.Tensor[[rows, n_dim], pl.INT32] = pl.matmul_acc(acc, at, b, a_trans=True)
-                    return pl.tensor.add(x, y)
+                    return pl.assemble(destination, pl.tensor.add(x, y), [0, 0])
 
         with pytest.raises(ValueError) as excinfo:
             passes.convert_tensor_to_tile_ops()(Before)
@@ -2379,10 +2382,12 @@ class TestConvertTensorToTileOps:
                 a: pl.Tensor[[16, 64], pl.FP32],
                 b0: pl.Tensor[[128, 64], pl.FP32],
                 b1: pl.Tensor[[128, 64], pl.FP32],
+                ret0_out: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
                 bt: pl.Tensor[[128, 64], pl.FP32] = pl.add(b0, b1)  # Vec compute result
                 y: pl.Tensor[[16, 128], pl.FP32] = pl.matmul(a, bt, b_trans=True, out_dtype=pl.FP32)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
@@ -2390,9 +2395,9 @@ class TestConvertTensorToTileOps:
                 a: pl.Tensor[[16, 64], pl.FP32],
                 b0: pl.Tensor[[128, 64], pl.FP32],
                 b1: pl.Tensor[[128, 64], pl.FP32],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
-                y: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(a, b0, b1)
-                return y
+            ):
+                ret0_out = pl.create_tensor([16, 128], dtype=pl.FP32)
+                _y: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(a, b0, b1, ret0_out)
 
         @pl.program
         class Expected:
@@ -2427,10 +2432,9 @@ class TestConvertTensorToTileOps:
                 a: pl.Tensor[[16, 64], pl.FP32],
                 b0: pl.Tensor[[128, 64], pl.FP32],
                 b1: pl.Tensor[[128, 64], pl.FP32],
-            ) -> pl.Tensor[[16, 128], pl.FP32]:
+            ):
                 ret0_out: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
-                y: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(a, b0, b1, ret0_out)
-                return y
+                _y: pl.Tensor[[16, 128], pl.FP32] = self.main_incore_0(a, b0, b1, ret0_out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2453,20 +2457,22 @@ class TestConvertTensorToTileOps:
                 self,
                 a_src: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
+                ret0_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 a: pl.Tensor[[16, 64], pl.BF16] = pl.slice(a_src, [16, 64], [0, 0])
                 av: pl.Tensor[[16, 64], pl.BF16] = pl.set_validshape(a, 8, 64)
                 y: pl.Tensor[[16, 64], pl.FP32] = pl.matmul(av, b, out_dtype=pl.FP32)
-                return y
+                stored_output = pl.assemble(ret0_out, y, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 a_src: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b)
-                return y
+            ):
+                ret0_out = pl.create_tensor([16, 64], dtype=pl.FP32)
+                _y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b, ret0_out)
 
         @pl.program
         class Expected:
@@ -2495,10 +2501,9 @@ class TestConvertTensorToTileOps:
                 self,
                 a_src: pl.Tensor[[16, 64], pl.BF16],
                 b: pl.Tensor[[64, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
+            ):
                 ret0_out: pl.Tensor[[16, 64], pl.FP32] = pl.create_tensor([16, 64], dtype=pl.FP32)
-                y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b, ret0_out)
-                return y
+                _y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b, ret0_out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2521,12 +2526,14 @@ class TestConvertTensorToTileOps:
                 q: pl.Tensor[[16, 64], pl.BF16],
                 p: pl.Tensor[[16, 64], pl.BF16],
                 kv_src: pl.Tensor[[128, 64], pl.BF16],
+                ret0_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 kv: pl.Tensor[[64, 64], pl.BF16] = pl.slice(kv_src, [64, 64], [0, 0])
                 qk: pl.Tensor[[16, 64], pl.FP32] = pl.matmul(q, kv, b_trans=True, out_dtype=pl.FP32)
                 pv: pl.Tensor[[16, 64], pl.FP32] = pl.matmul(p, kv, out_dtype=pl.FP32)
                 out: pl.Tensor[[16, 64], pl.FP32] = pl.add(qk, pv)
-                return out
+                stored_output = pl.assemble(ret0_out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
@@ -2534,9 +2541,9 @@ class TestConvertTensorToTileOps:
                 q: pl.Tensor[[16, 64], pl.BF16],
                 p: pl.Tensor[[16, 64], pl.BF16],
                 kv_src: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(q, p, kv_src)
-                return out
+            ):
+                ret0_out = pl.create_tensor([16, 64], dtype=pl.FP32)
+                _out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(q, p, kv_src, ret0_out)
 
         @pl.program
         class Expected:
@@ -2573,10 +2580,9 @@ class TestConvertTensorToTileOps:
                 q: pl.Tensor[[16, 64], pl.BF16],
                 p: pl.Tensor[[16, 64], pl.BF16],
                 kv_src: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
+            ):
                 ret0_out: pl.Tensor[[16, 64], pl.FP32] = pl.create_tensor([16, 64], dtype=pl.FP32)
-                out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(q, p, kv_src, ret0_out)
-                return out
+                _out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(q, p, kv_src, ret0_out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2595,19 +2601,21 @@ class TestConvertTensorToTileOps:
                 self,
                 lhs: pl.Tensor[[16, 128], pl.FP32],
                 rhs: pl.Tensor[[128, 64], pl.FP32],
+                ret0__out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 acc: pl.Tensor[[16, 64], pl.FP32] = pl.matmul(lhs, rhs)
                 result: pl.Tensor[[16, 64], pl.FP32] = pl.matmul_acc(acc, lhs, rhs)
-                return result
+                stored_output = pl.assemble(ret0__out, result, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 lhs: pl.Tensor[[16, 128], pl.FP32],
                 rhs: pl.Tensor[[128, 64], pl.FP32],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                result: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(lhs, rhs)
-                return result
+            ):
+                ret0__out = pl.create_tensor([16, 64], dtype=pl.FP32)
+                _result: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(lhs, rhs, ret0__out)
 
         @pl.program
         class Expected:
@@ -2632,10 +2640,9 @@ class TestConvertTensorToTileOps:
                 self,
                 lhs: pl.Tensor[[16, 128], pl.FP32],
                 rhs: pl.Tensor[[128, 64], pl.FP32],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
+            ):
                 ret0__out = pl.create_tensor([16, 64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                result = self.main_incore_0(lhs, rhs, ret0__out)
-                return result
+                _result = self.main_incore_0(lhs, rhs, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2676,9 +2683,8 @@ class TestConvertTensorToTileOps:
                 a_s: pl.Tensor[[m, groups], pl.FP8E8M0, pl.MX_A_ZZ],
                 b: pl.Tensor[[k, n], rhs_dtype],
                 b_s: pl.Tensor[[groups, n], pl.FP8E8M0, pl.MX_B_NN],
-            ) -> pl.Tensor[[m, n], pl.FP32]:
-                out: pl.Tensor[[m, n], pl.FP32] = self.main_incore_0(a, a_s, b, b_s)
-                return out
+            ):
+                _out: pl.Tensor[[m, n], pl.FP32] = self.main_incore_0(a, a_s, b, b_s)
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         incore = _require_function(after, "main_incore_0")
@@ -2736,10 +2742,9 @@ class TestConvertTensorToTileOps:
                 self,
                 lhs: pl.Tensor[[16, 128], pl.FP32],
                 rhs: pl.Tensor[[128, 64], pl.FP32],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
+            ):
                 pl.dump_tag(lhs)
-                result: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(lhs, rhs)
-                return result
+                _result: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(lhs, rhs)
 
         # Sanity: the dump tag rides the orchestration call before the pass.
         before_main = Before.get_function("main")
@@ -2775,18 +2780,20 @@ class TestConvertTensorToTileOps:
                 self,
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs: pl.Tensor[[1, 64, 128], pl.BF16],
+                ret0__out: pl.Out[pl.Tensor[[1, 16, 64], pl.FP32]],
             ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
                 y: pl.Tensor[[1, 16, 64], pl.FP32] = pl.matmul(lhs, rhs, b_trans=True, out_dtype=pl.FP32)
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0, 0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs: pl.Tensor[[1, 64, 128], pl.BF16],
-            ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
-                result: pl.Tensor[[1, 16, 64], pl.FP32] = self.main_incore_0(lhs, rhs)
-                return result
+            ):
+                ret0__out = pl.create_tensor([1, 16, 64], dtype=pl.FP32)
+                _result: pl.Tensor[[1, 16, 64], pl.FP32] = self.main_incore_0(lhs, rhs, ret0__out)
 
         # The rank dispatch picks tile.batch_matmul for the whole chain (no plain
         # tile.matmul). The b_trans operand is a NATURAL load
@@ -2817,10 +2824,9 @@ class TestConvertTensorToTileOps:
                 self,
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs: pl.Tensor[[1, 64, 128], pl.BF16],
-            ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
+            ):
                 ret0__out = pl.create_tensor([1, 16, 64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                result = self.main_incore_0(lhs, rhs, ret0__out)
-                return result
+                _result = self.main_incore_0(lhs, rhs, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2890,10 +2896,12 @@ class TestConvertTensorToTileOps:
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs0: pl.Tensor[[1, 64, 128], pl.BF16],
                 rhs1: pl.Tensor[[1, 64, 128], pl.BF16],
+                ret0__out: pl.Out[pl.Tensor[[1, 16, 64], pl.FP32]],
             ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
                 acc: pl.Tensor[[1, 16, 64], pl.FP32] = pl.matmul(lhs, rhs0, b_trans=True, out_dtype=pl.FP32)
                 result: pl.Tensor[[1, 16, 64], pl.FP32] = pl.matmul_acc(acc, lhs, rhs1, b_trans=True)
-                return result
+                stored_output = pl.assemble(ret0__out, result, [0, 0, 0])
+                return stored_output
 
             @pl.function
             def main(
@@ -2901,9 +2909,9 @@ class TestConvertTensorToTileOps:
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs0: pl.Tensor[[1, 64, 128], pl.BF16],
                 rhs1: pl.Tensor[[1, 64, 128], pl.BF16],
-            ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
-                result: pl.Tensor[[1, 16, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1)
-                return result
+            ):
+                ret0__out = pl.create_tensor([1, 16, 64], dtype=pl.FP32)
+                _result: pl.Tensor[[1, 16, 64], pl.FP32] = self.main_incore_0(lhs, rhs0, rhs1, ret0__out)
 
         # ND acc + ND lhs/rhs select the batched accumulating tile op: the matmul
         # becomes tile.batch_matmul and the matmul_acc becomes tile.batch_matmul_acc.
@@ -2945,10 +2953,9 @@ class TestConvertTensorToTileOps:
                 lhs: pl.Tensor[[16, 128], pl.BF16],
                 rhs0: pl.Tensor[[1, 64, 128], pl.BF16],
                 rhs1: pl.Tensor[[1, 64, 128], pl.BF16],
-            ) -> pl.Tensor[[1, 16, 64], pl.FP32]:
+            ):
                 ret0__out = pl.create_tensor([1, 16, 64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                result = self.main_incore_0(lhs, rhs0, rhs1, ret0__out)
-                return result
+                _result = self.main_incore_0(lhs, rhs0, rhs1, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -2969,21 +2976,23 @@ class TestConvertTensorToTileOps:
                 self,
                 a: pl.Tensor[[1, 32], pl.FP32],
                 b: pl.Tensor[[1, 32], pl.FP32],
+                ret0__out: pl.Out[pl.Tensor[[1, 64], pl.BF16]],
             ) -> pl.Tensor[[1, 64], pl.BF16]:
                 t: pl.Tensor[[1, 64], pl.FP32] = pl.create_tensor([1, 64], dtype=pl.FP32)
                 t_1: pl.Tensor[[1, 64], pl.FP32] = pl.assemble(t, a, [0, 0])
                 t_2: pl.Tensor[[1, 64], pl.FP32] = pl.assemble(t_1, b, [0, 32])
                 out: pl.Tensor[[1, 64], pl.BF16] = pl.cast(t_2, target_type=pl.BF16)
-                return out
+                stored_output = pl.assemble(ret0__out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 a: pl.Tensor[[1, 32], pl.FP32],
                 b: pl.Tensor[[1, 32], pl.FP32],
-            ) -> pl.Tensor[[1, 64], pl.BF16]:
-                out: pl.Tensor[[1, 64], pl.BF16] = self.main_incore_0(a, b)
-                return out
+            ):
+                ret0__out = pl.create_tensor([1, 64], dtype=pl.BF16)
+                _out: pl.Tensor[[1, 64], pl.BF16] = self.main_incore_0(a, b, ret0__out)
 
         # tensor.create -> tile.create, so the assembles see tile args and stay tiles
         # (tile.assemble), and the trailing tensor.cast over a tile becomes tile.cast.
@@ -3010,10 +3019,9 @@ class TestConvertTensorToTileOps:
                 self,
                 a: pl.Tensor[[1, 32], pl.FP32],
                 b: pl.Tensor[[1, 32], pl.FP32],
-            ) -> pl.Tensor[[1, 64], pl.BF16]:
+            ):
                 ret0__out = pl.create_tensor([1, 64], dtype=pl.BF16, layout=pl.TensorLayout.ND)
-                out = self.main_incore_0(a, b, ret0__out)
-                return out
+                _out = self.main_incore_0(a, b, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3072,7 +3080,7 @@ class TestConvertTensorToTileOps:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[1, 64], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main_incore_0(self, x: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]) -> pl.Tensor[[1, 64], pl.FP32]:
                 buf: pl.Tensor[[1, 64], pl.FP32] = x
                 for i, (acc,) in pl.range(2, init_values=(buf,)):
                     off: pl.Scalar[pl.INDEX] = i * 32
@@ -3082,7 +3090,7 @@ class TestConvertTensorToTileOps:
                 return result
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 64], pl.FP32]) -> pl.Tensor[[1, 64], pl.FP32]:
+            def main(self, x: pl.InOut[pl.Tensor[[1, 64], pl.FP32]]) -> pl.Tensor[[1, 64], pl.FP32]:
                 y: pl.Tensor[[1, 64], pl.FP32] = self.main_incore_0(x)
                 return y
 
@@ -3144,10 +3152,11 @@ class TestConvertTensorToTileOps:
                 self,
                 qi_0: pl.Tensor[[16, 128], pl.BF16],
                 kj_t_0: pl.Tensor[[128, 128], pl.BF16],
+                destination: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
             ) -> pl.Tensor[[16, 128], pl.FP32]:
                 out_sij_0: pl.Tensor[[16, 128], pl.FP32] = pl.create_tensor([16, 128], dtype=pl.FP32)
                 out_sij_1: pl.Tensor[[16, 128], pl.FP32] = self.qk_matmul(qi_0, kj_t_0, out_sij_0)
-                return out_sij_1
+                return pl.assemble(destination, out_sij_1, [0, 0])
 
         After = passes.convert_tensor_to_tile_ops()(QKMatmulProgram)
         ir.assert_structural_equal(After, QKMatmulProgram)
@@ -3161,7 +3170,7 @@ class TestConvertTensorToTileOps:
             def main_incore_0(
                 self,
                 src: pl.Tensor[[1, 4, 8], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = pl.expand_clone(src, target)
                 return y
@@ -3170,7 +3179,7 @@ class TestConvertTensorToTileOps:
             def main(
                 self,
                 src: pl.Tensor[[1, 4, 8], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = self.main_incore_0(src, target)
                 return y
@@ -3211,7 +3220,7 @@ class TestConvertTensorToTileOps:
             def main_incore_0(
                 self,
                 src: pl.Tensor[[2, 1, 8], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = pl.expand_clone(src, target)
                 return y
@@ -3220,7 +3229,7 @@ class TestConvertTensorToTileOps:
             def main(
                 self,
                 src: pl.Tensor[[2, 1, 8], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = self.main_incore_0(src, target)
                 return y
@@ -3267,7 +3276,7 @@ class TestConvertTensorToTileOps:
             def main_incore_0(
                 self,
                 src: pl.Tensor[[2, 4, 1], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = pl.expand_clone(src, target)
                 return y
@@ -3276,7 +3285,7 @@ class TestConvertTensorToTileOps:
             def main(
                 self,
                 src: pl.Tensor[[2, 4, 1], pl.FP16],
-                target: pl.Tensor[[2, 4, 8], pl.FP16],
+                target: pl.Out[pl.Tensor[[2, 4, 8], pl.FP16]],
             ) -> pl.Tensor[[2, 4, 8], pl.FP16]:
                 y: pl.Tensor[[2, 4, 8], pl.FP16] = self.main_incore_0(src, target)
                 return y
@@ -3318,7 +3327,10 @@ class TestNestedControlFlow:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, n: pl.Scalar[pl.INT64], x: pl.Tensor[[64], pl.FP32]
+                self,
+                n: pl.Scalar[pl.INT64],
+                x: pl.Tensor[[64], pl.FP32],
+                out_0: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if n == 0:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
@@ -3326,12 +3338,13 @@ class TestNestedControlFlow:
                 else:
                     y: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
                     z = pl.yield_(y)
-                return z
+                stored_output = pl.assemble(out_0, z, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
-                z = self.main_incore_0(n, x)
-                return z
+            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]):
+                out_0 = pl.create_tensor([64], dtype=pl.FP32)
+                _z = self.main_incore_0(n, x, out_0)
 
         @pl.program
         class Expected:
@@ -3353,10 +3366,9 @@ class TestNestedControlFlow:
                 return out_0_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]):
                 out_0 = pl.create_tensor([64], dtype=pl.FP32)
-                z = self.main_incore_0(n, x, out_0)
-                return z
+                _z = self.main_incore_0(n, x, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3367,16 +3379,19 @@ class TestNestedControlFlow:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, acc: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, acc: pl.Tensor[[64], pl.FP32], out_0: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(acc, acc)
-                return y
+                stored_output = pl.assemble(out_0, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i, (acc,) in pl.range(3, init_values=(x,)):
-                    y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc)
-                    result = pl.yield_(y)
-                return result
+                    out_0 = pl.create_tensor([64], dtype=pl.FP32)
+                    y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, out_0)
+                    _result = pl.yield_(y)
 
         @pl.program
         class Expected:
@@ -3392,12 +3407,11 @@ class TestNestedControlFlow:
                 return out_0_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 for i, (acc,) in pl.range(3, init_values=(x,)):
                     out_0 = pl.create_tensor([64], dtype=pl.FP32)
                     y = self.main_incore_0(acc, out_0)
-                    result = pl.yield_(y)
-                return result
+                    _result = pl.yield_(y)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3409,7 +3423,10 @@ class TestNestedControlFlow:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, acc: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]
+                self,
+                acc: pl.Tensor[[64], pl.FP32],
+                n: pl.Scalar[pl.INT64],
+                out_0: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 if n == 0:
                     y: pl.Tensor[[64], pl.FP32] = pl.add(acc, acc)
@@ -3417,14 +3434,15 @@ class TestNestedControlFlow:
                 else:
                     y: pl.Tensor[[64], pl.FP32] = pl.mul(acc, acc)
                     z = pl.yield_(y)
-                return z
+                stored_output = pl.assemble(out_0, z, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]):
                 for i, (acc,) in pl.range(3, init_values=(x,)):
-                    z: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, n)
-                    result = pl.yield_(z)
-                return result
+                    out_0 = pl.create_tensor([64], dtype=pl.FP32)
+                    z: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, n, out_0)
+                    _result = pl.yield_(z)
 
         @pl.program
         class Expected:
@@ -3446,12 +3464,11 @@ class TestNestedControlFlow:
                 return out_0_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], n: pl.Scalar[pl.INT64]):
                 for i, (acc,) in pl.range(3, init_values=(x,)):
                     out_0 = pl.create_tensor([64], dtype=pl.FP32)
                     z = self.main_incore_0(acc, n, out_0)
-                    result = pl.yield_(z)
-                return result
+                    _result = pl.yield_(z)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3573,20 +3590,22 @@ class TestNestedControlFlow:
                 self,
                 acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
+                out_0: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (running_sum,) in pl.range(3, init_values=(acc,)):
                     new_sum: pl.Tensor[[64], pl.FP32] = pl.add(running_sum, x)
                     result = pl.yield_(new_sum)
-                return result
+                stored_output = pl.assemble(out_0, result, [0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
-                result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, x)
-                return result
+            ):
+                out_0 = pl.create_tensor([64], dtype=pl.FP32)
+                _result: pl.Tensor[[64], pl.FP32] = self.main_incore_0(acc, x, out_0)
 
         @pl.program
         class Expected:
@@ -3610,10 +3629,9 @@ class TestNestedControlFlow:
                 self,
                 acc: pl.Tensor[[64], pl.FP32],
                 x: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([64], dtype=pl.FP32)
-                result = self.main_incore_0(acc, x, out_0)
-                return result
+                _result = self.main_incore_0(acc, x, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3649,6 +3667,8 @@ class TestNestedControlFlow:
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     result: tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]] = self.main_incore_0(
@@ -3657,7 +3677,9 @@ class TestNestedControlFlow:
                     new_a: pl.Tensor[[64], pl.FP32] = result[0]
                     new_b: pl.Tensor[[64], pl.FP32] = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         @pl.program
         class Expected:
@@ -3690,6 +3712,8 @@ class TestNestedControlFlow:
                 a0: pl.Tensor[[64], pl.FP32],
                 b0: pl.Tensor[[64], pl.FP32],
                 n: pl.Scalar[pl.INT64],
+                output_slot0: pl.Out[pl.Tensor[[64], pl.FP32]],
+                output_slot1: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 for i, (a, b) in pl.range(3, init_values=(a0, b0)):
                     ret0__out = pl.create_tensor([64], dtype=pl.FP32)
@@ -3700,7 +3724,9 @@ class TestNestedControlFlow:
                     new_a: pl.Tensor[[64], pl.FP32] = result[0]
                     new_b: pl.Tensor[[64], pl.FP32] = result[1]
                     out_a, out_b = pl.yield_(new_a, new_b)
-                return out_a, out_b
+                stored_slot0 = pl.assemble(output_slot0, out_a, [0])
+                stored_slot1 = pl.assemble(output_slot1, out_b, [0])
+                return stored_slot0, stored_slot1
 
         AfterConvert = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(AfterConvert, Expected)
@@ -3868,18 +3894,20 @@ class TestGmLocalTensorConversion:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, config: pl.Tensor[[4], pl.FP32], x: pl.Tensor[[64], pl.FP32]
+                self,
+                config: pl.Tensor[[4], pl.FP32],
+                x: pl.Tensor[[64], pl.FP32],
+                out_0: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 scale: pl.Scalar[pl.FP32] = pl.tensor.read(config, [0])
                 y: pl.Tensor[[64], pl.FP32] = pl.mul(x, scale)
-                return y
+                stored_output = pl.assemble(out_0, y, [0])
+                return stored_output
 
             @pl.function
-            def main(
-                self, config: pl.Tensor[[4], pl.FP32], x: pl.Tensor[[64], pl.FP32]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(config, x)
-                return y
+            def main(self, config: pl.Tensor[[4], pl.FP32], x: pl.Tensor[[64], pl.FP32]):
+                out_0 = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(config, x, out_0)
 
         @pl.program
         class Expected:
@@ -3897,12 +3925,9 @@ class TestGmLocalTensorConversion:
                 return out_0_store
 
             @pl.function
-            def main(
-                self, config: pl.Tensor[[4], pl.FP32], x: pl.Tensor[[64], pl.FP32]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, config: pl.Tensor[[4], pl.FP32], x: pl.Tensor[[64], pl.FP32]):
                 out_0 = pl.create_tensor([64], dtype=pl.FP32)
-                y = self.main_incore_0(config, x, out_0)
-                return y
+                _y = self.main_incore_0(config, x, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3914,7 +3939,7 @@ class TestGmLocalTensorConversion:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, x: pl.Tensor[[64], pl.FP32], out: pl.Tensor[[4], pl.FP32]
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[4], pl.FP32]]
             ) -> pl.Tensor[[4], pl.FP32]:
                 t: pl.Tensor[[64], pl.FP32] = pl.create_tensor([64], dtype=pl.FP32)
                 v: pl.Scalar[pl.FP32] = pl.tensor.read(t, [0])
@@ -3923,7 +3948,7 @@ class TestGmLocalTensorConversion:
 
             @pl.function
             def main(
-                self, x: pl.Tensor[[64], pl.FP32], out: pl.Tensor[[4], pl.FP32]
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[4], pl.FP32]]
             ) -> pl.Tensor[[4], pl.FP32]:
                 r: pl.Tensor[[4], pl.FP32] = self.main_incore_0(x, out)
                 return r
@@ -3962,7 +3987,7 @@ class TestGmLocalTensorConversion:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                dst: pl.Tensor[[4], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4], pl.FP32]],
                 val: pl.Scalar[pl.FP32],
             ) -> pl.Tensor[[4], pl.FP32]:
                 pl.tensor.write(dst, [0], val)
@@ -3971,7 +3996,7 @@ class TestGmLocalTensorConversion:
             @pl.function
             def main(
                 self,
-                dst: pl.Tensor[[4], pl.FP32],
+                dst: pl.Out[pl.Tensor[[4], pl.FP32]],
                 val: pl.Scalar[pl.FP32],
             ) -> pl.Tensor[[4], pl.FP32]:
                 result: pl.Tensor[[4], pl.FP32] = self.main_incore_0(dst, val)
@@ -4010,11 +4035,11 @@ class TestGmLocalTensorConversion:
                 self,
                 x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
                 out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
-            ) -> pl.Tensor[[16, 1], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
                 r = pl.row_max(x)
                 out[0:16, 0:1] = r
                 pl.tensor.write(x, [0, 0], pl.const(1.0, pl.FP32))
-                return out
+                return x, out
 
         @pl.program
         class Expected:
@@ -4023,13 +4048,13 @@ class TestGmLocalTensorConversion:
                 self,
                 x: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
                 out: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
-            ) -> pl.Tensor[[16, 1], pl.FP32]:
+            ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 1], pl.FP32]]:
                 xt = pl.load(x, [0, 0], [16, 32])
                 tmp = pl.tile.create([16, 128], dtype=pl.FP32, target_memory=pl.Mem.Vec)
                 r = pl.tile.row_max(xt, tmp)
                 stored = pl.store(r, [0, 0], out)
                 pl.tensor.write(x, [0, 0], pl.const(1.0, pl.FP32))
-                return stored
+                return x, stored
 
         _assert_convert_equal(Before, Expected)
 
@@ -4508,7 +4533,7 @@ class TestGmLocalTensorConversion:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                dst: pl.Tensor[[64], pl.INT32],
+                dst: pl.Out[pl.Tensor[[64], pl.INT32]],
                 val: pl.Scalar[pl.INT32],
             ) -> pl.Tensor[[64], pl.INT32]:
                 fill = pl.full([32], dtype=pl.INT32, value=-1)
@@ -4559,7 +4584,7 @@ class TestGmLocalTensorConversion:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                dst: pl.Tensor[[32], pl.INT32],
+                dst: pl.InOut[pl.Tensor[[32], pl.INT32]],
             ) -> pl.Tensor[[32], pl.INT32]:
                 fill = pl.full([32], dtype=pl.INT32, value=-1)
                 dst[0:32] = fill
@@ -4663,11 +4688,12 @@ class Before:
                 dst: pl.Tensor[[32], pl.INT32],
                 other: pl.Tensor[[32], pl.INT32],
                 value: pl.Scalar[pl.INT32],
+                destination: pl.Out[pl.Tensor[[32], pl.INT32]],
             ) -> pl.Tensor[[32], pl.INT32]:
                 for i in pl.range(32):
                     pl.tensor.write(dst, [i], pl.const(0, pl.INT32))
                 pl.tensor.write(other, [0], value)
-                return dst
+                return pl.assemble(destination, dst, [0])
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         kernel = _require_function(after, "main_incore_0")
@@ -4681,7 +4707,7 @@ class Before:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, dst: pl.Tensor[[16, 1], pl.FP32], valid: pl.Scalar[pl.INT32]
+                self, dst: pl.Out[pl.Tensor[[16, 1], pl.FP32]], valid: pl.Scalar[pl.INT32]
             ) -> pl.Tensor[[16, 1], pl.FP32]:
                 if valid > 0:
                     fill = pl.full([16, 1], dtype=pl.FP32, value=1.0)
@@ -4701,7 +4727,7 @@ class Before:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, dst: pl.Tensor[[17, 1], pl.FP32], valid: pl.Scalar[pl.INT32]
+                self, dst: pl.Out[pl.Tensor[[17, 1], pl.FP32]], valid: pl.Scalar[pl.INT32]
             ) -> pl.Tensor[[17, 1], pl.FP32]:
                 if valid > 0:
                     fill = pl.full([16, 1], dtype=pl.FP32, value=1.0)
@@ -4741,7 +4767,7 @@ class Before:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def view_alias(
-                self, dst: pl.Tensor[[32], pl.INT32], val: pl.Scalar[pl.INT32]
+                self, dst: pl.InOut[pl.Tensor[[32], pl.INT32]], val: pl.Scalar[pl.INT32]
             ) -> pl.Tensor[[32], pl.INT32]:
                 viewed = pl.tensor.view(dst, [32])
                 src = pl.tile.load(dst, [0], [32])
@@ -4792,7 +4818,7 @@ class Before:
                 self,
                 a: pl.Tensor[[4], pl.FP32],
                 b: pl.Tensor[[4], pl.FP32],
-                out: pl.Tensor[[4], pl.FP32],
+                out: pl.Out[pl.Tensor[[4], pl.FP32]],
             ) -> pl.Tensor[[4], pl.FP32]:
                 t: pl.Tensor[[4], pl.FP32] = pl.add(a, b)
                 val: pl.Scalar[pl.FP32] = pl.tensor.read(a, [0])
@@ -4806,7 +4832,7 @@ class Before:
                 self,
                 a: pl.Tensor[[4], pl.FP32],
                 b: pl.Tensor[[4], pl.FP32],
-                out: pl.Tensor[[4], pl.FP32],
+                out: pl.Out[pl.Tensor[[4], pl.FP32]],
             ) -> pl.Tensor[[4], pl.FP32]:
                 r: pl.Tensor[[4], pl.FP32] = self.main_incore_0(a, b, out)
                 return r
@@ -4959,11 +4985,15 @@ class TestSliceMatmulConversion:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, a: pl.Tensor[[16, 64], pl.BF16], b: pl.Tensor[[2, 64, 32], pl.BF16]
+                self,
+                a: pl.Tensor[[16, 64], pl.BF16],
+                b: pl.Tensor[[2, 64, 32], pl.BF16],
+                ret0__out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
             ) -> pl.Tensor[[16, 32], pl.FP32]:
                 b_slice = pl.tensor.slice(b, [1, 64, 32], [1, 0, 0], valid_shape=[1, 64, 16], drop_dims=[0])
                 result = pl.tensor.matmul(a, b_slice)
-                return result
+                stored_output = pl.assemble(ret0__out, result, [0, 0])
+                return stored_output
 
         @pl.program
         class Expected:
@@ -5044,9 +5074,9 @@ class TestSliceMatmulConversion:
                 self,
                 a: pl.Tensor[[16, 128], pl.BF16],
                 b: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.BF16]:
+            ):
                 out_0: pl.Tensor[[16, 128], pl.BF16] = pl.create_tensor([16, 128], dtype=pl.BF16)
-                return self.main_incore_0(a, b, out_0)
+                _result = self.main_incore_0(a, b, out_0)
 
         @pl.program
         class Expected:
@@ -5070,9 +5100,9 @@ class TestSliceMatmulConversion:
                 self,
                 a: pl.Tensor[[16, 128], pl.BF16],
                 b: pl.Tensor[[128, 128], pl.BF16],
-            ) -> pl.Tensor[[16, 128], pl.BF16]:
+            ):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.BF16)
-                return self.main_incore_0(a, b, out_0)
+                _result = self.main_incore_0(a, b, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -5162,9 +5192,9 @@ class TestSliceMatmulConversion:
                 self,
                 a: pl.Tensor[[16, 128], pl.BF16],
                 b: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.BF16]:
+            ):
                 out_0: pl.Tensor[[16, 64], pl.BF16] = pl.create_tensor([16, 64], dtype=pl.BF16)
-                return self.main_incore_0(a, b, out_0)
+                _result = self.main_incore_0(a, b, out_0)
 
         @pl.program
         class Expected:
@@ -5188,9 +5218,9 @@ class TestSliceMatmulConversion:
                 self,
                 a: pl.Tensor[[16, 128], pl.BF16],
                 b: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.BF16]:
+            ):
                 out_0 = pl.create_tensor([16, 64], dtype=pl.BF16)
-                return self.main_incore_0(a, b, out_0)
+                _result = self.main_incore_0(a, b, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
@@ -5233,9 +5263,8 @@ class TestBridgedLoadSpaceDerivation:
                 self,
                 a: pl.Tensor[[16, 128], pl.BF16],
                 b: pl.Tensor[[128, 64], pl.BF16],
-            ) -> pl.Tensor[[16, 64], pl.FP32]:
-                out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a, b)
-                return out
+            ):
+                _out: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a, b)
 
         after_src = passes.convert_tensor_to_tile_ops()(Before).as_python()
 
@@ -5273,9 +5302,8 @@ class TestBridgedLoadSpaceDerivation:
                 inp: pl.Tensor[[16, 8], pl.FP32],
                 idx: pl.Tensor[[4, 8], pl.INT32],
                 src: pl.Tensor[[4, 8], pl.FP32],
-            ) -> pl.Tensor[[16, 8], pl.FP32]:
-                out: pl.Tensor[[16, 8], pl.FP32] = self.main_incore_0(inp, idx, src)
-                return out
+            ):
+                _out: pl.Tensor[[16, 8], pl.FP32] = self.main_incore_0(inp, idx, src)
 
         after_src = passes.convert_tensor_to_tile_ops()(Before).as_python()
 
@@ -5339,19 +5367,21 @@ class TestScatterUpdateConversion:
                 self,
                 index: pl.Tensor[[2, 4], pl.INT32],
                 src: pl.Tensor[[8, 64], pl.FP16],
+                out: pl.Out[pl.Tensor[[16, 64], pl.FP16]],
             ) -> pl.Tensor[[16, 64], pl.FP16]:
                 buf: pl.Tensor[[16, 64], pl.FP16] = pl.create_tensor([16, 64], dtype=pl.FP16)
                 result: pl.Tensor[[16, 64], pl.FP16] = pl.scatter_update(buf, -2, index, src)
-                return result
+                stored_output = pl.assemble(out, result, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 index: pl.Tensor[[2, 4], pl.INT32],
                 src: pl.Tensor[[8, 64], pl.FP16],
-            ) -> pl.Tensor[[16, 64], pl.FP16]:
-                result: pl.Tensor[[16, 64], pl.FP16] = self.main_incore_0(index, src)
-                return result
+            ):
+                main_incore_0_out = pl.create_tensor([16, 64], dtype=pl.FP16)
+                _result: pl.Tensor[[16, 64], pl.FP16] = self.main_incore_0(index, src, main_incore_0_out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         text = ir.python_print(After)
@@ -5430,15 +5460,18 @@ class TestTensorFullConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 t: pl.Tensor[[64], pl.FP32] = pl.full([64], dtype=pl.FP32, value=0.0)
                 y: pl.Tensor[[64], pl.FP32] = pl.add(t, x)
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -5455,10 +5488,9 @@ class TestTensorFullConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5471,15 +5503,18 @@ class TestTensorCiConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[1, 32], pl.INT32]) -> pl.Tensor[[1, 32], pl.INT32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[1, 32], pl.INT32], ret0__out: pl.Out[pl.Tensor[[1, 32], pl.INT32]]
+            ) -> pl.Tensor[[1, 32], pl.INT32]:
                 idx: pl.Tensor[[1, 32], pl.INT32] = pl.tensor.ci(0, [1, 32], dtype=pl.INT32, descending=True)
                 y: pl.Tensor[[1, 32], pl.INT32] = pl.add(idx, x)
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.INT32]) -> pl.Tensor[[1, 32], pl.INT32]:
-                y: pl.Tensor[[1, 32], pl.INT32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[1, 32], pl.INT32]):
+                ret0__out = pl.create_tensor([1, 32], dtype=pl.INT32)
+                _y: pl.Tensor[[1, 32], pl.INT32] = self.main_incore_0(x, ret0__out)
 
         # tensor.ci -> tile.ci, preserving dtype and the descending=True kwarg.
         @pl.program
@@ -5497,10 +5532,9 @@ class TestTensorCiConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 32], pl.INT32]) -> pl.Tensor[[1, 32], pl.INT32]:
+            def main(self, x: pl.Tensor[[1, 32], pl.INT32]):
                 ret0__out = pl.create_tensor([1, 32], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5515,17 +5549,20 @@ class TestTensorRandomConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[4, 256], pl.INT32]) -> pl.Tensor[[4, 256], pl.INT32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[4, 256], pl.INT32], ret0__out: pl.Out[pl.Tensor[[4, 256], pl.INT32]]
+            ) -> pl.Tensor[[4, 256], pl.INT32]:
                 r: pl.Tensor[[4, 256], pl.INT32] = pl.tensor.random(
                     1, 2, 3, 4, 5, 6, [4, 256], dtype=pl.INT32, rounds=7
                 )
                 y: pl.Tensor[[4, 256], pl.INT32] = pl.add(r, x)
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 256], pl.INT32]) -> pl.Tensor[[4, 256], pl.INT32]:
-                y: pl.Tensor[[4, 256], pl.INT32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[4, 256], pl.INT32]):
+                ret0__out = pl.create_tensor([4, 256], dtype=pl.INT32)
+                _y: pl.Tensor[[4, 256], pl.INT32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -5542,10 +5579,9 @@ class TestTensorRandomConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 256], pl.INT32]) -> pl.Tensor[[4, 256], pl.INT32]:
+            def main(self, x: pl.Tensor[[4, 256], pl.INT32]):
                 ret0__out = pl.create_tensor([4, 256], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5569,9 +5605,11 @@ class TestAssembleParentStride:
                 a: pl.Tensor[[128, 128], pl.FP32],
                 mb: pl.Scalar[pl.INDEX],
                 nb: pl.Scalar[pl.INDEX],
+                ret0__out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
             ) -> pl.Tensor[[32, 32], pl.FP32]:
                 tile: pl.Tensor[[32, 32], pl.FP32] = pl.slice(a, [32, 32], [mb, nb])
-                return tile
+                stored_output = pl.assemble(ret0__out, tile, [0, 0])
+                return stored_output
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
@@ -5581,7 +5619,8 @@ class TestAssembleParentStride:
             ) -> pl.Tensor[[128, 128], pl.FP32]:
                 for mb, (c_iter,) in pl.range(0, 128, 32, init_values=(c,)):
                     for nb, (c_iter2,) in pl.range(0, 128, 32, init_values=(c_iter,)):
-                        result: pl.Tensor[[32, 32], pl.FP32] = self.main_incore_0(a, mb, nb)
+                        ret0__out = pl.create_tensor([32, 32], dtype=pl.FP32)
+                        result: pl.Tensor[[32, 32], pl.FP32] = self.main_incore_0(a, mb, nb, ret0__out)
                         c_next: pl.Tensor[[128, 128], pl.FP32] = pl.assemble(c_iter2, result, [mb, nb])
                         c_rv = pl.yield_(c_next)
                     c_rv2 = pl.yield_(c_rv)
@@ -5665,9 +5704,11 @@ class TestConvertSortOps:
                 s1: pl.Tensor[[1, 128], pl.FP32],
                 s2: pl.Tensor[[1, 128], pl.FP32],
                 s3: pl.Tensor[[1, 128], pl.FP32],
+                out_0: pl.Out[pl.Tensor[[1, 512], pl.FP32]],
             ) -> pl.Tensor[[1, 512], pl.FP32]:
                 out: pl.Tensor[[1, 512], pl.FP32] = pl.tensor.mrgsort(s0, s1, s2, s3)
-                return out
+                stored_output = pl.assemble(out_0, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
@@ -5676,9 +5717,9 @@ class TestConvertSortOps:
                 s1: pl.Tensor[[1, 128], pl.FP32],
                 s2: pl.Tensor[[1, 128], pl.FP32],
                 s3: pl.Tensor[[1, 128], pl.FP32],
-            ) -> pl.Tensor[[1, 512], pl.FP32]:
-                out: pl.Tensor[[1, 512], pl.FP32] = self.main_incore_0(s0, s1, s2, s3)
-                return out
+            ):
+                out_0 = pl.create_tensor([1, 512], dtype=pl.FP32)
+                _out: pl.Tensor[[1, 512], pl.FP32] = self.main_incore_0(s0, s1, s2, s3, out_0)
 
         @pl.program
         class Expected:
@@ -5707,10 +5748,9 @@ class TestConvertSortOps:
                 s1: pl.Tensor[[1, 128], pl.FP32],
                 s2: pl.Tensor[[1, 128], pl.FP32],
                 s3: pl.Tensor[[1, 128], pl.FP32],
-            ) -> pl.Tensor[[1, 512], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([1, 512], dtype=pl.FP32)
-                out = self.main_incore_0(s0, s1, s2, s3, out_0)
-                return out
+                _out = self.main_incore_0(s0, s1, s2, s3, out_0)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -5935,18 +5975,20 @@ class TestConvertGatherOp:
                 self,
                 inp: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
+                ret0__out: pl.Out[pl.Tensor[[4, 3], pl.FP32]],
             ) -> pl.Tensor[[4, 3], pl.FP32]:
                 out: pl.Tensor[[4, 3], pl.FP32] = pl.tensor.gather(inp, dim=-1, index=idx)
-                return out
+                stored_output = pl.assemble(ret0__out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 inp: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
-            ) -> pl.Tensor[[4, 3], pl.FP32]:
-                out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(inp, idx)
-                return out
+            ):
+                ret0__out = pl.create_tensor([4, 3], dtype=pl.FP32)
+                _out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(inp, idx, ret0__out)
 
         # Odd K (=3) uses row_expand_add fallback; one full-tile gather, no per-row loop.
         @pl.program
@@ -5975,10 +6017,9 @@ class TestConvertGatherOp:
                 self,
                 inp: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
-            ) -> pl.Tensor[[4, 3], pl.FP32]:
+            ):
                 ret0__out = pl.tensor.create([4, 3], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                out = self.main_incore_0(inp, idx, ret0__out)
-                return out
+                _out = self.main_incore_0(inp, idx, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6008,9 +6049,8 @@ class TestConvertGatherOp:
                 self,
                 inp: pl.Tensor[[4, 16], pl.FP16],
                 idx: pl.Tensor[[4, 8], pl.INT16],
-            ) -> pl.Tensor[[4, 8], pl.FP16]:
-                out: pl.Tensor[[4, 8], pl.FP16] = self.main_incore_0(inp, idx)
-                return out
+            ):
+                _out: pl.Tensor[[4, 8], pl.FP16] = self.main_incore_0(inp, idx)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         casts = _find_calls_to(_require_function(After, "main_incore_0"), "tile.cast")
@@ -6028,18 +6068,20 @@ class TestConvertGatherOp:
                 self,
                 inp: pl.Tensor[[4, 32], pl.FP32],
                 idx: pl.Tensor[[4, 64], pl.INT32],
+                ret0__out: pl.Out[pl.Tensor[[4, 64], pl.FP32]],
             ) -> pl.Tensor[[4, 64], pl.FP32]:
                 out: pl.Tensor[[4, 64], pl.FP32] = pl.tensor.gather(inp, dim=-1, index=idx)
-                return out
+                stored_output = pl.assemble(ret0__out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 inp: pl.Tensor[[4, 32], pl.FP32],
                 idx: pl.Tensor[[4, 64], pl.INT32],
-            ) -> pl.Tensor[[4, 64], pl.FP32]:
-                out: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(inp, idx)
-                return out
+            ):
+                ret0__out = pl.create_tensor([4, 64], dtype=pl.FP32)
+                _out: pl.Tensor[[4, 64], pl.FP32] = self.main_incore_0(inp, idx, ret0__out)
 
         # Aligned K (=64): linear arange → divs → muls(src_cols=32) → add.
         @pl.program
@@ -6069,10 +6111,9 @@ class TestConvertGatherOp:
                 self,
                 inp: pl.Tensor[[4, 32], pl.FP32],
                 idx: pl.Tensor[[4, 64], pl.INT32],
-            ) -> pl.Tensor[[4, 64], pl.FP32]:
+            ):
                 ret0__out = pl.tensor.create([4, 64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                out = self.main_incore_0(inp, idx, ret0__out)
-                return out
+                _out = self.main_incore_0(inp, idx, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6099,9 +6140,8 @@ class TestConvertGatherOp:
                     self,
                     inp: pl.Tensor[[4, 16], pl.FP32],
                     idx: pl.Tensor[[4, 3], pl.INT32],
-                ) -> pl.Tensor[[4, 3], pl.FP32]:
-                    out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(inp, idx)
-                    return out
+                ):
+                    _out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(inp, idx)
 
             @pl.program
             class Expected:
@@ -6133,10 +6173,9 @@ class TestConvertGatherOp:
                     self,
                     inp: pl.Tensor[[4, 16], pl.FP32],
                     idx: pl.Tensor[[4, 3], pl.INT32],
-                ) -> pl.Tensor[[4, 3], pl.FP32]:
+                ):
                     ret0__out = pl.tensor.create([4, 3], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                    out = self.main_incore_0(inp, idx, ret0__out)
-                    return out
+                    _out = self.main_incore_0(inp, idx, ret0__out)
 
             After = passes.convert_tensor_to_tile_ops()(Before)
             ir.assert_structural_equal(After, Expected)
@@ -6160,20 +6199,22 @@ class TestConvertGatherOp:
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
+                ret0__out: pl.Out[pl.Tensor[[4, 3], pl.FP32]],
             ) -> pl.Tensor[[4, 3], pl.FP32]:
                 tmp: pl.Tensor[[4, 16], pl.FP32] = pl.create_tensor([4, 16], dtype=pl.FP32)
                 tmp_1: pl.Tensor[[4, 16], pl.FP32] = pl.assemble(tmp, src, [0, 0])
                 out: pl.Tensor[[4, 3], pl.FP32] = pl.tensor.gather(tmp_1, dim=-1, index=idx)
-                return out
+                stored_output = pl.assemble(ret0__out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
-            ) -> pl.Tensor[[4, 3], pl.FP32]:
-                out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(src, idx)
-                return out
+            ):
+                ret0__out = pl.create_tensor([4, 3], dtype=pl.FP32)
+                _out: pl.Tensor[[4, 3], pl.FP32] = self.main_incore_0(src, idx, ret0__out)
 
         @pl.program
         class Expected:
@@ -6206,10 +6247,9 @@ class TestConvertGatherOp:
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 3], pl.INT32],
-            ) -> pl.Tensor[[4, 3], pl.FP32]:
+            ):
                 ret0__out = pl.tensor.create([4, 3], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                out = self.main_incore_0(src, idx, ret0__out)
-                return out
+                _out = self.main_incore_0(src, idx, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6235,21 +6275,23 @@ class TestConvertGatherOp:
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 8], pl.INT32],
+                ret0__out: pl.Out[pl.Tensor[[4, 8], pl.FP32]],
             ) -> pl.Tensor[[4, 8], pl.FP32]:
                 full: pl.Tensor[[4, 16], pl.FP32] = pl.create_tensor([4, 16], dtype=pl.FP32)
                 full_1: pl.Tensor[[4, 16], pl.FP32] = pl.assemble(full, src, [0, 0])
                 rope = full_1[:, 8:16]
                 out: pl.Tensor[[4, 8], pl.FP32] = pl.tensor.gather(rope, dim=-1, index=idx)
-                return out
+                stored_output = pl.assemble(ret0__out, out, [0, 0])
+                return stored_output
 
             @pl.function
             def main(
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
-                out: pl.Tensor[[4, 8], pl.FP32] = self.main_incore_0(src, idx)
-                return out
+            ):
+                ret0__out = pl.create_tensor([4, 8], dtype=pl.FP32)
+                _out: pl.Tensor[[4, 8], pl.FP32] = self.main_incore_0(src, idx, ret0__out)
 
         @pl.program
         class Expected:
@@ -6284,10 +6326,9 @@ class TestConvertGatherOp:
                 self,
                 src: pl.Tensor[[4, 16], pl.FP32],
                 idx: pl.Tensor[[4, 8], pl.INT32],
-            ) -> pl.Tensor[[4, 8], pl.FP32]:
+            ):
                 ret0__out = pl.tensor.create([4, 8], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                out = self.main_incore_0(src, idx, ret0__out)
-                return out
+                _out = self.main_incore_0(src, idx, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6393,9 +6434,8 @@ class TestConvertScatterOp:
                 inp: pl.Tensor[[16, 8], pl.FP32],
                 idx: pl.Tensor[[4, 8], pl.INT32],
                 src: pl.Tensor[[4, 8], pl.FP32],
-            ) -> pl.Tensor[[16, 8], pl.FP32]:
-                out: pl.Tensor[[16, 8], pl.FP32] = self.main_incore_0(inp, idx, src)
-                return out
+            ):
+                _out: pl.Tensor[[16, 8], pl.FP32] = self.main_incore_0(inp, idx, src)
 
         # Runs under the autouse roundtrip instrument. The preserve blend emits
         # tile.cmps whose packed-mask result has valid_shape [N, 1] on a wider
@@ -6444,9 +6484,8 @@ class TestConvertScatterOp:
                 self,
                 inp: pl.Tensor[[4, 8], pl.FP32],
                 dst: pl.Tensor[[4, 16], pl.FP32],
-            ) -> pl.Tensor[[4, 16], pl.FP32]:
-                out: pl.Tensor[[4, 16], pl.FP32] = self.main_incore_0(inp, dst)
-                return out
+            ):
+                _out: pl.Tensor[[4, 16], pl.FP32] = self.main_incore_0(inp, dst)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         after_src = After.as_python()
@@ -6485,9 +6524,8 @@ class TestWrapperForwardPropagation:
                 return y
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.wrapper(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = self.wrapper(x)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
 
@@ -6540,9 +6578,8 @@ class TestWrapperForwardPropagation:
                 return y
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.wrapper(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                _y: pl.Tensor[[64], pl.FP32] = self.wrapper(x)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
 
@@ -6690,15 +6727,18 @@ class TestSubmitCallSiteUpdate:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def kernel(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.kernel, x)
-                return a
+                    ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                    _a, a_tid = pl.submit(self.kernel, x, ret0__out)
 
         @pl.program
         class Expected:
@@ -6714,11 +6754,10 @@ class TestSubmitCallSiteUpdate:
                 return ret0__store
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                    a, a_tid = pl.submit(self.kernel, x, ret0__out)
-                return a
+                    _a, a_tid = pl.submit(self.kernel, x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6737,8 +6776,8 @@ class TestSubmitCallSiteUpdate:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
                 out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
@@ -6753,13 +6792,13 @@ class TestSubmitCallSiteUpdate:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
                 with pl.manual_scope():
                     staged, prep_tid = pl.submit(self.prepare, src)
-                    out, _tid = pl.submit(self.kernel, dst, staged, peer, deps=[prep_tid])
+                    out, _tid = pl.submit(self.kernel, staged, dst, peer, deps=[prep_tid])
                 return out
 
         @pl.program
@@ -6767,8 +6806,8 @@ class TestSubmitCallSiteUpdate:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ) -> pld.DistributedTensor[[16, 64], pl.FP16]:
                 out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
@@ -6783,13 +6822,13 @@ class TestSubmitCallSiteUpdate:
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self,
-                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
                 peer: pl.Scalar[pl.INT32],
             ):
                 with pl.manual_scope():
                     staged, prep_tid = pl.submit(self.prepare, src)
-                    out, _tid = pl.submit(self.kernel, dst, staged, peer, deps=[prep_tid])
+                    out, _tid = pl.submit(self.kernel, staged, dst, peer, deps=[prep_tid])
                 return out
 
         After = passes.convert_tensor_to_tile_ops()(Before)
@@ -6797,7 +6836,7 @@ class TestSubmitCallSiteUpdate:
         kernel = After.get_function("kernel")
         main = After.get_function("main")
         assert kernel is not None and main is not None
-        assert kernel.param_directions[0] == ir.ParamDirection.InOut
+        assert kernel.param_directions[1] == ir.ParamDirection.InOut
         assert _find_first_call_to(kernel, ir.get_op("tile.create").name) is None
         assert _find_first_call_to(kernel, ir.get_op("pld.tensor.put_async").name) is not None
 
@@ -6834,16 +6873,19 @@ class TestSpmdBlockIdentityConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 idx: pl.Scalar[pl.INDEX] = pl.tensor.get_block_idx()
                 # ``idx`` is INDEX; cast before use as a tensor scalar operand.
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(idx, pl.INT32))
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -6860,10 +6902,9 @@ class TestSpmdBlockIdentityConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6872,16 +6913,19 @@ class TestSpmdBlockIdentityConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 idx: pl.Scalar[pl.INDEX] = pl.tensor.get_subblock_idx()
                 # ``idx`` is INDEX; cast before use as a tensor scalar operand.
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(idx, pl.INT32))
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -6898,10 +6942,9 @@ class TestSpmdBlockIdentityConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6910,16 +6953,19 @@ class TestSpmdBlockIdentityConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 n: pl.Scalar[pl.INDEX] = pl.tensor.get_block_num()
                 # ``n`` is INDEX; cast before use as a tensor scalar operand.
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(n, pl.INT32))
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -6936,10 +6982,9 @@ class TestSpmdBlockIdentityConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -6951,18 +6996,21 @@ class TestSpmdBlockIdentityConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_incore_0(
+                self, x: pl.Tensor[[64], pl.FP32], ret0__out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 i: pl.Scalar[pl.INDEX] = pl.get_block_idx()
                 s: pl.Scalar[pl.INDEX] = pl.get_subblock_idx()
                 n: pl.Scalar[pl.INDEX] = pl.get_block_num()
                 # ``i + s + n`` is an INDEX scalar; cast before use as an operand.
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, pl.cast(i + s + n, pl.INT32))
-                return y
+                stored_output = pl.assemble(ret0__out, y, [0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x)
-                return y
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
+                ret0__out = pl.create_tensor([64], dtype=pl.FP32)
+                _y: pl.Tensor[[64], pl.FP32] = self.main_incore_0(x, ret0__out)
 
         @pl.program
         class Expected:
@@ -6981,10 +7029,9 @@ class TestSpmdBlockIdentityConversion:
                 return ret0__store
 
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 ret0__out = pl.create_tensor([64], dtype=pl.FP32, layout=pl.TensorLayout.ND)
-                y = self.main_incore_0(x, ret0__out)
-                return y
+                _y = self.main_incore_0(x, ret0__out)
 
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -7817,14 +7864,17 @@ class TestConvertCrossCoreSplitOps:
         class Source:
             @pl.function
             def main(
-                self, a: pl.Tensor[[128, 128], pl.FP32], b: pl.Tensor[[128, 128], pl.FP32]
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                b: pl.Tensor[[128, 128], pl.FP32],
+                destination: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
             ) -> pl.Tensor[[64, 128], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     # Cube op OUTSIDE the region: a matmul cannot be vector-split.
                     qk = pl.matmul(a, b)
                     for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                         res = pl.aiv_shard(qk)
-                return res
+                return pl.assemble(destination, res, [0, 0])
 
         @pl.program
         class Expected:
@@ -7861,14 +7911,17 @@ class TestConvertCrossCoreSplitOps:
         class Source:
             @pl.function
             def main(
-                self, a: pl.Tensor[[128, 128], pl.FP32], b: pl.Tensor[[128, 128], pl.FP32]
+                self,
+                a: pl.Tensor[[128, 128], pl.FP32],
+                b: pl.Tensor[[128, 128], pl.FP32],
+                destination: pl.Out[pl.Tensor[[128, 64], pl.FP32]],
             ) -> pl.Tensor[[128, 64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     # Cube op OUTSIDE the region: a matmul cannot be vector-split.
                     qk = pl.matmul(a, b)
                     for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                         res = pl.aiv_shard(qk)
-                return res
+                return pl.assemble(destination, res, [0, 0])
 
         @pl.program
         class Expected:
@@ -7906,12 +7959,14 @@ class TestConvertCrossCoreSplitOps:
         @pl.program
         class Source:
             @pl.function
-            def main(self, x: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[256, 128], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[128, 128], pl.FP32], destination: pl.Out[pl.Tensor[[256, 128], pl.FP32]]
+            ) -> pl.Tensor[[256, 128], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                         h = pl.exp(x)
                         res = pl.aic_gather(h)
-                return res
+                return pl.assemble(destination, res, [0, 0])
 
         @pl.program
         class Expected:
@@ -7940,12 +7995,14 @@ class TestConvertCrossCoreSplitOps:
         @pl.program
         class Source:
             @pl.function
-            def main(self, x: pl.Tensor[[128, 128], pl.FP32]) -> pl.Tensor[[128, 256], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[128, 128], pl.FP32], destination: pl.Out[pl.Tensor[[128, 256], pl.FP32]]
+            ) -> pl.Tensor[[128, 256], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     for aiv_id in pl.split_aiv(2, mode=pl.SplitMode.LEFT_RIGHT):
                         h = pl.exp(x)
                         res = pl.aic_gather(h)
-                return res
+                return pl.assemble(destination, res, [0, 0])
 
         @pl.program
         class Expected:
@@ -8610,11 +8667,12 @@ class ViewDirections:
                 src: pl.Tensor[[16, 16], pl.FP32],
                 idx: pl.Tensor[[16, 16], pl.INT32],
                 out: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 s = pl.load(src, [0, 0], [16, 16])
                 i = pl.load(idx, [0, 0], [16, 16])
                 out = pl.mscatter(s, i, out)
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         directions = self._directions(Prog)
         assert directions["out"] == ir.ParamDirection.Out
@@ -8630,7 +8688,7 @@ class ViewDirections:
         class WithStore:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, src: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]
+                self, src: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 s = pl.load(src, [0, 0], [16, 16])
                 out = pl.store(s, [0, 0], out)
@@ -8664,11 +8722,12 @@ class ViewDirections:
                 self,
                 idx: pl.Tensor[[16, 16], pl.INT32],
                 out: pl.Tensor[[16, 16], pl.FP32],
+                destination: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
             ) -> pl.Tensor[[16, 16], pl.FP32]:
                 s = pl.load(out, [0, 0], [16, 16])
                 i = pl.load(idx, [0, 0], [16, 16])
                 out = pl.mscatter(s, i, out)
-                return out
+                return pl.assemble(destination, out, [0, 0])
 
         assert self._directions(Prog)["out"] == ir.ParamDirection.InOut
 
@@ -8680,12 +8739,9 @@ class ViewDirections:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self, src: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+            def kernel(self, src: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
                 s = pl.load(src, [0, 0], [16, 16])
-                out = pl.store(s, [0, 0], out, atomic=pl.AtomicType.Add)
-                return out
+                pl.store(s, [0, 0], out, atomic=pl.AtomicType.Add)
 
         assert self._directions(Prog)["out"] == ir.ParamDirection.InOut
 
@@ -8720,13 +8776,10 @@ class TestCalleeDirectionPropagationThroughCarries:
                 return ret
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]):
                 acc = dst
                 for _ in pl.range(4):
                     acc = self.kernel(x, acc)
-                return acc
 
         before = passes.convert_to_ssa()(Prog)
         after = passes.convert_tensor_to_tile_ops()(before)["main"]
@@ -8768,12 +8821,9 @@ class TestCalleeDirectionPropagationThroughCarries:
                 return ret
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]
-            ) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    res, tid = pl.submit(self.kernel, x, dst)
-                return res
+                    _res, tid = pl.submit(self.kernel, x, dst)
 
         after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Prog))["main"]
         assert after is not None
@@ -8809,13 +8859,12 @@ class TestCalleeDirectionPropagationThroughCarries:
                 a: pl.Tensor[[64], pl.FP32],
                 b: pl.Tensor[[64], pl.FP32],
                 cond: pl.Scalar[pl.INT32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 if cond > 0:
                     t: pl.Tensor[[64], pl.FP32] = a
                 else:
                     t: pl.Tensor[[64], pl.FP32] = b
-                r: pl.Tensor[[64], pl.FP32] = self.writer(src, t)
-                return r
+                _r: pl.Tensor[[64], pl.FP32] = self.writer(src, t)
 
         after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Prog))["main"]
         assert after is not None
@@ -8842,11 +8891,8 @@ class TestCalleeDirectionPropagationThroughCarries:
                 return ret
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(
-                self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]
-            ) -> pl.Tensor[[64], pl.FP32]:
-                r: pl.Tensor[[64], pl.FP32] = self.kernel(x, dst)
-                return r
+            def main(self, x: pl.Tensor[[64], pl.FP32], dst: pl.Tensor[[64], pl.FP32]):
+                _r: pl.Tensor[[64], pl.FP32] = self.kernel(x, dst)
 
         after = passes.convert_tensor_to_tile_ops()(passes.convert_to_ssa()(Prog))["main"]
         assert after is not None
@@ -9076,12 +9122,12 @@ class TestCalleeDirectionPropagationThroughCarries:
                 first: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
                 second: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
                 third: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 64], pl.FP32], pl.Tensor[[2, 64], pl.FP32], pl.Tensor[[2, 64], pl.FP32]]:
                 value = pl.load(x, [0, 0], [1, 64])
                 pl.store(value, [0, 0], first)
                 pl.store(value, [0, 0], second)
                 pl.store(value, [0, 0], third)
-                return third
+                return first, second, third
 
             @pl.function(type=pl.FunctionType.InCore)
             def consume(self, buf: pl.InOut[pl.Tensor[[2, 64], pl.FP32]]):
@@ -9098,7 +9144,7 @@ class TestCalleeDirectionPropagationThroughCarries:
                 for _i, (carry,) in pl.range(2, init_values=(flat,)):
                     flat_arg = flat
                     b_arg = b
-                    result = self.write(x, flat_arg, b_arg, carry)
+                    _write_first, _write_second, result = self.write(x, flat_arg, b_arg, carry)
                     self.consume(result)
                     _next = pl.yield_(b)
 
@@ -9111,12 +9157,12 @@ class TestCalleeDirectionPropagationThroughCarries:
                 first: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
                 second: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
                 third: pl.Out[pl.Tensor[[2, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 64], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 64], pl.FP32], pl.Tensor[[2, 64], pl.FP32], pl.Tensor[[2, 64], pl.FP32]]:
                 value = pl.tile.load(x, [0, 0], [1, 64], [1, 64])
                 pl.tile.store(value, [0, 0], first)
                 pl.tile.store(value, [0, 0], second)
                 pl.tile.store(value, [0, 0], third)
-                return third
+                return first, second, third
 
             @pl.function(type=pl.FunctionType.InCore, level=pl.Level.CHIP_DIE, role=pl.Role.SubWorker)
             def consume(self, buf: pl.InOut[pl.Tensor[[2, 64], pl.FP32]]):
@@ -9134,7 +9180,7 @@ class TestCalleeDirectionPropagationThroughCarries:
                 for _i, (carry,) in pl.range(2, init_values=(flat,)):
                     flat_arg = flat
                     b_arg = b
-                    result = self.write(x, flat_arg, b_arg, carry)
+                    _write_first, _write_second, result = self.write(x, flat_arg, b_arg, carry)
                     self.consume(result)
                     _next = pl.yield_(b)
 
@@ -9425,8 +9471,8 @@ class TestCalleeDirectionPropagationThroughCarries:
             @pl.function(type=pl.FunctionType.Orchestration)
             def forward_distributed(
                 self,
-                out: pl.Out[pld.DistributedTensor[[64], pl.FP32]],
                 value: pld.DistributedTensor[[64], pl.FP32],
+                out: pl.Out[pld.DistributedTensor[[64], pl.FP32]],
             ) -> pld.DistributedTensor[[64], pl.FP32]:
                 return value
 
@@ -9457,7 +9503,7 @@ class TestCalleeDirectionPropagationThroughCarries:
             ):
                 pair = (a, a)
                 alias = pair[0]
-                returned = self.forward_distributed(a, alias)
+                returned = self.forward_distributed(alias, a)
                 self.consume(returned)
 
         @pl.program
@@ -9487,8 +9533,8 @@ class TestCalleeDirectionPropagationThroughCarries:
             @pl.function(type=pl.FunctionType.Orchestration)
             def forward_distributed(
                 self,
-                out: pl.Out[pld.DistributedTensor[[64], pl.FP32]],
                 value: pld.DistributedTensor[[64], pl.FP32],
+                out: pl.Out[pld.DistributedTensor[[64], pl.FP32]],
             ) -> pld.DistributedTensor[[64], pl.FP32]:
                 return value
 
@@ -9519,7 +9565,7 @@ class TestCalleeDirectionPropagationThroughCarries:
             ):
                 pair = (a, a)
                 alias = pair[0]
-                returned = self.forward_distributed(a, alias)
+                returned = self.forward_distributed(alias, a)
                 self.consume(returned)
 
         after = passes.convert_tensor_to_tile_ops()(Before)
@@ -9538,16 +9584,19 @@ class TestTensorCastConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[8, 256], pl.FP16]) -> pl.Tensor[[8, 256], pl.INT8]:
+            def main_incore_0(
+                self, x: pl.Tensor[[8, 256], pl.FP16], out: pl.Out[pl.Tensor[[8, 256], pl.INT8]]
+            ) -> pl.Tensor[[8, 256], pl.INT8]:
                 q: pl.Tensor[[8, 256], pl.INT8] = pl.cast(
                     x, pl.INT8, mode="trunc", saturation_mode=saturation_mode
                 )
-                return q
+                stored_output = pl.assemble(out, q, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[8, 256], pl.FP16]) -> pl.Tensor[[8, 256], pl.INT8]:
-                q: pl.Tensor[[8, 256], pl.INT8] = self.main_incore_0(x)
-                return q
+            def main(self, x: pl.Tensor[[8, 256], pl.FP16]):
+                main_incore_0_out = pl.create_tensor([8, 256], dtype=pl.INT8)
+                _q: pl.Tensor[[8, 256], pl.INT8] = self.main_incore_0(x, main_incore_0_out)
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         cast_calls = _find_calls_to(_require_function(after, "main_incore_0"), "tile.cast")
@@ -9561,14 +9610,17 @@ class TestTensorCastConversion:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
-            def main_incore_0(self, x: pl.Tensor[[8, 256], pl.FP16]) -> pl.Tensor[[8, 256], pl.INT8]:
+            def main_incore_0(
+                self, x: pl.Tensor[[8, 256], pl.FP16], out: pl.Out[pl.Tensor[[8, 256], pl.INT8]]
+            ) -> pl.Tensor[[8, 256], pl.INT8]:
                 q: pl.Tensor[[8, 256], pl.INT8] = pl.cast(x, pl.INT8, mode="trunc")
-                return q
+                stored_output = pl.assemble(out, q, [0, 0])
+                return stored_output
 
             @pl.function
-            def main(self, x: pl.Tensor[[8, 256], pl.FP16]) -> pl.Tensor[[8, 256], pl.INT8]:
-                q: pl.Tensor[[8, 256], pl.INT8] = self.main_incore_0(x)
-                return q
+            def main(self, x: pl.Tensor[[8, 256], pl.FP16]):
+                main_incore_0_out = pl.create_tensor([8, 256], dtype=pl.INT8)
+                _q: pl.Tensor[[8, 256], pl.INT8] = self.main_incore_0(x, main_incore_0_out)
 
         after = passes.convert_tensor_to_tile_ops()(Before)
         cast_calls = _find_calls_to(_require_function(after, "main_incore_0"), "tile.cast")

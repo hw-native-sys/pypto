@@ -90,16 +90,15 @@ class L3DependencyInlineProgram:
         b: pl.Tensor[[128, 128], pl.FP32],
         sum_buf: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
         sub_buf: pl.Out[pl.Tensor[[128, 128], pl.FP32]],
-    ) -> pl.Tensor[[128, 128], pl.FP32]:
+    ):
         with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
             with pl.at(level=pl.Level.CORE_GROUP):
                 out = pl.add(a, b)
-                out_sum = pl.assemble(sum_buf, out, [0, 0])
+                pl.assemble(sum_buf, out, [0, 0])
         with pl.at(level=pl.Level.CHIP, role=pl.Role.Orchestrator):
             with pl.at(level=pl.Level.CORE_GROUP):
                 out = pl.sub(a, b)
                 pl.assemble(sub_buf, out, [0, 0])
-        return out_sum
 
 
 class TestL3Dependency:

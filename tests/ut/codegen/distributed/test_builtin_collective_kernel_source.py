@@ -112,8 +112,8 @@ def _build_chip_rail_program(dtype_name: str = "fp32", core_num: int = 1, signal
             signal: pl.InOut[pld.DistributedTensor[[NR, signal_stride], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -157,7 +157,7 @@ def _build_host_rail_program(dtype_name: str = "fp32"):
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[NR, 1], pl.INT32]:
+        ):
             """Touch every window, so each one has an inferable comm domain."""
             row = pl.load(stage, [0, 0], [1, SIZE])
             data = pl.store(row, [0, 0], data)
@@ -168,7 +168,6 @@ def _build_host_rail_program(dtype_name: str = "fp32"):
                 pl.write(counts, [d, 0], pl.read(counts, [d, 0]))
                 pl.write(recv, [d, 0], pl.read(recv, [d, 0]))
                 pl.write(signal, [d, 0], pl.read(signal, [d, 0]))
-            return counts
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def touch_orch(
@@ -178,8 +177,8 @@ def _build_host_rail_program(dtype_name: str = "fp32"):
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[NR, 1], pl.INT32]:
-            return self.touch_step(stage, data, signal, counts, recv)
+        ):
+            self.touch_step(stage, data, signal, counts, recv)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -326,13 +325,13 @@ def _build_indexed_rail_program(*, host: bool, dtype_name: str):
         def chip_pipeline(
             self,
             inp: pld.DistributedTensor[[13, SIZE], dtype],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+        ):
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -349,15 +348,15 @@ def _build_indexed_rail_program(*, host: bool, dtype_name: str):
                 counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
                 recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
                 index = pld.window(index_buf, [NR, MAX_RECV], dtype=pl.INT32)
-                self.chip_pipeline(inp, data, sig, counts, recv, index, device=r)
+                self.chip_pipeline(inp, counts, index, data, sig, recv, device=r)
 
     if not host:
         return IndexedRail
     # Keep the same windows/domain registration while moving the exchange to HOST.
     source = ir.python_print(IndexedRail, format=False)
     source, replacements = re.subn(
-        r"return pld\.tensor\.indexed_all_to_all_v\(inp, data, signal, counts, recv, index, core_num=2\)",
-        "return data",
+        r"pld\.tensor\.indexed_all_to_all_v\(inp, data, signal, counts, recv, index, core_num=2\)",
+        "return",
         source,
     )
     assert replacements == 1, source
@@ -509,19 +508,17 @@ def test_indexed_use_requests_urma_only_for_its_buffers(tmp_path):
         def chip_indexed(
             self,
             inp: pld.DistributedTensor[[13, SIZE], dtype],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+        ):
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_plain(
-            self, a: pld.DistributedTensor[[SIZE], pl.FP32]
-        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
-            return a
+        def chip_plain(self, a: pld.DistributedTensor[[SIZE], pl.FP32]):
+            return
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -539,7 +536,7 @@ def test_indexed_use_requests_urma_only_for_its_buffers(tmp_path):
             counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
             recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
             index = pld.window(index_buf, [NR, MAX_RECV], dtype=pl.INT32)
-            self.chip_indexed(inp, data, sig, counts, recv, index, device=0)
+            self.chip_indexed(inp, counts, index, data, sig, recv, device=0)
 
             plain = pld.window(plain_buf, [SIZE], dtype=pl.FP32)
             self.chip_plain(plain, device=1)
@@ -577,25 +574,23 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
     @pl.program
     class SharedDispatch:
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_plain(
-            self, a: pld.DistributedTensor[[SIZE], pl.FP32]
-        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
-            return a
+        def chip_plain(self, a: pld.DistributedTensor[[SIZE], pl.FP32]):
+            return
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_mixed(
             self,
             plain: pld.DistributedTensor[[SIZE], pl.FP32],
             inp: pld.DistributedTensor[[13, SIZE], dtype],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
+        ):
             # ``plain`` links this dispatch to the sibling domain but carries no
             # part of the indexed exchange.
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -620,7 +615,7 @@ def test_shared_dispatch_keeps_unrelated_domains_without_urma(tmp_path):
             self.chip_plain(plain, device=1)
             # One dispatch, two domains' windows; only ``inp``..``index`` reach
             # the indexed collective.
-            self.chip_mixed(plain, inp, data, sig, counts, recv, index, device=0)
+            self.chip_mixed(plain, inp, counts, index, data, sig, recv, device=0)
 
     result = ir.compile(
         SharedDispatch,
@@ -668,12 +663,12 @@ def test_indexed_collective_fed_by_if_result_requests_urma(tmp_path):
             self,
             choose: pl.Scalar[pl.INT32],
             inp: pld.DistributedTensor[[13, SIZE], dtype],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
+        ):
             # Route operands through the merge before invoking the collective.
             if choose > 0:
                 c_inp, c_data = inp, data
@@ -683,9 +678,7 @@ def test_indexed_collective_fed_by_if_result_requests_urma(tmp_path):
                 c_inp, c_data = inp, data
                 c_signal, c_counts = signal, counts
                 c_recv, c_index = recv, index
-            return pld.tensor.indexed_all_to_all_v(
-                c_inp, c_data, c_signal, c_counts, c_recv, c_index, core_num=NR
-            )
+            pld.tensor.indexed_all_to_all_v(c_inp, c_data, c_signal, c_counts, c_recv, c_index, core_num=NR)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -703,7 +696,7 @@ def test_indexed_collective_fed_by_if_result_requests_urma(tmp_path):
             recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
             index = pld.window(index_buf, [NR, MAX_RECV], dtype=pl.INT32)
 
-            self.chip_pipeline(1, inp, data, sig, counts, recv, index, device=0)
+            self.chip_pipeline(1, inp, counts, index, data, sig, recv, device=0)
 
     result = ir.compile(
         IfResult,
@@ -734,19 +727,17 @@ def test_local_operand_domain_does_not_require_urma(tmp_path):
         def chip_indexed(
             self,
             inp: pld.DistributedTensor[[13, SIZE], dtype],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[[NR, NR], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+        ):
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_index_owner(
-            self, index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32]
-        ) -> pld.DistributedTensor[[NR, MAX_RECV], pl.INT32]:
-            return index
+        def chip_index_owner(self, index: pld.DistributedTensor[[NR, MAX_RECV], pl.INT32]):
+            return
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -764,7 +755,7 @@ def test_local_operand_domain_does_not_require_urma(tmp_path):
             recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
             index = pld.window(index_buf, [NR, MAX_RECV], dtype=pl.INT32)
 
-            self.chip_indexed(inp, data, sig, counts, recv, index, device=0)
+            self.chip_indexed(inp, counts, index, data, sig, recv, device=0)
             # Also dispatched on device 1, so the index window merges to a
             # different comm domain from the collective's context domain.
             self.chip_index_owner(index, device=1)
@@ -845,17 +836,16 @@ def test_async_transfer_requests_the_urma_workspace(tmp_path, monkeypatch, skip_
             self,
             dst: pld.DistributedTensor[[SIZE], pl.FP32],
             src: pld.DistributedTensor[[SIZE], pl.FP32],
-        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
+        ):
             pld.tensor.put_async(dst, 1, src)
-            return dst
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_async(
             self,
             dst: pld.DistributedTensor[[SIZE], pl.FP32],
             src: pld.DistributedTensor[[SIZE], pl.FP32],
-        ) -> pld.DistributedTensor[[SIZE], pl.FP32]:
-            return self.async_kernel(dst, src)
+        ):
+            self.async_kernel(dst, src)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -919,8 +909,8 @@ def _host_collective_operands(kind, *, async_operand=None):
     signal_shape = "[3, 2]" if kind == "allreduce_ring" else ("[2, 1]" if kind == "all_to_all_v" else "[2]")
     async_definition = ""
     async_call = ""
-    chip_return_type = "pld.DistributedTensor[[2, 64], pl.FP32]"
-    chip_return = "data"
+    chip_return_type = ""
+    chip_return = "return"
     host_result = ""
     local_parameter = ""
     host_parameter = ""
@@ -935,8 +925,8 @@ def _host_collective_operands(kind, *, async_operand=None):
         return pld.tensor.get_async(local, 0, x)
 """
         async_call = f"        local = self.async_touch({async_operand}, local)\n"
-        chip_return_type = f"pl.Tensor[{shape}, pl.{dtype}]"
-        chip_return = "local"
+        chip_return_type = f" -> pl.Tensor[{shape}, pl.{dtype}]"
+        chip_return = "return local"
         host_result = "local = "
         local_parameter = f", local: pl.InOut[pl.Tensor[{shape}, pl.{dtype}]]"
         host_parameter = local_parameter
@@ -951,8 +941,8 @@ class OperandDomains:
              sig: pld.DistributedTensor[{signal_shape}, pl.INT32],
              counts: pld.DistributedTensor[[2, 1], pl.INT32],
              recv: pld.DistributedTensor[[2, 1], pl.INT32]{local_parameter}
-    ) -> {chip_return_type}:
-{async_call}        return {chip_return}
+    ){chip_return_type}:
+{async_call}        {chip_return}
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self{host_parameter}):
@@ -1079,10 +1069,9 @@ def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks:
             data: pld.DistributedTensor[[1, 64], pl.BF16],
             target: pl.InOut[pld.DistributedTensor[[ranks, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[ranks, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[ranks, 64], pl.BF16]:
+        ):
             target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
             target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
-            return target
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -1367,9 +1356,9 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
         def second(
             self,
             data: pld.DistributedTensor[[1, 64], pl.BF16],
+            data2: pld.DistributedTensor[[1, 32], pl.BF16],
             target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-            data2: pld.DistributedTensor[[1, 32], pl.BF16],
             target2: pl.InOut[pld.DistributedTensor[[2, 32], pl.BF16]],
             signal2: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):

@@ -38,10 +38,12 @@ class TestPipelineKwargParser:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.pipeline(8, stage=4):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         fs = _outer_for(P)
         assert fs.kind == ir.ForKind.Pipeline
@@ -51,10 +53,12 @@ class TestPipelineKwargParser:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.pipeline(8, stage=1):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         fs = _outer_for(P)
         assert fs.kind == ir.ForKind.Pipeline
@@ -64,10 +68,12 @@ class TestPipelineKwargParser:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(8):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         fs = _outer_for(P)
         assert fs.kind == ir.ForKind.Sequential
@@ -79,11 +85,13 @@ class TestPipelineKwargParser:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i, (acc,) in pl.pipeline(8, stage=2, init_values=(x,)):
                     acc = pl.add(acc, 1.0)
                     acc_rv = pl.yield_(acc)
-                return acc_rv
+                return pl.assemble(destination, acc_rv, [0])
 
         fs = _outer_for(P)
         assert fs.kind == ir.ForKind.Pipeline
@@ -96,10 +104,12 @@ class TestPipelineKwargParser:
         @pl.program
         class P:
             @pl.function
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.pipeline(8, stage=4):
                     x = pl.add(x, 1.0)
-                return x
+                return pl.assemble(destination, x, [0])
 
         text = ir.python_print(P)
         assert "pl.pipeline(8, stage=4)" in text

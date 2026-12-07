@@ -621,7 +621,7 @@ class TestCanonicalizeIOOrder:
                 self,
                 x: pl.Tensor[[64, 64], pl.FP32],
                 in_a: pl.Tensor[[64, 64], pl.FP32],
-                out: pl.Tensor[[64, 64], pl.FP32],
+                out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
             ) -> pl.Tensor[[64, 64], pl.FP32]:
                 _t_new: pl.Tensor[[64, 64], pl.FP32] = self.mutate(x)
                 y: pl.Tensor[[64, 64], pl.FP32] = pl.add(x, x)  # VIOLATION: reads x after InOut pass

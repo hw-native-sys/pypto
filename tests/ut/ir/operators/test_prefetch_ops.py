@@ -50,12 +50,13 @@ class TestPrefetchOpTypes:
             def main(
                 self,
                 x: pl.Tensor[[4096], pl.FP32],
+                destination: pl.Out[pl.Tensor[[4096], pl.FP32]],
             ) -> pl.Tensor[[4096], pl.FP32]:
                 ctx = pl.prefetch.make_context()
                 evt = pl.prefetch.async_prefetch(x, ctx)
                 session = pl.prefetch.session(ctx)
                 pl.prefetch.wait(evt, session)
-                return x
+                return pl.assemble(destination, x, [0])
 
         ir_str = str(Program)
         assert "prefetch.make_context" in ir_str
@@ -76,12 +77,11 @@ class TestPrefetchOpTypes:
             def main(
                 self,
                 x: pl.Tensor[[1, 256], pl.FP32],
-            ) -> pl.Tensor[[1, 256], pl.FP32]:
+            ):
                 ctx = pl.prefetch.make_context()
                 evt = pl.prefetch.async_prefetch(x, ctx)
                 session = pl.prefetch.session(ctx)
                 pl.prefetch.wait(evt, session)
-                return x
 
         reparsed = pl.parse_program(str(Program))
         ir.assert_structural_equal(reparsed, Program)
@@ -95,12 +95,13 @@ class TestPrefetchOpTypes:
             def main(
                 self,
                 x: pl.Tensor[[1, 256], pl.FP32],
+                destination: pl.Out[pl.Tensor[[1, 256], pl.FP32]],
             ) -> pl.Tensor[[1, 256], pl.FP32]:
                 ctx = pl.prefetch.make_context()
                 evt = pl.prefetch.async_prefetch(x, ctx)
                 session = pl.prefetch.session(ctx)
                 pl.prefetch.wait(evt, session)
-                return x
+                return pl.assemble(destination, x, [0, 0])
 
         printed = str(Program)
         filename = "<test_prefetch_verbose_printer_exec>"
@@ -126,10 +127,11 @@ class TestPrefetchOpTypes:
             def main(
                 self,
                 x: pl.Tensor[[1, 1, 256], pl.FP32],
+                destination: pl.Out[pl.Tensor[[1, 1, 256], pl.FP32]],
             ) -> pl.Tensor[[1, 1, 256], pl.FP32]:
                 ctx = pl.prefetch.make_context()
                 pl.prefetch.async_prefetch(x, ctx)
-                return x
+                return pl.assemble(destination, x, [0, 0, 0])
 
         assert "prefetch.async_prefetch" in str(Program)
 

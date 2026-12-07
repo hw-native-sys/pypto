@@ -62,15 +62,14 @@ class TestTaskIdNamespace:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(self, x: pl.Tensor[[64], pl.FP32]):
+                pass
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     prev_tid = None  # noqa: F841 — "no producer yet" sentinel
-                    a, _ = pl.submit(self.k1, x)
-                return a
+                    (), _ = pl.submit(self.k1, x)
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -90,13 +89,16 @@ class TestSubmitParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)  # noqa: F841 — tid checked via IR
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, tid = pl.submit(self.k1, x, k1_out)  # noqa: F841 — tid checked via IR
                 return a
 
         fn = Prog.get_function("main")
@@ -120,11 +122,10 @@ class TestTaskDummyParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self) -> pl.Scalar[pl.TASK_ID]:
+            def main(self):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
-                    barrier = pl.system.task_dummy(deps=[tids])
-                return barrier
+                    _barrier = pl.system.task_dummy(deps=[tids])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -144,19 +145,25 @@ class TestTaskDummyParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, tid = pl.submit(self.k1, x, k1_out)
                     barrier = pl.system.task_dummy(deps=[tid])
-                    b, _ = pl.submit(self.k2, a, deps=[barrier])
+                    k2_out = pl.create_tensor([64], dtype=pl.FP32)
+                    b, _ = pl.submit(self.k2, a, k2_out, deps=[barrier])
                 return b
 
         fn = Prog.get_function("main")
@@ -194,10 +201,9 @@ class TestTaskDummyParsing:
             @pl.program
             class _Prog:
                 @pl.function(type=pl.FunctionType.Orchestration)
-                def main(self) -> pl.Scalar[pl.TASK_ID]:
+                def main(self):
                     with pl.manual_scope():
-                        barrier = pl.system.task_dummy()
-                    return barrier
+                        _barrier = pl.system.task_dummy()
 
 
 class TestDepsKwargAcceptsTaskId:
@@ -207,19 +213,24 @@ class TestDepsKwargAcceptsTaskId:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, x, deps=[tid])
-                return b
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, tid = pl.submit(self.k1, x, k1_out)
+                    k2_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _b, _ = pl.submit(self.k2, x, k2_out, deps=[tid])
 
         fn = Prog.get_function("main")
         assert fn is not None

@@ -222,8 +222,8 @@ def test_plain_tensor_store_no_markers():
         def f(
             self,
             inp: pl.Tensor[[1, N], pl.FP32],
-            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             local = pl.load(inp, [0, 0], [1, N])
@@ -581,8 +581,8 @@ def test_wait_then_read_inserts_whole_gm_cacheinvalid():
         @pl.function(type=pl.FunctionType.InCore)
         def f(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             val: pl.Scalar[pl.INT32] = pl.read(signal, [0, 0])
@@ -593,8 +593,8 @@ def test_wait_then_read_inserts_whole_gm_cacheinvalid():
         @pl.function(type=pl.FunctionType.InCore)
         def f(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
         ):
             pld.system.wait(signal=signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pl.system.cacheinvalid(comm_acquire=True)
@@ -612,8 +612,8 @@ def test_notify_wait_read_handshake():
         @pl.function(type=pl.FunctionType.InCore)
         def f(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
         ):
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
@@ -626,8 +626,8 @@ def test_notify_wait_read_handshake():
         @pl.function(type=pl.FunctionType.InCore)
         def f(
             self,
-            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, 1], pl.INT32]],
             peer: pl.Scalar[pl.INT32],
         ):
             pld.system.notify(target=signal, peer=peer, offsets=[0, 0], value=1, op=pld.NotifyOp.Set)
@@ -946,8 +946,8 @@ def test_opaque_cross_function_call_gets_whole_gm_marker():
         def f(
             self,
             inp: pl.Tensor[[1, N], pl.FP32],
-            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             self.helper(inp, outp)
@@ -964,8 +964,8 @@ def test_opaque_cross_function_call_gets_whole_gm_marker():
         def f(
             self,
             inp: pl.Tensor[[1, N], pl.FP32],
-            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            outp: pl.Out[pl.Tensor[[1, N], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             self.helper(inp, outp)

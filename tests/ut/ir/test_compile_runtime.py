@@ -445,18 +445,20 @@ def test_kernel_multiple_returns_keep_full_parameter_indices(tmp_path):
             a: pl.Tensor[[16, 16], pl.FP32],
             n: pl.Scalar[pl.INT32],
             c: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
+            d: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ) -> tuple[pl.Tensor[[16, 16], pl.FP32], pl.Tensor[[16, 16], pl.FP32]]:
             with pl.at(level=pl.Level.CORE_GROUP):
                 tile = pl.load(a, [0, 0], [16, 16])
                 pl.store(tile, [0, 0], c)
-            return c, c
+                pl.store(tile, [0, 0], d)
+            return c, d
 
     kernel = _compile_artifact(
         MultipleReturns, output_dir=str(tmp_path), skip_ptoas=True, contract=ArtifactExecutionMode.KERNEL
     )
     assert isinstance(kernel, CompiledArtifact) and kernel.metadata is not None
     assert kernel.metadata.parameters[1].shape is None
-    assert kernel.metadata.return_aliases == (2, 2)
+    assert kernel.metadata.return_aliases == (2, 3)
 
 
 @pytest.mark.parametrize("contract", ["PROGRAM", "KERNEL"])

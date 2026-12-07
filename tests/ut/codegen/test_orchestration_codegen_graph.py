@@ -900,8 +900,8 @@ class _ScopeEscapingWriteback:
     @pl.function(type=pl.FunctionType.InCore)
     def accum(
         self,
-        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
         a: pl.Tensor[[512, 128], pl.FP32],
+        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
         base: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [base, 0], [128, 128])
@@ -911,8 +911,8 @@ class _ScopeEscapingWriteback:
     @pl.function(type=pl.FunctionType.InCore)
     def sink(
         self,
-        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
         a: pl.Tensor[[512, 128], pl.FP32],
+        c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [256, 0], [128, 128])
         pl.store(t, [0, 0], c)
@@ -926,9 +926,9 @@ class _ScopeEscapingWriteback:
         layer_idx: pl.Scalar[pl.INDEX],
     ) -> pl.Tensor[[128, 128], pl.FP32]:
         with pl.manual_scope():
-            c, t0 = pl.submit(self.accum, c, a, 0)
-            c, _t1 = pl.submit(self.accum, c, a, 128, deps=[t0])
-        c = self.sink(c, a)
+            c, t0 = pl.submit(self.accum, a, c, 0)
+            c, _t1 = pl.submit(self.accum, a, c, 128, deps=[t0])
+        c = self.sink(a, c)
         return c
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -989,6 +989,8 @@ def test_graph_existing_output_keeps_call_site_dependency_semantics(tmp_path, pl
         launch = "        for i in pl.range(2):\n" + "".join(f"    {line}\n" for line in launch.splitlines())
         launch += "            out = result\n"
     returned = "out" if context == "sequential" else "result"
+    return_type = "" if context == "local" else " -> pl.Tensor[[128, 128], pl.FP32]"
+    return_stmt = "" if context == "local" else f"        return {returned}"
     graph = (
         ""
         if scope
@@ -1015,8 +1017,8 @@ class P:
         return pl.store(x, [0, 0], out)
 {graph}
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, a: pl.Tensor[[128, 128], pl.FP32]{output_param}) -> pl.Tensor[[128, 128], pl.FP32]:
-{prefix}{launch}        return {returned}
+    def main(self, a: pl.Tensor[[128, 128], pl.FP32]{output_param}){return_type}:
+{prefix}{launch}{return_stmt}
 """)
     orch = _compile_orch(program, platform=platform)
     entry = _entry_body(orch)

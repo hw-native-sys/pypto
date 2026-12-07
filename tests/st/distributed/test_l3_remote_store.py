@@ -54,9 +54,9 @@ def _build_ring_remote_store_program():
         def ring_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
             # Phase 1: push our local input directly into the peer's dst slice
@@ -91,12 +91,12 @@ def _build_ring_remote_store_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.ring_step(inp, out, dst, signal, peer)
+            return self.ring_step(inp, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -111,7 +111,7 @@ def _build_ring_remote_store_program():
                 dst = pld.window(dst_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
                 # Ring partner: rank r pushes to peer = (r + 1) % nranks.
-                self.chip_orch(inputs[r], outputs[r], dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return RingRemoteStore
@@ -140,9 +140,9 @@ def _build_subview_remote_store_program():
             self,
             inp_low: pl.Tensor[[1, HALF], pl.FP32],
             inp_high: pl.Tensor[[1, HALF], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
             # Push two half-sized tiles into peer's dst at offsets [0, 0] and
@@ -175,12 +175,12 @@ def _build_subview_remote_store_program():
             self,
             inp_low: pl.Tensor[[1, HALF], pl.FP32],
             inp_high: pl.Tensor[[1, HALF], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.half_push_step(inp_low, inp_high, out, dst, signal, peer)
+            return self.half_push_step(inp_low, inp_high, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -198,9 +198,9 @@ def _build_subview_remote_store_program():
                 self.chip_orch(
                     inputs_low[r],
                     inputs_high[r],
-                    outputs[r],
                     dst,
                     signal,
+                    outputs[r],
                     (r + 1) % pld.world_size(),
                     device=r,
                 )
@@ -229,9 +229,9 @@ def _build_tensor_remote_store_program():
         def scale_push_step(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
             # Phase 1: compute, then push the computed value directly.
@@ -261,12 +261,12 @@ def _build_tensor_remote_store_program():
         def chip_orch(
             self,
             inp: pl.Tensor[[1, SIZE], pl.FP32],
-            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             dst: pld.DistributedTensor[[1, SIZE], pl.FP32],
             signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            out: pl.Out[pl.Tensor[[1, SIZE], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-            return self.scale_push_step(inp, out, dst, signal, peer)
+            return self.scale_push_step(inp, dst, signal, out, peer)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(
@@ -280,7 +280,7 @@ def _build_tensor_remote_store_program():
             for r in pl.range(pld.world_size()):
                 dst = pld.window(dst_buf, [1, SIZE], dtype=pl.FP32)
                 signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
-                self.chip_orch(inputs[r], outputs[r], dst, signal, (r + 1) % pld.world_size(), device=r)
+                self.chip_orch(inputs[r], dst, signal, outputs[r], (r + 1) % pld.world_size(), device=r)
             return outputs
 
     return TensorRemoteStore

@@ -243,7 +243,7 @@ def _bare_kernel_program():
     class Prog:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel_syncall(
-            self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]
+            self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             tile = pl.load(x, [0, 0], [16, 16])
             pl.system.syncall(core_type=pl.KernelType.AIV)

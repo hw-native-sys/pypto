@@ -80,7 +80,7 @@ def _wrap_main(
     with ib.function("main") as f:
         in_vars = [f.param(name, ir.TensorType(sh, dtype)) for name, sh in in_specs]
         f.return_type(out_type)
-        out_v = ib.let("out_0", tensor_ops.create(out_shape, dtype))
+        out_v = f.param("out_0", out_type, direction=ir.ParamDirection.Out)
         y = ib.let("y", ir.Call(incore_gvar, [*in_vars, out_v], ir.Span.unknown()))
         ib.return_stmt(y)
     prog.add_function(f.get_result())
@@ -396,10 +396,9 @@ class TestFlattenTileNdTo2DUnchanged:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[32, 64], pl.FP32]) -> pl.Tensor[[32, 64], pl.FP32]:
+            def main(self, x: pl.Tensor[[32, 64], pl.FP32]):
                 out_0: pl.Tensor[[32, 64], pl.FP32] = pl.create_tensor([32, 64], dtype=pl.FP32)
-                y: pl.Tensor[[32, 64], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32, 64], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -410,13 +409,15 @@ class TestFlattenTileNdTo2DUnchanged:
         @pl.program
         class Before:
             @pl.function(type=pl.FunctionType.Group)
-            def group_func(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
-                return x
+            def group_func(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], out: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                return pl.assemble(out, x, [0, 0, 0])
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.group_func(x)
-                return y
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
+                group_func_out = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.group_func(x, group_func_out)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -649,10 +650,9 @@ class TestFlattenTileNdTo2DChainedOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -670,10 +670,9 @@ class TestFlattenTileNdTo2DChainedOps:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -729,10 +728,9 @@ class TestFlattenTileNdTo2DConstantOps:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -749,10 +747,9 @@ class TestFlattenTileNdTo2DConstantOps:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -778,25 +775,24 @@ class TestFlattenTileNdTo2DMultiOutput:
                 y: pl.Tensor[[32, 64], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
                 x_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.load(x, [0, 0, 0], [2, 3, 4])
                 a_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.exp(x_tile)
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(a_tile, [0, 0, 0], out_0)
                 y_tile: pl.Tile[[32, 64], pl.FP32] = pl.load(y, [0, 0], [32, 64])
                 b_tile: pl.Tile[[32, 64], pl.FP32] = pl.tile.add(y_tile, y_tile)
                 out_1: pl.Tensor[[32, 64], pl.FP32] = pl.store(b_tile, [0, 0], out_1)
-                return out_0
+                return out_0, out_1
 
             @pl.function
             def main(
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[32, 64], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1: pl.Tensor[[32, 64], pl.FP32] = pl.create_tensor([32, 64], dtype=pl.FP32)
-                r: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, y, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, y, out_0, out_1)
 
         @pl.program
         class Expected:
@@ -807,25 +803,24 @@ class TestFlattenTileNdTo2DMultiOutput:
                 y: pl.Tensor[[32, 64], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[32, 64], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[32, 64], pl.FP32]]:
                 x_tile: pl.Tile[[6, 4], pl.FP32] = pl.tile.load(x, [0, 0, 0], [2, 3, 4], [2, 3, 4])
                 a_tile = pl.tile.exp(x_tile)
                 out_0_1 = pl.tile.store(a_tile, [0, 0, 0], out_0, [2, 3, 4])
                 y_tile: pl.Tile[[32, 64], pl.FP32] = pl.tile.load(y, [0, 0], [32, 64], [32, 64])
                 b_tile = pl.tile.add(y_tile, y_tile)
                 out_1_1 = pl.tile.store(b_tile, [0, 0], out_1)
-                return out_0_1
+                return out_0_1, out_1_1
 
             @pl.function
             def main(
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[32, 64], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1 = pl.create_tensor([32, 64], dtype=pl.FP32)
-                r = self.main_incore_0(x, y, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, y, out_0, out_1)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -841,20 +836,19 @@ class TestFlattenTileNdTo2DMultiOutput:
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[2, 3, 4], pl.FP32]]:
                 x_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.load(x, [0, 0, 0], [2, 3, 4])
                 a_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.add(x_tile, x_tile)
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(a_tile, [0, 0, 0], out_0)
                 b_tile: pl.Tile[[2, 3, 4], pl.FP32] = pl.tile.mul(x_tile, x_tile)
                 out_1: pl.Tensor[[2, 3, 4], pl.FP32] = pl.store(b_tile, [0, 0, 0], out_1)
-                return out_0
+                return out_0, out_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                r: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, out_0, out_1)
 
         @pl.program
         class Expected:
@@ -864,20 +858,19 @@ class TestFlattenTileNdTo2DMultiOutput:
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
                 out_1: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ) -> tuple[pl.Tensor[[2, 3, 4], pl.FP32], pl.Tensor[[2, 3, 4], pl.FP32]]:
                 x_tile: pl.Tile[[6, 4], pl.FP32] = pl.tile.load(x, [0, 0, 0], [2, 3, 4], [2, 3, 4])
                 a_tile = pl.tile.add(x_tile, x_tile)
                 out_0_1 = pl.tile.store(a_tile, [0, 0, 0], out_0, [2, 3, 4])
                 b_tile = pl.tile.mul(x_tile, x_tile)
                 out_1_1 = pl.tile.store(b_tile, [0, 0, 0], out_1, [2, 3, 4])
-                return out_0_1
+                return out_0_1, out_1_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_1 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                r = self.main_incore_0(x, out_0, out_1)
-                return r
+                _r, _main_incore_0_out_1 = self.main_incore_0(x, out_0, out_1)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -914,12 +907,11 @@ class TestFlattenTileNdTo2DMultiOutput:
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[3, 4, 5], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_a: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_b: pl.Tensor[[3, 4, 5], pl.FP32] = pl.create_tensor([3, 4, 5], dtype=pl.FP32)
-                ra: pl.Tensor[[2, 3, 4], pl.FP32] = self.incore_a(x, out_a)
+                _ra: pl.Tensor[[2, 3, 4], pl.FP32] = self.incore_a(x, out_a)
                 _rb: pl.Tensor[[3, 4, 5], pl.FP32] = self.incore_b(y, out_b)
-                return ra
 
         @pl.program
         class Expected:
@@ -950,12 +942,11 @@ class TestFlattenTileNdTo2DMultiOutput:
                 self,
                 x: pl.Tensor[[2, 3, 4], pl.FP32],
                 y: pl.Tensor[[3, 4, 5], pl.FP32],
-            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            ):
                 out_a = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 out_b = pl.create_tensor([3, 4, 5], dtype=pl.FP32)
-                ra = self.incore_a(x, out_a)
+                _ra = self.incore_a(x, out_a)
                 _rb = self.incore_b(y, out_b)
-                return ra
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -1053,7 +1044,10 @@ class TestFlattenTileNdTo2DCallRemapping:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[64], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 loaded = pl.tile.load(metadata, [0], [1])
                 value = pl.tile.read(loaded, [0])
@@ -1061,13 +1055,16 @@ class TestFlattenTileNdTo2DCallRemapping:
                 viewed = pl.tensor.view(source, [pitch, 4])
                 first = pl.tile.load(viewed, [0, 0], [1, 4])
                 second = pl.tile.load(viewed, [1, 0], [1, 4])
-                return source
+                return pl.assemble(destination, source, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[64], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 loaded = pl.tile.load(metadata, [0], [1])
                 value = pl.tile.read(loaded, [0])
@@ -1075,7 +1072,7 @@ class TestFlattenTileNdTo2DCallRemapping:
                 viewed = pl.tensor.view(source, [pitch, 4])
                 first = pl.tile.load(viewed, [0, 0], [1, 4])
                 second = pl.tile.load(viewed, [1, 0], [1, 4])
-                return source
+                return pl.assemble(destination, source, [0])
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2016,7 +2013,10 @@ class TestFlattenTileNdTo2DCallRemapping:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[4, 512], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[4, 512], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[4, 512], pl.FP32]],
             ) -> pl.Tensor[[4, 512], pl.FP32]:
                 loaded = pl.tile.load(metadata, [0], [1])
                 pitch = pl.cast(pl.tile.read(loaded, [0]), pl.INDEX)
@@ -2026,7 +2026,7 @@ class TestFlattenTileNdTo2DCallRemapping:
                 )
                 first = pl.tile.load(updated, [0, 0], [2, 512])
                 second = pl.tile.load(updated, [0, 0], [2, 512])
-                return source
+                return pl.assemble(destination, source, [0, 0])
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         definitions = self._definitions(After)
@@ -2043,7 +2043,10 @@ class TestFlattenTileNdTo2DCallRemapping:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[4, 512], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[4, 512], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[4, 512], pl.FP32]],
             ) -> pl.Tensor[[4, 512], pl.FP32]:
                 data = pl.tile.load(source, [0, 0], [4, 512])
                 loaded = pl.tile.load(metadata, [0], [1])
@@ -2051,7 +2054,7 @@ class TestFlattenTileNdTo2DCallRemapping:
                 reshaped = pl.tile.reshape(data, [2, pitch])
                 first = pl.tile.read(reshaped, [0, 0])
                 second = pl.tile.read(reshaped, [0, 0])
-                return source
+                return pl.assemble(destination, source, [0, 0])
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         definitions = self._definitions(After)
@@ -2067,7 +2070,10 @@ class TestFlattenTileNdTo2DCallRemapping:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[16, 4], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[16, 4], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[16, 4], pl.FP32]],
             ) -> pl.Tensor[[16, 4], pl.FP32]:
                 loaded = pl.tile.load(metadata, [0], [1])
                 value = pl.tile.read(loaded, [0])
@@ -2077,13 +2083,16 @@ class TestFlattenTileNdTo2DCallRemapping:
                     viewed = pl.tensor.view(sliced, layout=pl.TensorLayout.DN)
                     first = pl.tile.load(viewed, [0, 0], [1, 1])
                     second = pl.tile.load(viewed, [1, 0], [1, 1])
-                return source
+                return pl.assemble(destination, source, [0, 0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[16, 4], pl.FP32], metadata: pl.Tensor[[1], pl.INT32]
+                self,
+                source: pl.Tensor[[16, 4], pl.FP32],
+                metadata: pl.Tensor[[1], pl.INT32],
+                destination: pl.Out[pl.Tensor[[16, 4], pl.FP32]],
             ) -> pl.Tensor[[16, 4], pl.FP32]:
                 loaded = pl.tile.load(metadata, [0], [1])
                 value = pl.tile.read(loaded, [0])
@@ -2093,7 +2102,7 @@ class TestFlattenTileNdTo2DCallRemapping:
                     viewed = pl.tensor.view(sliced, layout=pl.TensorLayout.DN)
                     first = pl.tile.load(viewed, [0, 0], [1, 1])
                     second = pl.tile.load(viewed, [1, 0], [1, 1])
-                return source
+                return pl.assemble(destination, source, [0, 0])
 
         # The normal pipeline lowers tensor.slice before this pass. Keep it as
         # a GM descriptor here to isolate alias rewriting from IncoreTileOps,
@@ -2117,7 +2126,10 @@ class TestFlattenTileNdTo2DCallRemapping:
         class Before:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[64], pl.FP32], metadata: pl.Tensor[[2], pl.INT32]
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[2], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(2):
                     loaded = pl.tile.load(metadata, [i], [1])
@@ -2127,13 +2139,16 @@ class TestFlattenTileNdTo2DCallRemapping:
                     sliced = pl.tensor.slice(viewed, [1, 4], [0, 0])
                     first = pl.tile.load(sliced, [0, 0], [1, 4])
                     second = pl.tile.load(sliced, [0, 0], [1, 4])
-                return source
+                return pl.assemble(destination, source, [0])
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
-                self, source: pl.Tensor[[64], pl.FP32], metadata: pl.Tensor[[2], pl.INT32]
+                self,
+                source: pl.Tensor[[64], pl.FP32],
+                metadata: pl.Tensor[[2], pl.INT32],
+                destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
                 for i in pl.range(2):
                     loaded = pl.tile.load(metadata, [i], [1])
@@ -2143,7 +2158,7 @@ class TestFlattenTileNdTo2DCallRemapping:
                     sliced = pl.tensor.slice(viewed, [1, 4], [0, 0])
                     first = pl.tile.load(sliced, [0, 0], [1, 4])
                     second = pl.tile.load(sliced, [0, 0], [1, 4])
-                return source
+                return pl.assemble(destination, source, [0])
 
         # The normal pipeline lowers tensor.slice before this pass. Keep it as
         # a GM descriptor here to isolate alias rewriting from IncoreTileOps,
@@ -2214,9 +2229,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -2234,9 +2249,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2260,9 +2275,9 @@ class TestFlattenTileNdTo2DRankRaisingViews:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[16, 128], pl.FP32]) -> pl.Tensor[[16, 128], pl.FP32]:
+            def main(self, x: pl.Tensor[[16, 128], pl.FP32]):
                 out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-                return self.main_incore_0(x, out_0)
+                _result = self.main_incore_0(x, out_0)
 
         # The unflattened input violates the property the pass promises...
         props = passes.IRPropertySet()
@@ -2342,10 +2357,9 @@ class TestFlattenTileNdTo2DReshapedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[B, D], pl.FP32]) -> pl.Tensor[[B, S, D], pl.FP32]:
+            def main(self, x: pl.Tensor[[B, D], pl.FP32]):
                 out_0: pl.Tensor[[B, S, D], pl.FP32] = pl.create_tensor([B, S, D], dtype=pl.FP32)
-                y: pl.Tensor[[B, S, D], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[B, S, D], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -2371,10 +2385,9 @@ class TestFlattenTileNdTo2DReshapedStore:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[B, D], pl.FP32]) -> pl.Tensor[[B, S, D], pl.FP32]:
+            def main(self, x: pl.Tensor[[B, D], pl.FP32]):
                 out_0 = pl.create_tensor([B, S, D], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2489,10 +2502,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 8], pl.FP32] = pl.create_tensor([2, 3, 8], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -2511,10 +2523,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 8], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2539,10 +2550,9 @@ class TestFlattenTileNdTo2DCollapsedStore:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[3, 8], pl.FP32]) -> pl.Tensor[[4, 3, 8], pl.FP32]:
+            def main(self, x: pl.Tensor[[3, 8], pl.FP32]):
                 out_0: pl.Tensor[[4, 3, 8], pl.FP32] = pl.create_tensor([4, 3, 8], dtype=pl.FP32)
-                y: pl.Tensor[[4, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 3, 8], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         stores = [line for line in pypto.ir.python_print(After).splitlines() if "pl.tile.store" in line]
@@ -2709,10 +2719,9 @@ class Program:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0: pl.Tensor[[4, 8, 16], pl.FP32] = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -2731,10 +2740,9 @@ class Program:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0 = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2762,10 +2770,9 @@ class Program:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0: pl.Tensor[[4, 8, 16], pl.FP32] = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[4, 8, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -2782,10 +2789,9 @@ class Program:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]) -> pl.Tensor[[4, 8, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[4, 8, 16], pl.FP32]):
                 out_0 = pl.create_tensor([4, 8, 16], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -2808,10 +2814,9 @@ class Program:
                 return out_store
 
             @pl.function
-            def main(self, x: pl.Tensor[[32, 16], pl.FP32]) -> pl.Tensor[[32, 16], pl.FP32]:
+            def main(self, x: pl.Tensor[[32, 16], pl.FP32]):
                 out_0: pl.Tensor[[32, 16], pl.FP32] = pl.create_tensor([32, 16], dtype=pl.FP32)
-                y: pl.Tensor[[32, 16], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[32, 16], pl.FP32] = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Before)
@@ -3058,10 +3063,9 @@ class TestFlattenTileNdTo2DControlFlow:
                     return out_0
 
                 @pl.function
-                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                     out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                    y = self.main_incore_0(x, out_0)
-                    return y
+                    _y = self.main_incore_0(x, out_0)
 
             Before = BeforeForLoop
 
@@ -3084,10 +3088,9 @@ class TestFlattenTileNdTo2DControlFlow:
                     return out_0
 
                 @pl.function
-                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+                def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                     out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                    y = self.main_incore_0(x, out_0)
-                    return y
+                    _y = self.main_incore_0(x, out_0)
 
             Before = BeforeWhileLoop
 
@@ -3116,10 +3119,9 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         @pl.program
         class Expected:
@@ -3137,10 +3139,9 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3177,10 +3178,12 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], destination: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                return pl.assemble(destination, y, [0, 0, 0])
 
         @pl.program
         class Expected:
@@ -3201,10 +3204,12 @@ class TestFlattenTileNdTo2DControlFlow:
                 return out_0_1
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(
+                self, x: pl.Tensor[[2, 3, 4], pl.FP32], destination: pl.Out[pl.Tensor[[2, 3, 4], pl.FP32]]
+            ) -> pl.Tensor[[2, 3, 4], pl.FP32]:
                 out_0 = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
                 y = self.main_incore_0(x, out_0)
-                return y
+                return pl.assemble(destination, y, [0, 0, 0])
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         ir.assert_structural_equal(After, Expected)
@@ -3392,10 +3397,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 3, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -3482,10 +3486,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 3, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -3528,10 +3531,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 3, 2], pl.FP16],
                 rhs_src: pl.Tensor[[2, 4, 5], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 5], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 5], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs_src, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs_src, out_0)
 
         @pl.program
         class Expected:
@@ -3574,10 +3576,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 3, 2], pl.FP16],
                 rhs_src: pl.Tensor[[2, 4, 5], pl.FP16],
-            ) -> pl.Tensor[[2, 3, 5], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 3, 5], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs_src, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs_src, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -3631,10 +3632,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 64, 128], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -3701,10 +3701,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 64, 128], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -3954,10 +3953,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         @pl.program
         class Expected:
@@ -4012,10 +4010,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[2, 128, 16], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP16)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         expected_func = Expected.get_function("main_incore_0")
@@ -4056,9 +4053,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 self,
                 lhs: pl.Tensor[[1, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[1, 1, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[1, 1, 16, 64], pl.FP16]:
+            ):
                 out_0 = pl.create_tensor([1, 1, 16, 64], dtype=pl.FP16)
-                return self.main_incore_0(lhs, rhs, out_0)
+                _result = self.main_incore_0(lhs, rhs, out_0)
 
         after_func = self._flattened_incore(Before)
         op_names = [call.op.name for call in self._top_level_calls(after_func)]
@@ -4138,9 +4135,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
                 h: pl.Tensor[[T, K], pl.BF16],
                 w: pl.Tensor[[1, K, N], pl.BF16, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
                 cond: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[1, T, N], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([1, T, N], dtype=pl.FP32)
-                return self.main_incore_0(h, w, cond, out_0)
+                _result = self.main_incore_0(h, w, cond, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         after_func = After.get_function("main_incore_0")
@@ -4225,9 +4222,9 @@ class TestFlattenTileNdTo2DBatchMatmul:
             def main(
                 self,
                 w: pl.Tensor[[1, 128, 64], pl.BF16, pl.TensorView(stride=[], layout=pl.TensorLayout.DN)],
-            ) -> pl.Tensor[[1, 128, 64], pl.BF16]:
+            ):
                 out_0 = pl.create_tensor([1, 128, 64], dtype=pl.BF16)
-                return self.main_incore_0(w, out_0)
+                _result = self.main_incore_0(w, out_0)
 
         After = passes.flatten_tile_nd_to_2d()(Before)
         after_func = After.get_function("main_incore_0")
@@ -5245,10 +5242,9 @@ class TestFlattenTileNdTo2DMatLoadRoundtrip:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[1, 16, 128], pl.FP16]) -> pl.Tensor[[1, 16, 128], pl.FP16]:
+            def main(self, x: pl.Tensor[[1, 16, 128], pl.FP16]):
                 out_0 = pl.create_tensor([1, 16, 128], dtype=pl.FP16)
-                y = self.main_incore_0(x, out_0)
-                return y
+                _y = self.main_incore_0(x, out_0)
 
         # The autouse fixture supplies RoundtripInstrument; this call would
         # raise ``[RoundtripInstrument] Structural equality failed after pass
@@ -5522,10 +5518,9 @@ class TestFlattenTileNdTo2DStandaloneTranspose:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]) -> pl.Tensor[[2, 8, 3], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 8], pl.FP32]):
                 out_0: pl.Tensor[[2, 8, 3], pl.FP32] = pl.create_tensor([2, 8, 3], dtype=pl.FP32)
-                y: pl.Tensor[[2, 8, 3], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 8, 3], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(ProgNdTransUnroll)
         after_func = after.get_function("main_incore_0")
@@ -5574,10 +5569,9 @@ class TestFlattenTileNdTo2DStandaloneTranspose:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[3, 8], pl.FP32]) -> pl.Tensor[[8, 3], pl.FP32]:
+            def main(self, x: pl.Tensor[[3, 8], pl.FP32]):
                 out_0: pl.Tensor[[8, 3], pl.FP32] = pl.create_tensor([8, 3], dtype=pl.FP32)
-                y: pl.Tensor[[8, 3], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[8, 3], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(ProgTwoDTransScratch)
         after_func = after.get_function("main_incore_0")
@@ -5770,10 +5764,10 @@ class TestFlattenTileNdTo2DSharedBatchMatmulOperand:
                 x: pl.Tensor[[1, 16, 128], pl.INT8],
                 w1: pl.Tensor[[1, 64, 128], pl.INT8],
                 w3: pl.Tensor[[1, 64, 128], pl.INT8],
-            ) -> tuple[pl.Tensor[[1, 16, 64], pl.INT32], pl.Tensor[[1, 16, 64], pl.INT32]]:
+            ):
                 gate__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
                 up__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                return self.main_incore_0(x, w1, w3, gate__out, up__out)
+                _result = self.main_incore_0(x, w1, w3, gate__out, up__out)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -5840,9 +5834,9 @@ class TestFlattenTileNdTo2DSharedBatchMatmulOperand:
                 self,
                 x: pl.Tensor[[1, 16, 128], pl.INT8],
                 w1: pl.Tensor[[1, 64, 128], pl.INT8],
-            ) -> pl.Tensor[[1, 16, 64], pl.INT32]:
+            ):
                 gate__out = pl.create_tensor([1, 16, 64], dtype=pl.INT32, layout=pl.TensorLayout.ND)
-                return self.main_incore_0(x, w1, gate__out)
+                _result = self.main_incore_0(x, w1, gate__out)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -5913,10 +5907,9 @@ class TestFlattenTileNdTo2DSpans:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         after = passes.flatten_tile_nd_to_2d()(Before)
         fn = after.get_function("main_incore_0")
@@ -5969,10 +5962,9 @@ class TestFlattenTileNdTo2DSpans:
                 return out_0
 
             @pl.function
-            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]) -> pl.Tensor[[2, 3, 4], pl.FP32]:
+            def main(self, x: pl.Tensor[[2, 3, 4], pl.FP32]):
                 out_0: pl.Tensor[[2, 3, 4], pl.FP32] = pl.create_tensor([2, 3, 4], dtype=pl.FP32)
-                y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
-                return y
+                _y: pl.Tensor[[2, 3, 4], pl.FP32] = self.main_incore_0(x, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -6041,10 +6033,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -6118,10 +6109,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         before_fn = Before.get_function("main_incore_0")
         assert before_fn is not None
@@ -6197,10 +6187,9 @@ class TestFlattenTileNdTo2DSpans:
                 self,
                 lhs: pl.Tensor[[2, 16, 128], pl.FP16],
                 rhs: pl.Tensor[[2, 128, 64], pl.FP16],
-            ) -> pl.Tensor[[2, 16, 64], pl.FP32]:
+            ):
                 out_0 = pl.create_tensor([2, 16, 64], dtype=pl.FP32)
-                y = self.main_incore_0(lhs, rhs, out_0)
-                return y
+                _y = self.main_incore_0(lhs, rhs, out_0)
 
         # Expected line comes from the pre-pass IR, so it is not derived from the
         # pass output it is checking.

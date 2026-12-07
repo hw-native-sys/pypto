@@ -424,9 +424,10 @@ class TestMxScaleMemSpaces:
             def orchestration(
                 self,
                 source: pl.Tensor[[16, 8], pl.FP8E8M0, pl.MX_A_ZZ],
+                destination: pl.Out[pl.Tensor[[16, 8], pl.FP8E8M0, pl.MX_A_ZZ]],
             ) -> pl.Tensor[[16, 8], pl.FP8E8M0, pl.MX_A_ZZ]:
                 result, _ = pl.submit(self.kernel, source)
-                return result
+                return pl.assemble(destination, result, [0, 0])
 
         program = passes.classify_iter_arg_carry()(
             passes.materialize_runtime_scopes()(

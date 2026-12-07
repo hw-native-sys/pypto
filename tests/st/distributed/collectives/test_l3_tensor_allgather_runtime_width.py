@@ -85,10 +85,10 @@ def _build_runtime_width_program(n_ranks: int):
     @pl.jit.incore
     def gather_step(
         inp: pl.Tensor[[1, RUNTIME_N], pl.BF16],
-        out: pl.Out[pl.Tensor[[nr, RUNTIME_N], pl.BF16]],
         data: pl.InOut[pld.DistributedTensor[[nr, RUNTIME_N], pl.BF16]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[nr, RUNTIME_N], pl.BF16]:
+        out: pl.Out[pl.Tensor[[nr, RUNTIME_N], pl.BF16]],
+    ) -> None:
         # A dynamic symbol is resolvable in a body only when the body binds it
         # locally; the annotations above read the module-level constant.
         RUNTIME_N = pl.dynamic("RUNTIME_N")
@@ -101,16 +101,15 @@ def _build_runtime_width_program(n_ranks: int):
                 valid = pl.min(STAGE_CHUNK, RUNTIME_N - col)
                 chunk = pl.load(data, [r, col], [1, STAGE_CHUNK], valid_shape=[1, valid])
                 pl.store(chunk, [r, col], out)
-        return out
 
     @pl.jit
     def chip_orch(
         inp: pl.Tensor[[1, RUNTIME_N], pl.BF16],
-        out: pl.Out[pl.Tensor[[nr, RUNTIME_N], pl.BF16]],
         data: pl.InOut[pld.DistributedTensor[[nr, RUNTIME_N], pl.BF16]],
         signal: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-    ) -> pl.Tensor[[nr, RUNTIME_N], pl.BF16]:
-        return gather_step(inp, out, data, signal)
+        out: pl.Out[pl.Tensor[[nr, RUNTIME_N], pl.BF16]],
+    ) -> None:
+        gather_step(inp, data, signal, out)
 
     @pl.jit.host
     def host_orch(
@@ -125,7 +124,7 @@ def _build_runtime_width_program(n_ranks: int):
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [nr, RUNTIME_N], dtype=pl.BF16)
             sig = pld.window(signal_buf, [nr, 1], dtype=pl.INT32)
-            chip_orch(inputs[r], outputs[r], data, sig, device=r)
+            chip_orch(inputs[r], data, sig, outputs[r], device=r)
         return outputs
 
     return host_orch

@@ -1673,7 +1673,7 @@ class TestAutoTileMatmulL0MNTiling:
                 b1: pl.Tensor[[K, N], pl.INT8],
                 scratch: pl.Out[pl.Tensor[[M, N], pl.INT32]],
                 out: pl.Out[pl.Tensor[[M, N], pl.INT32]],
-            ) -> pl.Tensor[[M, N], pl.INT32]:
+            ) -> tuple[pl.Tensor[[M, N], pl.INT32], pl.Tensor[[M, N], pl.INT32]]:
                 a0_mat = pl.tile.load(a0, [0, 0], [M, K], target_memory=pl.Mem.Mat)
                 b0_mat = pl.tile.load(b0, [0, 0], [K, N], target_memory=pl.Mem.Mat)
                 produced = pl.tile.matmul(a0_mat, b0_mat)
@@ -1683,7 +1683,7 @@ class TestAutoTileMatmulL0MNTiling:
                 b1_mat = pl.tile.load(b1, [0, 0], [K, N], target_memory=pl.Mem.Mat)
                 result = pl.tile.matmul_bias(a1_mat, b1_mat, bias_mat)
                 out = pl.store(result, [0, 0], out)
-                return out
+                return bias_tensor, out
 
         After = passes.auto_tile_matmul_l0()(Before)
         printed = ir.python_print(After)
@@ -5502,15 +5502,15 @@ class Before:
         b: pl.Tensor[[{K}, 256], pl.BF16],
         identity: pl.Tensor[[64, 64], pl.BF16],
         slot_index: pl.Scalar[pl.INDEX],
-        outc: pl.Out[pl.Tensor[[{M}, 256], pl.FP32]],
         outd: {outd_direction}[pl.Tensor[[{M}, 256], pl.FP32]],
+        outc: pl.Out[pl.Tensor[[{M}, 256], pl.FP32]],
     ) -> tuple[pl.Tensor[[{M}, 256], pl.FP32], pl.Tensor[[{M}, 256], pl.FP32]]:
         at0: pl.Tile[
             [{M}, {K}], pl.BF16, pl.MemRef("input_mat_slots", slots=2)[0], pl.Mem.Mat
         ] = pl.load(a0, [0, 0], [{M}, {K}], target_memory=pl.Mem.Mat)
         bt = pl.load(b, [0, 0], [{K}, 256], target_memory=pl.Mem.Mat)
 {alias}        c = pl.tile.matmul({lhs}, bt)
-{output_alias}{early}{writer}{late}        return oc, od_final
+{output_alias}{early}{writer}{late}        return od_final, oc
 """
     before = passes.convert_to_ssa()(pl.parse_program(source))
     _storage_verify_source(before)

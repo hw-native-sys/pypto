@@ -232,10 +232,9 @@ def test_a_leading_axis_slice_keeps_its_layout_across_the_call():
         def main(
             self,
             b: pl.Tensor[[2, 512, 256], pl.BF16, pl.TensorView(layout=pl.TensorLayout.NZ)],
-        ) -> pl.Tensor[[512, 256], pl.BF16, pl.TensorView(layout=pl.TensorLayout.NZ)]:
+        ):
             shard = b[1]
-            out = self.nz_helper(shard)
-            return out
+            _out = self.nz_helper(shard)
 
     assert _verify(Prog) == []
 

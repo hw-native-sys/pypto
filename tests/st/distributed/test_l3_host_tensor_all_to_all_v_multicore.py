@@ -310,7 +310,7 @@ def _build_host_all_to_all_v_multicore_program(
         out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
         recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
+    ) -> None:
         # Two loops whose row ranges partition each sender's slot, so every
         # row of the window reaches `out` exactly once and `out` ends up
         # FULLY written. That matters: a `pl.Out` tensor is write-only on
@@ -361,7 +361,6 @@ def _build_host_all_to_all_v_multicore_program(
             valid_shape=[nr, stride],
         )
         pl.store(signal_values, [0, 0], signal_out)
-        return out, recv_out
 
     @pl.jit
     def consume_orch(
@@ -371,8 +370,8 @@ def _build_host_all_to_all_v_multicore_program(
         out: pl.Out[pl.Tensor[[total, SIZE], pl.FP32]],
         recv_out: pl.Out[pl.Tensor[[nr, 1], pl.INT32]],
         signal_out: pl.Out[pl.Tensor[[nr, stride], pl.INT32]],
-    ) -> tuple[pl.Tensor[[total, SIZE], pl.FP32], pl.Tensor[[nr, 1], pl.INT32]]:
-        return consume_step(data, recv_counts, signal, out, recv_out, signal_out)
+    ) -> None:
+        consume_step(data, recv_counts, signal, out, recv_out, signal_out)
 
     @pl.jit.host
     def host_orch(
@@ -381,7 +380,7 @@ def _build_host_all_to_all_v_multicore_program(
         outputs: pl.Out[pl.Tensor[[nr, total, SIZE], pl.FP32]],
         recv_outputs: pl.Out[pl.Tensor[[nr, nr, 1], pl.INT32]],
         signal_outputs: pl.Out[pl.Tensor[[nr, nr, stride], pl.INT32]],
-    ) -> tuple[pl.Tensor[[nr, total, SIZE], pl.FP32], pl.Tensor[[nr, nr, 1], pl.INT32]]:
+    ) -> None:
         input_buf = pld.alloc_window_buffer(total * SIZE * pl.FP32.get_byte())
         data_buf = pld.alloc_window_buffer(total * SIZE * pl.FP32.get_byte())
         # One INT32 per (peer, admitted block); stride >= B is what the
@@ -410,8 +409,6 @@ def _build_host_all_to_all_v_multicore_program(
 
         for r in pl.range(pld.world_size()):
             consume_orch(data, recv, signal, outputs[r], recv_outputs[r], signal_outputs[r], device=r)
-
-        return outputs, recv_outputs
 
     return host_orch
 

@@ -222,11 +222,11 @@ def test_uncalled_collective_does_not_provision_domains(
         def unused(
             self,
             inp: pld.DistributedTensor[[4, 16], pl.FP32],
+            counts: pld.DistributedTensor[[2, 1], pl.INT32],
+            index: pld.DistributedTensor[[2, 4], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[8, 16], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-            counts: pld.DistributedTensor[[2, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-            index: pld.DistributedTensor[[2, 4], pl.INT32],
         ) -> pld.DistributedTensor[[8, 16], pl.FP32]:
             return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=2)
 

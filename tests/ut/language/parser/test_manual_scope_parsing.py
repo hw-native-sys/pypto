@@ -113,14 +113,16 @@ class TestManualScopeParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a = self.k1(x)
-                return a
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _a = self.k1(x, k1_out)
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -142,19 +144,24 @@ class TestManualScopeParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.k1, x)
-                    b, _ = pl.submit(self.k2, x, deps=[a_tid])
-                return b
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.k1, x, k1_out)
+                    k2_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _b, _ = pl.submit(self.k2, x, k2_out, deps=[a_tid])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -221,14 +228,16 @@ class Prog:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, _ = pl.submit(self.k1, x, deps=[None])
-                return a
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _a, _ = pl.submit(self.k1, x, k1_out, deps=[None])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -286,20 +295,25 @@ class Prog:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def k2(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k2(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # No manual_scope wrapper — auto OverlapMap stays on; the
                 # explicit deps= entry is added on top.
-                a, a_tid = pl.submit(self.k1, x)
-                b, _ = pl.submit(self.k2, x, deps=[a_tid])
-                return b
+                k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                a, a_tid = pl.submit(self.k1, x, k1_out)
+                k2_out = pl.create_tensor([64], dtype=pl.FP32)
+                _b, _ = pl.submit(self.k2, x, k2_out, deps=[a_tid])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -337,14 +351,16 @@ class Prog:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def k1(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def k1(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a = pl.submit(self.k1, x)  # noqa: F841 — checked via IR
-                return x
+                    k1_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a = pl.submit(self.k1, x, k1_out)  # noqa: F841 — checked via IR
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -370,12 +386,11 @@ class Prog:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s1") as t1:
                     y: pl.Tensor[[64], pl.FP32] = x
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s2", deps=[t1]) as _t2:
-                    z: pl.Tensor[[64], pl.FP32] = y
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = y
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -421,12 +436,11 @@ class Prog:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s1") as t1:
                     y: pl.Tensor[[64], pl.FP32] = x
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s2", deps=[t1]) as _t2:
-                    z: pl.Tensor[[64], pl.FP32] = y
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = y
 
         printed = str(Prog)
         # Surface checks: the two attr-driven clauses must be in the dump.
@@ -450,10 +464,9 @@ class Prog:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 w: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.at(level=pl.Level.CORE_GROUP, no_dep_args=[w]):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, w)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, w)
 
         printed = str(Prog)
         assert "no_dep_args=[w]" in printed
@@ -471,7 +484,7 @@ class Prog:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 w: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s1") as t1:
                     a: pl.Tensor[[64], pl.FP32] = x
                 with pl.at(
@@ -480,8 +493,7 @@ class Prog:
                     deps=[t1],
                     no_dep_args=[w],
                 ) as _t2:
-                    b: pl.Tensor[[64], pl.FP32] = pl.add(a, w)
-                return b
+                    _b: pl.Tensor[[64], pl.FP32] = pl.add(a, w)
 
         printed = str(Prog)
         assert "as t1" in printed
@@ -534,10 +546,9 @@ class TestPlAtNoDepArgsParsing:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 w: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.at(level=pl.Level.CORE_GROUP, no_dep_args=[w]):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, w)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, w)
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -562,7 +573,7 @@ class TestPlAtNoDepArgsParsing:
                 self,
                 x: pl.Tensor[[64], pl.FP32],
                 w: pl.Tensor[[64], pl.FP32],
-            ) -> pl.Tensor[[64], pl.FP32]:
+            ):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s1") as t1:
                     a: pl.Tensor[[64], pl.FP32] = x
                 with pl.at(
@@ -571,8 +582,7 @@ class TestPlAtNoDepArgsParsing:
                     deps=[t1],
                     no_dep_args=[w],
                 ) as _t2:
-                    b: pl.Tensor[[64], pl.FP32] = pl.add(a, w)
-                return b
+                    _b: pl.Tensor[[64], pl.FP32] = pl.add(a, w)
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -645,10 +655,9 @@ class TestPlAtNoDepArgsParsing:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, no_dep_args=[]):
-                    y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -708,23 +717,28 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
-                        a, t = pl.submit(self.producer, x)
+                        producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        a, t = pl.submit(self.producer, x, producer_out)
                         tids[n] = t
                     for n in pl.parallel(4):
-                        b, _ = pl.submit(self.consumer, x, deps=[tids[n]])
-                return b
+                        consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        _b, _ = pl.submit(self.consumer, x, consumer_out, deps=[tids[n]])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -748,28 +762,35 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    seed_a, seed_tid = pl.submit(self.producer, x)
+                    producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    seed_a, seed_tid = pl.submit(self.producer, x, producer_out)
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
-                        a, t = pl.submit(self.producer, x)
+                        producer_out_2 = pl.create_tensor([64], dtype=pl.FP32)
+                        a, t = pl.submit(self.producer, x, producer_out_2)
                         tids[n] = t
                     for k in pl.parallel(2):
-                        b, _ = pl.submit(
+                        consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        _b, _ = pl.submit(
                             self.consumer,
                             x,
+                            consumer_out,
                             deps=[seed_tid, tids[2 * k], tids[2 * k + 1]],
                         )
-                return b
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -799,22 +820,27 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(K, pl.TASK_ID)
                     for n in pl.parallel(K):
-                        a, t = pl.submit(self.producer, x)
+                        producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        a, t = pl.submit(self.producer, x, producer_out)
                         tids[n] = t
-                    b, _ = pl.submit(self.consumer, x, deps=[tids[k] for k in range(K)])
-                return b
+                    consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _b, _ = pl.submit(self.consumer, x, consumer_out, deps=[tids[k] for k in range(K)])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -839,29 +865,35 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(K, pl.TASK_ID)
                     for n in pl.parallel(K):
-                        a, t = pl.submit(self.producer, x)
+                        producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        a, t = pl.submit(self.producer, x, producer_out)
                         tids[n] = t
                     # _FORM2_SKIP_INDEX is a module-level Python int (1) — the
                     # filter resolves at parse time and excludes one slot, so
                     # the synthesized array has K-1 entries.
-                    b, _ = pl.submit(
+                    consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _b, _ = pl.submit(
                         self.consumer,
                         x,
+                        consumer_out,
                         deps=[tids[k] for k in range(K) if k != _FORM2_SKIP_INDEX],
                     )
-                return b
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -883,22 +915,29 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
                     tids = pl.array.create(4, pl.TASK_ID)
                     for n in pl.parallel(4):
-                        a, t = pl.submit(self.producer, x)
+                        producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                        a, t = pl.submit(self.producer, x, producer_out)
                         tids[n] = t
-                    b, _ = pl.submit(self.consumer, x, deps=[tids[k] for k in _FORM2_INDEX_LIST])
-                return b
+                    consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _b, _ = pl.submit(
+                        self.consumer, x, consumer_out, deps=[tids[k] for k in _FORM2_INDEX_LIST]
+                    )
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -979,20 +1018,26 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def producer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def producer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.InCore)
-            def consumer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                return x
+            def consumer(
+                self, x: pl.Tensor[[64], pl.FP32], out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                return pl.assemble(out, x, [0])
 
             @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.manual_scope():
-                    a, a_tid = pl.submit(self.producer, x)
-                    b, b_tid = pl.submit(self.producer, x)
-                    c, _ = pl.submit(self.consumer, x, deps=[a_tid, b_tid])
-                return c
+                    producer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    a, a_tid = pl.submit(self.producer, x, producer_out)
+                    producer_out_2 = pl.create_tensor([64], dtype=pl.FP32)
+                    b, b_tid = pl.submit(self.producer, x, producer_out_2)
+                    consumer_out = pl.create_tensor([64], dtype=pl.FP32)
+                    _c, _ = pl.submit(self.consumer, x, consumer_out, deps=[a_tid, b_tid])
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -1112,15 +1157,14 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s1") as t1:
                     y: pl.Tensor[[64], pl.FP32] = x
                 tids = pl.array.create(1, pl.TASK_ID)
                 tids[0] = t1
                 # Per-element read on the pl.at deps= site.
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="s2", deps=[tids[0]]):
-                    z: pl.Tensor[[64], pl.FP32] = y
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = y
 
         fn = Prog.get_function("main")
         assert fn is not None
@@ -1157,7 +1201,7 @@ class TestSubmitDepsPerElementAndComprehension:
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.Opaque)
-            def main(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main(self, x: pl.Tensor[[64], pl.FP32]):
                 # Seed K producer scopes; collect their TaskIds in an array.
                 tids = pl.array.create(K, pl.TASK_ID)
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="p0") as t0:
@@ -1175,8 +1219,7 @@ class TestSubmitDepsPerElementAndComprehension:
                     name_hint="consumer",
                     deps=[tids[k] for k in range(K)],
                 ):
-                    z: pl.Tensor[[64], pl.FP32] = y2
-                return z
+                    _z: pl.Tensor[[64], pl.FP32] = y2
 
         fn = Prog.get_function("main")
         assert fn is not None

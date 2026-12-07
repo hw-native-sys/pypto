@@ -326,12 +326,15 @@ def _returned_coefficient(rows, strided):
     def kernel(
         src: pl.Tensor[[rows, 64], pl.FP32],
         table: pl.Tensor[[rows, 8], pl.FP32],
+        codes_out: pl.Out[pl.Tensor[[rows, 64], pl.INT8]],
+        scale_out: pl.Out[pl.Tensor[[rows, 1], pl.FP32]],
     ) -> tuple[pl.Tensor[[rows, 64], pl.INT8], pl.Tensor[[rows, 1], pl.FP32]]:
         if strided:
             scale = pl.slice(pl.mul(table, 2.0), [rows, 1], [0, 1])
         else:
             scale = pl.full([rows, 1], dtype=pl.FP32, value=3.0)
-        codes = pl.quant(src, scale)
+        codes = pl.assemble(codes_out, pl.quant(src, scale), [0, 0])
+        scale = pl.assemble(scale_out, scale, [0, 0])
         return codes, scale
 
     @pl.jit
@@ -341,7 +344,9 @@ def _returned_coefficient(rows, strided):
         out: pl.Out[pl.Tensor[[rows, 64], pl.INT8]],
         coefficient: pl.Out[pl.Tensor[[rows, 1], pl.FP32]],
     ):
-        codes, scale = kernel(src, table)
+        codes = pl.create_tensor([rows, 64], dtype=pl.INT8)
+        scale = pl.create_tensor([rows, 1], dtype=pl.FP32)
+        codes, scale = kernel(src, table, codes, scale)
         with pl.at(level=pl.Level.CORE_GROUP):
             values = pl.tile.load(codes, [0, 0], [rows, 64])
             column = pl.tile.load(scale, [0, 0], [padded_rows, 1], valid_shape=[rows, 1])
