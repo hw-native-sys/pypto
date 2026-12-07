@@ -111,7 +111,7 @@ create_tensor = create
 def full(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     dtype: DataType,
-    value: int | float,
+    value: int | float | ConstInt | ConstFloat,
     span: Span | None = None,
 ) -> Call:
     """Create a tensor of specified shape filled with a constant value.
@@ -127,6 +127,8 @@ def full(
     """
     actual_span = _get_span_or_capture(span)
     shape_tuple = _to_make_tuple(shape, actual_span)
+    if isinstance(value, (ConstInt, ConstFloat)):
+        value = value.value
     if isinstance(value, int):
         value_expr = ConstInt(value, dtype, actual_span)
     else:
