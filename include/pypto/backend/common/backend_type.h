@@ -12,16 +12,7 @@
 #ifndef PYPTO_BACKEND_COMMON_BACKEND_TYPE_H_
 #define PYPTO_BACKEND_COMMON_BACKEND_TYPE_H_
 
-namespace pypto::backend {
-
-/**
- * @brief Backend type identifier for selecting backend instance
- */
-enum class BackendType {
-  Ascend910,  ///< 910 backend (A2/A3 PTO assembly codegen)
-  Ascend950,  ///< 950 PTO backend
-};
-
-}  // namespace pypto::backend
+// Compatibility include for clients using the original selection API.
+#include "pypto/backend/backend_type.h"  // IWYU pragma: export
 
 #endif  // PYPTO_BACKEND_COMMON_BACKEND_TYPE_H_

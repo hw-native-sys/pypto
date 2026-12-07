@@ -35,6 +35,7 @@ from pypto.pypto_core.passes import (
     PassContext,
     VerificationLevel,
     VerificationMode,
+    check_backend_support,
 )
 
 from . import directions as directions
@@ -95,6 +96,7 @@ __all__ = [
     "CompiledProgram",
     "DistributedCompiledProgram",
     "DistributedConfig",
+    "check_backend_support",
     "PassManager",
     "OptimizationStrategy",
     "PassDumpLevel",

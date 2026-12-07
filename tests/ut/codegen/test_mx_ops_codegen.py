@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pypto.language as pl
 import pytest
-from pypto import InternalError, ir
+from pypto import Error, InternalError, ir
 from pypto.backend import BackendType, pto_backend, reset_for_testing, set_backend_type
 from pypto.backend._ptoas_fp4 import uses_native_fp4_mx
 from pypto.backend._ptoas_locate import find_ptoas_binary
@@ -1064,7 +1064,7 @@ class TestMxMatmulCodegen:
                 )
                 pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"matmul_mx.*only supported.*Ascend950.*a5.*a2a3"):
+        with pytest.raises(Error, match=r"Backend '910' \(a2a3\): tile\.matmul_mx is not supported"):
             _run_default_pipeline(Program, BackendType.Ascend910)
 
     @pytest.mark.ptoas_compile
@@ -1464,7 +1464,7 @@ class TestMxMatmulCodegen:
             ):
                 pl.store(pl.load(src, [0, 0], [16, 64]), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"(?:4-bit )?dtype .*not supported.*a2a3"):
+        with pytest.raises(Error, match=r"(?:4-bit )?dtype .*not supported.*a2a3"):
             _emit_incore_mlir(Program, BackendType.Ascend910)
 
     @pytest.mark.parametrize("dtype", [pl.INT4, pl.UINT4, pl.HF4])
@@ -1479,7 +1479,7 @@ class TestMxMatmulCodegen:
             ):
                 pl.store(pl.load(src, [0, 0], [16, 64]), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"4-bit dtype.*not supported.*a5.*packed FP4E2M1X2"):
+        with pytest.raises(Error, match=r"4-bit dtype.*not supported.*a5.*packed FP4E2M1X2"):
             _emit_incore_mlir(Program)
 
     @pytest.mark.parametrize(

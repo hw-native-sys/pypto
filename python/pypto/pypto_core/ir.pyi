@@ -3449,6 +3449,9 @@ def level_to_linqu_level(level: Level) -> int:
         Integer Linqu level (0-7)
     """
 
+def get_public_op_names() -> list[str]:
+    """Return sorted registry names of user-facing IR operators."""
+
 def is_op_registered(op_name: str) -> bool:
     """Check if an operator is registered.
 

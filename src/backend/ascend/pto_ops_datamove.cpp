@@ -594,8 +594,7 @@ static std::string MakeTileAssembleCodegenPTO(AscendPtoTarget pto_target, const 
 // because ptoas types pto.subview's `sizes` as a static I64ArrayAttr while
 // `valid_row`/`valid_col` are Optional<Index> SSA operands (PTOOps.td SubViewOp) —
 // so only the valid side, and the GM partition_view sizes, can be dynamic.
-static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const CallPtr& op,
-                                           codegen::CodegenBase& codegen_base) {
+static std::string MakeGatherRowCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 5 || op->args_.size() == 6, op->span_)
       << "tile.gather_row requires 5-6 arguments "
@@ -684,7 +683,8 @@ static std::string MakeGatherRowCodegenPTO(AscendPtoTarget pto_target, const Cal
   const auto& source_view = src_tensor_type->tensor_view_;
   const bool mx_scale = source_view.has_value() && source_view->layout == ir::TensorLayout::MX_A_ND;
   if (mx_scale) {
-    CHECK_SPAN(pto_target == AscendPtoTarget::kA5, op->span_) << "MX_A_ND gather requires A5";
+    const auto support = codegen.GetBackend().CheckTypeSupport(src_tensor_type, true);
+    CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
     CHECK_SPAN(!codegen.IsTileViewName(input_dst) && !codegen.IsTileViewName(dst), op->span_)
         << "MX_A_ND gather destination must be a packed local Mat allocation";
   }
@@ -2213,9 +2213,17 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return MakeTMovX2ZzCodegenPTO(op, codegen);
   });
 
-  reg("tile.gather_row", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeGatherRowCodegenPTO(pto_target, op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.gather_row")) {
+    backend.RegisterOp("tile.gather_row")
+        .f_check_support([&backend](const CallPtr& call) {
+          return call->args_.size() > 1 && call->args_[1]
+                     ? backend.CheckTypeSupport(call->args_[1]->GetType(), true)
+                     : OpSupportResult{OpSupportStatus::Unknown, "missing gather source"};
+        })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeGatherRowCodegenPTO(op, codegen);
+        });
+  }
 
   auto emit_extract = [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);

@@ -41,6 +41,7 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/hardware_loop_capability.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
@@ -48,13 +49,17 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "pypto/sync/resource_catalog.h"
 
@@ -101,6 +106,18 @@ void TestExtensionRegistration() {
   assert(!backend.FindIsaMacroResources("pto::comm::TPUT"));
   assert(!backend.GetSyncResourceCatalog());
   backend.RegisterExtension(&loop);
+  assert(backend.GetCapabilities().empty() && !backend.HasCapability("other.extension"));
+  const auto composite = [](const auto&) {
+    return pypto::backend::OpSupportResult{pypto::backend::OpSupportStatus::Supported, ""};
+  };
+  backend.RegisterOpSupportRule("test.composite", composite);
+  assert(ExpectValueError([&] {
+           backend.RegisterOpSupportRule("test.composite", composite);
+         }).find("test.composite") != std::string::npos);
+  const auto unknown_op = backend.CheckOpSupport("test.absent");
+  assert(unknown_op.status == pypto::backend::OpSupportStatus::Unsupported);
+  assert(unknown_op.reason == "test.absent is not supported on backend 'test-target'");
+  assert(backend.CheckOpSupport("test.composite").status == pypto::backend::OpSupportStatus::Supported);
   const auto* cap = backend.GetExtension<pypto::backend::HardwareLoopCapability>();
   assert(cap == &loop);
   assert(cap->profile.supported && cap->profile.counter_bits == 24);
@@ -353,6 +370,10 @@ void TestSupportAndAliasRules(const b::Backend& backend, bool is_910) {
   assert(backend.CheckOpSupport("tile.matmul_mx").status == (is_910 ? unsupported : supported));
   ExpectSupport(backend, Call("tile.matmul_mx", {}), !is_910);
   assert(backend.CheckOpSupport("tile.cmp").status == supported);
+  for (const auto* op : {"buffer.cast", "buffer.gather"}) {
+    assert(backend.CheckOpSupport(op).status == (is_910 ? supported : unsupported));
+  }
+  assert(backend.CheckOpSupport("buffer.copy").status == supported);
 
   const auto src = Tile(DataType::INT32, ir::MemorySpace::Vec);
   const auto scalar = std::make_shared<ir::ConstInt>(0, DataType::INT32, ir::Span::unknown());
@@ -429,6 +450,39 @@ void TestBuiltInBackends() {
     assert(ir::GetFixpipeExtractError(*backend, extract) ==
            "tile.extract FIXPIPE requires an Acc source and Mat destination");
     TestSupportAndAliasRules(*backend, is_910);
+    assert(backend->HasCapability(b::ir_capabilities::kHardwareLoop) == !is_910);
+    assert(!backend->HasCapability("unknown.feature"));
+    for (const auto& cap : backend->GetCapabilities()) {
+      assert(!cap.summary.empty() && backend->HasCapability(cap.id));
+    }
+    for (const char* name : {"reg.add", "simt.thread_idx", "tensor.quant", "tile.tquant_mx"}) {
+      assert((backend->CheckOpSupport(name).status == b::OpSupportStatus::Supported) != is_910);
+    }
+    auto span = ir::Span::unknown();
+    auto empty = std::make_shared<ir::SeqStmts>(std::vector<ir::StmtPtr>{}, span);
+    auto region = std::make_shared<ir::RegScopeStmt>("regs", empty, span);
+    auto vf =
+        std::make_shared<ir::Function>("vf", std::vector<ir::VarPtr>{}, std::vector<ir::ParamDirection>{},
+                                       std::vector<ir::TypePtr>{}, region, span, ir::FunctionType::VF);
+    auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{vf}, "P", span);
+    assert((backend->CheckStmtSupport(region, false).status == b::OpSupportStatus::Unsupported) == is_910);
+    auto iv = std::make_shared<ir::Var>("i", std::make_shared<ir::ScalarType>(DataType::INDEX), span);
+    auto zero = std::make_shared<ir::ConstInt>(0, DataType::INDEX, span);
+    auto two = std::make_shared<ir::ConstInt>(2, DataType::INDEX, span);
+    auto one = std::make_shared<ir::ConstInt>(1, DataType::INDEX, span);
+    auto loop_body = std::make_shared<ir::ControlFlowBody>(empty, std::vector<ir::ExprPtr>{}, span);
+    auto hw_loop = std::make_shared<ir::ForStmt>(iv, zero, two, one, std::vector<ir::IterArgPtr>{}, loop_body,
+                                                 std::vector<ir::VarPtr>{}, span, ir::ForKind::Sequential,
+                                                 std::vector<std::pair<std::string, std::any>>{},
+                                                 std::vector<std::string>{}, ir::HardwareLoopPolicy::Require);
+    assert(backend->CheckStmtSupport(hw_loop, /*in_reg_scope=*/false).status ==
+           b::OpSupportStatus::Unsupported);
+    assert((backend->CheckStmtSupport(hw_loop, /*in_reg_scope=*/true).status ==
+            b::OpSupportStatus::Unsupported) == is_910);
+    assert((backend->CheckFunctionSupport(vf).status == b::OpSupportStatus::Unsupported) == is_910);
+    assert((backend->CheckTypeSupport(ir::RegType::GetUReg(), true).status ==
+            b::OpSupportStatus::Unsupported) == is_910);
+    assert(ir::VerifyBackendCapabilities(program, *backend).size() == (is_910 ? 2 : 0));
     TestStorageRules(*backend, is_910);
     TestL0Spec(*backend, is_910);
     TestCrossCore(*backend, is_910);

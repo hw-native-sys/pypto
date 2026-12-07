@@ -73,6 +73,11 @@ struct AscendTargetSpec {
   AscendToolchainSpec toolchain;
   AscendKernelAbiSpec kernel_abi;
   AscendMemorySpec memory;
+  bool supports_matmul_tf32;
+  bool supports_extended_cache_policy;
+  bool supports_atomic_add_bf16;
+  bool supports_intra_block_pipe_s;
+  int max_intra_block_static_event_id;
 };
 
 [[nodiscard]] OpSupportResult CheckAscendIncoreDataTypeSupport(const AscendTargetSpec& spec,

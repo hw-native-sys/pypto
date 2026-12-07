@@ -14,8 +14,48 @@ PyPTO 面向两代 Ascend。`backend_type` 在编译期选择其一，它同时�
 | GM pipe buffer 注入 | 支持（`InjectGMPipeBuffer` 受 backend 门控） | 无 |
 | 多跳 `tile.cast` 展开 | 不需要 | `INT32 -> FP16` 经 FP32 展开（[精度](../precision/00-workflow.md)） |
 | MX matmul 系列 | 无 | 支持 |
+| `pl.hardware_loop` | 不支持 | 支持，在 `pl.reg_scope()` 内使用 |
 
 逐算子的支持情况见 [PTOAS 算子状态](../../dev/ptoas-op-status.md)，那张表是生成的而非手工维护；上表覆盖的是用户会撞上的特性级差异。
+
+## 前端能力查询
+
+使用 `pl.mx` 访问 MX 算子、缩放布局和打包的 FP4 类型。原有顶层名称仍是别名。寄存器与 SIMT 算子分别位于 `pl.reg` 和 `pl.simt`。对已解析的 `program` 指定后端进行查询，不会改变当前编译目标。
+
+```python
+import pypto.language as pl
+from pypto import backend, ir
+
+targets = pl.capabilities.supported_backends(pl.mx.quant_mx)
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
+pl.capabilities.is_supported(pl.matmul, target, param="tf32_mode")
+pl.capabilities.get_contract(pl.store).param_capabilities
+diagnostics = ir.check_backend_support(program, target)
+```
+
+分布式接口 `pld.tensor.indexed_all_to_all_v` 依赖 URMA。
+
+| 能力 ID | Ascend910 | Ascend950 |
+| ------- | --------- | --------- |
+| `ir.reg_scope` | 不支持 | 支持 |
+| `ir.simt_scope` | 不支持 | 支持 |
+| `ir.mx_quant` | 不支持 | 支持 |
+| `ir.packed_fp4` | 不支持 | 支持 |
+| `ir.matmul_tf32` | 不支持 | 支持 |
+| `ir.matmul_fp8` | 不支持 | 支持 |
+| `ir.row_quant` | 不支持 | 支持 |
+| `ir.hardware_loop` | 不支持 | 支持 |
+| `ascend.urma_async` | 不支持 | 支持 |
+| `ascend.ccu_collective` | 不支持 | 支持 |
+| `ascend.manual_buffer_token` | 不支持 | 支持 |
+| `ascend.direct_peer_push` | 不支持 | 支持 |
+| `ascend.extended_cache_policy` | 不支持 | 支持 |
+| `ascend.atomic_add_bf16` | 支持 | 不支持 |
+| `ascend.high_precision_algorithm` | 不支持 | 支持 |
+| `ascend.intra_block_pipe_s` | 不支持 | 支持 |
+| `ascend.extended_intra_block_event_ids` | 不支持 | 支持 |
+
+能力描述特性，具体算子还需要相应的下降实现。`list_apis(tier=ApiTier.FEATURE_GATED)` 列出受能力约束的契约，`support_matrix()` 按后端报告可用性。对于 `div`、`log`、`recip` 和 `fmod`，查询 `high_precision` 表示是否原生选择该算法。在 Ascend910 上编译会发出 `HighPrecisionIgnored` 并采用默认精度。
 
 ## 内存规划器
 

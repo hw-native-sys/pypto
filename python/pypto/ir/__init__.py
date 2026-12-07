@@ -31,6 +31,7 @@ from pypto.pypto_core.passes import (
     PassContext,
     VerificationLevel,
     VerificationMode,
+    check_backend_support,
 )
 
 # Import call-site direction helpers (input/output/inout/...) for hand-written IR.
@@ -115,6 +116,7 @@ __all__ = [
     "VerificationMode",
     "VerificationLevel",
     "PassContext",
+    "check_backend_support",
     "DiagnosticPhase",
     "DiagnosticCheck",
     "DiagnosticCheckSet",

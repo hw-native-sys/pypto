@@ -739,6 +739,15 @@ const OpRegistryEntry& OpRegistry::GetEntry(const std::string& op_name) const {
   return it->second;
 }
 
+std::vector<std::string> OpRegistry::GetPublicOpNames() const {
+  std::vector<std::string> names;
+  for (const auto& [name, entry] : registry_) {
+    if (!entry.IsInternalOnly()) names.push_back(name);
+  }
+  std::sort(names.begin(), names.end());
+  return names;
+}
+
 OpPtr OpRegistry::GetOp(const std::string& op_name) const {
   auto it = registry_.find(op_name);
   CHECK(it != registry_.end()) << "Operator '" + op_name + "' not found in registry";

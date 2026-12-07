@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -303,7 +304,7 @@ static std::string MatmulAttrs(const CallPtr& op, codegen::PTOCodegen& codegen) 
   auto attrs =
       (ir::IsOp(op, "tile.matmul") || ir::IsOp(op, "tile.matmul_acc") || ir::IsOp(op, "tile.matmul_bias"))
           ? codegen::FormatMatmulTf32Attr(
-                op, codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch)
+                op, codegen.GetBackend().RequireExtension<AscendTargetSpec>().supports_matmul_tf32)
           : "";
   auto phase = AccPhaseAttr(op);
   if (attrs.empty()) return phase;
@@ -333,20 +334,9 @@ static bool IsOrdinaryGemv(const CallPtr& op) {
 /// for PTOAS to accept or reject, exactly as before.
 static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t rhs_index,
                                    codegen::PTOCodegen& codegen) {
-  if (op->args_.size() <= std::max(lhs_index, rhs_index)) return;
-  auto lhs = As<ir::TileType>(op->args_[lhs_index]->GetType());
-  auto rhs = As<ir::TileType>(op->args_[rhs_index]->GetType());
-  if (!lhs || !rhs) return;
-  const auto family = IsOrdinaryGemv(op) ? backend::CubeOpFamily::kGemv : backend::CubeOpFamily::kMatmul;
-  const auto* pair = backend::FindCubeOperandPair(family, lhs->dtype_, rhs->dtype_);
-  if (pair == nullptr) return;
-  const std::string arch =
-      codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch;
-  CHECK_SPAN(pair->SupportsArch(arch), op->span_)
-      << op->op_->name_ << " operand dtypes " << lhs->dtype_.ToString() << " x " << rhs->dtype_.ToString()
-      << " are not supported on the '" << arch << "' backend; it multiplies "
-      << backend::DescribeCubeOperandPairs(family, arch)
-      << ". Mixed and 1-byte float operand pairs require the Ascend950 ('a5') backend.";
+  const auto family = IsOrdinaryGemv(op) ? CubeOpFamily::kGemv : CubeOpFamily::kMatmul;
+  const auto support = CheckAscendMatmulSupport(codegen.GetBackend(), family, op, lhs_index, rhs_index);
+  CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
 }
 
 /// A GEMV accumulator re-typed so its *type* carries the static valid extents.
@@ -1171,6 +1161,16 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     reg_entry.f_codegen([pto_op, arity, i32_operand_idx](const CallPtr& op, codegen::CodegenBase& codegen) {
       return MakeNaryCodegenPTO(pto_op, arity, op, codegen, i32_operand_idx);
     });
+    if (std::string_view(entry.op_name) == "tile.gather") {
+      reg_entry.f_check_support([&backend](const CallPtr& call) {
+        for (const auto& arg : call->args_) {
+          if (!arg) return OpSupportResult{OpSupportStatus::Unknown, "missing gather operand"};
+          const auto result = backend.CheckTypeSupport(arg->GetType(), false);
+          if (result.status != OpSupportStatus::Supported) return result;
+        }
+        return OpSupportResult{OpSupportStatus::Supported, ""};
+      });
+    }
     if (RequiresRowMajorLayout(entry.op_name)) {
       for (size_t i = 0; i < arity; ++i) {
         reg_entry.set_input_layout(i, ir::TileLayout::row_major);
@@ -1659,26 +1659,38 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     };
   };
 
-  reg("tile.matmul", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul", 2, op, codegen);
-  });
-  reg("tile.matmul_acc", make_acc_codegen("pto.tmatmul.acc", "pto.tmatmul"));
-  reg("tile.matmul_bias", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul.bias", 3, op, codegen);
-  });
-  reg("tile.gemv", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv", 2, op, codegen);
-  });
-  reg("tile.gemv_acc", make_acc_codegen("pto.tgemv.acc", "pto.tgemv"));
+  auto reg_matrix = [&](const char* name, CubeOpFamily family, size_t lhs, BackendCodegenFunc emit) {
+    if (!ShouldRegister(exclude_ops, name)) return;
+    backend.RegisterOp(name)
+        .f_check_support([&backend, family, lhs](const CallPtr& call) {
+          return CheckAscendMatmulSupport(backend, family, call, lhs, lhs + 1);
+        })
+        .f_codegen(std::move(emit));
+  };
+  reg_matrix("tile.matmul", CubeOpFamily::kMatmul, 0,
+             [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+               return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul", 2, op, codegen);
+             });
+  reg_matrix("tile.matmul_acc", CubeOpFamily::kMatmul, 1, make_acc_codegen("pto.tmatmul.acc", "pto.tmatmul"));
+  reg_matrix("tile.matmul_bias", CubeOpFamily::kMatmul, 0,
+             [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+               return MakePhasedMatmulCodegenPTO(pto_target, "pto.tmatmul.bias", 3, op, codegen);
+             });
+  reg_matrix("tile.gemv", CubeOpFamily::kGemv, 0,
+             [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+               return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv", 2, op, codegen);
+             });
+  reg_matrix("tile.gemv_acc", CubeOpFamily::kGemv, 1, make_acc_codegen("pto.tgemv.acc", "pto.tgemv"));
   reg("tile.matmul_mx", make_mx_codegen("pto.tmatmul.mx", 4));
   reg("tile.matmul_mx_acc", make_mx_acc_codegen("pto.tmatmul.mx.acc"));
   reg("tile.matmul_mx_bias", make_mx_codegen("pto.tmatmul.mx.bias", 5));
   reg("tile.gemv_mx", make_mx_gemv_codegen("pto.tgemv.mx", 4));
   reg("tile.gemv_mx_acc", make_mx_gemv_codegen("pto.tgemv.mx.acc", 5, /*accumulates=*/true));
   reg("tile.gemv_mx_bias", make_mx_gemv_codegen("pto.tgemv.mx.bias", 5));
-  reg("tile.gemv_bias", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv.bias", 3, op, codegen);
-  });
+  reg_matrix("tile.gemv_bias", CubeOpFamily::kGemv, 0,
+             [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+               return MakePhasedMatmulCodegenPTO(pto_target, "pto.tgemv.bias", 3, op, codegen);
+             });
 }
 }  // namespace backend
 }  // namespace pypto

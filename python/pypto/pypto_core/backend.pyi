@@ -124,6 +124,16 @@ class AscendTargetSpec:
     @property
     def honors_high_precision_algorithm(self) -> bool: ...
     @property
+    def supports_matmul_tf32(self) -> bool: ...
+    @property
+    def supports_extended_cache_policy(self) -> bool: ...
+    @property
+    def supports_atomic_add_bf16(self) -> bool: ...
+    @property
+    def supports_intra_block_pipe_s(self) -> bool: ...
+    @property
+    def max_intra_block_static_event_id(self) -> int: ...
+    @property
     def supports_packed_fp4_incore(self) -> bool: ...
     @property
     def gm_access_granularity_bytes(self) -> int: ...
@@ -225,6 +235,17 @@ class OpScratchPlan:
     @property
     def reason(self) -> str: ...
 
+class BackendCapability:
+    """Read-only descriptor owned by an IR dialect or architecture family."""
+
+    @property
+    def id(self) -> str: ...
+    @property
+    def summary(self) -> str: ...
+    @property
+    def note(self) -> str: ...
+    def __repr__(self) -> str: ...
+
 class Backend:
     """Abstract backend base class."""
 
@@ -241,6 +262,13 @@ class Backend:
     def get_isa_macro_names(self) -> list[str]:
         """Sorted qualified macro names with registered signal occupancy for this target."""
         ...
+    def get_capabilities(self) -> list[BackendCapability]:
+        """Describe capabilities available on this backend."""
+    def has_capability(self, capability_id: str) -> bool:
+        """Return whether this backend declares the ID."""
+    def check_type_support(self, type: ir.Type, in_device_context: bool = True) -> OpSupportResult:
+        """Check a type in its host or device context."""
+
     @overload
     def check_op_support(self, op_name: str) -> OpSupportResult:
         """Query operator registration on this backend."""
@@ -368,6 +396,9 @@ def get_backend_type() -> BackendType:
         ValueError: If backend type has not been configured
     """
     ...
+
+def get_built_in_backends() -> list[Backend]:
+    """Return all registered built-in backend singletons."""
 
 def get_backend_instance(backend_type: BackendType) -> Backend:
     """

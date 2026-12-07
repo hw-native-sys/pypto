@@ -339,6 +339,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         pm = PassManager.get_strategy(
             strategy,
             backend=_backend_core.get_backend_instance(effective_backend_type),
+            verify_backend_capabilities=(operation == "compile" and vlevel != _passes.VerificationLevel.NONE),
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
         with passes_stage:

@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     # The lazy shim below resolves these at runtime (first access), so the
     # dialect tier imports without the parser package; static readers see the
     # declarations here, and the parser still imports nothing at module load.
-    from . import parser
+    from . import capabilities, parser
     from .parser.decorator import InlineFunction, function, inline, program
     from .parser.text_parser import loads, loads_program, parse, parse_program
 
@@ -95,6 +95,7 @@ from .dsl_api import (
     yield_,
 )
 from .op import array_ops as array
+from .op import mx_ops as mx
 from .op import prefetch_ops as prefetch
 from .op import reg_ops as reg
 from .op import simt_ops as simt
@@ -303,7 +304,8 @@ Mem = MemorySpace
 # typing) is shared with the tracing frontend and must import without the
 # parser package. PEP 562 keeps every ``pl.<name>`` spelling below working on
 # first access. Names are cached into module globals after the first hit.
-_LAZY_PARSER_MODULES: dict[str, str] = {
+_LAZY_MODULES: dict[str, str] = {
+    "capabilities": "pypto.language.capabilities",
     "parser": "pypto.language.parser",
     "InlineFunction": "pypto.language.parser.decorator",
     "function": "pypto.language.parser.decorator",
@@ -320,7 +322,7 @@ if not TYPE_CHECKING:
     # Static readers use the explicit imports above. Exposing this Any-valued
     # runtime fallback to them would also accept misspelled DSL attributes.
     def __getattr__(name: str) -> Any:
-        module_name = _LAZY_PARSER_MODULES.get(name)
+        module_name = _LAZY_MODULES.get(name)
         if module_name is None:
             raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
         imported = importlib.import_module(module_name)
@@ -334,7 +336,7 @@ if not TYPE_CHECKING:
 
 
 def __dir__() -> list[str]:
-    return sorted(set(globals()) | set(_LAZY_PARSER_MODULES))
+    return sorted(set(globals()) | set(_LAZY_MODULES))
 
 
 # Re-export TensorLayout constants for convenience
@@ -382,6 +384,8 @@ TASK_ID = DataType.TASK_ID
 TaskId = Scalar[TASK_ID]
 
 __all__ = [
+    # Portable core
+    "capabilities",
     "jit",
     "JITFunction",
     "function",
@@ -407,7 +411,6 @@ __all__ = [
     "RUNTIME",
     "dynamic",
     "const",
-    "hardware_loop",
     "range",
     "parallel",
     "unroll",
@@ -502,15 +505,9 @@ __all__ = [
     "relu",
     "matmul_acc",
     "matmul_bias",
-    "matmul_mx",
-    "matmul_mx_acc",
-    "matmul_mx_bias",
     "gemv",
     "gemv_acc",
     "gemv_bias",
-    "gemv_mx",
-    "gemv_mx_acc",
-    "gemv_mx_bias",
     "minimum",
     "min",
     "max",
@@ -541,11 +538,7 @@ __all__ = [
     "sel",
     "sels",
     "tri",
-    # MX quantization
     "dequant",
-    "quant",
-    "quant_mx",
-    "tmov_x2zz",
     # Promoted system ops (cross-core)
     "AUTO",
     "tpush_to_aiv",
@@ -600,12 +593,6 @@ __all__ = [
     "SyncAllMode",
     "Level",
     "MemRef",
-    "Reg",
-    "reg",
-    "reg_scope",
-    "simt_scope",
-    "simt",
-    "RegKind",
     "Role",
     "SplitMode",
     "STPhase",
@@ -627,17 +614,10 @@ __all__ = [
     "ND",
     "DN",
     "NZ",
-    "MX_A_ZZ",
-    "MX_B_NN",
-    "MX_A_ND",
     "NCHW",
     "NHWC",
     "NCDHW",
     "NC1HWC0",
-    "FP4E2M1X2",
-    "FP4E1M2X2",
-    "fp4e2m1x2",
-    "fp4e1m2x2",
     "FP8E4M3FN",
     "FP8E5M2",
     "FP8E8M0",
@@ -660,4 +640,29 @@ __all__ = [
     "INDEX",
     "TASK_ID",
     "TaskId",
+    # Feature-gated extensions
+    "Reg",
+    "RegKind",
+    "mx",
+    "matmul_mx",
+    "matmul_mx_acc",
+    "matmul_mx_bias",
+    "gemv_mx",
+    "gemv_mx_acc",
+    "gemv_mx_bias",
+    "quant_mx",
+    "tmov_x2zz",
+    "MX_A_ZZ",
+    "MX_B_NN",
+    "MX_A_ND",
+    "FP4E2M1X2",
+    "FP4E1M2X2",
+    "fp4e2m1x2",
+    "fp4e1m2x2",
+    "quant",
+    "reg",
+    "reg_scope",
+    "simt",
+    "simt_scope",
+    "hardware_loop",
 ]

@@ -64,6 +64,11 @@ def test_typing_arg_direction_isolated_from_parser() -> None:
     _import_without_parser("pypto.language.typing.arg_direction")
 
 
+@pytest.mark.parametrize("module", ["pypto.language.capabilities", "pypto.language.op.mx_ops"])
+def test_capabilities_and_mx_isolated_from_parser(module: str) -> None:
+    _import_without_parser(module)
+
+
 def test_lazy_parser_spelling_still_works() -> None:
     code = (
         "import sys; import pypto.language as pl; "

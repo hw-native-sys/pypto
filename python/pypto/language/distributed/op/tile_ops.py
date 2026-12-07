@@ -44,7 +44,10 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
 def put_async(
     dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
 ) -> tuple[DistributedTensor, AsyncEvent]:
-    """Submit a single-peer PUT from a dense local GM view to a remote window.
+    """Build a single-peer PUT from a dense local GM view to a remote window.
+
+    This form exposes an event and requires a backend emitter for ``pld.tile.put_async``.
+    Use ``pl.capabilities.is_supported("pld.tile.put_async", backend)`` to query availability.
 
     src may be ordinary device GM or a locally readable window in any communication domain.
     The session is created from the destination window's communication context.
@@ -56,7 +59,7 @@ def put_async(
         session: AIV-local URMA session created by pld.system.make_session.
 
     Returns:
-        The destination alias and its completion event. Pass the event to wait_event or defer_wait_event.
+        The destination alias and its completion event. Pass the event to a supported completion operation.
     """
     (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
     call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))

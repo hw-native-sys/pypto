@@ -1409,6 +1409,9 @@ class OpRegistry {
    */
   [[nodiscard]] OpPtr GetOp(const std::string& op_name) const;
 
+  /// Sorted inventory for public dialect discovery and backend contract audits.
+  [[nodiscard]] std::vector<std::string> GetPublicOpNames() const;
+
   /**
    * @brief Validate that all tile.* ops have a memory spec
    *

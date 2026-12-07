@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
-from pypto import ir
+from pypto import Error, ir
 from pypto.backend import BackendType, get_backend_instance
 from pypto.runtime import ExecutionMode, RunConfig
 
@@ -112,7 +112,7 @@ def test_dequant_a5_rejects_unpadded_tile(tmp_path):
         coeff = pl.tile.load(scale, [0, 0], [16, 1])
         return pl.tile.store(pl.tile.dequant(values, coeff, coeff), [0, 0], out)
 
-    with pytest.raises(RuntimeError, match="64-element vector"):
+    with pytest.raises(Error, match="64-element vector"):
         kernel.compile(config=RunConfig(backend_type=BackendType.Ascend950, save_kernels_dir=str(tmp_path)))
 
 

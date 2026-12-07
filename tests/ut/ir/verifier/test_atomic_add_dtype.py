@@ -162,6 +162,28 @@ def test_pipeline_input_verification_rejects_bf16_atomic_put():
         PassManager.get_strategy(OptimizationStrategy.Default).run_passes(prog)
 
 
+@pytest.mark.parametrize(
+    "build,atomic",
+    [
+        pytest.param(_put_program, pld.AtomicType.Add, id="pld.tensor.put"),
+        pytest.param(_remote_store_program, pld.AtomicType.Add, id="pld.tensor.remote_store"),
+    ],
+)
+def test_pipeline_input_reports_bf16_atomic_add_once(build, atomic):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    program = build(pl.BF16, atomic)
+    standalone = pypto.ir.check_backend_support(program, BackendType.Ascend950)
+    assert len(standalone) == 1 and standalone[0].rule_name == "BackendCapabilitiesValid"
+    with (
+        passes.PassContext([], passes.VerificationLevel.BASIC),
+        pytest.raises(pypto.Error, match="pipeline_input") as exc,
+    ):
+        passes.PassPipeline().run(program)
+    assert "Total diagnostics: 1 (1 errors, 0 warnings)" in str(exc.value)
+    assert "[1] ERROR - AtomicAddDtypeValid" in str(exc.value)
+
+
 def test_pipeline_accepts_bf16_atomic_put_on_ascend910():
     """Regression guard against an over-strict check: the identical program
     compiles on the profile whose store pipe honours set_atomic_bf16."""

@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/ascend/ascend_urma_spec.h"
@@ -1575,7 +1576,7 @@ static std::string EmitLoadRankPair(codegen::PTOCodegen& cg, const std::string& 
   return rk_pair;
 }
 
-void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
+void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
                             const std::unordered_set<std::string>& exclude_ops) {
   // Register ops with custom codegen logic
   auto reg = [&](const char* op_name, BackendCodegenFunc fn) {
@@ -1597,24 +1598,8 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
   });
   if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
     backend.RegisterOp("pld.tile.remote_store")
-        .f_check_support([target](const CallPtr& call) -> OpSupportResult {
-          if (call->GetKwarg<int>("atomic", 0) != static_cast<int>(ir::AtomicType::kAdd)) {
-            return {OpSupportStatus::Supported, ""};
-          }
-          if (call->args_.size() <= 1 || !call->args_[1]) {
-            return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
-          }
-          const auto dst = ir::AsTensorTypeLike(call->args_[1]->GetType());
-          if (!dst) return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
-          if (dst->dtype_ == DataType::BF16 && !SupportsAscendRemoteBf16AtomicAdd(target)) {
-            return {OpSupportStatus::Unsupported,
-                    "pld.tile.remote_store with atomic=AtomicType.Add into a bf16 window is not supported on "
-                    "the 'a5' backend; "
-                    "bf16 atomic-add requires the Ascend910 (A2/A3) profile. Accumulate into an fp32 "
-                    "window and cast to bf16 after the reduction instead."};
-          }
-          return {OpSupportStatus::Supported, ""};
-        })
+        .f_check_support(
+            [&backend](const CallPtr& call) { return CheckAscendAtomicSupport(backend, call, 1); })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
           return MakeRemoteStoreCodegenPTO(op, codegen);
         });
@@ -1694,8 +1679,14 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
   });
   reg("pld.tile.get",
       [](const ir::CallPtr& op, codegen::CodegenBase& codegen) { return MakeGetCodegenPTO(op, codegen); });
-  reg("pld.tile.put",
-      [](const ir::CallPtr& op, codegen::CodegenBase& codegen) { return MakePutCodegenPTO(op, codegen); });
+  if (ShouldRegister(exclude_ops, "pld.tile.put")) {
+    backend.RegisterOp("pld.tile.put")
+        .f_check_support(
+            [&backend](const CallPtr& call) { return CheckAscendAtomicSupport(backend, call, 0); })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakePutCodegenPTO(op, codegen);
+        });
+  }
   reg("pld.system.make_session", MakeUrmaSessionCodegenPTO);
   reg("pld.tile.put_async", MakeUrmaTileTransferCodegenPTO);
   reg("pld.tile.get_async", MakeUrmaTileTransferCodegenPTO);

@@ -141,6 +141,8 @@ std::string IRPropertyToString(IRProperty prop) {
       return "ClosedTypeSymbols";
     case IRProperty::RuntimeScopeLifetimeValid:
       return "RuntimeScopeLifetimeValid";
+    case IRProperty::BackendCapabilitiesValid:
+      return "BackendCapabilitiesValid";
     default:
       return "Unknown";
   }

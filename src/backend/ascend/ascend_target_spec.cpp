@@ -64,6 +64,11 @@ const AscendTargetSpec& GetAscend910TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/512, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/512, /*supports_extended_nz_dma_types=*/false},
+      /*supports_matmul_tf32=*/false,
+      /*supports_extended_cache_policy=*/false,
+      /*supports_atomic_add_bf16=*/true,
+      /*supports_intra_block_pipe_s=*/false,
+      /*max_intra_block_static_event_id=*/15,
   };
   return spec;
 }
@@ -89,6 +94,11 @@ const AscendTargetSpec& GetAscend950TargetSpec() {
       },
       {/*gm_access_granularity_bytes=*/128, /*l2_cache_line_bytes=*/512,
        /*recommended_innermost_dim_bytes=*/128, /*supports_extended_nz_dma_types=*/true},
+      /*supports_matmul_tf32=*/true,
+      /*supports_extended_cache_policy=*/true,
+      /*supports_atomic_add_bf16=*/false,
+      /*supports_intra_block_pipe_s=*/true,
+      /*max_intra_block_static_event_id=*/31,
   };
   return spec;
 }
