@@ -267,9 +267,8 @@ class Before:
         initialize(program)
 
 
-@pytest.mark.parametrize("read_view", [False, True])
-def test_dynamic_remote_write_on_selected_view(read_view):
-    target = "view" if read_view else "original"
+@pytest.mark.parametrize("target", ["view", "alias", "slice_view", "original"])
+def test_dynamic_remote_write_on_selected_view(target):
     program = parse_program(f"""
 import pypto.language as pl
 
@@ -287,10 +286,12 @@ class Before:
         view = pl.reshape(window, [64])
         original = pl.reshape(left, [64])
         pl.tile.mark_remote_written(view)
+        alias = view
+        slice_view = pl.tile.slice(view, [32], [0])
         with pl.reg_scope():
             loaded = pl.reg.load({target}, lanes=1)
 """)
-    if read_view:
+    if target != "original":
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
@@ -313,6 +314,53 @@ class Before:
                 if True:
                     written = pl.reg.store(scratch, value=value)
             result = pl.yield_(scratch)
+""")
+    initialize(program)
+
+
+@pytest.mark.parametrize("tail_offset", [0, 64])
+def test_loop_backedge_store_through_shifted_destination(tail_offset):
+    program = parse_program(f"""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([128], pl.FP32, 1.0)
+        scratch = pl.tile.create([128], pl.FP32, pl.Mem.Vec)
+        tail = pl.tile.slice(scratch, [64], [{tail_offset}])
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            with pl.reg_scope():
+                value = pl.reg.load(carry, 64, lanes=64)
+                head_written = pl.reg.store(scratch, value=value)
+                tail_written = pl.reg.store(tail, value=value)
+            result = pl.yield_(scratch)
+""")
+    if tail_offset == 64:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
+def test_loop_backedge_reuses_initialized_seed_in_nested_move():
+    program = parse_program("""
+import pypto.language as pl
+
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self):
+        seed = pl.tile.full([1, 64], pl.FP32, 1.0)
+        for i, (carry,) in pl.range(2, init_values=(seed,)):
+            flat = pl.reshape(carry, [64])
+            with pl.reg_scope():
+                loaded = pl.reg.load(flat, lanes=64)
+            for j, (inner,) in pl.range(2, init_values=(carry,)):
+                moved = pl.tile.move(inner, target_memory=pl.Mem.Vec)
+                exit_tile = pl.yield_(moved)
+            result = pl.yield_(exit_tile)
 """)
     initialize(program)
 
