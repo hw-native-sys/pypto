@@ -11,6 +11,7 @@
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
