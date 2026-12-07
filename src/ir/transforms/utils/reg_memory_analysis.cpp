@@ -677,8 +677,9 @@ class InitializationChecker : public IRVisitor {
       const auto& [left_value, right_value, stmt] = branch->second;
       auto read_arm = [&](const ExprPtr& source, const ControlFlowBodyPtr& arm) {
         auto incoming = ReadIncoming(source, budget, carries);
-        if (auto target = roots_.StorageSource(source))
+        if (auto target = roots_.StorageSource(source)) {
           ApplyBodyStores(arm->stmts_, target, incoming, budget);
+        }
         return incoming;
       };
       if (auto condition = As<ConstBool>(stmt->condition_)) {
