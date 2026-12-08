@@ -151,6 +151,16 @@ class _DriverOverrides(TypedDict, total=False):
     sync_strategy: _passes.AutoSyncStrategy
 
 
+def _driver_overrides(kernel_scalar_count: int, sync_strategy: _passes.AutoSyncStrategy) -> _DriverOverrides:
+    # Send opt-in keywords only when needed so existing drivers can use their default policy.
+    overrides: _DriverOverrides = {}
+    if kernel_scalar_count:
+        overrides["kernel_entry_scalar_count"] = kernel_scalar_count
+    if sync_strategy != _passes.AutoSyncStrategy.EVENT:
+        overrides["sync_strategy"] = sync_strategy
+    return overrides
+
+
 class _PassPipelineResult(NamedTuple):
     transformed_program: _ir_core.Program
     memory_planner: _passes.MemoryPlanner
@@ -844,12 +854,7 @@ def _compile_to_files(  # noqa: PLR0913
             _invalidate_distributed_build(Path(output_dir))
 
         driver = get_compile_driver(_backend_core.get_backend_instance(effective_backend_type))
-        # Send opt-in keywords only when needed so existing drivers can use their default policy.
-        overrides: _DriverOverrides = {}
-        if kernel_scalar_count:
-            overrides["kernel_entry_scalar_count"] = kernel_scalar_count
-        if pipeline.sync_strategy != _passes.AutoSyncStrategy.EVENT:
-            overrides["sync_strategy"] = pipeline.sync_strategy
+        overrides = _driver_overrides(kernel_scalar_count, pipeline.sync_strategy)
         output_path = Path(output_dir)
         invalidated_layout_entry = _invalidate_layout_entry(output_path, selected=bool(distributed_layouts))
         try:
