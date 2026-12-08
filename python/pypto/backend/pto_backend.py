@@ -2854,15 +2854,18 @@ def _generate_multi_chip(
 
 
 def _generate_pto_bundle(
-    generator: _codegen_core.PTOCodegen,
     program: _ir_core.Program,
     *,
+    generator: _codegen_core.PTOCodegen | None = None,
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner,
     emit_source_loc: bool,
     is_group: bool = False,
 ) -> tuple[str, tuple[_codegen_core.VFHelper, ...], dict[str, list[str]]]:
     """Retain combined diagnostic output; execution consumes structured artifacts."""
+    if generator is None:
+        generator = _codegen_core.PTOCodegen()
+        generator.set_scalar_offset_program(program)
     emit_tile_addr = memory_planner != _passes.MemoryPlanner.PTOAS
     if skip_ptoas:
         return (
@@ -3027,8 +3030,8 @@ def _generate_single_chip(
             stage = StageRecord(name=f"kernel_codegen:{group_name}", start=time.perf_counter())
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
-                generator,
                 grouped_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
@@ -3080,8 +3083,8 @@ def _generate_single_chip(
             stage = StageRecord(name=f"kernel_codegen:{func.name}", start=time.perf_counter())
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
-                generator,
                 single_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,
