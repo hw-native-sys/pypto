@@ -106,6 +106,31 @@ def _graph_boundary_arity(src: str) -> tuple[int, int]:
     return arity
 
 
+PLANE_ROWS = pl.dynamic("PLANE_ROWS")
+PLANE_WIDTH = pl.dynamic("PLANE_WIDTH")
+
+
+@pl.jit.incore
+def read_last_row(x: pl.Tensor[[PLANE_ROWS, PLANE_WIDTH], pl.FP32], out: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
+    tile = pl.load(x, [PLANE_ROWS - 1, 0], [1, 32])
+    return pl.store(tile, [0, 0], out)
+
+
+@pl.jit.graph
+def read_last_plane(
+    x: pl.Tensor[[2, PLANE_ROWS, PLANE_WIDTH], pl.FP32], out: pl.Out[pl.Tensor[[1, 32], pl.FP32]]
+):
+    window = x[1]
+    return read_last_row(window, out)
+
+
+@pl.jit
+def read_two_planes(a: pl.Tensor, b: pl.Tensor, c: pl.Out[pl.Tensor], d: pl.Out[pl.Tensor]):
+    c = read_last_plane(a, c)
+    d = read_last_plane(b, d)
+    return c, d
+
+
 @pl.jit.graph
 def accumulate_band(w: pl.Tensor, acc: pl.InOut[pl.Tensor], layer_idx: pl.Scalar[pl.INDEX]):
     """``base`` is derived from the boundary scalar, so Step A hoists it out.
@@ -277,6 +302,17 @@ class TestGraphExecution:
         assert torch.allclose(out, expected, rtol=1e-5, atol=1e-5), (
             f"max diff = {(out - expected).abs().max().item()}"
         )
+
+    def test_graph_plane_reads_last_row(self, test_config, graph_runtime):
+        """Read the last row of the second plane at each call’s dimensions."""
+        a, b = [torch.arange(2 * r * w, dtype=torch.float32).reshape(2, r, w) for r, w in ((8, 64), (16, 96))]
+        c, d = [torch.full((1, 32), -1.0) for _ in range(2)]
+        compiled = read_two_planes.compile(a, b, c, d, config=test_config)
+        if test_config.codegen_only:
+            return
+        compiled(a, b, c, d, config=test_config)
+        torch.testing.assert_close(c, a[1, -1:, :32], rtol=0, atol=0)
+        torch.testing.assert_close(d, b[1, -1:, :32], rtol=0, atol=0)
 
     def test_per_layer_accumulate(self, test_config, graph_execution_runtime):
         """The one that catches a frozen boundary scalar.

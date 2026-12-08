@@ -4532,6 +4532,8 @@ def deduce_call_return_type(
     args: Sequence[Expr],
     return_types: Sequence[Type],
     is_inline: bool = False,
+    callee: Function | None = None,
+    worker_dispatch: bool = False,
 ) -> list[Type]:
     """Deduce return types for a cross-function call.
 
@@ -4544,6 +4546,8 @@ def deduce_call_return_type(
         return_types: Callee's declared return types
         is_inline: Keep conflicting generic Tile physical extents provisional
             until inline expansion recovers each actual result type
+        callee: Resolved callee for call-boundary validation
+        worker_dispatch: Whether this call dispatches to a child worker
 
     Returns:
         Substituted return types (unchanged if no dynamic vars found)

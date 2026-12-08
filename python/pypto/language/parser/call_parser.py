@@ -12,7 +12,11 @@
 import ast
 from typing import TYPE_CHECKING, Any
 
-from pypto._function_attrs import EXTERNAL_RETURN_PARAMS_ATTR
+from pypto._function_attrs import (
+    BUILTIN_TEMPLATE_DIR_ATTR,
+    EXTERNAL_RETURN_PARAMS_ATTR,
+    REQUIRE_CONTIGUOUS_OPERANDS_ATTR,
+)
 from pypto.language import _dump
 from pypto.language.scalar_conversion import conversion_temp_name
 from pypto.pypto_core import DataType, ir
@@ -561,8 +565,10 @@ class CallParser:
                 args_for_return,
                 return_types,
                 is_inline=bool(return_types) and func_obj.func_type == ir.FunctionType.Inline,
+                callee=func_obj,
+                worker_dispatch=worker_expr is not None,
             )
-            return_types = self.inline_argument_return_types(func_obj, args, return_types)
+            return_types = self.argument_bound_return_types(func_obj, args, return_types)
             return_types = self.external_argument_return_types(func_obj, args, return_types)
         return self.make_call_with_return_type(
             gvar,
@@ -665,10 +671,10 @@ class CallParser:
             return return_types
         return [args[index].type for index in indices]
 
-    def inline_argument_return_types(
+    def argument_bound_return_types(
         self, func: ir.Function, args: list[ir.Expr], return_types: list[ir.Type]
     ) -> list[ir.Type]:
-        """Keep direct inline/Group parameter returns in the caller's descriptor type.
+        """Keep direct parameter returns in the descriptor type passed by the caller.
 
         Different inline operands may specialize one generic symbol differently.
         An unresolved callee symbol cannot survive in a caller's temporary type,
@@ -677,8 +683,12 @@ class CallParser:
         through immutable aliases) are required; computed values and competing
         return paths retain native inference.
         """
-        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group) or len(args) != len(
-            func.params
+        if len(args) != len(func.params):
+            return return_types
+        # A shared collective template returns its target operand. Its declared
+        # type can reflect an earlier call with different shape or window metadata.
+        if func.func_type not in (ir.FunctionType.Inline, ir.FunctionType.Group) and not (
+            func.attrs.get(BUILTIN_TEMPLATE_DIR_ATTR) and func.attrs.get(REQUIRE_CONTIGUOUS_OPERANDS_ATTR)
         ):
             return return_types
         cached = self.inline_return_provenance_cache.get(func)
@@ -1164,8 +1174,9 @@ class CallParser:
             # Match method calls: void wrappers validate Tile contracts only
             # after expansion supplies their final arguments. Format checks remain active.
             is_inline=bool(return_types) and ext_func.func_type == ir.FunctionType.Inline,
+            callee=ext_func,
         )
-        return_types = self.inline_argument_return_types(ext_func, args, return_types)
+        return_types = self.argument_bound_return_types(ext_func, args, return_types)
         return self.make_call_with_return_type(gvar, args, return_types, span, extra_attrs=extra_attrs)
 
     @staticmethod

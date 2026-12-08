@@ -321,6 +321,8 @@ in [Persistent JIT Cache](../10-jit-cache.md).
 
 ## Functions
 
+Tensor arguments to a function or `pl.submit` must have the same rank as their parameters. Dynamic dimensions bind at the call site. For a parameter `[R, 64]`, pass `data[b]` or `pl.slice(data, [1, R, 64], [b, 0, 0], drop_dims=[0])` to select a plane from a three-dimensional tensor.
+
 ```python
 # Single return type
 def function_name(param1: pl.INT64, param2: pl.FP32) -> pl.INT64:

@@ -252,6 +252,8 @@ constexpr 参数不在该列表中，产物已经把它解析掉了。
 
 ## 函数
 
+调用函数或 `pl.submit` 时，张量实参必须与形参的 rank 一致。动态维度在各调用处绑定。要从三维张量取一个平面传给 `[R, 64]` 形参，可写 `data[b]` 或 `pl.slice(data, [1, R, 64], [b, 0, 0], drop_dims=[0])`。
+
 ```python
 # Single return type
 def function_name(param1: pl.INT64, param2: pl.FP32) -> pl.INT64:

@@ -27,7 +27,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir
-from pypto.language.parser.diagnostics import ParserError
+from pypto.language.parser.diagnostics import ParserError, ParserSyntaxError
 
 
 def _user_call_types(program: ir.Program, callee_name: str) -> list[ir.Type]:
@@ -1030,6 +1030,27 @@ class Prog:
     valid_rows = deduced.get_effective_tile_view().valid_shape[0]
     assert isinstance(valid_rows, ir.ConstInt)
     assert valid_rows.value == 16
+
+
+@pytest.mark.parametrize("invocation", ["self.read_row(plane)", "_tid = pl.submit(self.read_row, plane)"])
+def test_tensor_call_requires_explicit_rank_reduction(invocation):
+    source = f"""
+R = pl.dynamic("R")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def read_row(self, x: pl.Tensor[[R, 64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, data: pl.Tensor[[2, 8, 64], pl.FP32]):
+        plane = pl.slice(data, [1, 8, 64], [1, 0, 0])
+        with pl.scope(mode=pl.ScopeMode.MANUAL):
+            {invocation}
+        return
+"""
+    with pytest.raises(ParserSyntaxError, match="expects rank 2, got rank 3.*drop_dims"):
+        pl.parse_program(source)
 
 
 if __name__ == "__main__":

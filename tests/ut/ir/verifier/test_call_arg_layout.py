@@ -18,8 +18,10 @@ to be caught before the first pass runs.
 """
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, ir, passes
+from pypto.language.parser.diagnostics import ParserSyntaxError
 
 _SPAN = ir.Span.unknown()
 _LAYOUT_MISMATCH = 113
@@ -54,6 +56,92 @@ def _caller(callee: ir.Function, arg_type: ir.Type, *, name: str = "main") -> ir
 
 def _program(callee: ir.Function, arg_type: ir.Type) -> ir.Program:
     return ir.Program([callee, _caller(callee, arg_type)], "test", _SPAN)
+
+
+def test_call_rejects_an_implicit_rank_drop():
+    callee = _callee("read_plane", _tensor_type([8, 64]))
+    diagnostics = _verify(_program(callee, _tensor_type([1, 8, 64])))
+    assert len(diagnostics) == 1
+    assert "expects rank 2, got rank 3" in diagnostics[0].message
+    assert "drop_dims" in diagnostics[0].message
+
+
+def test_checks_each_tensor_extent_with_the_calls_shape_bindings():
+    rows = ir.Var("rows", ir.ScalarType(DataType.INDEX), _SPAN)
+    formal = ir.TensorType([rows, rows], DataType.BF16)
+    callee = _callee("square", formal)
+    assert _verify(_program(callee, _tensor_type([8, 8]))) == []
+    diagnostics = _verify(_program(callee, _tensor_type([8, 16])))
+    assert len(diagnostics) == 1
+    assert "axis 1" in diagnostics[0].message
+
+
+def test_shared_shape_symbol_requires_one_value_per_call():
+    size = ir.Var("size", ir.ScalarType(DataType.INDEX), _SPAN)
+    rows = ir.Var("rows", ir.ScalarType(DataType.INDEX), _SPAN)
+    cols = ir.Var("cols", ir.ScalarType(DataType.INDEX), _SPAN)
+    callee = _callee("square", ir.TensorType([size, size], DataType.BF16))
+    assert _verify(_program(callee, ir.TensorType([rows, rows], DataType.BF16))) == []
+    diagnostics = _verify(_program(callee, ir.TensorType([rows, cols], DataType.BF16)))
+    assert len(diagnostics) == 1
+    assert "conflicting bindings" in diagnostics[0].message
+
+
+def test_affine_shape_symbol_requires_an_integer_binding():
+    size = ir.Var("size", ir.ScalarType(DataType.INDEX), _SPAN)
+    twice = ir.Mul(size, ir.ConstInt(2, DataType.INDEX, _SPAN), DataType.INDEX, _SPAN)
+    callee = _callee("even", ir.TensorType([twice], DataType.BF16))
+    assert _verify(_program(callee, _tensor_type([6]))) == []
+    diagnostics = _verify(_program(callee, _tensor_type([3])))
+    assert len(diagnostics) == 1
+    assert "axis 0, got 3" in diagnostics[0].message
+
+
+def test_unfolded_scalar_argument_binds_tensor_extent():
+    program = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, n: pl.Scalar[pl.INDEX], x: pl.Tensor[[n, 64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16, 64], pl.FP32]):
+        rows = pl.tensor.dim(x, 0)
+        self.read(rows, x)
+        return
+""")
+    assert _verify(program) == []
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)))
+
+
+def test_unfolded_slice_extent_binds_shared_shape_symbol():
+    program = pl.parse_program("""
+R = pl.dynamic("R")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def read(self, a: pl.Tensor[[R, 64], pl.FP32], b: pl.Tensor[[R, 64], pl.FP32]):
+        return
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16, 64], pl.FP32], b: pl.Tensor[[8, 64], pl.FP32]):
+        n: pl.Scalar[pl.INDEX] = 8
+        plane = pl.slice(x, [n, 64], [0, 0])
+        self.read(plane, b)
+        return
+""")
+    assert _verify(program) == []
+    ir.assert_structural_equal(program, pl.parse_program(ir.python_print(program)))
+
+
+def test_tuple_argument_cannot_hide_a_rank_mismatch():
+    callee = _callee("read_pair", ir.TupleType([_tensor_type([8, 64]), _tensor_type([16])]))
+    actual = ir.TupleType([_tensor_type([1, 8, 64]), _tensor_type([16])])
+    diagnostics = _verify(_program(callee, actual))
+    assert len(diagnostics) == 1
+    assert "b[0]" in diagnostics[0].message
+    assert "expects rank 2, got rank 3" in diagnostics[0].message
 
 
 def test_rejects_nd_argument_for_an_nz_parameter():
@@ -268,6 +356,33 @@ def test_the_same_slice_out_of_an_nd_driver_is_rejected():
 # contiguous run of the wrong fractals, which the device reads as one NZ matrix.
 
 
+def test_shared_collective_verifies_and_roundtrips_each_calls_tensor_shapes():
+    @pl.program
+    class TwoExchanges:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+            data_a: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+            signal_a: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            counts_a: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            recv_a: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            stage_b: pl.InOut[pld.DistributedTensor[[8, 128], pl.FP32]],
+            data_b: pl.InOut[pld.DistributedTensor[[8, 128], pl.FP32]],
+            signal_b: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+            counts_b: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+            recv_b: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            data_a = pld.tensor.all_to_all_v(stage, data_a, signal_a, counts_a, recv_a)
+            data_b = pld.tensor.all_to_all_v(stage_b, data_b, signal_b, counts_b, recv_b)
+
+    result = passes.lower_l2_tensor_collectives()(TwoExchanges)
+
+    assert len(result.functions) == 2  # Both exchanges share the same descriptor-driven builtin.
+    assert _verify(result) == []
+    ir.assert_structural_equal(result, pl.parse_program(ir.python_print(result)))
+
+
 def test_dispatch_accepts_a_leading_axis_shard_for_an_nz_parameter():
     """Each rank's plane of a per-shard-packed stack is itself NZ-packed."""
 
@@ -285,22 +400,59 @@ def test_dispatch_accepts_a_leading_axis_shard_for_an_nz_parameter():
     assert _verify(Prog) == []
 
 
-def test_dispatch_accepts_a_leading_axis_shard_bound_to_a_variable():
-    """The argument is traced through the Var that binds it."""
+@pytest.mark.parametrize(
+    "shape",
+    [[256, 256], [3, 256, 256], [2, 3, 256, 256], [2, 3, 4, 256, 256], [6, 16, 16, 16, 16]],
+    ids=["matrix", "batch", "rank4", "rank5", "blocked"],
+)
+def test_dispatch_accepts_a_leading_axis_shard_bound_to_a_variable(shape):
+    """A shard keeps its logical matrix grid as NZ blocking folds the CHIP batch axes."""
+    Prog = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, w: pl.Tensor[{shape}, pl.BF16, pl.NZ]):
+        pass
 
-    @pl.program
-    class Prog:
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, w: pl.Tensor[[256, 256], pl.BF16, pl.NZ]):
-            pass
-
-        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(self, w: pl.Tensor[[2, 256, 256], pl.BF16]):
-            for r in pl.range(2):
-                shard = w[r]
-                self.chip(shard, device=r)
-
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self, w: pl.Tensor[{[2, *shape]}, pl.BF16]):
+        for r in pl.range(2):
+            shard = w[r]
+            self.chip(shard, worker=r)
+""")
     assert _verify(Prog) == []
+    blocked = passes.block_nz_tensor_views()(Prog)
+    assert _verify(blocked) == []
+    ir.assert_structural_equal(blocked, pl.parse_program(ir.python_print(blocked)))
+
+
+@pytest.mark.parametrize(
+    ("stamp", "host_shape", "error"),
+    [
+        ("", [256, 256], "expects rank 5, got rank 2"),
+        (
+            'pl.func_attr({"nz_tensor_views_blocked": True})',
+            [2, 4, 256, 256],
+            "expects extent 6 at axis 0, got 8",
+        ),
+    ],
+    ids=["authored_rank", "blocked_batch"],
+)
+def test_dispatch_preserves_nz_rank_and_folded_batch_checks(stamp, host_shape, error):
+    with pytest.raises(ParserSyntaxError, match=error):
+        pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, w: pl.Tensor[[6, 16, 16, 16, 16], pl.BF16, pl.NZ]):
+        {stamp}
+        return
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self, w: pl.Tensor[{host_shape}, pl.BF16]):
+        self.chip(w, worker=0)
+        return
+""")
 
 
 def test_dispatch_rejects_a_row_window_for_an_nz_parameter():

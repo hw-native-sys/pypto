@@ -42,7 +42,7 @@ program_fused = fuse_pass(program)
    - 若同一个 create 根出现在 ≥ 2 个 assemble 中，则从 `fusible_roots` 移到 `non_fusible_roots`，不参与改写。
 
 3. **改写**：`FuseCreateAssembleMutator` 完成 IR 变换：
-   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`。当 assemble 目标的 rank 大于 create 出来 tile 的 rank（如把 2D tile 装配到 3D 张量的 `[b, p, q]` 处），slice 的 shape 元组前面补齐若干 `1` 维度，使 shape 与 offset 的 rank 对齐。
+   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`。当 assemble 目标的 rank 大于 create 出来 tile 的 rank（如把 2D tile 装配到 3D 张量的 `[b, p, q]` 处），slice 的 shape 元组前面补齐若干 `1` 维度，使 shape 与 offset 的 rank 对齐，再通过 `drop_dims` 移除补入的轴，使结果与输出形参同 rank。
    - 匹配到的 `tensor.assemble` `AssignStmt` 替换为空的 `SeqStmts`；其原本绑定的变量 (Var) 被重映射到 slice 的 target，下游使用仍然看到同一身份。
    - 当在 `ForStmt` / `WhileStmt` body 中删除 assemble 后导致某个 yielded iter arg 变成 pass-through（`yield(iter_arg)` 而非 `yield(new_value)`），`StripPassThroughIterArgs` / `StripPassThroughWhileIterArgs` 会把该 iter arg 从循环中移除，丢掉对应的 `return_var`，并将 iter arg 的 `init_value` 替换进 body。携带真实循环状态的其它 iter args 保持不变。
 
@@ -108,7 +108,7 @@ class After:
 
 ### 高 rank target 的形状补齐（2D tile 装配到 3D target）
 
-当 assemble 目标比 create 多出一些 leading 维度时，slice 的 shape 会用 `1` 补齐前导维度，使其与 offset 对齐：
+当 assemble 目标比 create 多出一些 leading 维度时，slice 的 shape 会用 `1` 补齐前导维度，以便按 offset 定位；随后用 `drop_dims` 移除补入的轴：
 
 **改写前**：
 
@@ -140,7 +140,7 @@ def orch(
     for b in pl.range(2):
         for c in pl.range(2):
             col = c * 4
-            chunk: pl.Tensor[[1, 2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col])
+            chunk: pl.Tensor[[2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col], drop_dims=[0])
             chunk = self.compute(x, chunk)
     return out
 ```

@@ -2580,6 +2580,93 @@ class Program:
 class TestSliceInputStrides:
     """Pattern 4: Attach parent-derived strides to In params for slice patterns."""
 
+    @pytest.mark.parametrize("outer_pitch", [32, 64], ids=["same_outer", "different_outer"])
+    def test_incore_pitch_consensus_ignores_an_interior_singleton(self, outer_pitch):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[2, 1, 32], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                a: pl.Tensor[
+                    [4, 1, 32], pl.FP32, pl.TensorView(stride=[32, 64, 1], layout=pl.TensorLayout.ND)
+                ],
+                b: pl.Tensor[
+                    [4, 1, 32], pl.FP32, pl.TensorView(stride=[outer_pitch, 96, 1], layout=pl.TensorLayout.ND)
+                ],
+            ):
+                first = pl.slice(a, [2, 1, 32], [1, 0, 0])
+                second = pl.slice(b, [2, 1, 32], [1, 0, 0])
+                self.kernel(first)
+                self.kernel(second)
+
+        if outer_pitch != 32:
+            with pytest.raises(ValueError, match="consistent static stride"):
+                passes.optimize_orch_tensors()(Before)
+            return
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[2, 1, 32], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                a: pl.Tensor[
+                    [4, 1, 32], pl.FP32, pl.TensorView(stride=[32, 64, 1], layout=pl.TensorLayout.ND)
+                ],
+                b: pl.Tensor[
+                    [4, 1, 32], pl.FP32, pl.TensorView(stride=[32, 96, 1], layout=pl.TensorLayout.ND)
+                ],
+            ):
+                first = pl.slice(a, [2, 1, 32], [1, 0, 0])
+                second = pl.slice(b, [2, 1, 32], [1, 0, 0])
+                self.kernel(first)
+                self.kernel(second)
+
+        # All [batch, 0, column] coordinates use batch * 32 + column.
+        after = passes.optimize_orch_tensors()(Before)
+        ir.assert_structural_equal(after, Expected)
+
+    def test_incore_packed_windows_use_each_calls_dynamic_width(self):
+        width = pl.dynamic("width")
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8, width], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, a: pl.Tensor[[16, 64], pl.FP32], b: pl.Tensor[[16, 96], pl.FP32]):
+                first = pl.slice(a, [8, 64], [1, 0])
+                second = pl.slice(b, [8, 96], [1, 0])
+                self.kernel(first)
+                self.kernel(second)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8, width], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, a: pl.Tensor[[16, 64], pl.FP32], b: pl.Tensor[[16, 96], pl.FP32]):
+                first = pl.slice(a, [8, 64], [1, 0])
+                second = pl.slice(b, [8, 96], [1, 0])
+                self.kernel(first)
+                self.kernel(second)
+
+        # Both windows are packed. Each call supplies its own width (64 or 96)
+        # as the row pitch, so the shared formal needs no static stride.
+        after = passes.optimize_orch_tensors()(Before)
+        ir.assert_structural_equal(after, Expected)
+
     @pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
     @pytest.mark.parametrize("direction", ["InOut", "Out"])
     @pytest.mark.parametrize("alias", [False, True], ids=["direct", "tuple_alias"])
@@ -2627,7 +2714,8 @@ class Program:
 
     @pytest.mark.parametrize("second", ["dense", "different_slice"])
     @pytest.mark.parametrize("reverse", [False, True])
-    def test_aiv_conflicting_slice_pitches_are_rejected(self, second, reverse):
+    @pytest.mark.parametrize("kernel_type", ["AIV", "InCore"])
+    def test_conflicting_slice_pitches_are_rejected(self, second, reverse, kernel_type):
         first_arg = "chunk"
         second_arg = "dense" if second == "dense" else "other"
         if reverse:
@@ -2635,7 +2723,7 @@ class Program:
         program = pl.parse_program(f"""
 @pl.program
 class Program:
-    @pl.function(type=pl.FunctionType.AIV)
+    @pl.function(type=pl.FunctionType.{kernel_type})
     def kernel(self, x: pl.Tensor[[8, 256], pl.FP32]) -> pl.Tensor[[8, 256], pl.FP32]:
         return x
 
@@ -2675,22 +2763,24 @@ class Program:
         )
         ir.assert_structural_equal(passes.optimize_orch_tensors()(pl.parse_program(source)), expected)
 
-    def test_aiv_dynamic_slice_pitch_is_rejected(self):
-        N = pl.dynamic("N")
+    @pytest.mark.parametrize("kernel_type", ["InCore", "AIV"])
+    def test_dynamic_slice_pitch_is_rejected(self, kernel_type):
+        program = pl.parse_program(f"""
+N = pl.dynamic("N")
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.{kernel_type})
+    def kernel(self, x: pl.Tensor[[8, 256], pl.FP32]):
+        return
 
-        @pl.program
-        class Program:
-            @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, x: pl.Tensor[[8, 256], pl.FP32]):
-                return
-
-            @pl.function(type=pl.FunctionType.Orchestration)
-            def main(self, parent: pl.Tensor[[10, N], pl.FP32]):
-                chunk = pl.tensor.slice(parent, [8, 256], [1, 7])
-                self.kernel(chunk)
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, parent: pl.Tensor[[10, N], pl.FP32]):
+        chunk = pl.tensor.slice(parent, [8, 256], [1, 7])
+        self.kernel(chunk)
+""")
 
         with pytest.raises(ValueError, match="static physical strides"):
-            passes.optimize_orch_tensors()(Program)
+            passes.optimize_orch_tensors()(program)
 
     @pytest.mark.parametrize("layout", ["dense", "crop", "mixed", "clamp"])
     @pytest.mark.parametrize("nested", [False, True], ids=["direct", "orchestrated"])
@@ -2983,6 +3073,40 @@ class Program:
 
         After = passes.optimize_orch_tensors()(Before)
         ir.assert_structural_equal(After, Expected)
+
+    @pytest.mark.parametrize("explicit", [False, True], ids=["inferred", "declared"])
+    def test_incore_rank_reduced_windows_bind_parent_strides(self, explicit):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, x: pl.Tensor[[8, 32], pl.FP32]):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, x: pl.Tensor[[2, 8, 64], pl.FP32], y: pl.Tensor[[2, 12, 64], pl.FP32]):
+                a = pl.slice(x, [1, 8, 32], [1, 0, 0], drop_dims=[0])
+                b = pl.slice(y, [1, 8, 32], [1, 0, 0], drop_dims=[0])
+                self.kernel(a)
+                self.kernel(b)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, x: pl.Tensor[[8, 32], pl.FP32, pl.TensorView(stride=[64, 1], layout=pl.TensorLayout.ND)]
+            ):
+                return
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(self, x: pl.Tensor[[2, 8, 64], pl.FP32], y: pl.Tensor[[2, 12, 64], pl.FP32]):
+                a = pl.slice(x, [1, 8, 32], [1, 0, 0], drop_dims=[0])
+                b = pl.slice(y, [1, 8, 32], [1, 0, 0], drop_dims=[0])
+                self.kernel(a)
+                self.kernel(b)
+
+        # Dropping the batch axis removes its pitch from both call operands.
+        after = passes.optimize_orch_tensors()(Expected if explicit else Before)
+        ir.assert_structural_equal(after, Expected)
 
     def test_multiple_sliced_in_params(self):
         """Multiple In params from different parents each get correct strides."""

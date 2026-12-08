@@ -350,7 +350,7 @@ class TestFuseCreateAssembleToSlice:
         ir.assert_structural_equal(after, expected)
 
     def test_3d_target_2d_tile_offset_padded(self):
-        """2D create assembled into 3D target → slice shape padded with leading 1.
+        """A 3D window for a 2D output explicitly drops its padded axis.
 
         Reproduces the prefill projection bug where a [TOK, CHUNK] tile is
         assembled into a [B, S, H] output at offset [b, p, q].  Before the
@@ -405,17 +405,61 @@ class TestFuseCreateAssembleToSlice:
                 for b in pl.range(2):
                     for c in pl.range(2):
                         col = c * 4
-                        chunk: pl.Tensor[[1, 2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col])
-                        # Use a different name because the DSL rejects reassigning
-                        # chunk (type [1,2,4]) with compute's return (type [2,4]).
-                        # After SSA both programs produce distinct vars anyway, and
-                        # name_hint_ is IgnoreField in structural equality.
-                        _chunk_ret: pl.Tensor[[2, 4], pl.FP32] = self.compute(x, chunk)
+                        chunk: pl.Tensor[[2, 4], pl.FP32] = pl.slice(
+                            out, [1, 2, 4], [b, 0, col], drop_dims=[0]
+                        )
+                        chunk = self.compute(x, chunk)
                 return out
 
         after = _run_prereqs_and_fuse(Before)
         expected = _run_prereqs_only(Expected)
         ir.assert_structural_equal(after, expected)
+
+    def test_partially_valid_batch_keeps_create_and_assemble(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(self, dst: pl.Out[pl.Tensor[[4, 16], pl.FP32]]) -> pl.Tensor[[4, 16], pl.FP32]:
+                return dst
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                b: pl.Scalar[pl.INDEX],
+                dst: pl.Out[
+                    pl.Tensor[
+                        [2, 4, 16], pl.FP32, pl.TensorView(valid_shape=[1, 4, 16], layout=pl.TensorLayout.ND)
+                    ]
+                ],
+            ) -> pl.Tensor[[2, 4, 16], pl.FP32]:
+                chunk = pl.create_tensor([4, 16], dtype=pl.FP32)
+                chunk = self.fill(chunk)
+                updated = pl.assemble(dst, chunk, [b, 0, 0])
+                return updated
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def fill(self, dst: pl.Out[pl.Tensor[[4, 16], pl.FP32]]) -> pl.Tensor[[4, 16], pl.FP32]:
+                return dst
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def main(
+                self,
+                b: pl.Scalar[pl.INDEX],
+                dst: pl.Out[
+                    pl.Tensor[
+                        [2, 4, 16], pl.FP32, pl.TensorView(valid_shape=[1, 4, 16], layout=pl.TensorLayout.ND)
+                    ]
+                ],
+            ) -> pl.Tensor[[2, 4, 16], pl.FP32]:
+                chunk = pl.create_tensor([4, 16], dtype=pl.FP32)
+                chunk = self.fill(chunk)
+                updated = pl.assemble(dst, chunk, [b, 0, 0])
+                return updated
+
+        after = _run_prereqs_and_fuse(Before)
+        ir.assert_structural_equal(after, _run_prereqs_only(Expected))
 
     def test_no_orchestration_function_noop(self):
         """Pass should be a no-op when there are no Orchestration functions."""

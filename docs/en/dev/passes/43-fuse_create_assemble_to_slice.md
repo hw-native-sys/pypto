@@ -42,7 +42,7 @@ For each Orchestration function (others are returned unchanged) the pass runs th
    - If a single create root is observed in two or more assembles it is moved from `fusible_roots` to `non_fusible_roots` and excluded from rewriting.
 
 3. **Rewrite** — `FuseCreateAssembleMutator` performs the IR mutation:
-   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`. When the assemble target rank exceeds the created tile rank (e.g. a 2D tile assembled into a 3D tensor at `[b, p, q]`), the slice's shape tuple is padded with leading singleton `1` dims so that shape and offset ranks match.
+   - `tensor.create(shape, dtype)` → `tensor.slice(target, shape_tuple, offset_tuple)`. When the assemble target rank exceeds the created tile rank (e.g. a 2D tile assembled into a 3D tensor at `[b, p, q]`), the slice's shape tuple is padded with leading singleton `1` dims to match the offset rank. The pass lists those axes in `drop_dims` to preserve the output parameter’s rank.
    - The matched `tensor.assemble` AssignStmt is replaced with an empty `SeqStmts`, and the var it bound is remapped to the slice target so downstream uses still see the same identity.
    - When eliminating an assemble inside a `ForStmt` or `WhileStmt` body causes a yielded iter arg to become pass-through (`yield(iter_arg)` instead of `yield(new_value)`), `StripPassThroughIterArgs` / `StripPassThroughWhileIterArgs` removes that iter arg, drops the corresponding `return_var`, and substitutes the iter arg's `init_value` into the body. Other iter args carrying real loop-carried state are preserved.
 
@@ -108,7 +108,7 @@ The `pl.create_tensor` is replaced with a `pl.slice` view of `out`; `pl.assemble
 
 ### Rank-padded shape (2D tile into 3D target)
 
-When the assemble target has higher rank than the create, the slice shape is padded with leading singleton `1` dims so shape and offsets align:
+When the assemble target has higher rank than the create, the slice shape is padded with leading singleton `1` dims to address the target, then those axes are dropped from the view passed to the kernel:
 
 **Before**:
 
@@ -140,7 +140,7 @@ def orch(
     for b in pl.range(2):
         for c in pl.range(2):
             col = c * 4
-            chunk: pl.Tensor[[1, 2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col])
+            chunk: pl.Tensor[[2, 4], pl.FP32] = pl.slice(out, [1, 2, 4], [b, 0, col], drop_dims=[0])
             chunk = self.compute(x, chunk)
     return out
 ```
