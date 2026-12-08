@@ -19,7 +19,7 @@ source of truth and ensure examples are guarded by tests.
 
 import pytest
 import torch
-from examples.models.vector_dag import golden, vector_dag
+from examples.orchestration.vector_dag import golden, vector_dag
 from harness import st
 
 

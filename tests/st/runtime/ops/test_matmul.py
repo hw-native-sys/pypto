@@ -21,7 +21,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.intermediate.matmul_acc import matmul_acc_64
+from examples.kernels.matmul_acc import matmul_acc_64
 from harness.core.harness import ALL_PLATFORM_IDS, PLATFORMS, DataType, PTOTestCase, TensorSpec
 from pypto import backend as _backend
 from pypto import ir, passes

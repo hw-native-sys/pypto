@@ -148,7 +148,7 @@ def check_results(integers, floats, active):
 
 
 def compile_compaction(directory: Path, use_ballot: bool):
-    example = runpy.run_path(str(ROOT / "examples/advanced/04_simt_compaction.py"))
+    example = runpy.run_path(str(ROOT / "examples/a5/02_simt_compaction.py"))
     return example["compact"].compile(
         USE_BALLOT=use_ballot,
         config=RunConfig(

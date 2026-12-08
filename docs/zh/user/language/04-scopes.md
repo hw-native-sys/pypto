@@ -532,18 +532,18 @@ A5 设备。以下可运行示例默认只编译：
 
 | 示例 | 使用场景 |
 | ---- | -------- |
-| [带步长拷贝](../../../../examples/advanced/07_simt_strided_copy.py) | 三维线程、不同物理行跨度的 GM 子视图、两个输出、保护区与尾部保留 |
-| [Warp 压缩](../../../../examples/advanced/04_simt_compaction.py) | 使用 ballot 或 shuffle scan 生成稳定索引和计数 |
-| [混合行更新](../../../../examples/advanced/06_simt_row_update.py) | Tile 生产 → SIMT 更新 → Tile 消费、旧 Tile 保留及 SIMD 对照 |
-| [原子直方图](../../../../examples/advanced/08_simt_atomic_histogram.py) | 竞争原子计数、旧值返回的桶内序号和按位成员掩码 |
-| [标量转换](../../../../examples/advanced/09_simt_scalar_conversion.py) | FP16/BF16 转换、显式整数舍入、FP32 bitcast 与符号位操作 |
+| [带步长拷贝](../../../../examples/a5/04_simt_strided_copy.py) | 三维线程、不同物理行跨度的 GM 子视图、两个输出、保护区与尾部保留 |
+| [Warp 压缩](../../../../examples/a5/02_simt_compaction.py) | 使用 ballot 或 shuffle scan 生成稳定索引和计数 |
+| [混合行更新](../../../../examples/a5/03_simt_row_update.py) | Tile 生产 → SIMT 更新 → Tile 消费、旧 Tile 保留及 SIMD 对照 |
+| [原子直方图](../../../../examples/a5/05_simt_atomic_histogram.py) | 竞争原子计数、旧值返回的桶内序号和按位成员掩码 |
+| [标量转换](../../../../examples/a5/06_simt_scalar_conversion.py) | FP16/BF16 转换、显式整数舍入、FP32 bitcast 与符号位操作 |
 
 ```bash
-python examples/advanced/07_simt_strided_copy.py --dims 8 4 8 --valid 257
-python examples/advanced/08_simt_atomic_histogram.py --valid 47
-python examples/advanced/09_simt_scalar_conversion.py --valid 47
+python examples/a5/04_simt_strided_copy.py --dims 8 4 8 --valid 257
+python examples/a5/05_simt_atomic_histogram.py --valid 47
+python examples/a5/06_simt_scalar_conversion.py --valid 47
 task-submit --device auto --max-time 600 --run \
-  'python examples/advanced/07_simt_strided_copy.py --device "$TASK_DEVICE" --dims 8 4 8 --valid 257'
+  'python examples/a5/04_simt_strided_copy.py --device "$TASK_DEVICE" --dims 8 4 8 --valid 257'
 ```
 
 两条命令均使用已配置的项目环境。数学、warp、原子及同步操作参见

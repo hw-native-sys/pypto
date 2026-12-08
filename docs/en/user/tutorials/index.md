@@ -69,11 +69,11 @@ Every page names a file under `examples/`. `RunConfig.platform` defaults to `"a2
 none of them needs a device:
 
 ```bash
-python examples/beginner/02_elementwise.py
-python examples/advanced/03_mixed_kernel.py --mode staged
+python examples/basics/02_elementwise.py
+python examples/kernels/09_mixed_kernel.py --mode staged
 ```
 
-Most of the companions hard-code that default. `03_mixed_kernel.py` is the exception: it
+Most of the companions hard-code that default. `examples/kernels/09_mixed_kernel.py`
 takes `--mode` to pick between the split forms, and `--platform` to retarget.
 
 ## See Also

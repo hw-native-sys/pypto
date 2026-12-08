@@ -445,7 +445,7 @@ ir.compile(program, output_dir="build/out", backend_type=BackendType.Ascend910)
 
 ## 配套示例
 
-`examples/utils/cross_function_calls.py` —— `@pl.jit.inline` 辅助函数被自动发现为 `@pl.jit`
+`examples/basics/07_cross_function_calls.py` —— `@pl.jit.inline` 辅助函数被自动发现为 `@pl.jit`
 入口的依赖，并在调用点展开。
 
 ## See Also

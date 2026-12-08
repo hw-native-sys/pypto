@@ -571,7 +571,7 @@ NPUSHMEM the Gloo Store for its process-wide heap and preserves vLLM's HCCL
 WORLD. All members must create windows in the same order. The worker owns
 the window and launches PyPTO kernels against its views in the same process.
 
-Use `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` to warm
+Use `examples/distributed/gloo_shmem_collectives.py --prepare-only` to warm
 the JIT artifact cache on the CPU. Use the same PTOAS, CANN and SHMEM
 environment and artifact directory for the two-rank device run. The graph and model benchmarks also support prebuilt
 artifact bundles with the same tensor arguments. Regenerate bundles that

@@ -273,7 +273,7 @@ def _dyn_valid_shape_example():
     of it does not resolve. Import the real module name instead, as
     ``tests/st/runtime/framework_and_models/test_paged_attention_spmd.py`` does.
     """
-    return importlib.import_module("examples.intermediate.06_dyn_valid_shape")
+    return importlib.import_module("examples.kernels.06_dyn_valid_shape")
 
 
 @pytest.fixture(scope="module")

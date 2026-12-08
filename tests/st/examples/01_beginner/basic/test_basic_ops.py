@@ -10,9 +10,8 @@
 """
 Basic Fused Operations System Tests for PyPTO.
 
-Corresponds to examples.beginner.scalar_ops / examples.beginner.activation /
-examples.intermediate.fused_linear (split from the former 02_fused_ops.py),
-implemented using @pl.jit.
+Exercises the @pl.jit kernels in examples.basics.scalar_ops,
+examples.basics.activation, and examples.kernels.fused_linear.
 
 Four fused operation patterns are demonstrated:
   1. fused_add_scale     — vector: c = (a + b) * 2.0
@@ -29,9 +28,9 @@ implementations across three fusion patterns:
 
 import pytest
 import torch
-from examples.beginner.activation import fused_add_relu
-from examples.beginner.scalar_ops import fused_add_scale
-from examples.intermediate.fused_linear import fused_linear_relu, fused_matmul_bias
+from examples.basics.activation import fused_add_relu
+from examples.basics.scalar_ops import fused_add_scale
+from examples.kernels.fused_linear import fused_linear_relu, fused_matmul_bias
 from harness import st
 
 

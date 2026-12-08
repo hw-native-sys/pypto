@@ -8,7 +8,7 @@ Building `c = a + b` four times over, each version closer to how real kernels ar
 
 > **Prerequisites:** [Types](../language/00-types.md) and
 > [Functions](../language/01-functions.md).
-> **Companion file:** `examples/beginner/02_elementwise.py`.
+> **Companion file:** `examples/basics/02_elementwise.py`.
 
 ## What you are building
 
@@ -167,7 +167,7 @@ not.
 Run the finished file:
 
 ```bash
-python examples/beginner/02_elementwise.py
+python examples/basics/02_elementwise.py
 ```
 
 ## Edge Cases
@@ -185,9 +185,9 @@ Three companions vary one thing each, and all four run the same way:
 
 | Example | Varies |
 | ------- | ------ |
-| `examples/beginner/03_scalar_ops.py` | A scalar operand instead of a second tile |
-| `examples/beginner/04_activation.py` | `relu` / SiLU in place of `add` |
-| `examples/beginner/06_concat.py` | Two tiles written into disjoint column ranges of one output |
+| `examples/basics/03_scalar_ops.py` | A scalar operand instead of a second tile |
+| `examples/basics/04_activation.py` | `relu` / SiLU in place of `add` |
+| `examples/basics/06_concat.py` | Two tiles written into disjoint column ranges of one output |
 
 ## Next
 

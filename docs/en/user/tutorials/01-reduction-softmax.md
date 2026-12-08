@@ -8,7 +8,7 @@ Where one output element depends on a whole row, and the tile vocabulary grows t
 shapes.
 
 > **Prerequisites:** [Your first operator](00-elementwise.md).
-> **Companion file:** `examples/intermediate/02_softmax.py`.
+> **Companion file:** `examples/kernels/02_softmax.py`.
 
 ## What you are building
 
@@ -109,7 +109,7 @@ separate here because it reads more clearly.
 Run it:
 
 ```bash
-python examples/intermediate/02_softmax.py
+python examples/kernels/02_softmax.py
 ```
 
 ## Step 4: partial rows change the answer
@@ -139,7 +139,7 @@ The rule generalises: **pad with the identity of the operation you are about to 
 `PadValue` also offers `max` (for a min reduction) and `null` (no padding).
 
 See [dynamic valid shapes](../language/03-memory.md) and
-`examples/intermediate/06_dyn_valid_shape.py` for the loop that walks a tensor whose last
+`examples/kernels/06_dyn_valid_shape.py` for the loop that walks a tensor whose last
 block is partial.
 
 ## Edge Cases
@@ -158,7 +158,7 @@ block is partial.
 
 ## The same reduction, one layer up
 
-`examples/intermediate/03_normalization.py` builds RMSNorm and LayerNorm out of the row
+`examples/kernels/03_normalization.py` builds RMSNorm and LayerNorm out of the row
 reduction this page introduces — RMSNorm needs the sum of squares, LayerNorm the mean and
 the variance, and neither needs the running-max trick softmax does.
 

@@ -130,7 +130,7 @@ A program can be written out as DSL source and read back:
 | text → IR | `pl.parse_program(code)` |
 | file → IR | `pl.loads_program(path)` |
 
-`examples/utils/parse_from_text.py` is the worked version. The round trip is also what
+The round trip is what
 `VerificationLevel.ROUNDTRIP` exercises on every pass, which is why it is slow enough to be
 opt-in.
 

@@ -40,7 +40,7 @@ def prepare(directory: Path, runtime: str) -> None:
     from gloo_shmem_utils import compile_eager_kernel  # noqa: PLC0415
 
     spec = importlib.util.spec_from_file_location(
-        "capture_collectives", examples / "08_gloo_shmem_collectives.py"
+        "capture_collectives", examples / "gloo_shmem_collectives.py"
     )
     assert spec is not None and spec.loader is not None
     example = importlib.util.module_from_spec(spec)

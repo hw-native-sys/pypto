@@ -816,7 +816,7 @@ def test_public_math_native_compile(tmp_path, pytestconfig):
 def test_public_compaction_native_compile(tmp_path, use_ballot):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
-    example = Path(__file__).resolve().parents[3] / "examples/advanced/04_simt_compaction.py"
+    example = Path(__file__).resolve().parents[3] / "examples/a5/02_simt_compaction.py"
     compact = runpy.run_path(str(example))["compact"]
     backend.reset_for_testing()
     try:
@@ -846,7 +846,7 @@ def test_public_compaction_native_compile(tmp_path, use_ballot):
 def test_public_row_update_native_compile(tmp_path, use_simt):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
-    example = Path(__file__).resolve().parents[3] / "examples/advanced/06_simt_row_update.py"
+    example = Path(__file__).resolve().parents[3] / "examples/a5/03_simt_row_update.py"
     entry = runpy.run_path(str(example))["row_update"]
     backend.reset_for_testing()
     try:
@@ -877,7 +877,7 @@ def test_public_row_update_native_compile(tmp_path, use_simt):
 def test_public_strided_simt_compile(tmp_path, dims):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
-    example = Path(__file__).resolve().parents[3] / "examples/advanced/07_simt_strided_copy.py"
+    example = Path(__file__).resolve().parents[3] / "examples/a5/04_simt_strided_copy.py"
     entry = runpy.run_path(str(example))["strided_copy"]
     backend.reset_for_testing()
     try:
@@ -914,17 +914,17 @@ def test_public_strided_simt_compile(tmp_path, dims):
 @pytest.mark.parametrize(
     "script",
     [
-        "04_simt_compaction.py",
-        "06_simt_row_update.py",
-        "07_simt_strided_copy.py",
-        "08_simt_atomic_histogram.py",
-        "09_simt_scalar_conversion.py",
+        "02_simt_compaction.py",
+        "03_simt_row_update.py",
+        "04_simt_strided_copy.py",
+        "05_simt_atomic_histogram.py",
+        "06_simt_scalar_conversion.py",
     ],
 )
 def test_public_simt_examples_compile_without_device(script, monkeypatch, capsys):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable; use --require-ptoas to make this an error")
-    example = Path(__file__).resolve().parents[3] / "examples/advanced" / script
+    example = Path(__file__).resolve().parents[3] / "examples/a5" / script
 
     def reject_execution(*args, **kwargs):
         raise AssertionError("Bare example invocation must compile without loading or executing on a device")
@@ -947,15 +947,15 @@ def test_public_simt_examples_compile_without_device(script, monkeypatch, capsys
 @pytest.mark.parametrize(
     "filename,entry_name",
     [
-        ("08_simt_atomic_histogram.py", "histogram"),
-        ("09_simt_scalar_conversion.py", "convert_scalars"),
+        ("05_simt_atomic_histogram.py", "histogram"),
+        ("06_simt_scalar_conversion.py", "convert_scalars"),
     ],
 )
 def test_public_simt_interface_examples_device_compile(tmp_path, filename, entry_name):
     """Compile the examples' real SIMT helpers with Bisheng, without an NPU."""
     if os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1":
         pytest.skip("Opt in to the A5 compiler with PYPTO_RUN_VPTO_VF_VALIDATION=1")
-    example = Path(__file__).resolve().parents[3] / "examples/advanced" / filename
+    example = Path(__file__).resolve().parents[3] / "examples/a5" / filename
     # Import the real SDK in a child; unit-suite stubs cannot validate device code.
     script = """
 import runpy

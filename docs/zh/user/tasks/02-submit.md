@@ -175,9 +175,9 @@ out, _ = pl.submit(self.consumer, data, out, deps=[tids])
 
 | 示例 | 展示 |
 | ---- | ---- |
-| `examples/intermediate/07_task_graph.py` | 一条推断出的边与一条声明的边并排对照 |
-| `examples/models/02_vector_dag.py` | 三个 InCore kernel 由一个入口连成 DAG |
-| `examples/utils/phase_fence_dep_compression.py` | 四个扇出阶段，每一级用上一级的整个 TaskId 数组设门 |
+| `examples/orchestration/01_task_graph.py` | 一条推断出的边与一条声明的边并排对照 |
+| `examples/orchestration/02_vector_dag.py` | 三个 InCore kernel 由一个入口连成 DAG |
+| `examples/orchestration/04_phase_fence_dep_compression.py` | 四个扇出阶段，每一级用上一级的整个 TaskId 数组设门 |
 
 ## See Also
 

@@ -25,7 +25,7 @@ The cases below vary the config the single specialization runs with:
 
 import pytest
 import torch
-from examples.intermediate.dyn_valid_shape import BLOCK_COL, N_ROW, dyn_valid_shape_loop
+from examples.kernels.dyn_valid_shape import BLOCK_COL, N_ROW, dyn_valid_shape_loop
 
 # sij_buf holds N_ROW rows = 2 blocks of Q_TILE.
 N_BLOCKS = 2

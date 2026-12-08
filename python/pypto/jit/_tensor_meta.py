@@ -2655,7 +2655,7 @@ def extract_local_tensor_metas(
             # A non-static slice dim (e.g. a runtime ``valid_len = pl.min(...)``)
             # is bounded above by the parent dim — advertise that static bound,
             # the way hand-written @pl.program code annotates a kernel that
-            # consumes a narrowed view (see examples/models/04_paged_attention.py).
+            # consumes a narrowed view (see examples/models/paged_attention/01_basic.py).
             # A fallback DynDim is also inexact: a runtime length need not equal
             # the parent's dimension. Only a directly resolved DynDim proves
             # symbolic equality; numeric values still need a literal proof.

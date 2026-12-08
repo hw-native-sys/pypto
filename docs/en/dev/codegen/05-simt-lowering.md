@@ -169,7 +169,7 @@ JIT loop induction variables shadow prior scalar aliases and folded shape values
 
 The `test_simt_compaction` case in
 `tests/st/runtime/vpto/test_simt_collectives_onboard.py` exercises the public
-[`04_simt_compaction.py`](../../../../examples/advanced/04_simt_compaction.py)
+[`02_simt_compaction.py`](../../../../examples/a5/02_simt_compaction.py)
 example. Ballot and shuffle-scan variants share an independent CPU oracle for
 stable indices, counts and exclusive ranks. Seven flag patterns and nine valid
 lengths (0/1/17/31/32/33/47/63/64) give 126 A5 checks. Cases include empty/full
@@ -204,7 +204,7 @@ mixed row-update acceptance below supplies the separate Tile/SIMD comparison.
 
 ## Mixed row-update acceptance
 
-[`06_simt_row_update.py`](../../../../examples/advanced/06_simt_row_update.py)
+[`03_simt_row_update.py`](../../../../examples/a5/03_simt_row_update.py)
 compares Tile → SIMT → Tile with Tile broadcast multiply → masked SIMD → Tile.
 Both process `[8, 64]` FP32 data and eight row coefficients, return the updated
 Tile after a vector consumer, and preserve an original-Tile snapshot. The
@@ -276,7 +276,7 @@ since LLVM rejects empty attribute groups.
 
 ## Pitched GM windows and launch-boundary acceptance
 
-The public [strided-copy example](../../../../examples/advanced/07_simt_strided_copy.py)
+The public [strided-copy example](../../../../examples/a5/04_simt_strided_copy.py)
 passes three `[8, 256]` windows to an AIV helper: FP32 input with row pitch 288,
 FP32 output with pitch 320, and INT32 thread tags with pitch 352. All have
 nonzero row and column origins. `OptimizeOrchTensors` propagates these physical

@@ -16,7 +16,7 @@ One layer normalization pattern is demonstrated:
 
 import pytest
 import torch
-from examples.intermediate.normalization import layer_norm
+from examples.kernels.normalization import layer_norm
 from harness import st
 
 HIDDEN_SIZE = 64

@@ -22,4 +22,6 @@ Examples in this directory:
      inputs, hot loop on a single registration handle.
    * ``mode_c_register_dispatch_overhead``: verify that ``register`` warms the
      callable cache once (``aicpu_dlopen_count`` does not grow per dispatch).
+- ``multi_program_kv_cache.py`` — a persistent KV cache shared across compiled programs.
+- ``distributed_callback.py`` — a Python callback as a HOST SubWorker.
 """

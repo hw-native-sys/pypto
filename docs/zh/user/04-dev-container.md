@@ -146,7 +146,7 @@ warn  npu-smi: npu get board type failed. ret is -9005 — expected under --runt
 然后在卡上跑一个内核：
 
 ```bash
-python $PYPTO_SRC/examples/beginner/01_hello_world.py
+python $PYPTO_SRC/examples/basics/01_hello_world.py
 ```
 
 末行是：
@@ -689,7 +689,7 @@ docker run --rm \
   -e ASCEND_SLOG_PRINT_TO_STDOUT=1 \
   -e ASCEND_GLOBAL_LOG_LEVEL=1 \
   "$PYPTO_IMAGE" \
-  -c 'python $PYPTO_SRC/examples/beginner/01_hello_world.py' \
+  -c 'python $PYPTO_SRC/examples/basics/01_hello_world.py' \
   > slog.txt 2>&1
 ```
 

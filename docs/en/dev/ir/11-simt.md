@@ -221,7 +221,7 @@ untouched inactive outputs. Compile-only tests do not establish device execution
 
 ### Stable routing indices and composed scan
 
-[`examples/advanced/04_simt_compaction.py`](../../../../examples/advanced/04_simt_compaction.py)
+[`examples/a5/02_simt_compaction.py`](../../../../examples/a5/02_simt_compaction.py)
 compacts nonzero INT32 flags into ordered input indices, independently within
 each of two warps. For flags `[0, 1, 0, -1, ...]`, the first output row starts
 with `[1, 3]` and its count is `2`. Each row has capacity 32; cells after its
@@ -249,7 +249,7 @@ a composition of existing operations, not a new native instruction.
 
 ### Tile/SIMT mixed row updates
 
-[`examples/advanced/06_simt_row_update.py`](../../../../examples/advanced/06_simt_row_update.py)
+[`examples/a5/03_simt_row_update.py`](../../../../examples/a5/03_simt_row_update.py)
 compares two ways to update a `[8, 64]` FP32 Tile with eight per-row coefficients.
 For each row, columns below the runtime `valid` use `(src + 1) * scale`; the
 remaining columns retain the seed. A Tile consumer adds 2 to all elements and

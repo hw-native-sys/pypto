@@ -262,14 +262,14 @@ One runnable file per family, for when the table entry is not enough:
 
 | Family | Example |
 | ------ | ------- |
-| Elementwise arithmetic | `examples/beginner/02_elementwise.py` |
-| Scalar operands | `examples/beginner/03_scalar_ops.py` |
-| Activations | `examples/beginner/04_activation.py` |
-| Matmul | `examples/beginner/05_matmul.py` |
-| Concatenation / assemble | `examples/beginner/06_concat.py`, `examples/intermediate/05_assemble.py` |
-| Reductions | `examples/intermediate/02_softmax.py`, `examples/intermediate/03_normalization.py` |
-| Cross-core transfer | `examples/advanced/03_mixed_kernel.py` |
-| Tasks and dependencies | `examples/intermediate/07_task_graph.py` |
+| Elementwise arithmetic | `examples/basics/02_elementwise.py` |
+| Scalar operands | `examples/basics/03_scalar_ops.py` |
+| Activations | `examples/basics/04_activation.py` |
+| Matmul | `examples/basics/05_matmul.py` |
+| Concatenation / assemble | `examples/basics/06_concat.py`, `examples/kernels/05_assemble.py` |
+| Reductions | `examples/kernels/02_softmax.py`, `examples/kernels/03_normalization.py` |
+| Cross-core transfer | `examples/kernels/09_mixed_kernel.py` |
+| Tasks and dependencies | `examples/orchestration/01_task_graph.py` |
 
 ## See Also
 

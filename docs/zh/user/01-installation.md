@@ -79,7 +79,7 @@ Pass 流水线，并返回 Pass 后的 `ir.Program`。它不会执行代码生�
 示例，不要把函数管道给 `python -`：`@pl.jit` 需要读取被装饰函数的源码，而 stdin 上取不到。
 
 ```bash
-python examples/intermediate/05_assemble.py
+python examples/kernels/05_assemble.py
 ```
 
 最后一行是：
@@ -190,64 +190,44 @@ PYPTO_PROG_BUILD_DIR=/scratch/pypto-out python my_kernel.py
 
 ### examples 目录导览
 
-`examples/` 按难度组织，是了解 PyPTO 惯用写法最快的途径。
+以下七个主题按推荐阅读顺序排列。每个主题内按文件编号阅读。
 
-**`examples/beginner/`** —— 一个文件一个概念。
+**`examples/basics/`** —— 每个示例介绍一个语言概念。
 
 | 文件 | 展示 |
 | ---- | ---- |
 | `01_hello_world.py` | 最小的完整程序 |
-| `02_elementwise.py` | tile 加 / 乘，以及对分块的循环 |
+| `02_elementwise.py` | tile 加法、乘法和分块循环 |
 | `03_scalar_ops.py` | 标量操作数 |
-| `04_activation.py` | `relu`、SiLU |
+| `04_activation.py` | ReLU、SiLU、GELU、SwiGLU 和 GeGLU |
 | `05_matmul.py` | cube 上一次算完的 64x64 matmul |
 | `06_concat.py` | 两个 tile 写进互不相交的列区间 |
+| `07_cross_function_calls.py` | `@pl.jit.inline` 辅助函数在调用点展开 |
 
-**`examples/intermediate/`** —— 真实 kernel 模式。
+**`examples/kernels/`** —— 融合、分块和规约。
 
 | 文件 | 展示 |
 | ---- | ---- |
-| `01_fused_linear.py` | cube matmul + vector bias-add + relu |
+| `01_fused_linear.py` | cube matmul 与 vector 加偏置和 ReLU |
 | `02_softmax.py` | 按行 softmax |
-| `03_normalization.py` | RMSNorm、LayerNorm |
-| `04_matmul_acc.py` | K 维分块 + 累加器 |
+| `03_normalization.py` | RMSNorm 和 LayerNorm |
+| `04_matmul_acc.py` | K 维分块和累加器 |
 | `05_assemble.py` | 按偏移把 tile 写进目标 |
 | `06_dyn_valid_shape.py` | 运行时收窄的有效范围 |
-| `07_task_graph.py` | 一条推断的边与一条声明的边 |
+| `07_split_k.py` | 切分规约维 |
+| `08_auto_tile_matmul.py` | 编译器驱动的 L0 分块 |
+| `09_mixed_kernel.py` | cube 与 vector 同作用域，三种 split 模式 |
 
-**`examples/advanced/`** —— 性能技巧。
-
-| 文件 | 展示 |
-| ---- | ---- |
-| `01_split_k.py` | 切分规约维 |
-| `02_auto_tile_matmul.py` | 编译器驱动的 L0 分块 |
-| `03_mixed_kernel.py` | cube 与 vector 同作用域，三种 split 模式 |
-
-**`examples/models/`** —— 多 kernel 模型。
+**`examples/orchestration/`** —— 依赖和图执行。
 
 | 文件 | 展示 |
 | ---- | ---- |
-| `01_ffn.py` | 一个 FFN 模块 |
+| `01_task_graph.py` | 一条推断的边与一条声明的边 |
 | `02_vector_dag.py` | 三个 InCore kernel 连成 DAG |
-| `03_flash_attention.py` | 循环携带状态、嵌套 `if` / `pl.yield_` |
-| `04_paged_attention.py` | paged attention，在线 softmax，4 kernel 流水 |
-| `05_paged_attention_batch.py` | batch 循环挪进 kernel 内部 |
-| `06_paged_attention_dynamic.py` | `pl.dynamic()` 形状 |
-| `07_paged_attention_multi_config.py` | unroll 分组 + 由 `pl.tensor.dim()` 得到的形状 |
-| `08_llama_mini.py` | 一个完整的小型 LLaMA 风格模型 |
-| `09_paged_attention_spmd.py` | batch 维分布到 SPMD block 上 |
-| `qwen3_jit/` | 按模块拆成多个 kernel 文件的 `@pl.jit` decode 路径 |
+| `03_moe_graph_predicate.py` | 通过已录制图中的派发谓词实现 MoE 路由 |
+| `04_phase_fence_dep_compression.py` | 扇出阶段之间的整数组 TaskId 栅栏 |
 
-**`examples/utils/`** —— 只用前端。
-
-| 文件 | 展示 |
-| ---- | ---- |
-| `cross_function_calls.py` | `@pl.jit.inline` 辅助函数在调用点展开 |
-| `error_handling.py` | 裸重绑定的代价，以及它怎么暴露出来 |
-| `parse_from_text.py` | 从字符串或文件 `pl.parse()` / `pl.loads()` |
-| `phase_fence_dep_compression.py` | 扇出阶段之间的整数组 TaskId 栅栏 |
-
-**`examples/runtime/`** —— host 侧模式。
+**`examples/runtime/`** —— 宿主端派发和 worker 管理。
 
 | 文件 | 展示 |
 | ---- | ---- |
@@ -255,22 +235,50 @@ PYPTO_PROG_BUILD_DIR=/scratch/pypto-out python my_kernel.py
 | `multi_program_kv_cache.py` | 跨程序共享的常驻 buffer |
 | `distributed_callback.py` | 作为 Python 回调的 HOST `SubWorker` |
 
-**`examples/distributed/`** —— 每个集合通信 / 原语一个文件，在 [分布式](distributed/index.md)
-里逐页讲解。
+**`examples/distributed/`** —— 从 `01_hello_rank.py` 到
+`16_putting_it_together.py` 共 16 步模拟器教程，参见[分布式教程](distributed/05-tutorials.md)。
+真机示例 `gloo_shmem_collectives.py` 使用 Gloo 和 TorchNPU SHMEM 窗口，
+`gloo_shmem_utils.py` 提供共享辅助函数。
 
-**这些例子多数会派发到硬件，而不只是编译。** `beginner/01_hello_world.py`、
-`intermediate/02_softmax.py`、`models/01_ffn.py` 都先显式编译 kernel，
-再以 `config=RunConfig()` 调用返回的 program，也就是经 ptoas 汇编后真正运行 ——
-因此它们需要运行时和一块设备或模拟器平台，仅有上面的
-`pip install` 是不够的：
+**`examples/a5/`** —— Ascend A5 的寄存器、SIMT 和 VF 示例。
+
+| 文件 | 展示 |
+| ---- | ---- |
+| `01_register_add_mul.py` | 寄存器作用域内的加法与乘法 |
+| `02_simt_compaction.py` | 使用 ballot 或 shuffle scan 实现 warp 压缩 |
+| `03_simt_row_update.py` | Tile/SIMT 混合 kernel 中的 SIMT 行更新 |
+| `04_simt_strided_copy.py` | GM 视图之间的带步长拷贝 |
+| `05_simt_atomic_histogram.py` | 直方图计数和成员掩码 |
+| `06_simt_scalar_conversion.py` | 标量转换、舍入和 bitcast |
+| `07_vf_emitc_vpto.py` | 使用 EmitC/VPTO 的常驻 Tile/VF 适配器 |
+| `08_vf_adapter_ub_overlap.py` | Tile/VF 适配器中重叠的 UB 视图 |
+| `cannbotdsl/` | 使用可选的 CANNBoTDSL 计算 PV context 和 QK scores |
+
+前六个 A5 脚本在未指定设备参数时仅在 CPU 上编译。
+
+**`examples/models/`** —— 多 kernel 模型和 vLLM Ascend 集成。
+
+| 文件 | 展示 |
+| ---- | ---- |
+| `01_ffn.py` | 一个 FFN 模块 |
+| `02_flash_attention.py` | 循环携带状态以及嵌套的 `if` / `pl.yield_` |
+| `03_llama_mini.py` | 一个完整的小型 LLaMA 风格模型 |
+| `paged_attention/01_basic.py` | 四个 kernel 流水中的在线 softmax |
+| `paged_attention/02_batch.py` | kernel 内的 batch 循环 |
+| `paged_attention/03_dynamic.py` | 通过 `pl.dynamic()` 指定动态形状 |
+| `paged_attention/04_multi_config.py` | unroll 分组和通过 `pl.tensor.dim()` 得到的形状 |
+| `paged_attention/05_spmd.py` | batch 维在 SPMD block 上的并行执行 |
+| `deepseek_v4_flash/` | vLLM Ascend 上的 DeepSeek V4 Flash |
+| `qwen3_tp/` | vLLM Ascend 上的张量并行 Qwen3 |
+| `vllm_ascend_utils.py` | vLLM Ascend worker 的共享工具 |
+
+下面的命令通过 PTOAS 编译，再以 `RunConfig()` 派发。它们需要运行时以及设备或模拟器。
 
 ```bash
-python examples/beginner/01_hello_world.py     # 需要运行时 + 设备/模拟器
-python examples/intermediate/02_softmax.py     # 需要运行时 + 设备/模拟器
-python examples/models/01_ffn.py               # 需要运行时 + 设备/模拟器
+python examples/basics/01_hello_world.py    # 需要运行时 + 设备/模拟器
+python examples/kernels/02_softmax.py       # 需要运行时 + 设备/模拟器
+python examples/models/01_ffn.py            # 需要运行时 + 设备/模拟器
 ```
-
-如果你只有编译器前端，读它们而不要运行 —— `examples/utils/` 是最接近“仅解析与查看”的那部分。
 
 ### 运行测试
 

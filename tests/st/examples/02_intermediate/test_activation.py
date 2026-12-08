@@ -19,7 +19,7 @@ Four activation patterns are demonstrated, all on 32x128 input:
 
 import pytest
 import torch
-from examples.beginner.activation import geglu, gelu, silu, swiglu
+from examples.basics.activation import geglu, gelu, silu, swiglu
 from harness import st
 
 SHAPE = (32, 128)

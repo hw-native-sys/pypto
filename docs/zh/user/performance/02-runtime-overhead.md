@@ -58,7 +58,7 @@ with pl.at(
         out[row:row + HALF_ROWS, :] = pl.add(half, bias[row:row + HALF_ROWS, :])
 ```
 
-`examples/advanced/03_mixed_kernel.py` 用三种模式跑了这个例子，[教程](../tutorials/03-mixed-kernel.md) 里有逐步讲解。
+`examples/kernels/09_mixed_kernel.py` 用三种模式跑了这个例子，[教程](../tutorials/03-mixed-kernel.md) 里有逐步讲解。
 
 **代价：** 显式分片划分 **vector** 工作；cube 侧仍是全尺寸，所以 vector 缓冲变小而 cube 缓冲不变。另外在两个引擎之间搬运中间结果的那个跨核环是实打实的内存：它默认 **2 个槽**，对一个大中间结果来说远超 vector 预算能让出的量。`slot_num=` 通常不是可选项 —— 默认放不下时编译器会在编译期明说。
 
@@ -107,7 +107,7 @@ for kernel in (per_block_tasks, spmd_blocks):
 
 这是**唯一**能跨设备保持满占用的写法 —— 这件事本身就重要，而且是下面那个屏障的硬性前提。
 
-`examples/models/09_paged_attention_spmd.py` 是同一个思路在模型规模上的样子：每个 block 用一个 stride 循环取走一部分 batch，于是 batch 维靠一次派发就并行到了各个硬件 block 上。
+`examples/models/paged_attention/05_spmd.py` 是同一个思路在模型规模上的样子：每个 block 用一个 stride 循环取走一部分 batch，于是 batch 维靠一次派发就并行到了各个硬件 block 上。
 
 **代价：** 每个 block 跑同一个程序。有分支差异的工作需要别的结构；先跑完的 block 会让自己的核空着，直到整个 grid 退休。
 
@@ -215,7 +215,8 @@ with pl.spmd(pl.system.available_aiv_count()):
 
 两种 mode 都只同步到达：它们不会等待前序 `TSTORE`，也不会让业务数据的 cache 保持一致。通过 GM 从 producer 向 consumer 交接可能跨多条 cache line 的数据时，请保守地在 `syncall` 之前使用全 GM `pl.system.cacheinvalid()` + `pl.system.fence()`，然后在 consumer 读之前再次调用 `pl.system.cacheinvalid()`。tensor-region overload 当前只使 view 基地址所在的那一条 cache line 失效。
 
-**跑一下：** `python examples/advanced/05_runtime_overhead.py --mode soft_barrier` —— 它需要 `runtime/pto_isa.pin` 所钉的 pto-isa，因为 cacheinvalid 路径会发出 `cache_line_t::SINGLE_CACHE_LINE`。
+cacheinvalid 路径会发出 `cache_line_t::SINGLE_CACHE_LINE`，因此需要
+`runtime/pto_isa.pin` 中固定的 pto-isa 版本。
 
 **代价，而且很锋利。** 部分发射下的硬 `syncall` 会在设备上**死锁**（错误 507018）。PyPTO 在编译期就拒绝它 —— `HardSyncallOccupancy` 校验器 —— 这正是 grid 必须用 `available_aiv_count()` / `available_cluster_count()` 来定，而不是写一个恰好在今天这台设备上对得上的字面量的原因。如果你无法保证满占用，就用 `mode=pl.SyncAllMode.SOFT`：它轮询一块共享 GM workspace，因此能在部分占用下工作，代价换成了 GM 流量。
 

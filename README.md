@@ -63,7 +63,7 @@ docker run --rm -it \
 ```
 
 Inside the container, `pypto-doctor` checks the environment and
-`python $PYPTO_SRC/examples/beginner/01_hello_world.py` runs a kernel on the card.
+`python $PYPTO_SRC/examples/basics/01_hello_world.py` runs a kernel on the card.
 
 #### Option B: Install from Source
 
@@ -138,18 +138,18 @@ claude plugin install pypto-user@pypto-skills
 
 ### Running Examples
 
-PyPTO includes examples organized by complexity:
+PyPTO groups examples by topic. The [examples tour](docs/en/user/01-installation.md#a-tour-of-the-examples) covers all seven topics.
 
 #### 1. Hello World (simplest program)
 
 ```bash
-python examples/beginner/01_hello_world.py
+python examples/basics/01_hello_world.py
 ```
 
-#### 2. Beginner & Intermediate Examples (element-wise, matmul, softmax, ...)
+#### 2. Kernel Patterns (fusion, reductions, tiling)
 
 ```bash
-python examples/intermediate/02_softmax.py
+python examples/kernels/02_softmax.py
 ```
 
 #### 3. Model Examples (FFN, paged attention, LLaMA, ...)

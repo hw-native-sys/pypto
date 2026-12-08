@@ -7,8 +7,8 @@
 The first operator that runs on the cube unit, and the first whose K axis does not fit.
 
 > **Prerequisites:** [Your first operator](00-elementwise.md).
-> **Companion files:** `examples/intermediate/04_matmul_acc.py`,
-> `examples/advanced/01_split_k.py`, `examples/advanced/02_auto_tile_matmul.py`.
+> **Companion files:** `examples/kernels/04_matmul_acc.py`,
+> `examples/kernels/07_split_k.py`, `examples/kernels/08_auto_tile_matmul.py`.
 
 ## What you are building
 
@@ -91,7 +91,7 @@ shapes were handed to `pl.matmul` whole and the pass sorted out the staging.
 The consequence worth knowing: **a `pl.matmul` on tensor-level operands is not one
 instruction.** It is a loop nest the compiler wrote. When you block K by hand as in step 2,
 you are overriding that choice for the K axis and leaving M/N to the pass.
-`examples/advanced/02_auto_tile_matmul.py` walks the cases where the automatic choice
+`examples/kernels/08_auto_tile_matmul.py` walks the cases where the automatic choice
 differs from the obvious one.
 
 ## Step 4: split-K, and what it costs
@@ -112,7 +112,7 @@ for ks in pl.parallel(SPLITS):
 ```
 
 Fragment — `M`, `N`, `K` and `SPLITS` come from the enclosing function; the runnable
-version is `examples/advanced/01_split_k.py`. Note that unlike step 2, every core writes
+version is `examples/kernels/07_split_k.py`. Note that unlike step 2, every core writes
 the *whole* `[M, N]` output — it is K that is divided, not the output.
 
 | Aspect | Cost |
@@ -139,10 +139,10 @@ parallelism is worth more than reproducibility.
 
 | Example | Where it sits |
 | ------- | ------------- |
-| `examples/beginner/05_matmul.py` | One 64x64 matmul in one shot — the cube with nothing else going on |
-| `examples/intermediate/04_matmul_acc.py` | K-dimension tiling with an accumulator |
-| `examples/advanced/01_split_k.py` | The split-K form this page ends on |
-| `examples/advanced/02_auto_tile_matmul.py` | Handing the L0 tiling decision to the compiler |
+| `examples/basics/05_matmul.py` | One 64x64 matmul in one shot — the cube with nothing else going on |
+| `examples/kernels/04_matmul_acc.py` | K-dimension tiling with an accumulator |
+| `examples/kernels/07_split_k.py` | The split-K form this page ends on |
+| `examples/kernels/08_auto_tile_matmul.py` | Handing the L0 tiling decision to the compiler |
 
 ## Next
 

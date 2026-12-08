@@ -14,12 +14,12 @@ body.  The pre-compile pool has to know every case before any test body runs,
 and the only way to hand pytest a value that early is to parametrize with it::
 
     from harness import st
-    from examples.beginner.abs import tile_abs   # @pl.jit.incore
+    from examples.basics.elementwise import tile_add_128   # @pl.jit
 
     @st.cases(
-        st.case(tile_abs, a, out, golden=lambda t: torch.abs(t["a"])),
+        st.case(tile_add_128, a, b, out, golden=lambda t: t["a"] + t["b"]),
     )
-    def test_tile_abs(case_run):
+    def test_tile_add(case_run):
         case_run.assert_passed()
 
 ``st.cases`` is a thin wrapper over ``pytest.mark.parametrize``, so the case

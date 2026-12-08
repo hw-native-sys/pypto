@@ -46,7 +46,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.models.paged_attention import (
+from examples.models.paged_attention.basic import (
     kernel_init_inplace,
     kernel_online_update,
     kernel_pv_matmul,

@@ -7,7 +7,7 @@
 让运行时执行你想要的那张图，而不是它推出来的那张。
 
 > **前置**：[第一个算子](00-elementwise.md)。
-> **配套文件**：`examples/intermediate/07_task_graph.py`。
+> **配套文件**：`examples/orchestration/01_task_graph.py`。
 > **参考**：[任务与定序](../tasks/index.md)。
 
 ## 你要做的东西

@@ -121,7 +121,7 @@ def compile_scope(directory: Path, case: str) -> CompiledProgram:
 
 
 def compile_row_update(directory: Path, use_simt: bool) -> CompiledProgram:
-    example = runpy.run_path(str(ROOT / "examples/advanced/06_simt_row_update.py"))
+    example = runpy.run_path(str(ROOT / "examples/a5/03_simt_row_update.py"))
     return example["row_update"].compile(
         USE_SIMT=use_simt,
         config=RunConfig(
@@ -211,7 +211,7 @@ def strided_acceptance(output: Path, device: int | None):
     output.mkdir(parents=True, exist_ok=True)
     pin = check_runtime_pin(checkout_root=ROOT)
     assert pin.matches and pin.installed == pin.pinned, pin
-    example = runpy.run_path(str(ROOT / "examples/advanced/07_simt_strided_copy.py"))
+    example = runpy.run_path(str(ROOT / "examples/a5/04_simt_strided_copy.py"))
     manifest = output / "strided-artifacts.json"
     artifacts = json.loads(manifest.read_text()) if device is not None else {}
     checks = {}
@@ -232,7 +232,7 @@ def strided_acceptance(output: Path, device: int | None):
             assert len(target) == 1
             # Retain real device objects and validate the linked launch length,
             # not just emitted resource annotations or a successful PTO parse.
-            record = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+            record = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
             with record(output / name) as calls:
                 compiled.load()
                 assert len(calls) == 1
@@ -281,7 +281,7 @@ def _variants(output: Path, case: str):
     assert ("pto.ldg" if case == "gm" else "pto.load") in native
     launch_targets = re.findall(r"pto\.simt_launch @([\w]+)<<<", native)
     assert len(launch_targets) == 1
-    record = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+    record = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     with record(output) as calls:
         compiled.load()
         assert len(calls) == 1

@@ -34,7 +34,7 @@ from examples.models.qwen3_tp import runner as qwen_runner
 
 @pytest.fixture(scope="module")
 def example():
-    path = Path(__file__).resolve().parents[4] / "examples/distributed/08_gloo_shmem_collectives.py"
+    path = Path(__file__).resolve().parents[4] / "examples/distributed/gloo_shmem_collectives.py"
     spec = importlib.util.spec_from_file_location("gloo_shmem_collectives", path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

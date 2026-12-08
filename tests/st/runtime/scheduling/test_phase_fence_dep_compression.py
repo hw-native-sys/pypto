@@ -22,16 +22,15 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from harness import st
-from harness.core.harness import DataType, PTOTestCase, TensorSpec
-from harness.swimlane import read_swimlane
-from pypto.ir.pass_manager import OptimizationStrategy
-
-from examples.utils.phase_fence_dep_compression import (
+from examples.orchestration.phase_fence_dep_compression import (
     build_chained_snapshot_manual_dummy_phase_fence,
     build_chained_snapshot_phase_fence,
     chained_snapshot_shape,
 )
+from harness import st
+from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from harness.swimlane import read_swimlane
+from pypto.ir.pass_manager import OptimizationStrategy
 
 _BUILD_OUTPUT_DIR = Path(__file__).resolve().parents[4] / "build_output"
 

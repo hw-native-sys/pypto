@@ -61,7 +61,7 @@ with pl.at(
         out[row:row + HALF_ROWS, :] = pl.add(half, bias[row:row + HALF_ROWS, :])
 ```
 
-`examples/advanced/03_mixed_kernel.py` runs this in three modes, and
+`examples/kernels/09_mixed_kernel.py` runs this in three modes, and
 [the tutorial](../tutorials/03-mixed-kernel.md) walks through it.
 
 **Cost:** Explicit sharding partitions the **vector** work; the cube side stays full-size,
@@ -103,7 +103,7 @@ Size the grid from the device rather than a literal when you can:
 These are the only spellings that stay at full occupancy across devices — which matters on
 its own, and is a hard requirement for the barrier below.
 
-`examples/models/09_paged_attention_spmd.py` is the same idea at model scale: each block
+`examples/models/paged_attention/05_spmd.py` is the same idea at model scale: each block
 takes a subset of the batch through a stride loop, so the batch dimension is parallelised
 across hardware blocks by one dispatch.
 
@@ -279,9 +279,8 @@ cache lines, conservatively use whole-GM `pl.system.cacheinvalid()` +
 consumer before its read. The tensor-region overload currently invalidates only the cache
 line containing the view's base address.
 
-**Run it:** `python examples/advanced/05_runtime_overhead.py --mode soft_barrier` — it needs
-the pto-isa pinned in `runtime/pto_isa.pin`, since the cacheinvalid path emits
-`cache_line_t::SINGLE_CACHE_LINE`.
+The cacheinvalid path emits `cache_line_t::SINGLE_CACHE_LINE` and requires the
+pto-isa version pinned in `runtime/pto_isa.pin`.
 
 **Cost, and it is a sharp one.** A hard `syncall` under a partial launch **deadlocks on
 device** (error 507018). PyPTO rejects that at compile time — the `HardSyncallOccupancy`

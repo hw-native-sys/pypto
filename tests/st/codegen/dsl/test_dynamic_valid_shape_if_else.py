@@ -28,7 +28,7 @@ The generated PTO is asserted in
 
 import pytest
 import torch
-from examples.intermediate.dyn_valid_shape import BLOCK_COL, Q_TILE, dyn_valid_shape_if_else
+from examples.kernels.dyn_valid_shape import BLOCK_COL, Q_TILE, dyn_valid_shape_if_else
 
 
 class TestDynValidShapeIfElse:

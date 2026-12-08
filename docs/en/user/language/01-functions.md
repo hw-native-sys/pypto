@@ -562,7 +562,7 @@ A hand-written C++ kernel can be called like any other function. See
 
 ## Worked example
 
-`examples/utils/cross_function_calls.py` — `@pl.jit.inline` helpers auto-discovered as
+`examples/basics/07_cross_function_calls.py` — `@pl.jit.inline` helpers auto-discovered as
 deps of a `@pl.jit` entry and spliced at the call site.
 
 ## See Also
