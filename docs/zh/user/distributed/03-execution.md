@@ -37,8 +37,8 @@ with compiled.prepare() as rt:
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
-| `rt.alloc_tensor(shape, dtype, *, init=None)` | 分配 worker 常驻的 `DeviceTensor`。`init` 从 host 拷贝（一次性 H2D）。 |
-| `rt.free_tensor(tensor)` | 释放 `DeviceTensor`。 |
+| `rt.alloc_tensor(shape, dtype, *, init=None)` | 分配自有的设备驻留张量。`init` 从 Host 拷贝一次。 |
+| `rt.free_tensor(tensor)` | 释放自有的设备驻留张量。 |
 | `rt.copy_to(dst_dev_ptr, src_host_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | 显式 staged H2D 拷贝。`dst_offset` 和 `src_offset` 用于子区间传输：从 `src_host_ptr + src_offset` 拷贝到 `dst_dev_ptr + dst_offset`。`dst_offset + nbytes` 必须落在 device 分配内。host `torch.Tensor` 源只需为 CPU 连续张量，可在 `prepare()` 后创建。 |
 | `rt.copy_from(dst_host_ptr, src_dev_ptr, nbytes, *, dst_offset=0, src_offset=0, worker_id=0)` | 显式 staged D2H 拷贝。`dst_offset` 和 `src_offset` 用于子区间传输：从 `src_dev_ptr + src_offset` 拷贝到 `dst_host_ptr + dst_offset`。`src_offset + nbytes` 必须落在 device 分配内。host `torch.Tensor` 目标只需为 CPU 连续张量，可在 `prepare()` 后创建。 |
 | `rt.alloc_stacked_tensor(host_w)` | 沿 dim 0 分片 `host_w`——分片 `i` 上传到卡 `i`。返回 `StackedDeviceTensor`。 |
@@ -50,6 +50,16 @@ with compiled.prepare() as rt:
 | `rt.close()` | 释放 buffer，关闭芯片 worker。作为上下文管理器时自动调用。 |
 
 ### 值得了解的 `prepare()` 参数
+
+在支持此默认传输的 Simpler 版本上，独立的 A3 tensor-map L3 默认使用 Direct MPI。
+较早的 Simpler 版本使用 mailbox。使用 Direct MPI 时，
+`rt.alloc_tensor()` 返回 `MpiDeviceTensor`，可传给 `rt.copy_to(device, host)`、
+`rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
+使用连续的 CPU 张量。使用继承的 Host 张量、外部窗口来源或依赖、SubWorker
+或 SDMA 时走 mailbox，`rt.alloc_tensor()` 返回 `DeviceTensor`。
+需要设备指针或可导出分配时，使用 `compiled.prepare(l2_transport="mailbox")`。
+如果 Direct MPI 启动失败，PyPTO 会报告底层错误，并提示可显式选择 mailbox 进行本机执行。
+mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量或 Host 指针，并显式指定字节数。
 
 - **`config`**——可选的 `RunConfig`，仅用于按给定的 ring sizing 预热
   runtime arena 缓存，使首次派发跳过约 800ms 的冷构建。它**不会被保留**：

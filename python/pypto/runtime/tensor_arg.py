@@ -171,6 +171,11 @@ def make_tensor_arg(worker: Any, arg: Any) -> Any:
 
     if isinstance(arg, task_interface.Tensor):
         return arg
+    if isinstance(arg, device_tensor.MpiDeviceTensor):
+        if not _validates_liveness_at_submit(worker):
+            raise TypeError("MpiDeviceTensor requires an L3 DistributedWorker")
+        dtype = torch_interop.torch_dtype_to_datatype(arg.dtype)
+        return arg.buffer.tensor(shapes=arg.shape, dtype=dtype)
     if isinstance(arg, device_tensor.DeviceTensor):
         if arg.buffer is None:
             raise TypeError(

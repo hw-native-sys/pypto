@@ -38,7 +38,7 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor, tensor_arg
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -190,6 +190,7 @@ def test_exportable_allocation_and_retirement_preserve_distributed_owner(kernel_
     runtime = DistributedWorker(_fake_compiled([], []))
     backend = patched_setup["worker"]
     tensor = runtime.alloc_tensor((64,), torch.float32, worker_id=1, exportable=True)
+    assert isinstance(tensor, DeviceTensor)
     assert backend.alloc_child_tensor.call_args.kwargs == {"exportable": True}
     exported = runtime.export_buffer(tensor, worker_id=1)
     backend.export_buffer.assert_called_once_with(tensor.buffer)
@@ -291,7 +292,9 @@ def _resident(
         nbytes *= dim
     base = 0x10000000 + (len(rt._device_buffers) + 1) * 0x100000
     rt._w.alloc_child_tensor.return_value = _FakeBuffer(base, nbytes)
-    return rt.alloc_tensor(shape, torch.float32, worker_id=worker_id)
+    tensor = rt.alloc_tensor(shape, torch.float32, worker_id=worker_id)
+    assert isinstance(tensor, DeviceTensor)
+    return tensor
 
 
 class TestSetupOnce:
@@ -1125,6 +1128,7 @@ class TestDeviceMemoryApi:
         old = rt.alloc_tensor((16, 16), torch.float32)
         rt.free_tensor(old)
         new = rt.alloc_tensor((16, 16), torch.float32)
+        assert isinstance(new, DeviceTensor)
 
         worker.free.reset_mock()
         with pytest.raises(ValueError, match="stale DeviceTensor"):
@@ -1139,6 +1143,7 @@ class TestDeviceMemoryApi:
     def test_free_tensor_failure_retains_buffer_for_retry(self, patched_setup):
         rt = DistributedWorker(_fake_compiled([_param("a", [16, 16])], []))
         dev = rt.alloc_tensor((16, 16), torch.float32)
+        assert isinstance(dev, DeviceTensor)
         worker = patched_setup["worker"]
         worker.free.side_effect = RuntimeError("admission failed")
 
@@ -1280,6 +1285,44 @@ class TestDeviceMemoryApi:
         rt.free(ptr)
         rt.close()
 
+    def test_mailbox_copy_single_element_tensor(self, patched_setup, monkeypatch):
+        native = patched_setup["worker"]
+        source = torch.tensor([17], dtype=torch.int32)
+        destination = torch.zeros_like(source)
+        nbytes = source.element_size()
+        memmove = ctypes.memmove
+
+        def checked_memmove(dst, src, size):
+            assert size == nbytes
+            if native.copy_to.called:
+                assert dst == destination.data_ptr()
+            else:
+                assert src == source.data_ptr()
+            return memmove(dst, src, size)
+
+        def read_back(dst, _src, **_kwargs):
+            memmove(dst.base, source.data_ptr(), nbytes)
+
+        monkeypatch.setattr(
+            "pypto.runtime.distributed_runner.ctypes", SimpleNamespace(memmove=checked_memmove)
+        )
+        native.copy_from.side_effect = read_back
+        with DistributedWorker(_fake_compiled([], []), l2_transport="mailbox") as rt:
+            ptr = rt.malloc(nbytes * 2)
+            try:
+                rt.copy_to(ptr, source, nbytes)
+                host_buffer = native.copy_to.call_args.args[1]
+                assert ctypes.c_int32.from_address(host_buffer.base).value == 17
+
+                rt.copy_from(destination, ptr, nbytes)
+                torch.testing.assert_close(destination, source)
+                with pytest.raises(ValueError, match="exceeds host tensor size"):
+                    rt.copy_to(ptr, source, nbytes * 2)
+                with pytest.raises(ValueError, match="exceeds host tensor size"):
+                    rt.copy_from(destination, ptr, nbytes * 2)
+            finally:
+                rt.free(ptr)
+
     def test_copy_from_with_offset_checks_parameters(self, patched_setup):
         rt = DistributedWorker(_fake_compiled([_param("a", [16, 16])], []))
         patched_setup["worker"].alloc_child_tensor.return_value = _FakeBuffer(0xDEAD0000, 64)
@@ -1380,6 +1423,7 @@ class TestDeviceMemoryApi:
         compiled = _fake_compiled([_param("a", [16, 16])], [])
         rt = DistributedWorker(compiled)
         dev = rt.alloc_tensor((16, 16), torch.float32, worker_id=1)
+        assert isinstance(dev, DeviceTensor)
         alloc_args = patched_setup["worker"].alloc_child_tensor.call_args.args
         assert alloc_args[:2] == (1, (16 * 16 * 4,))
         assert (1, dev.data_ptr) in rt._owned_tensors
@@ -1879,6 +1923,14 @@ class TestWorkerConstruction:
 
         worker_cls.assert_not_called()
 
+    def test_distributed_worker_rejects_unsupported_transport(self, patched_setup):
+        compiled = _fake_compiled([], [])
+
+        with pytest.raises(ValueError, match=r"l2_transport must be None .* or 'mailbox', got 'mpich'"):
+            DistributedWorker(compiled, l2_transport="mpich")
+
+        patched_setup["construct"].assert_not_called()
+
     def test_distributed_worker_forwards_startup_timeout(self, patched_setup):
         compiled = _fake_compiled([_param("a", [8, 8])], [])
 
@@ -1886,6 +1938,29 @@ class TestWorkerConstruction:
 
         assert patched_setup["construct"].call_args.kwargs["startup_timeout_s"] == 1800.0
         rt.close()
+
+    @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
+    def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        native = patched_setup["worker"]
+        native._pypto_uses_direct_mpi = True
+        failure = ModuleNotFoundError("No module named 'mpi4py'")
+        native.init.side_effect = failure
+        compiled = _fake_compiled([_param("a", [8, 8])], [])
+
+        with pytest.raises(RuntimeError, match="Could not start L3 Direct MPI") as error:
+            if one_shot:
+                _execute_distributed(compiled, [torch.zeros(8, 8)])
+            else:
+                DistributedWorker(compiled)
+
+        assert str(failure) in str(error.value)
+        assert 'compiled.prepare(l2_transport="mailbox")' in str(error.value)
+        assert error.value.__cause__ is failure
+        native.init.assert_called_once()
+        native.close.assert_called_once()
+        patched_setup["dispatch"].assert_not_called()
 
     def test_failure_preserves_primary_error_when_cleanup_retry_fails(self, patched_setup, caplog):
         worker = patched_setup["worker"]
@@ -1995,6 +2070,7 @@ class TestExplicitDispatchAPI:
         # alloc_tensor goes through Worker ABC -> records in _owned_tensors.
         host = torch.zeros(4, dtype=torch.float32).share_memory_()
         t = rt.alloc_tensor((4,), torch.float32, init=host)
+        assert isinstance(t, DeviceTensor)
         assert (0, t.data_ptr) in rt._owned_tensors
 
         # Spy on Simpler's public free so we can assert close drove auto-free.
@@ -5192,6 +5268,235 @@ def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup,
                 release.result(timeout=2)
     domain._native.release.assert_called_once()
     patched_setup["worker"].release_buffer.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("options", "error_type", "message"),
+    [
+        ({"worker_id": 7}, ValueError, "worker_id must be a logical rank in [0, 2), got 7"),
+        (
+            {"shape": (4, 0)},
+            ValueError,
+            "shape must be a non-empty sequence of positive integers, got (4, 0)",
+        ),
+        ({"dtype": "float32"}, TypeError, "dtype must be a torch.dtype, got 'float32'"),
+        (
+            {"init": torch.zeros(2, 2, dtype=torch.float32)},
+            ValueError,
+            "init must have shape=(4,) dtype=torch.float32, got shape=(2, 2) dtype=torch.float32",
+        ),
+        (
+            {"init": torch.zeros(4, dtype=torch.int32)},
+            ValueError,
+            "init must have shape=(4,) dtype=torch.float32, got shape=(4,) dtype=torch.int32",
+        ),
+    ],
+)
+def test_mpi_tensor_validation_reports_rejected_input(
+    patched_setup, monkeypatch, options, error_type, message
+):
+    patched_setup["worker"]._pypto_uses_direct_mpi = True
+    allocate = MagicMock()
+    monkeypatch.setattr("pypto.runtime.distributed_runner.allocate_simpler_buffer", allocate)
+    args: dict[str, Any] = {"shape": (4,), "dtype": torch.float32, "worker_id": 0}
+    args.update(options)
+    program = _fake_compiled([], [])
+    program._distributed_config = DistributedConfig(device_ids=[5, 7])
+
+    with DistributedWorker(program) as worker, pytest.raises(error_type) as error:
+        worker.alloc_tensor(**args)
+
+    assert str(error.value) == message
+    allocate.assert_not_called()
+
+
+def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._closing = False
+    worker._uses_direct_mpi = True
+    worker._world_size = 2
+    worker._rank_to_worker = (3, 7)
+    worker._w = object()
+    worker._mpi_tensor_owner = object()
+    worker._mpi_tensor_cv = threading.Condition()
+    worker._mpi_initializing = set()
+    worker._mpi_tensors = {}
+    handle = SimpleNamespace(base=0, nbytes=16)
+    allocate = MagicMock(return_value=handle)
+    release = MagicMock(side_effect=[RuntimeError("allocation is in use"), None])
+    monkeypatch.setattr("pypto.runtime.distributed_runner.allocate_simpler_buffer", allocate)
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
+
+    tensor = worker.alloc_tensor((4,), torch.float32, worker_id=1)
+    assert isinstance(tensor, MpiDeviceTensor)
+    allocate.assert_called_once_with(worker._w, 16, worker_id=7)
+    with pytest.raises(ValueError, match="owning logical rank 1, got worker_id=0"):
+        worker.free_tensor(tensor, worker_id=0)
+    release.assert_not_called()
+    with pytest.raises(RuntimeError, match="in use"):
+        worker.free_tensor(tensor)
+    worker._require_mpi_tensor(tensor)
+    worker.free_tensor(tensor)
+    worker.free_tensor(tensor)
+    assert release.call_count == 2
+    assert all(
+        entry.args == (worker._w, handle) and entry.kwargs == {"worker_id": 7}
+        for entry in release.call_args_list
+    )
+    with pytest.raises(ValueError, match="not a live allocation"):
+        worker._require_mpi_tensor(tensor)
+
+
+@pytest.mark.parametrize("upload", [True, False], ids=["upload", "readback"])
+def test_mpi_copy_keeps_temporary_host_tensor_alive(patched_setup, monkeypatch, upload):
+    native = patched_setup["worker"]
+    native._pypto_uses_direct_mpi = True
+    buffer = _FakeBuffer(0, 16)
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner.allocate_simpler_buffer", MagicMock(return_value=buffer)
+    )
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", MagicMock())
+    host_ref = None
+
+    def temporary_host_tensor():
+        nonlocal host_ref
+        tensor = torch.arange(4, dtype=torch.float32)
+        host_ref = weakref.ref(tensor)
+        return tensor
+
+    def copy_with_live_host(dst, src, nbytes):
+        # Passing a temporary leaves the copy call as its sole owner.
+        assert host_ref is not None
+        host = host_ref()
+        assert host is not None
+        assert (src if upload else dst) == host.data_ptr() + 4
+        assert nbytes == 4
+        return ctypes.memmove(dst, src, nbytes)
+
+    copy = MagicMock(side_effect=copy_with_live_host)
+    with DistributedWorker(_fake_compiled([_param("a", [2, 4])], [])) as rt:
+        device = rt.alloc_tensor((4,), torch.float32)
+        assert isinstance(device, MpiDeviceTensor)
+        with pytest.raises(TypeError, match=r"require a host torch\.Tensor, got int"):
+            if upload:
+                rt.copy_to(device, 0)
+            else:
+                rt.copy_from(0, device)
+
+        wrong_rank_host = torch.zeros(4, dtype=torch.float32)
+        with pytest.raises(ValueError, match="owning logical rank 0, got worker_id=1"):
+            if upload:
+                rt.copy_to(device, wrong_rank_host, worker_id=1)
+            else:
+                rt.copy_from(wrong_rank_host, device, worker_id=1)
+        native.copy_to.assert_not_called()
+        native.copy_from.assert_not_called()
+
+        monkeypatch.setattr("pypto.runtime.distributed_runner.ctypes", SimpleNamespace(memmove=copy))
+        if upload:
+            rt.copy_to(device, temporary_host_tensor(), nbytes=4, src_offset=4, dst_offset=8)
+            assert native.copy_to.call_args.kwargs == {"dst_offset": 8, "nbytes": 4}
+        else:
+            rt.copy_from(temporary_host_tensor(), device, nbytes=4, src_offset=8, dst_offset=4)
+            assert native.copy_from.call_args.kwargs == {"src_offset": 8, "nbytes": 4}
+        copy.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("upload", "host_offset", "device_offset", "nbytes", "expected"),
+    [
+        (True, 12, 4, 8, "nbytes=8, host_offset=12, host_nbytes=16, device_offset=4, device_nbytes=24"),
+        (False, 4, 20, 8, "nbytes=8, host_offset=4, host_nbytes=16, device_offset=20, device_nbytes=24"),
+        (True, 4, 8, 0, "nbytes=0, host_offset=4, host_nbytes=16, device_offset=8, device_nbytes=24"),
+        (True, -4, 0, 4, "host_offset must be a non-negative int, got -4"),
+        (False, 0, -8, 4, "device_offset must be a non-negative int, got -8"),
+    ],
+    ids=["host-overflow", "device-overflow", "zero-length", "negative-host", "negative-device"],
+)
+def test_mpi_copy_reports_invalid_range(
+    patched_setup, monkeypatch, upload, host_offset, device_offset, nbytes, expected
+):
+    native = patched_setup["worker"]
+    native._pypto_uses_direct_mpi = True
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner.allocate_simpler_buffer",
+        MagicMock(return_value=_FakeBuffer(0, 24)),
+    )
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", MagicMock())
+    host = torch.zeros(4, dtype=torch.float32)
+    with DistributedWorker(_fake_compiled([], [])) as rt:
+        device = rt.alloc_tensor((6,), torch.float32)
+        assert isinstance(device, MpiDeviceTensor)
+        with pytest.raises(ValueError, match=expected):
+            if upload:
+                rt.copy_to(device, host, nbytes, dst_offset=device_offset, src_offset=host_offset)
+            else:
+                rt.copy_from(host, device, nbytes, dst_offset=host_offset, src_offset=device_offset)
+        native.copy_to.assert_not_called()
+        native.copy_from.assert_not_called()
+
+
+@pytest.mark.parametrize("upload_fails", [False, True])
+def test_mpi_stacked_initialization_overlaps_and_close_drains(patched_setup, monkeypatch, upload_fails):
+    native = patched_setup["worker"]
+    native._pypto_uses_direct_mpi = True
+    program = _fake_compiled([_param("a", [2, 4])], [])
+    program._distributed_config = DistributedConfig(device_ids=[0, 1])
+    rt = DistributedWorker(program)
+    handles = [SimpleNamespace(base=0, nbytes=16), SimpleNamespace(base=0, nbytes=16)]
+    release = MagicMock()
+    monkeypatch.setattr(
+        "pypto.runtime.distributed_runner.allocate_simpler_buffer",
+        lambda _worker, _nbytes, *, worker_id: handles[worker_id],
+    )
+    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
+
+    uploads_started = threading.Barrier(3, timeout=5)
+    finish_uploads = threading.Event()
+    close_waiting = threading.Event()
+    wait_for = rt._mpi_tensor_cv.wait_for
+
+    def copy_to(tensor, _host):
+        # Both shards must reach the transfer before either can finish.
+        uploads_started.wait()
+        assert finish_uploads.wait(timeout=5)
+        if upload_fails and tensor.worker_id == 0:
+            raise RuntimeError("simulated upload failure")
+
+    def wait_for_uploads(predicate):
+        close_waiting.set()
+        return wait_for(predicate)
+
+    monkeypatch.setattr(rt, "copy_to", copy_to)
+    monkeypatch.setattr(rt._mpi_tensor_cv, "wait_for", wait_for_uploads)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        allocation = pool.submit(rt.alloc_stacked_tensor, torch.zeros(2, 4))
+        try:
+            uploads_started.wait()
+            with pytest.raises(RuntimeError, match="still uploading"):
+                rt.free_tensor(rt._mpi_tensors[id(handles[0])])
+
+            closing = pool.submit(rt.close)
+            assert close_waiting.wait(timeout=5)
+            with pytest.raises(RuntimeError, match="while closing"):
+                rt.alloc_tensor((4,), torch.float32)
+            release.assert_not_called()
+            native.close.assert_not_called()
+        finally:
+            finish_uploads.set()
+
+        if upload_fails:
+            with pytest.raises(RuntimeError, match="simulated upload failure"):
+                allocation.result(timeout=5)
+        else:
+            assert len(allocation.result(timeout=5).shards) == 2
+        closing.result(timeout=5)
+
+    native.close.assert_called_once()
+    assert sorted(call.kwargs["worker_id"] for call in release.call_args_list) == [0, 1]
+    assert not rt._mpi_initializing
+    assert not rt._mpi_tensors
 
 
 if __name__ == "__main__":

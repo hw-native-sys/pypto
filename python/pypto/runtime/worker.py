@@ -54,10 +54,16 @@ from pypto.ir.param_info import collect_output_values
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
 from .runner import RunConfig
-from .runtime_base import Worker
+from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import torch
+
     from pypto.ir.compiled_program import CallArg, CompiledProgram
+
+    from .device_tensor import DeviceTensor
 
 # ``simpler`` is loaded lazily on first ``ChipWorker(...)`` instantiation,
 # matching the pattern used by ``device_runner.py`` (imported via lazy
@@ -364,6 +370,18 @@ class ChipWorker(Worker):
         if worker_id != 0:
             raise ValueError(f"ChipWorker.{op}() only supports worker_id=0, got {worker_id}")
 
+    def alloc_tensor(
+        self,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+        *,
+        init: torch.Tensor | None = None,
+        worker_id: int = 0,
+        exportable: bool = False,
+    ) -> DeviceTensor:
+        """Allocate a pointer-backed tensor on this in-process chip."""
+        return self._alloc_pointer_tensor(shape, dtype, init=init, worker_id=worker_id, exportable=exportable)
+
     def malloc(self, nbytes: int, *, worker_id: int = 0, exportable: bool = False) -> int:
         """Allocate ``nbytes`` of device memory; returns an opaque pointer.
 
@@ -376,20 +394,17 @@ class ChipWorker(Worker):
         self._require_local_worker_id(worker_id, "malloc")
         if type(nbytes) is not int or nbytes <= 0:
             raise ValueError(f"nbytes must be a positive int, got {nbytes!r}")
-        if exportable:
-            handle = self._impl.malloc(nbytes, exportable=True)
-        else:
-            handle = self._impl.malloc(nbytes)
+        handle = allocate_simpler_buffer(self._impl, nbytes, exportable=exportable)
         try:
             ptr = int(handle.base)
         except (AttributeError, TypeError, ValueError) as e:
             with suppress(Exception):
-                self._impl.free(handle)
-            raise TypeError("simpler Worker.malloc() must return a Buffer with an integer base") from e
+                release_simpler_buffer(self._impl, handle)
+            raise TypeError("simpler device allocation must return a Buffer with an integer base") from e
         if ptr <= 0:
             with suppress(Exception):
-                self._impl.free(handle)
-            raise ValueError(f"simpler Worker.malloc() returned an invalid Buffer base {ptr!r}")
+                release_simpler_buffer(self._impl, handle)
+            raise ValueError(f"simpler device allocation returned an invalid Buffer base {ptr!r}")
         self._device_buffers[(worker_id, ptr)] = handle
         return ptr
 
@@ -411,7 +426,7 @@ class ChipWorker(Worker):
         """Release a pointer previously returned by :meth:`malloc`."""
         self._require_initialized("free")
         handle = self._device_buffer(ptr, worker_id, "free")
-        self._impl.free(handle)
+        release_simpler_buffer(self._impl, handle)
         # Retain the owner handle until cleanup succeeds. Simpler keeps a
         # cleanup-only identity after partial VMM release; retrying free does
         # not authorize the retired Buffer for computation or copying.

@@ -32,6 +32,7 @@ read the data back must do so explicitly via
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from types import EllipsisType
@@ -133,6 +134,29 @@ class DeviceTensor:
         return f"DeviceTensor(data_ptr=0x{self.data_ptr:x}, shape={self.shape}, dtype={self.dtype})"
 
 
+@dataclass(frozen=True, eq=False)
+class MpiDeviceTensor:
+    """A device allocation on a Direct MPI L2.
+
+    The Buffer identifies the allocation even when its ``base`` is zero.
+    ``worker_id`` is the logical rank that the allocating DistributedWorker
+    maps to the target L2, and ``_owner`` is that worker's ownership token.
+    Only the original object registered by that worker can be used. Release
+    removes its registry entry while the frozen fields retain their values.
+    """
+
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    buffer: Any = field(repr=False)
+    worker_id: int
+    _owner: object = field(repr=False)
+
+    @property
+    def nbytes(self) -> int:
+        """Logical byte length of the allocation."""
+        return math.prod(self.shape) * torch.empty((), dtype=self.dtype).element_size()
+
+
 @dataclass(frozen=True)
 class StackedDeviceTensor:
     """A leading-dim-stacked ``[B, *tail]`` tensor whose ``B`` shards are each
@@ -162,13 +186,13 @@ class StackedDeviceTensor:
         worker_ids: ``worker_ids[i]`` is the worker holding ``shards[i]``.
     """
 
-    shards: tuple[DeviceTensor, ...]
+    shards: tuple[DeviceTensor | MpiDeviceTensor, ...]
     full_shape: tuple[int, ...]
     worker_ids: tuple[int, ...]
 
     def __init__(
         self,
-        shards: Sequence[DeviceTensor],
+        shards: Sequence[DeviceTensor | MpiDeviceTensor],
         full_shape: Sequence[int],
         worker_ids: Sequence[int],
     ) -> None:
@@ -194,8 +218,8 @@ class StackedDeviceTensor:
         if len(set(workers_t)) != len(workers_t):
             raise ValueError(f"StackedDeviceTensor.worker_ids must be distinct, got {workers_t}")
         for i, shard in enumerate(shards_t):
-            if type(shard) is not DeviceTensor:
-                raise TypeError(f"shard {i} must be a DeviceTensor, got {type(shard).__name__}")
+            if type(shard) not in (DeviceTensor, MpiDeviceTensor):
+                raise TypeError(f"shard {i} must be a resident device tensor, got {type(shard).__name__}")
             if shard.shape != tail:
                 raise ValueError(
                     f"shard {i} has shape {shard.shape}; expected per-shard shape {tail} "
@@ -219,7 +243,9 @@ class StackedDeviceTensor:
         """Logical stacked shape, matching the ``DeviceTensor`` interface."""
         return self.full_shape
 
-    def __getitem__(self, idx: int | slice | tuple[int | slice | EllipsisType, ...]) -> DeviceTensor:
+    def __getitem__(
+        self, idx: int | slice | tuple[int | slice | EllipsisType, ...]
+    ) -> DeviceTensor | MpiDeviceTensor:
         """Return shard ``i`` for a leading-index ``i`` or ``(i, <full slices>)``.
 
         The generated ``host_orch`` emits either ``x[r]`` or ``x[r, 0:N, 0:M]``,
