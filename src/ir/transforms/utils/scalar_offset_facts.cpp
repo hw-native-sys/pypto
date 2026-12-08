@@ -104,7 +104,7 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     // settles every reachable function and scans its outgoing edges once.
     std::sort(literals.begin(), literals.end(),
               [](const Seed& a, const Seed& b) { return a.first->value_ < b.first->value_; });
-    auto record_extreme = [&](auto first, auto last) {
+    auto record_extreme = [&](auto first, const auto& last) {
       std::unordered_set<const Function*> settled;
       for (; first != last; ++first) {
         const auto& width = first->first;

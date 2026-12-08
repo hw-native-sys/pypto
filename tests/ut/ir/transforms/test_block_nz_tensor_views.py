@@ -3369,6 +3369,7 @@ def test_shared_nz_kernel_uses_all_launch_widths(last_width):
             return pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
 
     writer = Before.get_function("writer")
+    assert writer is not None
     span = ir.Span.unknown()
     args = [ir.Var(param.name_hint, param.type, span) for param in writer.params]
     result_type = ir.TupleType([args[1].type, ir.ScalarType(DataType.TASK_ID)])
@@ -3393,7 +3394,10 @@ def test_shared_nz_kernel_uses_all_launch_widths(last_width):
             passes.block_nz_tensor_views()(program)
     else:
         after = passes.block_nz_tensor_views()(program)
-        ir.assert_structural_equal(after.get_function("writer"), Expected.get_function("writer"))
+        actual_writer = after.get_function("writer")
+        expected_writer = Expected.get_function("writer")
+        assert actual_writer is not None and expected_writer is not None
+        ir.assert_structural_equal(actual_writer, expected_writer)
 
 
 @pytest.mark.parametrize("in_bounds", [True, False])
