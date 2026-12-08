@@ -693,6 +693,56 @@ class Program:
 
 class TestMxMatmulCodegen:
     @pytest.mark.ptoas_compile
+    def test_nested_mixed_rhs_reaches_codegen(self, tmp_path):
+        program = pl.parse_program("""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        sa: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b_float: pl.Tensor[[64, 32], pl.FP16],
+        b_fp8_0: pl.Tensor[[64, 64], pl.FP8E4M3FN],
+        b_fp8_1: pl.Tensor[[64, 64], pl.FP8E4M3FN],
+        sb: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+        flag0: pl.Scalar[pl.INT64],
+        flag1: pl.Scalar[pl.INT64],
+        ref0: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ref1: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 32], pl.FP32]]:
+        panel0 = pl.slice(b_fp8_0, [64, 32], [0, 32])
+        panel1 = pl.slice(b_fp8_1, [64, 32], [0, 32])
+        ref0 = pl.assemble(ref0, pl.matmul_mx(a, sa, panel0, sb), [0, 0])
+        ref1 = pl.assemble(ref1, pl.matmul_mx(a, sa, panel1, sb), [0, 0])
+        if flag0 == 0:
+            if flag1 == 0:
+                inner = pl.yield_(pl.cast(b_float, pl.FP8E4M3FN))
+            else:
+                inner = pl.yield_(panel0)
+            rhs = pl.yield_(inner)
+        else:
+            rhs = pl.yield_(panel1)
+        out = pl.assemble(out, pl.matmul_mx(a, sa, rhs, sb), [0, 0])
+        return ref0, ref1, out
+""")
+        set_backend_type(BackendType.Ascend950)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        groups, _ = pto_backend._build_group_mapping(optimized)
+        name, members = next(iter(groups.items()))
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            ir.Program(members, name, optimized.span),
+            skip_ptoas=False,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("n", [16, 32])
     @pytest.mark.parametrize("cast_first", [True, False])
     def test_mixed_rhs_if_yields_owned_right_operand(self, n, cast_first, tmp_path):

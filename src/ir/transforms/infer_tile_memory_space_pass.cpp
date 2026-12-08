@@ -99,8 +99,25 @@ class DemandCollector : public IRVisitor {
 
   void VisitStmt_(const IfStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    for (const auto& var : op->return_vars_) {
-      if (As<TileType>(var->GetType())) phi_uses_.try_emplace(var);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& var = op->return_vars_[i];
+      if (!As<TileType>(var->GetType())) continue;
+      phi_uses_.try_emplace(var);
+      for (const auto& body : {op->then_body_, op->else_body_}) {
+        if (!body || i >= body->yield_values_.size()) continue;
+        auto source = AsVarLike(body->yield_values_[i]);
+        if (phi_uses_.count(source)) phi_edges_.emplace_back(var, source);
+      }
+    }
+  }
+
+  // Nested results are visited before their enclosing yields. Walk the edges
+  // backwards so a forwarding use counts only after all outer uses agree.
+  void PropagateThroughPhiYields() {
+    for (auto it = phi_edges_.rbegin(); it != phi_edges_.rend(); ++it) {
+      if (auto target = MatrixOperandJoin(it->first)) {
+        RecordMatrixUse(phi_uses_.at(it->second), *target);
+      }
     }
   }
 
@@ -160,6 +177,12 @@ class DemandCollector : public IRVisitor {
     size_t total = 0;
     size_t matching = 0;
   };
+  static void RecordMatrixUse(PhiUses& uses, MemorySpace target) {
+    if (!uses.target) uses.target = target;
+    if (uses.target == target) ++uses.matching;
+  }
+
+  std::vector<std::pair<VarPtr, VarPtr>> phi_edges_;
   std::map<VarPtr, PhiUses> phi_uses_;
   std::map<VarPtr, MemorySpace> demands_;
   // `dst -> src` demand edges -- ops with OutputMemoryInheritsInput(), plus each
@@ -185,9 +208,7 @@ class DemandCollector : public IRVisitor {
       MemorySpace demand = allowed[0];
       if (auto phi = phi_uses_.find(var);
           phi != phi_uses_.end() && (demand == MemorySpace::Left || demand == MemorySpace::Right)) {
-        auto& uses = phi->second;
-        if (!uses.target) uses.target = demand;
-        if (uses.target == demand) ++uses.matching;
+        RecordMatrixUse(phi->second, demand);
       }
       auto [it, inserted] = demands_.try_emplace(var, demand);
       if (!inserted && ShouldOverrideDemand(it->second, demand)) {
@@ -382,12 +403,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     for (const auto& iter_arg : iter_args) {
       if (!As<TileType>(iter_arg->GetType())) continue;
       if (auto init_var = AsVarLike(iter_arg->initValue_)) {
-        if (auto it = var_memory_.find(init_var); it != var_memory_.end()) {
-          var_memory_[iter_arg] = it->second;
-        } else if (auto init_tile_type = As<TileType>(init_var->GetType());
-                   init_tile_type && init_tile_type->memory_space_.has_value()) {
-          var_memory_[iter_arg] = *init_tile_type->memory_space_;
-        }
+        if (auto space = ControlFlowSpace(init_var)) var_memory_[iter_arg] = *space;
       }
     }
   }
@@ -409,15 +425,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       auto yield_var = AsVarLike(body->yield_values_[i]);
       if (!yield_var) continue;
 
-      // Fallback to the TileType annotation handles IfStmt return_vars — they
-      // carry a memory_space_ set by earlier passes but never get re-tracked
-      // in var_memory_ since this analyzer only visits AssignStmts.
-      std::optional<MemorySpace> yield_memory;
-      if (auto it = var_memory_.find(yield_var); it != var_memory_.end()) {
-        yield_memory = it->second;
-      } else if (auto yt = As<TileType>(yield_var->GetType()); yt) {
-        yield_memory = yt->memory_space_;
-      }
+      auto yield_memory = ControlFlowSpace(yield_var);
       if (!yield_memory.has_value()) continue;
 
       var_memory_[return_vars[i]] = *yield_memory;
@@ -488,8 +496,10 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
           if (reaches_operand(*then_memory) && reaches_operand(*else_memory)) {
             operand_joins_[rv] = *target;
             var_memory_[rv] = *target;
+            continue;
           }
         }
+        divergent_results_.insert(rv);
         continue;
       }
 
@@ -500,6 +510,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   }
 
  private:
+  std::set<VarPtr> divergent_results_;
   std::map<VarPtr, MemorySpace> operand_joins_;
   const DemandCollector& demands_;
   ProgramPtr program_;
@@ -510,8 +521,13 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   /// value was visited, else its TileType annotation.
   std::optional<MemorySpace> YieldMemoryAt(const ControlFlowBodyPtr& yield, size_t i) {
     if (!yield || i >= yield->yield_values_.size()) return std::nullopt;
-    auto var = AsVarLike(yield->yield_values_[i]);
+    return ControlFlowSpace(AsVarLike(yield->yield_values_[i]));
+  }
+
+  std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
     if (!var) return std::nullopt;
+    CHECK_SPAN(!divergent_results_.count(var), var->span_)
+        << "Control-flow tile " << var->name_hint_ << " has unresolved branch memory spaces";
     auto it = var_memory_.find(var);
     if (it != var_memory_.end()) return it->second;
     auto tile = As<TileType>(var->GetType());
@@ -1389,6 +1405,7 @@ FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const Program
   DemandCollector demand_collector;
   demand_collector.VisitStmt(func->body_);
   demand_collector.PropagateThroughInheritInputOps();
+  demand_collector.PropagateThroughPhiYields();
 
   // Phase 1: Analyze — infer memory space for each tile variable, using Phase-0
   // demand as fallback for retargetable producers whose target_memory is absent.
