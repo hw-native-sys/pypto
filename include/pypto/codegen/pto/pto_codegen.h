@@ -575,6 +575,10 @@ class PTOCodegen : public CodegenBase {
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);
   bool IsMutableTileName(const std::string& ssa_name) const;
+  /// Whether a window is empty on every path. A descriptor update through an
+  /// alias can make the IR type inconclusive, including across loop backedges.
+  std::optional<bool> GetStaticTileWindowEmptiness(const std::string& descriptor, DataType dtype,
+                                                   const std::vector<ir::ExprPtr>& valid_shape) const;
   /// NZ Vec inserts only require a column block. Scaled Acc inserts also write
   /// the physical rows and must stay inside the verified insertion/scale window.
   struct NZInsertShape {
@@ -584,7 +588,8 @@ class PTOCodegen : public CodegenBase {
     int64_t verified_width;
     bool requires_full_width;
   };
-  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
+  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
+                                      int64_t column_block = 16);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
@@ -1296,10 +1301,18 @@ class PTOCodegen : public CodegenBase {
     std::map<std::string, std::string> tile_view_names;
     /// Handles whose runtime valid extents can be updated by pto.set_validshape.
     std::set<std::string> mutable_tile_names;
+    /// Seen mutations use emitted descriptor identity, including through aliases.
+    std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
+    /// A later textual update can reach an insertion through a loop backedge.
+    std::map<uint8_t, std::optional<bool>> loop_update_emptiness;
+    bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    std::map<std::string, ir::Span> nz_insert_sources;
-    std::set<std::string> unaligned_valid_column_updates;
+    struct NZInsertAlignment {
+      int64_t column_block;
+      ir::Span span;
+    };
+    std::map<std::string, NZInsertAlignment> nz_insert_sources;
     // Node zero is function entry. Writes name the emitted descriptor. Empty
     // names are joins with predecessors from both branches or a loop backedge.
     struct ShapeNode {
@@ -1475,8 +1488,10 @@ class PTOCodegen : public CodegenBase {
       truncating_floor_div_mod.clear();
       tile_view_names.clear();
       mutable_tile_names.clear();
+      descriptor_update_emptiness.clear();
+      loop_update_emptiness.clear();
+      inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
-      unaligned_valid_column_updates.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
       writeback_shapes.clear();

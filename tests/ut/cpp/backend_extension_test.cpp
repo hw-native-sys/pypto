@@ -192,6 +192,7 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
   assert(cc.supports_local_pipe_depth == is_910);
   assert(cc.requires_split_load_tpop_workaround == is_910);
   assert(cc.rejects_mixed_bf16_nz_vec_to_mat_assemble == !is_910);
+  assert(cc.supports_fp32_nz_vec_to_mat_insert == !is_910);
   assert(cc.c2v_consumer_ring_uses_transport_slots == !is_910);
 
   const int slots = pypto::backend::GetAscendC2VConsumerRingSlotCount(cc, 7, 3);

@@ -12,6 +12,10 @@
 #ifndef PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_
 #define PYPTO_BACKEND_ASCEND_ASCEND_CROSS_CORE_PLAN_H_
 
+#include <cstdint>
+#include <vector>
+
+#include "pypto/core/dtype.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/type.h"
 
@@ -32,12 +36,21 @@ struct AscendCrossCoreSpec {
   bool c2v_consumer_ring_uses_transport_slots = false;
   /// Keep split AIV loads and tpop destinations from aliasing in-place.
   bool requires_split_load_tpop_workaround = false;
-  /// Mixed-kernel expansion cannot distribute a BF16 NZ Vec-to-Mat insert.
+  /// Native BF16 NZ inserts require both handles on the AIV that issues TINSERT.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
+  /// FP32 NZ TINSERT accepts an AIV writer and a group-local L1 destination.
+  bool supports_fp32_nz_vec_to_mat_insert = false;
+  /// Placement queries the dtype before the source has its final tile layout.
+  [[nodiscard]] bool SupportsAIVNZMatInsert(DataType dtype) const;
+  [[nodiscard]] bool RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const;
 };
 
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend910CrossCoreSpec();
 [[nodiscard]] const AscendCrossCoreSpec& GetAscend950CrossCoreSpec();
+
+/// MTE3 encodes the number of 32-byte-wide NZ panels in a 12-bit burst count.
+inline constexpr int kMaxA5NZInsertPanels = 4095;
+[[nodiscard]] bool IsValidA5NZInsertWindow(const std::vector<ir::ExprPtr>& valid_shape, int64_t block_cols);
 
 [[nodiscard]] int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num,
                                                     int local_slot_num);

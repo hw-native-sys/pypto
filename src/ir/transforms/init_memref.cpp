@@ -83,9 +83,9 @@ namespace ir {
 
 namespace {
 
-// A receive owns its FIFO slot. Views, physical writebacks and VF results can
-// borrow that slot under fresh SSA names. Both allocation and HasMemRefs need
-// the identity of the receive to distinguish two MemRef-less branch inputs.
+// A FIFO receive or a group reservation supplies storage outside the local
+// allocation pool. Track the defining handle through views and writebacks so
+// allocation and HasMemRefs can distinguish two borrowed branch inputs.
 class BorrowedTileRoots {
  public:
   [[nodiscard]] const Var* Find(const ExprPtr& value) const {
@@ -95,7 +95,8 @@ class BorrowedTileRoots {
   }
 
   [[nodiscard]] const Var* Definition(const VarPtr& result, const ExprPtr& value) const {
-    if (op_predicates::IsTPop(As<Call>(value))) return result.get();
+    const auto call = As<Call>(value);
+    if (op_predicates::IsTPop(call) || IsOp(call, "tile.bind_reserved_mat")) return result.get();
     return Find(op_predicates::GetBufferAliasSource(value));
   }
 

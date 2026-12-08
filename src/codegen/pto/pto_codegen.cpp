@@ -35,6 +35,7 @@
 #include <variant>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_mx_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -860,6 +861,22 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
   return CollectTensorShapeDynVarsImpl(func);
 }
 
+static std::optional<bool> StaticWindowEmptiness(const std::vector<ir::ExprPtr>& extents) {
+  if (ir::tile_view_semantics::HasZeroValidExtent(extents)) return true;
+  for (const auto& extent : extents) {
+    if (!As<ir::ConstInt>(extent)) return std::nullopt;
+  }
+  return false;
+}
+
+template <typename Key>
+static void RecordWindowEmptiness(std::map<Key, std::optional<bool>>& updates, const Key& key,
+                                  const std::vector<ir::ExprPtr>& shape) {
+  const auto empty = StaticWindowEmptiness(shape);
+  auto [it, inserted] = updates.emplace(key, empty);
+  if (!inserted && it->second != empty) it->second = std::nullopt;
+}
+
 // Visitor to collect all MemRef objects from TileType variables. Also
 // piggy-backs synthetic-parameter detection (prefetch.make_context and the
 // SPMD identity ops) on the same body walk so callers do not need a separate
@@ -867,6 +884,8 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
 class MemRefCollectorVisitor : public ir::IRVisitor {
  public:
   MemRefCollectorVisitor() = default;
+
+  std::map<uint8_t, std::optional<bool>> valid_shape_update_emptiness;
 
   [[nodiscard]] const std::vector<MemRefPtr>& GetMemRefs() const { return memrefs_; }
   [[nodiscard]] const std::map<const ir::Var*, std::shared_ptr<const TileType>>& GetMemRefTileTypes() const {
@@ -889,6 +908,12 @@ class MemRefCollectorVisitor : public ir::IRVisitor {
 
   void VisitExpr_(const ir::CallPtr& op) override {
     if (op->op_) {
+      if (ir::IsOp(op, "tile.set_validshape") && op->args_.size() == 3) {
+        if (const auto tile = As<TileType>(op->args_[0]->GetType())) {
+          RecordWindowEmptiness(valid_shape_update_emptiness, tile->dtype_.Code(),
+                                {op->args_[1], op->args_[2]});
+        }
+      }
       if (ir::IsOp(op, "system.set_ffts") && op->args_.size() == 1) {
         if (auto workspace = As<ir::Var>(op->args_[0])) {
           ffts_workspace_vars_.insert(workspace.get());
@@ -1711,6 +1736,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     collector.VisitStmt(func->body_);
   }
   const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
+  fs_.loop_update_emptiness = std::move(collector.valid_shape_update_emptiness);
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
@@ -2011,12 +2037,16 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   ValidateFixpipeInsertShapes();
 
   // A later textual update may execute before an insertion on a loop backedge.
-  // Conservatively require every update to a consumed descriptor to be aligned;
-  // an aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& [source, span] : fs_.nz_insert_sources) {
-    CHECK_SPAN(fs_.unaligned_valid_column_updates.count(source) == 0, span)
-        << "tile.assemble: A5 BF16 NZ Vec->Mat insertion requires every valid column update to its "
-           "source handle (including aliases) to be a compile-time multiple of 16";
+  // Check every potentially nonempty update to the consumed descriptor. An
+  // aligned write in another branch must not erase an unsafe possibility.
+  for (const auto& node : fs_.shape_nodes) {
+    const auto insert = fs_.nz_insert_sources.find(node.descriptor);
+    if (insert == fs_.nz_insert_sources.end()) continue;
+    const auto& [column_block, span] = insert->second;
+    CHECK_SPAN(backend::IsValidA5NZInsertWindow(node.shape, column_block), span)
+        << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update for a potentially "
+           "nonempty source window (including updates through aliases) to be a compile-time multiple of "
+        << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
   }
 
   if (!fs_.vf_received_tiles.empty()) {
@@ -2952,8 +2982,9 @@ bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
   return fs_.tile_view_names.count(ssa_name) > 0;
 }
 
-void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span) {
-  fs_.nz_insert_sources.emplace(ssa_name, span);
+void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
+                                                int64_t column_block) {
+  fs_.nz_insert_sources.emplace(ssa_name, FunctionState::NZInsertAlignment{column_block, span});
 }
 
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
@@ -2962,8 +2993,7 @@ void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                             const ir::ExprPtr& cols) {
-  const auto width = As<ir::ConstInt>(cols);
-  if (!width || width->value_ % 16 != 0) fs_.unaligned_valid_column_updates.insert(ssa_name);
+  RecordWindowEmptiness(fs_.descriptor_update_emptiness, ssa_name, {rows, cols});
   RecordTileShapeDefinition(ssa_name, {rows, cols});
 }
 
@@ -3035,6 +3065,20 @@ void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
 
 bool PTOCodegen::IsMutableTileName(const std::string& ssa_name) const {
   return fs_.mutable_tile_names.count(ssa_name) > 0;
+}
+
+std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
+    const std::string& descriptor, DataType dtype, const std::vector<ir::ExprPtr>& valid_shape) const {
+  const auto empty = StaticWindowEmptiness(valid_shape);
+  const auto may_change = [&](const auto& updates, const auto& key) {
+    const auto update = updates.find(key);
+    return update != updates.end() && update->second != empty;
+  };
+  if (may_change(fs_.descriptor_update_emptiness, descriptor) ||
+      (fs_.inside_repeating_shape_loop && may_change(fs_.loop_update_emptiness, dtype.Code()))) {
+    return std::nullopt;
+  }
+  return empty;
 }
 
 void PTOCodegen::RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe) {
@@ -3326,7 +3370,10 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     const size_t first_insert = fs_.scaled_insert_shapes.size();
     fs_.shape_nodes.push_back({{}, {}, {entry}});
     fs_.shape_position = header;
+    const bool outer_repeating = fs_.inside_repeating_shape_loop;
+    fs_.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
     ir::IRVisitor::VisitStmt(stmt);
+    fs_.inside_repeating_shape_loop = outer_repeating;
     if (trip_count == 0) {
       fs_.shape_position = entry;
       while (fs_.writeback_shapes.size() > first_writeback) fs_.writeback_shapes.pop_back();
@@ -3451,7 +3498,16 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         // GetCurrentResultTileBufTypeString() can emit the `-> type` annotation.
         result_tile_type = tile_type;
         const auto writeback = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-        if (writeback && As<TileType>(call->args_[*writeback]->GetType())) {
+        // An AIV has no Mat allocation of its own. A memref-less Mat insert
+        // writes through the borrowed destination descriptor.
+        if (IsAIVFunction() && tile_type->memory_space_ == ir::MemorySpace::Mat &&
+            ir::IsOp(call, "tile.assemble")) {
+          const auto target = GetExprAsCode(call->args_[0]);
+          const auto target_type = GetSSATileBufType(target);
+          result_buf = target_type == GetTileBufTypeStringFromTileType(tile_type)
+                           ? target
+                           : EnsureTileView(target, target_type, tile_type, "writeback_view");
+        } else if (writeback && As<TileType>(call->args_[*writeback]->GetType())) {
           // The result still borrows the input slot. Define a typed alias of
           // that handle before the DPS emitter writes it; a fresh SSA name
           // alone would leave its destination undefined. A view preserves

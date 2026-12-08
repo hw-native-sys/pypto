@@ -11,8 +11,16 @@
 
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 
+#include <cstdint>
+#include <vector>
+
+#include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
+#include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::backend {
@@ -27,6 +35,7 @@ const AscendCrossCoreSpec& GetAscend910CrossCoreSpec() {
       /*c2v_consumer_ring_uses_transport_slots=*/false,
       /*requires_split_load_tpop_workaround=*/true,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/false,
+      /*supports_fp32_nz_vec_to_mat_insert=*/false,
   };
   return spec;
 }
@@ -41,8 +50,29 @@ const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
       /*c2v_consumer_ring_uses_transport_slots=*/true,
       /*requires_split_load_tpop_workaround=*/false,
       /*rejects_mixed_bf16_nz_vec_to_mat_assemble=*/true,
+      /*supports_fp32_nz_vec_to_mat_insert=*/true,
   };
   return spec;
+}
+
+bool AscendCrossCoreSpec::SupportsAIVNZMatInsert(DataType dtype) const {
+  return (dtype == DataType::BF16 && rejects_mixed_bf16_nz_vec_to_mat_assemble) ||
+         (dtype == DataType::FP32 && supports_fp32_nz_vec_to_mat_insert);
+}
+
+bool AscendCrossCoreSpec::RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const {
+  return SupportsAIVNZMatInsert(dtype) && view.blayout == ir::TileLayout::col_major &&
+         view.slayout == ir::TileLayout::row_major && view.fractal == 512 &&
+         (view.compact == ir::CompactMode::null || view.compact == ir::CompactMode::row_plus_one);
+}
+
+bool IsValidA5NZInsertWindow(const std::vector<ir::ExprPtr>& valid_shape, int64_t block_cols) {
+  if (valid_shape.size() != 2) return false;
+  // A zero extent skips MTE3, so even a dynamic or partial-panel width is safe.
+  if (ir::tile_view_semantics::HasZeroValidExtent(valid_shape)) return true;
+  const auto cols = ir::As<ir::ConstInt>(valid_shape[1]);
+  return cols && cols->value_ >= 0 && cols->value_ % block_cols == 0 &&
+         cols->value_ / block_cols <= kMaxA5NZInsertPanels;
 }
 
 int GetAscendC2VConsumerRingSlotCount(const AscendCrossCoreSpec& spec, int slot_num, int local_slot_num) {

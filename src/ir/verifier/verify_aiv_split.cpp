@@ -35,6 +35,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
 namespace pypto {
 namespace ir {
@@ -711,7 +712,10 @@ class SplitAivStructuralVerifier : public IRVisitor {
 
       if (!in_region && def.in_region()) {
         // (f) V->C: defined inside a region, read on the cube lane outside it.
-        if (def.call && IsGatherOp(def.call)) continue;
+        if (def.call && (IsGatherOp(def.call) || (IsOp(def.call, "tile.assemble") &&
+                                                  def.call->HasAttr(resident_mat::kReservation)))) {
+          continue;
+        }
         Err(op->span_,
             "'" + var->name_hint_ + "' is defined inside a pl.split_aiv region but '" + op->op_->name_ +
                 "' reads it on the CUBE lane outside that region, so the value crosses the AIV -> AIC "

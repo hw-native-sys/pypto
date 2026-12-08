@@ -219,11 +219,15 @@ void TryCountReserveImportFromStmt(const StmtPtr& stmt, int& reserve_count, int&
   }
 }
 
-void AccumulateRequiredReserveImportFromInitializePipe(const CallPtr& call, FunctionType func_type,
-                                                       int& required_reserve_count,
-                                                       int& required_import_count) {
+void AccumulateRequiredReserveImport(const CallPtr& call, FunctionType func_type, int& required_reserve_count,
+                                     int& required_import_count) {
   if (!call || !call->op_) return;
   auto op = std::dynamic_pointer_cast<const Op>(call->op_);
+  if (IsOp(op, "tile.bind_reserved_mat")) {
+    if (func_type == FunctionType::AIC) ++required_reserve_count;
+    if (func_type == FunctionType::AIV) ++required_import_count;
+    return;
+  }
   if (!op || (!IsOp(op, "system.aic_initialize_pipe") && !IsOp(op, "system.aiv_initialize_pipe"))) {
     return;
   }
@@ -244,8 +248,8 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
                                  FunctionType func_type) {
   for (const auto& stmt : stmts) {
     TryCountReserveImportFromStmt(stmt, reserve_count, import_count);
-    AccumulateRequiredReserveImportFromInitializePipe(transform_utils::GetCallFromStmt(stmt), func_type,
-                                                      required_reserve_count, required_import_count);
+    AccumulateRequiredReserveImport(transform_utils::GetCallFromStmt(stmt), func_type, required_reserve_count,
+                                    required_import_count);
     if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
       WalkStmtsCountReserveImport(for_stmt->body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
@@ -317,8 +321,7 @@ class MixedKernelExpandedVerifier : public IRVisitor {
     } else if (affinity == CoreAffinity::VECTOR) {
       has_vector_ = true;
     } else if (affinity == CoreAffinity::MIXED) {
-      // Leaf-call MIXED can only come from a C/V-crossing tile.move — contributes
-      // to both sides for the purposes of this check.
+      // A cross-core move or resident Mat update contributes to both sides.
       has_cube_ = true;
       has_vector_ = true;
     }
