@@ -23,6 +23,15 @@ if TYPE_CHECKING:
     from .distributed_runner import DistributedWorker
 
 
+def read_host_scalar(tensor: Any, *indices: int) -> int | float | bool:
+    """Read caller-provided HOST metadata without transferring or waiting on device storage."""
+    import torch  # noqa: PLC0415
+
+    if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
+        raise TypeError("HOST tensor.read requires a CPU tensor")
+    return tensor[indices].item()
+
+
 def _uint64(value: int) -> int:
     if type(value) is not int or not 0 <= value < 1 << 64:
         raise ValueError("expected an unsigned 64-bit domain reference field")
