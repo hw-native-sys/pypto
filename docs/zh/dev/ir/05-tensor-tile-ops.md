@@ -126,7 +126,7 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` 生成此 IR 操作。A5 标准 TEXTRACT 写入已有的连续、全有效 Left/Right 目标，并返回同一存储。与新分配结果的 `tile.extract` 不同，目标可为动态 L0 槽位视图。不支持保留父级 pitch 的半块拷贝。 |
 | - | `tile.reshape` | 重塑 tile 维度（元素总数须一致）。会把源的 `valid_shape` 带到结果上，且绝不扩大 —— 见[reshape 与有效区域（valid region）](#reshape-与有效区域valid-region) |
 | - | `tile.reinterpret_view` | 以不同 dtype 对完全相同的字节做零拷贝视图；可选 shape 默认按 layout 推导（仅支持紧密、非分形 tile） |
-| - | `tile.transpose` | 交换 tile 的两个轴 |
+| - | `tile.transpose` | 交换 tile 的两个轴及对应的有效范围 |
 | - | `tile.set_validshape` | 更新 valid_shape 元数据，不搬移数据 |
 | - | `tile.ci` | 生成连续整数序列（升序 start+k 或降序 start-k）；dtype ∈ {INT16, INT32}；最内维 != 1 |
 | - | `tile.tri` | 使用 INT32 diagonal offset 生成上三角或下三角 0/1 mask；支持可选的部分 `valid_shape`；映射为 `pto.ttri`。 |

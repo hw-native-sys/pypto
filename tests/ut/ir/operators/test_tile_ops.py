@@ -4132,6 +4132,12 @@ class TestTileSliceReshapeOps:
         assert result_type.dtype == DataType.FP16
         assert len(result_type.shape) == 2
 
+    def test_tile_transpose_swaps_valid_shape(self):
+        source = _partial_tile([64, 32], [48, 16])
+        call = tile.transpose(source, 0, 1)
+        assert [d.value for d in call.type.shape] == [32, 64]
+        assert _valid_of(call.type) == [16, 48]
+
     def test_tile_transpose_negative_axis(self):
         """Test tile.transpose with negative axis indices."""
         span = ir.Span.unknown()

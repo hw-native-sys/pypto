@@ -2013,6 +2013,84 @@ class Program:
         _assemble_mx(mlir, tmp_path)
 
     @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32, 48])
+    @pytest.mark.parametrize("from_cast", [False, True])
+    @pytest.mark.parametrize("case", ["transpose", "transpose_wide_add", "reshape", "identity", "byte_add"])
+    @pytest.mark.parametrize("mx_first", [True, False])
+    def test_tensor_matmul_mx_shared_rhs_logical_consumers(self, n, from_cast, case, mx_first, tmp_path):
+        # Matrix and vector consumers need separate physical layouts for one
+        # logical value, regardless of whether the value is in GM or on chip.
+        source_dtype = "FP16" if from_cast else "FP8E4M3FN"
+        rhs = "pl.cast(b, pl.FP8E4M3FN)" if from_cast else "b"
+        shape, dtype, expression = {
+            "transpose": ([n, 64], "FP8E4M3FN", "pl.transpose(rhs, 0, 1)"),
+            "transpose_wide_add": ([n, 64], "FP16", "pl.add(pl.cast(pl.transpose(rhs, 0, 1), pl.FP16), c)"),
+            "reshape": ([32, 2 * n], "FP8E4M3FN", f"pl.reshape(rhs, [32, {2 * n}])"),
+            "identity": ([64, n], "FP8E4M3FN", f"pl.reshape(rhs, [64, {n}])"),
+            "byte_add": ([64, n], "INT8", "pl.add(pl.reinterpret_view(rhs, pl.INT8), c)"),
+        }[case]
+        c_param = f"c: pl.Tensor[{shape}, pl.{dtype}]," if case.endswith("add") else ""
+        statements = ("mx = pl.matmul_mx(a, a_s, rhs, b_s)", f"other = {expression}")
+        if not mx_first:
+            statements = statements[::-1]
+        body = "\n        ".join(statements)
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[[64, {n}], pl.{source_dtype}],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        {c_param}
+        mx_out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+        vec_out: pl.Out[pl.Tensor[{shape}, pl.{dtype}]],
+    ) -> tuple[pl.Tensor[[16, {n}], pl.FP32], pl.Tensor[{shape}, pl.{dtype}]]:
+        rhs = {rhs}
+        {body}
+        return pl.assemble(mx_out, mx, [0, 0]), pl.assemble(vec_out, other, [0, 0])
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1 and not ungrouped
+        name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype=f8E4M3FN, rows=64, cols={physical_n}," in matmul
+        assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}," in matmul
+        for line in mlir.splitlines():
+            if "pto.alloc_tile" in line and ("loc=vec, dtype=f8E" in line or "loc=vec, dtype=i8" in line):
+                match = re.search(r"cols=(\d+),", line)
+                assert match is not None and int(match.group(1)) % 32 == 0
+        if case.startswith("transpose"):
+            trans = next(line for line in mlir.splitlines() if "pto.ttrans " in line)
+            assert "dtype=i8" in trans
+        out_spelling = {"FP8E4M3FN": "f8E4M3FN", "FP16": "f16", "INT8": "i8"}[dtype]
+        store = next(line for line in mlir.splitlines() if "pto.tstore " in line and "%vec_out" in line)
+        assert f"!pto.partition_tensor_view<{shape[0]}x{shape[1]}x{out_spelling}>" in store
+        if case == "byte_add":
+            add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
+            assert f"dtype=i8, rows=64, cols={physical_n}," in add
+        if case == "reshape" and from_cast and n != 32:
+            assert "pto.tgather " in mlir
+        if case == "reshape" and not from_cast:
+            assert "pto.tgather " not in mlir
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("n", [16, 48])
     @pytest.mark.parametrize("case", ["conditional", "for", "while", "shared", "reshape_source"])
     def test_tensor_matmul_mx_cast_rhs_other_consumers(self, n, case, tmp_path):

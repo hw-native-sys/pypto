@@ -152,9 +152,11 @@ bool IsFp8PitchChangingReshape(const CallPtr& call) {
 }
 
 bool CanLoadDenseGmReshape(const CallPtr& call) {
-  if (!IsFp8PitchChangingReshape(call)) return false;
+  if (!IsOp(call, "tensor.reshape") || call->args_.empty()) return false;
+  const auto result = AsTensorTypeLike(call->GetType());
+  if (!result || !IsMxFp8DataType(result->dtype_) || result->shape_.size() != 2) return false;
   const auto gm = AsTensorTypeLike(call->args_[0]->GetType());
-  if (!gm || !AreExprVectorsEqual(GetValidShape(gm), gm->shape_)) return false;
+  if (!gm || gm->shape_.size() != 2 || !AreExprVectorsEqual(GetValidShape(gm), gm->shape_)) return false;
   return !gm->tensor_view_ ||
          (gm->tensor_view_->layout == TensorLayout::ND &&
           (gm->tensor_view_->stride.empty() ||
@@ -624,6 +626,7 @@ class ConsumerSpaceCollector : public IRVisitor {
 
   bool FeedsRowCoefficient(const Var* var) const { return row_coefficients_.count(var) != 0; }
   bool NeedsLowPrecisionStorage(const Var* var) const { return low_precision_storage_.count(var) != 0; }
+  bool HasVectorUse(const Var* var) const { return low_precision_users_.count(var) != 0; }
 
   // A carried or yielded tensor and its phi value must share a tile descriptor
   // on every path, including the initializer of a zero-trip loop.
@@ -691,7 +694,9 @@ class ConsumerSpaceCollector : public IRVisitor {
     // Low-bit producers can themselves need aligned operands before their
     // instruction executes. Follow data dependencies independently of the
     // memory-space demand: TCVT/TTRANS compute in Vec, and a reshape whose
-    // logical row width changes can require a fresh allocation.
+    // logical row width changes can require a fresh allocation. Also propagate
+    // to vector users and their co-operands so a shared cube value does not
+    // leave a narrower, non-addressable byte tile on another consumer path.
     std::vector<const Var*> pending;
     for (const auto& [var, req] : consumer_reqs_) {
       if (NeedsFp8Boxing(var, req) && low_precision_storage_.insert(var).second) {
@@ -709,6 +714,7 @@ class ConsumerSpaceCollector : public IRVisitor {
         }
       };
       visit(low_precision_producers_);
+      visit(low_precision_users_);
       visit(fp8_value_edges_);
     }
   }
@@ -762,12 +768,18 @@ class ConsumerSpaceCollector : public IRVisitor {
     if (!op) return;
     auto is_shaped = [](const TypePtr& t) { return As<TensorType>(t) || As<TileType>(t); };
     const auto output_type = AsTensorTypeLike(op->var_->GetType());
-    if (output_type && output_type->shape_.size() == 2 && IsLowPrecisionPayload(output_type->dtype_)) {
+    const auto producer_call = As<Call>(op->value_);
+    const auto* producer_entry = producer_call ? registry_.Lookup(producer_call->op_->name_) : nullptr;
+    const bool vector_use = !producer_call || (producer_entry && producer_entry->input_reqs.empty() &&
+                                               UsesDefaultTileInputs(producer_call));
+    if (output_type && output_type->shape_.size() == 2 &&
+        (IsLowPrecisionPayload(output_type->dtype_) || vector_use)) {
       const auto record = [&](const ExprPtr& input) {
         const auto var = AsVarLike(input);
         const auto type = var ? AsTensorTypeLike(var->GetType()) : nullptr;
         if (type && type->shape_.size() == 2) {
           low_precision_producers_[op->var_.get()].push_back(var.get());
+          if (vector_use) low_precision_users_[var.get()].push_back(op->var_.get());
         }
       };
       if (const auto call = As<Call>(op->value_)) {
@@ -876,6 +888,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   std::unordered_map<const Var*, std::vector<const Var*>> fp8_value_edges_;
   std::unordered_set<const Var*> low_precision_storage_;
   std::unordered_map<const Var*, std::vector<const Var*>> low_precision_producers_;
+  std::unordered_map<const Var*, std::vector<const Var*>> low_precision_users_;
   // `dst -> src` edges captured in program order — covers both Call-valued
   // inherit-input ops and plain SSA aliases. A single reverse-order walk in
   // PropagateThroughInheritInputOps reaches the fixed point.
@@ -1097,8 +1110,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
   /// this map; all other GM operands load at the consuming statement.
   StmtPtr PreloadReadOnlyParam(const VarPtr& var) {
     std::vector<StmtPtr> stmts;
-    auto tile = LoadTensorOperand(var, var->span_, stmts);
-    preloaded_tiles_[var.get()] = tile;
+    auto tile = LoadTensorOperand(var, var->span_, stmts, true);
+    preloaded_tiles_[var.get()].push_back(tile);
     INTERNAL_CHECK_SPAN(stmts.size() == 1, var->span_) << "Internal error: parameter already preloaded";
     return stmts.front();
   }
@@ -1204,7 +1217,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // feeding into tensor.matmul → load to Mat instead of default Vec).
     if (IsOp(call, "tensor.slice")) {
       auto consumer_req = consumer_collector_.GetConsumerReq(op->var_.get());
-      if (!consumer_req && consumer_collector_.NeedsLowPrecisionStorage(op->var_.get())) {
+      if (consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()) &&
+          (!consumer_req || consumer_collector_.HasVectorUse(op->var_.get()))) {
         consumer_req = ConsumerSpaceReq{MemorySpace::Vec};
       }
       if (consumer_req) {
@@ -1226,15 +1240,15 @@ class TensorToTileMutator : public TypePropagatingMutator {
     }
 
     // Auto-bridge: load TensorType args to the memory space required by input_reqs
-    const bool gm_reshape =
-        consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()) && CanLoadDenseGmReshape(call);
+    const bool gm_reshape = CanLoadDenseGmReshape(call);
     auto [bridged_args, bridge_stmts] = BridgeInputSpaces(
         call, entry->input_reqs, NeedsPackedFp4DnCastLoad(As<Call>(op->value_), 0), gm_reshape);
 
     PrepareColumnOperands(call, bridged_args, bridge_stmts);
+    ReconcileSharedVectorOperands(op->var_, As<Call>(op->value_), bridged_args, bridge_stmts);
     auto conv_result =
         ConvertLowPrecisionProducer(*entry, op->var_, As<Call>(op->value_), call, bridged_args, bridge_stmts);
-    RestoreWideCastShape(op->var_, call, bridged_args, conv_result);
+    RestoreLogicalTileShape(op->var_, call, bridged_args, conv_result);
 
     // Collect all statements: bridge prologue + converter prologue + final assignment
     std::vector<StmtPtr> stmts;
@@ -1638,35 +1652,44 @@ class TensorToTileMutator : public TypePropagatingMutator {
                                                const CallPtr& original, const CallPtr& call,
                                                std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
     const auto logical = AsTensorTypeLike(result->GetType());
-    if (logical && !args.empty() && AsTensorTypeLike(args[0]->GetType()) &&
-        consumer_collector_.NeedsLowPrecisionStorage(result.get()) && CanLoadDenseGmReshape(call)) {
+    if (logical && !args.empty() && AsTensorTypeLike(args[0]->GetType()) && CanLoadDenseGmReshape(call)) {
       const auto req = consumer_collector_.GetConsumerReq(result.get());
-      return LoadGmFp8Reshape(call, logical, req ? req->space : MemorySpace::Vec, stmts);
+      const auto space =
+          req && !consumer_collector_.HasVectorUse(result.get()) ? req->space : MemorySpace::Vec;
+      return LoadGmFp8Reshape(call, logical, space, stmts);
     }
     const auto source = args.empty() ? nullptr : As<TileType>(args[0]->GetType());
-    if (logical && source && IsFp8PitchChangingReshape(original) &&
-        (consumer_collector_.NeedsLowPrecisionStorage(result.get()) ||
-         !AreExprVectorsEqual(source->shape_, AsTensorTypeLike(original->args_[0]->GetType())->shape_))) {
-      return RepackFp8Reshape(original, call, logical, args[0], stmts);
+    const auto declared =
+        original && !original->args_.empty() ? AsTensorTypeLike(original->args_[0]->GetType()) : nullptr;
+    if (logical && source && declared && IsMxFp8DataType(source->dtype_) && logical->shape_.size() == 2 &&
+        declared->shape_.size() == 2 && IsOp(original, "tensor.reshape")) {
+      if (AreExprVectorsEqual(declared->shape_, logical->shape_)) {
+        // An identity reshape retains the actual pitch and logical rectangle.
+        return ConversionResult{args[0]};
+      }
+      if (IsFp8PitchChangingReshape(original) || !AreExprVectorsEqual(source->shape_, declared->shape_)) {
+        return RepackFp8Reshape(original, call, logical, args[0], stmts);
+      }
     }
     auto lowered = ConvertWithCoefficientLayout(entry, result, call, args);
-    if (!logical || !source || !consumer_collector_.NeedsLowPrecisionStorage(result.get())) return lowered;
     const auto producer = As<Call>(lowered.result);
     const auto tile = producer ? As<TileType>(producer->GetType()) : nullptr;
-    if (!tile || tile->shape_.size() != 2 || source->shape_.size() != 2 ||
+    if (!logical || !source || !tile || tile->shape_.size() != 2 || source->shape_.size() != 2 ||
         !IsLowPrecisionPayload(tile->dtype_) || logical->shape_.size() != 2) {
       return lowered;
     }
+
+    // PTOAS does not accept FP8 TTRANS directly. The A5 byte
+    // transpose is bitwise, so use the legal signed-byte descriptor for the
+    // operation and restore the FP8 dtype as an alias.
+    const bool carrier_transpose = IsMxFp8DataType(tile->dtype_) && IsOp(producer, "tile.transpose");
+    if (!carrier_transpose && !consumer_collector_.NeedsLowPrecisionStorage(result.get())) return lowered;
 
     const auto span = call->span_;
     auto shape = BoxTileForStorage(*tile, logical->shape_, span);
     if (const auto req = consumer_collector_.GetConsumerReq(result.get())) {
       shape = BoxCubeMAxis(shape, req->cube_m_align, req->cube_m_axis, span);
     }
-    // PTOAS 0.79 does not accept FP8 TTRANS directly. The A5 byte
-    // transpose is bitwise, so use the legal signed-byte descriptor for the
-    // operation and restore the FP8 dtype as an alias.
-    const bool carrier_transpose = IsMxFp8DataType(tile->dtype_) && IsOp(producer, "tile.transpose");
     if (!carrier_transpose && AreExprVectorsEqual(shape, tile->shape_) &&
         AreExprVectorsEqual(GetValidShape(logical), GetValidShape(tile))) {
       return lowered;
@@ -1729,36 +1752,73 @@ class TensorToTileMutator : public TypePropagatingMutator {
     return lowered;
   }
 
-  void RestoreWideCastShape(const VarPtr& result, const CallPtr& call, const std::vector<ExprPtr>& args,
-                            ConversionResult& conversion) {
-    if (!IsOp(call, "tensor.cast") || args.empty()) return;
+  // A pointwise consumer of a shared low-bit value must see the same
+  // physical rectangle for both operands. The logical shapes are checked
+  // before any storage is enlarged, so this does not change broadcasting.
+  void ReconcileSharedVectorOperands(const VarPtr& result, const CallPtr& original,
+                                     std::vector<ExprPtr>& args, std::vector<StmtPtr>& stmts) {
+    if (!original || !consumer_collector_.NeedsLowPrecisionStorage(result.get()) || args.size() < 2) return;
     const auto logical = AsTensorTypeLike(result->GetType());
-    const auto src = As<TileType>(args[0]->GetType());
+    if (!logical || logical->shape_.size() != 2) return;
+    std::vector<size_t> matching;
+    auto physical = logical->shape_;
+    for (size_t i = 0; i < args.size(); ++i) {
+      const auto declared = AsTensorTypeLike(original->args_[i]->GetType());
+      const auto tile = As<TileType>(args[i]->GetType());
+      if (!declared || !tile || tile->shape_.size() != 2 ||
+          tile->GetMemorySpace().value_or(MemorySpace::Vec) != MemorySpace::Vec ||
+          !AreExprVectorsEqual(logical->shape_, declared->shape_)) {
+        continue;
+      }
+      matching.push_back(i);
+      for (size_t axis = 0; axis < physical.size(); ++axis) {
+        const auto cur = GetConstantDimension(physical[axis]);
+        const auto actual = GetConstantDimension(tile->shape_[axis]);
+        if (!cur || !actual) return;
+        if (*actual > *cur) physical[axis] = tile->shape_[axis];
+      }
+    }
+    if (matching.size() < 2) return;
+    for (const auto i : matching) {
+      physical = BoxTileForStorage(*As<TileType>(args[i]->GetType()), physical, original->span_);
+    }
+    for (const auto i : matching) args[i] = ExpandStorage(args[i], physical, original->span_, stmts);
+  }
+
+  // A storage-padded input may produce a larger result even though the
+  // declared tensor extent has not changed. Restore both axes when the
+  // result dtype/layout can address the logical rectangle. For byte tiles
+  // that cannot use the narrow logical pitch, keep storage and valid shape
+  // separate rather than manufacturing an illegal descriptor.
+  void RestoreLogicalTileShape(const VarPtr& result, const CallPtr& call, const std::vector<ExprPtr>& args,
+                               ConversionResult& conversion) {
+    if (args.empty() || !consumer_collector_.NeedsLowPrecisionStorage(result.get())) return;
+    const auto logical = AsTensorTypeLike(result->GetType());
     const auto tile = As<TileType>(conversion.result->GetType());
-    if (!logical || logical->dtype_.GetBit() < 16 || !src || !IsMxFp8DataType(src->dtype_) || !tile ||
-        logical->shape_.size() != 2 || tile->shape_.size() != 2 ||
-        AreExprVectorsEqual(tile->shape_, logical->shape_) ||
-        !AreExprVectorsEqual(tile->shape_, BoxCubeMAxis(logical->shape_, 32, 1, call->span_))) {
+    if (!logical || !tile || logical->shape_.size() != 2 || tile->shape_.size() != 2 ||
+        tile->GetMemorySpace().value_or(MemorySpace::Vec) != MemorySpace::Vec) {
       return;
     }
 
-    const auto cols = GetConstantDimension(logical->shape_[1]);
-    if (!cols || *cols % 16 != 0) return;
-
-    // A widening cast can restore the declared pitch for non-cube consumers.
-    const auto storage = std::make_shared<Var>("wide_cast_storage", tile, call->span_);
+    const auto desired = BoxTileForStorage(*tile, logical->shape_, call->span_);
+    for (size_t axis = 0; axis < desired.size(); ++axis) {
+      const auto target = GetConstantDimension(desired[axis]);
+      const auto actual = GetConstantDimension(tile->shape_[axis]);
+      if (!target || !actual || *target > *actual) return;
+    }
+    const auto valid = GetValidShape(logical);
+    if (AreExprVectorsEqual(tile->shape_, desired) && AreExprVectorsEqual(GetValidShape(tile), valid)) return;
+    const auto storage = std::make_shared<Var>("logical_storage", tile, call->span_);
     conversion.prologue.push_back(std::make_shared<AssignStmt>(storage, conversion.result, call->span_));
-    conversion.result = op_registry_.Create(
-        "tile.slice",
-        {storage, MakeShapeTuple(logical->shape_, call->span_), MakeZeroOffsets(2, call->span_),
-         MakeShapeTuple(GetValidShape(logical), call->span_)},
-        call->span_);
+    conversion.result =
+        op_registry_.Create("tile.slice",
+                            {storage, MakeShapeTuple(desired, call->span_), MakeZeroOffsets(2, call->span_),
+                             MakeShapeTuple(valid, call->span_)},
+                            call->span_);
   }
 
-  ExprPtr LoadTensorOperand(const ExprPtr& source, const Span& span, std::vector<StmtPtr>& stmts) {
-    auto cached = preloaded_tiles_.find(source.get());
-    if (cached != preloaded_tiles_.end()) return cached->second;
-
+  ExprPtr LoadTensorOperand(const ExprPtr& source, const Span& span, std::vector<StmtPtr>& stmts,
+                            bool default_compute = false) {
     auto tensor_type = AsTensorTypeLike(source->GetType());
     INTERNAL_CHECK_SPAN(tensor_type, span) << "Internal error: expected a GM tensor operand";
     auto offsets = MakeZeroOffsets(tensor_type->shape_.size(), span);
@@ -1767,6 +1827,13 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto valid = MakeShapeTuple(GetValidShape(tensor_type), span);
     auto var = AsVarLike(source);
     auto req = var ? consumer_collector_.GetConsumerReq(var.get()) : std::nullopt;
+    // A GM source has no permanent Mat/Vec placement. A default vector use
+    // of a low-bit operand must not inherit the independently boxed cube load.
+    if (default_compute && var &&
+        (IsLowPrecisionPayload(tensor_type->dtype_) ||
+         consumer_collector_.NeedsLowPrecisionStorage(var.get()))) {
+      req = ConsumerSpaceReq{MemorySpace::Vec};
+    }
     // There is no GM -> Acc load. Keep the natural load so memory inference
     // reports the unsupported accumulator input at its consumer.
     if (req && req->space == MemorySpace::Acc) req.reset();
@@ -1779,7 +1846,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
     }
     auto load = op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span);
-    if (var && consumer_collector_.NeedsLowPrecisionStorage(var.get()) &&
+    if (var &&
+        (consumer_collector_.NeedsLowPrecisionStorage(var.get()) ||
+         (default_compute && IsLowPrecisionPayload(tensor_type->dtype_))) &&
         (!req || req->space == MemorySpace::Vec)) {
       const auto tile = As<TileType>(load->GetType());
       auto boxed = BoxTileForStorage(*tile, tile->shape_, span);
@@ -1789,6 +1858,18 @@ class TensorToTileMutator : public TypePropagatingMutator {
       }
     }
     load = MarkCompilerMatBridge(load, req ? req->space : MemorySpace::Vec);
+    const auto expected = As<TileType>(load->GetType());
+    if (const auto cached = preloaded_tiles_.find(source.get()); cached != preloaded_tiles_.end()) {
+      for (const auto& candidate : cached->second) {
+        const auto type = As<TileType>(candidate->GetType());
+        if (type->dtype_ == expected->dtype_ && type->GetMemorySpace() == expected->GetMemorySpace() &&
+            AreExprVectorsEqual(type->shape_, expected->shape_) &&
+            tile_view_semantics::GetEffectiveTileView(*type) ==
+                tile_view_semantics::GetEffectiveTileView(*expected)) {
+          return candidate;
+        }
+      }
+    }
     auto tile =
         std::make_shared<Var>(MakeTileValueName(var ? var->name_hint_ : "operand"), load->GetType(), span);
     stmts.push_back(std::make_shared<AssignStmt>(tile, load, span));
@@ -2049,7 +2130,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
           continue;
         }
         auto [it, inserted] = loaded_args.try_emplace(args[i].get());
-        if (inserted) it->second = LoadTensorOperand(args[i], call->span_, stmts);
+        if (inserted) it->second = LoadTensorOperand(args[i], call->span_, stmts, true);
         args[i] = it->second;
       }
     }
@@ -2192,7 +2273,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
   const OpRegistry& op_registry_;
   const ConsumerSpaceCollector& consumer_collector_;
   const TensorConversionAnalysis& tile_values_;
-  std::unordered_map<const Expr*, ExprPtr> preloaded_tiles_;
+  std::unordered_map<const Expr*, std::vector<ExprPtr>> preloaded_tiles_;
   bool has_row_quant_ = false;
   ConversionContext conversion_context_;
   std::unordered_set<const Var*> onchip_columns_;

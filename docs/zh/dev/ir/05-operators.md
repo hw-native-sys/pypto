@@ -443,8 +443,10 @@ FP8 B 侧转置搬运的粒度受 [asc_copy_l12l0b](https://asc.gitcode.com/api/
 Tensor 降级依据生产和消费指令的布局确定 FP8 RHS 的存储形状。平坦 FP8 Vec tile
 的物理行跨度必须是 32 字节的倍数，因此 cast 和 transpose 在 MX 桥接前会为输入和
 输出使用合法的分配形状。连续 GM 数据的 reshape 直接按新视图加载；片上 row-major
-且具有完整字节对的 reshape 重新排列原始字节到补齐后的行跨度。B 与 scale 共享物理 N，
-有效 N 保持原逻辑范围。
+且具有完整字节对的 reshape 重新排列原始字节到补齐后的行跨度。同逻辑形状的 reshape
+保留底层存储。GM 句柄保持原始描述符，共享值的向量与矩阵消费者采用独立的加载或合法
+视图，互不继承存储行跨度。Transpose 同时交换有效范围，逐元素操作统一输入的补齐
+形状而不扩大逻辑结果。B 与 scale 共享物理 N，有效 N 保持原逻辑范围。
 
 #### MX / Ascend950：pto-isa 约束
 

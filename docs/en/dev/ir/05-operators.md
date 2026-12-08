@@ -463,8 +463,12 @@ For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api
 Tensor lowering derives FP8 RHS storage from producer and consumer layouts. A flat FP8 Vec tile
 requires a 32-byte pitch, so casts and transposes allocate legal inputs and outputs before the MX
 bridge. Dense GM reshapes load the reshaped view directly; row-major on-chip reshapes with complete
-byte pairs repack the bytes into the new padded pitch. B and its scale share physical N, while
-valid N remains the original logical extent.
+byte pairs repack the bytes into the new padded pitch. Identity reshapes retain the underlying
+storage. A GM handle keeps its original descriptor; vector and cube consumers of a shared value
+use separate loads or legal views, rather than inheriting one another's storage pitch. Transposition
+also swaps the valid extents, and pointwise operations harmonize their padded operands without
+widening the logical result. B and its scale share physical N, while valid N remains the original
+logical extent.
 
 #### MX / Ascend950: pto-isa constraints
 
