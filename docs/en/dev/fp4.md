@@ -236,8 +236,13 @@ cannot reshape its custom FP4 type into the required static-valid descriptor.
 
 `pl.tile.quant_mx_raw` keeps source orientation and returns native packed data
 plus UINT8 exponent codes without composite scale boxing. Workspaces use the
-source dtype. Axis0 workspaces retain the source physical column stride; axis1
-FP16/BF16 OCP scaling capacity rounds the group count up to 128 elements.
+source dtype. Axis0 needs one source row pitch per group row, and axis1 needs one
+element per group for each workspace, doubled for scaling on the unrolled FP32 path.
+Their own valid shapes and strides do not affect the instruction’s workspace indexing.
+PyPTO emits zero-copy views for PTOAS v0.79. This assembler additionally rounds
+flat axis1 scaling storage to 128 elements for FP16/BF16 or 64 for FP32.
+Contiguous boxed workspaces are supported with PYPTO and DSA_RP. The PTOAS
+level2 planner requires unboxed workspace views.
 Static partial valid regions are supported; axis1 requires tight physical/valid
 columns and FP4 physical columns divisible by 64. Axis0 groups 32 valid rows;
 `interleave=True` requires FP16/BF16 physical and valid rows divisible by 64.

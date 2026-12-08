@@ -1283,6 +1283,11 @@ class RowWiseCoefficientMutator : public IRMutator {
       auto operand = AsVarLike(call->args_[i]);
       if (!operand || !AsVarLike(args[i])) return false;
       needs_copy |= windows_.count(operand.get()) || coefficient_views_.count(operand.get());
+      if (IsOp(call, "tile.dequant")) {
+        // TDEQUANT broadcasts column zero. Keep CPU simulation and device row reads identical.
+        const auto cols = As<ConstInt>(GetValidShape(As<TileType>(args[i]->GetType()))[1]);
+        needs_copy |= !cols || cols->value_ != 1;
+      }
       if (tensor) {
         const auto coefficient = As<TileType>(args[i]->GetType());
         const auto view = tile_view_semantics::GetEffectiveTileView(*coefficient);
@@ -2135,8 +2140,7 @@ Pass CanonicalizeTileSlice() {
     // even when a transpose or other intermediate view is not independently
     // representable by PTOAS. Drop its dead pure views before the generic
     // slice materializer could try to allocate or lower them.
-    if (collector->HasCoefficientOperands() &&
-        (!collector->windows.empty() || !collector->coefficient_views.empty())) {
+    if (collector->HasCoefficientOperands()) {
       auto normalized = RowWiseCoefficientMutator(*collector).VisitStmt(new_body);
       if (normalized.get() != new_body.get()) {
         auto coefficient_views = collector->CoefficientViewChain();

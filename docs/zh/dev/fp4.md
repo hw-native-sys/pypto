@@ -201,8 +201,11 @@ axis1 将 `[M,K]` 转为数据 `[M,K/2]` 和缩放因子 `[M,K/32]`；axis0 将 
 提供静态地址，因为 PTOAS 无法将其自定义 FP4 类型 reshape 为所需的静态有效描述符。
 
 `pl.tile.quant_mx_raw` 保持源朝向，返回原生打包数据及 UINT8 指数编码，不进行复合
-缩放因子分块。工作区使用源 dtype；axis0 工作区保留源的物理列跨度，axis1 的
-FP16/BF16 OCP 缩放工作区容量将组数向上取整到 128 个元素。
+缩放因子分块。工作区使用源 dtype。axis0 每个分组行需要一整行源 tile 的物理容量；
+axis1 的两个工作区每组各需一个元素，FP32 展开路径的 scaling 容量翻倍。
+指令按源 tile 计算工作区地址，PyPTO 为 PTOAS v0.79 生成零拷贝视图。
+该汇编器还要求扁平 axis1 的 scaling 容量向上对齐至 128 个 FP16/BF16 元素或 64 个 FP32 元素。
+PYPTO 和 DSA_RP 规划器可使用物理连续的分形工作区，PTOAS level2 规划器要求工作区视图无分形。
 支持静态部分有效区域；axis1 要求物理列数等于有效列数，且 FP4 物理列数为 64 的倍数。
 axis0 每 32 个有效行分组；`interleave=True` 要求 FP16/BF16 的物理行数和有效行数
 均为 64 的倍数。量化入口见[算子目录](../user/ops/01-catalog.md)。

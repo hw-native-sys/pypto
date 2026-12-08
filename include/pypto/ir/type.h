@@ -226,8 +226,17 @@ enum class TensorLayout {
   NZ,       ///< NZ layout
   MX_A_ZZ,  ///< MX Left/A scale GM pack (ZZ)
   MX_B_NN,  ///< MX Right/B scale GM pack (NN)
-  MX_A_ND   ///< Row-major MX Left/A scales; TLOAD converts ND to L1 ZZ
+  MX_A_ND,  ///< Row-major MX Left/A scales; TLOAD converts ND to L1 ZZ
+  NCHW,
+  NHWC,
+  NCDHW,
+  NC1HWC0
 };
+
+inline bool IsConvTensorLayout(TensorLayout layout) {
+  return layout == TensorLayout::NCHW || layout == TensorLayout::NHWC || layout == TensorLayout::NCDHW ||
+         layout == TensorLayout::NC1HWC0;
+}
 
 /** True when layout selects the MX scale GM load path (TLoadMxCube*). */
 inline bool IsMxTensorLayout(TensorLayout layout) {

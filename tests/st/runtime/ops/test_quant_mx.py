@@ -381,8 +381,8 @@ def _make_fp4_raw_interleave(algorithm):
         with pl.spmd(1):
             block = pl.tile.get_block_idx()
             values = pl.tile.load(src, [block * 128, 0], [128, 64])
-            max_workspace = pl.tile.create([4, 64], pl.BF16)
-            scaling_workspace = pl.tile.create([4, 64], pl.BF16)
+            max_workspace = pl.tile.set_validshape(pl.tile.create([1, 288], pl.BF16), 1, 32)
+            scaling_workspace = pl.tile.set_validshape(pl.tile.create([1, 288], pl.BF16), 1, 32)
             quantized, exp = pl.tile.quant_mx_raw(
                 values,
                 max_workspace,

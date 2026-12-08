@@ -37,13 +37,20 @@ TileTypePtr CheckParameter(const ExprPtr& value, const ExprPtr& valid_rows, cons
       << "tile.dequant requires a rank-2 FP32 " << role << " tile";
 
   const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  CHECK_SPAN(view.valid_shape.size() == 2, value->span_) << "tile.dequant requires 2D parameter valid shapes";
+  const auto rows = As<ConstInt>(view.valid_shape[0]);
+  const auto physical_rows = As<ConstInt>(tile->shape_[0]);
+  CHECK_SPAN(!rows || (rows->value_ >= 0 && (!physical_rows || rows->value_ <= physical_rows->value_)),
+             value->span_)
+      << "tile.dequant requires " << role << " valid rows to fit its physical shape";
   const auto valid_cols = As<ConstInt>(view.valid_shape[1]);
   const auto physical_cols = As<ConstInt>(tile->shape_[1]);
-  CHECK_SPAN(view.slayout == TileLayout::none_box && valid_cols && valid_cols->value_ == 1 &&
-                 (view.blayout == TileLayout::row_major ||
-                  (view.blayout == TileLayout::col_major && physical_cols && physical_cols->value_ == 1)),
+  CHECK_SPAN(view.slayout == TileLayout::none_box && physical_cols && physical_cols->value_ > 0 &&
+                 (!valid_cols || (valid_cols->value_ > 0 && valid_cols->value_ <= physical_cols->value_)) &&
+                 (view.blayout == TileLayout::row_major || view.blayout == TileLayout::col_major),
              value->span_)
-      << "tile.dequant requires " << role << " to be an unboxed column tile with one valid column";
+      << "tile.dequant requires " << role
+      << " to be an unboxed tile with a readable value in column zero of each valid row";
   CHECK_SPAN(AreExprsEqual(view.valid_shape[0], valid_rows), value->span_)
       << "tile.dequant requires " << role << " to have the same valid row count as the source";
   return tile;
@@ -62,6 +69,15 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
              source_span)
       << "tile.dequant requires a row-major unboxed source tile";
 
+  CHECK_SPAN(src_view.valid_shape.size() == 2, source_span)
+      << "tile.dequant requires a 2D source valid shape";
+
+  const auto rows = As<ConstInt>(src->shape_[0]);
+  const auto valid_rows = As<ConstInt>(src_view.valid_shape[0]);
+  CHECK_SPAN(!valid_rows || (valid_rows->value_ >= 0 && (!rows || valid_rows->value_ <= rows->value_)),
+             source_span)
+      << "tile.dequant source valid rows must fit the physical tile";
+
   auto scale = CheckParameter(args[1], src_view.valid_shape[0], "scale");
   auto offset = CheckParameter(args[2], src_view.valid_shape[0], "offset");
   const auto scale_view = tile_view_semantics::GetEffectiveTileView(*scale);
@@ -74,7 +90,6 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
       << "tile.dequant requires scale and offset to have matching physical shapes and layouts";
 
   const auto cols = As<ConstInt>(src->shape_[1]);
-  constexpr int64_t kFp32VectorLanes = 64;
   const int64_t row_alignment = src->dtype_ == DataType::INT8 ? 32 : 16;
   CHECK_SPAN(cols && cols->value_ > 0 && cols->value_ <= std::numeric_limits<int32_t>::max() &&
                  cols->value_ % row_alignment == 0,
@@ -82,14 +97,9 @@ TypePtr DeduceDequantType(const std::vector<ExprPtr>& args) {
       << "tile.dequant requires a static positive source width with 32-byte row alignment";
 
   const auto valid_cols = As<ConstInt>(src_view.valid_shape[1]);
-  const auto max_valid_cols = valid_cols ? valid_cols->value_ : cols->value_;
-  // A5 TDEQUANT loads all source lanes before applying a predicate. It also
-  // reuses the first output predicate on later repeats. Both rows must have
-  // space for every full 64-element vector touched by the valid columns.
-  const auto full_vector_cols = cols->value_ / kFp32VectorLanes * kFp32VectorLanes;
-  CHECK_SPAN(max_valid_cols <= full_vector_cols, source_span)
-      << "tile.dequant requires physical source columns to cover every 64-element vector of the valid "
-         "columns. Pad the physical tile width and preserve its valid_shape";
+  CHECK_SPAN(!valid_cols || (valid_cols->value_ >= 0 && valid_cols->value_ <= cols->value_), source_span)
+      << "tile.dequant source valid width must fit the physical row";
+
   TileView result_view;
   result_view.valid_shape = src_view.valid_shape;
   return std::make_shared<TileType>(src->shape_, DataType::FP32, std::nullopt, result_view);

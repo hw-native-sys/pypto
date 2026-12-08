@@ -55,6 +55,18 @@ def _torch_dtype(dt: DataType) -> str:
 
 
 def _validate_reference_type(typ: _ir.Type) -> None:
+    if (
+        isinstance(typ, _ir.TensorType)
+        and typ.tensor_view is not None
+        and typ.tensor_view.layout
+        in (
+            _ir.TensorLayout.NCHW,
+            _ir.TensorLayout.NHWC,
+            _ir.TensorLayout.NCDHW,
+            _ir.TensorLayout.NC1HWC0,
+        )
+    ):
+        raise ValueError("torch_codegen does not implement convolution-layout writeback")
     if isinstance(typ, (_ir.TensorType, _ir.TileType, _ir.BufferType, _ir.ScalarType)):
         _torch_dtype(typ.dtype)
     elif isinstance(typ, _ir.TupleType):

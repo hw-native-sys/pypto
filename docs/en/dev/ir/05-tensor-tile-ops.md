@@ -134,7 +134,7 @@ re-export them through the existing public modules.
 | **Element-wise** | `tile.add/sub/mul/div` | Tile-Tile operations |
 | - | `tile.adds/subs/muls/divs` | Tile-Scalar operations. A **constant** scalar operand adopts the tile's element dtype (a bare int literal is otherwise parsed as `index`, which no `pto.t*s` op accepts) — except a float literal on an integer tile, which keeps FP32 so promotion is preserved. An explicit `pl.const(v, dtype)` is a deliberate annotation and is left as-is, as is any non-constant expression; a non-constant `index` scalar (loop var, `pl.dim`) is rejected — convert it with `pl.cast`. Same rule for `tensor.*s`. |
 | **Unary** | `tile.sqrt` | Element-wise square root |
-| **Quantization** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 quantization returning `{quant, FP8E8M0 scale}`. `dtype` is FP8E4M3FN (FP16/BF16/FP32 source) or FP4E2M1X2 (FP16/BF16 source only). Axis1 maps `[M,K]` to FP4 `[M,K/2]`; axis0 maps `[N,K]` to `[K,N/2]`. Scales remain `[M,K/32]` / `[K/32,N]`. Requires a full valid region, `K % 64 == 0`, axis1 `M % 16 == 0`, axis0 `N % 32 == 0`; FP4 axis0 requires `N % 64 == 0` for the ISA carrier stride. `quant_scale_alg="ocp"` is the default; NV FP16/BF16 supports axis0 only. Packed FP4 uses the PYPTO or DSA_RP memory planner. [Pass 13](../passes/15-lower_composite_ops.md) emits TQUANT plus exponent X-to-ZZ TMOV. FP4 tile results need supported Mat→Left/Right placement before `matmul_mx`; `tensor.matmul_mx` also accepts native packed FP4 with logical M/K/N aligned to 32/64/64 (see [FP4](../fp4.md)). `pl.tile.quant_mx_raw` exposes native TQUANT and UINT8 exponents without these blocked-scale alignments: axis1 allows arbitrary positive M and K%32 (native FP4 K%64); static partial valid regions are supported (axis1 requires tight physical columns). |
+| **Quantization** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 quantization returning `{quant, FP8E8M0 scale}`. `dtype` is FP8E4M3FN (FP16/BF16/FP32 source) or FP4E2M1X2 (FP16/BF16 source only). Axis1 maps `[M,K]` to FP4 `[M,K/2]`; axis0 maps `[N,K]` to `[K,N/2]`. Scales remain `[M,K/32]` / `[K/32,N]`. Requires a full valid region, `K % 64 == 0`, axis1 `M % 16 == 0`, axis0 `N % 32 == 0`; FP4 axis0 requires `N % 64 == 0` for the ISA carrier stride. `quant_scale_alg="ocp"` is the default; NV FP16/BF16 supports axis0 only. Packed FP4 uses the PYPTO or DSA_RP memory planner. [Pass 13](../passes/15-lower_composite_ops.md) emits TQUANT plus exponent X-to-ZZ TMOV. FP4 tile results need supported Mat→Left/Right placement before `matmul_mx`; `tensor.matmul_mx` also accepts native packed FP4 with logical M/K/N aligned to 32/64/64 (see [FP4](../fp4.md)). `pl.tile.quant_mx_raw` exposes native TQUANT and UINT8 exponents without these blocked-scale alignments: axis1 allows arbitrary positive M and K%32 (native FP4 K%64); static partial valid regions are supported (axis1 requires tight physical columns). Its workspaces are checked by physical capacity, not just valid extent. |
 | **Transform** | `tile.slice` | Extract a sub-tile with static shape, optional dynamic valid_shape, and optional `drop_dims` (numpy-style rank reduction over static unit axes; result clamped to a 2D minimum) |
 | - | `tile.extract` | Extract a sub-tile from `src` at `(index_row, index_col)` with TEXTRACT (Mat→Left/Right, Acc→Mat). The result's layout comes from `target_memory`'s implicit view, except `Left`/`Right`, which take the TEXTRACT-side L0 formats (these differ from `tile.move`'s TMOV-side ones). Acc→Mat FIXPIPE windows accept `dtype`, an optional `pre_quant` (literal multiplier, FP32 runtime multiplier, or packed INT64/UINT64 runtime control word) and `pre_relu`. The source window starts at a multiple of 16 columns (64-byte L0C alignment). ReLU runs before scaling. INT32→FP16 with a scale writes an on-chip dequantized window. On A5, pass a packed `Mem.Scaling` tile through `pre_quant` for per-column scaling. Word `k` scales column `k` of the original accumulator, including when `src` is a slice. The absolute starting column must be a constant multiple of 16. |
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` lowers to this IR op. A5 standard TEXTRACT into an existing dense, full-valid Left/Right destination; returns the same storage. Unlike allocating `tile.extract`, the destination can be a dynamic L0 slot view. Does not support pitched half copies. |
@@ -162,6 +162,15 @@ aliases and require the same planners; same-shape orchestration FP4/byte aliases
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
 ### Per-column FIXPIPE writeback {#per-column-fixpipe-writeback}
+
+For convolution GM output, declare the physical layout on the destination tensor.
+Ascend950 accepts `pl.NHWC`, `pl.NCHW`, and `pl.NCDHW`. Ascend910 accepts
+`pl.NC1HWC0` with a complete inner channel block. For example, given a
+`[32, 32]` INT32 Acc and `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`,
+`pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
+writes channels 16–47 and columns 8–23. Offsets and sizes follow the declared
+axis order. Omitting `shapes` selects the full destination shape. The A2/A3 ISA also supports
+`NDC1HWC0`; lowering and verifying its implicit C0 dimension is tracked in [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) for v0.79.
 
 `pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
 store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
@@ -202,7 +211,8 @@ FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
 `pl.tile.dequant(src, scale, offset)` emits `pto.tdequant`. Each valid
 element is `(float(src[i,j]) - offset[i,0]) * scale[i,0]`. Scale and
-offset each have one valid column and as many valid rows as the source.
+offset use the first column of each valid row, including for wider row-major or column-major
+parameter tiles such as `[rows, 8]`. Their valid row counts match the source.
 They must share their physical shape and layout because the PTO ISA
 intrinsic uses one template type for both.
 Coefficient views, including reshapes and subviews with explicitly narrowed valid
@@ -211,9 +221,9 @@ counts before lowering. The copies read only the valid coefficient values using
 the original view's pitch.
 
 The A5 instruction reads full 64-element source vectors, including the
-last partial vector. On both backends, the frontend requires a 32-byte-aligned physical row
-wide enough to cover the valid columns rounded up to 64 elements. With a
-runtime valid width, the physical width must be a multiple of 64 elements.
+last partial vector. Both backends require a 32-byte-aligned physical row.
+Ascend910 masks the tail using the valid width. On Ascend950 the final vector read must fit the source allocation.
+Either pad the row width or reserve unused rows after the final valid row.
 For a `[16, 96]` tensor, `pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 allocates the required tile width and reads the 96 valid columns.
 

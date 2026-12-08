@@ -1353,12 +1353,8 @@ static StmtPtr ProcessStmt(const StmtPtr& stmt, SplitMode mode, int split_dim,
         // The two ways this fails are different diagnoses, so do not merge them.
         //
         // REFUSED: the operator threw. Either a constraint does not survive halving
-        // (tile.tquant_mx requires M % 16 == 0, which a per-lane M can break), or a
-        // workspace was sized from the FULL source -- after LowerCompositeOps decomposes
-        // it, tile.tquant_mx_raw requires its [1, groups] scratch to match a count
-        // derived from src, and that singleton dim 0 keeps the generic path from halving
-        // it. Repartitioning such a workspace is not implemented: its extent lives in the
-        // deducer, and its producing tile.create was already emitted at full width.
+        // (tile.tquant_mx requires M % 16 == 0, which a per-lane M can break), or the
+        // new partition may be too small for an operand's required workspace capacity.
         // Quote the operator rather than guessing which of the two it was.
         CHECK_SPAN(deduced != nullptr, call->span_)
             << "LowerAutoVectorSplit: '" << op_name

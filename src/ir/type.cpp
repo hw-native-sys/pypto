@@ -251,6 +251,14 @@ std::string TensorLayoutToString(TensorLayout layout) {
       return "MX_B_NN";
     case TensorLayout::MX_A_ND:
       return "MX_A_ND";
+    case TensorLayout::NCHW:
+      return "NCHW";
+    case TensorLayout::NHWC:
+      return "NHWC";
+    case TensorLayout::NCDHW:
+      return "NCDHW";
+    case TensorLayout::NC1HWC0:
+      return "NC1HWC0";
     default:
       throw TypeError("Unknown TensorLayout value: " + std::to_string(static_cast<int>(layout)));
   }
@@ -270,6 +278,10 @@ TensorLayout StringToTensorLayout(const std::string& str) {
   } else if (str == "MX_A_ND") {
     return TensorLayout::MX_A_ND;
   }
+  if (str == "NCHW") return TensorLayout::NCHW;
+  if (str == "NHWC") return TensorLayout::NHWC;
+  if (str == "NCDHW") return TensorLayout::NCDHW;
+  if (str == "NC1HWC0") return TensorLayout::NC1HWC0;
   throw TypeError("Unknown TensorLayout string: " + str);
 }
 

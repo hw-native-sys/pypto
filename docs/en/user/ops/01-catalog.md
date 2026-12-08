@@ -28,7 +28,7 @@ this page does not repeat them.
 | Operator | Reach | What it does |
 | -------- | ----- | ------------ |
 | [`load`][pypto.language.tile.load] | `pl.` (t) | DDR → `Vec` (default) or `Mat`, via `target_memory=` |
-| [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR |
+| [`store`][pypto.language.tile.store] | `pl.` (t) | On-chip → DDR. Acc convolution writeback supports `pl.NHWC`, `pl.NCHW` and `pl.NCDHW` on Ascend950, and `pl.NC1HWC0` on Ascend910. |
 | [`move`][pypto.language.tile.move] | `pl.` (t) | On-chip → on-chip; the only path into `Left` / `Right` / `Bias` |
 | [`reserve_buffer`][pypto.language.system.reserve_buffer] | `pl.` | Reserve a cross-core buffer |
 | [`import_peer_buffer`][pypto.language.system.import_peer_buffer] | `pl.` | Reference a peer core's buffer |
@@ -133,9 +133,9 @@ Tensor `pl.col_sum(x, is_binary=True)` selects binary-tree reduction with compil
 | -------- | ----- | ------------ |
 | `quant` | `pl.tile.` (t) | Ascend950 per-row FP32 quantization with nearest-even rounding and saturation. A scale gives symmetric INT8, and supplying offset selects asymmetric UINT8. |
 | `quant_mx` | `pl.` (T/t) | Ascend950 block-32 dynamic quantization to FP8E4M3FN or packed `fp4e2m1x2` data plus FP8E8M0 scales. FP4 requires FP16/BF16 input; axis1 returns `[M,K/2]`, axis0 transposes `[N,K]` to `[K,N/2]`. `quant_scale_alg="ocp"` is the default; `"nv"` covers axis0 for every source dtype and axis1 for FP32, while axis1 FP16/BF16 NV is unsupported by PTOAS. Tensor calls materialize GM data and MX-layout scales; tile calls stay on-chip. GM-staged FP8/FP4 results can feed `tensor.matmul_mx`; FP4 tile results require explicit cross-core staging and supported Mat→Left/Right placement before tile matmul (see [FP4](../../dev/fp4.md)). |
-| `quant_mx_raw` | `pl.tile.` (t) | Direct Ascend950 TQUANT with explicit max/scaling workspaces. Returns native FP4E2M1X2 or INT8 data and raw UINT8 exponent codes, without blocked MX scale packing. Axis1 accepts any positive row count and K divisible by 32 (64 for native FP4); source valid rows may be smaller than physical rows. Axis0 consumes source orientation directly and groups 32 valid rows; `interleave=True` interleaves exponent pairs for FP16/BF16 with rows divisible by 64. |
-| `dequant` | `pl.tile.` (t) | Ascend950 row-wise dequantization of signed INT8/INT16 to FP32 with one FP32 scale and offset per valid row. |
-| `tmov_x2zz` | `pl.` (t) | Ascend950 exponent X-to-ZZ layout conversion (UINT8). Workspace `tmp` is write-only; axis1 needs `dst_rows`/`dst_cols` for ZZ `[M,G]` over flat TQUANT exp. Typically used via `quant_mx` lowering rather than directly |
+| `quant_mx_raw` | `pl.tile.` (t) | Direct Ascend950 TQUANT with explicit max/scaling workspaces. Returns native FP4E2M1X2 or INT8 data and raw UINT8 exponent codes, without blocked MX scale packing. Axis1 accepts any positive row count and K divisible by 32 (64 for native FP4); source valid rows may be smaller than physical rows. Axis0 consumes source orientation directly and groups 32 valid rows; `interleave=True` interleaves exponent pairs for FP16/BF16 with rows divisible by 64. The instruction indexes write-only workspace storage from the source tile. PTOAS v0.79 additionally rounds flat axis1 scaling capacity to 128 B16 or 64 FP32 elements. |
+| `dequant` | `pl.tile.` (t) | Ascend910 and Ascend950 row-wise dequantization of signed INT8/INT16 to FP32 with one FP32 scale and offset per valid row. |
+| `tmov_x2zz` | `pl.` (t) | Ascend950 exponent X-to-ZZ layout conversion (UINT8). Workspace `tmp` is write-only; axis1 needs `dst_rows`/`dst_cols` for ZZ `[M,G]` over flat TQUANT exp, and accepts either that flat `[1, M*G]` source or a shaped `[M,G]` one — a shaped multi-row source must be compact (physical column stride equal to its valid column count). Either form needs physical capacity for `align16(M)*G` bytes because the row padding is zeroed in place, so a shaped source for `M=17` is physically `[32,G]` with valid `[17,G]`. Typically used via `quant_mx` lowering rather than directly |
 
 ## Linear algebra
 

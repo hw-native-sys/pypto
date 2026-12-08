@@ -384,21 +384,7 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
       } else if (key == "layout") {
         std::string layout_str;
         p->val.convert(layout_str);
-        if (layout_str == "ND") {
-          tensor_view.layout = TensorLayout::ND;
-        } else if (layout_str == "DN") {
-          tensor_view.layout = TensorLayout::DN;
-        } else if (layout_str == "NZ") {
-          tensor_view.layout = TensorLayout::NZ;
-        } else if (layout_str == "MX_A_ZZ") {
-          tensor_view.layout = TensorLayout::MX_A_ZZ;
-        } else if (layout_str == "MX_B_NN") {
-          tensor_view.layout = TensorLayout::MX_B_NN;
-        } else if (layout_str == "MX_A_ND") {
-          tensor_view.layout = TensorLayout::MX_A_ND;
-        } else {
-          CHECK(false) << "Unknown TensorLayout: " << layout_str;
-        }
+        tensor_view.layout = StringToTensorLayout(layout_str);
       } else if (key == "pad") {
         std::string pad_str;
         p->val.convert(pad_str);

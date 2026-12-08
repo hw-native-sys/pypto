@@ -266,6 +266,10 @@ _LAYOUT_TO_PL: dict[TensorLayout, str] = {
     TensorLayout.MX_A_ZZ: "pl.MX_A_ZZ",
     TensorLayout.MX_B_NN: "pl.MX_B_NN",
     TensorLayout.MX_A_ND: "pl.MX_A_ND",
+    TensorLayout.NCHW: "pl.NCHW",
+    TensorLayout.NHWC: "pl.NHWC",
+    TensorLayout.NCDHW: "pl.NCDHW",
+    TensorLayout.NC1HWC0: "pl.NC1HWC0",
 }
 
 

@@ -1990,6 +1990,17 @@ void PTOCodegen::BuildVarToMemRefMapping(const FunctionPtr& func) {
   }
 }
 
+static std::string LayoutSpelling(ir::TensorLayout layout) {
+  auto spelling = ir::TensorLayoutToString(layout);
+  std::transform(spelling.begin(), spelling.end(), spelling.begin(),
+                 [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return spelling;
+}
+
+std::string PTOCodegen::GetTensorViewLayoutAttr(ir::TensorLayout layout) {
+  return ir::IsConvTensorLayout(layout) ? "" : " {layout = #pto.layout<" + LayoutSpelling(layout) + ">}";
+}
+
 void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& views) {
   for (const auto& view : views) {
     const auto& param = view.parameter;
@@ -2048,34 +2059,8 @@ void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& vie
     }
     view_line << "]";
 
-    std::string layout_str = "nd";
-    switch (view.layout) {
-      case ir::TensorLayout::DN:
-        layout_str = "dn";
-        break;
-      case ir::TensorLayout::NZ:
-        layout_str = "nz";
-        break;
-      case ir::TensorLayout::MX_A_ZZ:
-        layout_str = "mx_a_zz";
-        break;
-      case ir::TensorLayout::MX_B_NN:
-        layout_str = "mx_b_nn";
-        break;
-      case ir::TensorLayout::MX_A_ND:
-        layout_str = "mx_a_nd";
-        break;
-      case ir::TensorLayout::ND:
-        break;
-    }
-    view_line << " {layout = #pto.layout<" << layout_str << ">} : ";
-
-    view_line << "!pto.tensor_view<";
-    for (size_t j = 0; j < rank; ++j) {
-      if (j > 0) view_line << "x";
-      view_line << "?";
-    }
-    view_line << "x" << GetTypeString(tensor_type->dtype_) << ">";
+    view_line << GetTensorViewLayoutAttr(view.layout);
+    view_line << " : " << GetTensorViewTypeString(tensor_type.get());
     Emit(view_line.str());
   }
 }
@@ -3878,7 +3863,11 @@ std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_typ
     if (i > 0) oss << "x";
     oss << "?";
   }
-  oss << "x" << GetTypeString(tensor_type->dtype_) << ">";
+  oss << "x" << GetTypeString(tensor_type->dtype_);
+  if (tensor_type->tensor_view_ && ir::IsConvTensorLayout(tensor_type->tensor_view_->layout)) {
+    oss << ", #pto.conv_layout<" << LayoutSpelling(tensor_type->tensor_view_->layout) << ">";
+  }
+  oss << ">";
   return oss.str();
 }
 
