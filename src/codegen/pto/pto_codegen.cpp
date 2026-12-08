@@ -3774,7 +3774,7 @@ std::string PTOCodegen::LocSuffix() const {
 }
 
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
-  if (auto call = As<Call>(expr); call && ir::IsOp(call, "scalar.ld_dev")) {
+  if (auto call = As<ir::Call>(expr); call && ir::IsOp(call, "scalar.ld_dev")) {
     // A read nested in a polling condition has no assignment destination.
     // Materialize it at the use site on every evaluation of the condition.
     const auto result = NewTemp();
