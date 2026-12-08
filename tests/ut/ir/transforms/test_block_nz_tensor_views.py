@@ -1723,6 +1723,10 @@ def test_acc_nz_store_row_window_in_one_column_block():
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("c0", [8, 16])
 def test_fp32_nz_store_channel_split_c0(c0):
+    """The explicit C0 sets the channel-block units for the destination and the stored window."""
+    output_blocks = 64 // c0
+    tile_blocks = 32 // c0
+
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.InCore)
@@ -1730,19 +1734,24 @@ def test_fp32_nz_store_channel_split_c0(c0):
             self,
             acc: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
             out: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)],
-        ):
+        ) -> pl.Tensor[[32, 64], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)]:
             stored = pl.tile.store(acc, [0, 32], out)
             return stored
 
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            acc: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[1, output_blocks, 2, 16, c0], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ) -> pl.Tensor[[1, output_blocks, 2, 16, c0], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(acc, [0, tile_blocks, 0, 0, 0], out, [1, tile_blocks, 2, 16, c0])
+            return stored
+
     after = passes.block_nz_tensor_views()(Before)
-    store = _store_call(after)
-    assert _shape_values(store.args[2]) == [1, 64 // c0, 2, 16, c0]
-    assert _values(_elements(store.args[1])) == [0, 32 // c0, 0, 0, 0]
-    assert _values(_elements(store.args[3])) == [1, 32 // c0, 2, 16, c0]
-    tensor_type = store.args[2].type
-    assert isinstance(tensor_type, ir.TensorType)
-    assert tensor_type.tensor_view is not None
-    assert tensor_type.tensor_view.c0 == c0
+    ir.assert_structural_equal(after, Expected)
     text = ir.python_print(after)
     assert f"c0={c0}" in text
     ir.assert_structural_equal(pl.parse_program(text), after)
