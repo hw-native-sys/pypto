@@ -230,6 +230,9 @@ void BindBackend(nb::module_& m) {
   nb::class_<BackendLoweringOptions>(backend_mod, "BackendLoweringOptions")
       .def(nb::init<ir::MemoryPlanner, bool, bool>(), nb::arg("memory_planner") = ir::MemoryPlanner::PyPTO,
            nb::arg("enable_buffer_ir") = true, nb::arg("analyze_auto_scopes_for_deps") = false)
+      .def_rw("auto_layout", &BackendLoweringOptions::auto_layout)
+      .def_rw("reselect_internal_layouts", &BackendLoweringOptions::reselect_internal_layouts)
+      .def_rw("defer_nz_blocking", &BackendLoweringOptions::defer_nz_blocking)
       .def_rw("memory_planner", &BackendLoweringOptions::memory_planner)
       .def_rw("enable_buffer_ir", &BackendLoweringOptions::enable_buffer_ir)
       .def_rw("analyze_auto_scopes_for_deps", &BackendLoweringOptions::analyze_auto_scopes_for_deps);

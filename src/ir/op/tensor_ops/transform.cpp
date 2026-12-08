@@ -703,11 +703,13 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
 
   bool result_nz_blocked = false;
   if (is_nz_backing_alias_candidate) {
-    const int64_t c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_);
+    const auto c0_override = src_type->tensor_view_ ? src_type->tensor_view_->c0 : std::nullopt;
+    const int64_t c0 = tensor_view_semantics::NzC0Elems(src_type->dtype_, c0_override);
     auto nz_plane = [&](const std::vector<ExprPtr>& shape,
                         bool blocked) -> std::optional<std::pair<int64_t, int64_t>> {
       if (blocked) {
-        if (!tensor_view_semantics::IsBlockedNzShape(shape, src_type->dtype_)) return std::nullopt;
+        if (!tensor_view_semantics::IsBlockedNzShape(shape, src_type->dtype_, c0_override))
+          return std::nullopt;
         auto batch = As<ConstInt>(shape[0]);
         auto cols = As<ConstInt>(shape[1]);
         auto rows = As<ConstInt>(shape[2]);
@@ -773,6 +775,10 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
 
   if (src_type->tensor_view_.has_value()) {
     const auto& src_view = src_type->tensor_view_.value();
+    if (src_layout == TensorLayout::NZ && new_layout == TensorLayout::NZ) {
+      new_view.c0 = src_view.c0;
+      new_view.nz_blocked = src_view.nz_blocked;
+    }
     if (has_shape && !has_explicit_valid_shape && !src_view.valid_shape.empty()) {
       bool is_fully_valid =
           src_view.valid_shape.size() == src_type->shape_.size() &&

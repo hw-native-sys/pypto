@@ -1501,10 +1501,10 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
 
 }  // namespace
 
-uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::BackendHandler* handler) {
+uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::Backend* target) {
   VectorCastAlignment align_vectors(func->GetAttr<bool>(kTensorRowQuantVectorsAttr));
   if (align_vectors.enabled) align_vectors.VisitStmt(func->body_);
-  DeclaredAllocCollector collector(handler, align_vectors);
+  DeclaredAllocCollector collector(target, align_vectors);
   collector.VisitStmt(func->body_);
   return collector.VecBytes();
 }

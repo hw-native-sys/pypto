@@ -30,7 +30,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // annotation and argument ranks cannot both be printed. Flatten skips
   // its ND2NZ window collapse for NZ sources so the logical window is
   // still intact here.
-  pipeline.AddPass(ir::pass::BlockNzTensorViews());
+  if (!options.defer_nz_blocking) {
+    pipeline.AddPass(options.reselect_internal_layouts ? ir::pass::PrepareIntermediateTensorLayouts()
+                                                       : ir::pass::BlockNzTensorViews());
+  }
   // PTOAS v0.74 packs logical MX views. Keep alignment/offset proofs
   // in IR, but leave tensor shapes and windows in logical rank-2 form.
   pipeline.AddPass(ir::pass::LegalizeMxScaleTensorViews());
@@ -41,6 +44,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   pipeline.AddPass(ir::pass::AutoTileMatmulL0());
   pipeline.AddPass(ir::pass::CanonicalizeTileSlice());
   pipeline.AddPass(ir::pass::InferTileMemorySpace());
+  if (options.auto_layout) {
+    pipeline.AddPass(*options.auto_layout);
+    pipeline.AddPass(ir::pass::BlockNzTensorViews());
+  }
   pipeline.AddPass(ir::pass::InsertMxScaleAddr());
   pipeline.AddPass(ir::pass::ResolveBackendOpLayouts());
   // Preserve explicit AIV regions and localize boundary valid extents.

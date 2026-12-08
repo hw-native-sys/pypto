@@ -36,6 +36,8 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.parser.diagnostics import ParserError
 from pypto.pypto_core import codegen, passes
 
+_BLOCKED_NZ = pl.TensorView(layout=pl.NZ, nz_blocked=True)
+
 _PREFIX = [
     passes.inline_functions,
     passes.unroll_loops,
@@ -1685,9 +1687,8 @@ def test_acc_nz_store_uses_valid_window(tile_cols, valid, compact):
             acc: pl.Tile[
                 [64, tile_cols], pl.FP32, pl.Mem.Acc, pl.TileView(valid_shape=[rows, cols], compact=compact)
             ],
-            out: pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)],
-        ) -> pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 8, row_blocks, 16, 8], pl.FP32, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, col_blocks, row_blocks, 16, 8])
             return stored
 
@@ -1713,9 +1714,8 @@ def test_acc_nz_store_row_window_in_one_column_block():
         def main(
             self,
             acc: pl.Tile[[16, 16], pl.INT32, pl.Mem.Acc],
-            out: pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)],
-        ) -> pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 3, 16, 16], pl.FP16, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 1, 1, 0, 0], out, [1, 1, 1, 16, 16], pre_quant=0.5)
             return stored
 
@@ -1746,9 +1746,12 @@ def test_nz_store_channel_split_c0(dtype, c0):
         def main(
             self,
             acc: pl.Tile[[32, 32], dtype, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)],
-        ) -> pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[
+                [1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)
+            ],
+        ) -> pl.Tensor[
+            [1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)
+        ]:
             stored = pl.tile.store(acc, [0, tile_blocks, 0, 0, 0], out, [1, tile_blocks, 2, 16, c0])
             return stored
 
@@ -1786,9 +1789,8 @@ def test_dynamic_acc_nz_store_blocks_valid_rows(phase):
             self,
             source: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ]:
             rows = pl.min(pl.max(raw, minimum), 2) * 16
             window = pl.tile.set_validshape(source, rows, 16)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, rows // 16, 16, 16], st_phase=phase)
@@ -2626,6 +2628,9 @@ def test_rejects_unsupported_acc_nz_store(arguments):
 def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, destination):
     c0 = 16
     layout = pl.TensorView(layout=pl.NZ, c0=16) if destination == pl.INT32 else pl.NZ
+    blocked_layout = (
+        pl.TensorView(layout=pl.NZ, c0=16, nz_blocked=True) if destination == pl.INT32 else _BLOCKED_NZ
+    )
     output_blocks = 64 // c0
     tile_blocks = 16 // c0
 
@@ -2646,9 +2651,8 @@ def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, 
         def main(
             self,
             tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout],
-        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, blocked_layout],
+        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, blocked_layout]:
             stored = pl.tile.store(
                 tile,
                 [0, tile_blocks, 0, 0, 0],
@@ -2681,9 +2685,8 @@ def test_acc_nz_store_on_a5(ascend_backend):
         def main(
             self,
             acc: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Out[pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]],
-        ) -> pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ)]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Out[pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ]],
+        ) -> pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ]:
             stored = pl.tile.store(acc, [0, 2, 0, 0, 0], out, [1, 2, 4, 16, 8])
             return stored
 
@@ -2712,9 +2715,8 @@ def test_isolated_auto_tiling_preserves_nz_row_axis_on_a5(ascend_backend):
             self,
             x: pl.Tensor[[64, 16], pl.FP16],
             w: pl.Tensor[[16, 2048], pl.FP16],
-            out: pl.Out[pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]],
-        ) -> pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Out[pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, _BLOCKED_NZ]],
+        ) -> pl.Tensor[[1, 256, 4, 16, 8], pl.FP32, _BLOCKED_NZ]:
             lhs = pl.tile.load(x, [0, 0], [64, 16], [64, 16], target_memory=pl.Mem.Mat)
             rhs = pl.tile.load(w, [0, 0], [16, 2048], [16, 2048], target_memory=pl.Mem.Mat)
             for row, (row_out,) in pl.pipeline(
@@ -2851,9 +2853,8 @@ def test_dynamic_vec_nz_store_blocks_valid_rows():
                 pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
             ],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ]:
             extent = pl.min(pl.max(raw, 0), 2) * 16
             window = pl.tile.set_validshape(source, extent, 16)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, extent // 16, 16, 16])
@@ -2895,9 +2896,8 @@ def test_dynamic_vec_nz_store_blocks_valid_cols():
                 pl.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major, fractal=512),
             ],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ],
-        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.INT16, _BLOCKED_NZ]:
             extent = pl.min(pl.max(raw, 0), 2) * 16
             window = pl.tile.set_validshape(source, 16, extent)
             stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, extent // 16, 1, 16, 16])
@@ -2932,9 +2932,8 @@ def test_dynamic_acc_nz_store_blocks_valid_columns(phase):
             self,
             source: pl.Tile[[32, 64], pl.FP32, pl.Mem.Acc],
             raw: pl.Scalar[pl.INDEX],
-            out: pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ],
-        ) -> pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[1, 8, 2, 16, 8], pl.FP32, _BLOCKED_NZ]:
             width = pl.min(pl.max(raw, minimum), 2) * 16
             window = pl.tile.set_validshape(source, 32, width)
             stored = pl.tile.store(window, [0, 1, 0, 0, 0], out, [1, width // 8, 2, 16, 8], st_phase=phase)
@@ -3132,9 +3131,8 @@ def test_bounded_nz_acc_column_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 32], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [0, (bounded * 16) // 8, 0, 0, 0], out, [1, 4, 4, 16, 8])
             return stored
@@ -3186,9 +3184,8 @@ def test_bounded_nz_dma_row_offset(in_bounds):
                     valid_shape=[32, 16], blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major
                 ),
             ],
-            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [0, 0, (bounded * 16) // 16, 0, 0], out, [1, 1, 2, 16, 16])
             return stored
@@ -3226,9 +3223,8 @@ def test_bounded_nz_batch_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[3, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[3, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(tile, [bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8])
             return stored
@@ -3266,9 +3262,8 @@ def test_bounded_nz_folded_inner_batch_offset(in_bounds):
             self,
             count: pl.Scalar[pl.INDEX],
             tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[6, 8, 4, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[6, 8, 4, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             bounded = pl.min(pl.max(count, 0), limit)
             stored = pl.tile.store(
                 tile, [pl.const(1, pl.INDEX) * 3 + bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8]
@@ -3362,9 +3357,8 @@ def test_shared_nz_kernel_uses_all_launch_widths(last_width):
         def writer(
             self,
             tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ],
-        ) -> pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ]:
-            pl.func_attr({"nz_tensor_views_blocked": True})
+            out: pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ],
+        ) -> pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ]:
             panel = pl.tile.get_block_idx()
             return pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
 
@@ -3429,9 +3423,8 @@ def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
         def main(
             self,
             tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[batch, 2, 1, 16, 8], pl.FP32, pl.NZ],
+            out: pl.Tensor[[batch, 2, 1, 16, 8], pl.FP32, _BLOCKED_NZ],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             for panel in pl.range(batch + extra):
                 out = pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
             return out
@@ -3474,9 +3467,8 @@ def test_int32_nz_dma_keeps_32_byte_c0(c0):
                 pl.Mem.Vec,
                 pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
             ],
-            out: pl.Tensor[[1, 8, 2, 16, 8], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0)],
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0, nz_blocked=True)],
         ):
-            pl.func_attr({"nz_tensor_views_blocked": True})
             stored = pl.tile.store(tile, [0, 2, 0, 0, 0], out, [1, 2, 2, 16, 8])
             return stored
 

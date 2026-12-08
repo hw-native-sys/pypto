@@ -299,7 +299,8 @@ TypePtr DeduceTensorSliceType(const std::vector<ExprPtr>& args,
   const bool physical_nz = tensor_view_semantics::IsNzBlocked(*tensor_type);
   if (tensor_type->tensor_view_ && physical_nz) {
     CHECK_SPAN(full_shape.size() == source_rank && offsets.size() == source_rank && drop_dims.empty() &&
-                   tensor_view_semantics::IsBlockedNzShape(new_shape, tensor_type->dtype_),
+                   tensor_view_semantics::IsBlockedNzShape(new_shape, tensor_type->dtype_,
+                                                           tensor_type->tensor_view_->c0),
                args[0]->span_)
         << "tensor.slice of a physical NZ tensor requires a rank-five block window";
     for (size_t axis = source_rank - 2; axis < source_rank; ++axis) {
@@ -336,7 +337,8 @@ TypePtr DeduceTensorSliceType(const std::vector<ExprPtr>& args,
     result_tv = TensorView(std::move(result_strides), result_layout, valid_shape, result_pad,
                            result_layout == TensorLayout::NZ && tensor_type->tensor_view_
                                ? tensor_type->tensor_view_->c0
-                               : std::nullopt, nz_blocked);
+                               : std::nullopt,
+                           nz_blocked);
   }
   if (auto dt = As<DistributedTensorType>(args[0]->GetType())) {
     return std::make_shared<DistributedTensorType>(new_shape, tensor_type->dtype_, std::nullopt,

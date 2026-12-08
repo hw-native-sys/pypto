@@ -308,7 +308,8 @@ struct TensorView {
    * @param nz_blocked Whether the NZ view already has physical fractal coordinates
    */
   TensorView(std::vector<ExprPtr> stride, TensorLayout layout, std::vector<ExprPtr> valid_shape = {},
-             PadValue pad = PadValue::null, std::optional<int64_t> c0 = std::nullopt, bool nz_blocked = false);
+             PadValue pad = PadValue::null, std::optional<int64_t> c0 = std::nullopt,
+             bool nz_blocked = false);
 
   /**
    * @brief Constructor with integer stride and valid_shape (auto-converted to ConstInt)

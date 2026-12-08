@@ -32,7 +32,6 @@
 
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/backend_handler.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
@@ -58,6 +57,7 @@
 #include "pypto/ir/transforms/utils/reserve_buffer_utils.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
@@ -570,7 +570,8 @@ std::optional<std::vector<int64_t>> IsNzCompatibleTensorType(const TypePtr& type
     return std::nullopt;
   }
   if (!HasImplicitOrDenseNdStrides(*tensor_type) ||
-      (tensor_type->tensor_view_ && !tensor_type->tensor_view_->valid_shape.empty())) {
+      (tensor_type->tensor_view_ &&
+       (tensor_type->tensor_view_->c0 || !tensor_type->tensor_view_->valid_shape.empty()))) {
     return std::nullopt;
   }
   auto shape = StaticShape(tensor_type->shape_);
@@ -587,9 +588,9 @@ std::optional<std::vector<int64_t>> IsNzCompatibleTensorType(const TypePtr& type
 bool HasDenseLogicalInputLayout(const TensorTypePtr& tensor) {
   if (!tensor || IsA<DistributedTensorType>(tensor) || tensor->dtype_.IsPackedFp4()) return false;
   const auto& view = tensor->tensor_view_;
-  return !view ||
-         ((view->layout == TensorLayout::ND || view->layout == TensorLayout::NZ) && !view->nz_blocked &&
-          HasImplicitOrDenseNdStrides(*tensor) && view->valid_shape.empty() && view->pad == PadValue::null);
+  return !view || ((view->layout == TensorLayout::ND || view->layout == TensorLayout::NZ) &&
+                   !view->nz_blocked && !view->c0 && HasImplicitOrDenseNdStrides(*tensor) &&
+                   view->valid_shape.empty() && view->pad == PadValue::null);
 }
 
 bool IsNzCompatibleTensorSliceCall(const CallPtr& call, const TypePtr& tensor_type, size_t max_rank = 3) {
@@ -657,7 +658,7 @@ bool IsNzCompatibleTensorSliceCall(const CallPtr& call, const TypePtr& tensor_ty
 /// Owns scalar fact maps and builds `tensor_view_semantics::NzOffsetFacts` cleanly.
 struct NzFactContext {
   std::unordered_map<const Var*, ExprPtr> scalar_defs;
-  std::unordered_map<const Var*, std::pair<ExprPtr, ExprPtr>> loop_ranges;
+  std::unordered_map<const Var*, scalar_offset_facts::LoopRange> loop_ranges;
   std::unordered_set<const Var*> non_neg_vars;
   VarPtr non_neg_placeholder;
 
@@ -682,9 +683,9 @@ struct NzFactContext {
       auto it = scalar_defs.find(v.get());
       return it == scalar_defs.end() ? nullptr : it->second;
     };
-    facts.loop_range = [this](const VarPtr& v) -> std::pair<ExprPtr, ExprPtr> {
+    facts.loop_range = [this](const VarPtr& v) -> scalar_offset_facts::LoopRange {
       auto it = loop_ranges.find(v.get());
-      return it == loop_ranges.end() ? std::pair<ExprPtr, ExprPtr>{nullptr, nullptr} : it->second;
+      return it == loop_ranges.end() ? scalar_offset_facts::LoopRange{} : it->second;
     };
     facts.is_non_negative = [this](const VarPtr& v) { return non_neg_vars.count(v.get()) != 0; };
     return facts;
@@ -1379,7 +1380,7 @@ FuncGmIneligible CollectFuncGmIneligible(const FunctionPtr& func, const LayoutCo
         }
       }
     } else if (auto fs = As<ForStmt>(stmt)) {
-      fact_ctx.loop_ranges[fs->loop_var_.get()] = {fs->start_, fs->step_};
+      fact_ctx.loop_ranges[fs->loop_var_.get()] = {fs->start_, fs->stop_, fs->step_};
     }
     for (const auto& child : IterChildStmts(stmt)) self(self, child);
   };
@@ -2188,7 +2189,7 @@ class PostInferInstanceExtractor {
         }
       }
       if (has_declared) {
-        const uint64_t pinned = DeclaredVecAllocationBytes(func, backend_->GetHandler());
+        const uint64_t pinned = DeclaredVecAllocationBytes(func, backend_);
         reserved_bytes =
             std::min(reserved_bytes, vec_memory_.capacity) + std::min(pinned, vec_memory_.capacity);
       }
@@ -2664,7 +2665,7 @@ class PostInferInstanceExtractor {
           }
         }
       } else if (auto fs = As<ForStmt>(stmt)) {
-        nz_fact_ctx_.loop_ranges[fs->loop_var_.get()] = {fs->start_, fs->step_};
+        nz_fact_ctx_.loop_ranges[fs->loop_var_.get()] = {fs->start_, fs->stop_, fs->step_};
         for (const auto& ia : fs->iter_args_) {
           if (As<TileType>(ia->GetType())) {
             mark_disqualified(ia.get());
@@ -3610,8 +3611,7 @@ class PostInferInstanceExtractor {
     uint64_t bytes = capacity;
     if (const auto* scratch = std::get_if<ImplicitVecScratch>(&query)) {
       const auto tile = std::make_shared<TileType>(scratch->shape, scratch->dtype);
-      bytes = utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, backend_->GetHandler())
-                  .value_or(capacity);
+      bytes = utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, backend_).value_or(capacity);
     }
     implicit_vec_scratch_.emplace_back(position, static_cast<int64_t>(std::min(bytes, capacity)));
   }

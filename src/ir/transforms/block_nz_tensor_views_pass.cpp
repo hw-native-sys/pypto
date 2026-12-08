@@ -113,7 +113,8 @@ class NzTypeRewriter {
     const auto& original_view = tensor->tensor_view_;
     if (!original_view) return type;
     if (original_view->nz_blocked) {
-      CHECK_SPAN(tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, original_view->c0), span)
+      CHECK_SPAN(tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, original_view->c0),
+                 span)
           << "nz_blocked=True requires a physical rank-5 NZ shape with trailing dimensions [16, c0] "
              "for the tensor's dtype. Omit nz_blocked for logical shapes.";
       return type;
@@ -123,7 +124,8 @@ class NzTypeRewriter {
     if (legacy_blocked_) {
       // Here the function stamp is evidence of blocking. Validate its shape
       // as an invariant rather than using the shape to infer provenance.
-      INTERNAL_CHECK_SPAN(tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, original_view->c0), span)
+      INTERNAL_CHECK_SPAN(
+          tensor_view_semantics::IsBlockedNzShape(tensor->shape_, tensor->dtype_, original_view->c0), span)
           << "Internal error: a legacy BlockNzTensorViews stamp requires blocked NZ coordinates";
       shape = tensor->shape_;
     } else {

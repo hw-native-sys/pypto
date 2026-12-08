@@ -12,7 +12,10 @@
 #ifndef PYPTO_BACKEND_COMMON_LOWERING_OPTIONS_H_
 #define PYPTO_BACKEND_COMMON_LOWERING_OPTIONS_H_
 
+#include <optional>
+
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/transforms/passes.h"
 
 namespace pypto::backend {
 
@@ -20,6 +23,9 @@ struct BackendLoweringOptions {
   ir::MemoryPlanner memory_planner = ir::MemoryPlanner::PyPTO;
   bool enable_buffer_ir = true;
   bool analyze_auto_scopes_for_deps = false;
+  std::optional<ir::Pass> auto_layout = std::nullopt;
+  bool reselect_internal_layouts = false;
+  bool defer_nz_blocking = false;
 };
 
 }  // namespace pypto::backend

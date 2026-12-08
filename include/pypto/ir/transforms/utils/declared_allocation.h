@@ -20,7 +20,7 @@
 #include "pypto/ir/type.h"
 
 namespace pypto::backend {
-class BackendHandler;
+class Backend;
 }
 
 namespace pypto::ir {
@@ -44,7 +44,7 @@ inline MemRefPtr GetDeclaredAlloc(const TypePtr& type) {
 }
 
 /// Total non-shareable Vec storage reserved by declared allocations in this function.
-uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::BackendHandler* handler);
+uint64_t DeclaredVecAllocationBytes(const FunctionPtr& func, const backend::Backend* target);
 
 }  // namespace pypto::ir
 
