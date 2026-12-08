@@ -157,9 +157,18 @@ while reusing lint for that head.
 
 The downstream run skips both lint jobs. A lightweight gate verifies their
 reuse before tests start; revision checks and toolchain preparation still run.
-Full includes the reused lint result, wheel warm-up, unit, example, codegen, system, distributed,
-pypto-lib and A5 onboard tests, plus simulator tests. Core tests execute even for documentation-only
-PRs. `docs-examples` applies when documentation changes. A `PTOAS_VERSION` change requires
+For PRs, `/ci full` selects tests from the pinned base/head comparison. Changes limited to
+`docs/`, Markdown or `mkdocs.yml` reuse lint. Touching `docs/` also runs the manual's executable
+blocks in `docs-examples`. The separate `Docs / build` workflow builds the site on PR updates.
+Changes to scripts covered by the example simulator select `examples-tests`. Changes to
+`examples/models/qwen3_tp/weights.py` select its CPU weight tests. A PR touching both
+documentation and covered examples runs the applicable checks from both groups.
+
+Other code, including examples outside those checks and removed or renamed example scripts,
+selects the full unit, example, codegen, system, distributed, pypto-lib, A5 and wheel jobs.
+An unavailable, empty or capped comparison also selects the full suites. For an example change,
+CI checks that the pinned base uses the same example runner before narrowing the run.
+A `PTOAS_VERSION` change requires
 both `serving-guard-a2a3` and `serving-guard-a5` to pass. They select `unit-tests` and `v41-a5-smoke`, respectively,
 from the serving CI workflow on `hw-native-sys/pypto-serving@main` and pass the tested PyPTO merge SHA.
 PyPTO passes `runner-labels` to select `npu-xp` for A2/A3 and `npu-a5` for A5. Serving maintains the model tests
@@ -294,7 +303,7 @@ The external `pr-rerun` service remains unchanged: it can still rerun eligible
 ordinary PR CI, but does not discover/authorize these dispatched full runs.
 
 `main` pushes and manual full runs without PR inputs execute `CI Full`.
-Daily CI and Neon Review keep their existing policies. Manual PR inputs are
+Daily CI and Gemini Review keep their existing policies. Manual PR inputs are
 intended for the comment handler; leave all four empty to run CI against main.
 Publishers accept full runs created in either `ci-full.yml` or the former
 combined `ci.yml`, verifying each path against its workflow ID. Older run IDs
@@ -338,13 +347,13 @@ This implementation targets the current PR merge flow, not merge queues;
 
 ## Automated PR Review
 
-The `Neon Review` GitHub Actions workflow reviews only non-draft pull requests targeting `main` when
+The `Gemini Review` GitHub Actions workflow reviews only non-draft pull requests targeting `main` when
 they are opened, reopened, updated, or marked ready for review. It uses the
 trusted workflow from the default branch, checks out the pull request head as
 untrusted input, and posts the result from a separate GitHub-hosted job.
-These PR events create three checks. After `prepare` authorizes the PR, `neon-review` sends the
+These PR events create three checks. After `prepare` authorizes the PR, `gemini-review` sends the
 source, the diff for this review round and PR discussion to Gemini Neon. The `publish` job posts
-one **Neon Review** on the examined commit. For an eligible PR, a complete passing review can
+one **Gemini Review** on the examined commit. For an eligible PR, a complete passing review can
 produce an approval from `github-actions[bot]`.
 
 Findings with verified diff locations appear as inline review comments, which
@@ -360,10 +369,10 @@ again. Each actionable finding prevents automatic approval, including unanchored
 
 Every run fetches the current PR description, conversation comments, review
 bodies, and all inline threads and replies, including resolved/outdated state.
-The first Neon review covers the full PR on normal entry points and common supported boundaries.
+The first Gemini review covers the full PR on normal entry points and common supported boundaries.
 A follow-up rechecks earlier findings at the current head and reviews only direct regressions in
 commits since the last covered head. With an unchanged head it only reassesses earlier findings.
-For unresolved non-inline findings, Neon cites the earlier review and gives a short status.
+For unresolved non-inline findings, Gemini cites the earlier review and gives a short status.
 Gemini uses the discussion as evidence, reassesses disputed findings against expert explanations
 and current code, and explains any remaining disagreement. A repeated actionable finding can cite
 its own existing thread instead of posting a new inline comment; it still
@@ -405,7 +414,7 @@ boundary, even when they omit the `>` marker. Inline replies are included
 as context but do not trigger the workflow: post the command in Conversation.
 
 The comment run first looks for a verifiable `pull_request_target` run from
-`Neon Review` or `Neon Review Retarget` for this PR's current head and base branch. It reuses a queued/running run,
+`Gemini Review` or `Gemini Review Retarget` for this PR's current head and base branch. It reuses a queued/running run,
 or, when a rerun token is configured, reruns **all jobs** of a completed run. This updates the existing PR Actions checks and
 rebuilds both context and result artifacts under the same attempt number.
 The comment run itself remains a separate, short routing run; its Actions
@@ -415,7 +424,7 @@ when that queue is full.
 
 Set the repository secret `AI_REVIEW_RERUN_TOKEN` to a fine-grained PAT with
 **Actions: write** for this repository to refresh the original PR checks. Only the trusted
-comment step receives it. Without this token, the command starts a standalone Neon review
+comment step receives it. Without this token, the command starts a standalone Gemini review
 and leaves the original checks in place. GitHub API failures are reported. Read-only lookup
 uses `GITHUB_TOKEN` with **Actions: read** and **Checks: read**.
 
@@ -432,7 +441,7 @@ expires after one day. An unexpired discussion snapshot can also verify a run. I
 command falls back to standalone review and explicitly reports that existing
 PR Actions checks will not be replaced. Reruns use the original workflow revision.
 Only `gemini-review-target-*` and `gemini-review-context-*` identify runs from the Gemini-only
-workflow. A command on a PR with only retired workflow runs starts a standalone Neon review.
+workflow. A command on a PR with only retired workflow runs starts a standalone Gemini review.
 
 Gemini keeps its conversation and checkpoint in two Docker volumes keyed by base repository ID
 and PR number. It passes the saved `conversation_id` to `agy --conversation`. The trusted host
@@ -441,7 +450,7 @@ supplies an incremental diff only if that head is an ancestor and the merge base
 A rewritten history, a missing or pre-Neon checkpoint, or an incomplete previous round requires a
 fresh full-PR review. The full Git history and current discussion remain available in every round.
 
-When a PR closes, `Neon Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
+When a PR closes, `Gemini Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
 and its `-index` volume, including for drafts, merged PRs and when reviews are disabled.
 The 30-minute job reclaims Gemini containers and networks, then attempts to release the PR's
 volumes under the same lock even if resource reconciliation fails. Either failure fails the job.
@@ -473,8 +482,8 @@ Administrators enable or disable reviews with the repository Actions variable
 `NEON_REVIEW_ENABLED`. Set it to `true` to enable reviews or `false` to disable them.
 Close-event session cleanup runs in either case.
 
-Set the Neon review and approval variables before merging the cutover. When the replacement
-workflows reach `main`, new PR events and `/ai-review` use Neon. Disable the retired workflows'
+Set the Gemini review and approval variables before merging the cutover. When the replacement
+workflows reach `main`, new PR events and `/ai-review` use Gemini Neon. Disable the retired workflows'
 enable and approval variables at cutover if historical runs are still available for manual replay.
 The separate GitHub App handles automatic Codex reviews and `@codex review`. Disable Code Review
 for the repository in [Codex settings](https://chatgpt.com/codex/cloud/settings/code-review).
@@ -568,7 +577,7 @@ Gemini gets three result-upload attempts, each limited to two minutes. After fai
 uploads fail, the Gemini check fails and the publisher withdraws any earlier automatic approval
 on the current revision.
 
-`Neon Review Auth Maintenance` runs weekly or via **Run workflow**. The Gemini launcher's
+`Gemini Review Auth Maintenance` runs weekly or via **Run workflow**. The Gemini launcher's
 `auth-maintenance` command runs a trusted prompt with no PR mounts and persists any required
 Google token refresh under its OAuth lock. Review containers use temporary credential snapshots.
 
@@ -581,7 +590,7 @@ because GitHub does not allow authors to approve their own PRs.
 
 The trusted Gemini driver reviews the authorized head and requests structured JSON from
 `agy --json-schema`. The prompt, schema and publisher come from the workflow commit
-(`github.workflow_sha`). An approval requires a schema-valid, complete Neon review from the
+(`github.workflow_sha`). An approval requires a schema-valid, complete Gemini review from the
 current attempt with no findings left after the policy filter. The publisher checks the head SHA,
 base branch name and reviewed merge base before approving. Retargeting to another branch at the same
 SHA invalidates the review.
@@ -604,7 +613,7 @@ if an update raced with publication or verification failed. A replacement review
 withdraws this workflow's earlier approval even if Gemini fails or the artifact is missing.
 The workflow preserves human approvals.
 
-`Neon Review Retarget` handles PR edits. When the base branch changes,
+`Gemini Review Retarget` handles PR edits. When the base branch changes,
 its GitHub-hosted job runs only trusted workflow-revision code and
 revokes active approvals issued by this workflow or its predecessor, even when reviews are disabled, the
 PR is a draft, or a bot retargets it. A fresh eligible review starts only after

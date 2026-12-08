@@ -12,6 +12,7 @@ import copy
 import importlib.util
 import json
 import os
+import runpy
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -89,8 +90,16 @@ def merge_clock(control, monkeypatch):
 @pytest.fixture
 def needs(control):
     result: dict[str, Any] = {name: {"result": "success"} for name in control.REQUIRED | control.OPTIONAL}
-    result["changes"]["outputs"] = {"docs_changed": "false", "ptoas_version_changed": "false"}
-    result.update({name: {"result": "skipped"} for name in control.CONDITIONAL})
+    flags = {
+        "run_core": "true",
+        "run_examples": "true",
+        "run_unit_tests": "true",
+        "docs_changed": "false",
+        "ptoas_version_changed": "false",
+    }
+    result["changes"]["outputs"] = flags
+    for name, flag in control.CONDITIONAL.items():
+        result[name] = {"result": "success" if flags[flag] == "true" else "skipped"}
     return result
 
 
@@ -98,7 +107,7 @@ def needs(control):
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
 def test_required_core_results_block_merge(control, needs, job, result):
     # A skipped required job must still block the aggregate merge check.
-    assert job in control.REQUIRED
+    assert control.CONDITIONAL[job] == "run_core"
     needs[job]["result"] = result
     with pytest.raises(ValueError, match=job):
         control.aggregate(needs)
@@ -114,6 +123,8 @@ def test_warmup_failure_does_not_hide_successful_tests(control, needs, job):
     "job,flag",
     [
         ("docs-examples", "docs_changed"),
+        ("examples-tests", "run_examples"),
+        ("unit-tests", "run_unit_tests"),
         ("serving-guard-a2a3", "ptoas_version_changed"),
         ("serving-guard-a5", "ptoas_version_changed"),
     ],
@@ -144,10 +155,35 @@ def test_successful_call_requires_its_selected_serving_job(control, needs, platf
         control.aggregate(needs)
 
 
-def test_unknown_classification_blocks_merge(control, needs):
-    del needs["changes"]["outputs"]["docs_changed"]
-    with pytest.raises(ValueError, match="docs-examples"):
+@pytest.mark.parametrize(
+    "flag,job",
+    [
+        ("docs_changed", "docs-examples"),
+        ("run_core", "codegen-tests"),
+        ("run_unit_tests", "unit-tests"),
+        ("run_examples", "examples-tests"),
+    ],
+)
+def test_unknown_classification_blocks_merge(control, needs, flag, job):
+    del needs["changes"]["outputs"][flag]
+    with pytest.raises(ValueError, match=job):
         control.aggregate(needs)
+
+
+@pytest.mark.parametrize(
+    "selected",
+    [set(), {"docs-examples"}, {"examples-tests"}, {"unit-tests"}, {"docs-examples", "examples-tests"}],
+)
+def test_scoped_full_requires_each_selected_suite(control, needs, selected):
+    for name, flag in control.CONDITIONAL.items():
+        needs["changes"]["outputs"][flag] = "true" if name in selected else "false"
+        needs[name]["result"] = "success" if name in selected else "skipped"
+    control.aggregate(needs)
+    for name in selected:
+        needs[name]["result"] = "skipped"
+        with pytest.raises(ValueError, match=name):
+            control.aggregate(needs)
+        needs[name]["result"] = "success"
 
 
 def test_missing_dependency_cannot_silently_reduce_coverage(control, needs):
@@ -864,6 +900,11 @@ def test_workflow_wiring_covers_every_full_job(control):
     jobs = workflow["jobs"]
     assert set(jobs["full-result"]["needs"]) == set(jobs) - {"full-result"}
     assert set(jobs["full-result"]["needs"]) == control.REQUIRED | control.OPTIONAL | set(control.CONDITIONAL)
+    for name, flag in control.CONDITIONAL.items():
+        assert f"needs.changes.outputs.{flag} == 'true'" in jobs[name]["if"], name
+    for name in ("prebuild-wheels", "prebuild-wheels-github"):
+        assert "needs.changes.outputs.run_core == 'true'" in jobs[name]["if"]
+
     dependency_checkouts = []
     for name, job in jobs.items():
         if name not in {"changes", "toolchain", "pre-commit", "clang-tidy", "lint-gate", "full-result"}:
@@ -1544,7 +1585,7 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
         "${{ github.event_name == 'pull_request' && "
         "github.event.pull_request.base.sha || github.workflow_sha }}"
     )
-    assert controller["sparse-checkout"] == ".github/scripts"
+    assert controller["sparse-checkout"].splitlines() == [".github/scripts", "tests/docs"]
     assert controller["persist-credentials"] is False
     # The trusted base may still contain the old flag-based prepare helper.
     # It must also select lint before this PR merges, without a vars lookup.
@@ -1552,92 +1593,209 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
     assert prepare["env"]["CI_COMMENT_TIERS_ENABLED"] == "true"
 
 
+CORE_SUITES = {"run_core", "run_examples", "run_unit_tests"}
+ALL_SUITES = CORE_SUITES | {"docs_changed", "qwen_weights_changed", "ptoas_version_changed"}
+
+
 @pytest.mark.parametrize("workflow_name", ["ci.yml", "ci-full.yml"])
 @pytest.mark.parametrize(
-    "case,event_name,expected",
+    "case,event_name,enabled",
     [
-        ("docs", "pull_request", ("true", "true", "false")),
-        ("docs", "workflow_dispatch", ("false", "true", "false")),
-        ("mixed", "workflow_dispatch", ("false", "true", "false")),
-        ("rename", "pull_request", ("false", "true", "false")),
-        ("version", "workflow_dispatch", ("false", "false", "true")),
-        ("same-version", "workflow_dispatch", ("false", "false", "false")),
-        ("299-files", "pull_request", ("true", "true", "false")),
-        # A capped file list requires both pinned version reads even when the
-        # returned paths omit toolchain/versions.env.
-        ("300-files", "pull_request", ("false", "true", "false")),
-        ("300-files-version", "pull_request", ("false", "true", "true")),
-        ("300-files-missing-version", "pull_request", ("false", "true", "true")),
-        ("missing-files", "workflow_dispatch", ("false", "true", "true")),
-        ("empty", "workflow_dispatch", ("false", "true", "true")),
-        ("unavailable", "workflow_dispatch", ("false", "true", "true")),
-        ("missing-version", "workflow_dispatch", ("false", "true", "true")),
+        ("docs", "pull_request", {"docs_only", "docs_changed"}),
+        ("docs", "workflow_dispatch", {"docs_only", "docs_changed"}),
+        ("markdown", "workflow_dispatch", {"docs_only"}),
+        ("example", "workflow_dispatch", {"run_examples"}),
+        ("new-example", "workflow_dispatch", {"run_examples"}),
+        ("older-base-same-runner", "workflow_dispatch", {"run_examples"}),
+        ("older-base-different-runner", "workflow_dispatch", CORE_SUITES),
+        ("docs-and-example", "workflow_dispatch", {"docs_changed", "run_examples"}),
+        ("weights", "workflow_dispatch", {"run_unit_tests", "qwen_weights_changed"}),
+        ("core-and-weights", "workflow_dispatch", CORE_SUITES | {"qwen_weights_changed"}),
+        (
+            "example-and-weights",
+            "workflow_dispatch",
+            {"run_examples", "run_unit_tests", "qwen_weights_changed"},
+        ),
+        ("unknown-example", "workflow_dispatch", CORE_SUITES),
+        ("hardware-example", "workflow_dispatch", CORE_SUITES),
+        ("removed-example", "workflow_dispatch", CORE_SUITES),
+        ("mixed", "workflow_dispatch", CORE_SUITES | {"docs_changed"}),
+        ("rename", "pull_request", CORE_SUITES | {"docs_changed"}),
+        ("docs-to-example", "workflow_dispatch", {"docs_changed", "run_examples"}),
+        ("version", "workflow_dispatch", CORE_SUITES | {"ptoas_version_changed"}),
+        ("same-version", "workflow_dispatch", CORE_SUITES),
+        ("299-files", "pull_request", {"docs_only", "docs_changed"}),
+        ("300-files", "pull_request", ALL_SUITES - {"ptoas_version_changed"}),
+        ("300-files-version", "pull_request", ALL_SUITES),
+        ("300-files-missing-version", "pull_request", ALL_SUITES),
+        ("missing-files", "workflow_dispatch", ALL_SUITES),
+        ("malformed-file", "workflow_dispatch", ALL_SUITES),
+        ("missing-rename-source", "workflow_dispatch", ALL_SUITES),
+        ("empty", "workflow_dispatch", ALL_SUITES),
+        ("unavailable", "workflow_dispatch", ALL_SUITES),
+        ("missing-version", "workflow_dispatch", ALL_SUITES),
+        ("no-pr", "push", CORE_SUITES | {"docs_changed"}),
+        ("no-pr", "workflow_dispatch", CORE_SUITES | {"docs_changed", "ptoas_version_changed"}),
     ],
 )
-def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, event_name, expected):
+def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, event_name, enabled):
     workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text())
-    classify = next(s for s in workflow["jobs"]["changes"]["steps"] if s.get("id") == "classify")
+    job = workflow["jobs"]["changes"]
+    classify = next(s for s in job["steps"] if s.get("id") == "classify")
     assert "inputs.base_sha" in classify["env"]["PR_BASE_SHA"]
     assert "inputs.head_sha" in classify["env"]["PR_HEAD_SHA"]
-    files = [{"filename": "docs/en/example.md"}]
-    if case == "mixed":
-        files.insert(0, {"filename": "src/example.cpp"})
-    elif case == "rename":
-        files[0]["previous_filename"] = "src/example.cpp"
-    elif case in {"version", "same-version", "missing-version"}:
-        files = [{"filename": "toolchain/versions.env"}]
+    docs = {"filename": "docs/en/example.md", "status": "modified"}
+    example = {"filename": "examples/basics/01_hello_world.py", "status": "modified"}
+    weights = {"filename": "examples/models/qwen3_tp/weights.py", "status": "modified"}
+    paths = {
+        "markdown": [
+            {"filename": "README.md", "status": "modified"},
+            {"filename": "mkdocs.yml", "status": "added"},
+        ],
+        "example": [example],
+        "older-base-same-runner": [example],
+        "older-base-different-runner": [example],
+        "new-example": [{"filename": "examples/kernels/new_example.py", "status": "added"}],
+        "docs-and-example": [example, docs],
+        "weights": [weights],
+        "core-and-weights": [weights, {"filename": "python/pypto/__init__.py", "status": "modified"}],
+        "example-and-weights": [example, weights],
+        "unknown-example": [{"filename": "examples/a5/cannbotdsl/pv_context.py", "status": "modified"}],
+        "hardware-example": [
+            {"filename": "examples/distributed/gloo_shmem_collectives.py", "status": "modified"}
+        ],
+        "removed-example": [{**example, "status": "removed"}],
+        "mixed": [{"filename": "src/example.cpp", "status": "modified"}, example, docs],
+        "rename": [{**docs, "status": "renamed", "previous_filename": "src/example.cpp"}],
+        "docs-to-example": [{**example, "status": "renamed", "previous_filename": docs["filename"]}],
+        "malformed-file": [{"status": "modified"}],
+        "missing-rename-source": [{**docs, "status": "renamed"}],
+        "empty": [],
+    }
+    files = paths.get(case, [docs])
+    if case in {"version", "same-version", "missing-version"}:
+        files = [{"filename": "toolchain/versions.env", "status": "modified"}]
     elif case == "299-files" or case.startswith("300-files"):
-        files *= int(case.split("-", 1)[0])
-    elif case == "empty":
-        files = []
-    comparison = {} if case == "missing-files" else {"files": files}
+        files = [docs] * int(case.split("-", 1)[0])
     output_file, calls_file = tmp_path / "outputs", tmp_path / "calls"
     env = dict(
         os.environ,
+        PATH=os.pathsep.join((str(tmp_path), str(Path(sys.executable).parent), os.environ["PATH"])),
+        PYTHONPATH=classify["env"]["PYTHONPATH"],
         GITHUB_OUTPUT=str(output_file),
         EVENT_NAME=event_name,
-        PR_NUMBER="123",
+        PR_NUMBER="" if case == "no-pr" else "123",
+        PR_BASE_SHA=BASE,
+        PR_HEAD_SHA=HEAD,
+        WORKFLOW_SHA=MERGE if case.startswith("older-base") else BASE,
+        REPO=REPO,
+        CI_TEST_CALLS=str(calls_file),
+        CI_TEST_COMPARISON=json.dumps({} if case == "missing-files" else {"files": files}),
+        CI_TEST_CASE=case,
+    )
+    # Only the pinned comparison and the two version-file reads can succeed.
+    gh = tmp_path / "gh"
+    gh.write_text(r"""#!/usr/bin/env bash
+endpoint="${!#}"
+printf '%s\n' "$endpoint" >> "$CI_TEST_CALLS"
+case "$endpoint" in
+  "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1")
+    [ "$CI_TEST_CASE" != unavailable ] || exit 1
+    printf '%s\n' "$CI_TEST_COMPARISON" ;;
+  "repos/$REPO/contents/toolchain/versions.env?ref=$PR_BASE_SHA")
+    printf 'PTOAS_VERSION=1\n' ;;
+  "repos/$REPO/contents/toolchain/versions.env?ref=$PR_HEAD_SHA")
+    case "$CI_TEST_CASE" in
+      missing-version|300-files-missing-version) exit 1 ;;
+      same-version|300-files) printf '# changed comment\nPTOAS_VERSION=1\n' ;;
+      *) printf 'PTOAS_VERSION=2\n' ;;
+    esac ;;
+  "repos/$REPO/contents/tests/docs/run_examples.py?ref=$PR_BASE_SHA")
+    if [ "$CI_TEST_CASE" = older-base-same-runner ]; then
+      printf '{"sha":"%s"}\n' "$(git hash-object tests/docs/run_examples.py)"
+    else
+      printf '{"sha":"%s"}\n' "$PR_HEAD_SHA"
+    fi ;;
+  *) exit 99 ;;
+esac
+""")
+    gh.chmod(0o755)
+    subprocess.run(["bash", "-ec", classify["run"]], env=env, cwd=ROOT, check=True)
+    outputs = dict(line.split("=", 1) for line in output_file.read_text().splitlines())
+    assert all(value in {"true", "false"} for value in outputs.values())
+    assert set(outputs) == {name for name, expr in job["outputs"].items() if "steps.classify." in expr}
+    assert {name for name, value in outputs.items() if value == "true"} == enabled
+    if case == "no-pr":
+        assert not calls_file.exists()
+    else:
+        calls = calls_file.read_text().splitlines()
+        assert calls[0] == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1"
+        assert all("/pulls/" not in call for call in calls)
+        if case.startswith("300-files"):
+            version_path = f"repos/{REPO}/contents/toolchain/versions.env"
+            assert calls[1:] == [f"{version_path}?ref={BASE}", f"{version_path}?ref={HEAD}"]
+        if case.startswith("older-base"):
+            assert calls[1:] == [f"repos/{REPO}/contents/tests/docs/run_examples.py?ref={BASE}"]
+
+
+def test_example_classification_matches_the_actual_simulator_matrix():
+    runner = runpy.run_path(str(ROOT / "tests/docs/run_examples.py"))
+    scripts = {path.relative_to(ROOT).as_posix() for path in (ROOT / "examples").rglob("*.py")}
+    covered = {path for path in scripts if runner["is_simulator_example"](path)}
+    assert covered == {args[0] for args in runner["invocations"]("a2a3sim")}
+
+
+@pytest.mark.parametrize(
+    "files,docs_only",
+    [
+        ([{"filename": "docs/guide.md", "status": "modified"}], "true"),
+        ([{"filename": "docs/guide.md", "status": "renamed", "previous_filename": "src/code.cpp"}], "false"),
+        ([], "false"),
+    ],
+)
+def test_pr_lint_on_an_older_base_preserves_docs_exemption(tmp_path, files, docs_only):
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    classify = next(s for s in jobs["changes"]["steps"] if s.get("id") == "classify")
+    outputs = tmp_path / "outputs"
+    env = dict(
+        os.environ,
+        EVENT_NAME="pull_request",
+        GITHUB_OUTPUT=str(outputs),
         PR_BASE_SHA=BASE,
         PR_HEAD_SHA=HEAD,
         REPO=REPO,
-        CI_TEST_CALLS=str(calls_file),
-        CI_TEST_COMPARISON=json.dumps(comparison),
-        CI_TEST_CASE=case,
+        COMPARISON=json.dumps({"files": files}),
     )
-    # The stub rejects all mutable PR reads. Only the authorized immutable
-    # comparison and the two pinned version-file requests can succeed.
-    stub = r"""
-    gh() {
-      local endpoint="${!#}"
-      printf '%s\n' "$endpoint" >> "$CI_TEST_CALLS"
-      case "$endpoint" in
-        "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1")
-          [ "$CI_TEST_CASE" != unavailable ] || return 1
-          printf '%s\n' "$CI_TEST_COMPARISON" ;;
-        "repos/$REPO/contents/toolchain/versions.env?ref=$PR_BASE_SHA")
-          printf 'PTOAS_VERSION=1\n' ;;
-        "repos/$REPO/contents/toolchain/versions.env?ref=$PR_HEAD_SHA")
-          case "$CI_TEST_CASE" in
-            missing-version|300-files-missing-version) return 1 ;;
-            same-version|300-files) printf '# changed comment\nPTOAS_VERSION=1\n' ;;
-            *) printf 'PTOAS_VERSION=2\n' ;;
-          esac ;;
-        *) return 99 ;;
-      esac
+    stub = """gh() {
+      [[ "$*" == "api repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1" ]] || return 1
+      echo "$COMPARISON"
     }
     """
-    result = subprocess.run(
-        ["bash", "-c", stub + classify["run"]], env=env, capture_output=True, text=True, check=False
+    subprocess.run(
+        ["bash", "-ec", stub + classify["run"]],
+        env=env,
+        cwd=tmp_path,
+        check=True,
     )
-    assert result.returncode == 0, result.stderr
-    outputs = dict(line.split("=", 1) for line in output_file.read_text().splitlines())
-    assert tuple(outputs[k] for k in ("docs_only", "docs_changed", "ptoas_version_changed")) == expected
-    calls = calls_file.read_text().splitlines()
-    assert calls[0] == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1"
-    assert all("/pulls/" not in call for call in calls)
-    if case.startswith("300-files"):
-        version_path = f"repos/{REPO}/contents/toolchain/versions.env"
-        assert calls[1:] == [f"{version_path}?ref={BASE}", f"{version_path}?ref={HEAD}"]
+    assert outputs.read_text() == f"docs_only={docs_only}\n"
+    assert "needs.changes.outputs.docs_only != 'true'" in jobs["clang-tidy"]["if"]
+
+
+def test_scoped_unit_and_example_jobs_execute_the_selected_steps():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
+    unit = {step["name"]: step for step in jobs["unit-tests"]["steps"]}
+    assert unit["Install project and dependencies"]["if"] == "needs.changes.outputs.run_core == 'true'"
+    assert unit["Test unit tests"]["if"] == "needs.changes.outputs.run_core == 'true'"
+    weights = unit["Test Qwen tensor-parallel weights"]
+    assert weights["if"] == "needs.changes.outputs.run_core == 'false'"
+    assert "tests/ut/codegen/distributed/test_qwen3_tp_weights.py" in weights["run"]
+    examples = {step["name"]: step for step in jobs["examples-tests"]["steps"]}
+    assert "if" not in examples["Run every example on the simulator"]
+    manual = examples["Run the user manual's runnable code blocks"]
+    assert manual["if"].strip() == (
+        "inputs.pr_number == '' || "
+        "(needs.changes.outputs.run_core == 'true' && needs.changes.outputs.docs_changed == 'false')"
+    )
 
 
 @pytest.fixture

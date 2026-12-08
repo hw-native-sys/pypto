@@ -151,11 +151,11 @@ def test_routes_only_to_current_review_workflows(router, run, pr, api, monkeypat
     assert requested == (["repos/owner/repo/actions/runs/123/rerun"] if reruns else [])
 
 
-def test_missing_rerun_token_starts_standalone_neon_review(router, pr, api, monkeypatch, capsys):
+def test_missing_rerun_token_starts_standalone_gemini_review(router, pr, api, monkeypatch, capsys):
     monkeypatch.delenv("AI_REVIEW_RERUN_TOKEN")
     monkeypatch.setattr(router.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected rerun"))
     assert not router.route_review("owner/repo", pr)
-    assert "starting a standalone Neon review" in capsys.readouterr().out
+    assert "starting a standalone Gemini review" in capsys.readouterr().out
 
 
 def test_rerun_api_failure_propagates(router, pr, api, monkeypatch):

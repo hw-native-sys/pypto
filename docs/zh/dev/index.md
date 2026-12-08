@@ -119,9 +119,16 @@ pending 请求。原生 rerun 已开始、状态仍显示上次失败时，也�
 head 未变时不会重新运行 lint；full 测试固定的主线合并版本，复用该 head 的 lint 结果。
 
 后续运行跳过两个 lint 任务，轻量门禁确认复用有效后再启动测试；版本校验和工具链
-准备仍会执行。Full 包括复用的 lint 结果、wheel 预热、单元、示例、代码生成、系统、分布式、pypto-lib
-以及 A5 板上测试及模拟器测试。纯文档 PR 也执行核心测试。`docs-examples` 仅在文档变更
-时适用。变更 `PTOAS_VERSION` 的 PR 必须同时通过 `serving-guard-a2a3` 和 `serving-guard-a5`。
+准备仍会执行。`/ci full` 根据 PR 固定的 base 和 head 选择测试。只改 `docs/`、Markdown 或
+`mkdocs.yml` 时复用 lint，涉及 `docs/` 时还会由 `docs-examples` 执行手册中的代码块。
+独立的 `Docs / build` 在 PR 更新时构建文档站。修改示例模拟器覆盖的脚本会运行
+`examples-tests`，修改 `examples/models/qwen3_tp/weights.py` 会运行对应的 CPU 权重测试。
+同时修改文档和已覆盖的示例时，两组适用的检查都会运行。
+
+其他代码变更（含上述检查未覆盖的示例、删除或重命名的示例脚本）会触发全量单测、示例、
+代码生成、系统、分布式、pypto-lib、A5 和 wheel 任务。文件列表读取失败、为空或达到截断上限时
+也会运行全量测试。针对示例缩小测试范围前，CI 会核对固定的 base 是否使用同一份示例运行脚本。
+变更 `PTOAS_VERSION` 的 PR 必须同时通过 `serving-guard-a2a3` 和 `serving-guard-a5`。
 两个任务调用 `hw-native-sys/pypto-serving@main` 的同一份 CI 工作流，分别选择 `unit-tests` 和
 `v41-a5-smoke`，并传入本次测试的 PyPTO 合并提交 SHA。PyPTO 通过 `runner-labels` 为 A2/A3 选择 `npu-xp`，
 为 A5 选择 `npu-a5`。Serving 维护模型测试和设备配置。在 PyPTO `main` 上手动启动 full 且不填写
@@ -137,7 +144,7 @@ skipped 检查。公共准备和 lint 任务以 `ci-full.yml` 为源，运行
 发布器同时接受拆分前 `ci.yml` 和拆分后 `ci-full.yml` 创建的 full 运行，并校验各自的
 工作流 ID。旧 run ID 仍可补写状态，原生 rerun 继续使用原工作流。跨工作流的新旧请求
 按原始创建时间比较，不使用互相独立的运行序号。自动 lint 运行不能发布 full 成功状态。
-main push 和不填写 PR 输入的手动运行使用 `CI Full`；Daily CI 和 Neon Review 的策略不变。
+main push 和不填写 PR 输入的手动运行使用 `CI Full`；Daily CI 和 Gemini Review 的策略不变。
 已生成的历史 skipped 检查不会被删除，新运行使用拆分后的清晰列表。`ci.yml` 的身份和 lint
 任务名称保持不变，使部署这个拆分的 PR 也能通过旧版 main 控制器复用 lint。
 
@@ -229,7 +236,7 @@ attempt 的状态仍会保留。较新 attempt 必须通过对应轮次的元数
 外部 `pr-rerun` 服务保持不变：仍可重跑符合条件的普通 PR CI，但不能发现和
 授权这些手动调度的 full 运行。
 
-`main` push、不含 PR 参数的手动 CI、Daily CI 和 Neon Review 保留原有策略。
+`main` push、不含 PR 参数的手动 CI、Daily CI 和 Gemini Review 保留原有策略。
 手动 PR 参数主要供评论处理器使用；四个参数均留空时，对 main 执行 CI。
 
 ### 管理员启用步骤
@@ -261,12 +268,12 @@ webhook 地址或服务升级。
 
 ## 自动 PR 审查
 
-`Neon Review` GitHub Actions 工作流仅审查目标分支为 `main` 的非草稿 PR，在其创建、重新打开、更新或标记为
+`Gemini Review` GitHub Actions 工作流仅审查目标分支为 `main` 的非草稿 PR，在其创建、重新打开、更新或标记为
 可审查（ready for review）时进行审查。工作流定义取自主分支的受信任版本，将 PR
 head 作为不可信输入检出，并由独立的 GitHub 托管任务（GitHub-hosted job）发布结果。
-这些 PR 事件创建三个检查。`prepare` 确认 PR 可审查后，`neon-review` 将源码、本轮审查的 diff
+这些 PR 事件创建三个检查。`prepare` 确认 PR 可审查后，`gemini-review` 将源码、本轮审查的 diff
 和 PR 讨论交给 Gemini Neon。`publish` 在被审查的提交上发布一份审查结果。
-所有结果均以 **Neon Review** 发布。Neon 完成审查且 PR 满足批准条件时，`github-actions[bot]` 可提交批准。
+所有结果均以 **Gemini Review** 发布。Gemini 完成审查且 PR 满足批准条件时，`github-actions[bot]` 可提交批准。
 
 审查发现的问题在位置通过 diff 校验后会发布为行级审查评论，可以独立回复和标记解决。
 位于 diff 之外、没有位置或位置无效的问题会保留在审查总结中。diff 之外的
@@ -277,7 +284,7 @@ head 作为不可信输入检出，并由独立的 GitHub 托管任务（GitHub-
 ### 讨论上下文与重新审查
 
 每轮审查都会获取当前 PR 描述、普通对话评论、review 正文以及全部行内讨论和回复，
-包括已解决（resolved）和过期（outdated）状态。Neon 首审覆盖整个 PR 的常规入口及受支持的常见边界。
+包括已解决（resolved）和过期（outdated）状态。Gemini 首审覆盖整个 PR 的常规入口及受支持的常见边界。
 复审在当前 head 核实此前的问题，并检查自上次完整覆盖以来新增提交直接引入的回归。
 head 未变时只复核旧问题。未解决的非行内问题引用之前的审查，简要说明现状。这些讨论内容作为证据，不能改变审查
 策略。Gemini 必须结合专家解释和当前代码重新评估有争议的问题，并解释仍然存在的
@@ -313,7 +320,7 @@ PR 作者或具有 write、maintain、admin 权限的协作者可以在没有新
 即使后续行省略了 `>` 标记，也不会触发命令。行内回复会作为上下文读取，但不会触发工作流；请在
 Conversation 中发送命令。
 
-评论触发的运行会先查找 `Neon Review` 或 `Neon Review Retarget` 创建的
+评论触发的运行会先查找 `Gemini Review` 或 `Gemini Review Retarget` 创建的
 `pull_request_target` 运行，并验证它对应当前 PR、head 提交及目标分支。已排队或正在执行的运行会被复用；
 配置了重跑凭据的仓库会对已完成的运行重跑**全部任务**。这样会更新
 PR 原有的 Actions 检查，并在同一次 attempt 中重新生成上下文和结果产物。
@@ -322,7 +329,7 @@ PR 运行。同一个 PR 的准备任务会串行执行，最多保留 100 个�
 队列已满时，新到达的任务会被取消。
 
 将仓库 secret `AI_REVIEW_RERUN_TOKEN` 设为仅限本仓库、具有 **Actions: write** 权限的细粒度 PAT。
-该凭据只用于可信的评论准备步骤，以便更新原有的 PR 检查。缺少凭据时，命令会启动独立的 Neon 审查，
+该凭据只用于可信的评论准备步骤，以便更新原有的 PR 检查。缺少凭据时，命令会启动独立的 Gemini 审查，
 保留原有检查。GitHub API 请求失败时会明确报错。只读查询使用具有 **Actions: read** 和 **Checks: read** 权限的
 `GITHUB_TOKEN`。
 
@@ -336,7 +343,7 @@ PR 运行。同一个 PR 的准备任务会串行执行，最多保留 100 个�
 若 GitHub 允许重跑的 30 天窗口内没有可验证的运行，则回退为独立审查，
 并明确提示它不会替换 PR 原有的 Actions 检查。重跑使用原运行的工作流版本。
 命令通过 `gemini-review-target-*` 和 `gemini-review-context-*` 产物识别仅使用 Gemini 的工作流。
-如果当前 PR 只有已停用工作流的运行记录，命令会启动一次独立的 Neon 审查。
+如果当前 PR 只有已停用工作流的运行记录，命令会启动一次独立的 Gemini 审查。
 
 Gemini 在专用 runner 上使用两个 Docker 卷，按目标仓库 ID 和 PR 编号保存对话和检查点。
 它通过 `agy --conversation` 恢复保存的 `conversation_id`。受信任的宿主机在更新检查点前
@@ -344,7 +351,7 @@ Gemini 在专用 runner 上使用两个 Docker 卷，按目标仓库 ID 和 PR �
 且 merge base 相同时，驱动才提供增量 diff。历史被改写、检查点缺失或属于旧模型、上一轮审查不完整时，
 都会重新审查整个 PR。每轮均可读取完整 Git 历史和当前讨论。
 
-关闭 PR 时，`Neon Review Cleanup` 删除 `pypto-gemini-sessions-<repository-id>-<pr-number>`
+关闭 PR 时，`Gemini Review Cleanup` 删除 `pypto-gemini-sessions-<repository-id>-<pr-number>`
 卷及其 `-index` 卷。草稿、已合并的 PR 以及已禁用审查的仓库也会执行清理。
 清理任务限时 30 分钟，在同一把锁下先回收 Gemini 容器和私有网络，再清理这个 PR 的会话卷。
 即使前一步失败，任务仍会尝试清理卷。任一步失败，任务都会报告失败。
@@ -369,8 +376,8 @@ Runner 故障可能阻止 `always()` 步骤执行，下一次在同一宿主机�
 仓库 Actions 变量 `NEON_REVIEW_ENABLED` 设为 `true` 时启用审查，设为 `false` 时禁用审查。
 关闭 PR 时均会清理会话。
 
-合并切换前先配置 Neon 审查和自动批准变量。新工作流进入 `main` 后，新的 PR 事件和 `/ai-review`
-都由 Neon 处理。如果历史运行仍可手动重跑，切换时应关闭旧工作流的启用和批准变量。
+合并切换前先配置 Gemini 审查和自动批准变量。新工作流进入 `main` 后，新的 PR 事件和 `/ai-review`
+都由 Gemini Neon 处理。如果历史运行仍可手动重跑，切换时应关闭旧工作流的启用和批准变量。
 独立的 GitHub App 处理 Codex 自动审查和 `@codex review`。请在
 [Codex 设置](https://chatgpt.com/codex/cloud/settings/code-review)中关闭该仓库的 Code Review。
 
@@ -442,7 +449,7 @@ Python 版本。
 Gemini 结果上传最多尝试三次，每次限时两分钟。失败后分别等待 10 秒和 30 秒，
 重试会替换同一次运行和尝试的残留产物。三次均失败时，Gemini 检查失败，发布器会撤销当前版本先前的自动批准。
 
-`Neon Review Auth Maintenance` 每周运行，也可通过 **Run workflow** 手动触发。
+`Gemini Review Auth Maintenance` 每周运行，也可通过 **Run workflow** 手动触发。
 Gemini 的 `auth-maintenance` 在无 PR 挂载的可信环境中执行固定提示词，需要刷新时在 OAuth 锁下
 保存 Google 凭据。常规审查容器只接收临时凭据副本。
 
@@ -455,7 +462,7 @@ Gemini 的 `auth-maintenance` 在无 PR 挂载的可信环境中执行固定提�
 
 可信 Gemini 驱动审查已授权快照对应的 head，通过 `agy --json-schema` 请求结构化 JSON。
 提示词、Schema 和发布脚本取自工作流提交（`github.workflow_sha`）。自动批准要求当前运行的本次尝试中
-Neon 已完成审查、结果符合 Schema、按策略过滤后没有可报告的问题，且 head SHA、base 分支名和审查时的 merge base 均未改变。
+Gemini 已完成审查、结果符合 Schema、按策略过滤后没有可报告的问题，且 head SHA、base 分支名和审查时的 merge base 均未改变。
 即使另一分支指向相同 SHA，修改目标分支也会使审查失效。
 
 无效、空白、超长、相互矛盾或不完整的输出均不会批准。
@@ -472,7 +479,7 @@ CI 检查和冲突。工作流不要求批准前 head 与 base 保持最新。
 重新审查时，即使模型失败或缺少结果文件，也会撤销本工作流之前的自动批准。
 人工批准保留。
 
-`Neon Review Retarget` 处理 PR 编辑事件。更换目标分支时，其 GitHub 托管任务只运行
+`Gemini Review Retarget` 处理 PR 编辑事件。更换目标分支时，其 GitHub 托管任务只运行
 受信任工作流版本的代码，即使审查已禁用、PR 为草稿或由机器人修改目标分支，
 也会撤销此工作流及其前身发布的有效自动批准。符合条件的新审查只有在撤销成功后才启动。
 仅修改标题或正文不会启动审查，也不会取消已有审查。撤销任务使用独立的并发组，

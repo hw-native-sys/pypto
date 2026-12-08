@@ -47,8 +47,6 @@ concurrency:
 jobs:
   # ci.yml handles automatic PR lint, including forks without repository variables.
   # /ci full dispatches trusted main with immutable PR head/base/merge inputs.
-  # Dispatched PR full runs deliberately disable the docs-only exemption for
-  # core tests. docs-examples and the serving guards retain their applicability gates.
   changes:
     runs-on: ubuntu-latest
     permissions:
@@ -63,6 +61,10 @@ jobs:
       checkout_sha: ${{ steps.target.outputs.checkout_sha }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
+      run_core: ${{ steps.classify.outputs.run_core }}
+      run_examples: ${{ steps.classify.outputs.run_examples }}
+      qwen_weights_changed: ${{ steps.classify.outputs.qwen_weights_changed }}
+      run_unit_tests: ${{ steps.classify.outputs.run_unit_tests }}
       ptoas_version_changed: ${{ steps.classify.outputs.ptoas_version_changed }}
     steps:
       - name: Checkout CI controller
@@ -72,7 +74,9 @@ jobs:
           # already exist on main; repository variables may be absent on forks.
           # PR workflow edits themselves still require runner-policy controls.
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.workflow_sha }}
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            tests/docs
           persist-credentials: false
       - name: Validate and pin the test revision
         id: target
@@ -87,173 +91,31 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.inputs.head_sha || github.event.pull_request.head.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           REPO: ${{ github.repository }}
+          PYTHONPATH: tests/docs
         run: |
-          set -euo pipefail
-
-          # Only a pull request has a well-defined "files this change touches"
-          # list; everything else runs the full pipeline.
-          if [ -z "$PR_NUMBER" ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "docs_changed=true" >> "$GITHUB_OUTPUT"
-            # `ptoas_version_changed` gates the serving guard, which is opt-in
-            # on cost rather than conservative on correctness: the pin only
-            # ever moves through a pull request, so a push to main re-running
-            # it would buy no signal. workflow_dispatch stays true so the guard
-            # can be forced by hand.
-            if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
-              echo "ptoas_version_changed=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "ptoas_version_changed=false" >> "$GITHUB_OUTPUT"
-            fi
-            echo "event '$EVENT_NAME' is not a pull request -> full pipeline"
-            exit 0
+          if [[ "$EVENT_NAME" != 'pull_request' || -f .github/scripts/ci_paths.py ]]; then
+            exec python .github/scripts/ci_paths.py
           fi
 
-          # Every failure below writes docs_only=false and exits 0 rather than
-          # letting the step die. A *failed* `changes` job would skip every job
-          # that needs it (the promised conservative path is the FULL pipeline,
-          # not a skip), and for the matrix `unit-tests` a skip is worse still --
-          # see the note on that job.
-          fail_open() {
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "docs_changed=true" >> "$GITHUB_OUTPUT"
-            # Also open for the serving guard: an unreadable file list cannot
-            # prove the pin did not move, and a toolchain bump reaching serving
-            # unguarded is worth more than the cards a spurious run costs.
-            echo "ptoas_version_changed=true" >> "$GITHUB_OUTPUT"
-            echo "$1 -> full pipeline"
-            exit 0
-          }
-
-          # Classify the immutable revisions selected by prepare. The mutable
-          # pulls/{number}/files endpoint can describe another head after a push.
-          if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
-            [[ ! "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            fail_open 'missing or invalid pinned comparison revisions'
-          fi
-          if ! comparison="$(gh api "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1")"; then
-            fail_open 'pinned comparison request failed'
-          fi
-          if ! expected="$(jq -er '.files | if type == "array" then length else error("missing files") end' \
-                               <<< "$comparison")"; then
-            fail_open 'pinned comparison did not return a file list'
-          fi
-
-          if [ "$expected" -eq 0 ]; then
-            fail_open 'pinned comparison file list is empty'
-          fi
-
-          ptoas_version_changed=false
-          # Compare returns files only on page one, capped at 300 even when the
-          # commits are paginated. An incomplete list cannot determine which
-          # build or docs checks to skip, so keep both enabled and compare the
-          # PTOAS pin directly at the two revisions.
-          if [ "$expected" -ge 300 ]; then
-            echo "compare file list is capped at 300, skipping path allowlist and checking toolchain/versions.env directly"
-            docs_only=false
-            docs_changed=true
-            versions_env_changed=true
-          else
-            # Keep BOTH names: renaming src/foo.cpp to docs/foo.md still removes
-            # a build-relevant path. TSV escaping keeps unusual filenames on one
-            # row without interpreting repository-controlled text as shell code.
-            if ! files="$(jq -er '.files[] | [.filename, (.previous_filename // "")] | @tsv' \
-                              <<< "$comparison")"; then
-              fail_open 'pinned comparison files could not be decoded'
-            fi
-
-            # Allowlist. Every entry must be incapable of affecting a build or a
-            # test result:
-            #   docs/**    the documentation tree, including docs/requirements.txt
-            #              (only the docs.yml toolchain reads it)
-            #   **/*.md    prose anywhere -- README, .claude/ rules, docs pages.
-            #
-            # `docs_only` means "no build, no device tests". It does NOT mean the
-            # change is inert: the user manual carries runnable code blocks that
-            # `tests/docs/run_doc_examples.py` extracts and executes, so a doc edit
-            # can break a real check. `docs_changed` below gates the `docs-examples`
-            # job, which runs those blocks on the paths this fast path skips.
-            # The markdown lint scripts (check_docs_nav / check_docs_en_zh_parity)
-            # run in `pre-commit`, which stays ungated.
-            #   mkdocs.yml site config, consumed only by docs.yml
-            # `case` globs are not path-aware, so `*.md` matches at any depth.
-            # One full pass, no early exit: `docs_only` and `docs_changed` are
-            # independent questions, and short-circuiting on the first
-            # non-documentation path would answer the second by file order alone.
-            # `ptoas_version_changed` is a third, independent question: did this
-            # PR change the pinned PTOAS_VERSION value? The version-file path is
-            # only a cheap first filter: below, the assignment is compared at the
-            # PR base and head so comments and wheel-sha updates do not consume
-            # cards for the serving guards.
+          # PR lint can still use a trusted base predating ci_paths.py. Its only
+          # scheduling input is docs_only. Preserve the original clang-tidy exemption.
+          set -o pipefail
+          docs_only=false
+          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             gh api "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1" | jq -e '
+               def doc: type == "string" and (startswith("docs/") or endswith(".md") or . == "mkdocs.yml");
+               .files | type == "array" and length > 0 and length < 300 and
+               all(.[]; (.filename | doc) and
+                   (if .status == "renamed" or .previous_filename != null then .previous_filename | doc else true end))
+             ' > /dev/null; then
             docs_only=true
-            docs_changed=false
-            versions_env_changed=false
-            while IFS="$(printf '\t')" read -r new_path old_path; do
-              for f in "$new_path" "$old_path"; do
-                [ -n "$f" ] || continue
-                case "$f" in
-                  docs/*) docs_changed=true ;;
-                esac
-                case "$f" in
-                  toolchain/versions.env)
-                    versions_env_changed=true
-                    ;;
-                esac
-                case "$f" in
-                  docs/*|*.md|mkdocs.yml) ;;
-                  *)
-                    if [ "$docs_only" = 'true' ]; then
-                      echo "non-documentation change: $f -> full pipeline"
-                    fi
-                    docs_only=false
-                    ;;
-                esac
-              done
-            done <<< "$files"
-          fi
-
-          if [ "$versions_env_changed" = 'true' ]; then
-            read_ptoas_version() {
-              gh api -H 'Accept: application/vnd.github.raw+json' \
-                "repos/$REPO/contents/toolchain/versions.env?ref=$1" |
-                sed -nE 's/^PTOAS_VERSION=([^[:space:]]+)$/\1/p'
-            }
-
-            is_single_version() {
-              [ -n "$1" ] && [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ]
-            }
-
-            if ! base_ptoas_version="$(read_ptoas_version "$PR_BASE_SHA")" ||
-              ! head_ptoas_version="$(read_ptoas_version "$PR_HEAD_SHA")" ||
-              ! is_single_version "$base_ptoas_version" ||
-              ! is_single_version "$head_ptoas_version"; then
-              fail_open 'PTOAS_VERSION could not be read exactly once at both PR revisions'
-            fi
-
-            if [ "$base_ptoas_version" != "$head_ptoas_version" ]; then
-              ptoas_version_changed=true
-              echo "PTOAS_VERSION changed: $base_ptoas_version -> $head_ptoas_version; serving guard enabled"
-            else
-              echo "PTOAS_VERSION unchanged ($head_ptoas_version); serving guard disabled"
-            fi
-          fi
-
-          # Explicit full means core tests actually execute, even for docs-only
-          # PRs. Keep docs_changed/ptoas_version_changed independently computed.
-          if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
-            docs_only=false
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
-          echo "docs_changed=$docs_changed" >> "$GITHUB_OUTPUT"
-          echo "ptoas_version_changed=$ptoas_version_changed" >> "$GITHUB_OUTPUT"
-          if [ "$docs_only" = 'true' ]; then
-            echo "all $expected changed paths are documentation:"
-            printf '%s\n' "$files" | cut -f1 | sed 's/^/  /'
-          fi
 
   toolchain:
     needs: changes
@@ -508,7 +370,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     permissions:
       contents: read
     strategy:
@@ -595,7 +457,7 @@ jobs:
       needs.changes.result == 'success' &&
       needs.lint-gate.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # `packages: read` is not decoration. Declaring a `permissions:` block at
     # all narrows GITHUB_TOKEN to exactly what it lists, and pulling the job
     # container is an authenticated ghcr.io read — so `contents: read` alone
@@ -737,49 +599,18 @@ jobs:
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
       PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/build-constraints.txt
-    # Lint gate (see the lint-gate job) — don't spend a runner on a tree that
-    # doesn't lint.
-    #
-    # Docs-only gate (see the `changes` job) — THE ONE JOB THAT IS NOT SKIPPED
-    # WHOLESALE. `jobs.<job_id>.if` is evaluated *before* `strategy.matrix` is
-    # expanded, so a skipped matrix job produces a single check run named
-    # `unit-tests` instead of the `unit-tests (<os>, 3.10)` context the ruleset
-    # requires. Verified on run 30525415124, where the lint gate failed and
-    # `commits/<sha>/check-runs` reports exactly one `unit-tests` / `skipped` —
-    # no per-matrix contexts. Skipping this job on a docs-only PR would leave
-    # the required context uncreated, i.e. permanently "expected", and the PR
-    # unmergeable — the opposite of the intent.
-    #
-    # So the matrix always expands and the two expensive steps carry the
-    # condition instead: on a docs-only PR the leg checks out, reports its
-    # required context green, and finishes in seconds without building the C++
-    # extension or running pytest. The runner is GitHub-hosted, so this costs
-    # none of the scarce in-house capacity the gate exists to protect.
-    #
-    # lint-gate handles docs-only and reused-lint skips explicitly. Require its
-    # success even when the advisory wheel build fails or is skipped.
-    #
-    # `prebuild-wheels-github` is in `needs` for ordering only, and the `if`
-    # says nothing about its result on purpose. A failed prebuild must not skip
-    # this job: a skipped required context counts as satisfied by the ruleset,
-    # so gating on it would let a tree merge with its unit tests never run. The
-    # install step falls back to building in place instead, which is what this
-    # job did before the prebuild existed.
+    # A full unit run can build locally if the advisory wheel prebuild fails.
+    # A Qwen weights-only run needs CPU PyTorch and the standalone weight tests.
     needs: [changes, lint-gate, prebuild-wheels-github]
     if: >-
       !cancelled() &&
       needs.changes.result == 'success' &&
       needs.lint-gate.result == 'success' &&
-      needs.changes.outputs.full == 'true'
+      needs.changes.outputs.full == 'true' &&
+      needs.changes.outputs.run_unit_tests == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Single-leg matrix, deliberately kept as a matrix: the required status
-      # check is named `unit-tests (ubuntu-latest, 3.10)`, and collapsing this
-      # into a plain job would rename the context to `unit-tests` and leave the
-      # required one permanently "expected". Linux is the only supported CI
-      # platform — the target (Ascend NPU) has no macOS support, so a macOS leg
-      # validated nothing the Linux leg does not.
       matrix:
         os: [ubuntu-latest]
         python-version: ["3.10"]
@@ -790,7 +621,7 @@ jobs:
       with:
         ref: ${{ needs.changes.outputs.checkout_sha }}
         persist-credentials: false
-        submodules: true
+        submodules: ${{ needs.changes.outputs.run_core == 'true' }}
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
       with:
@@ -808,7 +639,7 @@ jobs:
     # build of the same tree. Restore-only: this job publishes nothing.
     - name: Download the prebuilt wheels
       if: >-
-        needs.changes.outputs.docs_only != 'true'
+        needs.changes.outputs.run_core == 'true'
         && needs.prebuild-wheels-github.outputs.artifact_name != ''
       continue-on-error: true
       uses: actions/download-artifact@v4
@@ -816,14 +647,18 @@ jobs:
         path: wheelhouse
         name: ${{ needs.prebuild-wheels-github.outputs.artifact_name }}
 
-    # The two steps the docs-only gate actually elides — installing the
-    # extension and running the suite. The job itself still runs, so both
-    # required matrix contexts are created and reported green.
-    - name: Install project and dependencies
-      if: needs.changes.outputs.docs_only != 'true'
+    - name: Install CPU PyTorch
       run: |
         python -m pip install --upgrade pip
         pip install torch --index-url https://download.pytorch.org/whl/cpu
+
+    - name: Install Qwen weight test dependencies
+      if: needs.changes.outputs.qwen_weights_changed == 'true'
+      run: python -m pip install numpy safetensors
+
+    - name: Install project and dependencies
+      if: needs.changes.outputs.run_core == 'true'
+      run: |
         whl="$(ls wheelhouse/pypto-*.whl 2>/dev/null | head -1)"
         if [ -n "$whl" ]; then
           echo "installing the prebuilt wheel: $whl"
@@ -839,21 +674,17 @@ jobs:
         python -c "import pypto; print('env OK:', pypto.__file__)"
 
     - name: Test unit tests
-      if: needs.changes.outputs.docs_only != 'true'
+      if: needs.changes.outputs.run_core == 'true'
       run: pytest tests/ut -n auto --maxprocesses 8 -v
 
-    - name: Skipped (documentation-only change)
-      if: needs.changes.outputs.docs_only == 'true'
-      run: echo "Every changed path is documentation — no build, no tests."
+    - name: Test Qwen tensor-parallel weights
+      if: needs.changes.outputs.run_core == 'false'
+      run: |
+        python -m pip install pytest
+        python -m pytest --confcutdir=tests/ut/codegen/distributed tests/ut/codegen/distributed/test_qwen3_tp_weights.py
 
   docs-examples:
-    # The user manual's runnable code blocks, on the path examples-tests cannot
-    # cover. That job is skipped for a documentation-only change -- which is
-    # exactly when the blocks themselves are being edited -- so without this the
-    # gate would never fire on the PRs that can break it.
-    #
-    # Gated on docs_changed rather than !docs_only: a code-only PR gets the same
-    # blocks run inside examples-tests, against the code it changed.
+    # Run the manual's executable blocks when a PR touches docs/.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -921,7 +752,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_examples == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1012,10 +843,12 @@ jobs:
           set -e
           python tests/docs/run_examples.py --jobs "$EXAMPLE_JOBS"
 
-      # The user manual's runnable blocks. Teaching code that is never executed
-      # rots silently -- a kernel can compile, run, write nothing, and still read
-      # correctly on the page -- so the manual itself is executed here.
+      # Core-only PRs exercise the manual against the changed code here.
+      # PRs touching docs/ already exercise it in docs-examples.
       - name: Run the user manual's runnable code blocks
+        if: >-
+          inputs.pr_number == '' ||
+          (needs.changes.outputs.run_core == 'true' && needs.changes.outputs.docs_changed == 'false')
         run: |
           source activate.sh
           set -e
@@ -1039,7 +872,6 @@ jobs:
     #
     # Lint gate (see the lint-gate job) — shares the self-hosted cpu pool with
     # clang-tidy, so it must not start until that pool's lint job is green.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     needs: [changes, lint-gate, toolchain]
     if: >-
       !cancelled() &&
@@ -1047,7 +879,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     runs-on: [self-hosted, linux, cpu]
     defaults:
       run:
@@ -1140,7 +972,6 @@ jobs:
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree
     # that doesn't lint. `toolchain` is ungated and runs alongside the gate.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -1148,7 +979,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1286,7 +1117,6 @@ jobs:
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree
     # that doesn't lint. `toolchain` is ungated and runs alongside the gate.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -1294,7 +1124,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1599,7 +1429,6 @@ jobs:
     #
     # Lint gate (see the lint-gate job) — never claim NPU slots for a tree that
     # doesn't lint. `toolchain` is ungated and runs alongside the gate.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -1607,7 +1436,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1766,7 +1595,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     permissions:
       contents: read
     runs-on: [self-hosted, linux, "${{ matrix.runner }}"]
@@ -1865,7 +1694,6 @@ jobs:
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree
     # that doesn't lint. `toolchain` is ungated and runs alongside the gate.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -1873,7 +1701,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # Checkout + clone pypto-lib + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -2034,7 +1862,6 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
       needs.changes.outputs.ptoas_version_changed == 'true'
     permissions:
       contents: read
@@ -2054,7 +1881,6 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true' &&
       needs.changes.outputs.ptoas_version_changed == 'true'
     permissions:
       contents: read
@@ -2146,7 +1972,7 @@ jobs:
     # other jobs' trees on a shared self-hosted host.
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree that
-    # doesn't lint. Docs-only gate (see the `changes` job) — prose cannot break a build.
+    # doesn't lint.
     needs: [changes, toolchain, lint-gate]
     if: >-
       !cancelled() &&
@@ -2154,7 +1980,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -2349,7 +2175,6 @@ jobs:
       packages: read
     # Lint gate (see the lint-gate job); `toolchain` is ungated and runs
     # alongside it.
-    # Docs-only gate (see the `changes` job) — prose cannot break a build.
     #
     # The gate is spelled out rather than left implicit because
     # `prebuild-wheels-github` joined `needs`: the default "skip when a
@@ -2364,7 +2189,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.docs_only != 'true'
+      needs.changes.outputs.run_core == 'true'
     runs-on: ubuntu-latest
     env:
       PTOAS_ROOT: ${{ github.workspace }}/ptoas-bin

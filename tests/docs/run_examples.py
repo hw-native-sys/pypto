@@ -106,12 +106,27 @@ _DISTRIBUTED_EXTRAS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def is_simulator_example(path: str) -> bool:
+    """Whether the example matrix executes this repository-relative script."""
+    parts = path.split("/")
+    if len(parts) != 3 or parts[0] != "examples":
+        return False
+    _, directory, name = parts
+    if not name.endswith(".py") or name == "__init__.py":
+        return False
+    if directory == "distributed":
+        return name not in _DISTRIBUTED_NON_SIMULATOR_SCRIPTS
+    if directory == "a5":
+        return name in _A5_COMPILE_ONLY_SCRIPTS
+    return directory in _TEACHING_DIRS
+
+
 def _ladder_scripts(directory: str) -> list[Path]:
     """Return the runnable examples of ``examples/<directory>``, in step order."""
     root = REPO_ROOT / "examples" / directory
     if not root.is_dir():
         raise FileNotFoundError(f"No such example ladder: {root}")
-    return sorted(p for p in root.glob("*.py") if p.name != "__init__.py")
+    return sorted(p for p in root.glob("*.py") if is_simulator_example(p.relative_to(REPO_ROOT).as_posix()))
 
 
 def invocations(platform: str) -> list[list[str]]:
@@ -130,8 +145,6 @@ def invocations(platform: str) -> list[list[str]]:
 
     # Discover new simulator steps automatically.
     for script in _ladder_scripts("distributed"):
-        if script.name in _DISTRIBUTED_NON_SIMULATOR_SCRIPTS:
-            continue
         out.append([script.relative_to(REPO_ROOT).as_posix(), *sim, *_DEFAULT_RANKS])
     for name, extra in _DISTRIBUTED_EXTRAS:
         script = REPO_ROOT / "examples" / "distributed" / name

@@ -1,4 +1,4 @@
-name: Neon Review
+name: Gemini Review
 
 # This file must already exist on the default branch of the base repository.
 # The trusted runner prepares the PR source for a read-only mount in the review container.
@@ -75,7 +75,7 @@ jobs:
           retention-days: 1
 
   gemini:
-    name: neon-review
+    name: gemini-review
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' }}
     runs-on: [self-hosted, Linux, ARM64, cpu-codex]

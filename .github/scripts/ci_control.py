@@ -36,12 +36,8 @@ FULL_TITLE = re.compile(
 )
 LINT_TITLE = re.compile(r"CI lint PR #([1-9][0-9]*) @([0-9a-f]{40}) base:([0-9a-f]{40})")
 UNFINISHED = ("queued", "in_progress", "requested", "waiting", "pending")
-REQUIRED = {
-    "changes",
-    "toolchain",
-    "lint-gate",
-    "unit-tests",
-    "examples-tests",
+REQUIRED = {"changes", "toolchain", "lint-gate"}
+CORE_TESTS = {
     "codegen-tests",
     "system-tests",
     "system-tests-direct",
@@ -54,6 +50,9 @@ REQUIRED = {
 OPTIONAL = {"prebuild-wheels", "prebuild-wheels-github", "pre-commit", "clang-tidy"}
 SERVING_RESULTS = {"serving-guard-a2a3": "a2a3-result", "serving-guard-a5": "a5-result"}
 CONDITIONAL = {
+    **dict.fromkeys(CORE_TESTS, "run_core"),
+    "unit-tests": "run_unit_tests",
+    "examples-tests": "run_examples",
     "docs-examples": "docs_changed",
     **dict.fromkeys(SERVING_RESULTS, "ptoas_version_changed"),
 }
@@ -366,6 +365,10 @@ def effective_jobs(repo: str, run: dict[str, Any]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
+def is_doc_path(path: str) -> bool:
+    return path.startswith("docs/") or path.endswith(".md") or path == "mkdocs.yml"
+
+
 def matching_lint_run(repo: str, pr: dict[str, Any], command: str = "/ci full") -> dict[str, Any]:
     """Reuse the latest automatic run for this PR head across event base snapshots."""
     # PR metadata and separate pull_request events can name different bases for
@@ -424,13 +427,7 @@ def matching_lint_run(repo: str, pr: dict[str, Any], command: str = "/ci full") 
                 for value in (file["filename"], file.get("previous_filename"))
                 if value
             ]
-            if (
-                files
-                and len(files) < 3000
-                and all(
-                    path.startswith("docs/") or path.endswith(".md") or path == "mkdocs.yml" for path in paths
-                )
-            ):
+            if files and len(files) < 3000 and all(is_doc_path(path) for path in paths):
                 continue
         if result != "success":
             raise ValueError(f"PR lint job {name} did not pass; fix or rerun lint before {command}")

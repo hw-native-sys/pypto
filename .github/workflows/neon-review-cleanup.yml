@@ -1,4 +1,4 @@
-name: Neon Review Cleanup
+name: Gemini Review Cleanup
 
 on:
   pull_request_target:
