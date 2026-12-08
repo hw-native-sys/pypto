@@ -209,7 +209,7 @@ def _reported_launcher_identity(launcher: Path, reason: ValueError) -> tuple[Any
     from pypto.backend._ptoas_locate import check_ptoas_version  # noqa: PLC0415
 
     try:
-        reported = check_ptoas_version(str(launcher)).strip()
+        reported = check_ptoas_version(str(launcher), refresh=True).strip()
     except RuntimeError as exc:
         raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}: {exc}") from reason
     if not reported:
