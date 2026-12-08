@@ -264,7 +264,8 @@ webhook 地址或服务升级。
 `Neon Review` GitHub Actions 工作流仅审查目标分支为 `main` 的非草稿 PR，在其创建、重新打开、更新或标记为
 可审查（ready for review）时进行审查。工作流定义取自主分支的受信任版本，将 PR
 head 作为不可信输入检出，并由独立的 GitHub 托管任务（GitHub-hosted job）发布结果。
-这些 PR 事件创建三个检查。`prepare` 确认 PR 可审查后，`neon-review` 将源码、本轮审查的 diff
+打开 PR 的 **Checks** 页签即可查看三个审查任务的进度。
+`prepare` 确认 PR 可审查后，`neon-review` 将源码、本轮审查的 diff
 和 PR 讨论交给 Gemini Neon。`publish` 在被审查的提交上发布一份审查结果。
 所有结果均以 **Neon Review** 发布。Neon 完成审查且 PR 满足批准条件时，`github-actions[bot]` 可提交批准。
 

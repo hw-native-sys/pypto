@@ -342,7 +342,8 @@ The `Neon Review` GitHub Actions workflow reviews only non-draft pull requests t
 they are opened, reopened, updated, or marked ready for review. It uses the
 trusted workflow from the default branch, checks out the pull request head as
 untrusted input, and posts the result from a separate GitHub-hosted job.
-These PR events create three checks. After `prepare` authorizes the PR, `neon-review` sends the
+Open the PR's **Checks** tab to follow the three review jobs.
+After `prepare` authorizes the PR, `neon-review` sends the
 source, the diff for this review round and PR discussion to Gemini Neon. The `publish` job posts
 one **Neon Review** on the examined commit. For an eligible PR, a complete passing review can
 produce an approval from `github-actions[bot]`.
