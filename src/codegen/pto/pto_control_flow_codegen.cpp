@@ -480,8 +480,18 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         if (returns_via_scf[i]) {
           auto value = branch_yields[i];
           if (auto tile_type = As<TileType>(op->return_vars_[i]->GetType())) {
-            value = EnsureTileView(value, GetSSATileBufType(value), tile_type,
-                                   tile_type->memref_ ? "if_matrix_view" : "if_borrow_view");
+            const auto source_type = GetSSATileBufType(value);
+            const auto result_type = GetSSATileBufType(GetVarName(op->return_vars_[i]));
+            std::optional<std::pair<std::string, std::string>> extents;
+            // A fresh dynamic treshape descriptor inherits the address only.
+            // Restore its valid rectangle before passing it out of this arm.
+            if (tile_type->memref_ && source_type != result_type &&
+                result_type.find("v_row=?") != std::string::npos) {
+              const auto fields = ComputeAllocTileFields(tile_type);
+              extents.emplace(fields.valid_row_ssa, fields.valid_col_ssa);
+            }
+            value = EnsureTileView(value, source_type, tile_type,
+                                   tile_type->memref_ ? "if_matrix_view" : "if_borrow_view", extents);
           }
           if (As<TileType>(op->return_vars_[i]->GetType())) {
             // Both branch values must describe the same dominating receive and

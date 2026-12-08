@@ -155,6 +155,42 @@ def test_nested_matrix_phi_yields_selected_handles(tmp_path: Path):
         _run_ptoas(str(source), str(tmp_path / "nested_right.cpp"), ["--pto-arch=a2", "--pto-level=level2"])
 
 
+def test_dynamic_matrix_phi_initializes_each_result_view(tmp_path: Path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 64], pl.FP16],
+            flag: pl.Scalar[pl.INT32],
+            rows: pl.Scalar[pl.INDEX],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ) -> pl.Tensor[[32, 32], pl.FP32]:
+            a = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            b = pl.load(x, [0, 32], [32, 32], target_memory=pl.Mem.Mat)
+            if flag == 0:
+                tmp = pl.move(a, target_memory=pl.Mem.Left)
+                first = pl.tile.slice(tmp, [32, 32], [0, 0], [rows, 32])
+                operand = pl.yield_(first)
+            else:
+                other = pl.move(b, target_memory=pl.Mem.Left)
+                second = pl.tile.slice(other, [32, 32], [0, 0], [rows, 32])
+                operand = pl.yield_(second)
+            right = pl.move(a, target_memory=pl.Mem.Right)
+            return pl.store(pl.matmul(operand, right), [0, 0], out)
+
+    mlir = _ptoas_pto(Program)
+    yields = re.findall(r"scf.yield (%\w+) : !pto.tile_buf<loc=left", mlir)
+    assert len(yields) == 2
+    for handle in yields:
+        assert re.search(rf"{handle} = pto.treshape ", mlir)
+        assert re.search(rf"pto.set_validshape {handle}, %arg\d+, %c32_index ", mlir)
+    if find_ptoas_binary() is not None:
+        source = tmp_path / "dynamic_left.pto"
+        source.write_text(mlir)
+        _run_ptoas(str(source), str(tmp_path / "dynamic_left.cpp"), ["--pto-arch=a2", "--pto-level=level2"])
+
+
 def _planner_pto(program, planner: passes.MemoryPlanner) -> str:
     reset_for_testing()
     set_backend_type(BackendType.Ascend910)
