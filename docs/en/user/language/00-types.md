@@ -337,10 +337,11 @@ E2M1 MXFP4, with `group_axis` matching PTOAS `grpAxis`. FP8 results can feed `ma
 through V2C, including the generated Vec-to-Mat-to-scale-memory path.
 
 `pl.MX_B_DN` describes a packed column-major FP8E8M0 GM window of shape
-`[K/32, N]` on A5. Use `pl.tensor.view(..., layout=pl.MX_B_DN)` to view
-the packed bytes and `pl.load` to load an NN Mat tile.
-`pl.tile.transpose_view` exposes the same L1 bytes as a ZZ tile for extraction
-into LeftScale.
+`[K/32, N]` on A5. Both dimensions must be static and positive. `K/32` must
+be even, and `N` must be a multiple of 16. Keep the backing tensor in ND and
+apply `pl.tensor.view(..., layout=pl.MX_B_DN)` at the load site. `pl.load`
+loads an NN Mat tile, and `pl.tile.transpose_view` exposes the same L1 bytes
+as a ZZ tile for extraction into LeftScale.
 
 With the default FP8 dtype, tensor quantization returns `[M,K]` data and
 `MX_A_ZZ[M,K/32]` scales on axis1, or `[K,N]` data and `MX_B_NN[K/32,N]`

@@ -826,6 +826,7 @@ class Program:
 
 
 class TestMxMatmulCodegen:
+    @pytest.mark.ptoas_compile
     def test_mx_b_dn_gm_windows_lower_to_nn_mat(self, tmp_path):
         @pl.program
         class Program:
