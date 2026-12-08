@@ -63,7 +63,7 @@ def softmax(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device-id", type=int, help="Allocated A5 device ID. Omit to compile only.")
+    parser.add_argument("--device-id", type=int, help="Allocated A5 device ID. Omit to generate PTO only.")
     parser.add_argument("--save-kernels-dir", help="Directory for generated kernel sources")
     args = parser.parse_args()
     config = RunConfig(
@@ -75,9 +75,8 @@ def main() -> None:
         dump_passes=bool(args.save_kernels_dir),
     )
     compiled = softmax.compile(config=config)
-    compiled.load()
     if args.device_id is None:
-        print("OK: compiled RegScope softmax for A5")
+        print("OK: generated RegScope softmax PTO for A5")
         return
 
     generator = torch.Generator().manual_seed(0)
