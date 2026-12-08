@@ -1129,23 +1129,51 @@ impl Store {
         // This check sits BEFORE the exact-extent return: matching extents were exactly
         // how the i8 case got through.
         if is_acc(&src.ty) {
-            const FIX_PIPE: [&str; 4] = ["i32", "f32", "f16", "bf16"];
-            match partition_dtype(&dst.ty) {
-                Some(d) if FIX_PIPE.contains(&d) => {}
-                Some(d) => {
-                    return Err(format!(
-                        "`pto.tstore` narrows an Acc tile into {d}: the fix pipe reaches only \
-                         {FIX_PIPE:?}, and a byte destination needs the scaled path's \
-                         quantization operand, which this renderer does not emit"
-                    ))
-                }
-                None => {
-                    return Err(format!(
-                        "`pto.tstore` cannot read the destination dtype of {}, and an Acc source \
-                         needs it to check the fix-pipe narrowing",
-                        dst.ssa
-                    ))
-                }
+            // THE RULE IS A PAIR RULE. The first version of this check tested the
+            // DESTINATION against {i32, f32, f16, bf16} and ignored the source entirely,
+            // which is only half of `CheckAccWriteback`: it needs
+            // `SupportsAscendAccToGmDtype(dst)` AND
+            // `CubeWritebackSupportsDataType(src, dst)`, and the second is
+            //
+            //     if (out == accumulator) return true;
+            //     return accumulator == FP32 && (out == FP16 || out == BF16);
+            //
+            // (`src/ir/op/type_inference.cpp`) -- in its own words, "an INT32
+            // accumulator has no unscaled target but INT32 itself". So the
+            // destination set is necessary and not sufficient: an f32 accumulator into
+            // an i32 view, and an i32 accumulator into any float view, are both
+            // requantizations needing the scaled path's operand, and the first version
+            // of this check accepted both. The test that pinned it accepted them too,
+            // which is why neither failed.
+            const ACC_TO_GM: [&str; 4] = ["i32", "f32", "f16", "bf16"];
+            let Some(sd) = src.ty.dtype() else {
+                return Err(format!(
+                    "`pto.tstore` cannot read the Acc source dtype of {} from {:?}, and the \
+                     writeback rule is stated over the source AND the destination",
+                    src.ssa, src.ty
+                ));
+            };
+            let Some(dd) = partition_dtype(&dst.ty) else {
+                return Err(format!(
+                    "`pto.tstore` cannot read the destination dtype of {}, and an Acc source \
+                     needs it to check the fix-pipe writeback",
+                    dst.ssa
+                ));
+            };
+            if !ACC_TO_GM.contains(&dd) {
+                return Err(format!(
+                    "`pto.tstore` narrows an Acc tile into {dd}: the fix pipe reaches only \
+                     {ACC_TO_GM:?}, and a byte destination needs the scaled path's quantization \
+                     operand, which this renderer does not emit"
+                ));
+            }
+            let unscaled = dd == sd || (sd == "f32" && (dd == "f16" || dd == "bf16"));
+            if !unscaled {
+                return Err(format!(
+                    "`pto.tstore` writes an Acc {sd} tile into a {dd} view: the unscaled fix-pipe \
+                     writeback converts only {sd} -> {sd} and f32 -> f16/bf16, so this one needs \
+                     a scale operand that this renderer does not emit"
+                ));
             }
         }
 
@@ -1332,10 +1360,13 @@ mod tdiv_tests {
 mod store_destination_tests {
     use super::*;
 
-    fn acc(rows: u32, cols: u32) -> Ty {
+    fn acc_of(dtype: &str, rows: u32, cols: u32) -> Ty {
         Ty::Raw(format!(
-            "!pto.tile_buf<loc=acc, dtype=f32, rows={rows}, cols={cols}, v_row={rows}, v_col={cols}>"
+            "!pto.tile_buf<loc=acc, dtype={dtype}, rows={rows}, cols={cols}, v_row={rows}, v_col={cols}>"
         ))
+    }
+    fn acc(rows: u32, cols: u32) -> Ty {
+        acc_of("f32", rows, cols)
     }
     fn view(rows: u32, cols: u32, dtype: &str) -> Ty {
         Ty::Raw(format!("!pto.partition_tensor_view<{rows}x{cols}x{dtype}>"))
@@ -1354,14 +1385,46 @@ mod store_destination_tests {
         assert!(err.contains("fix pipe reaches only"), "{err}");
     }
 
+    /// CORRECTED. This test first asserted that an f32 Acc tile stores through all
+    /// four of `SupportsAscendAccToGmDtype`'s dtypes, including i32. That is wrong, and
+    /// it passed only because the implementation was wrong in the same way:
+    /// `CubeWritebackSupportsDataType` admits the unscaled pair only when the dtypes are
+    /// equal, or the accumulator is f32 and the target is f16/bf16. An f32 accumulator
+    /// into an i32 view is a quantization and needs the scale operand.
     #[test]
-    fn an_acc_tile_stores_through_the_dtypes_the_fix_pipe_reaches() {
-        for d in ["i32", "f32", "f16", "bf16"] {
+    fn an_f32_acc_tile_stores_unscaled_only_into_f32_f16_and_bf16() {
+        for d in ["f32", "f16", "bf16"] {
             Store::new(
-                Value::new("%src", acc(16, 16)),
+                Value::new("%src", acc_of("f32", 16, 16)),
                 Value::new("%dst", view(16, 16, d)),
             )
-            .unwrap_or_else(|e| panic!("the fix pipe reaches {d}: {e}"));
+            .unwrap_or_else(|e| panic!("f32 -> {d} is the unscaled narrowing: {e}"));
+        }
+        let err = Store::new(
+            Value::new("%src", acc_of("f32", 16, 16)),
+            Value::new("%dst", view(16, 16, "i32")),
+        )
+        .expect_err("f32 -> i32 is a quantization, not the unscaled narrowing");
+        assert!(
+            err.contains("needs \na scale operand") || err.contains("scale operand"),
+            "{err}"
+        );
+    }
+
+    /// "An INT32 accumulator has no unscaled target but INT32 itself."
+    #[test]
+    fn an_i32_acc_tile_stores_unscaled_only_into_i32() {
+        Store::new(
+            Value::new("%src", acc_of("i32", 16, 16)),
+            Value::new("%dst", view(16, 16, "i32")),
+        )
+        .expect("i32 -> i32 needs no scale");
+        for d in ["f32", "f16", "bf16"] {
+            Store::new(
+                Value::new("%src", acc_of("i32", 16, 16)),
+                Value::new("%dst", view(16, 16, d)),
+            )
+            .unwrap_err();
         }
     }
 
