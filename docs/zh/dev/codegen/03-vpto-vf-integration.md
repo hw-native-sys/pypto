@@ -188,9 +188,9 @@ LLVM 计数器、不插入内存屏障，也不增加链接后指令校验。后
 再运行以下命令：
 
 ```bash
-python examples/runtime/vf_emitc_vpto.py \
+python examples/a5/07_vf_emitc_vpto.py \
   --device "$DEVICE_ID" --timeout 600 --output build/vf-add-example
-python examples/runtime/vf_adapter_ub_overlap.py \
+python examples/a5/08_vf_adapter_ub_overlap.py \
   --device "$DEVICE_ID" --timeout 900 --output build/vf-overlap-example
 ```
 

@@ -22,8 +22,8 @@ docstrings, and every name in the catalog links straight into it. So the catalog
 arguments".
 
 For "how do I use this operator to do something useful", the answer is a worked example,
-not a table — see [Tutorials](../tutorials/index.md), or `examples/beginner/` and
-`examples/intermediate/` in the repository.
+not a table — see [Tutorials](../tutorials/index.md), or `examples/basics/` and
+`examples/kernels/` in the repository.
 
 ## See Also
 

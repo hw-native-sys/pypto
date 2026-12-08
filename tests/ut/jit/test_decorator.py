@@ -2446,7 +2446,7 @@ class TestSliceAndDepReturnMetadata:
         """A pl.slice with a runtime-scalar width is advertised to the consuming
         kernel using the parent tensor's static dim, matching how hand-written
         @pl.program code annotates kernels that consume narrowed views (see
-        examples/models/04_paged_attention.py)."""
+        examples/models/paged_attention/01_basic.py)."""
         torch = pytest.importorskip("torch")
 
         @jit.incore

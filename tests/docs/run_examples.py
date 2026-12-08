@@ -7,17 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Run the example ladders on the simulator, several at a time.
-
-Every example must compile AND run with a passing golden, so the teaching
-material cannot silently rot. Two ladders are covered:
+"""Run teaching examples, distributed simulator tutorials, and A5 compile checks.
 
 - ``examples/distributed`` — run at the default rank pair, plus every alternate
-  mode and rank count the walkthroughs document. A documented invocation that
-  nothing runs is teaching material nobody checks.
-- ``examples/{beginner,intermediate,advanced,utils}`` — the manual's
-  beginner/intermediate/advanced/utils citations. They default to ``a2a3sim``
-  and take no arguments.
+  mode and rank count the walkthroughs document.
+- ``examples/{basics,kernels,orchestration}`` — run with their default arguments.
+  Examples that dispatch use ``a2a3sim``.
+- ``examples/a5`` — compile the register and SIMT examples on the CPU by
+  invoking them without a device argument.
 
 Each invocation is an independent process: its compile output goes to a fresh
 ``mkdtemp`` under ``build_output``, its reusable binaries are guarded by
@@ -45,17 +42,27 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 _TIMEOUT_SECONDS = 1800
 _FAILURE_TAIL_LINES = 25
 
-#: Ladders whose every example runs bare — no platform, no ranks.
-_TEACHING_DIRS = ("beginner", "intermediate", "advanced", "utils")
+#: Topics whose examples run with default arguments.
+_TEACHING_DIRS = ("basics", "kernels", "orchestration")
 
 #: The default rank pair every distributed example is run at.
 _DEFAULT_RANKS = ("-d", "0,1")
 
 #: Files outside the simulator ladder: a TorchNPU SHMEM example and its helpers.
 _DISTRIBUTED_NON_SIMULATOR_SCRIPTS = {
-    "08_gloo_shmem_collectives.py",
+    "gloo_shmem_collectives.py",
     "gloo_shmem_utils.py",
 }
+
+#: A5 examples that default to compile-only on the CPU.
+_A5_COMPILE_ONLY_SCRIPTS = (
+    "01_register_add_mul.py",
+    "02_simt_compaction.py",
+    "03_simt_row_update.py",
+    "04_simt_strided_copy.py",
+    "05_simt_atomic_histogram.py",
+    "06_simt_scalar_conversion.py",
+)
 
 #: Distributed invocations beyond the default-mode P=2 pass above. Every mode
 #: and rank count the walkthroughs document has to be CI-validated too, or the
@@ -110,8 +117,8 @@ def invocations(platform: str) -> list[list[str]]:
     """Build every example invocation, as argv tails relative to the repo root.
 
     Args:
-        platform: Substituted for the distributed ladder's ``-p``. The teaching
-            ladders take no arguments at all, so it does not reach them.
+        platform: Substituted for the distributed ladder's ``-p``. The other
+            examples run with their default arguments.
 
     Returns:
         One argv per invocation, script path first. Ordered longest-ladder
@@ -134,6 +141,12 @@ def invocations(platform: str) -> list[list[str]]:
     for directory in _TEACHING_DIRS:
         for script in _ladder_scripts(directory):
             out.append([script.relative_to(REPO_ROOT).as_posix()])
+
+    for name in _A5_COMPILE_ONLY_SCRIPTS:
+        script = REPO_ROOT / "examples" / "a5" / name
+        if not script.is_file():
+            raise FileNotFoundError(f"Missing A5 compile-only example: {script}")
+        out.append([script.relative_to(REPO_ROOT).as_posix()])
 
     return out
 

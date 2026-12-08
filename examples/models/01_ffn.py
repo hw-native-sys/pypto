@@ -23,7 +23,7 @@ Concepts introduced:
   - Direct call to module-level kernels (no self. prefix)
 
 Run:  python examples/models/01_ffn.py
-Next: examples/models/02_vector_dag.py
+Next: examples/models/02_flash_attention.py
 """
 
 import pypto.language as pl

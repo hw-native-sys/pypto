@@ -27,9 +27,7 @@ from pypto.runtime import ExecutionMode, RunConfig
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend910, BackendType.Ascend950], indirect=True)
 def test_mixed_example_fits_safe_vec_budget(tmp_path, ascend_backend, planner, mode):
     """Compile the real example, including both splits and the staged control."""
-    example = runpy.run_path(
-        str(Path(__file__).resolve().parents[3] / "examples/advanced/03_mixed_kernel.py")
-    )
+    example = runpy.run_path(str(Path(__file__).resolve().parents[3] / "examples/kernels/09_mixed_kernel.py"))
     m, n, k = example["M"], example["N"], example["K"]
     args = (
         torch.empty(m, k, dtype=torch.float16),

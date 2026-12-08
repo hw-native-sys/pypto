@@ -142,7 +142,7 @@ def _build(output, dtypes, lengths, modes):
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
     output.mkdir(parents=True, exist_ok=False)
     manifest = {"runtime_commit": pin.installed, "ptoas": version, "cases": [], "compile_failures": []}
-    recorder = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+    recorder = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     for dtype in dtypes:
         _, storage = _storage(dtype)
         # Short-vector hardware qualification is opt-in through --lanes.

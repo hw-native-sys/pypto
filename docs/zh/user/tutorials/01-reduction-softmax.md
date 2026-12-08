@@ -7,7 +7,7 @@
 一个输出元素依赖于整行的场合，tile 词汇多出两种形状。
 
 > **前置**：[第一个算子](00-elementwise.md)。
-> **配套文件**：`examples/intermediate/02_softmax.py`。
+> **配套文件**：`examples/kernels/02_softmax.py`。
 
 ## 你要做的东西
 
@@ -91,7 +91,7 @@ assert torch.allclose(out, torch.softmax(a, dim=1), rtol=1e-5, atol=1e-5)
 跑它：
 
 ```bash
-python examples/intermediate/02_softmax.py
+python examples/kernels/02_softmax.py
 ```
 
 ## 第 4 步：不满的行会改变答案
@@ -115,7 +115,7 @@ tile = pl.load(a, [0, 0], [64, 64], valid_shape=[64, vlen])
 
 规则可以推广：**填你即将施加的那个运算的单位元。** `PadValue` 另有 `max`（用于 min 规约）与 `null`（不填充）。
 
-见 [动态有效形状](../language/03-memory.md) 与 `examples/intermediate/06_dyn_valid_shape.py` 里那个遍历末块不满的张量的循环。
+见 [动态有效形状](../language/03-memory.md) 与 `examples/kernels/06_dyn_valid_shape.py` 里那个遍历末块不满的张量的循环。
 
 ## 边界情况
 
@@ -131,7 +131,7 @@ tile = pl.load(a, [0, 0], [64, 64], valid_shape=[64, vlen])
 
 ## 同一个规约，往上一层
 
-`examples/intermediate/03_normalization.py` 用本页引入的行规约搭出 RMSNorm 与 LayerNorm ——
+`examples/kernels/03_normalization.py` 用本页引入的行规约搭出 RMSNorm 与 LayerNorm ——
 RMSNorm 要平方和，LayerNorm 要均值与方差，而两者都不需要 softmax 那个滑动最大值技巧。
 
 ## 下一步

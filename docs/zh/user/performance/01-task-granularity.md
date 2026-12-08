@@ -122,7 +122,7 @@ compiled(A, B, c, config=CFG)
 torch.testing.assert_close(c, A + B, rtol=1e-4, atol=1e-4)
 ```
 
-`examples/beginner/02_elementwise.py`（`chunked_add`）就是这个模式的完整版本。
+`examples/basics/02_elementwise.py`（`chunked_add`）就是这个模式的完整版本。
 
 **代价：** 这些块现在在一个核内被严格定序了。如果它们本来互相独立、而你又有空核，你就是拿并行度换了派发开销 —— 核在空转时这笔交易是亏的。不过它也让这个循环成为 [double buffer](04-incore.md) 的候选，而收益通常从那里回来。
 

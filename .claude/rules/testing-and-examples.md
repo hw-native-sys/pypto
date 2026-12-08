@@ -146,9 +146,8 @@ unrelated drive-by rewrite.
 ### Narrow Exceptions
 
 Outside `tests/ut/`, `@pl.program` stays correct only when the case *is* about that form —
-parser / printer round-trips consuming printed `@pl.program` text (e.g.
-`examples/utils/parse_from_text.py`). If you believe `@pl.jit` cannot express a new ST
-case, **tell the user before falling back to `@pl.program`** — that gap is itself the finding.
+parser / printer round-trips consuming printed `@pl.program` text. If `@pl.jit`
+cannot express a new ST case, **tell the user before falling back to `@pl.program`**.
 
 Direct external-kernel ABI/runtime integration tests under
 `tests/st/runtime/external_kernel/` may use the provider's native DSL and handwritten
@@ -161,15 +160,16 @@ ordinary PyPTO kernels, examples, or tests of automatic JIT discovery.
 
 ### Examples Directory
 
-The `examples/` directory contains **user-facing examples only**, in a two-axis layout —
-difficulty tiers for the teaching kernels, category folders for everything else:
+The `examples/` directory contains **user-facing examples only**, organized by
+topic. Numbered files give the reading order within a topic.
 
-- `examples/beginner/` - Language basics, one concept per file (01_hello_world.py through 06_concat.py)
-- `examples/intermediate/` - Real-kernel patterns (01_fused_linear.py through 06_dyn_valid_shape.py)
-- `examples/advanced/` - Performance and low-level techniques (01_split_k.py, 02_auto_tile_matmul.py, 03_mixed_kernel.py)
-- `examples/models/` - Multi-kernel model examples, numbered by difficulty (01_ffn.py through 09_paged_attention_spmd.py)
+- `examples/basics/` - Language fundamentals and cross-function calls
+- `examples/kernels/` - Kernel patterns, tiling, and mixed cube/vector execution
+- `examples/orchestration/` - Task dependencies, graphs, and phase fences
 - `examples/runtime/` - Host/runtime patterns (dispatch, distributed callbacks, KV cache)
-- `examples/utils/` - Parsing, cross-function calls, error handling
+- `examples/distributed/` - Simulator tutorials and Gloo/SHMEM collectives
+- `examples/a5/` - A5 register, SIMT, VF, and external DSL examples
+- `examples/models/` - FFN, attention, LLaMA, and vLLM Ascend integrations
 
 ### When to Write Examples
 

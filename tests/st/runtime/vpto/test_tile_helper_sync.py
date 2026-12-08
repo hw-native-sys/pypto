@@ -36,7 +36,7 @@ pytestmark = pytest.mark.platforms("a5", reason="VPTO helpers require the A5 AIV
 
 LENGTHS = (0, 1, 63, 64, 65, 127, 128, 1023, 1024)
 # Workers run from evidence directories; examples is not an installed package.
-_record_compilation = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+_record_compilation = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
 
 
 def _environment() -> tuple[int, int, Path]:
@@ -57,11 +57,11 @@ def _environment() -> tuple[int, int, Path]:
 
 # Cold, warm, mutated and relocated runs each check three inputs at 9 add or 16 overlap lengths.
 @pytest.mark.parametrize(
-    "example_name,checks", [("vf_emitc_vpto.py", 108), ("vf_adapter_ub_overlap.py", 192)]
+    "example_name,checks", [("07_vf_emitc_vpto.py", 108), ("08_vf_adapter_ub_overlap.py", 192)]
 )
 def test_tile_adapter_persistent_onboard(example_name, checks):
     device, timeout, output = _environment()
-    example = ROOT / "examples/runtime" / example_name
+    example = ROOT / "examples/a5" / example_name
     runpy.run_path(str(FIXTURE / "test_validation.py"))["run"](
         output,
         "production-example",

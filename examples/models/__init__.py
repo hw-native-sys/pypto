@@ -7,17 +7,15 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""
-Model examples — multi-kernel programs with orchestration, ordered by complexity.
+"""Multi-kernel models and vLLM Ascend integrations.
 
-  01_ffn.py                         — FFN modules with shared matmul_kernel
-  02_vector_dag.py                  — multi-kernel task DAG
-  03_flash_attention.py             — flash attention with loop iter_args
-  04_paged_attention.py             — standard paged attention + runtime
-  05_paged_attention_batch.py       — batch variant
-  06_paged_attention_dynamic.py     — dynamic shapes
-  07_paged_attention_multi_config.py — multi-config variant
-  08_llama_mini.py                  — single-head LLaMA 7B
+01_ffn.py                — FFN modules with a shared matmul kernel
+02_flash_attention.py    — flash attention with loop-carried state
+03_llama_mini.py          — single-head LLaMA 7B
+paged_attention/         — five variants from basic to SPMD
+deepseek_v4_flash/       — DeepSeek V4 Flash vLLM Ascend integration
+qwen3_tp/                — tensor-parallel Qwen3 vLLM Ascend integration
+vllm_ascend_utils.py     — shared utilities for the vLLM Ascend workers
 """
 
 import importlib
@@ -25,13 +23,8 @@ import sys
 
 _ALIASES = {
     "ffn": "01_ffn",
-    "vector_dag": "02_vector_dag",
-    "flash_attention": "03_flash_attention",
-    "paged_attention": "04_paged_attention",
-    "paged_attention_batch": "05_paged_attention_batch",
-    "paged_attention_dynamic": "06_paged_attention_dynamic",
-    "paged_attention_multi_config": "07_paged_attention_multi_config",
-    "llama_mini": "08_llama_mini",
+    "flash_attention": "02_flash_attention",
+    "llama_mini": "03_llama_mini",
 }
 
 for _alias, _numbered in _ALIASES.items():

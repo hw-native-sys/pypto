@@ -15,7 +15,7 @@
 
 **这里不重复签名。** `pl.__all__` 中几乎每个算子都带 docstring，那份 docstring 就是参考 —— 手工维护的签名表在一个版本之内就会与它漂移。[API 参考](../../api/index.md)渲染的正是这些 docstring，目录里每个名字都直接链进去。所以目录回答"有些什么、叫什么名字"，API 参考回答"参数是什么"。
 
-至于「怎么用这个算子做出有用的东西」，答案是一个完整例子而不是一张表 —— 见 [教程](../tutorials/index.md)，或仓库里的 `examples/beginner/` 与 `examples/intermediate/`。
+至于「怎么用这个算子做出有用的东西」，答案是一个完整例子而不是一张表 —— 见 [教程](../tutorials/index.md)，或仓库里的 `examples/basics/` 与 `examples/kernels/`。
 
 ## 另请参阅
 

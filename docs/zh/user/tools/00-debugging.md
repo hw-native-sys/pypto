@@ -113,7 +113,7 @@ print(pypto.get_log_level())
 | 文本 → IR | `pl.parse_program(code)` |
 | 文件 → IR | `pl.loads_program(path)` |
 
-`examples/utils/parse_from_text.py` 是完整版本。这条往返也正是 `VerificationLevel.ROUNDTRIP` 在每个 pass 上所做的事 —— 它慢到必须选择性开启，原因就在这里。
+这条往返正是 `VerificationLevel.ROUNDTRIP` 在每个 pass 上所做的事 —— 它慢到必须选择性开启，原因就在这里。
 
 ## 边界情况
 

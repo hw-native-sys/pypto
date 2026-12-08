@@ -94,7 +94,7 @@ def _variants(output: Path):
     assert pin.matches and pin.installed == pin.pinned, pin
     directory = output / "original"
     compiled = _prepare(directory)
-    record = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+    record = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     native = runpy.run_path(str(FIXTURE / "simt_validation.py"))
     with record(output) as calls:
         compiled.load()

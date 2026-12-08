@@ -144,7 +144,7 @@ compiled(A, B, c, config=CFG)
 torch.testing.assert_close(c, A + B, rtol=1e-4, atol=1e-4)
 ```
 
-`examples/beginner/02_elementwise.py` (`chunked_add`) is the same pattern as a standalone
+`examples/basics/02_elementwise.py` (`chunked_add`) is the same pattern as a standalone
 example.
 
 **Cost:** the chunks are now strictly ordered within one core. If they were independent and

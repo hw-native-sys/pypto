@@ -146,7 +146,7 @@ JIT 循环归纳变量 (induction variable) 在循环体中遮蔽之前的标量
 ## 路由索引压缩验收
 
 `tests/st/runtime/vpto/test_simt_collectives_onboard.py` 的 `test_simt_compaction`
-验证公开示例 [`04_simt_compaction.py`](../../../../examples/advanced/04_simt_compaction.py)。
+验证公开示例 [`02_simt_compaction.py`](../../../../examples/a5/02_simt_compaction.py)。
 Ballot 和 shuffle scan 两种实现共用独立 CPU 参考，检查稳定索引、计数及排他排名。
 七种标志模式和九种有效长度 (0/1/17/31/32/33/47/63/64) 共计 126 项 A5 检查，
 覆盖空/满选择、bit 31、warp 独立性、负数标志及未写输出尾部。
@@ -177,7 +177,7 @@ task-submit --device auto --max-time 600 --run \
 
 ## 混合行更新验收
 
-[`06_simt_row_update.py`](../../../../examples/advanced/06_simt_row_update.py)
+[`03_simt_row_update.py`](../../../../examples/a5/03_simt_row_update.py)
 比较 Tile → SIMT → Tile 与 Tile 广播乘法 → 掩码 SIMD → Tile。
 两者均处理 `[8, 64]` FP32 数据和八个行系数，返回向量消费者处理后的更新 Tile，
 并保留旧 Tile 快照。系数行满足 32 字节对齐，不添加手工同步调用。
@@ -237,7 +237,7 @@ LLVM 文本设备编译在调用 CANN Bisheng 前移除其不支持的 LLVM 内�
 
 ## 带跨度 GM 窗口与启动边界验收
 
-公开的[带步长拷贝示例](../../../../examples/advanced/07_simt_strided_copy.py)
+公开的[带步长拷贝示例](../../../../examples/a5/04_simt_strided_copy.py)
 向 AIV helper 传入三个 `[8, 256]` 窗口：行跨度为 288 的 FP32 输入、跨度为 320 的
 FP32 输出，以及跨度为 352 的 INT32 线程标签。三个窗口的行、列原点均非零。
 `OptimizeOrchTensors` 将这些物理步长传播到 AIV 的只读及可写参数，SIMT 特化随后

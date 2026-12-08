@@ -473,7 +473,7 @@ def _build(output):
     pin = _environment()
     output.mkdir(parents=True, exist_ok=True)
     manifest = {"runtime_commit": pin.installed, "cases": []}
-    recorder = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+    recorder = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     for case in CASES:
         directory = output / case
         compiled = _program(case).compile(

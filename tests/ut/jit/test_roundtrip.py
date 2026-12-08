@@ -16,27 +16,15 @@ equivalent @pl.program written by hand.
 
 Coverage
 --------
-01_elementwise.py  -- TileAdd 128x128, TileMul 128x128,
-                       TileAdd 64x64, TileMul 64x64
-02_fused_ops.py    -- FusedAddScale, FusedAddRelu,
-                       FusedMatmulBias, FusedLinearRelu
-03_matmul.py       -- Matmul, MatmulAcc
-05_activation.py   -- SiLU, GELU, SwiGLU, GeGLU
-06_softmax.py      -- TileSoftmax
-07_normalization.py -- RMSNorm, LayerNorm
-08_assemble.py     -- TileAssembleAccMat, TileAssembleVec,
-                       TileAssembleRowByRow, TileAssembleDoubleLoop,
-                       TileAssembleLoopColBroadcast, TileAssembleDoubleLoopBroadcast
-
-Intentionally excluded (require features outside @pl.jit scope)
----------------------------------------------------------------
-04_concat.py       -- Orchestration has no Out param; output is created with
-                       pl.create_tensor inside the orchestrator. @pl.jit cannot
-                       infer the return type in this pattern.
-09_dyn_valid_shape.py -- Uses module-level @pl.function (not @pl.jit.incore)
-                       and pl.tensor.read for scalar config tensors.
-examples/models/   -- Use module-level @pl.function called directly (not via
-                       @pl.jit.incore), which @pl.jit dep discovery does not cover.
+examples/basics/02_elementwise.py — 128x128 and 64x64 tile add and multiply
+examples/basics/03_scalar_ops.py — fused add and scale
+examples/basics/04_activation.py — fused add and ReLU, SiLU, GELU, SwiGLU, GeGLU
+examples/basics/05_matmul.py — matmul
+examples/kernels/01_fused_linear.py — fused matmul and bias, fused linear and ReLU
+examples/kernels/02_softmax.py — tile softmax
+examples/kernels/03_normalization.py — RMSNorm and LayerNorm
+examples/kernels/04_matmul_acc.py — matmul with an accumulator
+examples/kernels/05_assemble.py — tile assembly, including loop and broadcast patterns
 """
 
 import pypto.language as pl
@@ -46,7 +34,7 @@ from pypto.jit.decorator import jit
 from pypto.pypto_core import ir
 
 # ---------------------------------------------------------------------------
-# 01_elementwise.py
+# examples/basics/02_elementwise.py
 # ---------------------------------------------------------------------------
 
 
@@ -257,7 +245,7 @@ class TestElementwise:
 
 
 # ---------------------------------------------------------------------------
-# 02_fused_ops.py
+# Scalar, activation, and fused linear patterns
 # ---------------------------------------------------------------------------
 
 
@@ -536,7 +524,7 @@ class TestFusedOps:
 
 
 # ---------------------------------------------------------------------------
-# 03_matmul.py
+# examples/basics/05_matmul.py and examples/kernels/04_matmul_acc.py
 # ---------------------------------------------------------------------------
 
 
@@ -663,7 +651,7 @@ class TestMatmul:
 
 
 # ---------------------------------------------------------------------------
-# 05_activation.py
+# examples/basics/04_activation.py
 # ---------------------------------------------------------------------------
 
 
@@ -904,7 +892,7 @@ class TestActivation:
 
 
 # ---------------------------------------------------------------------------
-# 06_softmax.py
+# examples/kernels/02_softmax.py
 # ---------------------------------------------------------------------------
 
 
@@ -969,7 +957,7 @@ class TestSoftmax:
 
 
 # ---------------------------------------------------------------------------
-# 07_normalization.py
+# examples/kernels/03_normalization.py
 # ---------------------------------------------------------------------------
 
 
@@ -1143,7 +1131,7 @@ class TestNormalization:
 
 
 # ---------------------------------------------------------------------------
-# 08_assemble.py
+# examples/kernels/05_assemble.py
 # ---------------------------------------------------------------------------
 
 

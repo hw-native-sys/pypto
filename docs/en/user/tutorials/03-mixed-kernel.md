@@ -7,7 +7,7 @@
 Cube and vector work inside one scope, with compiler-managed transfers.
 
 > **Prerequisites:** [Tiled matmul](02-matmul.md).
-> **Companion file:** `examples/advanced/03_mixed_kernel.py`.
+> **Companion file:** `examples/kernels/09_mixed_kernel.py`.
 
 ## What you are building
 
@@ -29,7 +29,7 @@ with pl.at(level=pl.Level.CORE_GROUP, name_hint="vector_only"):
 
 Two scopes, two dispatches. The vector units have nothing to do until the matmul scope has
 finished, and the cube unit has nothing to do afterwards. This is the form a mixed kernel
-replaces — and it is what `examples/intermediate/01_fused_linear.py`-style "fused" kernels
+replaces — and it is what `examples/kernels/01_fused_linear.py`-style "fused" kernels
 often still are underneath: fused in name, sequential in execution.
 
 ## Step 1: one scope, split
@@ -163,21 +163,6 @@ See [TPUSH/TPOP](../../reference/pto-isa/01-tpush_tpop.md) and
 | **No speedup from explicit splitting** | One side dominates, so halving cannot overlap anything | Check the work is genuinely cube-then-vector |
 | **The producer stalls after a while** | A popped slot was never `tfree`d | Match every pop with a `tfree` |
 | **Implicit AIV splitting is no longer supported** | Legacy function-level AUTO split | Use `pl.split_aiv`, explicit shard/gather, and per-lane shapes and offsets |
-
-## The same shape in a real model
-
-`examples/models/qwen3_jit/` is a `@pl.jit` decode path split one file per module, and its
-`kernels/projection.py` is this page's pattern at model scale — a matmul and the vector work
-that consumes it, inside one scope.
-
-| File | Module |
-| ---- | ------ |
-| `qwen3_decode.py` | The decode entry that composes the rest |
-| `config.py` | Shapes and dtypes the kernels are specialised on |
-| `kernels/projection.py` | Mixed cube + vector projection |
-| `kernels/attention.py` | Attention |
-| `kernels/mlp.py` | MLP |
-| `kernels/rmsnorm.py` | RMSNorm |
 
 ## Next
 

@@ -84,7 +84,7 @@ Run the checked-in lowering example rather than piping a function to `python -`:
 `@pl.jit` reads the decorated function's source, which is unavailable on stdin.
 
 ```bash
-python examples/intermediate/05_assemble.py
+python examples/kernels/05_assemble.py
 ```
 
 The final line is:
@@ -206,88 +206,97 @@ PYPTO_PROG_BUILD_DIR=/scratch/pypto-out python my_kernel.py
 
 ### A tour of the examples
 
-`examples/` is ordered by difficulty, and is the fastest way to see idiomatic PyPTO.
+The seven topics below give the recommended reading order. Numbered files show
+the order within each topic.
 
-**`examples/beginner/`** — one concept per file.
+**`examples/basics/`** — one language concept per example.
 
 | File | Shows |
 | ---- | ----- |
 | `01_hello_world.py` | The smallest complete program |
-| `02_elementwise.py` | Tile add / mul, and a loop over chunks |
+| `02_elementwise.py` | Tile add and multiply, and a loop over chunks |
 | `03_scalar_ops.py` | A scalar operand |
-| `04_activation.py` | `relu`, SiLU |
+| `04_activation.py` | ReLU, SiLU, GELU, SwiGLU, and GeGLU |
 | `05_matmul.py` | One 64x64 matmul on the cube |
-| `06_concat.py` | Two tiles into disjoint column ranges |
+| `06_concat.py` | Two tiles written into disjoint column ranges |
+| `07_cross_function_calls.py` | `@pl.jit.inline` helpers expanded at the call site |
 
-**`examples/intermediate/`** — real-kernel patterns.
+**`examples/kernels/`** — fusion, tiling, and reductions.
 
 | File | Shows |
 | ---- | ----- |
-| `01_fused_linear.py` | Cube matmul + vector bias-add + relu |
+| `01_fused_linear.py` | Cube matmul with vector bias-add and ReLU |
 | `02_softmax.py` | Row-wise softmax |
-| `03_normalization.py` | RMSNorm, LayerNorm |
+| `03_normalization.py` | RMSNorm and LayerNorm |
 | `04_matmul_acc.py` | K-dimension tiling with an accumulator |
 | `05_assemble.py` | Writing a tile into a target at an offset |
 | `06_dyn_valid_shape.py` | A runtime-narrowed valid extent |
-| `07_task_graph.py` | An inferred edge and a declared edge |
+| `07_split_k.py` | Splitting the reduction dimension |
+| `08_auto_tile_matmul.py` | Compiler-driven L0 tiling |
+| `09_mixed_kernel.py` | Cube and vector in one scope, with three split modes |
 
-**`examples/advanced/`** — performance techniques.
+**`examples/orchestration/`** — dependencies and graph execution.
 
 | File | Shows |
 | ---- | ----- |
-| `01_split_k.py` | Splitting the reduction dimension |
-| `02_auto_tile_matmul.py` | Compiler-driven L0 tiling |
-| `03_mixed_kernel.py` | Cube and vector in one scope, three split modes |
+| `01_task_graph.py` | An inferred edge and a declared edge |
+| `02_vector_dag.py` | Three InCore kernels wired into a DAG |
+| `03_moe_graph_predicate.py` | MoE routing with dispatch predicates in a recorded graph |
+| `04_phase_fence_dep_compression.py` | Whole-array TaskId fences between fan-out stages |
 
-**`examples/models/`** — multi-kernel models.
+**`examples/runtime/`** — host-side dispatch and worker management.
+
+| File | Shows |
+| ---- | ----- |
+| `explicit_dispatch.py` | Registering once and dispatching many times |
+| `multi_program_kv_cache.py` | A resident buffer shared across programs |
+| `distributed_callback.py` | A Python callback as a HOST `SubWorker` |
+
+**`examples/distributed/`** — 16 simulator tutorials from `01_hello_rank.py`
+through `16_putting_it_together.py`, covered in the [distributed walkthroughs](distributed/05-tutorials.md).
+The hardware example `gloo_shmem_collectives.py` uses Gloo and TorchNPU SHMEM
+windows, and `gloo_shmem_utils.py` provides shared helpers.
+
+**`examples/a5/`** — register, SIMT, and VF examples for Ascend A5.
+
+| File | Shows |
+| ---- | ----- |
+| `01_register_add_mul.py` | Register-scope addition and multiplication |
+| `02_simt_compaction.py` | Warp compaction with ballot or shuffle scan |
+| `03_simt_row_update.py` | SIMT row updates in a mixed Tile/SIMT kernel |
+| `04_simt_strided_copy.py` | Strided copies between GM views |
+| `05_simt_atomic_histogram.py` | Histogram counts and membership masks |
+| `06_simt_scalar_conversion.py` | Scalar conversions, rounding, and bitcasts |
+| `07_vf_emitc_vpto.py` | A persistent Tile/VF adapter using EmitC/VPTO |
+| `08_vf_adapter_ub_overlap.py` | Overlapping UB views in a Tile/VF adapter |
+| `cannbotdsl/` | PV context and QK scores with the optional CANNBoTDSL |
+
+The first six A5 scripts compile on the CPU when invoked without a device argument.
+
+**`examples/models/`** — multi-kernel models and vLLM Ascend integrations.
 
 | File | Shows |
 | ---- | ----- |
 | `01_ffn.py` | An FFN module |
-| `02_vector_dag.py` | Three InCore kernels wired into a DAG |
-| `03_flash_attention.py` | Loop-carried state, nested `if` / `pl.yield_` |
-| `04_paged_attention.py` | Paged attention, online softmax, 4-kernel pipeline |
-| `05_paged_attention_batch.py` | The batch loop moved inside the kernels |
-| `06_paged_attention_dynamic.py` | `pl.dynamic()` shapes |
-| `07_paged_attention_multi_config.py` | Unroll grouping + shapes from `pl.tensor.dim()` |
-| `08_llama_mini.py` | A complete small LLaMA-style model |
-| `09_paged_attention_spmd.py` | The batch dimension across SPMD blocks |
-| `qwen3_jit/` | A `@pl.jit` decode path split into per-module kernel files |
+| `02_flash_attention.py` | Loop-carried state and nested `if` / `pl.yield_` |
+| `03_llama_mini.py` | A complete small LLaMA-style model |
+| `paged_attention/01_basic.py` | Online softmax in a four-kernel pipeline |
+| `paged_attention/02_batch.py` | Batch loops inside the kernels |
+| `paged_attention/03_dynamic.py` | Dynamic shapes with `pl.dynamic()` |
+| `paged_attention/04_multi_config.py` | Unroll grouping and shapes from `pl.tensor.dim()` |
+| `paged_attention/05_spmd.py` | Batch parallelism across SPMD blocks |
+| `deepseek_v4_flash/` | DeepSeek V4 Flash on vLLM Ascend |
+| `qwen3_tp/` | Tensor-parallel Qwen3 on vLLM Ascend |
+| `vllm_ascend_utils.py` | Shared utilities for the vLLM Ascend workers |
 
-**`examples/utils/`** — the front end on its own.
-
-| File | Shows |
-| ---- | ----- |
-| `cross_function_calls.py` | `@pl.jit.inline` helpers spliced at the call site |
-| `error_handling.py` | What a bare rebinding costs, and how it surfaces |
-| `parse_from_text.py` | `pl.parse()` / `pl.loads()` from a string or a file |
-| `phase_fence_dep_compression.py` | Whole-array TaskId fences between fan-out stages |
-
-**`examples/runtime/`** — host-side patterns.
-
-| File | Shows |
-| ---- | ----- |
-| `explicit_dispatch.py` | Register once, dispatch many |
-| `multi_program_kv_cache.py` | A resident buffer shared across programs |
-| `distributed_callback.py` | A HOST `SubWorker` as a Python callback |
-
-**`examples/distributed/`** — one file per collective / primitive, covered page by page in
-[Distributed](distributed/index.md).
-
-**Most of these dispatch to hardware, not just compile.** `beginner/01_hello_world.py`,
-`intermediate/02_softmax.py`, and `models/01_ffn.py` compile their kernels explicitly,
-then call the returned programs with `config=RunConfig()`, assembling through ptoas
-and running them — so they need the
-runtime and a device or simulator platform, not only the `pip install` above:
+These starter commands compile with PTOAS and then dispatch with `RunConfig()`.
+They require the runtime and a device or simulator.
 
 ```bash
-python examples/beginner/01_hello_world.py     # needs runtime + device/simulator
-python examples/intermediate/02_softmax.py     # needs runtime + device/simulator
-python examples/models/01_ffn.py               # needs runtime + device/simulator
+python examples/basics/01_hello_world.py    # needs runtime + device/simulator
+python examples/kernels/02_softmax.py       # needs runtime + device/simulator
+python examples/models/01_ffn.py            # needs runtime + device/simulator
 ```
-
-If you only have the compiler front end, read them rather than running them —
-`examples/utils/` is the subset that stays closest to parse-and-inspect.
 
 ### Running the test suite
 

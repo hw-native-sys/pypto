@@ -11,13 +11,13 @@
 Runtime tests for tile-based elementwise operations using the @pl.jit frontend.
 
 Verifies that the migrated tile_add_64/tile_add_128/tile_mul_64/tile_mul_128 kernels
-from ``examples.beginner.elementwise`` produce results matching torch references.
+from ``examples.basics.elementwise`` produce results matching torch references.
 """
 
 import pypto.language as pl
 import pytest
 import torch
-from examples.beginner.elementwise import (
+from examples.basics.elementwise import (
     tile_add_64,
     tile_add_128,
     tile_mul_64,

@@ -34,7 +34,7 @@ def worker(root: Path) -> dict:
     from pypto.jit._toolchain import capture_toolchain  # noqa: PLC0415
     from pypto.runtime import RunConfig  # noqa: PLC0415
 
-    example = Path(__file__).resolve().parents[2] / "examples/beginner/01_hello_world.py"
+    example = Path(__file__).resolve().parents[2] / "examples/basics/01_hello_world.py"
     kernel = runpy.run_path(str(example))["tile_add"]
     tensor = torch.zeros(128, 128)
     config = RunConfig(platform="a2a3", cache_config=pypto.CacheConfig(enabled=True, root=root))

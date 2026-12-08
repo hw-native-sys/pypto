@@ -10,7 +10,7 @@
 """
 Tests for Batch Paged Attention kernels using PyPTO frontend.
 
-Each kernel from batch_paged_attention_example.py is tested in isolation
+Each kernel from examples/models/paged_attention/02_batch.py is tested in isolation
 with a dedicated PTOTestCase subclass and a standalone @pl.program that
 wraps just the kernel under test plus a thin orchestration.
 
@@ -34,7 +34,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.models.paged_attention_batch import BuildBatchPagedAttentionProgram
+from examples.models.paged_attention.batch import BuildBatchPagedAttentionProgram
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
 

@@ -453,7 +453,7 @@ runtime 完整编译测试 kernel，但不验证设备执行。执行用例被�
 WORLD 保持原样。各 rank 必须以相同顺序建窗。worker 在同一进程持有窗口并将视图传给
 PyPTO 内核。
 
-可用 `examples/distributed/08_gloo_shmem_collectives.py --prepare-only` 在 CPU 上准备 JIT
+可用 `examples/distributed/gloo_shmem_collectives.py --prepare-only` 在 CPU 上准备 JIT
 缓存。双 rank 设备运行使用同一套 PTOAS、CANN 和 SHMEM 环境及同一产物目录。图和模型基准也支持预构建产物，参数同样
 使用张量视图。早于通信上下文绑定元数据的产物需要重新编译。
 
