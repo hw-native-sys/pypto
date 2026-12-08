@@ -128,27 +128,15 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
 #
 # put_async/get_async: V1 ops, lowered, but their V2 successors are in flight.
 #
-# The session/event surface below landed with the V2 IR and DSL ops. The two
-# tile directions are no longer in the same state, so they no longer leave
-# DEFERRED together: Scatter GET's A5 lowering merged in #3572, Gather PUT's is
-# open for review in #3597, and in-kernel wait_event is still rejected by URMA
-# codegen in both directions. Documenting an op a user cannot compile would be
-# worse than deferring it, so an entry leaves DEFERRED when its own direction is
-# lowered on main -- not when the batch as a whole is done. pld.tile.get_async
-# already meets that bar and is held here only until it has a chapter section
-# and a catalog row.
+# Tile PUT and tensor event GET still await backend lowering.
 _ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
 _ASYNC_V2 = "pld V2 session/event surface -- deferred until the V2 backend batch lands its lowering"
 DEFERRED: dict[str, str] = {
     "pld.tensor.put_async": _ASYNC_V1,
     "pld.tensor.get_async": _ASYNC_V1,
     # V2 session/event surface (merged in #3540).
-    "pld.system.make_session": _ASYNC_V2,
-    "pld.system.wait_event": _ASYNC_V2,
-    "pld.system.defer_wait_event": _ASYNC_V2,
     "pld.tensor.get_async_event": _ASYNC_V2,
     "pld.tile.put_async": _ASYNC_V2,
-    "pld.tile.get_async": _ASYNC_V2,
 }
 
 # pld.tensor names that are permanent language abstractions, not catalog

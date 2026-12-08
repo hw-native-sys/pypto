@@ -56,6 +56,7 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
@@ -192,6 +193,9 @@ REGISTER_OP("pld.tile.get_async")
     .add_argument("peer", "Remote rank")
     .add_argument("src", "Remote window-bound source tensor")
     .add_argument("session", "URMA session for the source communication domain")
+    .set_attr<int>("cqe_policy")
+    .set_attr<int>("submit_mode")
+    .set_attr<int>("batch_size")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()
     .set_output_arity(2)
@@ -204,7 +208,14 @@ REGISTER_OP("pld.tile.get_async")
     .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
       const std::string name = "pld.tile.get_async";
       CHECK(args.size() == 4) << name << " requires (dst, peer, src, session)";
-      CHECK(kwargs.empty()) << name << " takes no kwargs";
+      int policy = GetKwargOr<int>(kwargs, "cqe_policy", 0);
+      int mode = GetKwargOr<int>(kwargs, "submit_mode", 0);
+      CHECK(policy >= 0 && policy <= static_cast<int>(UrmaCqePolicy::Final)) << "invalid cqe_policy";
+      CHECK(mode >= 0 && mode <= static_cast<int>(AsyncSubmitMode::DeferAndSubmit)) << "invalid submit_mode";
+      // An omitted threshold uses the backend default, which is positive in every mode.
+      int batch_size = GetKwargOr<int>(kwargs, "batch_size", 1);
+      CHECK(batch_size >= 0 && (mode == 0 || batch_size > 0))
+          << "batch_size must be nonnegative and nonzero for deferred submission";
       ValidateGetEndpoints(args, name, true);
       CHECK(IsA<AsyncSessionType>(args[3]->GetType())) << name << " expects an AsyncSession";
       return std::make_shared<TupleType>(std::vector<TypePtr>{args[0]->GetType(), GetAsyncEventType()});

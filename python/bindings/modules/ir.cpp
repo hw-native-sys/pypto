@@ -1995,6 +1995,15 @@ void BindIR(nb::module_& m) {
       .value("None_", AtomicType::kNone, "Plain store — overwrite the destination")
       .value("Add", AtomicType::kAdd, "Atomically add the source data into the destination");
 
+  nb::enum_<UrmaCqePolicy>(ir, "UrmaCqePolicy", nb::is_arithmetic())
+      .value("OneCqe", UrmaCqePolicy::OneCqe)
+      .value("NoCqe", UrmaCqePolicy::NoCqe)
+      .value("Final", UrmaCqePolicy::Final);
+  nb::enum_<AsyncSubmitMode>(ir, "AsyncSubmitMode", nb::is_arithmetic())
+      .value("Immediate", AsyncSubmitMode::Immediate)
+      .value("Defer", AsyncSubmitMode::Defer)
+      .value("DeferAndSubmit", AsyncSubmitMode::DeferAndSubmit);
+
   nb::enum_<CommEngine>(ir, "CommEngine", nb::is_arithmetic(),
                         "Communication engine selected by distributed ops")
       .value("Default", CommEngine::kDefault, "Use the default allgather lowering")

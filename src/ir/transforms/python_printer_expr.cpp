@@ -1124,6 +1124,14 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         // form on print to keep the output type-correct for static checkers
         // and round-trippable through the parser (pl.AtomicType is exposed).
         stream_ << prefix_ << ".AtomicType." << AtomicTypeToString(static_cast<AtomicType>(int_val));
+      } else if (key == "cqe_policy") {
+        constexpr const char* names[] = {"OneCqe", "NoCqe", "Final"};
+        CHECK_SPAN(int_val >= 0 && int_val < 3, op->span_) << "Unknown cqe_policy: " << int_val;
+        stream_ << "pld.UrmaCqePolicy." << names[int_val];
+      } else if (key == "submit_mode") {
+        constexpr const char* names[] = {"Immediate", "Defer", "DeferAndSubmit"};
+        CHECK_SPAN(int_val >= 0 && int_val < 3, op->span_) << "Unknown submit_mode: " << int_val;
+        stream_ << "pld.AsyncSubmitMode." << names[int_val];
       } else if (key == "engine") {
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
       } else if (key == "acc_phase") {
