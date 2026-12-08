@@ -107,6 +107,7 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   StmtPtr VisitStmt_(const ReturnStmtPtr& op) override;
   StmtPtr VisitStmt_(const ForStmtPtr& op) override;
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override;
+  virtual StmtPtr VisitLoopStmt_(const LoopStmtPtr& op);
   StmtPtr VisitStmt_(const InCoreScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const ClusterScopeStmtPtr& op) override;
   StmtPtr VisitStmt_(const HierarchyScopeStmtPtr& op) override;
@@ -192,6 +193,10 @@ class IRMutator : public ExprFunctor<ExprPtr>, public StmtFunctor<StmtPtr> {
   /// are terminal post-substitution results and must not be re-walked through
   /// `ResolveVarRemapHit` (which would re-apply alias swaps on repeated uses).
   std::unordered_set<const Expr*> rebuilt_vars_;
+
+ private:
+  std::vector<IterArgPtr> MutateIterArgs(const LoopStmtPtr& op);
+  std::vector<VarPtr> MutateReturnVars(const ControlFlowStmtPtr& op);
 };
 
 }  // namespace ir

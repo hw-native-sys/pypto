@@ -10,8 +10,10 @@
  */
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -97,6 +99,50 @@ ControlFlowBodyPtr ControlFlowBody::PrependStmt(StmtPtr stmt) const {
   auto stmts = stmts_->stmts_;
   stmts.insert(stmts.begin(), std::move(stmt));
   return WithStmts(std::move(stmts));
+}
+
+LoopStmt::LoopStmt(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                   std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments)
+    : ControlFlowStmt(std::move(return_vars), std::move(span), std::move(leading_comments)),
+      iter_args_(std::move(iter_args)),
+      body_(std::move(body)) {
+  CHECK_SPAN(body_, span_) << "LoopStmt requires a loop body";
+  CHECK_SPAN(iter_args_.size() == return_vars_.size() && body_->yield_values_.size() == return_vars_.size(),
+             span_)
+      << "LoopStmt iter_args, return variables and yield values must have equal lengths";
+}
+
+void IfStmt::ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const {
+  fn(then_body_);
+  if (HasElse()) fn(else_body_);
+}
+
+StmtPtr IfStmt::MapBodies(const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const {
+  auto then_body = fn(then_body_);
+  auto else_body = HasElse() ? fn(else_body_) : else_body_;
+  return std::make_shared<IfStmt>(condition_, std::move(then_body), std::move(else_body), return_vars_, span_,
+                                  leading_comments_);
+}
+
+StmtPtr ForStmt::WithBody(ControlFlowBodyPtr new_body) const {
+  return WithLoopState(iter_args_, std::move(new_body), return_vars_);
+}
+
+StmtPtr ForStmt::WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                               std::vector<VarPtr> return_vars) const {
+  return std::make_shared<ForStmt>(loop_var_, start_, stop_, step_, std::move(iter_args), std::move(body),
+                                   std::move(return_vars), span_, kind_, attrs_, leading_comments_,
+                                   hardware_loop_policy_);
+}
+
+StmtPtr WhileStmt::WithBody(ControlFlowBodyPtr new_body) const {
+  return WithLoopState(iter_args_, std::move(new_body), return_vars_);
+}
+
+StmtPtr WhileStmt::WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                 std::vector<VarPtr> return_vars) const {
+  return std::make_shared<WhileStmt>(condition_, std::move(iter_args), std::move(body),
+                                     std::move(return_vars), span_, leading_comments_);
 }
 
 }  // namespace pypto::ir

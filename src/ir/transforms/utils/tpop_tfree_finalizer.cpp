@@ -38,7 +38,6 @@
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
-#include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -165,9 +164,11 @@ namespace {
 // A deeper receive/release must never consume an enclosing body's FIFO prefix.
 class NestedFifoValidator : public IRVisitor {
  protected:
-  void VisitStmt_(const ForStmtPtr& op) override { VisitRegion(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitRegion(op); }
-  void VisitStmt_(const IfStmtPtr& op) override { VisitRegion(op); }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    ++depth_;
+    IRVisitor::VisitControlFlowBody(body);
+    --depth_;
+  }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
@@ -192,13 +193,6 @@ class NestedFifoValidator : public IRVisitor {
   }
 
  private:
-  template <typename RegionPtr>
-  void VisitRegion(const RegionPtr& op) {
-    ++depth_;
-    IRVisitor::VisitStmt_(op);
-    --depth_;
-  }
-
   size_t depth_ = 0;
   std::map<int, std::deque<size_t>> outstanding_;
 };
@@ -645,18 +639,7 @@ StmtPtr FinalizeNestedTpopTfrees(const StmtPtr& stmt, core_affinity::CoreSide si
     return std::make_shared<ControlFlowBody>(std::move(stmts), std::move(values), body->span_,
                                              body->yield_span_);
   };
-  if (auto loop = As<ForStmt>(stmt)) {
-    return loop_repair::RebuildForStmt(loop, finalize_body(loop->body_));
-  }
-  if (auto branch = As<IfStmt>(stmt)) {
-    auto result = MutableCopy(branch);
-    result->then_body_ = finalize_body(branch->then_body_);
-    if (branch->HasElse()) result->else_body_ = finalize_body(branch->else_body_);
-    return result;
-  }
-  if (auto loop = As<WhileStmt>(stmt)) {
-    return loop_repair::RebuildWhileStmt(loop, finalize_body(loop->body_));
-  }
+  if (auto control = As<ControlFlowStmt>(stmt)) return control->MapBodies(finalize_body);
   return stmt;
 }
 

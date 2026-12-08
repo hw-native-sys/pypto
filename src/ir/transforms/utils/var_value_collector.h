@@ -20,7 +20,6 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 
 namespace pypto::ir {
 
@@ -86,14 +85,9 @@ class VarValueCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    RecordLoop(transform_utils::LoopView(op));
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    RecordLoop(transform_utils::LoopView(op));
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    RecordLoop(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -108,15 +102,15 @@ class VarValueCollector : public IRVisitor {
   }
 
  private:
-  void RecordLoop(const transform_utils::LoopView& loop) {
-    for (size_t i = 0; i < loop.iter_args_.size(); ++i) {
-      const auto& arg = loop.iter_args_[i];
+  void RecordLoop(const LoopStmtPtr& loop) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
+      const auto& arg = loop->iter_args_[i];
       if (!arg) continue;
       auto& incoming = values[arg.get()];
       incoming.push_back(arg->initValue_);
-      incoming.push_back(loop.body_->yield_values_[i]);
+      incoming.push_back(loop->body_->yield_values_[i]);
       // The exit sees the initializer on zero trips and the backedge otherwise.
-      if (const auto& result = loop.return_vars_[i]) values[result.get()].push_back(arg);
+      if (const auto& result = loop->return_vars_[i]) values[result.get()].push_back(arg);
     }
   }
 };

@@ -33,23 +33,8 @@ StmtPtr MakeBody(const std::vector<StmtPtr>& stmts, const Span& span);
 
 // --- Compound statement rebuild helpers ---
 
-StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const ControlFlowBodyPtr& new_body);
-
-StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const std::vector<IterArgPtr>& iter_args,
-                       const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars);
-
-StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const ControlFlowBodyPtr& new_body);
-
-StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const std::vector<IterArgPtr>& iter_args,
-                         const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars);
-
 StmtPtr RebuildIfStmt(const std::shared_ptr<const IfStmt>& s, const std::vector<StmtPtr>& new_then,
                       const std::optional<std::vector<StmtPtr>>& new_else_stmts);
-
-StmtPtr RebuildLoop(const std::shared_ptr<const ForStmt>& for_stmt,
-                    const std::shared_ptr<const WhileStmt>& while_stmt,
-                    const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& new_body,
-                    const std::vector<VarPtr>& return_vars);
 
 // --- IfStmt else-branch processing template ---
 

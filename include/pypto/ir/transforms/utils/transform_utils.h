@@ -89,30 +89,6 @@ inline ControlFlowBodyPtr SelectYieldSlots(const ControlFlowBodyPtr& body,
 /// Insert generated transfers or views into the innermost trailing runtime or split scope.
 ControlFlowBodyPtr AppendInTrailingScope(const ControlFlowBodyPtr& body, const std::vector<StmtPtr>& stmts);
 
-/// Shared view of the carried state of a for or while loop.
-struct LoopView {
-  const std::vector<IterArgPtr>& iter_args_;
-  const ControlFlowBodyPtr& body_;
-  const std::vector<VarPtr>& return_vars_;
-  explicit LoopView(const ForStmtPtr& loop)
-      : iter_args_(loop->iter_args_), body_(loop->body_), return_vars_(loop->return_vars_) {}
-  explicit LoopView(const WhileStmtPtr& loop)
-      : iter_args_(loop->iter_args_), body_(loop->body_), return_vars_(loop->return_vars_) {}
-};
-
-/// Visit each body owned by a statement, including the empty body of an omitted else.
-template <typename F>
-void ForEachControlFlowBody(const StmtPtr& stmt, F&& visit) {
-  if (auto branch = As<IfStmt>(stmt)) {
-    visit(branch->then_body_);
-    visit(branch->else_body_);
-  } else if (auto loop = As<ForStmt>(stmt)) {
-    visit(loop->body_);
-  } else if (auto loop = As<WhileStmt>(stmt)) {
-    visit(loop->body_);
-  }
-}
-
 /// Conservatively identify expressions whose evaluation must not be duplicated
 /// or deleted. Includes nested Call and Submit nodes; no purity is assumed.
 bool ExprContainsCallLike(const ExprPtr& expr);

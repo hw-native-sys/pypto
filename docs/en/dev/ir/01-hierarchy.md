@@ -196,6 +196,11 @@ for_stmt = ir.ForStmt(i, start, stop, step, [sum_iter], body, [sum_final], span)
 All `Stmt` subclasses inherit a `leading_comments_: vector<string>` metadata
 field from the `Stmt` base class. See [Leading comments on statements](#leading-comments-on-statements) below.
 
+The C++ base `ControlFlowStmt` owns the result variables for `IfStmt`, `ForStmt`, and
+`WhileStmt`. Its body helpers visit the then branch before the else branch and skip an
+omitted else. `LoopStmt` adds the loop carries and body shared by `ForStmt` and `WhileStmt`.
+The concrete statements define their reflection field order and retain their Python classes.
+
 | Node Type | Fields | Description |
 | --------- | ------ | ----------- |
 | **AssignStmt** | `var_` (DefField), `value_` (UsualField) | Variable assignment |

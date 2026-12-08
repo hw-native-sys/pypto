@@ -676,6 +676,63 @@ class TestStatementSerialization:
         assert isinstance(increment, ir.Add)
         assert increment.left is restored.iter_args[0]
 
+    def test_nested_control_flow_round_trip_preserves_bindings_and_metadata(self):
+        span = ir.Span.unknown()
+        dtype = DataType.INDEX
+        scalar = ir.ScalarType(dtype)
+        zero, one, limit = (ir.ConstInt(value, dtype, span) for value in (0, 1, 4))
+        outer_carry = ir.IterArg("outer_carry", scalar, zero, span)
+        inner_carry = ir.IterArg("inner_carry", scalar, outer_carry, span)
+        inner_result = ir.Var("inner_result", scalar, span)
+        outer_result = ir.Var("outer_result", scalar, span)
+        branch_result = ir.Var("branch_result", scalar, span)
+
+        inner = ir.ForStmt(
+            ir.Var("i", scalar, span),
+            zero,
+            limit,
+            one,
+            [inner_carry],
+            ir.ControlFlowBody([], [ir.Add(inner_carry, one, dtype, span)], span),
+            [inner_result],
+            span,
+            attrs={"test_tag": "nested"},
+            hardware_loop_policy=ir.HardwareLoopPolicy.Require,
+        )
+        ir.attach_leading_comments(inner, ["counted loop"])
+        outer = ir.WhileStmt(
+            ir.Lt(outer_carry, limit, DataType.BOOL, span),
+            [outer_carry],
+            ir.ControlFlowBody([inner], [inner_result], span),
+            [outer_result],
+            span,
+        )
+        branch = ir.IfStmt(
+            ir.ConstBool(True, span),
+            ir.ControlFlowBody([outer], [outer_result], span),
+            ir.ControlFlowBody([], [zero], span),
+            [branch_result],
+            span,
+        )
+        original = ir.SeqStmts([branch, ir.ReturnStmt([branch_result], span)], span)
+
+        restored = cast(ir.SeqStmts, ir.deserialize(ir.serialize(original)))
+        ir.assert_structural_equal(original, restored)
+        assert ir.structural_hash(original) == ir.structural_hash(restored)
+
+        # Check that references still point at the definitions from each region.
+        restored_branch = cast(ir.IfStmt, restored.stmts[0])
+        restored_outer = cast(ir.WhileStmt, restored_branch.then_body.stmts.stmts[0])
+        restored_inner = cast(ir.ForStmt, restored_outer.body.stmts.stmts[0])
+        assert cast(ir.Lt, restored_outer.condition).left is restored_outer.iter_args[0]
+        assert restored_inner.iter_args[0].initValue is restored_outer.iter_args[0]
+        assert restored_outer.body.yield_values[0] is restored_inner.return_vars[0]
+        assert restored_branch.then_body.yield_values[0] is restored_outer.return_vars[0]
+        assert cast(ir.ReturnStmt, restored.stmts[1]).value[0] is restored_branch.return_vars[0]
+        assert restored_inner.attrs == {"test_tag": "nested"}
+        assert restored_inner.hardware_loop_policy == ir.HardwareLoopPolicy.Require
+        assert restored_inner.leading_comments == ["counted loop"]
+
     def test_serialize_control_flow_body(self):
         """Test serialization of ControlFlowBody."""
         x = ir.Var("x", ir.ScalarType(DataType.INT64), ir.Span.unknown())

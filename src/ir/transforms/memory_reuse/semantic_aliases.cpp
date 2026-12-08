@@ -20,7 +20,6 @@
 #include <set>
 #include <string>
 #include <tuple>
-#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -295,7 +294,7 @@ class DefMapVisitor : public IRVisitor {
   std::map<const IRNode*, std::set<VarPtr>> observation_reads;
   using BindingReads = std::map<VarPtr, std::vector<std::pair<const IRNode*, VarPtr>>>;
   BindingReads binding_reads;
-  std::vector<StmtPtr> loops;  // ForStmt/WhileStmt in lexical preorder
+  std::vector<LoopStmtPtr> loops;  // Lexical preorder
   StmtPtr root;
 
   void Run(const StmtPtr& body) {
@@ -409,20 +408,27 @@ class DefMapVisitor : public IRVisitor {
     binding_stack_.pop_back();
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    loops.push_back(op);
-    VisitExpr(op->loop_var_);
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    VisitLoopInitializers(op);
-
-    RegisterLoopBindings(op, VarDef::kForReturn);
-    loop_stack_.push_back(op);
-    binding_stack_.push_back(op);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    loops.push_back(loop);
+    auto for_stmt = As<ForStmt>(loop);
+    if (for_stmt) {
+      VisitExpr(for_stmt->loop_var_);
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    }
+    VisitLoopInitializers(loop);
+    RegisterLoopBindings(loop, for_stmt ? VarDef::kForReturn : VarDef::kWhileReturn);
+    loop_stack_.push_back(loop);
+    if (auto while_stmt = As<WhileStmt>(loop)) {
+      reading_condition_ = true;
+      VisitExpr(while_stmt->condition_);
+      reading_condition_ = false;
+    }
+    binding_stack_.push_back(loop);
     const bool saved_reachable = payload_reachable_;
-    payload_reachable_ = payload_reachable_ && LoopMayExecute(op, false);
-    VisitControlFlowBody(op->body_);
+    payload_reachable_ = payload_reachable_ && LoopMayExecute(loop, false);
+    VisitControlFlowBody(loop->body_);
     payload_reachable_ = saved_reachable;
     binding_stack_.pop_back();
     loop_stack_.pop_back();
@@ -455,23 +461,6 @@ class DefMapVisitor : public IRVisitor {
     VisitVarLike_(argument);
   }
 
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    loops.push_back(loop);
-    VisitLoopInitializers(loop);
-    RegisterLoopBindings(loop, VarDef::kWhileReturn);
-    loop_stack_.push_back(loop);
-    reading_condition_ = true;
-    VisitExpr(loop->condition_);
-    reading_condition_ = false;
-    binding_stack_.push_back(loop);
-    const bool saved_reachable = payload_reachable_;
-    payload_reachable_ = payload_reachable_ && LoopMayExecute(loop, false);
-    VisitControlFlowBody(loop->body_);
-    payload_reachable_ = saved_reachable;
-    binding_stack_.pop_back();
-    loop_stack_.pop_back();
-  }
-
   void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {
     VisitStmt(op->stmts_);
     if (op->yield_values_.empty()) return;
@@ -490,24 +479,13 @@ class DefMapVisitor : public IRVisitor {
       // Body reachability was established on entry; only a possible backedge
       // needs a separate check when registering the next carry binding.
       if (!payload_reachable_ || !source || binding_stack_.empty()) continue;
-      auto bind = [&](const auto& owner) {
-        if (i < owner->return_vars_.size()) {
-          binding_reads[owner->return_vars_[i]].emplace_back(op.get(), source);
-        }
-      };
-      auto bind_loop = [&](const auto& loop) {
-        bind(loop);
-        if (LoopMayExecute(loop, true) && i < loop->iter_args_.size()) {
-          binding_reads[loop->iter_args_[i]].emplace_back(op.get(), source);
-        }
-      };
       const auto& owner = binding_stack_.back();
-      if (auto branch = As<IfStmt>(owner)) {
-        bind(branch);
-      } else if (auto loop = As<ForStmt>(owner)) {
-        bind_loop(loop);
-      } else if (auto loop = As<WhileStmt>(owner)) {
-        bind_loop(loop);
+      if (i < owner->return_vars_.size()) {
+        binding_reads[owner->return_vars_[i]].emplace_back(op.get(), source);
+      }
+      if (auto loop = As<LoopStmt>(owner);
+          loop && LoopMayExecute(loop, true) && i < loop->iter_args_.size()) {
+        binding_reads[loop->iter_args_[i]].emplace_back(op.get(), source);
       }
     }
     current_stmt_ = saved;
@@ -530,8 +508,7 @@ class DefMapVisitor : public IRVisitor {
   }
 
  private:
-  template <typename LoopPtr>
-  void VisitLoopInitializers(const LoopPtr& loop) {
+  void VisitLoopInitializers(const LoopStmtPtr& loop) {
     for (const auto& argument : loop->iter_args_) {
       reading_initializer_ = AsVarLike(argument->initValue_) != nullptr;
       VisitExpr(argument->initValue_);
@@ -539,8 +516,7 @@ class DefMapVisitor : public IRVisitor {
     reading_initializer_ = false;
   }
 
-  template <typename LoopPtr>
-  void RegisterLoopBindings(const LoopPtr& loop, VarDef::Kind return_kind) {
+  void RegisterLoopBindings(const LoopStmtPtr& loop, VarDef::Kind return_kind) {
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& argument = loop->iter_args_[i];
       if (!As<TileType>(argument->GetType())) continue;
@@ -572,8 +548,8 @@ class DefMapVisitor : public IRVisitor {
   bool payload_reachable_ = true;
   bool reading_condition_ = false;
   bool reading_initializer_ = false;
-  std::vector<StmtPtr> loop_stack_;
-  std::vector<StmtPtr> binding_stack_;
+  std::vector<LoopStmtPtr> loop_stack_;
+  std::vector<ControlFlowStmtPtr> binding_stack_;
   size_t next_order_ = 0;
 };
 
@@ -602,7 +578,7 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
     void VisitExpr_(const IterArgPtr&) override {}
     // Protect every window touched by a loop. Do not recurse again here:
     // collecting each outermost loop subtree once keeps the scan linear.
-    void ProtectLoop(const StmtPtr& loop) {
+    void VisitLoopStmt_(const LoopStmtPtr& loop) override {
       struct LoopWindows : memref_collectors::MemRefWithSpaceCollector {
         std::set<const IterArg*> seen;
         void VisitExpr_(const IterArgPtr& argument) override {
@@ -612,8 +588,6 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
       windows.VisitStmt(loop);
       for (const auto& entry : windows.memrefs) bases.insert(entry.first->base_.get());
     }
-    void VisitStmt_(const ForStmtPtr& loop) override { ProtectLoop(loop); }
-    void VisitStmt_(const WhileStmtPtr& loop) override { ProtectLoop(loop); }
     void VisitExpr_(const CallPtr& call) override {
       if (const auto target = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size())) {
         if (const auto value = AsVarLike(call->args_[*target])) written_values.insert(value.get());
@@ -1297,8 +1271,7 @@ class LoopInputIsolation : public IRVisitor {
         const auto& event = observations[next++];
         reachable_indexes_[event.base].Activate(event.position, event.reverse);
       }
-      if (auto for_loop = As<ForStmt>(loop)) PlanLoop(for_loop);
-      if (auto while_loop = As<WhileStmt>(loop)) PlanLoop(while_loop);
+      PlanLoop(loop);
     }
   }
 
@@ -1370,13 +1343,31 @@ class LoopInputIsolation : public IRVisitor {
     for (const auto& arg : launch->args_) VisitExpr(arg);
     for (const auto& result : launch->results_) definitions_[result.get()] = current_;
   }
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    VisitExpr(loop->start_);
-    VisitExpr(loop->stop_);
-    VisitExpr(loop->step_);
-    VisitLoop(loop);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    if (auto for_stmt = As<ForStmt>(loop)) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    }
+    loops_.push_back(loop);
+    for (const auto& argument : loop->iter_args_) {
+      VisitExpr(argument->initValue_);
+      definitions_[argument.get()] = current_;
+    }
+    // Initializers execute once at entry, outside this loop's recurrence.
+    const bool repeats = LoopMayExecute(loop, true);
+    if (repeats) loop_stack_.emplace_back(positions_.at(loop.get()), loop.get());
+    if (auto while_stmt = As<WhileStmt>(loop)) {
+      // Separate condition reads from initializer reads at the loop header.
+      current_ = ++order_;
+      VisitExpr(while_stmt->condition_);
+    }
+    VisitControlFlowBody(loop->body_);
+    if (repeats) loop_stack_.pop_back();
+    loop_ends_[loop.get()] = order_;
+    for (const auto& result : loop->return_vars_) definitions_[result.get()] = ++order_;
   }
-  void VisitStmt_(const WhileStmtPtr& loop) override { VisitLoop(loop); }
+
   void VisitExpr_(const IterArgPtr& value) override { VisitVarLike_(value); }
   void VisitVarLike_(const VarPtr& value) override {
     const auto observation = payload_observations_.find(current_statement_);
@@ -1406,29 +1397,7 @@ class LoopInputIsolation : public IRVisitor {
     return root == identity_roots_.end() ? value : root->second;
   }
 
-  template <typename LoopPtr>
-  void VisitLoop(const LoopPtr& loop) {
-    loops_.push_back(loop);
-    for (const auto& argument : loop->iter_args_) {
-      VisitExpr(argument->initValue_);
-      definitions_[argument.get()] = current_;
-    }
-    // Initializers execute once at entry, outside this loop's recurrence.
-    const bool repeats = LoopMayExecute(loop, true);
-    if (repeats) loop_stack_.emplace_back(positions_.at(loop.get()), loop.get());
-    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
-      // Separate condition reads from initializer reads at the loop header.
-      current_ = ++order_;
-      VisitExpr(loop->condition_);
-    }
-    VisitControlFlowBody(loop->body_);
-    if (repeats) loop_stack_.pop_back();
-    loop_ends_[loop.get()] = order_;
-    for (const auto& result : loop->return_vars_) definitions_[result.get()] = ++order_;
-  }
-
-  template <typename LoopPtr>
-  void PlanLoop(const LoopPtr& loop) {
+  void PlanLoop(const LoopStmtPtr& loop) {
     // A loop that cannot enter returns its initializer without modifying it.
     // Even independently observed inputs need no private copy on that path.
     if (!LoopMayExecute(loop, false)) return;
@@ -1547,7 +1516,7 @@ class LoopInputIsolation : public IRVisitor {
   std::map<const IRNode*, size_t> positions_;
   std::map<const Var*, size_t> definitions_;
   std::vector<std::pair<size_t, VarPtr>> reads_;
-  std::vector<StmtPtr> loops_;
+  std::vector<LoopStmtPtr> loops_;
   std::set<const Var*> incoming_bases_;
 };
 
@@ -1773,8 +1742,7 @@ class TopDownRetargeter {
     }
   }
 
-  template <typename LoopPtr>
-  void VisitBranchStorageLoop(const LoopPtr& loop, std::vector<StmtPtr>* allocations) {
+  void VisitBranchStorageLoop(const LoopStmtPtr& loop, std::vector<StmtPtr>* allocations) {
     for (const auto& argument : loop->iter_args_) {
       FollowBranchStorageAlias(argument, AsVarLike(argument->initValue_));
     }
@@ -1793,9 +1761,7 @@ class TopDownRetargeter {
       if (source != alias_source_.end()) {
         FollowBranchStorageAlias(assign->var_, source->second, As<Call>(assign->value_));
       }
-    } else if (auto loop = As<ForStmt>(stmt)) {
-      VisitBranchStorageLoop(loop, allocations);
-    } else if (auto loop = As<WhileStmt>(stmt)) {
+    } else if (auto loop = As<LoopStmt>(stmt)) {
       VisitBranchStorageLoop(loop, allocations);
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitBranchStorage(scope->body_, allocations);
@@ -1981,7 +1947,7 @@ class TopDownRetargeter {
   void BuildRecurringReadIndexes(const std::map<const IRNode*, std::set<VarPtr>>& condition_reads,
                                  const std::map<const IRNode*, std::set<VarPtr>>& observation_reads,
                                  const DefMapVisitor::BindingReads& binding_reads,
-                                 const std::vector<StmtPtr>& loops) {
+                                 const std::vector<LoopStmtPtr>& loops) {
     recurring_alias_read_index_.clear();
     recurring_physical_read_index_.clear();
     // A carry's value advances on its own backedge, but re-entering its
@@ -2091,15 +2057,8 @@ class TopDownRetargeter {
         }
         continue;
       }
-      if (def.kind == VarDef::kForReturn) {
-        auto loop = As<ForStmt>(def.control_stmt);
-        if (loop && def.return_idx < loop->iter_args_.size()) {
-          alias_source_[var] = std::static_pointer_cast<const Var>(loop->iter_args_[def.return_idx]);
-        }
-        continue;
-      }
-      if (def.kind == VarDef::kWhileReturn) {
-        auto loop = As<WhileStmt>(def.control_stmt);
+      if (def.kind == VarDef::kForReturn || def.kind == VarDef::kWhileReturn) {
+        auto loop = As<LoopStmt>(def.control_stmt);
         if (loop && def.return_idx < loop->iter_args_.size()) {
           alias_source_[var] = std::static_pointer_cast<const Var>(loop->iter_args_[def.return_idx]);
         }
@@ -2184,22 +2143,15 @@ class TopDownRetargeter {
     if (!stmt) return;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& s : seq->stmts_) VisitLoops(s);
-    } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      PropagateLoopCarries(for_stmt);
-      VisitLoops(for_stmt->body_->stmts_);
-    } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      PropagateLoopCarries(while_stmt);
-      VisitLoops(while_stmt->body_->stmts_);
-    } else if (auto if_stmt = As<IfStmt>(stmt)) {
-      VisitLoops(if_stmt->then_body_->stmts_);
-      if (if_stmt->HasElse()) VisitLoops(if_stmt->else_body_->stmts_);
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(control)) PropagateLoopCarries(loop);
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) { VisitLoops(body->stmts_); });
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitLoops(scope->body_);
     }
   }
 
-  template <typename LoopPtr>
-  void PropagateLoopCarries(const LoopPtr& loop) {
+  void PropagateLoopCarries(const LoopStmtPtr& loop) {
     if (loop->iter_args_.empty()) return;
     const auto& yield = loop->body_;
     if (!yield) return;
@@ -2227,17 +2179,11 @@ class TopDownRetargeter {
     if (!stmt) return;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& s : seq->stmts_) VisitIfPhisForAccumulator(s);
-    } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      VisitIfPhisForAccumulator(for_stmt->body_->stmts_);
-    } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      VisitIfPhisForAccumulator(while_stmt->body_->stmts_);
-    } else if (auto if_stmt = As<IfStmt>(stmt)) {
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
       // Coalesce nested accumulator phis before their enclosing K-window phi.
-      // Otherwise a later child rewrite can overwrite the outer target and
-      // reintroduce a divergent L0C allocation.
-      VisitIfPhisForAccumulator(if_stmt->then_body_->stmts_);
-      if (if_stmt->HasElse()) VisitIfPhisForAccumulator(if_stmt->else_body_->stmts_);
-      TryCoalesceAccIfPhi(if_stmt);
+      // A later child rewrite could overwrite the outer target.
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) { VisitIfPhisForAccumulator(body->stmts_); });
+      if (auto branch = As<IfStmt>(control)) TryCoalesceAccIfPhi(branch);
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       VisitIfPhisForAccumulator(scope->body_);
     }
@@ -2988,11 +2934,7 @@ class RetypeApplier : public IRMutator {
     return IRMutator::VisitStmt_(op);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RetypeLoop(op); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RetypeLoop(op); }
-
-  template <typename LoopPtr>
-  StmtPtr RetypeLoop(const LoopPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     const auto* context = PassContext::Current();
     if ((context == nullptr || !context->GetEnableBufferIR()) && entries_.empty() && initializers_.empty()) {
       // An isolation application normalizes every dependent loop binding,
@@ -3016,7 +2958,7 @@ class RetypeApplier : public IRMutator {
           var_substitution_[rv] = std::make_shared<Var>(rv->name_hint_, rit->second, rv->span_);
         }
       }
-      return IRMutator::VisitStmt_(op);
+      return IRMutator::VisitLoopStmt_(op);
     }
     std::vector<StmtPtr> prefix;
     if (auto entry = entries_.find(op.get()); entry != entries_.end()) {
@@ -3067,7 +3009,7 @@ class RetypeApplier : public IRMutator {
         var_substitution_[result] = std::make_shared<Var>(result->name_hint_, result_type, result->span_);
       }
     }
-    auto result = IRMutator::VisitStmt_(op);
+    auto result = IRMutator::VisitLoopStmt_(op);
     if (prefix.empty()) return result;
     prefix.push_back(result);
     return std::make_shared<SeqStmts>(std::move(prefix), op->span_);
