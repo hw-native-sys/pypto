@@ -622,15 +622,13 @@ void AnalyzeCallAccess(const CallPtr& call, const AliasOriginMap& origin_map, st
   // declared param directions; every operand counts as a read here.
   const auto* entry = LookupOpEntry(call->op_);
 
-  if (entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) {
-    OperandCallCollector operands;
-    for (const auto& arg : call->args_) operands.VisitExpr(arg);
-    for (const auto& nested : operands.calls) {
-      AnalyzeCallAccess(nested, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
-    }
-    return;
+  OperandCallCollector operands;
+  for (const auto& arg : call->args_) operands.VisitExpr(arg);
+  for (const auto& nested : operands.calls) {
+    AnalyzeCallAccess(nested, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
+                      simt_store_spans);
   }
+  if (entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) return;
 
   for (size_t i = 0; i < call->args_.size(); ++i) {
     const auto effect = entry ? entry->GetArgEffect(i, call->kwargs_) : ArgEffect::Read;
@@ -858,19 +856,22 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
                             simt_store_spans);
         }
       }
-    } else if (auto while_stmt = As<WhileStmt>(loop)) {
-      // Polling reads stay nested in the condition so each iteration sees fresh GM data.
-      OperandCallCollector condition;
-      condition.VisitExpr(while_stmt->condition_);
-      for (const auto& call : condition.calls) {
-        AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                          simt_store_spans);
-      }
     }
 
     auto carried_origins =
         AnalyzeLoopCarriedOrigins(loop->body_, loop->iter_args_, origin_map, has_read, has_write,
                                   dma_store_spans, scalar_store_spans, simt_store_spans);
+    if (auto while_stmt = As<WhileStmt>(loop)) {
+      auto condition_map = origin_map;
+      BindLoopOrigins(while_stmt->iter_args_, carried_origins, condition_map);
+      // Polling reads stay nested in the condition so each iteration sees fresh GM data.
+      OperandCallCollector condition;
+      condition.VisitExpr(while_stmt->condition_);
+      for (const auto& cond_call : condition.calls) {
+        AnalyzeCallAccess(cond_call, condition_map, has_read, has_write, dma_store_spans, scalar_store_spans,
+                          simt_store_spans);
+      }
+    }
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       ParamOrigins origins = i < carried_origins.size() ? carried_origins[i] : ParamOrigins{};
       UpdateTensorAliasOrigin(loop->return_vars_[i], origins, origin_map);

@@ -8663,6 +8663,18 @@ class TestRegistryDrivenParamDirections:
 
         assert self._directions(Prog)["flags"] == ir.ParamDirection.InOut
 
+    def test_poll_reads_carried_destination_and_computed_coordinate(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]):
+                while pl.scalar.ld_dev(flags, pl.tensor.read(indices, [0]) + 1) == 0:
+                    flags = pl.scalar.st_dev(flags, 0, 1)
+                    pl.scalar.st_dev(indices, 0, 0)
+
+        directions = self._directions(Prog)
+        assert directions == {"flags": ir.ParamDirection.InOut, "indices": ir.ParamDirection.InOut}
+
     @pytest.mark.parametrize("read_destination", [False, True])
     def test_write_through_view_tracks_only_payload_reads(self, read_destination):
         load_source = "v" if read_destination else "src"

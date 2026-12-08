@@ -23,14 +23,20 @@ def _coordinates(indices: IntLike | Sequence[IntLike], span: ir.Span) -> ir.Make
 
 
 def ld_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
-    """Read one integer from GM, bypassing the scalar L1 data cache."""
+    """Read one GM integer on A5, bypassing the scalar L1 data cache.
+
+    The load provides no acquire ordering for subsequent payload reads.
+    """
     span = _get_span_or_capture()
     call = ir.create_op_call("scalar.ld_dev", [tensor.unwrap(), _coordinates(indices, span)], {}, span)
     return Scalar(expr=call)
 
 
 def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike) -> Tensor:
-    """Write one integer to GM, bypassing the scalar L1 data cache."""
+    """Write one GM integer on A5, bypassing the scalar L1 data cache.
+
+    When publishing a ready flag, order earlier payload writes before this store.
+    """
     span = _get_span_or_capture()
     if isinstance(value, ir.ConstInt) and value.dtype == DataType.INDEX:
         value = value.value

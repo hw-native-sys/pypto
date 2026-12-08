@@ -17,6 +17,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -43,6 +44,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
+#include "pypto/ir/transforms/utils/scalar_device_access.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -61,6 +63,27 @@ using tile_conversion_utils::MakeZeroOffsets;
 using transform_utils::FlattenToStmts;
 
 namespace {
+
+// The loop condition has no statement prologue. Apply expression-only scalar
+// conversions after the loop-carried operands have been remapped.
+class PollConditionConverter : public IRMutator {
+ protected:
+  ExprPtr VisitExpr_(const VarPtr& var) override { return var; }
+  ExprPtr VisitExpr_(const IterArgPtr& arg) override { return arg; }
+
+  ExprPtr VisitExpr_(const CallPtr& op) override {
+    auto call = As<Call>(IRMutator::VisitExpr_(op));
+    if (As<GlobalVar>(call->op_) || !As<ScalarType>(call->GetType())) return call;
+    const auto* entry = OpConversionRegistry::GetInstance().Lookup(call->op_->name_);
+    if (!entry) return call;
+    CHECK_SPAN(entry->input_reqs.empty(), call->span_)
+        << "Polling condition requires a statement to stage operands for " << call->op_->name_;
+    auto result = entry->func(call->args_, call->kwargs_, call->span_, {});
+    CHECK_SPAN(result.prologue.empty(), call->span_)
+        << "Polling condition requires a statement prologue for " << call->op_->name_;
+    return result.result;
+  }
+};
 
 std::string MakeTileValueName(const std::string& source_name) {
   return auto_name::BuildName(auto_name::GetBaseName(source_name), "", "tile");
@@ -1514,6 +1537,13 @@ class TensorToTileMutator : public TypePropagatingMutator {
             InheritCachePolicy(converted->return_vars_[i], yield->yield_values_[i]);
           }
         }
+      }
+    }
+    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
+      if (transform_utils::ContainsScalarDeviceLoad(converted->condition_)) {
+        auto updated = MutableCopy(converted);
+        updated->condition_ = PollConditionConverter().VisitExpr(converted->condition_);
+        converted = std::move(updated);
       }
     }
     stmts.push_back(converted);
