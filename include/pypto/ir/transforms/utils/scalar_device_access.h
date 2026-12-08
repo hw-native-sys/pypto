@@ -12,6 +12,7 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_SCALAR_DEVICE_ACCESS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_SCALAR_DEVICE_ACCESS_H_
 
+#include "pypto/ir/expr.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/transforms/base/visitor.h"
 
