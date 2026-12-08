@@ -70,7 +70,7 @@ An explicit earlier `tget_scale_addr` also invalidates the state. Consequently, 
 
 For a scale tile produced directly by `tile.extract`, codegen associates its
 destination with the corresponding MX data operand before emitting `textract`.
-MX Cube programs select PyPTO addressing even when the caller requests the PTOAS planner. At level3 the scale destination for both `tmov` and `textract` is allocated at
+MX Cube programs require the PYPTO or DSA_RP memory planner. At level3 the scale destination for both `tmov` and `textract` is allocated at
 `payload_byte_address >> 4`. A fixed payload address folds to a constant.
 For a dynamic payload address codegen emits `arith.shrui`. Boxed L0 slices
 use the physical pointer from the live tile descriptor because their logical

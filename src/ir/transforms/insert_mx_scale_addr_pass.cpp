@@ -25,7 +25,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -47,8 +46,6 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
-#include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -67,21 +64,6 @@ bool IsResolvedMxScaleDataPair(const VarPtr& scale, const VarPtr& data) {
   const bool is_right = *scale_space == MemorySpace::RightScale && *data_space == MemorySpace::Right;
   return is_left || is_right;
 }
-
-class MxPipePlannerRewriter : public IRMutator {
- protected:
-  ExprPtr VisitExpr_(const CallPtr& call) override {
-    if (!(IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe")) ||
-        !call->GetKwarg<bool>(kAttrPtoasPlanMemory, false)) {
-      return IRMutator::VisitExpr_(call);
-    }
-    auto updated = MutableCopy(call);
-    for (auto& [key, value] : updated->kwargs_) {
-      if (key == kAttrPtoasPlanMemory) value = false;
-    }
-    return updated;
-  }
-};
 
 class MxScaleAddrInserter : public IRMutator {
  public:
@@ -336,14 +318,12 @@ class MxScaleAddrInserter : public IRMutator {
   }
 };
 
-FunctionPtr UseMxAddressPlanner(const FunctionPtr& func, const StmtPtr& body) {
-  auto new_body = MxPipePlannerRewriter().VisitStmt(body);
-  if (new_body == func->body_ && !func->GetAttr<bool>(kAttrPtoasPlanMemory, false)) return func;
+FunctionPtr TransformInsertMxScaleAddr(const FunctionPtr& func) {
+  MxScaleAddrInserter inserter;
+  auto new_body = inserter.RewriteBody(func->body_);
+  if (new_body.get() == func->body_.get()) return func;
   auto updated = MutableCopy(func);
-  updated->body_ = std::move(new_body);
-  for (auto& [key, value] : updated->attrs_) {
-    if (key == kAttrPtoasPlanMemory) value = false;
-  }
+  updated->body_ = new_body;
   return updated;
 }
 
@@ -353,41 +333,12 @@ namespace pass {
 
 Pass InsertMxScaleAddr() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
-    auto new_functions = program->functions_;
-    std::map<std::string, std::vector<std::string>> peers;
-    std::set<std::string> addressed;
-    std::vector<std::string> pending;
+    std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
     for (const auto& [gvar, func] : program->functions_) {
       if (IsInCoreType(func->func_type_)) {
-        auto body = MxScaleAddrInserter().RewriteBody(func->body_);
-        if (body != func->body_) {
-          new_functions[gvar] = UseMxAddressPlanner(func, body);
-          addressed.insert(func->name_);
-          pending.push_back(func->name_);
-        }
-      } else if (func->func_type_ == FunctionType::Group) {
-        std::string first_member;
-        for (const auto& call : CollectInnerCalls(func, program)) {
-          const auto& member = call.inner_callee;
-          if (!IsInCoreType(member->func_type_)) continue;
-          if (first_member.empty()) {
-            first_member = member->name_;
-          } else if (first_member != member->name_) {
-            peers[first_member].push_back(member->name_);
-            peers[member->name_].push_back(first_member);
-          }
-        }
-      }
-    }
-    // Grouped kernels share one PTOAS planner setting.
-    while (!pending.empty()) {
-      auto name = pending.back();
-      pending.pop_back();
-      for (const auto& peer : peers[name]) {
-        if (!addressed.insert(peer).second) continue;
-        auto& func = new_functions.at(program->GetGlobalVar(peer));
-        func = UseMxAddressPlanner(func, func->body_);
-        pending.push_back(peer);
+        new_functions[gvar] = TransformInsertMxScaleAddr(func);
+      } else {
+        new_functions[gvar] = func;
       }
     }
     return std::make_shared<Program>(std::move(new_functions), program->name_, program->span_);

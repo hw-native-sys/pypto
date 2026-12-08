@@ -262,8 +262,6 @@ class TestQuantMxCodegen:
         ("case", "slot_num", "planner"),
         [
             pytest.param("direct", 4, passes.MemoryPlanner.PYPTO, id="direct-4"),
-            # Quantizing the RHS and passing its scale to the cube uses both
-            # orientations of a boxed Vec scale.
             pytest.param("direct", 4, passes.MemoryPlanner.PTOAS, id="direct-4-ptoas"),
             pytest.param("none", 4, passes.MemoryPlanner.PYPTO, id="none-4"),
             pytest.param("split", 4, passes.MemoryPlanner.PYPTO, id="split-4"),
@@ -333,6 +331,10 @@ class TestQuantMxCodegen:
         }[case]
         config = RunConfig(platform="a5", save_kernels_dir=str(tmp_path))
         with passes.PassContext(pass_verification_instruments, memory_planner=planner):
+            if planner == passes.MemoryPlanner.PTOAS:
+                with pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"):
+                    kernel.compile(config=config)
+                return
             if slot_num == 2:
                 with pytest.raises(ValueError, match="slot_num=2 is insufficient for 4"):
                     kernel.compile(config=config)
@@ -340,15 +342,6 @@ class TestQuantMxCodegen:
             compiled = kernel.compile(config=config)
         mlir = "\n".join(path.read_text() for path in Path(compiled.output_dir).rglob("*.pto"))
         assert "pto.tmatmul.mx" in mlir
-        if case == "direct" and planner == passes.MemoryPlanner.PTOAS:
-            # Both Vec descriptors alias the packed scale bytes through one typed reshape.
-            assert any(
-                "pto.treshape" in line
-                and line.count("loc=vec, dtype=!pto.f8E8M0") == 2
-                and "blayout=row_major, slayout=row_major" in line
-                and "blayout=col_major, slayout=col_major" in line
-                for line in mlir.splitlines()
-            )
         assert "pto.tget_scale_addr" not in mlir
         assert "pto.alloc_tile addr =" in mlir
         scale_pops = [line for line in mlir.splitlines() if "pto.tpop" in line and "f8E8M0" in line]

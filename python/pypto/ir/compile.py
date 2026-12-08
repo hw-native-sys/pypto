@@ -305,8 +305,11 @@ def _run_pass_pipeline(  # noqa: PLR0913
         sync = sync_strategy if sync_strategy is not None else _passes.AutoSyncStrategy.EVENT
     validate_sync_strategy(sync, effective_backend_type)
     if mplan == _passes.MemoryPlanner.PTOAS and uses_mx_cube(program):
-        mplan = _passes.MemoryPlanner.PYPTO
-        logger.info("Using the PyPTO memory planner for MX Cube scale addresses")
+        raise ValueError(
+            "MemoryPlanner.PTOAS does not support MX Cube operators: "
+            "their scale addresses require explicit placement. "
+            "Select MemoryPlanner.PYPTO or MemoryPlanner.DSA_RP."
+        )
     ctx = _passes.PassContext(
         instruments,
         vlevel,
@@ -461,11 +464,10 @@ def compile(  # noqa: PLR0913
             ``MemoryPlanner.PTOAS`` skips the opportunistic lifetime reuse
             (MemoryReuse) and address assignment (AllocateMemoryAddr), emits no
             ``pto.alloc_tile addr``, and lets the ptoas PlanMemory pass do both at
-            ``--pto-level=level2``. Programs with MX Cube consumers use the PyPTO
-            planner so their scale addresses follow the payload addresses.
-            MaterializeSemanticAliases preserves required aliasing (loop-carried accumulators, in-place ops)
-            as a shared ``tile_buf`` handle that ptoas keeps as one
-            buffer.
+            ``--pto-level=level2``. MaterializeSemanticAliases still runs, so
+            semantics-required aliasing (loop-carried accumulators, in-place ops)
+            is preserved as a shared ``tile_buf`` handle that ptoas keeps as one
+            buffer. MX Cube operators require PYPTO or DSA_RP.
         enable_pypto_l0c_double_buffer: Legacy compatibility flag. ``None``
             inherits the stored setting from an outer ``PassContext`` (else
             ``False``). Automatic dbC is disabled for PYPTO and DSA_RP;

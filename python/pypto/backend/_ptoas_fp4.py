@@ -26,8 +26,6 @@ _MX_CUBE_OPS = frozenset(
     ir.get_op(name).name
     for name in (
         "tensor.matmul_mx",
-        "tile.bind_scale_addr",
-        "tile.tget_scale_addr",
         "tile.matmul_mx",
         "tile.matmul_mx_acc",
         "tile.matmul_mx_bias",

@@ -65,7 +65,7 @@ after = passes.insert_mx_scale_addr()(passes.infer_tile_memory_space()(program))
 ### 直接抽取到 L0 scale buffer
 
 对于由 `tile.extract` 直接生成的 scale tile，codegen 在发射 `textract` 之前将目标与
-对应的 MX data 操作数配对。含 MX Cube 的程序即使请求 PTOAS planner 也会使用 PyPTO 地址规划。在 level3 中，`tmov` 和 `textract` 的 scale 目的地址均在分配时按
+对应的 MX data 操作数配对。含 MX Cube 的程序需要使用 PYPTO 或 DSA_RP 内存规划器。在 level3 中，`tmov` 和 `textract` 的 scale 目的地址均在分配时按
 `payload_byte_address >> 4` 设置。常量地址在编译期折叠，动态地址生成 `arith.shrui`。
 盒式 L0 子视图的逻辑 MemRef 偏移不同于物理分形偏移，因此从有效的 tile 描述符取得物理地址。
 直接 scale 抽取要求先定义配对的 data tile，且 scale 结果直接传给配对的 MX 绑定（中间不经过别名），

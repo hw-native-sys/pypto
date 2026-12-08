@@ -214,7 +214,7 @@ class Program:
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
     @pl.program
     class Program:
@@ -306,8 +306,7 @@ class Program:
         result = pl.matmul_mx_acc(result, lhs1, scale1, rhs, right_scale)
         pl.store(result, [0, 0], out)
 """)
-    pipeline = _run_default_pipeline(program, planner=passes.MemoryPlanner.PTOAS)
-    assert pipeline.memory_planner == passes.MemoryPlanner.PYPTO
+    pipeline = _run_default_pipeline(program)
     mlir = codegen.PTOCodegen().generate(pipeline.transformed_program)
     assert "pto.tget_scale_addr" not in mlir
     if slot == "1":
@@ -320,8 +319,7 @@ class Program:
     assert "GetScaleAddr(" not in cpp
 
 
-@pytest.mark.ptoas_compile
-def test_group_with_loop_carried_mx_scale_uses_pypto_addresses(tmp_path):
+def test_group_with_loop_carried_mx_scale_preserves_ptoas_planner():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.AIC)
@@ -368,19 +366,20 @@ def test_group_with_loop_carried_mx_scale_uses_pypto_addresses(tmp_path):
             self.cube(a, b, sa, sb, out, count)
             self.vec()
 
-    pipeline = _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+    with pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"):
+        _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+    pipeline = _run_default_pipeline(Program)
     groups, _ = pto_backend._build_group_mapping(pipeline.transformed_program)
     members = groups["main"]
     assert len(members) == 2
-    assert pto_backend._group_memory_planner(members, pipeline.memory_planner) == passes.MemoryPlanner.PYPTO
+    assert pipeline.memory_planner == passes.MemoryPlanner.PYPTO
+    assert pto_backend._group_memory_planner(members, pipeline.memory_planner) == passes.MemoryPlanner.PTOAS
     module = ir.Program(members, "main", Program.span)
-    mlir = codegen.PTOCodegen().generate(module)
-    assert mlir.count("pto.tmatmul.mx ") == 2
-    assert "pto.tget_scale_addr" not in mlir
-    assert _assemble_mx(mlir, tmp_path).count("TMATMUL_MX(") == 2
+    with pytest.raises(ValueError, match="MX Cube scale addresses require"):
+        codegen.PTOCodegen().generate(module, emit_tile_addr=False)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_rejects_scale_before_paired_data(planner):
     """A scale-first write may outlive the data slot reused by the previous pair."""
 
@@ -420,7 +419,7 @@ def test_mx_scale_extract_rejects_scale_before_paired_data(planner):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_accepts_defined_inplace_data_alias(tmp_path, planner):
     """SetValidShape updates an existing descriptor without allocating another L0 tile."""
 
@@ -453,7 +452,7 @@ def test_mx_scale_extract_accepts_defined_inplace_data_alias(tmp_path, planner):
     assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_mx_scale_extract_shared_data_lifetimes(planner, alias, overlap):
@@ -498,7 +497,7 @@ class Program:
         assert "pto.tmatmul.mx.acc" in _emit_incore_mlir(program, planner=planner)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(
     "producer", ["bound-extract", "bound-extract-reuse", "move", "move-alias", "extract-alias"]
 )
@@ -571,7 +570,7 @@ class Program:
         assert "pto.tmatmul.mx.acc" in _emit_incore_mlir(program, planner=planner)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("control", ["if", "for", "while", "for-iter", "while-iter"])
 @pytest.mark.parametrize("same_side", [False, True])
 def test_mx_scale_extract_tracks_control_flow_scale_lifetimes(planner, control, same_side):
@@ -661,7 +660,7 @@ class Program:
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_accepts_dominating_reshape(tmp_path, planner):
     # The reshape may define a fresh pto.treshape handle rather than alloc_tile.
     @pl.program
@@ -691,7 +690,7 @@ def test_mx_scale_extract_accepts_dominating_reshape(tmp_path, planner):
     assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("side, offset", [("left", 128), ("left", 512), ("right", 128)])
 @pytest.mark.parametrize("write_into", [False, True])
 def test_mx_scale_extract_uses_runtime_binding_for_boxed_l0_subview(
@@ -780,7 +779,7 @@ class Program:
         assert "TMATMUL_MX(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("share_parent", [False, True])
 def test_mx_scale_extract_boxed_l0_subview_backing_lifetimes(planner, share_parent):
     # Row-major MemRefs make two row windows of one boxed parent look disjoint.
@@ -951,6 +950,15 @@ class TestMxMatmulCodegen:
                 out = pl.assemble(out, pl.matmul_mx(a, sa, b, sb), [0, 0])
                 return out
 
+        if planner == passes.MemoryPlanner.PTOAS:
+            with pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"):
+                ir.compile(
+                    Program,
+                    backend_type=BackendType.Ascend950,
+                    memory_planner=planner,
+                    output_dir=str(tmp_path),
+                )
+            return
         mlir = _emit_incore_mlir(Program, planner=planner)
         lhs_token = "f4E2M1x2" if lhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
         rhs_token = "f4E2M1x2" if rhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
@@ -1353,7 +1361,9 @@ class TestMxMatmulCodegen:
                 pl.assemble(scale_out, scale, [0, 0])
                 return data_out, scale_out
 
-        optimized = _run_default_pipeline(Program).transformed_program
+        pipeline = _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+        assert pipeline.memory_planner == passes.MemoryPlanner.PTOAS
+        optimized = pipeline.transformed_program
         kernel = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
         scale_params = [
             param.type
