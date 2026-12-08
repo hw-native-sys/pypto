@@ -1762,18 +1762,28 @@ def test_dynamic_acc_nz_store_blocks_valid_rows(phase):
             source: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
             raw: pl.Scalar[pl.INDEX],
             out: pl.Tensor[[64, 64], pl.FP16, pl.NZ],
-        ):
+        ) -> pl.Tensor[[64, 64], pl.FP16, pl.NZ]:
             rows = pl.min(pl.max(raw, minimum), 2) * 16
             window = pl.tile.set_validshape(source, rows, 16)
             stored = pl.tile.store(window, [16, 16], out, st_phase=phase)
             return stored
 
-    after = passes.block_nz_tensor_views()(Before)
-    store = _store_call(after)
-    assert _values(_elements(store.args[1])) == [0, 1, 1, 0, 0]
-    sizes = _elements(store.args[3])
-    assert _values([sizes[0], sizes[1], sizes[3], sizes[4]]) == [1, 1, 16, 16]
-    assert not isinstance(sizes[2], ir.ConstInt)
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            source: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
+            raw: pl.Scalar[pl.INDEX],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
+        ) -> pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            rows = pl.min(pl.max(raw, minimum), 2) * 16
+            window = pl.tile.set_validshape(source, rows, 16)
+            stored = pl.tile.store(window, [0, 1, 1, 0, 0], out, [1, 1, rows // 16, 16, 16], st_phase=phase)
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.usefixtures("ascend_backend")
