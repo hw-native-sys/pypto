@@ -372,20 +372,27 @@ def _mixed_rhs(
     b_float: pl.Tensor[[64, 32], pl.FP16],
     b_fp8: pl.Tensor[[64, 64], pl.FP8E4M3FN],
     sb: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+    first_reference: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
     reference: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
     out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
     flag: pl.Scalar[pl.INT64],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
         panel = pl.slice(b_fp8, [64, 32], [0, 32])
-        # This additional use makes the GM panel a Mat tile even at full width.
+        first = pl.slice(b_fp8, [64, 32], [0, 0])
+        # Direct matrix uses keep both GM panels in Mat before the join.
+        first_reference = pl.assemble(first_reference, pl.matmul_mx(a, sa, first, sb), [0, 0])
         reference = pl.assemble(reference, pl.matmul_mx(a, sa, panel, sb), [0, 0])
-        if flag == 0:
-            rhs = pl.yield_(pl.cast(b_float, pl.FP8E4M3FN))
+        if flag < 2:
+            if flag == 0:
+                inner = pl.yield_(pl.cast(b_float, pl.FP8E4M3FN))
+            else:
+                inner = pl.yield_(first)
+            rhs = pl.yield_(inner)
         else:
             rhs = pl.yield_(panel)
         out = pl.assemble(out, pl.matmul_mx(a, sa, rhs, sb), [0, 0])
-    return reference, out
+    return first_reference, reference, out
 
 
 def _mixed_rhs_cases():
@@ -414,17 +421,21 @@ def _mixed_rhs_cases():
         TensorSpec(
             "sb", [2, 32], DataType.FP8E8M0, init_value=lambda: torch.ones(2, 32).to(torch.float8_e8m0fnu)
         ),
+        TensorSpec("first_reference", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
         TensorSpec("reference", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
         TensorSpec("out", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
     ]
-    for flag in (0, 1):
+    for flag in (0, 1, 2):
 
         def golden(values, flag=flag):
             lhs = values["a"].float()
             panel = values["b_fp8"].float()[:, 32:]
+            first = values["b_fp8"].float()[:, :32]
+            operands = (values["b_float"].float(), first, panel)
             return {
+                "first_reference": lhs @ first,
                 "reference": lhs @ panel,
-                "out": lhs @ (values["b_float"].float() if flag == 0 else panel),
+                "out": lhs @ operands[flag],
             }
 
         yield st.case(
