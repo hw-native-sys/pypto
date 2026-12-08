@@ -688,8 +688,6 @@ class ConsumerSpaceCollector : public IRVisitor {
       // reach first (see MergeConsumerReq).
       if (!inserted) MergeConsumerReq(&ins_it->second, req);
     }
-    PropagateFp8Boxing();
-
     // Low-bit producers can themselves need aligned operands before their
     // instruction executes. Follow data dependencies independently of the
     // memory-space demand: TCVT/TTRANS compute in Vec, and a reshape whose
@@ -868,29 +866,6 @@ class ConsumerSpaceCollector : public IRVisitor {
   }
 
  private:
-  void PropagateFp8Boxing() {
-    std::vector<const Var*> pending;
-    std::unordered_set<const Var*> seen;
-    for (const auto& [var, req] : consumer_reqs_) {
-      if (NeedsFp8Boxing(var, req) && fp8_value_edges_.count(var) && seen.insert(var).second) {
-        pending.push_back(var);
-      }
-    }
-    // Phi inputs and outputs share one descriptor, including loop backedges.
-    while (!pending.empty()) {
-      const auto* var = pending.back();
-      pending.pop_back();
-      const auto boxed = consumer_reqs_.at(var);
-      if (!NeedsFp8Boxing(var, boxed)) continue;
-      for (const auto* next : fp8_value_edges_.at(var)) {
-        if (!seen.insert(next).second) continue;
-        auto [it, inserted] = consumer_reqs_.try_emplace(next, boxed);
-        if (!inserted) MergeConsumerReq(&it->second, boxed);
-        if (NeedsFp8Boxing(next, it->second)) pending.push_back(next);
-      }
-    }
-  }
-
   const OpConversionRegistry& registry_;
   const backend::AscendCrossCoreSpec* mat_spec_;
   bool in_resident_region_ = false;

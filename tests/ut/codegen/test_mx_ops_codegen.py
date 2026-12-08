@@ -1881,7 +1881,8 @@ class Program:
                 return pl.assemble(out, pl.matmul_mx(a, a_s, pl.cast(b, rhs_dtype), b_s), [0, 0])
 
         physical_n = (n + 31) // 32 * 32
-        optimized = _run_default_pipeline(Program)
+        pipeline = _run_default_pipeline(Program)
+        optimized = pipeline.transformed_program
         groups, ungrouped = pto_backend._build_group_mapping(optimized)
         assert len(groups) == 1
         assert not ungrouped
@@ -1890,7 +1891,7 @@ class Program:
         mlir, _, _ = pto_backend._generate_pto_bundle(
             grouped,
             skip_ptoas=False,
-            memory_planner=passes.MemoryPlanner.PYPTO,
+            memory_planner=pipeline.memory_planner,
             emit_source_loc=False,
             is_group=True,
         )
@@ -1968,7 +1969,8 @@ class Program:
         return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
 """
         )
-        optimized = _run_default_pipeline(program)
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
         groups, ungrouped = pto_backend._build_group_mapping(optimized)
         if groups:
             assert len(groups) == 1 and not ungrouped
@@ -1977,7 +1979,7 @@ class Program:
             mlir, _, _ = pto_backend._generate_pto_bundle(
                 grouped,
                 skip_ptoas=False,
-                memory_planner=passes.MemoryPlanner.PYPTO,
+                memory_planner=pipeline.memory_planner,
                 emit_source_loc=False,
                 is_group=True,
             )
@@ -2115,7 +2117,8 @@ class Program:
                     vec = pl.add(pl.cast(rhs, pl.FP16), c)
                     return pl.assemble(mx_out, mx, [0, 0]), pl.assemble(vec_out, vec, [0, 0])
 
-        optimized = _run_default_pipeline(Program)
+        pipeline = _run_default_pipeline(Program)
+        optimized = pipeline.transformed_program
         groups, ungrouped = pto_backend._build_group_mapping(optimized)
         assert len(groups) == 1
         assert not ungrouped
@@ -2124,7 +2127,7 @@ class Program:
         mlir, _, _ = pto_backend._generate_pto_bundle(
             grouped,
             skip_ptoas=False,
-            memory_planner=passes.MemoryPlanner.PYPTO,
+            memory_planner=pipeline.memory_planner,
             emit_source_loc=False,
             is_group=True,
         )
@@ -2140,7 +2143,9 @@ class Program:
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("n", [16, 48])
     @pytest.mark.parametrize("use_while", [False, True])
-    def test_tensor_matmul_mx_cast_rhs_loop_backedge(self, n, use_while, tmp_path):
+    @pytest.mark.parametrize("seed_from_gm", [False, True])
+    def test_tensor_matmul_mx_cast_rhs_loop_backedge(self, n, use_while, seed_from_gm, tmp_path):
+        seed = "b_fp8" if seed_from_gm else "pl.cast(b, pl.FP8E4M3FN)"
         loop = (
             "for i, carried in pl.while_(init_values=(0, seed)):\n"
             "            pl.cond(i < flag)\n"
@@ -2165,16 +2170,18 @@ class Program:
         a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
         a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
         b: pl.Tensor[[64, {n}], pl.FP16],
+        b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
         c: pl.Tensor[[64, {n}], pl.FP16],
         b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
         flag: pl.Scalar[pl.INT64],
         out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
     ):
-        seed = pl.cast(b, pl.FP8E4M3FN)
+        seed = {seed}
         {loop.replace("0:n", f"0:{n}")}
 """
         )
-        optimized = _run_default_pipeline(program)
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
         groups, ungrouped = pto_backend._build_group_mapping(optimized)
         assert len(groups) == 1
         assert not ungrouped
@@ -2183,13 +2190,66 @@ class Program:
         mlir, _, _ = pto_backend._generate_pto_bundle(
             grouped,
             skip_ptoas=False,
-            memory_planner=passes.MemoryPlanner.PYPTO,
+            memory_planner=pipeline.memory_planner,
             emit_source_loc=False,
             is_group=True,
         )
         physical_n = (n + 31) // 32 * 32
         matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
         assert f"loc=right, dtype={_PTO_FP8_SPELLING[pl.FP8E4M3FN]}, rows=64, cols={physical_n}" in matmul
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32, 48])
+    @pytest.mark.parametrize(("use_slice", "reuse_gm"), [(False, False), (True, False), (False, True)])
+    def test_tensor_matmul_mx_mixed_fp8_rhs_branches(self, n, use_slice, reuse_gm, tmp_path):
+        direct = "out = pl.assemble(out, pl.matmul_mx(a, a_s, b_fp8, b_s), [0, 0])" if reuse_gm else ""
+        gm_value = f"pl.slice(b_fp8, [64, {n}], [0, 0])" if use_slice else "b_fp8"
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b_fp16: pl.Tensor[[64, {n}], pl.FP16],
+        b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        flag: pl.Scalar[pl.INT64],
+        out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+    ) -> pl.Tensor[[16, {n}], pl.FP32]:
+        {direct}
+        if flag == 0:
+            b = pl.cast(b_fp16, pl.FP8E4M3FN)
+            rhs = pl.yield_(b)
+        else:
+            b = {gm_value}
+            rhs = pl.yield_(b)
+        return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmuls = [line for line in mlir.splitlines() if "pto.tmatmul.mx " in line]
+        assert len(matmuls) == 1 + int(reuse_gm)
+        for matmul in matmuls:
+            assert f"loc=right, dtype={_PTO_FP8_SPELLING[pl.FP8E4M3FN]}, rows=64, cols={physical_n}" in matmul
+            assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}" in matmul
         _assemble_mx(mlir, tmp_path)
 
 
