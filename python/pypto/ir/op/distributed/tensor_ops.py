@@ -561,11 +561,11 @@ def allgather(
 ) -> Call:
     """Build a ``pld.tensor.allgather(input, target, signal)`` Call.
 
-    Unified 3-arg push-based form for both paths.  Arg roles:
+    All engines require three operands:
       arg[0] = local_data — this rank's single chunk, Tensor [1, SIZE]
                             (InCore) or [1, SIZE] staging window (HOST)
       arg[1] = target     — DistributedTensor [NR, SIZE] result window
-      arg[2] = signal     — DistributedTensor INT32 barrier
+      arg[2] = signal     — required INT32 DistributedTensor window
 
     **InCore composite:** each rank pushes its chunk into every peer's
     ``target`` row ``my_rank`` via ``pld.tile.put``, then notify/wait barrier;
@@ -583,7 +583,8 @@ def allgather(
         local_data: This rank's single chunk — Tensor [1, SIZE] (InCore) or
             [1, SIZE] DistributedTensor staging window (HOST).
         target: DistributedTensor [NR, SIZE] result window (window-as-result).
-        signal: Window-bound INT32 barrier tensor.
+        signal: INT32 barrier window for the default engine. CCU requires a
+            [NR, 1] window in its domain for task ordering.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call(

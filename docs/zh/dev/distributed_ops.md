@@ -144,7 +144,7 @@ enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
 enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / defer_wait
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put、remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
-enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU = 2 };
+enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3 };
 ```
 
 | 枚举 | 变体 | 含义 |
@@ -160,7 +160,9 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU = 2 };
 | `ReduceOp` | `kMin` | 对所有参与 rank 的窗口切片做最小值规约 |
 | `ReduceOp` | `kProd` | 对所有参与 rank 的窗口切片做乘法规约 |
 | `CommEngine` | `kURMA` | URMA 异步传输引擎 |
-| `CommEngine` | `kDefault`、`kCCU` | 默认集合通信 lowering 或 CCU 实现 |
+| `CommEngine` | `kDefault` | 默认集合通信降低（lowering） |
+| `CommEngine` | `kCCU_SCHED` | CCU AllGather 直接写入对端 HBM |
+| `CommEngine` | `kCCU_MS` | CCU AllGather 经 CCU MS 暂存后写入对端 HBM |
 
 DSL 在 `pld` 下提供这五种枚举。C++ 类型推导器会校验 IR 中保存的整数值。
 
@@ -659,49 +661,26 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 
 ### `pld.tensor.allgather`
 
-在 Ascend950（`a5`）上，`pld.CommEngine.CCU_SCHED` 和 `pld.CommEngine.CCU_MS` 通过 Simpler 的域绑定 ABI v2
-编译并执行 CHIP BF16 allgather。输入 `[1, N]`、目标 `[NR, N]` 和 INT32 signal
-`[NR, 1]` 必须是连续、完整的 ND 窗口，尺寸为静态正整数，支持 2–64 个 rank。
-每次直线调用的三个窗口必须同域，输入和目标必须独立。一个 CHIP 可在多次调用中使用不同域。
-默认引擎沿用 HOST/InCore 实现。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
-
-```text
-pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
+```python
+target = pld.tensor.allgather(local_data, target, signal)  # CommEngine.Default
+target_sched = pld.tensor.allgather(x_sched, target_sched, signal_sched, engine=pld.CommEngine.CCU_SCHED)
+target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngine.CCU_MS)
 ```
 
-从每个 rank 收集一个 `[1, SIZE]` 本地分块到窗口绑定的 `target` 并返回它——即**窗口即结果**
-（window-as-result）形式。与 `allreduce` 不同，`target` 不是本 rank 的切片：它是完整的
-聚合矩阵，因此其首个维度是 rank 数，末维度是一个分块。
+每个 rank 提供一行 `[1, SIZE]`。调用返回绑定到窗口的 `DistributedTensor` 目标张量，其中按 rank 顺序存放全部 `NR` 行。输入和目标使用独立缓冲区可避免跨 rank 数据竞争。
 
-```text
-local_data : Tensor[[1, SIZE]]                 -- 本 rank 的分块
- target    : DistributedTensor[[NR, SIZE]]     -- 聚合结果
- signal    : DistributedTensor[[NR, 1]] INT32
-```
+| 引擎与执行层级 | 输入 | 必传 INT32 信号窗口 | 搬运方式 |
+| ---- | ---- | ---- | ---- |
+| `Default`，HOST | DistributedTensor 暂存窗口 | `[NR]` 或 `[NR, 1]` | 内建算子将本地行推送到各对端 |
+| `Default`，InCore | 本地 Tensor | `[NR, 1]` | `pld.tile.put` 写入各对端的第 `my_rank` 行，随后执行屏障并清理信号 |
+| `CCU_SCHED`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 直接写入对端 HBM |
+| `CCU_MS`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 经 MS 暂存后写入对端 HBM |
 
-**形状约定。** 推导器按结构（而非编译期常量）比较 `target.shape[1]` 与
-`local_data.shape[1]`，因此两侧共享的符号是可接受的——运行时分块宽度亦然。轨道的
-`[TP, width * D]` 形式因此合法；`[TP * width, D]` 则不然，会在 IR 构造阶段以
-*"target SIZE must equal input SIZE"* 被拒绝。
+**CCU 通信域。** Ascend950（`a5`）通过 Simpler 的域绑定 ABI v2 支持 2–64 个 rank 上的 CHIP 直线调用。输入、目标和信号必须是同域、形状为静态正整数的完整连续 ND 窗口。信号窗口参与任务依赖，跨 rank 握手由 CCU 通道完成。在同一组 worker 上使用两种 CCU 模式时，每种模式各用一组独立的三个窗口。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
-**下降（Lowering）。** 基于推送：每个对端一次 `pld.tile.put`，把本 rank 的分块写入
-该对端 `target` 的第 `my_rank` 行，随后一次屏障，再是自清除的收尾。没有任何拉取。
-中转暂存块被限制在一个 16 KiB 分块内，传输由 `pld.tile.put` 自身分块，因此 composite
-不产生自己的分块循环，运行时范围的分块方式与静态范围完全一致（分块规则见
-[`pld.tensor.allreduce`](#pldtensorallreduce)）。任何符号范围都必须由内核标量、循环
-变量或物理张量形状参数在运行时绑定；仅类型元数据的符号会在 PTO codegen 阶段被拒绝。
+**默认路径的形状约定。** 目标形状为 `[NR, SIZE]`。目标末维与输入末维必须结构相等，可以是两者共用的运行时分块宽度。输入行宽为 `width * D` 时使用 `[TP, width * D]`。`[TP * width, D]` 会在 IR 构造时报 *“target SIZE must equal input SIZE”*。
 
-**类型约定。** 推导器由两条执行路径共用，因此接受两者所需的形式：`local_data`
-可以是普通 `Tensor` **或** `DistributedTensor`（HOST builtin 经 `[1, SIZE]` 的
-`DistributedTensor` 暂存窗口提交；InCore 传入普通分块）；`target` 必须是窗口绑定的
-`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 可以是 **`[NR]` 或 `[NR, 1]`**
-的 INT32；且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程
-数据竞争。
-
-InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
-为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
-而一维 `[NR]` 仅适用于 HOST。为 ring `allreduce` 设计的信号（`[2*(NR-1), NR]`）
-在两条路径上都不能与本集合通信算子共用，应给它独立的窗口。
+**默认 InCore 降低（lowering）。** `pld.tile.put` 使用最多 16 KiB 的中转缓冲区，对静态和运行时宽度执行分块搬运。符号维度须绑定到内核标量、循环变量或实际张量的形状参数，供 PTO 代码生成使用。屏障为每个 rank 索引一个信号槽。ring allreduce 的 `[2*(NR-1), NR]` 信号应使用独立窗口。详见 [allreduce 的分块规则](#pldtensorallreduce)。
 
 ### `pld.tensor.reduce_scatter`
 

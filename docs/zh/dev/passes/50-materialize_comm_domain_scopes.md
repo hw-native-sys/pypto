@@ -36,10 +36,11 @@ Gather session 绑定到目标窗口。`remote_load`/`remote_store` 和
 时直接报错，不分析 peer rank；同一分配的两个 view 不能靠拆域解决冲突。
 MTE 只是编译器内部分类，不是运行时 workspace engine 名称。
 
-通信域按 **设备覆盖范围、内存来源、引擎类别** 分组。范围相同的独立 MTE 和 URMA
-buffer 会分到不同域：MTE 的工作区列表为空，URMA 使用 `engines=["urma"]`。
-没有引擎需求的本地 buffer 可加入兼容分组：只有 URMA 的分组可以包含它们；两类引擎
-都存在时，它们加入默认的非 URMA 分组。域和 slot 的顺序由分配顺序确定。
+通信域按 **设备覆盖范围、内存来源和引擎** 分组。MTE、URMA、CCU_SCHED 和 CCU_MS
+各用独立的域。MTE 的工作区列表为空，URMA 请求 `urma`，两种 CCU 域分别请求带相应模式的 `ccu`。
+同一底层分配需要两种引擎时，编译器报错。在相同的设备覆盖范围和内存来源下，若只有一种引擎，
+仅供本地使用的窗口加入该引擎的域；若有多种引擎或没有引擎，则加入工作区列表为空的默认域。
+域和窗口槽位的顺序由分配顺序确定。
 
 集合通信（collective）逐操作数收集引擎需求：普通 collective 的远端数据、signal
 和远端读取的 send counts 使用 MTE；indexed all-to-all-v 仅 target 使用 URMA，

@@ -161,7 +161,7 @@ enum class NotifyOp : int { kAtomicAdd = 0, kSet = 1 };   // pld.system.notify
 enum class WaitCmp  : int { kEq = 0,        kGe = 1 };     // pld.system.wait / defer_wait
 enum class AtomicType : int { kNone = 0,    kAdd = 1 };    // pld.tensor.put, remote_store
 enum class ReduceOp : int { kSum = 0, kMax = 1, kMin = 2, kProd = 3 };  // pld.tensor.allreduce
-enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU = 2 };
+enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU_SCHED = 2, kCCU_MS = 3 };
 ```
 
 | Enum | Variant | Meaning |
@@ -177,7 +177,9 @@ enum class CommEngine : int { kDefault = 0, kURMA = 1, kCCU = 2 };
 | `ReduceOp` | `kMin` | min-reduce every participating rank's window slice |
 | `ReduceOp` | `kProd` | product-reduce every participating rank's window slice |
 | `CommEngine` | `kURMA` | URMA asynchronous transfer engine |
-| `CommEngine` | `kDefault`, `kCCU` | Default collective lowering or CCU implementation |
+| `CommEngine` | `kDefault` | Default collective lowering |
+| `CommEngine` | `kCCU_SCHED` | CCU AllGather with direct writes to peer HBM |
+| `CommEngine` | `kCCU_MS` | CCU AllGather staged through CCU MS |
 
 The DSL exposes all five enums under `pld`. The C++ type deducer validates the stored integers.
 
@@ -777,57 +779,26 @@ ready barrier absorbs cross-rank launch skew.
 
 ### `pld.tensor.allgather`
 
-On Ascend950 (`a5`), `pld.CommEngine.CCU_SCHED` and `pld.CommEngine.CCU_MS` compile and run
-CHIP BF16 allgather using Simpler's domain-binding ABI v2.
-Each straight-line call requires full, packed ND windows with positive static shapes for 2–64 ranks. The input `[1, N]`, target `[NR, N]` and INT32 signal `[NR, 1]` must share a domain, and the input and target must be distinct.
-A CHIP can use several domains across calls. The default engine retains the HOST/InCore implementations. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
-
-```text
-pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
+```python
+target = pld.tensor.allgather(local_data, target, signal)  # CommEngine.Default
+target_sched = pld.tensor.allgather(x_sched, target_sched, signal_sched, engine=pld.CommEngine.CCU_SCHED)
+target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngine.CCU_MS)
 ```
 
-Gathers one `[1, SIZE]` local chunk from every rank into the window-bound
-`target` and returns it — the **window-as-result** form. Unlike `allreduce`,
-`target` is not this rank's slice: it is the whole gathered matrix, so its
-leading extent is the rank count and its trailing extent is one chunk.
+Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `DistributedTensor` target containing all `NR` rows in rank order. Use distinct input and target buffers to avoid a cross-rank data race.
 
-```text
-local_data : Tensor[[1, SIZE]]                 -- this rank's chunk
- target    : DistributedTensor[[NR, SIZE]]     -- the gathered result
- signal    : DistributedTensor[[NR, 1]] INT32
-```
+| Engine and execution scope | Input | Required INT32 signal | Transfer |
+| ---- | ---- | ---- | ---- |
+| `Default`, HOST | DistributedTensor staging window | `[NR]` or `[NR, 1]` | Builtin pushes the local row to each peer |
+| `Default`, InCore | Local Tensor | `[NR, 1]` | `pld.tile.put` writes row `my_rank` on each peer, followed by a barrier and self-clearing epilogue |
+| `CCU_SCHED`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU writes directly to peer HBM |
+| `CCU_MS`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU stages data in MS before writing to peer HBM |
 
-**Shape contract.** The deducer compares `target.shape[1]` with
-`local_data.shape[1]` structurally rather than requiring a compile-time
-constant, so a symbol shared by both sides is admissible — including a runtime
-chunk width. The rail form `[TP, width * D]` is therefore valid; `[TP * width,
-D]` is not, and is rejected at IR construction with *"target SIZE must equal
-input SIZE"*.
+**CCU domains.** Ascend950 (`a5`) supports straight-line CHIP calls on 2–64 ranks with Simpler's domain-binding ABI v2. Input, target and signal must be full, packed ND windows with positive static shapes in the same domain. The signal supplies a task dependency. CCU channels handle the peer handshake. Give each mode its own three windows when both modes run on the same workers. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 
-**Lowering.** Push-based: one `pld.tile.put` per peer writes this rank's chunk
-into that peer's `target` row `my_rank`, then a barrier, then a self-clearing
-epilogue. Nothing is pulled. The bounce stage is capped at one 16-KiB chunk and
-the transfer is chunked by `pld.tile.put` itself, so the composite emits no
-chunk loop of its own and a runtime extent is chunked at run time exactly as a
-static one is (see the chunking rules under
-[`pld.tensor.allreduce`](#pldtensorallreduce)). Any symbolic extent must be
-runtime-bound by a kernel scalar, loop variable or physical tensor-shape
-parameter; a type-metadata-only symbol is rejected during PTO codegen.
+**Default shape contract.** The target shape is `[NR, SIZE]`. Its trailing extent must structurally equal the input's trailing extent, including a shared runtime width. For an input row of width `width * D`, use `[TP, width * D]`. IR construction rejects `[TP * width, D]` with *“target SIZE must equal input SIZE”*.
 
-**Type contract.** The deducer is shared by both execution paths, so it accepts
-what either needs: `local_data` may be a plain `Tensor` **or** a
-`DistributedTensor` (the HOST builtin stages through a `[1, SIZE]
-DistributedTensor` window, while InCore passes the plain chunk); `target` must be
-a window-bound `DistributedTensor` of `[NR, SIZE]`; `signal` may be **`[NR]` or
-`[NR, 1]`** INT32; and `local_data` and `target` must be different buffers —
-aliasing them is a cross-process data race.
-
-The InCore lowering is stricter than the deducer on one point: its barrier
-indexes one cell per rank, so it requires `signal` to be 2D `[NR, 1]`
-(`ValidateMeshSignalShape`). A `[NR, 1]` signal therefore satisfies both paths,
-while a rank-one `[NR]` signal is HOST-only. A signal shaped for ring
-`allreduce` (`[2*(NR-1), NR]`) cannot be shared with this collective on either
-path; give it its own window.
+**Default InCore lowering.** `pld.tile.put` handles chunking for static and runtime widths with a bounce buffer of at most 16 KiB. Bind symbolic extents to a kernel scalar, loop variable or physical tensor-shape parameter for PTO codegen. The barrier indexes one cell per rank. Give ring allreduce's `[2*(NR-1), NR]` signal a separate window. See [allreduce chunking](#pldtensorallreduce).
 
 ### `pld.tensor.reduce_scatter`
 

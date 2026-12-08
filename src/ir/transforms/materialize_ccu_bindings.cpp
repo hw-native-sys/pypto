@@ -549,14 +549,12 @@ class Rewrite : public IRMutator {
   explicit Rewrite(const HostBindings& plan) : plan_(plan) {}
   StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override {
     auto scope = As<CommDomainScopeStmt>(IRMutator::VisitStmt_(op));
-    // Dispatch operands identify their owning domain after URMA/MTE grouping.
-    // Only domains participating in a CCU request need the extra workspace.
+    // Window grouping has isolated this mode. Provision its workspace only
+    // when a dispatch actually uses the domain.
     const auto use = plan_.used_domains.find(op.get());
     if (use == plan_.used_domains.end()) return scope;
     auto updated = MutableCopy(scope);
-    if (std::find(scope->engines_.begin(), scope->engines_.end(), "ccu") == scope->engines_.end()) {
-      updated->engines_.emplace_back("ccu");
-    }
+    updated->engines_ = {"ccu"};
     if (!scope->HasAttr(kAttrCcuMode)) {
       updated->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(use->second)));
     }
@@ -619,18 +617,21 @@ ProgramPtr ProcessCcuBindings(const ProgramPtr& program, bool verify_only) {
       }
     } bound;
     bound.VisitStmt(func->body_);
-    HostBindings plan(program, uses, bound.found || verify_only);
+    const bool check_existing = bound.found || verify_only;
+    HostBindings plan(program, uses, check_existing);
     plan.origins.VisitStmt(func->body_);
     for (const auto& [var, value] : plan.origins.defs) plan.names.insert(var->name_hint_);
     plan.VisitStmt(func->body_);
-    if (bound.found || verify_only) {
+    for (const auto& [domain, engine] : plan.used_domains) {
+      const auto& workspaces = domain->engines_;
+      CHECK_SPAN(!check_existing || !workspaces.empty(), domain->span_)
+          << "CCU dispatch requires the owning domain to provision a CCU workspace";
+      CHECK_SPAN(workspaces.empty() || (workspaces.size() == 1 && workspaces.front() == "ccu"), domain->span_)
+          << "Communication domain '" << domain->name_hint_ << "' requires a dedicated CCU workspace for "
+          << CommEngineToString(engine);
+    }
+    if (check_existing) {
       plan.CheckWorkerCoverage();
-      for (const auto& [domain, engine] : plan.used_domains) {
-        CHECK_SPAN(
-            std::find(domain->engines_.begin(), domain->engines_.end(), "ccu") != domain->engines_.end(),
-            func->span_)
-            << "CCU dispatch requires the owning domain to provision a CCU workspace";
-      }
       continue;
     }
     auto updated = MutableCopy(func);

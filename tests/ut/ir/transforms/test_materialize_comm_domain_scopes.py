@@ -311,6 +311,102 @@ def test_uncalled_collective_does_not_provision_domains(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("mode", ["sched", "ms"])
+@pytest.mark.parametrize(("transfer", "workspace"), [("put_async", "urma"), ("put", "mte")])
+@pytest.mark.parametrize("shared", [False, True], ids=["independent", "shared"])
+def test_ccu_and_transfer_require_dedicated_domains(ascend_backend, mode, transfer, workspace, shared):
+    # All four windows have identical device coverage. The transfer reads the CCU
+    # input locally; only its remote destination imposes a transfer-engine requirement.
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def put(self, dst: pld.DistributedTensor[[1, 64], pl.BF16], src: pld.DistributedTensor[[1, 64], pl.BF16]):
+        peer = 1 - pld.rank(pld.get_comm_ctx(dst))
+        pld.tensor.{transfer}(dst, peer, src)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, x: pld.DistributedTensor[[1, 64], pl.BF16],
+             remote: pld.DistributedTensor[[1, 64], pl.BF16],
+             y: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
+        y = pld.tensor.allgather(x, y, sig, engine=pld.CommEngine.CCU_{mode.upper()})
+        self.put(remote, x)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self):
+        x_buf = pld.alloc_window_buffer(128)
+        y_buf = pld.alloc_window_buffer(256)
+        sig_buf = pld.alloc_window_buffer(8)
+        remote_buf = pld.alloc_window_buffer(128)
+        for r in pl.range(2):
+            x = pld.window(x_buf, [1, 64], dtype=pl.BF16)
+            remote = pld.window({"x_buf" if shared else "remote_buf"}, [1, 64], dtype=pl.BF16)
+            y = pld.window(y_buf, [2, 64], dtype=pl.BF16)
+            sig = pld.window(sig_buf, [2, 1], dtype=pl.INT32)
+            self.chip(x, remote, y, sig, worker=r)
+""")
+    lowered = passes.lower_l2_tensor_collectives()(passes.convert_to_ssa()(program))
+    materialize = passes.materialize_comm_domain_scopes()
+    if shared:
+        with pytest.raises(
+            ValueError, match=f"x_buf.*cannot combine {workspace.upper()} and CCU_{mode.upper()}"
+        ):
+            materialize(lowered)
+        return
+    after = materialize(lowered)
+    ccu, other = _get_comm_domain_scopes(_get_func(after, "host"))
+    assert list(ccu.devices) == list(other.devices) == [0, 1]
+    assert list(ccu.engines) == ["ccu"] and ccu.attrs["ccu_mode"] == mode
+    assert [slot.base.name_hint.split("__ssa")[0] for slot in ccu.slots] == ["x_buf", "y_buf", "sig_buf"]
+    assert list(other.engines) == (["urma"] if workspace == "urma" else [])
+    assert "ccu_mode" not in other.attrs
+    assert [slot.base.name_hint.split("__ssa")[0] for slot in other.slots] == ["remote_buf"]
+    ir.assert_structural_equal(after, materialize(after))
+
+    # Saved IR may already have registrations and a single CCU scope containing
+    # both sets of slots. Repartitioning must retain the registrations and keep
+    # the CCU workspace and mode off the transfer-only scope.
+    def merge_scopes(workspaces):
+        host = _get_func(after, "host")
+        scope = ir.CommDomainScopeStmt(
+            ccu.devices,
+            [*ccu.slots, *other.slots],
+            ccu.name_hint,
+            body=other.body,
+            span=ccu.span,
+            engines=workspaces,
+        )
+        merged_host = ir.Function(
+            host.name,
+            host.params,
+            host.return_types,
+            scope,
+            host.span,
+            type=host.func_type,
+            level=host.level,
+            role=host.role,
+        )
+        return ir.Program(
+            [merged_host if f.name == host.name else f for f in after.functions.values()],
+            after.name,
+            after.span,
+        )
+
+    restored = materialize(merge_scopes(["ccu"]))
+    split = _get_comm_domain_scopes(_get_func(restored, "host"))
+    assert [(s.engines, s.attrs.get("ccu_mode")) for s in split] == [
+        (ccu.engines, mode),
+        (other.engines, None),
+    ]
+
+    # An explicit workspace for an opaque operation cannot be associated with a
+    # particular slot. Binding must reject the unresolved mix before codegen.
+    with pytest.raises(ValueError, match="requires a dedicated CCU workspace"):
+        materialize(merge_scopes(["sdma", "ccu"]))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     @pl.program
     class Before:

@@ -1086,10 +1086,10 @@ def allgather(
         target: :class:`pld.DistributedTensor` ``[NR, SIZE]`` result window.
             After the call, ``target[src, :]`` holds the chunk from rank
             ``src``.
-        signal: Window-bound INT32 :class:`pld.DistributedTensor` barrier
-            tensor — rank-1 ``[world_size]`` or rank-2 ``[world_size, 1]``.
-            Reusable across calls — see :func:`allreduce` for the
-            shared barrier protocol.
+        signal: Required window-bound INT32 :class:`pld.DistributedTensor`.
+            The default engine uses it for the barrier. CCU requires ``[NR, 1]``
+            in the selected mode's domain for task ordering. CCU channels
+            provide the cross-rank handshake.
 
     Returns:
         The ``target`` :class:`pld.DistributedTensor` (window-as-result).

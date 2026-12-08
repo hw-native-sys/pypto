@@ -11,7 +11,7 @@
 
 #include <algorithm>
 #include <any>
-#include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -218,30 +218,24 @@ class AllocAndWindowCollector : public IRVisitor {
 // MTE is an analysis-only requirement. CCU modes need separate communicators
 // even when two sets of windows cover exactly the same workers.
 enum EngineRequirement { kUrma, kMte, kCcuSched, kCcuMs, kEngineCount };
-using EngineUses = std::array<bool, kEngineCount>;
+using EngineUses = std::bitset<kEngineCount>;
 using BufferEngines = std::unordered_map<const Var*, EngineUses>;
-using DomainEngines = std::pair<bool, CommEngine>;
 
 EngineUses EnginesFor(const BufferEngines& engines, const Var* buffer) {
   const auto it = engines.find(buffer);
   return it == engines.end() ? EngineUses{} : it->second;
 }
 
-void MergeEngineUses(EngineUses& combined, const EngineUses& uses) {
-  for (size_t i = 0; i < combined.size(); ++i) combined[i] |= uses[i];
-}
-
-DomainEngines EnginesForDomain(const EngineUses& uses, const EngineUses& combined) {
-  // Unclassified slots can share a single mode. In mixed coverage, allot them
-  // to the default group instead of arbitrarily choosing a CCU communicator.
-  const bool urma = uses[kUrma] || (!uses[kMte] && combined[kUrma] && !combined[kMte]);
-  if (uses[kCcuSched] || (!uses[kCcuMs] && combined[kCcuSched] && !combined[kCcuMs])) {
-    return {urma, CommEngine::kCCU_SCHED};
+CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
+  // Only a local-only slot may inherit the sole engine in its coverage group.
+  // With mixed coverage it joins MTE's default (no-workspace) domain.
+  const auto& required = uses.any() ? uses : combined;
+  if (required.count() == 1) {
+    if (required[kUrma]) return CommEngine::kURMA;
+    if (required[kCcuSched]) return CommEngine::kCCU_SCHED;
+    if (required[kCcuMs]) return CommEngine::kCCU_MS;
   }
-  if (uses[kCcuMs] || (combined[kCcuMs] && !combined[kCcuSched])) {
-    return {urma, CommEngine::kCCU_MS};
-  }
-  return {urma, CommEngine::kDefault};
+  return CommEngine::kDefault;
 }
 
 /// A host-orchestration function in PyPTO is declared as either
@@ -440,6 +434,9 @@ class BufferEngineCollector : public IRVisitor {
            "(remote_load/store, put/get, notify or collective operands), regardless of peer rank.";
     CHECK_SPAN(!engines[kCcuSched] || !engines[kCcuMs], buffer->span_)
         << "Communication buffer '" << buffer->name_hint_ << "' cannot combine CCU_SCHED and CCU_MS";
+    CHECK_SPAN(engines.count() <= 1, buffer->span_)
+        << "Communication buffer '" << buffer->name_hint_ << "' cannot combine "
+        << (engines[kUrma] ? "URMA" : "MTE") << " and " << (engines[kCcuMs] ? "CCU_MS" : "CCU_SCHED");
   }
 
   ProgramPtr program_;
@@ -941,23 +938,35 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
         auto updated = As<CommDomainScopeStmt>(IRMutator::VisitStmt_(op));
         EngineUses combined{};
         for (const auto& slot : updated->slots_) {
-          MergeEngineUses(combined, EnginesFor(engines_, slot->base_.get()));
+          combined |= EnginesFor(engines_, slot->base_.get());
         }
         // Explicit materialized IR may declare a workspace for an opaque
         // kernel. With no recognized uses, retain that declaration unchanged.
-        if (combined == EngineUses{}) return updated;
-        std::map<DomainEngines, size_t> indices;
-        std::vector<std::pair<bool, std::vector<WindowBufferPtr>>> groups;
+        if (combined.none()) return updated;
+        std::map<CommEngine, size_t> indices;
+        std::vector<std::pair<CommEngine, std::vector<WindowBufferPtr>>> groups;
         for (const auto& slot : updated->slots_) {
-          const auto key = EnginesForDomain(EnginesFor(engines_, slot->base_.get()), combined);
+          const auto key = EngineForDomain(EnginesFor(engines_, slot->base_.get()), combined);
           const auto [it, inserted] = indices.try_emplace(key, groups.size());
-          if (inserted) groups.emplace_back(key.first, std::vector<WindowBufferPtr>{});
+          if (inserted) groups.emplace_back(key, std::vector<WindowBufferPtr>{});
           groups[it->second].second.push_back(slot);
         }
         auto engines = updated->engines_;
         const bool had_urma = std::find(engines.begin(), engines.end(), "urma") != engines.end();
-        if (groups.size() == 1 && groups.front().first == had_urma) return updated;
+        const bool had_ccu = std::find(engines.begin(), engines.end(), "ccu") != engines.end();
+        const auto first = groups.front().first;
+        if (groups.size() == 1 && (first == CommEngine::kURMA) == had_urma &&
+            (!had_ccu || IsCcuEngine(first))) {
+          return updated;
+        }
         engines.erase(std::remove(engines.begin(), engines.end(), "urma"), engines.end());
+        engines.erase(std::remove(engines.begin(), engines.end(), "ccu"), engines.end());
+        // A previously bound CCU scope can now contain slots for another engine.
+        // Carry the CCU workspace and mode only onto its new CCU subgroups.
+        auto attrs = updated->attrs_;
+        attrs.erase(std::remove_if(attrs.begin(), attrs.end(),
+                                   [](const auto& attr) { return attr.first == kAttrCcuMode; }),
+                    attrs.end());
         // Keep the original name on the outer scope. New names are allocated
         // from one monotonic sequence, avoiding collisions with existing IR.
         StmtPtr body = updated->body_;
@@ -970,7 +979,13 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
           }
           scope->slots_ = std::move(groups[i].second);
           scope->engines_ = engines;
-          if (groups[i].first) scope->engines_.emplace_back("urma");
+          scope->attrs_ = attrs;
+          const auto engine = groups[i].first;
+          if (engine == CommEngine::kURMA) scope->engines_.emplace_back("urma");
+          if (IsCcuEngine(engine) && had_ccu) {
+            scope->engines_.emplace_back("ccu");
+            scope->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(engine)));
+          }
           scope->body_ = std::move(body);
           body = std::move(scope);
         }
@@ -1139,20 +1154,20 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
     for (const auto& d : rec->seen) merged.Merge(d);
     auto key = std::make_pair(merged, rec->wb->memory_source_);
     coverage.emplace(rec->ptr_var.get(), key);
-    MergeEngineUses(coverage_engines[key], EnginesFor(engines, rec->ptr_var.get()));
+    coverage_engines[key] |= EnginesFor(engines, rec->ptr_var.get());
   }
-  std::map<std::pair<Coverage, DomainEngines>, size_t> desc_to_index;
+  std::map<std::pair<Coverage, CommEngine>, size_t> desc_to_index;
   for (const auto& rec : collector.allocs) {
     const auto& key_coverage = coverage.at(rec->ptr_var.get());
     const auto uses = EnginesFor(engines, rec->ptr_var.get());
-    const auto domain_engines = EnginesForDomain(uses, coverage_engines.at(key_coverage));
-    const auto key = std::make_pair(key_coverage, domain_engines);
+    const auto engine = EngineForDomain(uses, coverage_engines.at(key_coverage));
+    const auto key = std::make_pair(key_coverage, engine);
     auto it = desc_to_index.find(key);
     size_t index;
     if (it == desc_to_index.end()) {
       index = pending.size();
       desc_to_index.emplace(key, index);
-      pending.push_back({key_coverage.first, {}, {}, rec->span, domain_engines.first});
+      pending.push_back({key_coverage.first, {}, {}, rec->span, engine == CommEngine::kURMA});
     } else {
       index = it->second;
     }
@@ -1243,7 +1258,8 @@ ExternalWindowAnalysis AnalyzeExternalWindows(const ProgramPtr& program, const F
     size_t i = result.parameter_indices.at(param);
     const auto& devices = analyzer.external_devices[i];
     auto engine = EnginesFor(engines, param);
-    result.uses.emplace(i, ExternalWindowUse{devices.is_all, devices.ToDevices(), engine[0], engine[1]});
+    result.uses.emplace(i,
+                        ExternalWindowUse{devices.is_all, devices.ToDevices(), engine[kUrma], engine[kMte]});
   }
   return result;
 }
