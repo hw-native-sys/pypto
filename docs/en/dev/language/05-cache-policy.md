@@ -409,6 +409,37 @@ an error that names both versions.
 | Kernel wrapper | `python/pypto/backend/pto_backend.py` (`_uses_l2_cache_offset`, `_generate_kernel_wrapper`) |
 | Runtime accessor | `runtime/src/a2a3/runtime/*/common/intrinsic.h` (`get_l2_cache_offset`), `runtime/docs/l2-cache-bypass.md` |
 
+## Bypassing the scalar L1 data cache on A5
+
+Inside AIC and AIV kernels, `pl.scalar.ld_dev(tensor, indices)` reads one GM element
+and returns a scalar of the element type. `pl.scalar.st_dev(tensor, indices, value)`
+writes one element and returns a tensor alias of the destination. Both operations
+support signed and unsigned 8-, 16-, 32- and 64-bit integers. Use a single index
+for a rank-one tensor or one coordinate per dimension.
+
+Each access bypasses the issuing core's scalar L1 data cache. The caller must order
+payload writes before publishing a ready flag and payload reads after observing it.
+The example uses scalar device accesses for both the payload and the flag. Start with
+the flag set to zero and launch the producer and consumer on separate cores.
+
+```python
+@pl.function(type=pl.FunctionType.AIC)
+def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.scalar.st_dev(payload, 0, 42)
+    pl.system.fence()
+    pl.scalar.st_dev(flag, 0, 1)
+
+
+@pl.function(type=pl.FunctionType.AIV)
+def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    ready = pl.scalar.ld_dev(flag, 0)
+    while ready == 0:
+        ready = pl.scalar.ld_dev(flag, 0)
+    pl.system.fence()
+    value = pl.scalar.ld_dev(payload, 0)
+    pl.scalar.st_dev(out, 0, value)
+```
+
 ## See Also
 
 - [Statements and Control Flow](01-statements.md) — scope forms and the other

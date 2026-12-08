@@ -367,6 +367,35 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 | Kernel wrapper | `python/pypto/backend/pto_backend.py`（`_uses_l2_cache_offset`、`_generate_kernel_wrapper`） |
 | 运行时读取入口 | `runtime/src/a2a3/runtime/*/common/intrinsic.h`（`get_l2_cache_offset`）、`runtime/docs/l2-cache-bypass.md` |
 
+## 在 A5 上绕过标量 L1 数据缓存
+
+在 AIC 和 AIV kernel 中，`pl.scalar.ld_dev(tensor, indices)` 从 GM 读取一个元素，
+返回与元素同类型的标量。`pl.scalar.st_dev(tensor, indices, value)` 写入一个元素，
+返回与目标张量共享存储的张量。两者都支持 8、16、32、64 位有符号和无符号整数。
+一维张量可直接传单个下标，多维张量按维度传入坐标。
+
+每次访问都会绕过发起核的标量 L1 数据缓存。生产者应保证数据写入先于就绪标志的发布，
+消费者应保证观察到就绪标志后再读取数据。下例对数据和标志均使用标量设备访存。
+启动前将标志置零，并将生产者和消费者调度到不同的核。
+
+```python
+@pl.function(type=pl.FunctionType.AIC)
+def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.scalar.st_dev(payload, 0, 42)
+    pl.system.fence()
+    pl.scalar.st_dev(flag, 0, 1)
+
+
+@pl.function(type=pl.FunctionType.AIV)
+def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    ready = pl.scalar.ld_dev(flag, 0)
+    while ready == 0:
+        ready = pl.scalar.ld_dev(flag, 0)
+    pl.system.fence()
+    value = pl.scalar.ld_dev(payload, 0)
+    pl.scalar.st_dev(out, 0, value)
+```
+
 ## 另请参阅
 
 - [语句与控制流](01-statements.md) —— 作用域形态，以及其它解析期标记
