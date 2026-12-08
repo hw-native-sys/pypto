@@ -1,0 +1,264 @@
+/* Landing page styles use the shared PyPTO theme's light and dark tokens. */
+.md-content__inner:has(.pypto-home) {
+  margin: 0 auto;
+  padding: 0 1.2rem 2.5rem;
+  max-width: 62rem;
+}
+
+.md-content__inner:has(.pypto-home) > .md-content__button { display: none; }
+
+.pypto-home {
+  font-size: .8rem;
+  line-height: 1.65;
+}
+
+.pypto-home .home-hero {
+  display: grid;
+  grid-template-columns: 1.1fr 1fr;
+  align-items: center;
+  gap: 2rem;
+  padding: 1.65rem 2.25rem;
+  border-radius: .8rem;
+  background: linear-gradient(120deg, #19244b, #263e77 65%, #23365e);
+  color: #f7f9ff;
+}
+
+.pypto-home .home-intro h1 {
+  margin: 0 0 .55rem;
+  color: #fff;
+  font-size: clamp(2.4rem, 5vw, 3.8rem);
+  letter-spacing: -.055em;
+  line-height: 1.05;
+}
+
+.pypto-home .home-intro > p {
+  color: #d9e2fa;
+  font-size: .88rem;
+  margin: .7rem 0;
+  max-width: 27rem;
+}
+
+.pypto-home .home-intro > p strong {
+  color: #fff;
+  font-size: clamp(1rem, 2vw, 1.35rem);
+  line-height: 1.4;
+}
+
+.pypto-home .home-actions {
+  margin-top: 1.35rem;
+}
+
+.pypto-home .home-actions p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .5rem;
+  margin: 0;
+}
+
+.pypto-home .home-actions .md-button {
+  padding: .55rem .95rem;
+  border: 1px solid #7487b1;
+  color: #f7f9ff;
+  font-weight: 600;
+}
+
+.pypto-home .home-actions .md-button--primary {
+  background: #fff;
+  border-color: #fff;
+  color: #23366e;
+}
+
+.pypto-home .home-example {
+  min-width: 0;
+  padding: .85rem 1rem .7rem;
+  border: 1px solid #6076a2;
+  border-radius: .6rem;
+  background: #121c38;
+  color: #edf3ff;
+}
+
+.pypto-home .home-example-label {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin: 0;
+  font-family: var(--pypto-code-font);
+  color: #aebcd9;
+  font-size: .65rem;
+}
+
+.pypto-home .home-example-label::before {
+  content: "";
+  display: inline-block;
+  width: .4rem;
+  height: .4rem;
+  border-radius: 50%;
+  background: #8cbcf8;
+}
+
+.pypto-home .home-example .highlight,
+.pypto-home .home-example pre,
+.pypto-home .home-example code {
+  background: transparent;
+  color: #edf3ff;
+}
+
+.pypto-home .home-example pre > code {
+  border: 0;
+  padding: .5rem 0;
+  font-size: .68rem;
+}
+
+.pypto-home .home-example .highlight span { color: #edf3ff; }
+.pypto-home .home-example .highlight .k,
+.pypto-home .home-example .highlight .kd { color: #c9afff; }
+.pypto-home .home-example .highlight .nf,
+.pypto-home .home-example .highlight .nd { color: #91c8ff; }
+.pypto-home .home-example .md-code__content { border: 0; }
+.pypto-home .home-example .md-clipboard { color: #aebcd9; }
+.pypto-home .home-example > p:last-child { margin: .3rem 0; }
+.pypto-home .home-example a { color: #a9d2ff; font-size: .73rem; }
+
+.pypto-home h2 {
+  margin: 1.35rem 0 .65rem;
+  font-size: 1.25rem;
+  letter-spacing: -.025em;
+}
+
+.pypto-home .home-doc-grid,
+.pypto-home .home-interface-grid {
+  display: grid;
+  gap: .75rem;
+}
+
+.pypto-home .home-doc-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.pypto-home .home-interface-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.pypto-home .home-doc-card,
+.pypto-home .home-interface-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: .85rem 1rem;
+  border: 1px solid var(--pypto-line);
+  border-radius: .55rem;
+  background: var(--pypto-surface);
+  transition: border-color .15s, box-shadow .15s;
+}
+
+.pypto-home .home-doc-card:hover,
+.pypto-home .home-interface-card:hover {
+  border-color: var(--pypto-accent);
+  box-shadow: var(--pypto-shadow);
+}
+
+.pypto-home .home-icon {
+  display: grid;
+  place-items: center;
+  width: 1.8rem;
+  height: 1.8rem;
+  background: var(--pypto-featured);
+  color: var(--pypto-accent);
+  border-radius: .4rem;
+  font-weight: 700;
+  font-size: .95rem;
+  white-space: nowrap;
+  font-family: var(--pypto-code-font);
+  line-height: 1;
+}
+
+.pypto-home .home-doc-card > p:first-child,
+.pypto-home .home-interface-card > p:first-child { margin: 0; }
+
+.pypto-home .home-doc-card h3,
+.pypto-home .home-interface-card h3 {
+  margin: .55rem 0 .35rem;
+  font-weight: 700;
+  font-size: .95rem;
+  line-height: 1.35;
+}
+
+.pypto-home .home-doc-card p,
+.pypto-home .home-interface-card p {
+  color: var(--pypto-muted);
+  font-size: .75rem;
+  margin: 0 0 .65rem;
+}
+
+.pypto-home .home-doc-card p:last-child,
+.pypto-home .home-interface-card p:last-child {
+  margin: auto 0 0;
+  font-weight: 650;
+}
+
+.pypto-home .home-interface-tag {
+  font-family: var(--pypto-code-font);
+  font-size: .66rem;
+  font-weight: 600;
+  color: var(--pypto-accent);
+}
+
+.pypto-home .home-quicklinks {
+  margin-top: 1rem;
+  padding: .55rem 1rem;
+  border-radius: .4rem;
+  background: var(--pypto-featured);
+  font-size: .75rem;
+}
+
+.pypto-home .home-runtime-card {
+  margin-top: 1rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 1rem;
+  align-items: center;
+}
+
+.pypto-home .home-runtime-card h3 {
+  grid-column: 1;
+  margin: 0 0 .35rem;
+}
+
+.pypto-home .home-runtime-card p {
+  grid-column: 1;
+  margin: 0;
+}
+
+.pypto-home .home-runtime-card p:last-child {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  margin: 0;
+}
+
+.pypto-home .home-more {
+  margin-top: 1.4rem;
+  padding-top: .65rem;
+  border-top: 1px solid var(--pypto-line);
+  color: var(--pypto-muted);
+  font-size: .7rem;
+}
+
+@media (max-width: 70em) {
+  .pypto-home .home-interface-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 48em) {
+  .pypto-home .home-hero { grid-template-columns: 1fr; padding: 1.5rem; gap: 1.25rem; }
+  .pypto-home .home-doc-grid { grid-template-columns: 1fr; }
+  .pypto-home .home-runtime-card { display: flex; align-items: flex-start; gap: .35rem; }
+}
+
+@media (max-width: 30em) {
+  .pypto-home .home-interface-grid { grid-template-columns: 1fr; }
+  .md-content__inner:has(.pypto-home) { padding-inline: .6rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pypto-home .home-doc-card,
+  .pypto-home .home-interface-card { transition: none; }
+}
