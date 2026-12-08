@@ -423,14 +423,14 @@ The example uses scalar device accesses for both the payload and the flag. Start
 the flag set to zero and launch the producer and consumer on separate cores.
 
 ```python
-@pl.function(type=pl.FunctionType.AIC)
+@pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
     pl.scalar.st_dev(payload, 0, 42)
     pl.system.fence()
     pl.scalar.st_dev(flag, 0, 1)
 
 
-@pl.function(type=pl.FunctionType.AIV)
+@pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
     ready = pl.scalar.ld_dev(flag, 0)
     while ready == 0:

@@ -379,14 +379,14 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 启动前将标志置零，并将生产者和消费者调度到不同的核。
 
 ```python
-@pl.function(type=pl.FunctionType.AIC)
+@pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
     pl.scalar.st_dev(payload, 0, 42)
     pl.system.fence()
     pl.scalar.st_dev(flag, 0, 1)
 
 
-@pl.function(type=pl.FunctionType.AIV)
+@pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
     ready = pl.scalar.ld_dev(flag, 0)
     while ready == 0:

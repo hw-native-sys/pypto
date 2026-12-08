@@ -8650,7 +8650,7 @@ class TestRegistryDrivenParamDirections:
 
     def test_device_flag_poll_and_payload_store_share_destination(self):
         @pl.program
-        class Prog:
+        class Before:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, flags: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
                 while pl.scalar.ld_dev(flags, 63) == 0:
@@ -8661,19 +8661,44 @@ class TestRegistryDrivenParamDirections:
                 cleared = pl.scalar.st_dev(flags, 63, 0)
                 return cleared
 
-        assert self._directions(Prog)["flags"] == ir.ParamDirection.InOut
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]]) -> pl.Tensor[[64], pl.INT32]:
+                while pl.scalar.ld_dev(flags, 63) == 0:
+                    pl.scalar.st_dev(flags, 62, 1)
+                payload = pl.tile.full([32], dtype=pl.INT32, value=42)
+                stored = pl.tile.store(payload, [0], flags)
+                pl.system.fence()
+                cleared = pl.scalar.st_dev(stored, 63, 0)
+                return cleared
+
+        _assert_convert_equal(Before, Expected)
 
     def test_poll_reads_carried_destination_and_computed_coordinate(self):
         @pl.program
-        class Prog:
+        class BeforeComputedPoll:
             @pl.function(type=pl.FunctionType.AIV)
-            def kernel(self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]):
+            def kernel(
+                self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]
+            ) -> pl.Tensor[[64], pl.INT32]:
                 while pl.scalar.ld_dev(flags, pl.tensor.read(indices, [0]) + 1) == 0:
                     flags = pl.scalar.st_dev(flags, 0, 1)
                     pl.scalar.st_dev(indices, 0, 0)
+                return flags
 
-        directions = self._directions(Prog)
-        assert directions == {"flags": ir.ParamDirection.InOut, "indices": ir.ParamDirection.InOut}
+        @pl.program
+        class ExpectedComputedPoll:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(
+                self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]], indices: pl.InOut[pl.Tensor[[1], pl.INT32]]
+            ) -> pl.Tensor[[64], pl.INT32]:
+                while pl.scalar.ld_dev(flags, pl.tensor.read(indices, [0]) + 1) == 0:
+                    flags = pl.scalar.st_dev(flags, 0, 1)
+                    pl.scalar.st_dev(indices, 0, 0)
+                return flags
+
+        _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)
 
     @pytest.mark.parametrize("read_destination", [False, True])
     def test_write_through_view_tracks_only_payload_reads(self, read_destination):
