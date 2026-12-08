@@ -44,6 +44,10 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
 
+## Gather PUT 源数据的发布
+
+A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）之前，该 pass 检查当前直线代码块中的前序写入。GM 栅栏等待尚未完成的 Vec 到 GM 的 MTE3 Tile 写入。没有再次发生可能与源别名的写入时，后续 PUT 可以复用该栅栏。内核入口的只读源无需额外发布。该 pass 以直线代码块为单位维护一个待发布写入状态，而不是按源缓冲区分别跟踪。若要把发布收窄到 PUT 实际读取的缓冲区，就必须证明被写缓冲区与该源互不重叠，而 PyPTO 没有运行时 `noalias` 契约：不同的 SSA 变量、MemRef 乃至不同的张量参数都可能指向同一块分配，因此对其中任意一个的写入都可能正是这次 PUT 需要发布的写入。对于完全无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），同样由该状态覆盖。对于无法确定目标缓冲区的写入（不透明或未注册的调用、Submit），按影响所有源处理。对于控制流边界以及未知或 Scalar 写入，无法证明源已发布时，该 pass 会保守地生成整 GM 缓存维护和 GM 栅栏。描述符发布仍由 Gather 适配器执行单缓存行清理和 DDR 屏障。
+
 ## 本 pass 插入什么
 
 发布和信号等待的结构遍历插入以下标记。

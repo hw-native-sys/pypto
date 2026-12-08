@@ -1145,6 +1145,12 @@ def test_only_get_completion_acquires_local_payload(ascend_backend, runtime, def
 def test_acquire_at_first_cached_consumer(ascend_backend, default_pass_manager, middle_read, consumer):
     acquire = "pl.system.cacheinvalid()"
     middle = "pl.write(out, [0], pl.read(first, [0]))" if middle_read else ""
+    # The middle Scalar write targets `out`, and the PUT below reads `first`.
+    # Distinct parameters are not distinct storage -- PyPTO has no runtime
+    # `noalias` contract -- so that write may land in the PUT's payload and
+    # must be published before URMA reads it. InsertCommFence cannot scope the
+    # release to `first`, and emits a whole-GM clean plus a fence.
+    put_release = f"{acquire}\npl.system.fence()\n" if middle_read else ""
     read = "pl.write(out, [1], pl.read(second, [0]))"
     write = "pl.write(out, [1], value)"
     dma = "pl.store(pl.load(second, [0], [32]), [0], out)"
@@ -1167,24 +1173,35 @@ class {name}:
         g1 = pld.tile.get_async(first, 1, remote, session)[1]
         pld.system.wait_event(g1)
 {middle}
-        p = pld.tile.put_async(remote, 1, first, session)[1]
+{put_release}        p = pld.tile.put_async(remote, 1, first, session)[1]
         pld.system.wait_event(p)
         g2 = pld.tile.get_async(second, 1, remote, session)[1]
         pld.system.wait_event(g2)
 {final}
 """
     Before = pl.parse_program(
-        source.format(name="Before", middle=indent(middle, " " * 8), final=indent(final, " " * 8))
-    )
-    expected_middle = f"{acquire}\n{middle}" if middle_read else ""
-    Expected = pl.parse_program(
         source.format(
-            name="Expected", middle=indent(expected_middle, " " * 8), final=indent(expected_final, " " * 8)
+            name="Before", middle=indent(middle, " " * 8), put_release="", final=indent(final, " " * 8)
         )
     )
+    expected_middle = f"{acquire}\n{middle}" if middle_read else ""
+
+    def _expected(name, release):
+        return pl.parse_program(
+            source.format(
+                name=name,
+                middle=indent(expected_middle, " " * 8),
+                put_release=indent(release, " " * 8),
+                final=indent(expected_final, " " * 8),
+            )
+        )
+
     with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
-        ir.assert_structural_equal(passes.insert_comm_fence()(Before), Expected)
-        _assert_pipeline_ir(Before, Expected, default_pass_manager)
+        # The Gather payload release is driven by the lowered tile form, so it
+        # appears in the pipeline result but not when the pass runs alone on
+        # this tensor-level IR.
+        ir.assert_structural_equal(passes.insert_comm_fence()(Before), _expected("Expected", ""))
+        _assert_pipeline_ir(Before, _expected("ExpectedLowered", put_release), default_pass_manager)
 
 
 @pytest.mark.parametrize(

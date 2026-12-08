@@ -621,7 +621,7 @@ static std::string MakeTileMscatterCodegenPTO(const CallPtr& op, codegen::Codege
   auto output_tensor = AsVarLike(op->args_[2]);
   INTERNAL_CHECK(output_tensor) << "tile.mscatter output_tensor must be a Var or IterArg";
 
-  auto tensor_type = As<TensorType>(output_tensor->GetType());
+  auto tensor_type = AsTensorTypeLike(output_tensor->GetType());
   INTERNAL_CHECK(tensor_type) << "tile.mscatter output_tensor must have TensorType";
 
   std::string src_name = codegen.GetVarName(src);

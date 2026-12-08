@@ -29,12 +29,16 @@ Adapter symbols and C++ element types reuse the shared dtype conversions.
   Thus `[1, 32]` inside `[16, 64]` and `[1, 2, 64]` inside `[2, 4, 64]` are
   contiguous, but `[2, 32]` and `[2, 1, 64]`, respectively, are not.
 
-## Explicit-session Scatter GET on A5 TMR
+## Explicit-session Scatter GET and Gather PUT on A5 TMR
 
 `pld.tile.get_async(dst, peer, src, session)` submits one contiguous range of 1 byte through 256 MiB. The helper writes one ScatterSegment and one ScatterSource into task-owned GM scratch, then calls Simpler's combined submission and completion-registration entry point. Each physical AIV has its own descriptor cache line. A session is local to the issuing AIV and reads its URMA workspace from the source window's communication domain. See [Explicit PUT and GET completion](distributed_ops.md#explicit-put-and-get-completion-frontend-and-ir) for the event pairing requirement.
 
 The entire `src` byte range must lie in the memory region registered for `peer` in the session's domain.
 The local `dst` may be ordinary device GM or a window in another domain.
+
+`pld.tile.put_async(dst, peer, src, session)` is the mirror and shares the emitter, the descriptor scratch line and the event-pairing rules. Both adapters use the issuing AIV’s native session by reference and select its descriptor slot from the queue group assigned by PTO-ISA. The session takes its URMA workspace and remote offset from `dst`. The entire destination range must lie in the MR registered for `peer`. The source may be ordinary local GM or a locally readable window in any communication domain. For either source type, the compiler orders potentially aliasing writes before submission. A pending MTE3 Tile store requires a GM fence. The compiler retains whole-cache maintenance and a fence when it cannot establish the write effects. Descriptor publication has separate synchronization.
+
+Each Gather PUT request is limited to 256 MiB. Fixed extents above this limit are rejected at compile time. For dynamic extents and view offsets, the caller must ensure at execution time that the byte count stays within the limit and both endpoint ranges remain valid; the adapter does not perform runtime capacity or bounds checks.
 
 ## Supported tensor async transfers
 
