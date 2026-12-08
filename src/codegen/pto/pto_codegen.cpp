@@ -922,9 +922,15 @@ PTOCodegen::PTOCodegen(const backend::Backend* backend) : backend_(backend) {
 
 ir::scalar_offset_facts::ScalarOffsetFacts PTOCodegen::GetScalarOffsetFacts() {
   if (!scalar_offset_facts_) {
-    scalar_offset_facts_ = std::make_shared<ir::scalar_offset_facts::ScalarOffsetFactStore>(vf_program_);
+    scalar_offset_facts_ = std::make_shared<ir::scalar_offset_facts::ScalarOffsetFactStore>(
+        scalar_offset_program_ ? scalar_offset_program_ : vf_program_);
   }
   return scalar_offset_facts_->Facts();
+}
+
+void PTOCodegen::SetScalarOffsetProgram(const ProgramPtr& program) {
+  scalar_offset_program_ = program;
+  scalar_offset_facts_.reset();
 }
 
 void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const std::string& pto_op_name,
@@ -978,7 +984,17 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   vf_helpers_.clear();
   c2v_release_symbols_.clear();
   vf_program_ = program;
-  scalar_offset_facts_.reset();
+  // A separately emitted unit shares Function/Var identities with its full
+  // program. Discard a configured context if the generator receives another unit.
+  if (scalar_offset_program_) {
+    for (const auto& [_, function] : program->functions_) {
+      if (scalar_offset_program_->GetFunction(function->name_).get() != function.get()) {
+        SetScalarOffsetProgram(nullptr);
+        break;
+      }
+    }
+  }
+  if (!scalar_offset_program_) scalar_offset_facts_.reset();
   bound_vf_regions_.clear();
   vf_return_aliases_.clear();
   entry_helpers_.clear();

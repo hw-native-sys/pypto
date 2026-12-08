@@ -268,7 +268,7 @@ CI 在 A2/A3 模拟器上运行 `tests/st/runtime/ops/test_cast_saturation.py`�
 | pto.tmov.fp | TMOV_FP | tile | ✅ | ✅ | ❌ | ✅ | — | A2/A3 和 A5 均支持逐列控制字及 Partial/Final 写回阶段。A5 还可输出 ND、DN Mat。 |
 | pto.tquant | TQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | Ascend950 `pl.quant` 支持对称 INT8 和非对称 UINT8，每行使用一个 FP32 缩放系数。 |
 | pto.tquant.mx | TQUANT (overload) | tile | ✅ | ✅ | ❌ | ✅ | — | A5 独立量化前端+codegen+真机 ST（`group_axis` A/B）：MXFP8 支持 FP16/BF16/FP32 源，MXFP4_E2M1 支持 FP16/BF16 源；`pl.tile.quant_mx_raw` 另外覆盖原始 TQUANT 形式 |
-| pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | PTOAS 0.79 的逐列形式为 `pto.tstore ins(%acc ... fp %scale ...)`，两个前端入口均通过 `pre_quant=scale` 选择。 |
+| pto.tstore_fp | TSTORE_FP | tile | ✅ | ✅ | ❌ | ✅ | — | 逐列形式为 `pto.tstore ins(%acc ... fp %scale ...)`，两个前端入口均通过 `pre_quant=scale` 选择。 |
 | pto.tdequant | TDEQUANT | tile+tensor | ✅ | ✅ | ✅ | ✅ | — | 在 Ascend910 和 Ascend950 上，`pl.dequant` 使用逐行 FP32 缩放系数和偏移将有符号 INT8 或 INT16 转换为 FP32。 |
 | **同步（8）** |  |  |  |  |  |  |  |  |
 | pto.barrier | pipe_barrier / dsb | internal | ✅ | — | — | ✅ | — | compiler/system lowering 自动发射 |

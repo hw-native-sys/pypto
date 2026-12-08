@@ -171,8 +171,10 @@ def block_nz_shape(shape: Sequence[int], dtype: torch.dtype | DataType, c0: int 
         raise ValueError(
             f"an NZ dtype must be whole-byte and divide a 32-byte C0 line, got {dtype} ({bits} bits)"
         )
-    if c0 is not None and (dtype not in (DataType.FP32, torch.float32) or c0 not in (8, 16)):
-        raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32")
+    if c0 is not None and (
+        dtype not in (DataType.FP32, DataType.INT32, torch.float32, torch.int32) or c0 not in (8, 16)
+    ):
+        raise ValueError("Explicit NZ c0 must be 8 or 16 for FP32 or INT32")
     if c0 is None:
         c0 = (_NZ_C0_BYTES * 8) // bits
     if rows % _NZ_FRACTAL_ROWS or cols % c0:
@@ -361,9 +363,9 @@ def _param_info_from_dict(d: dict[str, object]) -> _ParamInfo:
         type(c0) is not int
         or c0 not in (8, 16)
         or raw_layout != "NZ"
-        or _datatype_from_string(raw_dtype) != DataType.FP32
+        or _datatype_from_string(raw_dtype) not in (DataType.FP32, DataType.INT32)
     ):
-        raise ValueError("c0 requires FP32 NZ and a width of 8 or 16")
+        raise ValueError("c0 requires FP32 or INT32 NZ and a width of 8 or 16")
 
     is_distributed = d.get("is_distributed", False)
     if not isinstance(is_distributed, bool):

@@ -128,6 +128,8 @@ class PTOCodegen : public CodegenBase {
 
   /// Build the current program's SSA alignment/range facts only if an emitter needs them.
   [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
+  // The complete lowered program supplies caller/launch facts for units emitted separately.
+  void SetScalarOffsetProgram(const ir::ProgramPtr& program);
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }
@@ -969,6 +971,7 @@ class PTOCodegen : public CodegenBase {
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
   // Retained for the generation call: owns original Vars used as alias keys.
   ir::ProgramPtr vf_program_;
+  ir::ProgramPtr scalar_offset_program_;
   std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
   // Bound regions own cloned Vars referenced by emission state. Both these
   // regions and tuple alias mappings are cleared on the next GenerateImpl;

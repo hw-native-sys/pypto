@@ -472,16 +472,16 @@ TensorType::TensorType(std::vector<ExprPtr> shape, DataType dtype, std::optional
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, std::move(shape), std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
-  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32)
-      << "Explicit NZ c0 is supported only for FP32";
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32 || dtype_ == DataType::INT32)
+      << "Explicit NZ c0 is supported for FP32 and INT32";
 }
 
 TensorType::TensorType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, shape, std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
-  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32)
-      << "Explicit NZ c0 is supported only for FP32";
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32 || dtype_ == DataType::INT32)
+      << "Explicit NZ c0 is supported for FP32 and INT32";
 }
 
 TileType::TileType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,

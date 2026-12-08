@@ -1564,13 +1564,8 @@ static OpSupportResult CheckMatScaleSupport(const Backend& backend, const CallPt
               "Mat."};
 }
 
-static bool HasMatScale(const CallPtr& call) {
-  return ir::GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value() ||
-         ir::GetFixpipeScaleOperand(call) || ir::GetFixpipeScalarOperand(call);
-}
-
 static OpSupportResult CheckAssembleSupport(const Backend& backend, const CallPtr& call) {
-  if (!HasMatScale(call)) return {OpSupportStatus::Supported, ""};
+  if (!ir::HasFixpipeScale(call)) return {OpSupportStatus::Supported, ""};
   if (call->args_.size() < 2 || !call->args_[0] || !call->args_[1]) {
     return {OpSupportStatus::Unknown, "tile.assemble requires target and source tiles"};
   }
@@ -1591,7 +1586,7 @@ static OpSupportResult CheckExtractSupport(const Backend& backend, const ir::Cal
   const auto target = ir::As<ir::TileType>(call->GetType());
   if (!source || !target) return {OpSupportStatus::Supported, ""};
   const auto channels = ir::GetFixpipeScaleOperand(call);
-  const bool scaled = channels || ir::GetFixpipeScalarOperand(call) || call->HasKwarg("pre_quant");
+  const bool scaled = ir::HasFixpipeScale(call);
   if (!scaled && !call->GetKwarg<bool>("pre_relu", false) && source->dtype_ == target->dtype_) {
     return {OpSupportStatus::Supported, ""};
   }
@@ -2102,7 +2097,7 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
                                                       " Mat bias into a " + dst->dtype_.ToString() +
                                                       " Bias tile"};
           }
-          if (HasMatScale(call) && src->GetMemorySpace() == ir::MemorySpace::Acc &&
+          if (ir::HasFixpipeScale(call) && src->GetMemorySpace() == ir::MemorySpace::Acc &&
               dst->GetMemorySpace() == ir::MemorySpace::Mat) {
             return CheckMatScaleSupport(backend, call, src, dst);
           }

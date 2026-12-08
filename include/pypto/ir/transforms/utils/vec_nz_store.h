@@ -47,7 +47,7 @@ inline void ValidateDmaNzStore(const CallPtr& call, const TileTypePtr& source,
       << "NZ DMA tile.store requires supported source and destination types of equal bitwidth, got "
       << source->dtype_.ToString() << " and " << destination->dtype_.ToString();
   CHECK_SPAN(!destination->tensor_view_ || destination->tensor_view_->c0 != 16, call->span_)
-      << "FP32 NZ C0=16 requires FIXPIPE Acc writeback; standard DMA NZ tiles use 32-byte C0 lines";
+      << "Explicit NZ C0=16 requires FIXPIPE Acc writeback; standard DMA NZ tiles use 32-byte C0 lines";
   const auto view = tile_view_semantics::GetEffectiveTileView(*source);
   CHECK_SPAN(source->shape_.size() == 2 && view.valid_shape.size() == 2 &&
                  view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
@@ -82,9 +82,7 @@ inline void ValidateDmaNzStore(const CallPtr& call, const TileTypePtr& source,
                  IsAtomicAddDtype(destination->dtype_),
              call->span_)
       << "NZ DMA tile.store cannot atomically add into " << destination->dtype_.ToString();
-  CHECK_SPAN(!GetFixpipeScalarOperand(call) && !GetFixpipeScaleOperand(call) &&
-                 !GetOptionalDoubleKwarg(call->kwargs_, "pre_quant") &&
-                 !call->GetKwarg<bool>("pre_relu", false) &&
+  CHECK_SPAN(!HasFixpipeScale(call) && !call->GetKwarg<bool>("pre_relu", false) &&
                  call->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified)) ==
                      static_cast<int>(STPhase::kUnspecified),
              call->span_)

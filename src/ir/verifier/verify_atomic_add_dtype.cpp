@@ -9,11 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <any>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -23,19 +20,15 @@
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
-#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
-#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
-#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
-#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -43,15 +36,8 @@ namespace ir {
 
 namespace {
 
-/// Flags every atomic-add write into a global tensor whose dtype the target
-/// backend's store pipe cannot combine.
-///
-/// Local TSTORE and distributed writes have independent BF16 capabilities.
-/// The GM destination type determines the combine mode after FIXPIPE conversion.
-///
-/// Unlike `AccToGmStoreValid`, nothing here depends on lowering: the atomic
-/// kwarg and the destination dtype are present in the user's own IR, so this
-/// runs at pipeline input and the error carries the original `Span`.
+// Check destination dtype at pipeline input, preserving the authored span.
+// Local assembly lowers to TSTORE; distributed writes have independent BF16 support.
 class AtomicAddDtypeVisitor : public IRVisitor {
  public:
   AtomicAddDtypeVisitor(std::vector<Diagnostic>& diagnostics, std::string func_name,
@@ -109,12 +95,9 @@ class AtomicAddDtypeVisitor : public IRVisitor {
     auto tensor_type = AsTensorTypeLike(dest->GetType());
     if (!tensor_type) return;
 
-    // Only bf16 varies by backend; the remaining hardware atomic-add dtypes are
-    // accepted everywhere and the backend-neutral set is gated in the op
-    // deducers (tile_ops/memory.cpp, tensor_ops/memory.cpp, and the shared
-    // comm_op::ValidateAtomicAddDtype the distributed ops call).
+    // Deducers enforce the backend-neutral atomic dtype set.
     if (tensor_type->dtype_ != DataType::BF16) return;
-    if (!RejectsAtomicAdd(call, tensor_type)) return;
+    if (!RejectsAtomicAdd(call)) return;
 
     diagnostics_.emplace_back(
         DiagnosticSeverity::Error, "AtomicAddDtypeValid", /*error_code=*/1,
@@ -127,28 +110,12 @@ class AtomicAddDtypeVisitor : public IRVisitor {
         call->span_);
   }
 
-  [[nodiscard]] bool RejectsAtomicAdd(const CallPtr& call, const TensorTypePtr& dest) const {
-    if (!IsOp(call, "tile.store") && !IsOp(call, "pld.tile.remote_store")) {
-      const auto& fixpipe = backend_->RequireExtension<backend::AscendFixpipeSpec>();
-      return !backend::SupportsAscendBf16AtomicAdd(fixpipe.target);
+  [[nodiscard]] bool RejectsAtomicAdd(const CallPtr& call) const {
+    const auto target = backend_->RequireExtension<backend::AscendFixpipeSpec>().target;
+    if (IsOp(call, "tile.store") || IsOp(call, "tensor.assemble")) {
+      return !backend::SupportsAscendLocalBf16AtomicAdd(*backend_, target);
     }
-    if (backend_->CheckOpSupport(call).status != backend::OpSupportStatus::Unsupported) return false;
-    if (IsOp(call, "pld.tile.remote_store")) return true;
-    // Isolate the local atomic rule from simultaneous FIXPIPE or NZ failures.
-    const auto& span = call->span_;
-    const std::vector<int64_t> shape{1, 1};
-    auto src = std::make_shared<Var>(
-        "src", std::make_shared<TileType>(shape, dest->dtype_, std::nullopt, std::nullopt, MemorySpace::Vec),
-        span);
-    auto output =
-        std::make_shared<Var>("dst", std::make_shared<TensorType>(shape, dest->dtype_, std::nullopt), span);
-    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
-    auto offsets = std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span);
-    auto write = std::make_shared<Call>(
-        OpRegistry::GetInstance().GetOp("tile.store"), std::vector<ExprPtr>{src, offsets, output},
-        std::vector<std::pair<std::string, std::any>>{{"atomic", static_cast<int>(AtomicType::kAdd)}},
-        output->GetType(), span);
-    return backend_->CheckOpSupport(write).status == backend::OpSupportStatus::Unsupported;
+    return !backend::SupportsAscendRemoteBf16AtomicAdd(target);
   }
 
   std::vector<Diagnostic>& diagnostics_;

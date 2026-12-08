@@ -34,6 +34,10 @@
 
 namespace pypto::ir::tensor_view_semantics {
 
+inline TensorLayout GetTensorLayout(const TensorType& type) {
+  return type.tensor_view_ ? type.tensor_view_->layout : TensorLayout::ND;
+}
+
 /// Compute the product of static shape dimensions; returns -1 if any dim is dynamic.
 inline int64_t ComputeShapeProduct(const std::vector<ExprPtr>& shape) {
   int64_t product = 1;
@@ -141,8 +145,8 @@ inline void CheckNzLogicalRank(size_t rank, const char* what, const Span& span =
 /// eight-bit byte carriers, so one C0 line contains 32 carrier elements.
 inline int64_t NzC0Elems(DataType dtype, std::optional<int64_t> c0 = std::nullopt) {
   if (c0) {
-    CHECK(dtype == DataType::FP32 && (*c0 == 8 || *c0 == 16))
-        << "Explicit NZ c0 is supported only for FP32, with width 8 or 16";
+    CHECK((dtype == DataType::FP32 || dtype == DataType::INT32) && (*c0 == 8 || *c0 == 16))
+        << "Explicit NZ c0 is supported for FP32 and INT32, with width 8 or 16";
     return *c0;
   }
   const auto bits = static_cast<int64_t>(dtype.GetBit());
@@ -325,6 +329,22 @@ inline std::vector<ExprPtr> NzStorePartitionShape(const std::vector<ExprPtr>& va
   const int64_t c0 = NzC0Elems(dtype, c0_override);
   constexpr int64_t rows = kNzFractalRow;
   return {index(1), groups(valid[1], c0), groups(valid[0], rows), index(rows), index(c0)};
+}
+
+// Both the blocking pass and emitter reject any store that relies on GM clipping.
+inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
+                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
+                                  const Span& span) {
+  INTERNAL_CHECK_SPAN(
+      offsets.size() == kNzBlockedRank && sizes.size() == kNzBlockedRank && parent.size() == kNzBlockedRank,
+      span)
+      << "Internal error: NZ store geometry must have rank five";
+  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
+  for (size_t axis = 0; axis < kNzBlockedRank; ++axis) {
+    CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts),
+               span)
+        << "NZ tile.store requires the " << axes[axis] << " partition to fit the GM destination";
+  }
 }
 
 /// Block a ``tile.load``'s ``valid_shape`` into NZ coordinates.

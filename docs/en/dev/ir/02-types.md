@@ -452,7 +452,7 @@ tensor_with_both = ir.TensorType([128, 256], DataType.FP16, memref=memref, tenso
 
 - `stride`: stride for each dimension
 - `layout`: `TensorLayout.ND` / `DN` / `NZ` / `MX_A_ZZ` / `MX_B_NN` / `MX_A_ND`
-- `c0`: optional NZ column block width for FP32 (8 by default, 16 without FIXPIPE Channel Split)
+- `c0`: optional NZ column block width for FP32 or INT32 (default 8). FIXPIPE uses 8 only for FP32-to-FP32 Channel Split; INT32 Acc writeback requires 16
 - `valid_shape`: optional valid-region dimensions (empty means use full shape)
 - `pad`: `PadValue.null` (default) / `zero` / `max` / `min` — padding mode used
   when loads/slices read outside the `valid_shape`. Peer of `TileView.pad`;

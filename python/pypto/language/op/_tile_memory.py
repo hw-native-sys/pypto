@@ -265,7 +265,7 @@ def store(
             ``st_phase=pl.STPhase.Final`` so the unit flag is cleared. Earlier stores
             of the same accumulator may use ``STPhase.Partial`` to check the flag
             and leave it set for the final store. PTO-ISA supports both phases with
-            per-column scaling on A2/A3 and A5. PTOAS 0.79 can assemble per-column
+            per-column scaling on A2/A3 and A5. PTOAS 0.80 can assemble per-column
             stores only with the default phase.
         pre_quant: Scale applied by the cube's FIXPIPE while it drains an ``Acc``
             tile to global memory — the write becomes ``out = tile * pre_quant``

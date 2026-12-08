@@ -70,6 +70,9 @@ class PTOCodegen:
     def __init__(self) -> None:
         """Create a new PTO code generator."""
 
+    def set_scalar_offset_program(self, program: Program) -> None:
+        """Supply caller and launch facts for separately emitted kernel units."""
+
     def generate_bundle(
         self, program: Program, emit_tile_addr: bool = True, emit_source_loc: bool = True
     ) -> PTOCodegenBundle:

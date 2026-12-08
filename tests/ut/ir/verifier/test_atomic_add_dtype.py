@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for the AtomicAddDtypeValid property verifier.
 
-Local ``tile.store`` supports BF16 atomics on A2/A3 and A5. The other
-atomic-write sites retain their profile-specific BF16 capability.
+Local ``tile.store`` and ``tensor.assemble`` support BF16 atomics on A2/A3 and A5.
+Distributed writes retain their independent profile-specific BF16 capability.
 
 The property is in ``GetStructuralProperties()``, so ``PassPipeline`` verifies it
 at pipeline input — the error carries the user's own source span rather than a
@@ -115,7 +115,7 @@ _BUILDERS = [
 def test_ascend950_bf16_atomic_add_is_local_to_tstore(build, atomic):
     """A5 exposes local BF16 TSTORE independently of the other atomic writes."""
     diags = _verify(build(pl.BF16, atomic), BackendType.Ascend950)
-    if build is _store_program:
+    if build in (_store_program, _assemble_program):
         assert diags == []
         return
     assert len(diags) == 1

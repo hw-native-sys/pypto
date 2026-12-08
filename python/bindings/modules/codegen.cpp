@@ -80,6 +80,8 @@ void BindCodegen(nb::module_& m) {
       "Generates PTO ISA instructions in SSA form with tile operations, control flow, and type "
       "annotations.")
       .def(nb::init<>(), "Create a PTO code generator (backend is always PTO)")
+      .def("set_scalar_offset_program", &PTOCodegen::SetScalarOffsetProgram, nb::arg("program"),
+           "Supply caller and launch facts for separately emitted kernel units.")
       .def("generate_bundle", &PTOCodegen::GenerateBundle, nb::arg("program"),
            nb::arg("emit_tile_addr") = true, nb::arg("emit_source_loc") = true,
            "Generate an EmitC caller and separate typed-VMI helpers for A5/AIV execution.")

@@ -6341,10 +6341,10 @@ class Program:
 class TestTensorAssembleAtomicCodegen:
     """Tests for tensor.assemble atomic-add — lowers to tile.store with atomicType."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -6355,63 +6355,31 @@ class TestTensorAssembleAtomicCodegen:
         single = ir.Program([target], target.name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_atomic_add_assemble_emits_atomic_type(self):
-        """pl.assemble(..., atomic=AtomicType.Add) into a GM output lowers to an atomic-add store."""
-
+    @pytest.mark.parametrize(
+        "dtype,atomic,backend_type",
+        [
+            (pl.FP32, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.FP32, pl.AtomicType.None_, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend950),
+        ],
+    )
+    def test_assemble_store_atomic_type(self, dtype, atomic, backend_type):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
+            def kernel(self, x: pl.Tensor[[16, 16], dtype], out: pl.Tensor[[16, 16], dtype]):
                 y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
+                out = pl.assemble(out, y, [0, 0], atomic=atomic)
                 return out
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered pto.tstore, got:\n{tstore_lines}"
-        )
-
-    def test_plain_assemble_omits_atomic_type(self):
-        """A plain pl.assemble lowers to a plain store — no atomicType attribute."""
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0])
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("atomicType" not in line for line in tstore_lines), (
-            f"plain assemble must not emit atomicType, got:\n{tstore_lines}"
-        )
-
-    def test_atomic_add_bf16_target_emits_atomic_type(self):
-        """atomic=Add into a bf16 GM target is a hardware atomic-add dtype on A2/A3.
-
-        The bf16 assemble lowers to a bf16 atomic-add tile.store (set_atomic_bf16
-        on pto-isa), so the emitted pto.tstore must carry the atomic_add attribute.
-        """
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.BF16], out: pl.Tensor[[16, 16], pl.BF16]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered bf16 pto.tstore, got:\n{tstore_lines}"
-        )
+        assert tstore_lines
+        if atomic == pl.AtomicType.Add:
+            assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines)
+        else:
+            assert all("atomicType" not in line for line in tstore_lines)
 
     def test_atomic_add_tile_target_rejected(self):
         """atomic=Add into an on-chip tile is rejected — no global-memory destination."""

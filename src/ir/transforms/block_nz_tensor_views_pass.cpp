@@ -10,68 +10,15 @@
  */
 
 /**
- * @file block_nz_tensor_views_pass.cpp
- * @brief BlockNzTensorViews pass — turn a logical NZ tensor into its blocked form.
+ * Canonicalize logical NZ tensors to [B, C/C0, R/16, 16, C0], fold leading
+ * axes, and remap load/store windows. The 2-D tile stays unchanged. Run after
+ * FlattenTileNdTo2D and before MaterializeTensorStrides, which uses normal
+ * row-major strides on the blocked shape.
  *
- * ``pl.Tensor[[E, N, K], pl.INT8, pl.NZ]`` asserts that the bytes in GM are
- * already in PTO-native NZ fractal order while keeping the *logical* shape and
- * slicing at the DSL level. pto-isa describes such a buffer with a blocked
- * **rank-5** GlobalTensor (``pto/common/pto_tile.hpp``):
- *
- *     shape   = [E, K/c0, N/16, 16, c0]
- *     strides = [K*N,     N*c0, 16*c0, c0, 1]      (c0 = 256 / dtype bits)
- *
- * The rank is fixed, not ``logical rank + 2``: the leading batch slot exists
- * whether or not the logical tensor has a leading axis. A logical rank-2
- * ``[N, K]`` weight therefore blocks to ``[1, K/c0, N/16, 16, c0]``, with the
- * batch materialised as 1 — blocking it to rank 4 instead produces a view PTOAS
- * refuses ("user-specified layout=nz requires a rank-5 view"). For logical
- * rank 4+, the contiguous leading axes are folded into the batch slot while
- * the trailing matrix retains its own fractal geometry.
- *
- * This pass rewrites the IR into exactly that form:
- *
- *   Phase 1 — every TensorType tagged ``TensorLayout::NZ`` gets its shape
- *             replaced by ``BlockNzShape``. The stride slot is left empty for
- *             ``MaterializeTensorStrides`` (pass 33) to fill; because a blocked
- *             NZ shape's row-major strides *are* pto-isa's NZ strides, that
- *             pass needs no NZ-specific rule.
- *
- *   Phase 2 — every ``tile.load`` reading such a tensor gets its offsets /
- *             shapes / valid_shape rewritten into blocked coordinates, while
- *             its result ``TileType`` is preserved verbatim: the GM partition
- *             becomes rank-5 but the destination tile stays the logical
- *             2-D ``[N_TILE, K_TILE]``. Supported FP32 Acc ``tile.store`` calls
- *             similarly receive blocked offsets and an explicit rank-5 GM
- *             partition while retaining the two-dimensional source tile.
- *
- * After this pass no logical-shaped NZ TensorType survives, so nothing
- * downstream — including codegen, which derives every rank from
- * ``TensorType::shape_`` — needs to know NZ is special. That is the reason the
- * blocking lives here rather than in the backend: ``EmitMakeTensorViews``,
- * ``GetTensorViewTypeString`` and the ``tile.load`` ``partition_view`` emitter
- * each read the rank independently and must agree.
- *
- * Ordering constraints (see docs/en/dev/passes/16-block_nz_tensor_views.md):
- *   * after ConvertTensorToTileOps / LowerCompositeOps — the ``tile.load`` ops
- *     Phase 2 rewrites must already exist;
- *   * after FlattenTileNdTo2D — declared as a ``TileOps2D`` requirement. The
- *     destination tile must already be the logical 2-D operand: blocking a
- *     still-ND-rank tile leaves a ``tile.load`` whose type annotation and
- *     argument ranks cannot both be printed, which the printer round-trip
- *     rejects. FlattenTileNdTo2D skips its ND2NZ source-window collapse for an
- *     NZ source, so the logical window is still intact when this pass runs.
- *
- * Loads support matmul operands only (``target_memory=Mat``),
- * whole-byte dtypes, static shapes, fractal-aligned shapes and slice offsets. A
- * slice offset may be symbolic when its alignment is *provable* — see
- * the shared ``ScalarOffsetFactStore`` and ``BlockNzOffsets`` in
- * ``tensor_view_semantics.h``. Everything outside that is rejected with a
- * diagnostic naming the authoring fix — an NZ tensor must never be silently
- * mis-addressed. Acc -> NZ stores require one batch panel and complete parent
- * rows when spanning multiple C0 blocks. A single C0 block may occupy an
- * in-bounds, fractal-aligned row window. Boxed DMA sources can write whole NZ boxes.
- * See ``BlockTileStoreArgs`` for both contracts.
+ * Mat loads require fractal-aligned offsets. Acc stores may write a partial
+ * row window only within one C0 block; Vec/Mat DMA stores write whole boxes.
+ * Store windows must fit their parent even when offsets or extents are dynamic.
+ * See docs/en/dev/passes/17-block_nz_tensor_views.md.
  */
 
 #include <any>
@@ -486,27 +433,20 @@ class BlockNzMutator : public IRMutator {
                "in a single batch panel.";
       }
     }
-    // The load helper already proves the trailing alignment and sign. Leading
-    // axes need a sign proof too for writes: partition_view clamps a negative
-    // offset to zero, which would otherwise overwrite an unintended panel.
+    // Validate each batch axis before folding so an out-of-range inner batch
+    // cannot alias a different outer panel.
     for (size_t axis = 0; axis + 2 < rank; ++axis) {
       int budget = tensor_view_semantics::kNzDivideStepBudget;
       CHECK_SPAN(tensor_view_semantics::IsProvableNonNegative(offsets->elements_[axis], facts_, &budget),
                  op->span_)
           << "NZ tile.store requires provably non-negative leading batch offsets.";
+      CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets->elements_[axis], window[axis],
+                                                             logical_shape[axis], facts_),
+                 op->span_)
+          << "NZ tile.store requires each leading batch offset to fit the GM destination";
     }
     args[1] =
         BlockTupleArg(args[1], logical_shape, tensor->dtype_, op->span_, /*is_offsets=*/true, facts_, c0);
-    for (size_t axis = 0; axis < 2; ++axis) {
-      if (As<ConstInt>(valid[axis])) continue;
-      const auto logical_axis = rank - 2 + axis;
-      auto parent = As<ConstInt>(logical_shape[logical_axis]);
-      auto end = MakeAdd(offsets->elements_[logical_axis], valid[axis], op->span_);
-      int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
-      CHECK_SPAN(parent && scalar_offset_facts::IsProvableAtMost(end, parent->value_, facts_, &budget),
-                 op->span_)
-          << "NZ tile.store requires the dynamic window to fit the GM destination";
-    }
     auto sizes = std::make_shared<MakeTuple>(
         tensor_view_semantics::NzStorePartitionShape(valid, tensor->dtype_, op->span_, c0), op->span_);
     if (explicit_window) {
@@ -514,17 +454,15 @@ class BlockNzMutator : public IRMutator {
     } else {
       args.insert(args.begin() + 3, sizes);
     }
-    // Check the already-proved/folded coordinates. Inspecting the authored
-    // expression instead could reject an SSA offset proven to equal zero.
     auto blocked_offsets = As<MakeTuple>(args[1]);
-    INTERNAL_CHECK_SPAN(
-        blocked_offsets && blocked_offsets->elements_.size() == tensor_view_semantics::kNzBlockedRank,
-        op->span_)
-        << "Internal error: blocked NZ store offsets must have rank 5";
+    INTERNAL_CHECK_SPAN(blocked_offsets, op->span_) << "Internal error: expected blocked NZ store offsets";
+    auto blocked_parent = tensor_view_semantics::BlockNzShape(logical_shape, tensor->dtype_, op->span_, c0);
+    tensor_view_semantics::ValidateNzStoreWindow(blocked_offsets->elements_, sizes->elements_, blocked_parent,
+                                                 facts_, op->span_);
     if (!dma_store) {
-      auto parent_rows = As<ConstInt>(logical_shape[rank - 2]);
-      CHECK_SPAN(parent_rows && IsValidAccNzRowWindow(blocked_offsets->elements_[2], sizes->elements_[2],
-                                                      parent_rows->value_ / 16, sizes->elements_[1], facts_),
+      auto parent_rows = As<ConstInt>(blocked_parent[2]);
+      CHECK_SPAN(parent_rows && IsValidAccNzRowWindow(sizes->elements_[2], parent_rows->value_,
+                                                      sizes->elements_[1], facts_),
                  op->span_)
           << "NZ tile.store requires an in-bounds row window. For multiple column blocks, the store must "
              "cover all rows of its destination at row offset 0 because FIXPIPE uses the partition height "
@@ -674,7 +612,7 @@ class BlockNzMutator : public IRMutator {
     const DataType dtype = tensor_type->dtype_;
     const auto c0 = tensor_type->tensor_view_ ? tensor_type->tensor_view_->c0 : std::nullopt;
     CHECK_SPAN(c0 != 16, op->span_)
-        << "FP32 NZ C0=16 requires the FIXPIPE layout; ordinary Mat NZ loads use 32-byte C0 lines";
+        << "Explicit NZ C0=16 requires the FIXPIPE layout; ordinary Mat NZ loads use 32-byte C0 lines";
 
     // pto-isa only offers NZ->NZ into a Mat tile for the matmul operand path
     // (docs/isa/TLOAD.md); an NZ source loaded into a Vec tile is a different

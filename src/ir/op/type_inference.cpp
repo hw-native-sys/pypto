@@ -639,6 +639,11 @@ ExprPtr GetFixpipeScalarOperand(const CallPtr& call) {
   return operand && As<ScalarType>(operand->GetType()) ? operand : nullptr;
 }
 
+bool HasFixpipeScale(const CallPtr& call) {
+  return call && (GetFixpipeScaleOperand(call) || GetFixpipeScalarOperand(call) ||
+                  GetOptionalDoubleKwarg(call->kwargs_, "pre_quant").has_value());
+}
+
 bool HasPackedFixpipeControl(const CallPtr& call) {
   if (GetFixpipeScaleOperand(call)) return true;
   const auto word = GetFixpipeScalarOperand(call);

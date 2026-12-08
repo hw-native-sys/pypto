@@ -74,6 +74,8 @@ def _emit_pto(program: ir.Program, backend_type=BackendType.Ascend910) -> str:
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
     parts: list[str] = []
+    generator = codegen.PTOCodegen()
+    generator.set_scalar_offset_program(optimized)
     for func in optimized.functions.values():
         # The PTO backend only accepts InCore-variant functions; name them
         # positively so an SPMD wrapper is skipped as readily as an
@@ -81,7 +83,7 @@ def _emit_pto(program: ir.Program, backend_type=BackendType.Ascend910) -> str:
         if func.func_type not in (pl.FunctionType.InCore, pl.FunctionType.AIC, pl.FunctionType.AIV):
             continue
         single = ir.Program([func], func.name, optimized.span)
-        result = codegen.PTOCodegen().generate(single, emit_tile_addr=True)
+        result = generator.generate(single, emit_tile_addr=True)
         parts.append(result if isinstance(result, str) else "".join(result.values()))
     return "\n".join(parts)
 
@@ -1721,8 +1723,8 @@ def test_acc_nz_store_row_window_in_one_column_block():
 
 
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize("c0", [8, 16])
-def test_fp32_nz_store_channel_split_c0(c0):
+@pytest.mark.parametrize("dtype,c0", [(pl.FP32, 8), (pl.FP32, 16), (pl.INT32, 16)])
+def test_nz_store_channel_split_c0(dtype, c0):
     """The explicit C0 sets the channel-block units for the destination and the stored window."""
     output_blocks = 64 // c0
     tile_blocks = 32 // c0
@@ -1732,9 +1734,9 @@ def test_fp32_nz_store_channel_split_c0(c0):
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
-            acc: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[32, 64], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)],
-        ) -> pl.Tensor[[32, 64], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)]:
+            acc: pl.Tile[[32, 32], dtype, pl.Mem.Acc],
+            out: pl.Tensor[[32, 64], dtype, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ) -> pl.Tensor[[32, 64], dtype, pl.TensorView(layout=pl.NZ, c0=c0)]:
             stored = pl.tile.store(acc, [0, 32], out)
             return stored
 
@@ -1743,9 +1745,9 @@ def test_fp32_nz_store_channel_split_c0(c0):
         @pl.function(type=pl.FunctionType.InCore)
         def main(
             self,
-            acc: pl.Tile[[32, 32], pl.FP32, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 2, 16, c0], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)],
-        ) -> pl.Tensor[[1, output_blocks, 2, 16, c0], pl.FP32, pl.TensorView(layout=pl.NZ, c0=c0)]:
+            acc: pl.Tile[[32, 32], dtype, pl.Mem.Acc],
+            out: pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ) -> pl.Tensor[[1, output_blocks, 2, 16, c0], dtype, pl.TensorView(layout=pl.NZ, c0=c0)]:
             pl.func_attr({"nz_tensor_views_blocked": True})
             stored = pl.tile.store(acc, [0, tile_blocks, 0, 0, 0], out, [1, tile_blocks, 2, 16, c0])
             return stored
@@ -2468,6 +2470,40 @@ def test_codegen_fp32_nz_c0_16(backend):
     assert "!pto.partition_tensor_view<1x1x4x16x16xf32>" in store
 
 
+@pytest.mark.parametrize("backend", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize("c0", [None, 8, 16])
+def test_codegen_int32_nz_requires_c0_16(backend, c0):
+    layout = pl.NZ if c0 is None else pl.TensorView(layout=pl.NZ, c0=c0)
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.INT8],
+            w: pl.Tensor[[32, 32], pl.INT8],
+            out: pl.Tensor[[32, 64], pl.INT32, layout],
+        ):
+            a = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            b = pl.tile.load(w, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            return pl.tile.store(pl.tile.matmul(a, b), [0, 16], out)
+
+    if c0 == 16:
+        text = _emit_pto(Before, backend)
+        store = next(line for line in text.splitlines() if "pto.tstore" in line)
+        assert "!pto.partition_tensor_view<1x2x2x16x16xi32>" in store
+    else:
+        with pytest.raises(ValueError, match="Channel Split.*INT32 GM uses c0=16"):
+            _emit_pto(Before, backend)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_nz_fixpipe_c0_8_cannot_use_int32_acc_for_fp32_gm():
+    program = _nz_store_program(source_dtype=DataType.INT32, output_dtype=DataType.FP32)
+    with pytest.raises(ValueError, match="C0=8 requires FP32-to-FP32 Channel Split"):
+        passes.block_nz_tensor_views()(program)
+
+
 @pytest.mark.usefixtures("ascend_backend")
 def test_codegen_rejects_a_store_split_into_partial_parent_rows_after_blocking():
     """A later row split must not bypass the full-parent-row FIXPIPE restriction.
@@ -2588,7 +2624,8 @@ def test_rejects_unsupported_acc_nz_store(arguments):
 @pytest.mark.parametrize("source,destination", [(pl.INT32, pl.INT32), (pl.FP32, pl.FP16), (pl.FP32, pl.BF16)])
 @pytest.mark.usefixtures("ascend_backend")
 def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, destination):
-    c0 = 8 if destination == pl.INT32 else 16
+    c0 = 16
+    layout = pl.TensorView(layout=pl.NZ, c0=16) if destination == pl.INT32 else pl.NZ
     output_blocks = 64 // c0
     tile_blocks = 16 // c0
 
@@ -2598,8 +2635,8 @@ def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, 
         def main(
             self,
             tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
-            out: pl.Tensor[[64, 64], destination, pl.NZ],
-        ) -> pl.Tensor[[64, 64], destination, pl.NZ]:
+            out: pl.Tensor[[64, 64], destination, layout],
+        ) -> pl.Tensor[[64, 64], destination, layout]:
             stored = pl.tile.store(tile, [0, 16], out, atomic=pl.AtomicType.Add, pre_relu=True)
             return stored
 
@@ -2609,8 +2646,8 @@ def test_unscaled_nz_writeback_preserves_relu_atomic_and_destination_c0(source, 
         def main(
             self,
             tile: pl.Tile[[64, 16], source, pl.Mem.Acc],
-            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, pl.NZ],
-        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, pl.NZ]:
+            out: pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout],
+        ) -> pl.Tensor[[1, output_blocks, 4, 16, c0], destination, layout]:
             pl.func_attr({"nz_tensor_views_blocked": True})
             stored = pl.tile.store(
                 tile,
@@ -3063,6 +3100,158 @@ def test_rejects_acc_nz_store_with_unproven_batch_offset(negative):
     before = _nz_store_program(output_shape=(3, 64, 64), offsets=(batch, 0, 16), partition_shape=(1, 64, 16))
     with pytest.raises(ValueError, match="NZ tile.store requires provably non-negative leading batch"):
         passes.block_nz_tensor_views()(before)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("axis", ["acc_column", "dma_row", "batch", "folded_inner_batch"])
+@pytest.mark.parametrize("in_bounds", [False, True])
+def test_fixed_nz_store_extent_requires_bounded_dynamic_offset(axis, in_bounds):
+    span = ir.Span.unknown()
+    index = DataType.INDEX
+    count = ir.Var("count", ir.ScalarType(index), span)
+    zero = ir.ConstInt(0, index, span)
+    limit = ir.ConstInt(2 if in_bounds else 3, index, span)
+    bounded = ir.Min(ir.Max(count, zero, index, span), limit, index, span)
+    offset = ir.Mul(bounded, ir.ConstInt(16, index, span), index, span)
+    if axis == "acc_column":
+        program = _nz_store_program(tile_shape=(64, 32), output_shape=(64, 64), offsets=(0, offset))
+    elif axis == "dma_row":
+        program = _nz_store_program(
+            tile_shape=(32, 16),
+            valid_shape=(32, 16),
+            source_dtype=DataType.FP16,
+            output_dtype=DataType.FP16,
+            memory_space=ir.MemorySpace.Vec,
+            output_shape=(64, 64),
+            offsets=(offset, 0),
+        )
+    else:
+        shape = (3, 64, 64) if axis == "batch" else (2, 3, 64, 64)
+        offsets = (bounded, 0, 0) if axis == "batch" else (0, bounded, 0, 0)
+        program = _nz_store_program(output_shape=shape, offsets=offsets)
+    if in_bounds:
+        assert _store_call(passes.block_nz_tensor_views()(program))
+    else:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_codegen_rejects_out_of_bounds_dynamic_column_after_blocking():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            x: pl.Tensor[[32, 32], pl.FP16],
+            w: pl.Tensor[[32, 32], pl.FP16],
+            out: pl.Tensor[[32, 64], pl.FP32, pl.NZ],
+            raw: pl.Scalar[pl.INDEX],
+        ):
+            lhs = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(w, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            column = pl.min(pl.max(raw, 0), 2) * 16
+            stored = pl.tile.store(acc, [0, column], out)
+            return stored
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+
+    class ShiftColumn(ir.IRMutator):
+        def visit_assign_stmt(self, op: ir.AssignStmt) -> ir.Stmt:
+            stmt = op
+            call = stmt.value
+            if not isinstance(call, ir.Call) or call.op.name != ir.get_op("tile.store").name:
+                return super().visit_assign_stmt(stmt)
+            offsets = list(_elements(call.args[1]))
+            offsets[1] = ir.Add(
+                offsets[1], ir.ConstInt(1, DataType.INDEX, stmt.span), DataType.INDEX, stmt.span
+            )
+            args = [call.args[0], ir.MakeTuple(offsets, stmt.span), *call.args[2:]]
+            changed = ir.Call(call.op, args, dict(call.kwargs), dict(call.attrs), call.type, call.span)
+            return ir.AssignStmt(stmt.var, changed, stmt.span)
+
+    shifted = ShiftColumn().visit_program(optimized)
+    kernel = next(func for func in shifted.functions.values() if ir.is_incore_type(func.func_type))
+    with pytest.raises(ValueError, match="column partition to fit the GM destination"):
+        codegen.PTOCodegen().generate(ir.Program([kernel], "ShiftedNzStore", shifted.span))
+
+
+@pytest.mark.parametrize("in_bounds", [True, False])
+def test_nz_spmd_batch_store_compiles_with_launch_bound(tmp_path, in_bounds):
+    @pl.jit
+    def batched(
+        x: pl.Tensor[[64, 16], pl.FP16],
+        y: pl.Tensor[[16, 16], pl.FP16],
+        out: pl.InOut[pl.Tensor[[4, 16, 16], pl.FP32, pl.NZ]],
+        lanes: pl.constexpr,
+    ):
+        for panel in pl.spmd(lanes):
+            lhs = pl.load(x, [panel * 16, 0], [16, 16], target_memory=pl.Mem.Mat)
+            rhs = pl.load(y, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            pl.store(pl.matmul(lhs, rhs), [panel + 1, 0, 0], out)
+        return out
+
+    program = batched.specialize(lanes=2 if in_bounds else 4)
+    if in_bounds:
+        ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
+        assert any("pto.tstore" in path.read_text() for path in tmp_path.rglob("*.pto"))
+    else:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
+
+
+@pytest.mark.parametrize("in_bounds", [True, False])
+@pytest.mark.usefixtures("ascend_backend")
+def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
+    batch = pl.dynamic("BATCH")
+    extra = 0 if in_bounds else 1
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[batch, 16, 16], pl.FP32, pl.NZ],
+        ):
+            for panel in pl.range(batch + extra):
+                out = pl.tile.store(tile, [panel, 0, 0], out)
+            return out
+
+    if in_bounds:
+        assert _store_call(passes.block_nz_tensor_views()(Before))
+    else:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(Before)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("c0", [8, 16])
+def test_int32_nz_dma_keeps_32_byte_c0(c0):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 16],
+                pl.INT32,
+                pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+            ],
+            out: pl.Tensor[[32, 64], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ):
+            stored = pl.tile.store(tile, [0, 16], out)
+            return stored
+
+    if c0 == 8:
+        after = passes.block_nz_tensor_views()(Before)
+        assert _values(_elements(_store_call(after).args[3])) == [1, 2, 2, 16, 8]
+    else:
+        with pytest.raises(ValueError, match="standard DMA NZ tiles"):
+            passes.block_nz_tensor_views()(Before)
 
 
 @pytest.mark.usefixtures("ascend_backend")

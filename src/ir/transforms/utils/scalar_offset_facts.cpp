@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/arith/const_fold.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -33,6 +35,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/spmd_launch_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto::ir::scalar_offset_facts {
@@ -58,7 +61,24 @@ bool CanPreserveScalarFacts(const ExprPtr& source, DataType target_dtype) {
 
 class ScalarOffsetFactStore::Collector : public IRVisitor {
  public:
-  Collector(ScalarOffsetFactStore& store, const ProgramPtr& program) : store_(store), program_(program) {}
+  Collector(ScalarOffsetFactStore& store, const ProgramPtr& program) : store_(store), program_(program) {
+    // A mixed kernel's component functions share the dispatch's block index.
+    // Cache callees and visit each (function, launch-width expression) once.
+    std::unordered_map<const Function*, std::vector<FunctionPtr>> callees;
+    std::unordered_map<const Function*, std::unordered_set<const Expr*>> seen;
+    ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
+      auto pending = site.kernels;
+      while (!pending.empty()) {
+        auto fn = std::move(pending.back());
+        pending.pop_back();
+        if (!fn || !seen[fn.get()].insert(site.core_num.get()).second) continue;
+        launch_counts_[fn.get()].push_back(site.core_num);
+        auto [it, inserted] = callees.try_emplace(fn.get());
+        if (inserted) it->second = DirectCallees(fn, program);
+        pending.insert(pending.end(), it->second.begin(), it->second.end());
+      }
+    });
+  }
 
  private:
   // Before SSA, one Var can have several bindings. Discard every fact for it
@@ -68,6 +88,7 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     store_.definitions_.erase(var);
     store_.non_negative_vars_.erase(var);
     store_.loop_bindings_.erase(var);
+    store_.block_counts_.erase(var);
     store_.unknown_params_.insert(var);
     return false;
   }
@@ -79,8 +100,10 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   void VisitFunction(const FunctionPtr& func) override {
+    current_function_ = func.get();
     RecordScalarBindings(func->params_);
     IRVisitor::VisitFunction(func);
+    current_function_ = nullptr;
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
@@ -91,6 +114,10 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
       if (call && (IsOp(call, "tile.get_block_idx") || IsOp(call, "tile.get_block_num") ||
                    IsOp(call, "tensor.get_block_idx") || IsOp(call, "tensor.get_block_num"))) {
         store_.non_negative_vars_.insert(op->var_);
+        if (IsOp(call, "tile.get_block_idx") || IsOp(call, "tensor.get_block_idx")) {
+          auto launch = launch_counts_.find(current_function_);
+          if (launch != launch_counts_.end()) store_.block_counts_[op->var_] = launch->second;
+        }
       }
     }
     IRVisitor::VisitStmt_(op);
@@ -103,8 +130,8 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   void VisitStmt_(const ForStmtPtr& op) override {
-    if (op->loop_var_ && RecordBinding(op->loop_var_) && op->start_ && op->step_) {
-      store_.loop_bindings_[op->loop_var_] = {op->start_, op->step_};
+    if (op->loop_var_ && RecordBinding(op->loop_var_) && op->start_ && op->stop_ && op->step_) {
+      store_.loop_bindings_[op->loop_var_] = {op->start_, op->stop_, op->step_};
     }
     RecordScalarBindings(op->return_vars_);
     IRVisitor::VisitStmt_(op);
@@ -177,6 +204,8 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     for (size_t i = prefix; i < args.size(); ++i) RecordSource(params[i + gap], args[i]);
   }
 
+  const Function* current_function_ = nullptr;
+  std::unordered_map<const Function*, std::vector<ExprPtr>> launch_counts_;
   ScalarOffsetFactStore& store_;
   const ProgramPtr& program_;
   std::unordered_map<std::string, CalleeSources> callees_;
@@ -196,7 +225,11 @@ ScalarOffsetFacts ScalarOffsetFactStore::Facts() const {
   };
   facts.loop_range = [this](const VarPtr& var) {
     auto it = loop_bindings_.find(var);
-    return it == loop_bindings_.end() ? std::pair<ExprPtr, ExprPtr>{} : it->second;
+    return it == loop_bindings_.end() ? LoopRange{} : it->second;
+  };
+  facts.block_counts = [this](const VarPtr& var) -> const std::vector<ExprPtr>* {
+    auto it = block_counts_.find(var);
+    return it == block_counts_.end() ? nullptr : &it->second;
   };
   facts.is_non_negative = [this](const VarPtr& var) { return non_negative_vars_.count(var) != 0; };
   facts.parameter_sources = [this](const VarPtr& var) -> const std::vector<ExprPtr>* {
@@ -336,7 +369,82 @@ class OffsetProof {
     return upper && *upper <= limit;
   }
 
+  bool WindowWithin(const ExprPtr& offset, const ExprPtr& extent, const ExprPtr& parent) {
+    if (!NonNegative(offset) || !NonNegative(extent)) return false;
+    if (auto limit = LiteralValue(parent)) {
+      auto width = TryUpperBound(extent);
+      if (!width || *width < 0 || *width > *limit) return false;
+      return AtMost(offset, *limit - *width);
+    }
+    // A symbolic batch extent can still bound one panel when the loop or
+    // launch uses that same extent as its exclusive endpoint.
+    return LiteralValue(extent) == 1 && LessThan(offset, parent);
+  }
+
  private:
+  bool SameBound(const ExprPtr& expr, const ExprPtr& limit) {
+    if (!expr || !limit || --budget_ < 0) return false;
+    if (AreExprsEqual(expr, limit)) return true;
+    if (auto var = As<Var>(expr); var && facts_.definition) {
+      if (auto def = facts_.definition(var)) return SameBound(def, limit);
+    }
+    arith::Analyzer analyzer;
+    return analyzer.CanProveEqual(expr, limit);
+  }
+
+  bool LessThan(const ExprPtr& expr, const ExprPtr& limit) {
+    if (!expr || !limit || --budget_ < 0) return false;
+    if (auto bound = LiteralValue(limit)) {
+      return *bound > std::numeric_limits<int64_t>::min() && AtMost(expr, *bound - 1);
+    }
+    if (auto var = As<Var>(expr)) {
+      if (facts_.loop_range) {
+        auto range = facts_.loop_range(var);
+        if (range.stop && Positive(range.step) && SameBound(range.stop, limit)) return true;
+      }
+      if (facts_.block_counts) {
+        auto counts = facts_.block_counts(var);
+        if (counts && !counts->empty() &&
+            std::all_of(counts->begin(), counts->end(),
+                        [&](const ExprPtr& count) { return SameBound(count, limit); })) {
+          return true;
+        }
+      }
+      return ProveBinding(var, false, [&](const ExprPtr& source) { return LessThan(source, limit); });
+    }
+    return false;
+  }
+
+  // For a positive step, stop is exclusive. Tighten constant strided ranges
+  // to their final reachable index so a full last tile is still provable.
+  std::optional<int64_t> LoopUpperBound(const VarPtr& var) {
+    if (!facts_.loop_range) return std::nullopt;
+    auto range = facts_.loop_range(var);
+    if (!range.stop || !Positive(range.step)) return std::nullopt;
+    auto stop = TryUpperBound(range.stop);
+    if (!stop || *stop == std::numeric_limits<int64_t>::min()) return std::nullopt;
+    int64_t last = *stop - 1;
+    auto start = LiteralValue(range.start);
+    auto step = LiteralValue(range.step);
+    int64_t distance;
+    if (start && step && *step > 0 && !__builtin_sub_overflow(last, *start, &distance) && distance >= 0) {
+      last -= distance % *step;
+    }
+    return last;
+  }
+
+  std::optional<int64_t> BlockUpperBound(const VarPtr& var) {
+    auto counts = facts_.block_counts ? facts_.block_counts(var) : nullptr;
+    if (!counts || counts->empty()) return std::nullopt;
+    int64_t maximum = 0;
+    for (const auto& count : *counts) {
+      auto bound = TryUpperBound(count);
+      if (!bound || *bound <= 0) return std::nullopt;
+      maximum = std::max(maximum, *bound - 1);
+    }
+    return maximum;
+  }
+
   // The caller has already established that both operands are non-negative.
   std::optional<int64_t> ArithmeticUpperBound(const BinaryExprPtr& bin) {
     auto left = TryUpperBound(bin->left_);
@@ -359,6 +467,8 @@ class OffsetProof {
     if (!expr || --budget_ < 0) return std::nullopt;
     if (auto value = LiteralValue(expr)) return value;
     if (auto var = As<Var>(expr)) {
+      if (auto bound = LoopUpperBound(var)) return bound;
+      if (auto bound = BlockUpperBound(var)) return bound;
       std::optional<int64_t> maximum;
       const bool bounded = ProveBinding(var, false, [&](const ExprPtr& source) {
         auto bound = TryUpperBound(source);
@@ -417,8 +527,8 @@ class OffsetProof {
   template <typename Predicate>
   bool ProveBinding(const VarPtr& var, bool allow_loop_range, Predicate prove) {
     if (allow_loop_range && facts_.loop_range) {
-      auto [start, step] = facts_.loop_range(var);
-      if (start && step && prove(start) && prove(step)) return true;
+      auto range = facts_.loop_range(var);
+      if (range.start && range.step && prove(range.start) && prove(range.step)) return true;
     }
     if (facts_.definition) {
       if (auto def = facts_.definition(var)) return prove(def);
@@ -447,6 +557,12 @@ bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffs
 bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget) {
   INTERNAL_CHECK(budget != nullptr) << "Internal error: offset upper bound proof requires a step budget";
   return OffsetProof(facts, budget).AtMost(expr, limit);
+}
+
+bool IsProvableWindowWithin(const ExprPtr& offset, const ExprPtr& extent, const ExprPtr& parent,
+                            const ScalarOffsetFacts& facts) {
+  int budget = kScalarOffsetProofStepBudget;
+  return OffsetProof(facts, &budget).WindowWithin(offset, extent, parent);
 }
 
 bool IsProvablePositive(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget) {

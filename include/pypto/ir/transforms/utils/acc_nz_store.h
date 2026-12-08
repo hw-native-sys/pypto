@@ -86,20 +86,11 @@ inline void ValidateAccNzStoreShape(const TileType& source, const TileView& view
 
 // The native destination stride equals the partition height. A single
 // column block never uses that stride and can occupy any bounded row window.
-inline bool IsValidAccNzRowWindow(const ExprPtr& row_offset, const ExprPtr& rows, int64_t parent_rows,
-                                  const ExprPtr& column_blocks,
+inline bool IsValidAccNzRowWindow(const ExprPtr& rows, int64_t parent_rows, const ExprPtr& column_blocks,
                                   const scalar_offset_facts::ScalarOffsetFacts& facts) {
-  const auto at_most = [&](const ExprPtr& expr, int64_t limit) {
-    int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
-    return scalar_offset_facts::IsProvableAtMost(expr, limit, facts, &budget);
-  };
   int budget = scalar_offset_facts::kScalarOffsetProofStepBudget;
-  if (!scalar_offset_facts::IsProvableNonNegative(row_offset, facts, &budget) ||
-      !at_most(MakeAdd(row_offset, rows, rows->span_), parent_rows)) {
-    return false;
-  }
   const auto fixed_rows = As<ConstInt>(rows);
-  return at_most(column_blocks, 1) ||
+  return scalar_offset_facts::IsProvableAtMost(column_blocks, 1, facts, &budget) ||
          (fixed_rows && (fixed_rows->value_ == 0 || fixed_rows->value_ == parent_rows));
 }
 
@@ -111,14 +102,12 @@ inline int ValidateAccNzStoreMode(const CallPtr& call, const TileTypePtr& source
   CHECK_SPAN(source->GetMemorySpace() == MemorySpace::Acc, call->span_)
       << "NZ tile.store requires an Acc source for FIXPIPE writeback";
   const auto c0 = destination->tensor_view_ ? destination->tensor_view_->c0 : std::nullopt;
-  if (destination->dtype_ == DataType::FP32 &&
-      tensor_view_semantics::NzC0Elems(destination->dtype_, c0) == 8) {
-    CHECK_SPAN(source->dtype_ == DataType::FP32, call->span_)
-        << "FP32 NZ C0=8 requires an FP32 Acc source to enable Channel Split; use c0=16";
+  if (tensor_view_semantics::NzC0Elems(destination->dtype_, c0) == 8) {
+    CHECK_SPAN(source->dtype_ == DataType::FP32 && destination->dtype_ == DataType::FP32, call->span_)
+        << "NZ FIXPIPE C0=8 requires FP32-to-FP32 Channel Split; INT32 GM uses c0=16";
   }
   const bool vector = static_cast<bool>(GetFixpipeScaleOperand(call));
-  const bool scaled =
-      vector || GetFixpipeScalarOperand(call) || GetOptionalDoubleKwarg(call->kwargs_, "pre_quant");
+  const bool scaled = HasFixpipeScale(call);
   if (scaled) {
     CHECK_SPAN(!vector || target->GetMemSize(MemorySpace::Scaling) > 0, call->span_)
         << "NZ tile.store with per-column controls requires Scaling memory";

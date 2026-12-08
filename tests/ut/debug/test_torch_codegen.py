@@ -558,15 +558,22 @@ def test_fixpipe_reference_limits_a5_scale_precision_to_the_selected_target(arch
     torch.testing.assert_close(output, torch.full_like(output, expected), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("c0", [8, 16])
-def test_fp32_nz_store_reference_respects_c0(c0):
-    source = torch.arange(32 * 32, dtype=torch.float32).reshape(32, 32)
-    seed = torch.full((32, 64), -100.0)
+@pytest.mark.parametrize(
+    "dtype,torch_dtype,c0",
+    [
+        (DataType.FP32, torch.float32, 8),
+        (DataType.FP32, torch.float32, 16),
+        (DataType.INT32, torch.int32, 16),
+    ],
+)
+def test_nz_store_reference_respects_c0(dtype, torch_dtype, c0):
+    source = torch.arange(32 * 32, dtype=torch_dtype).reshape(32, 32)
+    seed = torch.full((32, 64), -100, dtype=torch_dtype)
     expected = seed.clone()
     expected[:, 16:48] = source
     view = ir.TensorView(layout=ir.TensorLayout.NZ, c0=c0)
-    acc = ir.Var("acc", ir.TileType([32, 32], DataType.FP32, memory_space=ir.MemorySpace.Acc), _span())
-    out = ir.Var("out", ir.TensorType([32, 64], DataType.FP32, tensor_view=view), _span())
+    acc = ir.Var("acc", ir.TileType([32, 32], dtype, memory_space=ir.MemorySpace.Acc), _span())
+    out = ir.Var("out", ir.TensorType([32, 64], dtype, tensor_view=view), _span())
     store = _op_call("tile.store", [acc, _make_tuple(_int(0), _int(16)), out])
     func = _simple_function("writeback", [acc, out], ir.EvalStmt(store, _span()))
     namespace: dict[str, Any] = {}

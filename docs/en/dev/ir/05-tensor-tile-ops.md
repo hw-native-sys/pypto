@@ -200,7 +200,7 @@ and that the source and destination windows fit. A zero-width ordinary store lea
 Use `pre_relu=True` for ReLU before scaling. `st_phase=pl.STPhase.Partial` checks a final
 producer's unit flag and `pl.STPhase.Final` clears it. On A2/A3 and A5, PTO-ISA also supports
 both phases with per-column controls. PyPTO emits the phase on the per-column `pto.tstore`;
-PTOAS 0.79 assembles the default phase and rejects the phased form.
+PTOAS 0.80 assembles the default phase and rejects the phased form.
 See [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808).
 
 Atomic addition uses the converted GM dtype. Its supported destinations are

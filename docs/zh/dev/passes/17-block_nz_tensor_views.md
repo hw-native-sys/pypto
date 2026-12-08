@@ -24,7 +24,7 @@ shape   = [B, C/c0, R/16, 16, c0]
 strides = [C*R, R*c0, 16*c0, c0, 1]
 ```
 
-从内往外读：`c0` 个连续元素构成一条 C0 线（默认 32 字节，FP32 C0=16 时为 64 字节），
+从内往外读：`c0` 个连续元素构成一条 C0 线（默认 32 字节，FP32/INT32 C0=16 时为 64 字节），
 16 行构成一个 `16 x c0` 分形，`R/16` 个分形沿行轴排列，`C/c0` 在列块之间步进。即"列块在外、
 行分形在内"——与 tile 侧的 `blayout=col_major, slayout=row_major, fractal=512`
 描述的是同一个字节序。
@@ -121,7 +121,7 @@ wt: pl.Tile[[256, 512], pl.INT8, pl.Mem.Mat] =
 无系数时支持 INT32→INT32 和 FP32→FP32/FP16/BF16。FP32 NZ 默认 `c0 = 8`，FP32 Acc 源开启 Channel Split。
 在 `@pl.program` / `@pl.function` 的参数注解中，
 `pl.Tensor[[R, C], pl.FP32, pl.TensorView(layout=pl.NZ, c0=16)]` 选择关闭 Channel Split 的 16 列布局。
-PTOAS 0.79 会拒绝该 GM 描述符，但固定版本 ISA 可直接编译（[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813)）。Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
+INT32 Acc 写回 INT32 NZ 时必须显式指定 `c0=16`，C0=8 的 Channel Split 仅用于 FP32→FP32。PTOAS 0.80 会拒绝 FP32 和 INT32 C0=16 的 GM 描述符，但固定版本 ISA 可直接编译（[PTOAS #1813](https://github.com/hw-native-sys/PTOAS/issues/1813#issuecomment-7503984642)）。Acc tile 保留自己的片上布局。编译器不会插入额外的 GM 布局转换 kernel。
 
 对于 `64 x 16` tile 和逻辑 `[64, 16]` 目标，store 的 offsets 变为
 `[0, 0, 0, 0, 0]`，第四个 IR 参数变为显式分区 shape `[1, 2, 4, 16, 8]`。
@@ -148,10 +148,10 @@ store call 的返回值仍是目标 tensor 的别名。重建 call 时保留 kwa
 | 实际 store 的 extent 限制 | 行数最多 65535、列数最多 4095；结合对齐后实际最大为 65520 和 4080 |
 | 实际源分配大小 | 每个 Acc tile 的物理分配必须放入后端 L0C 容量（当前 A2/A3 为 128 KiB） |
 | 目标行窗口 | 单个 C0 块可写入边界内、以 16 行对齐的窗口。跨多个 C0 块时覆盖父张量的整个行轴，行偏移为 0 |
-| 前导轴 | 每条 store 只写一个 panel；允许非零 batch 偏移 |
-| 列偏移 | 非负，且可证明是 `c0 = 32 / sizeof(目标元素)` 的倍数 |
-| 对齐或符号未知 | 拒绝；复用现有 offset 事实，不假设坐标有效 |
-| FIXPIPE 后处理 | `pre_quant` 可用 Python 数字、运行时 FP32 系数，或 INT64/UINT64 控制字。Scaling tile 提供逐列系数。有无系数均可与 `pre_relu`、后端支持的 atomic add 和缓存策略合用。在 A2/A3 和 A5 上，PyPTO 会保留逐列 NZ 写回的 `Partial` 和 `Final`。PTOAS 0.79 只能汇编使用默认 phase 的逐列 NZ 写回。 |
+| 前导轴 | 每条 store 只写一个 panel；每个 batch 偏移均须在边界内 |
+| 列偏移 | 位于边界内，且可证明是目标 C0 的倍数 |
+| 对齐、符号或上界未知 | 拒绝；复用现有 offset 事实，不假设坐标有效 |
+| FIXPIPE 后处理 | `pre_quant` 可用 Python 数字、运行时 FP32 系数，或 INT64/UINT64 控制字。Scaling tile 提供逐列系数。有无系数均可与 `pre_relu`、后端支持的 atomic add 和缓存策略合用。逐列阶段控制见 [store 参数](../ir/05-tensor-tile-ops.md)。 |
 | 可变 Acc 描述符 | 每条分支和每次循环到达写回时，有效形状须与 GM 分区一致。应使用最近一次 `pl.tile.set_validshape` 返回的句柄 |
 | 源行跨度 | 普通 Acc 以物理行数为跨度，紧凑 Acc 以向上对齐到 16 的有效行数为跨度 |
 

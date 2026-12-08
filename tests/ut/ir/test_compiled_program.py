@@ -2082,8 +2082,9 @@ def test_param_info_layout_does_not_require_lowered_rank_five(layout):
     assert _param_info_from_dict(_param_info_to_dict(param)) == param
 
 
-def test_param_info_nz_c0_16_serialization_and_blocking():
-    param = _ParamInfo("out", ir.ParamDirection.Out, [1, 4, 2, 16, 16], DataType.FP32, "NZ", c0=16)
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32])
+def test_param_info_nz_c0_16_serialization_and_blocking(dtype):
+    param = _ParamInfo("out", ir.ParamDirection.Out, [1, 4, 2, 16, 16], dtype, "NZ", c0=16)
     assert _param_info_from_dict(_param_info_to_dict(param)) == param
     assert param_info.arg_shape_as_declared([32, 64], param) == [1, 4, 2, 16, 16]
 
