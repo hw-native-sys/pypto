@@ -204,6 +204,25 @@ print(repr({
 """
 
 
+def _reported_launcher_identity(launcher: Path, reason: ValueError) -> tuple[Any, ...]:
+    """Identify non-wheel wrapper launchers via ``check_ptoas_version()``."""
+    from pypto.backend._ptoas_locate import check_ptoas_version  # noqa: PLC0415
+
+    try:
+        reported = check_ptoas_version(str(launcher), refresh=True).strip()
+    except RuntimeError as exc:
+        raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}: {exc}") from reason
+    if not reported:
+        raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}") from reason
+    return (
+        "reported-launcher",
+        str(launcher),
+        str(launcher.resolve(strict=True)),
+        _file_digest(launcher)[1],
+        reported,
+    )
+
+
 def _ptoas_identity(selected: str) -> Any:
     from ._toolchain import _console_interpreter, _run  # noqa: PLC0415
 
@@ -214,7 +233,7 @@ def _ptoas_identity(selected: str) -> Any:
     try:
         interpreter = _console_interpreter(launcher)
     except ValueError as exc:
-        raise ValueError(f"Unsupported PTOAS launcher for build identity: {launcher}") from exc
+        return _reported_launcher_identity(launcher, exc)
     selected_modules = ast.literal_eval(_run([str(interpreter), "-c", _PTOAS_PROBE, str(launcher.parent)]))
     version = selected_modules.get("interpreter_version")
     cache_tag = selected_modules.get("interpreter_cache_tag")

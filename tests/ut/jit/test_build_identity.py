@@ -26,6 +26,8 @@ from pypto._identity import InstallationIdentityCache
 from pypto.jit import _build_identity as identity
 from pypto.jit import _toolchain
 
+_REAL_PTOAS_IDENTITY = identity._ptoas_identity
+
 
 def _elf(path, build_id):
     header = bytearray(64)
@@ -732,6 +734,192 @@ def test_unknown_ptoas_launcher_has_no_build_identity(tmp_path, monkeypatch):
     monkeypatch.setattr(_toolchain, "_console_interpreter", reject)
     with pytest.raises(ValueError, match="Unsupported PTOAS launcher for build identity"):
         identity._ptoas_identity(str(launcher))
+
+
+def _write_ptoas_wrapper(path: Path, body: str, *, executable: bool = True) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/bin/sh\n{body}\n")
+    path.chmod(0o755 if executable else 0o644)
+    return path
+
+
+def test_ptoas_shell_wrapper_uses_reported_version_identity(tmp_path, monkeypatch):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+
+    wrapper = _write_ptoas_wrapper(tmp_path / "0.80/ptoas.sh", f'echo "ptoas {min_ver}"')
+    first = identity._ptoas_identity(str(wrapper))
+    assert first[0] == "reported-launcher"
+    assert first[1] == str(wrapper)
+    assert first[2] == str(wrapper.resolve(strict=True))
+    assert first[4] == f"ptoas {min_ver}"
+    assert identity._ptoas_identity(str(wrapper)) == first
+
+    # Editing wrapper contents changes the file digest even if --version is unchanged.
+    _write_ptoas_wrapper(wrapper, f'# comment\necho "ptoas {min_ver}"')
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    edited = identity._ptoas_identity(str(wrapper))
+    assert edited != first
+    assert edited[4] == first[4]
+
+    # Changing --version output (including dev suffix) changes the identity.
+    _write_ptoas_wrapper(wrapper, f'echo "ptoas {min_ver}.dev1+abc123"')
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    dev_build = identity._ptoas_identity(str(wrapper))
+    assert dev_build != edited
+    assert dev_build[4] == f"ptoas {min_ver}.dev1+abc123"
+
+    # Symlinked wrapper preserves invoked and resolved paths; repointing changes identity.
+    target_a = _write_ptoas_wrapper(tmp_path / "releases/a/ptoas.sh", f'echo "ptoas {min_ver}"')
+    target_b = _write_ptoas_wrapper(tmp_path / "releases/b/ptoas.sh", f'echo "ptoas {min_ver}"')
+    link = tmp_path / "current/ptoas.sh"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target_a)
+    link_a = identity._ptoas_identity(str(link))
+    assert link_a[0] == "reported-launcher"
+    assert link_a[1] == str(link)
+    assert link_a[2] == str(target_a.resolve(strict=True))
+    link.unlink()
+    link.symlink_to(target_b)
+    link_b = identity._ptoas_identity(str(link))
+    assert link_b != link_a
+    assert link_b[2] == str(target_b.resolve(strict=True))
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["non_executable", "nonzero_exit", "unparseable_output", "below_min_version", "empty_output"],
+)
+def test_ptoas_shell_wrapper_fails_closed_on_invalid_version(tmp_path, monkeypatch, case):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    wrapper = tmp_path / f"{case}/ptoas.sh"
+    if case == "non_executable":
+        min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+        _write_ptoas_wrapper(wrapper, f'echo "ptoas {min_ver}"', executable=False)
+    elif case == "nonzero_exit":
+        _write_ptoas_wrapper(wrapper, "exit 1")
+    elif case == "unparseable_output":
+        _write_ptoas_wrapper(wrapper, 'echo "not a version"')
+    elif case == "below_min_version":
+        _write_ptoas_wrapper(wrapper, 'echo "ptoas 0.1"')
+    else:
+        _write_ptoas_wrapper(wrapper, 'echo "ptoas 99.0"')
+        monkeypatch.setattr(_ptoas_locate, "check_ptoas_version", lambda path, **kwargs: "   ")
+
+    with pytest.raises(ValueError, match="Unsupported PTOAS launcher for build identity"):
+        identity._ptoas_identity(str(wrapper))
+
+
+@pytest.mark.parametrize("failure_mode", ["online_dir", "missing_metadata"])
+def test_ptoas_wheel_validation_error_never_falls_back_to_reported_launcher(
+    selected_ptoas_wheel, monkeypatch, failure_mode
+):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    wheel = selected_ptoas_wheel
+
+    def fail_if_called(path, **kwargs):
+        raise AssertionError(f"check_ptoas_version must not be called for wheel launcher: {path}")
+
+    monkeypatch.setattr(_ptoas_locate, "check_ptoas_version", fail_if_called)
+    if failure_mode == "online_dir":
+        (wheel.package / "_online").mkdir()
+        pattern = "online build has no stable published identity"
+    else:
+        wheel.metadata.unlink()
+        pattern = "metadata is unavailable or ambiguous"
+
+    with pytest.raises(ValueError, match=pattern):
+        identity._ptoas_identity(str(wheel.launcher))
+
+
+def test_ptoas_shell_wrapper_distinct_tag_and_epoch_integration(selected_build, tmp_path, monkeypatch):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    wrapper = _write_ptoas_wrapper(tmp_path / "ptoas.sh", f'echo "ptoas {min_ver}"')
+    elf_bin = _elf(tmp_path / "ptoas-elf", b"e" * 20)
+
+    # Restore real _ptoas_identity inside selected_build for end-to-end discover_builds check.
+    monkeypatch.setattr(identity, "_ptoas_identity", _REAL_PTOAS_IDENTITY)
+    wrapper_id = _REAL_PTOAS_IDENTITY(str(wrapper))
+    elf_id = _REAL_PTOAS_IDENTITY(str(elf_bin))
+    assert wrapper_id[0] == "reported-launcher"
+    assert wrapper_id != elf_id
+
+    monkeypatch.setattr(_toolchain, "_compiler", lambda *args: selected_build.compiler)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: str(wrapper))
+    monkeypatch.setitem(
+        sys.modules,
+        "pypto.runtime.kernel_compiler",
+        SimpleNamespace(KernelCompiler=SimpleNamespace(_sanitizers="")),
+    )
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
+
+    first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert first.usable
+    monkeypatch.setenv("PYPTO_CACHE_EPOCH", "wrapper-bump-1")
+    second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert second.usable
+    assert second.digest != first.digest
+
+
+def test_ptoas_shell_wrapper_refreshes_version_on_path_change(selected_build, tmp_path, monkeypatch):
+    from pypto.backend import _ptoas_locate  # noqa: PLC0415
+
+    min_ver = _ptoas_locate.PTOAS_MIN_VERSION.removeprefix("v")
+    monkeypatch.setattr(_ptoas_locate, "_verified_binaries", {})
+    monkeypatch.setattr(identity, "_ptoas_identity", _REAL_PTOAS_IDENTITY)
+    monkeypatch.setattr(_toolchain, "_compiler", lambda *args: selected_build.compiler)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setitem(
+        sys.modules,
+        "pypto.runtime.kernel_compiler",
+        SimpleNamespace(KernelCompiler=SimpleNamespace(_sanitizers="")),
+    )
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.delenv("PYPTO_CACHE_EPOCH", raising=False)
+
+    log = tmp_path / "calls.log"
+    wrapper = _write_ptoas_wrapper(tmp_path / "wrapper/ptoas.sh", 'exec ptoas-real "$@"')
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_old = tmp_path / "dir_old"
+    _write_ptoas_wrapper(dir_a / "ptoas-real", f'echo a >> "{log}"\necho "ptoas {min_ver}.1"')
+    _write_ptoas_wrapper(dir_b / "ptoas-real", f'echo b >> "{log}"\necho "ptoas {min_ver}.2"')
+    _write_ptoas_wrapper(dir_old / "ptoas-real", f'echo old >> "{log}"\necho "ptoas 0.1"')
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: str(wrapper))
+
+    # Unchanged PATH reuses the process memo without re-probing.
+    monkeypatch.setenv("PATH", f"{dir_a}{os.pathsep}{os.environ.get('PATH', '')}")
+    first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    first_again = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert first.usable and first_again == first
+    assert log.read_text().splitlines() == ["a"]
+
+    # Switching PATH without clearing _verified_binaries re-probes and updates the identity.
+    monkeypatch.setenv("PATH", f"{dir_b}{os.pathsep}{os.environ.get('PATH', '')}")
+    second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert second.usable
+    assert second.ptoas != first.ptoas
+    assert second.digest != first.digest
+    assert log.read_text().splitlines() == ["a", "b"]
+    assert _ptoas_locate.check_ptoas_version(str(wrapper)) == f"ptoas {min_ver}.2"
+    assert log.read_text().splitlines() == ["a", "b"]
+
+    # Switching PATH to an unsupported version fails closed and evicts the stale cached version.
+    monkeypatch.setenv("PATH", f"{dir_old}{os.pathsep}{os.environ.get('PATH', '')}")
+    third = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert not third.usable
+    with pytest.raises(RuntimeError, match="requires PTOAS"):
+        _ptoas_locate.check_ptoas_version(str(wrapper))
 
 
 @pytest.mark.parametrize("recognized_layout", [True, False])
