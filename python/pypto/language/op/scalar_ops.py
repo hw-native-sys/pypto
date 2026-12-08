@@ -39,4 +39,6 @@ def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike)
         operand = ir.ConstInt(value, tensor_type.dtype, span)
     else:
         operand = value.unwrap() if isinstance(value, Scalar) else value
-    return ir.create_op_call("scalar.st_dev", [tensor.unwrap(), _coordinates(indices, span), operand], {}, span)
+    return ir.create_op_call(
+        "scalar.st_dev", [tensor.unwrap(), _coordinates(indices, span), operand], {}, span
+    )

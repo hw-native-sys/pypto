@@ -3774,6 +3774,15 @@ std::string PTOCodegen::LocSuffix() const {
 }
 
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
+  if (auto call = As<Call>(expr); call && ir::IsOp(call, "scalar.ld_dev")) {
+    // A read nested in a polling condition has no assignment destination.
+    // Materialize it at the use site on every evaluation of the condition.
+    const auto result = NewTemp();
+    auto saved = std::exchange(fs_.current_result_buf, result);
+    VisitExpr(call);
+    fs_.current_result_buf = std::move(saved);
+    return result;
+  }
   if (auto item = As<ir::TupleGetItemExpr>(expr);
       item && (ir::IsVecRegType(item->GetType()) || ir::IsMaskRegType(item->GetType()))) {
     auto tuple = AsVarLike(item->tuple_);

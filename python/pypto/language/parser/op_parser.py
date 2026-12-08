@@ -112,6 +112,13 @@ class OpParser:
             return ir.create_op_call("reg.mem_bar", [], {"kind": kind}, span)
         return self.dispatch_op(_dsl_reg, "pl.reg", name, call)
 
+    def parse_scalar_op(self, name: str, call: ast.Call) -> ir.Expr:
+        if name not in {"ld_dev", "st_dev"}:
+            raise InvalidOperationError(
+                f"Unknown pl.scalar operation: {name}", span=self.services.span_tracker.get_span(call)
+            )
+        return self.dispatch_op(_dsl_scalar, "pl.scalar", name, call)
+
     def parse_simt_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Parse the public and canonical SIMT operation spellings."""
         if name in {
@@ -269,13 +276,11 @@ class OpParser:
         if len(attrs) >= 2 and attrs[0] == "pl" and attrs[1] == "builtin":
             return self.parse_builtin_op(attrs[2:], call)
 
-        if len(attrs) == 3 and attrs[:2] == ["pl", "scalar"] and attrs[2] in {"ld_dev", "st_dev"}:
-            return self.dispatch_op(_dsl_scalar, "pl.scalar", attrs[2], call)
-
         scoped_ops = {
             "reg": self.parse_reg_op,
             "simt": self.parse_simt_op,
             "mx": self.parse_mx_op,
+            "scalar": self.parse_scalar_op,
         }
         if len(attrs) == 3 and attrs[0] == "pl" and attrs[1] in scoped_ops:
             return scoped_ops[attrs[1]](attrs[2], call)

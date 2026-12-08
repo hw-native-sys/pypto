@@ -574,6 +574,7 @@ REGISTER_OP("scalar.ld_dev")
     .set_description("Read a scalar value from a tensor at given indices")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .set_arg_effect(0, ArgEffect::Read)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       auto result = DeduceTensorReadType(args, kwargs);
@@ -950,9 +951,6 @@ REGISTER_OP("scalar.st_dev")
     .add_argument("tensor", "Destination tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
     .add_argument("value", "Value to write (ScalarType)")
-    // Writes one element of `tensor` through the scalar D-cache path. The
-    // channel matters: PyPTO cannot order a scalar write against an MTE3
-    // store to the same GM tensor, and rejects a function that mixes them.
     .set_arg_effect(0, ArgEffect::Write)
     .set_write_channel(WriteChannel::Scalar)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
