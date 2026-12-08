@@ -1056,6 +1056,27 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     assert "!pto.ptr<f32>" in store_scalar
 
 
+@pytest.mark.parametrize("core", [pl.FunctionType.AIV, pl.FunctionType.AIC])
+def test_scalar_device_access_preserves_loop_reads(core):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.program
+    class CopyFlags:
+        @pl.function(type=core)
+        def copy(self, flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
+            for i in pl.range(8):
+                value = pl.scalar.ld_dev(flags, 0)
+                pl.scalar.st_dev(out, i, value)
+
+    mlir = _generate_default_mlir(CopyFlags)
+    loop = mlir.index("scf.for")
+    load = mlir.index('emitc.call_opaque "ld_dev"')
+    store = mlir.index('emitc.call_opaque "st_dev"')
+    assert loop < load < store
+    assert "__gm__ uint32_t" in mlir
+
+
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
 def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     """Tensor scalar accesses emit the explicit PTOAS pointer offset type."""

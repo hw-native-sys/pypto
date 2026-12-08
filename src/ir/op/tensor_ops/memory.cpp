@@ -569,6 +569,20 @@ REGISTER_OP("tensor.read")
       return DeduceTensorReadType(args, kwargs);
     });
 
+REGISTER_OP("scalar.ld_dev")
+    .set_op_category("TensorOp")
+    .set_description("Read a scalar value from a tensor at given indices")
+    .add_argument("tensor", "Input tensor (TensorType)")
+    .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      auto result = DeduceTensorReadType(args, kwargs);
+      const auto dtype = AsTensorTypeLike(args[0]->GetType())->dtype_;
+      CHECK(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8)
+          << "scalar.ld_dev requires integer GM elements of 8, 16, 32 or 64 bits";
+      return result;
+    });
+
 REGISTER_OP("tensor.create")
     .set_op_category("TensorOp")
     .set_description("Create a new tensor with specified shape and dtype")
@@ -928,6 +942,26 @@ REGISTER_OP("tensor.write")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorWriteType(args, kwargs);
+    });
+
+REGISTER_OP("scalar.st_dev")
+    .set_op_category("TensorOp")
+    .set_description("Write a scalar value into a tensor at given indices")
+    .add_argument("tensor", "Destination tensor (TensorType)")
+    .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .add_argument("value", "Value to write (ScalarType)")
+    // Writes one element of `tensor` through the scalar D-cache path. The
+    // channel matters: PyPTO cannot order a scalar write against an MTE3
+    // store to the same GM tensor, and rejects a function that mixes them.
+    .set_arg_effect(0, ArgEffect::Write)
+    .set_write_channel(WriteChannel::Scalar)
+    .f_deduce_type([](const std::vector<ExprPtr>& args,
+                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
+      auto result = DeduceTensorWriteType(args, kwargs);
+      const auto dtype = AsTensorTypeLike(args[0]->GetType())->dtype_;
+      CHECK(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8)
+          << "scalar.st_dev requires integer GM elements of 8, 16, 32 or 64 bits";
+      return result;
     });
 
 REGISTER_OP("tensor.alloc")

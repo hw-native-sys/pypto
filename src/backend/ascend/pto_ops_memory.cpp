@@ -1014,6 +1014,27 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
+// Bridge the element address to the unsigned GM pointer overload of the native
+// intrinsic. emitc.call_opaque keeps the call at its original control-flow site.
+static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, const std::string& base,
+                                   const std::string& offset, const std::string& value,
+                                   const std::string& result) {
+  const auto type = cg.GetTypeString(dtype);
+  const auto ptr = cg.NewTemp();
+  const auto raw = cg.NewTemp();
+  const auto abi = "!emitc.ptr<!emitc.opaque<\"__gm__ uint" + std::to_string(dtype.GetBit()) + "_t\">>";
+  cg.Emit(ptr + " = pto.addptr " + base + ", " + offset + " : <" + type + ">, index -> <" + type + ">");
+  cg.Emit(raw + " = builtin.unrealized_conversion_cast " + ptr + " : !pto.ptr<" + type + "> to " + abi);
+  const auto zero = cg.GetOrEmitConstant(int64_t{0}, DataType::INT64);
+  if (value.empty()) {
+    cg.Emit(result + " = emitc.call_opaque \"ld_dev\"(" + raw + ", " + zero + ") : (" + abi + ", i64) -> " +
+            type);
+  } else {
+    cg.Emit("emitc.call_opaque \"st_dev\"(" + value + ", " + raw + ", " + zero + ") : (" + type + ", " + abi +
+            ", i64) -> ()");
+  }
+}
+
 static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
@@ -1042,6 +1063,10 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
   std::ostringstream oss;
+  if (ir::IsOp(op, "scalar.ld_dev")) {
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, src, off, "", result);
+    return "";
+  }
   oss << result << " = pto.load " << src << "[" << off << "]";
   if (!src_type.empty()) {
     oss << " : " << src_type;
@@ -1076,15 +1101,19 @@ static std::string MakeTensorWriteCodegenPTO(const CallPtr& op, codegen::Codegen
 
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
-  std::ostringstream oss;
-  oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
-  if (!tensor_type_str.empty() || !value_type.empty()) {
-    oss << " : ";
-    if (!tensor_type_str.empty()) oss << tensor_type_str;
-    oss << ", index, ";
-    if (!value_type.empty()) oss << value_type;
+  if (ir::IsOp(op, "scalar.st_dev")) {
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, tensor, off, value, "");
+  } else {
+    std::ostringstream oss;
+    oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
+    if (!tensor_type_str.empty() || !value_type.empty()) {
+      oss << " : ";
+      if (!tensor_type_str.empty()) oss << tensor_type_str;
+      oss << ", index, ";
+      if (!value_type.empty()) oss << value_type;
+    }
+    codegen.Emit(oss.str());
   }
-  codegen.Emit(oss.str());
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
@@ -1350,6 +1379,10 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileWriteCodegenPTO(op, codegen);
   });
+  if (pto_target == AscendPtoTarget::kA5) {
+    reg("scalar.ld_dev", MakeTensorReadCodegenPTO);
+    reg("scalar.st_dev", MakeTensorWriteCodegenPTO);
+  }
   reg("tensor.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTensorReadCodegenPTO(op, codegen);
   });

@@ -98,6 +98,7 @@ from .op import array_ops as array
 from .op import mx_ops as mx
 from .op import prefetch_ops as prefetch
 from .op import reg_ops as reg
+from .op import scalar_ops as scalar
 from .op import simt_ops as simt
 from .op import system_ops as system
 from .op import tensor_ops as tensor
@@ -663,6 +664,7 @@ __all__ = [
     "fp4e1m2x2",
     "quant",
     "reg",
+    "scalar",
     "reg_scope",
     "simt",
     "simt_scope",

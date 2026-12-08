@@ -19,6 +19,7 @@ from pypto.language.op import array_ops as _dsl_array
 from pypto.language.op import mx_ops as _dsl_mx
 from pypto.language.op import prefetch_ops as _dsl_prefetch
 from pypto.language.op import reg_ops as _dsl_reg
+from pypto.language.op import scalar_ops as _dsl_scalar
 from pypto.language.op import simt_ops as _dsl_simt
 from pypto.language.op import system_ops as _dsl_system
 from pypto.language.op import tensor_ops as _dsl_tensor
@@ -267,6 +268,9 @@ class OpParser:
         # and reporting the useless "Unknown operation 'pl.builtin'".
         if len(attrs) >= 2 and attrs[0] == "pl" and attrs[1] == "builtin":
             return self.parse_builtin_op(attrs[2:], call)
+
+        if len(attrs) == 3 and attrs[:2] == ["pl", "scalar"] and attrs[2] in {"ld_dev", "st_dev"}:
+            return self.dispatch_op(_dsl_scalar, "pl.scalar", attrs[2], call)
 
         scoped_ops = {
             "reg": self.parse_reg_op,
