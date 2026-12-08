@@ -270,6 +270,24 @@ fn outer_type_name(s: &str) -> Option<&str> {
     Some(head.rsplit('.').next().unwrap_or(head))
 }
 
+/// A raw spelling's body, but ONLY when its outer type is a single tile buffer.
+///
+/// THE CAUSE, NOT ONE SYMPTOM. `shape`, `logical_shape` and `dtype` read `rows=`,
+/// `v_col=` and `dtype=` out of raw text with `find`, which happily reads STRAIGHT
+/// THROUGH a container: `!pto.multi_tile_buf<!pto.tile_buf<...>, count=2>` answered with
+/// the NESTED tile's metadata, so `compatible` passed, every constructor accepted the
+/// container as a tile operand, and the renderer emitted the whole multi-buffer. A
+/// container is not a tile -- codegen selects a slot out of one with
+/// `pto.multi_tile_get` (`src/codegen/pto/pto_codegen.cpp`) before anything reads it.
+///
+/// The first fix for this rejected the spelling at ONE call site, `Reduce`'s scratch.
+/// That left `Binary`'s three operands, `Reduce`'s source and destination and `Store`'s
+/// source still reading through it. Refusing in the parsers closes every operand
+/// position at once, and keeps the refusal next to the `find` that caused it.
+fn raw_tile_body(s: &str) -> Option<&str> {
+    (outer_type_name(s)? == "tile_buf").then_some(s)
+}
+
 /// The dtype a `!pto.partition_tensor_view<R x C x dtype>` spells.
 ///
 /// `None` for `Ty::Tile`, which is not a view -- see `partition_extents`.
@@ -347,7 +365,10 @@ impl Ty {
     pub fn shape(&self) -> Option<(u32, u32)> {
         match self {
             Ty::Tile { rows, cols, .. } => Some((*rows, *cols)),
-            Ty::Raw(s) => match (read_extent(s, "rows="), read_extent(s, "cols=")) {
+            Ty::Raw(s) => match (
+                read_extent(raw_tile_body(s)?, "rows="),
+                read_extent(raw_tile_body(s)?, "cols="),
+            ) {
                 (Extent::Known(r), Extent::Known(c)) => Some((r, c)),
                 _ => None,
             },
@@ -364,6 +385,7 @@ impl Ty {
         match self {
             Ty::Tile { rows, cols, .. } => Some((*rows, *cols)),
             Ty::Raw(s) => {
+                let s = raw_tile_body(s)?;
                 // AN ABSENT FIELD FALLS BACK; A DYNAMIC ONE DOES NOT.
                 //
                 // `v_col=?` is a valid extent decided at RUNTIME, not a missing field
@@ -399,6 +421,7 @@ impl Ty {
         match self {
             Ty::Tile { dtype, .. } => Some(dtype),
             Ty::Raw(s) => {
+                let s = raw_tile_body(s)?;
                 let at = s.find("dtype=")? + "dtype=".len();
                 let end = s[at..].find([',', '>', ' '])? + at;
                 Some(&s[at..end])
@@ -1128,6 +1151,37 @@ impl Store {
         //
         // This check sits BEFORE the exact-extent return: matching extents were exactly
         // how the i8 case got through.
+        // TSTORE REQUIRES MATCHING ELEMENT TYPES, and the fix-pipe narrowing is the
+        // ACCUMULATOR'S EXCEPTION, not a general one.
+        //
+        // The repository states the base rule in its own words: "TSTORE contract: src
+        // dtype must match target dtype" (`src/ir/op/distributed/remote_store.cpp`). The
+        // exception is `CubeWritebackSupportsDataType`'s single unscaled conversion, an
+        // f32 accumulator narrowed on the way out, and an INT32 accumulator has no
+        // unscaled target but itself.
+        //
+        // The previous revision checked NOTHING for a vector source, on the reasoning
+        // that a Vec source bypasses the fix pipe. It does -- but bypassing the fix pipe
+        // does not supply an f32-to-i8 conversion, it removes the only thing that could
+        // have. So `Ty::tile(16, 16, "f32")` into a `16x16xi8` view built and rendered a
+        // plain `pto.tstore` across a dtype boundary with no conversion at all. The test
+        // `a_vector_source_is_not_subject_to_the_fix_pipe_rule` asserted that as a
+        // SUCCESS, which is the second time in this crate a test of mine pinned a
+        // permissive case without checking that the permission exists.
+        let Some(sd) = src.ty.dtype() else {
+            return Err(format!(
+                "`pto.tstore` cannot read the source dtype of {} from {:?}, and the store \
+                 contract is stated over both element types",
+                src.ssa, src.ty
+            ));
+        };
+        let Some(dd) = partition_dtype(&dst.ty) else {
+            return Err(format!(
+                "`pto.tstore` cannot read the destination dtype of {}, and the store contract is \
+                 stated over both element types",
+                dst.ssa
+            ));
+        };
         if is_acc(&src.ty) {
             // THE RULE IS A PAIR RULE. The first version of this check tested the
             // DESTINATION against {i32, f32, f16, bf16} and ignored the source entirely,
@@ -1146,20 +1200,6 @@ impl Store {
             // of this check accepted both. The test that pinned it accepted them too,
             // which is why neither failed.
             const ACC_TO_GM: [&str; 4] = ["i32", "f32", "f16", "bf16"];
-            let Some(sd) = src.ty.dtype() else {
-                return Err(format!(
-                    "`pto.tstore` cannot read the Acc source dtype of {} from {:?}, and the \
-                     writeback rule is stated over the source AND the destination",
-                    src.ssa, src.ty
-                ));
-            };
-            let Some(dd) = partition_dtype(&dst.ty) else {
-                return Err(format!(
-                    "`pto.tstore` cannot read the destination dtype of {}, and an Acc source \
-                     needs it to check the fix-pipe writeback",
-                    dst.ssa
-                ));
-            };
             if !ACC_TO_GM.contains(&dd) {
                 return Err(format!(
                     "`pto.tstore` narrows an Acc tile into {dd}: the fix pipe reaches only \
@@ -1175,6 +1215,13 @@ impl Store {
                      a scale operand that this renderer does not emit"
                 ));
             }
+        } else if dd != sd {
+            return Err(format!(
+                "`pto.tstore` writes a {sd} tile into a {dd} view: the store contract requires \
+                 matching element types, and only an ACCUMULATOR source may narrow, through the \
+                 fix pipe. A vector source bypasses the fix pipe, which removes the conversion \
+                 rather than supplying one"
+            ));
         }
 
         // The EXACT case first, so an extent too large to round is still storable
@@ -1428,14 +1475,67 @@ mod store_destination_tests {
         }
     }
 
-    /// The rule is Acc-specific: a vector tile is not narrowed by the fix pipe.
+    /// CORRECTED. This asserted that an f32 VECTOR tile stores into an i8 view, on the
+    /// reasoning that a Vec source bypasses the fix pipe. It does -- and bypassing the
+    /// fix pipe REMOVES the only thing that could have converted f32 to i8 rather than
+    /// supplying one. The base contract is "src dtype must match target dtype"
+    /// (`src/ir/op/distributed/remote_store.cpp`); the narrowing is the accumulator's
+    /// exception alone. Both halves are pinned here.
     #[test]
-    fn a_vector_source_is_not_subject_to_the_fix_pipe_rule() {
+    fn a_vector_source_must_match_the_view_dtype_exactly() {
         Store::new(
             Value::new("%src", Ty::tile(16, 16, "f32")),
-            Value::new("%dst", view(16, 16, "i8")),
+            Value::new("%dst", view(16, 16, "f32")),
         )
-        .expect("only an Acc source goes through the fix pipe");
+        .expect("matching element types are the base contract");
+
+        // Including f16 and bf16: the narrowing belongs to the ACCUMULATOR, so a vector
+        // source does not get it either.
+        for d in ["i8", "i32", "f16", "bf16"] {
+            let err = Store::new(
+                Value::new("%src", Ty::tile(16, 16, "f32")),
+                Value::new("%dst", view(16, 16, d)),
+            )
+            .expect_err("a plain tstore from a vector tile carries no conversion");
+            assert!(err.contains("matching element types"), "{d}: {err}");
+        }
+    }
+
+    /// A multi-buffer is a CONTAINER. The parsers used to read straight through it to
+    /// the nested tile, so every operand position accepted one.
+    #[test]
+    fn a_multi_buffer_is_not_a_tile_in_any_operand_position() {
+        let container = Ty::Raw(
+            "!pto.multi_tile_buf<!pto.tile_buf<loc=vec, dtype=f32, rows=1, cols=64, v_row=1, \
+             v_col=64>, count=2>"
+                .into(),
+        );
+        // The parsers refuse it, which is what closes every position at once.
+        assert_eq!(container.shape(), None, "shape must not read through");
+        assert_eq!(
+            container.logical_shape(),
+            None,
+            "logical_shape must not read through"
+        );
+        assert_eq!(container.dtype(), None, "dtype must not read through");
+
+        let tile = Ty::tile(1, 64, "f32");
+        assert!(
+            !compatible(&container, &tile),
+            "a container must not compare equal to the tile it holds"
+        );
+        assert!(Binary::new(
+            "pto.tadd",
+            Value::new("%a", container.clone()),
+            Value::new("%b", tile.clone()),
+            Value::new("%o", tile.clone()),
+        )
+        .is_err());
+        assert!(Store::new(
+            Value::new("%src", container),
+            Value::new("%dst", view(1, 64, "f32")),
+        )
+        .is_err());
     }
 
     /// `Store::new`'s own error says it needs a partition view. The extent helper
