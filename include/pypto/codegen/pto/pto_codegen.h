@@ -1255,8 +1255,6 @@ class PTOCodegen : public CodegenBase {
     std::string constants_indent;  ///< Fixed indent for constants_section (set once per function)
 
     std::map<const ir::Var*, std::string> var_to_mlir;
-    // PTOAS destination handles assigned by an enclosing if to its yielded L0 producers.
-    std::map<const ir::Var*, std::string> matrix_yield_destinations;
     /// Symbols that appear ONLY in a tensor parameter's valid_shape, mapped to
     /// that parameter's name. Such a symbol is bound at the call site, so a
     /// precompiled kernel never receives it — read on the GetVarName failure
@@ -1471,7 +1469,6 @@ class PTOCodegen : public CodegenBase {
       constants_indent.clear();
 
       var_to_mlir.clear();
-      matrix_yield_destinations.clear();
       valid_shape_symbol_origin.clear();
       tensor_to_view.clear();
       window_origins.clear();

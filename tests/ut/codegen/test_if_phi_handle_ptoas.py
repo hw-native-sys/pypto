@@ -117,7 +117,7 @@ def _ptoas_pto(program) -> str:
     return codegen.PTOCodegen().generate(_ir.Program([func], "kernel", optimized.span), emit_tile_addr=False)
 
 
-def test_nested_matrix_phi_producers_share_the_outer_handle():
+def test_nested_matrix_phi_yields_selected_handles(tmp_path: Path):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
@@ -131,7 +131,8 @@ def test_nested_matrix_phi_producers_share_the_outer_handle():
             b = pl.load(x, [0, 32], [32, 32], target_memory=pl.Mem.Mat)
             if flag < 2:
                 if flag == 0:
-                    first = pl.yield_(pl.move(a, target_memory=pl.Mem.Right))
+                    padded = pl.tile.slice(a, [32, 32], [0, 0], [32, 32], pad_value=pl.PadValue.zero)
+                    first = pl.yield_(pl.move(padded, target_memory=pl.Mem.Right))
                 else:
                     first = pl.yield_(pl.move(b, target_memory=pl.Mem.Right))
                 rhs = pl.yield_(first)
@@ -144,7 +145,14 @@ def test_nested_matrix_phi_producers_share_the_outer_handle():
     moves = [line for line in mlir.splitlines() if "pto.tmov" in line and "loc=right" in line]
     assert len(moves) == 3
     assert all("loc=mat" in line for line in moves)
-    assert len({_first_group(r"outs\((%[A-Za-z0-9_]+)", line) for line in moves}) == 1
+    returns = [line for line in mlir.splitlines() if " = scf.if " in line and "loc=right" in line]
+    assert len(returns) == 2
+    outer_result = returns[0].split("=")[0].strip()
+    assert any(outer_result in line for line in mlir.splitlines() if "pto.tmatmul " in line)
+    if find_ptoas_binary() is not None:
+        source = tmp_path / "nested_right.pto"
+        source.write_text(mlir)
+        _run_ptoas(str(source), str(tmp_path / "nested_right.cpp"), ["--pto-arch=a2", "--pto-level=level2"])
 
 
 def _planner_pto(program, planner: passes.MemoryPlanner) -> str:

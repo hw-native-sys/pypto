@@ -303,11 +303,16 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         const auto else_value = else_yield && i < else_yield->yield_values_.size()
                                     ? ir::AsVarLike(else_yield->yield_values_[i])
                                     : nullptr;
-        if (!tile_type->memref_) {
+        // An L0 operand may be a branch-local producer, a padding-only view,
+        // or another if result. PTOAS must carry the selected descriptor;
+        // copying into a common allocation would require an illegal L0 move.
+        const bool matrix_handle = !emit_tile_addr_ && (tile_type->memory_space_ == ir::MemorySpace::Left ||
+                                                        tile_type->memory_space_ == ir::MemorySpace::Right);
+        if (!tile_type->memref_ || matrix_handle) {
           // If both arms yield the same already-bound descriptor, it dominates
           // the join. Keep its TPOP provenance and runtime valid shape so a
           // subsequent dynamic view can replay directly from that descriptor.
-          if (then_value && else_value) {
+          if (!tile_type->memref_ && then_value && else_value) {
             const auto then_it = fs_.var_to_mlir.find(GetVarKey(then_value));
             const auto else_it = fs_.var_to_mlir.find(GetVarKey(else_value));
             if (then_it != fs_.var_to_mlir.end() && else_it != fs_.var_to_mlir.end() &&
@@ -316,10 +321,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
               continue;
             }
           }
-          // A borrowed FIFO value has no address for a phi allocation. Carry
-          // its tile handle through the branch instead of allocating storage
-          // disconnected from the receive. Normalize the yielded view types
-          // below, since tpop handles and zero-copy views differ in validity.
+          // Carry the chosen handle through scf.if. Normalize the view at each
+          // yield, since allocation and view handles may encode validity differently.
           const auto ret_name = NewNamedTemp(return_var->name_hint_);
           const auto ret_type = GetViewTileBufTypeStringFromTileType(tile_type);
           BindVarToMlir(return_var, ret_name);
@@ -364,14 +367,6 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // to the shared one, which no branch ever wrote.
         std::string ret_name =
             TryGetSharedTileBufHandle(tile_type, alloc_fields.type_str, then_value, else_value);
-        // An enclosing if may already have assigned this nested result its
-        // destination. Both inner arms must write that handle: L0 has no
-        // same-space tmov with which to copy the nested result afterwards.
-        if (auto dst = fs_.matrix_yield_destinations.find(GetVarKey(return_var));
-            dst != fs_.matrix_yield_destinations.end() &&
-            fs_.ssa_to_tile_buf_type.at(dst->second) == alloc_fields.type_str) {
-          ret_name = dst->second;
-        }
         const bool reuses_view = !ret_name.empty() && fs_.tile_view_scope.count(ret_name) != 0;
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.
@@ -466,12 +461,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // the branch is read elsewhere and must keep its own handle.
           if (!IsDefinedInBranch(src.get(), body->stmts_)) continue;
           auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
-          if (phi_it == fs_.var_to_mlir.end()) continue;
-          BindVarToMlir(src, phi_it->second);
-          if (src_tile && (src_tile->memory_space_ == ir::MemorySpace::Left ||
-                           src_tile->memory_space_ == ir::MemorySpace::Right)) {
-            fs_.matrix_yield_destinations[GetVarKey(src)] = phi_it->second;
-          }
+          if (phi_it != fs_.var_to_mlir.end()) BindVarToMlir(src, phi_it->second);
         }
       }
       fs_.yield_buffer.clear();
@@ -490,7 +480,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         if (returns_via_scf[i]) {
           auto value = branch_yields[i];
           if (auto tile_type = As<TileType>(op->return_vars_[i]->GetType())) {
-            value = EnsureTileView(value, GetSSATileBufType(value), tile_type, "if_borrow_view");
+            value = EnsureTileView(value, GetSSATileBufType(value), tile_type,
+                                   tile_type->memref_ ? "if_matrix_view" : "if_borrow_view");
           }
           if (As<TileType>(op->return_vars_[i]->GetType())) {
             // Both branch values must describe the same dominating receive and
