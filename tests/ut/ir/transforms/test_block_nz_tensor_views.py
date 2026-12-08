@@ -3103,37 +3103,179 @@ def test_rejects_acc_nz_store_with_unproven_batch_offset(negative):
 
 
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize("axis", ["acc_column", "dma_row", "batch", "folded_inner_batch"])
 @pytest.mark.parametrize("in_bounds", [False, True])
-def test_fixed_nz_store_extent_requires_bounded_dynamic_offset(axis, in_bounds):
-    span = ir.Span.unknown()
-    index = DataType.INDEX
-    count = ir.Var("count", ir.ScalarType(index), span)
-    zero = ir.ConstInt(0, index, span)
-    limit = ir.ConstInt(2 if in_bounds else 3, index, span)
-    bounded = ir.Min(ir.Max(count, zero, index, span), limit, index, span)
-    offset = ir.Mul(bounded, ir.ConstInt(16, index, span), index, span)
-    if axis == "acc_column":
-        program = _nz_store_program(tile_shape=(64, 32), output_shape=(64, 64), offsets=(0, offset))
-    elif axis == "dma_row":
-        program = _nz_store_program(
-            tile_shape=(32, 16),
-            valid_shape=(32, 16),
-            source_dtype=DataType.FP16,
-            output_dtype=DataType.FP16,
-            memory_space=ir.MemorySpace.Vec,
-            output_shape=(64, 64),
-            offsets=(offset, 0),
-        )
-    else:
-        shape = (3, 64, 64) if axis == "batch" else (2, 3, 64, 64)
-        offsets = (bounded, 0, 0) if axis == "batch" else (0, bounded, 0, 0)
-        program = _nz_store_program(output_shape=shape, offsets=offsets)
-    if in_bounds:
-        assert _store_call(passes.block_nz_tensor_views()(program))
-    else:
+def test_bounded_nz_acc_column_offset(in_bounds):
+    limit = 2 if in_bounds else 3
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 32], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[64, 64], pl.FP32, pl.NZ],
+        ):
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [0, bounded * 16], out)
+            return stored
+
+    if not in_bounds:
         with pytest.raises(ValueError, match="fit the GM destination"):
-            passes.block_nz_tensor_views()(program)
+            passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 32], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[1, 8, 4, 16, 8], pl.FP32, pl.NZ],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [0, (bounded * 16) // 8, 0, 0, 0], out, [1, 4, 4, 16, 8])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("in_bounds", [False, True])
+def test_bounded_nz_dma_row_offset(in_bounds):
+    limit = 2 if in_bounds else 3
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[
+                [32, 16],
+                pl.FP16,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 16], blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[64, 64], pl.FP16, pl.NZ],
+        ):
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [bounded * 16, 0], out)
+            return stored
+
+    if not in_bounds:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[
+                [32, 16],
+                pl.FP16,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 16], blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[1, 4, 4, 16, 16], pl.FP16, pl.NZ],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [0, 0, (bounded * 16) // 16, 0, 0], out, [1, 1, 2, 16, 16])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("in_bounds", [False, True])
+def test_bounded_nz_batch_offset(in_bounds):
+    limit = 2 if in_bounds else 3
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[3, 64, 64], pl.FP32, pl.NZ],
+        ):
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [bounded, 0, 0], out)
+            return stored
+
+    if not in_bounds:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[3, 8, 4, 16, 8], pl.FP32, pl.NZ],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("in_bounds", [False, True])
+def test_bounded_nz_folded_inner_batch_offset(in_bounds):
+    limit = 2 if in_bounds else 3
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[2, 3, 64, 64], pl.FP32, pl.NZ],
+        ):
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(tile, [1, bounded, 0, 0], out)
+            return stored
+
+    if not in_bounds:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            count: pl.Scalar[pl.INDEX],
+            tile: pl.Tile[[64, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[6, 8, 4, 16, 8], pl.FP32, pl.NZ],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            bounded = pl.min(pl.max(count, 0), limit)
+            stored = pl.tile.store(
+                tile, [pl.const(1, pl.INDEX) * 3 + bounded, 0, 0, 0, 0], out, [1, 2, 4, 16, 8]
+            )
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.usefixtures("ascend_backend")
@@ -3220,11 +3362,25 @@ def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
                 out = pl.tile.store(tile, [panel, 0, 0], out)
             return out
 
-    if in_bounds:
-        assert _store_call(passes.block_nz_tensor_views()(Before))
-    else:
+    if not in_bounds:
         with pytest.raises(ValueError, match="fit the GM destination"):
             passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[batch, 2, 1, 16, 8], pl.FP32, pl.NZ],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            for panel in pl.range(batch + extra):
+                out = pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
+            return out
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.usefixtures("ascend_backend")
