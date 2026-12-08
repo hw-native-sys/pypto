@@ -1404,7 +1404,7 @@ def test_vec_nz_dma_dtype_profiles(arch, source, destination, a2a3, a5):
     ("offsets", "sizes", "error"),
     [
         ([0, 0, 0, 0, 0], [1, 7, 2, 16, 32], "partition must match"),
-        ([0, 0, 0, 1, 0], [1, 8, 2, 16, 32], "partition exceeds"),
+        ([0, 0, 0, 1, 0], [1, 8, 2, 16, 32], "fractal row partition to fit the GM destination"),
     ],
 )
 def test_vec_nz_codegen_checks_the_already_blocked_partition(offsets, sizes, error):
