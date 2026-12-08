@@ -684,7 +684,10 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
-  if (output_tensor_type->tensor_view_ && IsConvTensorLayout(output_tensor_type->tensor_view_->layout)) {
+  const auto layout =
+      output_tensor_type->tensor_view_ ? output_tensor_type->tensor_view_->layout : TensorLayout::ND;
+  const bool conv = IsConvTensorLayout(layout);
+  if (conv) {
     const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
     ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *output_tensor_type->tensor_view_,
                       *offsets_tuple, sizes ? sizes->elements_ : output_tensor_type->shape_);
@@ -758,14 +761,11 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   }
 
   if (scale) {
-    const auto layout =
-        output_tensor_type->tensor_view_ ? output_tensor_type->tensor_view_->layout : TensorLayout::ND;
     const bool nd = layout == TensorLayout::ND;
-    const bool conv = IsConvTensorLayout(layout);
     const size_t rank = output_tensor_type->shape_.size();
-    CHECK_SPAN((nd || layout == TensorLayout::NZ || conv) && rank >= 2 &&
-                   offsets_tuple->elements_.size() == rank,
-               args[2]->span_)
+    CHECK_SPAN(
+        (nd || layout == TensorLayout::NZ || conv) && rank >= 2 && offsets_tuple->elements_.size() == rank,
+        args[2]->span_)
         << op_name
         << " with a FIXPIPE scale requires an ND matrix window, an NZ destination, or a convolution tensor";
     if (conv) {

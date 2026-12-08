@@ -3866,6 +3866,30 @@ class ConvStore:
         with pytest.raises((ValueError, InvalidOperationError), match=error):
             self._generate_mlir_all_incore(pl.parse_program(source), backend_type=arch)
 
+    @pytest.mark.parametrize("per_column", [False, True])
+    def test_conv_store_preserves_window_and_runtime_scale(self, per_column):
+        scale = (
+            "pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)"
+            if per_column
+            else "control"
+        )
+        program = pl.parse_program(f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64], control: pl.Scalar[pl.UINT64],
+                  out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant={scale})
+""")
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        store = next(line for line in mlir.splitlines() if "pto.tstore ins(" in line)
+        assert "!pto.partition_tensor_view<1x32x2x16xf16" in store
+        if per_column:
+            assert re.search(r" fp %.*loc=scaling", store)
+        else:
+            assert re.search(r", %\w+ : i64\) outs", store)
+
     def test_a5_per_column_extract_to_hif8(self):
         @pl.program
         class Prog:

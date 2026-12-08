@@ -169,7 +169,9 @@ Ascend950 accepts `pl.NHWC`, `pl.NCHW`, and `pl.NCDHW`. Ascend910 accepts
 `[32, 32]` INT32 Acc and `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`,
 `pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
 writes channels 16–47 and columns 8–23. Offsets and sizes follow the declared
-axis order. Omitting `shapes` selects the full destination shape. The A2/A3 ISA also supports
+axis order. Omitting `shapes` selects the full destination shape. With a per-column
+scale tile, convolution stores require the default `atomic`, `cache` and `st_phase` settings.
+The A2/A3 ISA also supports
 `NDC1HWC0`; lowering and verifying its implicit C0 dimension is tracked in [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) for v0.79.
 
 `pl.store(tile, offsets, out, ...)` and `pl.tile.store(tile, offsets, out, ...)` both emit

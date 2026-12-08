@@ -155,7 +155,8 @@ Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`，
 `pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
 写入第 16–47 个通道和第 8–23 列（从 0 开始计数）。偏移与窗口大小均按声明的轴顺序填写；
-省略 `shapes` 时取整个目标张量的形状。A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验问题由 [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) 跟踪。
+省略 `shapes` 时取整个目标张量的形状。使用逐列缩放 tile 写回卷积布局时，`atomic`、`cache` 和 `st_phase` 均须使用默认值。
+A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验问题由 [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) 跟踪。
 
 `pl.store(tile, offsets, out, ...)` 和 `pl.tile.store(tile, offsets, out, ...)` 都生成
 `pto.tstore` 并返回 `out`。源 tile 所在的存储区和目标元素类型决定写回方式。
