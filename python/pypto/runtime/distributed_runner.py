@@ -17,6 +17,8 @@ import inspect
 import json
 import logging
 import math
+import os
+import resource
 import shutil
 import sys
 import threading
@@ -25,7 +27,7 @@ import types
 import uuid
 import warnings
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -38,6 +40,15 @@ import torch
 
 from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
+from .communication_resources import (
+    DEVICE_DOMAIN_CACHE_LIMIT_BYTES,
+    DOMAIN_CONTEXT_RESERVE_BYTES,
+    FREE_MEMORY_CACHE_DIVISOR,
+    HOST_DESCRIPTOR_CACHE_DIVISOR,
+    HOST_FRAME_CACHE_LIMIT_BYTES,
+    entry_has_control_effects,
+    load_domain_plan,
+)
 from .device_tensor import DeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
 from .runtime_base import Worker
@@ -115,7 +126,7 @@ def _resolve_persistent_window_reset(persistent: bool, reset_persistent_windows:
 
 @dataclass
 class _DispatchFrame:
-    """One of two reusable, pre-fork dispatch metadata frames."""
+    """Reusable pre-fork metadata owned until whole-parent retirement."""
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
@@ -155,16 +166,21 @@ class DistributedRunHandle:
         *,
         capture_directory: Path | None = None,
     ) -> None:
+        self._owner_ref = weakref.ref(worker)
         self._worker: DistributedWorker | None = worker
-        self._native_handle = native_handle
+        self._native_handle: Any | None = None
+        self._native_run_id: int | None = None
+        self._install_native_handle(native_handle)
         self._frame: _DispatchFrame | None = frame
         self._dispatch_id = dispatch_id
         self._postprocess = postprocess
+        self._native_finalizes = False
         self._capture_directory = capture_directory
         self._cv = threading.Condition()
         self._wait_in_progress = False
         self._terminal = False
         self._error: BaseException | None = None
+        self._error_observed = False
 
     @staticmethod
     def _deadline(timeout: float | None) -> float | None:
@@ -184,8 +200,10 @@ class DistributedRunHandle:
         capture_directory: Path,
     ) -> DistributedRunHandle:
         handle = cls.__new__(cls)
+        handle._owner_ref = weakref.ref(worker)
         handle._worker = worker
         handle._native_handle = None
+        handle._native_run_id = None
         handle._frame = None
         handle._dispatch_id = 0
         handle._postprocess = None
@@ -194,6 +212,7 @@ class DistributedRunHandle:
         handle._wait_in_progress = False
         handle._terminal = True
         handle._error = error
+        handle._error_observed = False
         return handle
 
     @property
@@ -206,6 +225,18 @@ class DistributedRunHandle:
         return self._capture_directory
 
     @property
+    def native_run_id(self) -> int | None:
+        """Native tracing identity, when the runtime exposes one, even after retirement."""
+        return self._native_run_id
+
+    def _install_native_handle(self, native: Any) -> None:
+        # Snapshot before publishing the live handle to the completion reaper.
+        run_id = getattr(native, "_run_id", None)
+        if type(run_id) is int:
+            self._native_run_id = run_id
+        self._native_handle = native
+
+    @property
     def done(self) -> bool:
         """Whether the dispatch and its result publication are terminal."""
         with self._cv:
@@ -214,15 +245,24 @@ class DistributedRunHandle:
             if self._wait_in_progress:
                 return False
         try:
-            self.result(timeout=0.0)
+            self._result(timeout=0.0, observe_error=False)
         except TimeoutError:
-            return False
-        except BaseException:
+            with self._cv:
+                return self._terminal
+        except BaseException:  # noqa: BLE001 - a failed dispatch is terminal
             with self._cv:
                 if self._terminal:
                     return True
             raise
         return True
+
+    def _mark_error_observed(self, enabled: bool) -> None:
+        owner = self._owner_ref()
+        if enabled and owner is not None and threading.current_thread() is not owner._completion_thread:
+            owner._persistent_error_reported = True
+            with owner._dispatch_cv:
+                self._error_observed = True
+                owner._unobserved_dispatch_errors.pop(self, None)
 
     def result(self, timeout: float | None = None) -> None:
         """Wait for completion and raise the cached dispatch error, if any.
@@ -235,6 +275,10 @@ class DistributedRunHandle:
             ValueError: ``timeout`` is negative or non-finite.
             BaseException: The cached native or result-publication failure.
         """
+        self._result(timeout, observe_error=True)
+
+    def _result(self, timeout: float | None, *, observe_error: bool) -> None:
+        """Observe completion without treating a status query as error delivery."""
         deadline = self._deadline(timeout)
         with self._cv:
             while not self._terminal and self._wait_in_progress:
@@ -244,6 +288,7 @@ class DistributedRunHandle:
                 self._cv.wait(timeout=remaining)
             if self._terminal:
                 if self._error is not None:
+                    self._mark_error_observed(observe_error)
                     raise self._error
                 return
             self._wait_in_progress = True
@@ -255,22 +300,26 @@ class DistributedRunHandle:
             if native_handle is None:
                 raise RuntimeError("DistributedRunHandle lost its native handle before completion")
             native_handle.result(timeout=remaining)
-        except BaseException as exc:
-            # Simpler.done can report device completion before native finalization. An
-            # interrupted waiter may still owe finalization even when that flag is true.
+        except BaseException as exc:  # noqa: BLE001 - terminal outcomes are cached
+            finalized = getattr(native_handle, "finalized", None)
             native_terminal = getattr(native_handle, "_terminal", None)
+            abandoned = getattr(native_handle, "_finalization_abandoned", False) is True
             if (
-                isinstance(exc, TimeoutError)
-                or native_terminal is False
-                or (
-                    isinstance(exc, (KeyboardInterrupt, SystemExit))
-                    and native_handle is not None
-                    and native_terminal is not True
-                    and not native_handle.done
+                not abandoned
+                and finalized is not True
+                and (
+                    finalized is False
+                    or isinstance(exc, TimeoutError)
+                    or native_terminal is False
+                    or (
+                        isinstance(exc, (KeyboardInterrupt, SystemExit))
+                        and native_handle is not None
+                        and native_terminal is not True
+                        and not native_handle.done
+                    )
                 )
             ):
-                # Waiting can be interrupted before the native fence. Retain the frame
-                # and its resources for the next waiter, including release or close.
+                # An interrupted wait can leave native finalization and frame ownership pending.
                 with self._cv:
                     self._wait_in_progress = False
                     self._cv.notify_all()
@@ -281,8 +330,10 @@ class DistributedRunHandle:
         frame = self._frame
         # Simpler can publish a terminal error without confirming cancellation.
         # Its whole-worker close then owns physical reclamation, including reset buffers.
-        abandoned = getattr(native_handle, "_finalization_abandoned", False) is True
-        if worker is not None and frame is not None and not abandoned:
+        abandoned = (frame is not None and frame.abandoned) or (
+            getattr(native_handle, "_finalization_abandoned", False) is True
+        )
+        if worker is not None and frame is not None and not abandoned and not self._native_finalizes:
             try:
                 worker._run_dispatch_cleanup(frame.cleanup)
             except BaseException as exc:  # noqa: BLE001 - cleanup is part of terminal publication
@@ -290,7 +341,7 @@ class DistributedRunHandle:
                     error = exc
                 elif error.__context__ is None:
                     error.__context__ = exc
-        if error is None and self._postprocess is not None:
+        if error is None and self._postprocess is not None and not abandoned and not self._native_finalizes:
             try:
                 self._postprocess()
             except BaseException as exc:  # noqa: BLE001 - terminal post-processing outcome
@@ -309,6 +360,7 @@ class DistributedRunHandle:
             self._worker = None
             self._cv.notify_all()
         if error is not None:
+            self._mark_error_observed(observe_error)
             raise error
 
     def wait(self, timeout: float | None = None) -> None:
@@ -2143,12 +2195,7 @@ class DistributedWorker(Worker):
         self._persistent_error_reported = False
         self._persistent_domains_by_program: dict[str, dict[str, tuple[tuple[Any, ...], Any]]] = {}
         self._init_external_domains()
-        self._dispatch_cv = threading.Condition()
-        self._dispatch_frames = [_DispatchFrame(slot_id) for slot_id in range(2)]
-        self._active_dispatch_handles: set[DistributedRunHandle] = set()
-        self._next_dispatch_id = 1
-        self._accepting_dispatches = False
-        self._closing = False
+        self._initialize_dispatch_tracking()
 
         programs = list(compiled) if isinstance(compiled, Sequence) else [compiled]
         if not programs:
@@ -2217,9 +2264,20 @@ class DistributedWorker(Worker):
                         )
                     base_tensor_frames.append(base_tensors)
                 infos = prog._get_metadata()[0]
+                window_requirements = entry_window_requirements(entry_fn, infos)
+                host_entry_path = prog.output_dir / "orchestration" / "host_orch.py"
+                plan = (
+                    load_domain_plan(entry_fn, host_entry_path, len(prog._distributed_config.device_ids))
+                    if self._persistent and not self._reset_persistent_windows and not window_requirements
+                    else None
+                )
                 self._states[prog] = {
-                    "window_requirements": entry_window_requirements(entry_fn, infos),
+                    "window_requirements": window_requirements,
                     "entry_fn": entry_fn,
+                    "alloc_fn": alloc_fn,
+                    "domain_controls": plan is not None
+                    or entry_has_control_effects(entry_fn, host_entry_path),
+                    "domain_plan": plan if plan is not None and plan.dispatch_scratch else None,
                     "window_sources": {key: window_sources[key] for key in source_keys},
                     "base_tensor_frames": tuple(base_tensor_frames),
                     "call_config": _make_call_config(prog._distributed_config),
@@ -2265,6 +2323,8 @@ class DistributedWorker(Worker):
                 self._states[prog]["sub_ids"] = sub_ids
                 self._states[prog]["chip_cids"] = chip_cids
 
+            self._configure_dispatch_frames()
+
             # Prewarm the prebuilt runtime-arena cache so the first run() hits it
             # instead of paying the ~800ms cold build. The cache is single-slot per
             # worker: exactly one ring sizing is prewarmed — ``config``'s when given
@@ -2279,13 +2339,15 @@ class DistributedWorker(Worker):
 
             claim_program_mode()
             self._w.init(prewarm_config=prewarm_cc)
+            if self._completion_events:
+                self._prewarm_dispatch_domains()
+                self._start_completion_reaper()
 
             # ``Worker.init()`` eagerly starts the chip/sub-worker hierarchy, so
             # the device-memory API is ready before the first dispatch without a
             # separate call into Simpler's private startup implementation.
-        except BaseException:  # noqa: BLE001 - partially built Workers still require cleanup
-            if self._w is not None:
-                _close_local_worker_after_error(self._w, "DistributedWorker construction")
+        except BaseException as init_error:  # noqa: BLE001 - partially built Workers still require cleanup
+            self._rollback_initialization(init_error)
             raise
 
         self._closed = False
@@ -2294,6 +2356,297 @@ class DistributedWorker(Worker):
         # Live RegistrationHandles so close() can mark them closed. WeakSet
         # so handles that drop out of scope first don't pin DistributedWorker.
         self._handles: weakref.WeakSet[Any] = weakref.WeakSet()
+
+    def _rollback_initialization(self, init_error: BaseException) -> None:
+        try:
+            if self._completion_thread is not None:
+                self._stop_completion_reaper()
+        except BaseException as stop_error:  # noqa: BLE001 - native ownership still needs rollback
+            init_error.__context__ = stop_error
+        finally:
+            if self._w is not None:
+                _close_local_worker_after_error(self._w, "DistributedWorker construction")
+
+    def _initialize_dispatch_tracking(self) -> None:
+        """Initialize frame ownership and event-observer lifecycle before setup."""
+        self._dispatch_submit_mu = threading.Lock()
+        self._dispatch_cv = threading.Condition()
+        self._dispatch_frames = [_DispatchFrame(0)]
+        self._completion_events = False
+        self._unconfirmed_reclamation: type[BaseException] | None = None
+        self._completion_thread: threading.Thread | None = None
+        self._completion_stop = False
+        self._success_predecessor: Any | None = None
+        self._pool_budget: dict[str, int] = {}
+        self._active_dispatch_handles: set[DistributedRunHandle] = set()
+        # Background reclamation must not turn a dropped handle's failure into
+        # success. Keep errors until explicit result observation or close.
+        self._unobserved_dispatch_errors: dict[DistributedRunHandle, BaseException] = {}
+        self._next_dispatch_id = 1
+        self._accepting_dispatches = False
+        self._closing = False
+
+    @staticmethod
+    def _host_frame_resources(states: Iterable[dict[str, Any]]) -> tuple[int, int]:
+        """Account storage pages exactly; Python object overhead is an estimate."""
+        page = os.sysconf("SC_PAGE_SIZE")
+        seen: set[int] = set()
+        storages: set[int] = set()
+        shared_storages = 0
+
+        def size(value: Any) -> int:
+            nonlocal shared_storages
+            if id(value) in seen:
+                return 0
+            seen.add(id(value))
+            if isinstance(value, torch.Tensor):
+                storage = value.untyped_storage()
+                identity = int(storage._cdata)
+                if identity in storages:
+                    return sys.getsizeof(value)
+                storages.add(identity)
+                shared_storages += int(storage.nbytes() > 0 and storage.is_shared())
+                return sys.getsizeof(value) + ((storage.nbytes() + page - 1) // page) * page
+            if isinstance(value, dict):
+                entries = cast("dict[Any, Any]", value)
+                return sys.getsizeof(entries) + sum(size(k) + size(v) for k, v in entries.items())
+            if isinstance(value, (list, tuple)):
+                elements = cast("Sequence[Any]", value)
+                return sys.getsizeof(elements) + sum(map(size, elements))
+            return sys.getsizeof(value)
+
+        nbytes = sys.getsizeof(_DispatchFrame(0)) + sum(size(s["base_tensor_frames"][0]) for s in states)
+        return nbytes, shared_storages
+
+    def _configure_dispatch_frames(self) -> None:
+        """Prebuild bounded Host resources before fork; never replicate model inputs."""
+        backend_type = cast("type[Any]", type(self._w))
+        reclamation = getattr(sys.modules.get("simpler.worker"), "RunReclamationUnconfirmed", None)
+        self._unconfirmed_reclamation = (
+            reclamation if isinstance(reclamation, type) and issubclass(reclamation, BaseException) else None
+        )
+        self._completion_events = self._unconfirmed_reclamation is not None and all(
+            callable(getattr(backend_type, name, None))
+            for name in ("wait_any", "wake_wait_any", "cancel_wait_any")
+        )
+        if not self._completion_events:
+            self._allocate_extra_dispatch_frames(2)
+            return
+        directory = int(self._w.run_identity_capacity)
+        available = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        budget = min(HOST_FRAME_CACHE_LIMIT_BYTES, available // FREE_MEMORY_CACHE_DIVISOR)
+        estimated_bytes, descriptors = self._host_frame_resources(self._states.values())
+        per_frame = max(1, estimated_bytes)
+        capacity = min(directory, 1 + budget // per_frame)
+        self._pool_budget.update(host_extra_bytes=budget, host_frame_estimated_bytes=per_frame)
+        if descriptors:
+            soft_limit, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft_limit != resource.RLIM_INFINITY:
+                try:
+                    open_descriptors = len(os.listdir("/proc/self/fd"))
+                except OSError:
+                    # Unknown process occupancy cannot authorize optional copies.
+                    open_descriptors = soft_limit
+                descriptor_budget = max(0, soft_limit - open_descriptors) // HOST_DESCRIPTOR_CACHE_DIVISOR
+                capacity = min(capacity, 1 + descriptor_budget // descriptors)
+                self._pool_budget.update(
+                    host_extra_descriptors=descriptor_budget, host_frame_shared_storages=descriptors
+                )
+        # Host intermediates must exist before fork. Apply the declared minimum
+        # device cost before duplicating them; actual mappings and free-memory
+        # telemetry can reduce this upper bound again after initialization.
+        if capacity < 1:
+            raise RuntimeError("Simpler exposes no dispatch resource identities")
+        # A program's device windows can bound its own pre-fork Host
+        # copies. The shared Host frame directory must fit the largest
+        # eligible program, even when other programs can only use slot 0.
+        for state in self._states.values():
+            declared_costs: dict[int, int] = {}
+            plan = state.get("domain_plan")
+            if plan is not None:
+                for domain in plan.declarations:
+                    for rank in domain.workers:
+                        declared_costs[rank] = (
+                            declared_costs.get(rank, 0) + domain.window_size + DOMAIN_CONTEXT_RESERVE_BYTES
+                        )
+            largest_cost = max(declared_costs.values(), default=0)
+            state["host_frame_capacity"] = (
+                min(capacity, 1 + DEVICE_DOMAIN_CACHE_LIMIT_BYTES // largest_cost)
+                if largest_cost
+                else capacity
+            )
+        self._allocate_extra_dispatch_frames(
+            max((s["host_frame_capacity"] for s in self._states.values()), default=capacity)
+        )
+
+    def _allocate_extra_dispatch_frames(self, capacity: int) -> None:
+        for slot in range(1, capacity):
+            self._dispatch_frames.append(_DispatchFrame(slot))
+            for state in self._states.values():
+                if slot >= state.get("host_frame_capacity", capacity):
+                    continue
+                tensors: dict[str, Any] = {}
+                if state["alloc_fn"] is not None:
+                    _call_alloc_intermediates(state["alloc_fn"], tensors, state["device_nums"])
+                state["base_tensor_frames"] += (tensors,)
+
+    def _reclaim_completed_dispatches(self) -> None:
+        """One event waiter retires any completed run, without FIFO head blocking."""
+        while True:
+            with self._dispatch_cv:
+                if self._completion_stop:
+                    return
+                owners: dict[Any, DistributedRunHandle] = {}
+                for handle in self._active_dispatch_handles:
+                    native = handle._native_handle
+                    if native is not None:
+                        owners[native] = handle
+            observing = True
+            try:
+                native = self._w.wait_any(tuple(owners))
+                observing = False
+                if native is None:
+                    continue
+                handle = owners.get(native)
+                if handle is not None:
+                    handle._result(None, observe_error=False)
+            except BaseException as exc:  # noqa: BLE001 - publish failure and wake every blocked submit
+                with self._dispatch_cv:
+                    if self._completion_stop:
+                        return
+                    if (observing or self._persistent) and self._persistent_error is None:
+                        self._persistent_error = exc
+                    self._dispatch_cv.notify_all()
+                if observing:
+                    return
+
+    def _wake_completion_waiter(self) -> None:
+        if self._completion_events:
+            self._w.wake_wait_any()
+
+    def _retained_domain_provider(
+        self, orch: Any, namespace: str, *, allow_allocate: bool
+    ) -> Callable[..., _RetainedDomainLease]:
+        """Bind one namespace and refuse allocation after its pool is sealed."""
+        domains = self._persistent_domains_by_program.setdefault(namespace, {})
+
+        def provide(**kwargs: Any) -> _RetainedDomainLease:
+            name = str(kwargs["name"])
+            spec = self._persistent_domain_spec(kwargs)
+            previous = domains.get(name)
+            if previous is not None and previous[0] != spec:
+                raise ValueError(
+                    f"persistent CommDomain {name!r} changed specification for program {namespace}"
+                )
+            if not allow_allocate:
+                if previous is None:
+                    raise RuntimeError(f"CommDomain {name!r} was not prewarmed for dispatch pool {namespace}")
+                handle = orch.get_domain(f"{namespace}:{name}")
+                if handle is not previous[1] or not handle.retain_after_run:
+                    raise RuntimeError(f"CommDomain {name!r} changed identity in dispatch pool {namespace}")
+            else:
+                runtime_kwargs = dict(kwargs)
+                runtime_kwargs["name"] = f"{namespace}:{name}"
+                runtime_kwargs["members"] = runtime_kwargs.pop("workers")
+                runtime_kwargs["retain_after_run"] = True
+                handle = orch.get_or_allocate_domain(**runtime_kwargs)
+                domains[name] = (spec, handle)
+            return _RetainedDomainLease(handle)
+
+        return provide
+
+    def _prewarm_domain_frame(self, state: dict[str, Any], slot: int) -> None:
+        namespace = f"{state['persistent_id']}:frame{slot}"
+
+        def prewarm(orch: Any, _args: Any, _config: Any) -> None:
+            state["domain_plan"].warm(self._retained_domain_provider(orch, namespace, allow_allocate=True))
+
+        self._w.submit(prewarm).result()
+
+    def _prewarm_dispatch_domains(self) -> None:
+        """Provision bounded extra domains; one baseline copy is always permitted."""
+        if not self._persistent:
+            return
+        if self._active_dispatch_handles or self._accepting_dispatches:
+            raise RuntimeError("Communication domain pools must be prewarmed before dispatch admission")
+        states = [s for s in self._states.values() if s.get("domain_plan") is not None]
+        if not states:
+            return
+
+        def available_device_bytes() -> dict[int, int]:
+            return {
+                rank: int(self._w.device_memory_info(rank).free_bytes)
+                for rank in range(len(self.dc.device_ids))
+            }
+
+        try:
+            memory_before = available_device_bytes()
+        except NotImplementedError:
+            # An unmeasured device budget grants only the baseline set.
+            memory_before = {}
+        costs: list[tuple[dict[str, Any], dict[int, int]]] = []
+        for state in states:
+            self._prewarm_domain_frame(state, 0)
+            state["domain_pool_ids"] = (f"{state['persistent_id']}:frame0",)
+            if memory_before:
+                memory_after = available_device_bytes()
+                costs.append((state, self._domain_frame_costs(state, memory_before, memory_after)))
+                memory_before = memory_after
+
+        remaining = {
+            rank: min(DEVICE_DOMAIN_CACHE_LIMIT_BYTES, max(0, free) // FREE_MEMORY_CACHE_DIVISOR)
+            for rank, free in memory_before.items()
+        }
+        for rank, budget in remaining.items():
+            self._pool_budget[f"device_rank_{rank}_extra_bytes"] = budget
+        # Offer one extra slot per program per round. Charge every funded set
+        # to a shared per-rank budget without charging it to unrelated programs.
+        costs.sort(key=lambda item: max(item[1].values()))
+        for slot in range(1, len(self._dispatch_frames)):
+            for state, per_rank in costs:
+                if slot >= len(state["base_tensor_frames"]) or len(state["domain_pool_ids"]) != slot:
+                    continue
+                if any(remaining[rank] < cost for rank, cost in per_rank.items()):
+                    continue
+                self._prewarm_domain_frame(state, slot)
+                state["domain_pool_ids"] += (f"{state['persistent_id']}:frame{slot}",)
+                for rank, cost in per_rank.items():
+                    remaining[rank] -= cost
+        for state in states:
+            state["base_tensor_frames"] = state["base_tensor_frames"][: len(state["domain_pool_ids"])]
+
+    def _domain_frame_costs(
+        self, state: dict[str, Any], memory_before: dict[int, int], memory_after: dict[int, int]
+    ) -> dict[int, int]:
+        program_id = state["persistent_id"]
+        per_rank: dict[int, int] = {}
+        for _spec, handle in self._persistent_domains_by_program[f"{program_id}:frame0"].values():
+            for rank, context in handle.contexts.items():
+                per_rank[rank] = (
+                    per_rank.get(rank, 0) + int(context.actual_window_size) + DOMAIN_CONTEXT_RESERVE_BYTES
+                )
+        if not per_rank:
+            raise RuntimeError("Communication domain has no accountable physical mapping")
+        for rank, cost in per_rank.items():
+            per_rank[rank] = max(cost, memory_before[rank] - memory_after[rank])
+            self._pool_budget[f"device_{program_id}_rank_{rank}_frame_bytes"] = per_rank[rank]
+        return per_rank
+
+    def _start_completion_reaper(self) -> None:
+        self._completion_thread = threading.Thread(
+            target=self._reclaim_completed_dispatches, name="pypto-dispatch-retirement", daemon=True
+        )
+        self._completion_thread.start()
+
+    def _stop_completion_reaper(self) -> None:
+        """Wake the event observer before joining it during close."""
+        if self._completion_thread is not None:
+            with self._dispatch_cv:
+                self._completion_stop = True
+            self._w.cancel_wait_any()
+            if self._completion_thread.ident is not None:
+                self._completion_thread.join()
+            self._completion_thread = None
 
     @staticmethod
     def _check_compatible(prog: DistributedCompiledProgram, primary: DistributedCompiledProgram) -> None:
@@ -2322,15 +2675,17 @@ class DistributedWorker(Worker):
             )
         return runtime_name
 
-    def _next_dispatch_frame(self) -> tuple[_DispatchFrame, int]:
-        """Select an idle frame under the caller's submit lock, draining the oldest on pressure."""
+    def _acquire_dispatch_frame(self, slot_count: int | None = None) -> tuple[_DispatchFrame, int]:
+        """Select an idle frame or wait for retirement before preparing the dispatch."""
+        eligible = self._dispatch_frames[:slot_count]
         while True:
             with self._dispatch_cv:
+                self._raise_persistent_error()
                 if not self._accepting_dispatches:
                     raise RuntimeError("DistributedWorker.submit() called while the worker is closing")
                 if any(frame.abandoned for frame in self._dispatch_frames):
                     raise RuntimeError("DistributedWorker has an abandoned native run; close the worker")
-                frame = next((candidate for candidate in self._dispatch_frames if not candidate.in_use), None)
+                frame = next((candidate for candidate in eligible if not candidate.in_use), None)
                 if frame is not None:
                     if frame.cleanup:
                         raise RuntimeError(
@@ -2343,11 +2698,15 @@ class DistributedWorker(Worker):
                     raise RuntimeError(
                         "DistributedWorker dispatch frames are occupied without owning handles"
                     )
+                if self._completion_events:
+                    self._dispatch_cv.wait()
+                    continue
                 oldest = min(self._active_dispatch_handles, key=lambda handle: handle._dispatch_id)
             try:
-                oldest.result()
-            except BaseException:  # noqa: BLE001 - the handle owner still observes its cached outcome
-                pass
+                oldest._result(None, observe_error=False)
+            except BaseException:  # noqa: BLE001 - the handle retains its terminal error
+                if not oldest._terminal:
+                    raise
 
     @staticmethod
     def _run_dispatch_cleanup(cleanup: list[Callable[[], None]]) -> None:
@@ -2382,7 +2741,8 @@ class DistributedWorker(Worker):
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
                 frame.handle = None
-        self._release_unpublished_dispatch_frame(frame)
+        if not frame.abandoned:
+            self._release_unpublished_dispatch_frame(frame)
 
     def _accepted_native_handles(self) -> set[Any] | None:
         """Snapshot all accepted runs, including those retained for whole-worker teardown."""
@@ -2415,10 +2775,11 @@ class DistributedWorker(Worker):
         abandoned: bool,
     ) -> None:
         """Retire the handle and retain an unfenced frame until native teardown."""
-        if error is not None and self._persistent and self._persistent_error is None:
-            self._persistent_error = error
-            self._persistent_error_reported = True
         with self._dispatch_cv:
+            if error is not None and self._persistent and self._persistent_error is None:
+                self._persistent_error = error
+            if error is not None and not handle._error_observed:
+                self._unobserved_dispatch_errors[handle] = error
             self._active_dispatch_handles.discard(handle)
             if frame.handle is handle:
                 if error is not None:
@@ -2439,7 +2800,7 @@ class DistributedWorker(Worker):
         """Retain the first close failure and chain one teardown failure."""
         if first_error is None:
             return error
-        if first_error.__context__ is None:
+        if first_error is not error and first_error.__context__ is None:
             first_error.__context__ = error
         return first_error
 
@@ -2569,12 +2930,29 @@ class DistributedWorker(Worker):
         call_config: Any,
         keepalive: list[Any],
         cleanup: list[Callable[[], None]],
+        *,
+        frame_slot: int | None = None,
+        completion_callback: Callable[[BaseException | None], None] | None = None,
     ) -> Any:
         """Submit one persistent request directly through Simpler."""
         self._raise_persistent_error()
         domains_by_program = self._persistent_domains_by_program
         program_id = str(state["persistent_id"])
+        pool_ids = state.get("domain_pool_ids")
+        if pool_ids is not None:
+            if frame_slot is None:
+                raise RuntimeError("A pooled communication dispatch requires its owning frame")
+            program_id = pool_ids[frame_slot]
         program_domains = domains_by_program.get(program_id)
+        predecessor = self._success_predecessor
+        if predecessor is not None and (
+            (pool_ids is None and state.get("domain_controls", True))
+            or (self._reset_persistent_windows and program_domains)
+        ):
+            # Settle the dependency before dynamic allocation or reset so the
+            # graph callback can use the ordinary device control path.
+            predecessor.result()
+            predecessor = None
         reset_buffers: dict[int, Any] = {}
 
         def release_reset_buffers() -> None:
@@ -2593,26 +2971,13 @@ class DistributedWorker(Worker):
             _args: Any,
             _config: Any,
         ) -> None:
-            def domain_provider(**kwargs: Any) -> _RetainedDomainLease:
-                generated_name = str(kwargs["name"])
-                program_domains = domains_by_program.setdefault(program_id, {})
-                spec = self._persistent_domain_spec(kwargs)
-                existing = program_domains.get(generated_name)
-                if existing is not None and spec != existing[0]:
-                    raise ValueError(
-                        f"persistent CommDomain {generated_name!r} changed specification "
-                        f"for program {program_id}"
-                    )
-                # Reuse through the public API on every request: Simpler must
-                # attach the retained domain to this run's completion fence,
-                # including when its physical allocation already exists.
-                runtime_kwargs = dict(kwargs)
-                runtime_kwargs["name"] = f"{program_id}:{generated_name}"
-                runtime_kwargs["members"] = runtime_kwargs.pop("workers")
-                runtime_kwargs["retain_after_run"] = True
-                handle = orch.get_or_allocate_domain(**runtime_kwargs)
-                program_domains[generated_name] = (spec, handle)
-                return _RetainedDomainLease(handle)
+            domain_provider = self._retained_domain_provider(
+                orch, program_id, allow_allocate=pool_ids is None
+            )
+            if pool_ids is not None:
+                orch.declare_comm_domains(
+                    tuple(handle for _spec, handle in domains_by_program[program_id].values())
+                )
 
             program_domains = domains_by_program.get(program_id)
             if program_domains and self._reset_persistent_windows:
@@ -2632,9 +2997,17 @@ class DistributedWorker(Worker):
             )
 
         try:
-            if "entry_args" in state:
-                return self._w.submit(run_request, state["entry_args"])
-            return self._w.submit(run_request)
+            args = (state["entry_args"],) if "entry_args" in state else ()
+            if not self._completion_events:
+                return self._w.submit(run_request, *args)
+            native = self._w.submit(
+                run_request,
+                *args,
+                success_predecessor=predecessor,
+                completion_callback=completion_callback,
+            )
+            self._success_predecessor = native
+            return native
         except Exception as exc:
             self._persistent_error = exc
             self._persistent_error_reported = True
@@ -2653,10 +3026,21 @@ class DistributedWorker(Worker):
         call_config: Any,
         keepalive: list[Any],
         cleanup: list[Callable[[], None]],
+        *,
+        frame_slot: int | None = None,
+        completion_callback: Callable[[BaseException | None], None] | None = None,
     ) -> Any:
         """Submit through either the ordinary or persistent prepared path."""
         if self._persistent:
-            return self._submit_persistent(state, tensors, call_config, keepalive, cleanup)
+            return self._submit_persistent(
+                state,
+                tensors,
+                call_config,
+                keepalive,
+                cleanup,
+                frame_slot=frame_slot,
+                completion_callback=completion_callback,
+            )
         # The prepared worker reuses one child across submits, so the DFX
         # dispatch counter must continue across runs like the child's own
         # capture counter does.
@@ -2683,20 +3067,42 @@ class DistributedWorker(Worker):
         call_config: Any,
     ) -> None:
         """Install or recover the native handle for one published frame."""
+
+        def finalize(error: BaseException | None) -> None:
+            if self._unconfirmed_reclamation is not None and isinstance(error, self._unconfirmed_reclamation):
+                frame.abandoned = True
+                return
+            self._run_dispatch_cleanup(frame.cleanup)
+            if error is None and handle._postprocess is not None:
+                handle._postprocess()
+
+        handle._native_finalizes = self._persistent and self._completion_events
         accepted_before = self._accepted_native_handles()
         try:
-            handle._native_handle = self._submit_prepared_native(
-                state, tensors, call_config, frame.keepalive, frame.cleanup
+            native = self._submit_prepared_native(
+                state,
+                tensors,
+                call_config,
+                frame.keepalive,
+                frame.cleanup,
+                frame_slot=frame.slot_id,
+                completion_callback=finalize if handle._native_finalizes else None,
             )
+            handle._install_native_handle(native)
         except BaseException as exc:
             if handle._native_handle is None:
-                handle._native_handle = self._recover_accepted_native_handle(accepted_before)
+                handle._install_native_handle(self._recover_accepted_native_handle(accepted_before))
             if handle._native_handle is None:
                 if self._persistent and self._persistent_error is None:
                     self._persistent_error = exc
                     self._persistent_error_reported = True
                 self._discard_unsubmitted_dispatch_handle(handle, frame)
+            else:
+                if handle._native_finalizes:
+                    self._success_predecessor = handle._native_handle
+                self._wake_completion_waiter()
             raise
+        self._wake_completion_waiter()
 
     # ------------------------------------------------------------------
     # Device memory primitives
@@ -3348,7 +3754,7 @@ class DistributedWorker(Worker):
                 f"got {len(args)}. Parameters: {[p.name for p in param_infos]}"
             )
 
-        frame, dispatch_id = self._next_dispatch_frame()
+        frame, dispatch_id = self._acquire_dispatch_frame(len(state["base_tensor_frames"]))
         call_config, capture_directory, two_pass_swimlane = self._prepare_dispatch_config(
             compiled, config, dispatch_id
         )
@@ -3399,7 +3805,7 @@ class DistributedWorker(Worker):
                 self._submit_native_dispatch(handle, frame, pass_state, tensors, pass_config)
                 return handle
             except BaseException:
-                if frame.handle is None and frame.in_use:
+                if frame.handle is None and frame.in_use and not frame.abandoned:
                     self._release_unpublished_dispatch_frame(frame)
                 raise
 
@@ -3494,22 +3900,36 @@ class DistributedWorker(Worker):
                 if first_error is None:
                     first_error = exc
 
+    def _observe_retired_errors(self, first_error: BaseException | None) -> BaseException | None:
+        with self._dispatch_cv:
+            unobserved = next(iter(self._unobserved_dispatch_errors.values()), None)
+            self._unobserved_dispatch_errors.clear()
+        if unobserved is not None:
+            return self._remember_close_error(first_error, unobserved)
+        return first_error
+
     def close(self) -> None:
-        """Drain registered runs and release all worker-owned resources."""
-        # Serialize the admission transition with submit() and prevent two
-        # callers from running teardown concurrently.
-        with self._domain_gate, self._dispatch_submit_mu:
+        """Release runtime resources, retrying incomplete Worker cleanup."""
+        with self._dispatch_cv:
             if self._close_complete or self._closing:
                 return
-            self._w.check_exports_retired()
+            was_accepting = self._accepting_dispatches
             self._closing = True
-            first_attempt = not self._closed
-            if first_attempt:
-                with self._dispatch_cv:
-                    self._accepting_dispatches = False
-                    self._dispatch_cv.notify_all()
+            self._accepting_dispatches = False
+            self._dispatch_cv.notify_all()
+        try:
+            with self._domain_gate, self._dispatch_submit_mu:
+                self._w.check_exports_retired()
+                first_attempt = not self._closed
+        except BaseException:
+            with self._dispatch_cv:
+                self._closing = False
+                self._accepting_dispatches = was_accepting
+                self._dispatch_cv.notify_all()
+            raise
 
         try:
+            self._stop_completion_reaper()
             first_error: BaseException | None = None
             if first_attempt:
                 if self._persistent_error is not None and not self._persistent_error_reported:
@@ -3519,6 +3939,8 @@ class DistributedWorker(Worker):
                 drain_error = self._drain_dispatch_handles()
                 if drain_error is not None:
                     first_error = self._remember_close_error(first_error, drain_error)
+
+                first_error = self._observe_retired_errors(first_error)
 
                 # A failed native run may have abandoned its per-run finalizer. In
                 # that case keep retained domains globally reachable for the
@@ -3547,16 +3969,27 @@ class DistributedWorker(Worker):
             if first_error is not None:
                 raise first_error
         finally:
-            with self._dispatch_submit_mu:
+            with self._dispatch_cv:
                 self._closing = False
+                self._dispatch_cv.notify_all()
 
     def _close_native_worker(self, first_error: BaseException | None) -> BaseException | None:
         """Confirm teardown before dropping resources of an unfenced run."""
+        has_abandoned = any(frame.abandoned for frame in self._dispatch_frames)
         try:
-            self._w.close()
+            worker_type = cast("type[Any]", type(self._w))
+            close_with_proof: Callable[[Any], BaseException | None] | None = getattr(
+                worker_type, "_close_framework", None
+            )
+            if has_abandoned and callable(close_with_proof):
+                close_error = close_with_proof(self._w)
+                if close_error is not None:
+                    first_error = self._remember_close_error(first_error, close_error)
+            else:
+                self._w.close()
         except BaseException as exc:  # noqa: BLE001 - keep the first dispatch or teardown error
             first_error = self._remember_close_error(first_error, exc)
-            if any(frame.abandoned for frame in self._dispatch_frames):
+            if has_abandoned:
                 return first_error
         else:
             with self._domain_gate:
@@ -3597,10 +4030,9 @@ class DistributedWorker(Worker):
     ) -> DistributedRunHandle:
         """Submit *compiled* and return before device completion when supported.
 
-        The returned handle owns one of two bounded metadata frames plus all
-        argument and configuration lifetimes. A third submission waits for the
-        oldest handle before reusing a frame. Diagnostic two-pass swimlane
-        capture remains a synchronous fallback and returns a completed handle.
+        The returned handle owns a metadata frame and its arguments. With
+        native completion events, capacity pressure waits for retirement of
+        any completed frame. Diagnostic two-pass capture stays synchronous.
 
         Args:
             compiled: A program registered when this worker was constructed.
@@ -3655,7 +4087,6 @@ class DistributedWorker(Worker):
     def _init_external_domains(self) -> None:
         # This gate serializes control operations and submission admission. Completion
         # callbacks use only _dispatch_cv and never need the control gate.
-        self._dispatch_submit_mu = threading.Lock()
         self._domain_gate = threading.RLock()
         self._external_domains: dict[Any, CommDomain] = {}
         self._external_cleanup: set[CommDomain] = set()
