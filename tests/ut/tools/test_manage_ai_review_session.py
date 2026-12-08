@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 HEAD = "a" * 40
-NAMES = ("pypto-codex-sessions-42-12", "pypto-codex-sessions-42-12-index")
+NAMES = ("pypto-gemini-sessions-42-12", "pypto-gemini-sessions-42-12-index")
 
 
 @pytest.fixture
@@ -59,7 +59,7 @@ def state(manager, monkeypatch):
     def docker(command, *, check=False, **kwargs):
         assert command[:2] == ["docker", "volume"]
         action, name = command[2], command[-1]
-        assert name in NAMES or name in {n.replace("codex", "gemini") for n in NAMES}
+        assert name in NAMES
         state["commands"].append((action, name))
         code, output, error = 0, "", ""
         if state["fail"] == action:
@@ -110,16 +110,16 @@ def test_stale_or_draft_review_creates_nothing(manager, state, change):
 
 
 def test_gemini_cleanup_and_reopen_are_isolated_from_codex(manager, state):
-    populate(manager, state)
-    codex_volumes = dict(state["volumes"])
-    assert manager.manage_session("owner/repo", "12", "42", "review", HEAD, provider="gemini") == "ready"
+    codex_volumes = {"pypto-codex-sessions-42-12": {}, "pypto-codex-sessions-42-12-index": {}}
+    state["volumes"].update(codex_volumes)
+    assert manager.manage_session("owner/repo", "12", "42", "review", HEAD) == "ready"
     assert len(state["volumes"]) == 4
     state["pr"]["state"] = "MERGED"
-    assert manager.manage_session("owner/repo", "12", "42", "cleanup", provider="gemini") == "removed"
+    assert manager.manage_session("owner/repo", "12", "42", "cleanup") == "removed"
     assert state["volumes"] == codex_volumes
     state["pr"].update(state="OPEN", timelineItems={"nodes": [{"id": "close-42"}]})
-    manager.manage_session("owner/repo", "12", "42", "review", HEAD, provider="gemini")
-    assert manager.manage_session("owner/repo", "12", "42", "cleanup", provider="gemini") == "retained"
+    manager.manage_session("owner/repo", "12", "42", "review", HEAD)
+    assert manager.manage_session("owner/repo", "12", "42", "cleanup") == "retained"
     assert state["volumes"]["pypto-gemini-sessions-42-12-index"] == {
         "org.pypto.gemini-review.close-epoch": "closed:close-42"
     }

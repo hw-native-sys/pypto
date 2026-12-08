@@ -53,7 +53,7 @@ def run(pr):
     return {
         "id": 123,
         "event": "pull_request_target",
-        "path": ".github/workflows/ai-review.yml",
+        "path": ".github/workflows/neon-review.yml",
         "head_sha": pr["head"]["sha"],
         "head_branch": "feature",
         "head_repository": {"id": 12},
@@ -138,10 +138,12 @@ def test_wrong_run_never_reads_artifact(router, run, pr, monkeypatch, field, val
     "path,reruns",
     [
         ("codex-review.yml@" + "b" * 40, False),
-        ("ai-review-retarget.yml@refs/heads/main", True),
+        ("ai-review.yml", False),
+        ("ai-review-retarget.yml@refs/heads/main", False),
+        ("neon-review-retarget.yml@refs/heads/main", True),
     ],
 )
-def test_routes_only_to_two_model_workflows(router, run, pr, api, monkeypatch, path, reruns):
+def test_routes_only_to_current_review_workflows(router, run, pr, api, monkeypatch, path, reruns):
     run["path"] = f".github/workflows/{path}"
     requested = []
     monkeypatch.setattr(router.subprocess, "run", lambda args, **kwargs: requested.append(args[-1]))
@@ -149,10 +151,11 @@ def test_routes_only_to_two_model_workflows(router, run, pr, api, monkeypatch, p
     assert requested == (["repos/owner/repo/actions/runs/123/rerun"] if reruns else [])
 
 
-def test_missing_credential_is_an_error_not_silent_fallback(router, pr, api, monkeypatch):
+def test_missing_rerun_token_starts_standalone_neon_review(router, pr, api, monkeypatch, capsys):
     monkeypatch.delenv("AI_REVIEW_RERUN_TOKEN")
-    with pytest.raises(ValueError, match="AI_REVIEW_RERUN_TOKEN"):
-        router.route_review("owner/repo", pr)
+    monkeypatch.setattr(router.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected rerun"))
+    assert not router.route_review("owner/repo", pr)
+    assert "starting a standalone Neon review" in capsys.readouterr().out
 
 
 def test_rerun_api_failure_propagates(router, pr, api, monkeypatch):
@@ -356,7 +359,7 @@ def install_snapshot(router, monkeypatch, pr, snapshot=None, name="discussion.js
             "artifacts": [
                 {
                     "id": 9,
-                    "name": "codex-context-123-1",
+                    "name": "gemini-review-context-123-1",
                     "expired": False,
                     "size_in_bytes": len(buffer.getvalue()),
                 }
@@ -401,6 +404,27 @@ def test_no_snapshot_falls_back_without_download(router, run, pr, monkeypatch):
     assert not router.snapshot_matches("owner/repo", run, pr)
 
 
+@pytest.mark.parametrize("prefix", ["ai-review", "codex"])
+def test_command_on_a_pre_migration_run_starts_a_fresh_review(router, run, pr, monkeypatch, prefix):
+    """Rerunning a joint-review workflow at the same path would start Codex again."""
+    monkeypatch.setattr(router, "checked_run_ids", lambda *args: [run["id"]])
+
+    def request(endpoint):
+        if "/artifacts?" in endpoint:
+            return {
+                "artifacts": [
+                    {"name": f"{prefix}-{kind}-123-1", "expired": False} for kind in ("context", "target")
+                ]
+            }
+        if "/pulls/" in endpoint:
+            return pr
+        assert endpoint == "repos/owner/repo/actions/runs/123"
+        return run
+
+    monkeypatch.setattr(router, "github_api", request)
+    assert not router.route_review("owner/repo", pr)
+
+
 def test_target_manifest_survives_expired_discussion(router, run, pr, monkeypatch):
     install_snapshot(router, monkeypatch, pr, name="review-target.json")
     monkeypatch.setattr(
@@ -408,8 +432,8 @@ def test_target_manifest_survives_expired_discussion(router, run, pr, monkeypatc
         "github_api",
         lambda endpoint: {
             "artifacts": [
-                {"id": 8, "name": "ai-review-context-123-1", "expired": True, "size_in_bytes": 100},
-                {"id": 9, "name": "codex-target-123-1", "expired": False, "size_in_bytes": 100},
+                {"id": 8, "name": "gemini-review-context-123-1", "expired": True, "size_in_bytes": 100},
+                {"id": 9, "name": "gemini-review-target-123-1", "expired": False, "size_in_bytes": 100},
             ]
         },
     )
@@ -423,8 +447,8 @@ def test_latest_attempt_identity_wins(router, run, pr, monkeypatch):
         "github_api",
         lambda endpoint: {
             "artifacts": [
-                {"id": 7, "name": "codex-context-123-1", "expired": False, "size_in_bytes": 100},
-                {"id": 9, "name": "ai-review-target-123-2", "expired": False, "size_in_bytes": 100},
+                {"id": 7, "name": "gemini-review-context-123-1", "expired": False, "size_in_bytes": 100},
+                {"id": 9, "name": "gemini-review-target-123-2", "expired": False, "size_in_bytes": 100},
             ]
         },
     )
@@ -439,7 +463,7 @@ def test_oversized_snapshot_is_rejected_before_download(router, run, pr, monkeyp
             "artifacts": [
                 {
                     "id": 9,
-                    "name": "codex-target-123-1",
+                    "name": "gemini-review-target-123-1",
                     "expired": False,
                     "size_in_bytes": router.MAX_CONTEXT_BYTES + 1,
                 },
@@ -452,7 +476,7 @@ def test_oversized_snapshot_is_rejected_before_download(router, run, pr, monkeyp
 
 def test_workflow_limits_token_to_trusted_step():
     root = Path(__file__).resolve().parents[3]
-    workflow = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())
+    workflow = yaml.safe_load((root / ".github/workflows/neon-review.yml").read_text())
     jobs = workflow["jobs"]
     prepare = jobs["prepare"]
     assert prepare["permissions"]["actions"] == "read"
@@ -461,14 +485,20 @@ def test_workflow_limits_token_to_trusted_step():
     assert prepare["concurrency"]["queue"] == "max"
     context = next(step for step in prepare["steps"] if step.get("id") == "context")
     assert context["env"]["AI_REVIEW_RERUN_TOKEN"] == (
-        "${{ github.event_name == 'issue_comment' && "
-        "(secrets.AI_REVIEW_RERUN_TOKEN || secrets.CODEX_REVIEW_RERUN_TOKEN) || '' }}"
+        "${{ github.event_name == 'issue_comment' && secrets.AI_REVIEW_RERUN_TOKEN || '' }}"
     )
     assert all("REVIEW_RERUN_TOKEN" not in json.dumps(job) for name, job in jobs.items() if name != "prepare")
     identity = next(step for step in prepare["steps"] if step["name"] == "Upload review routing identity")
     discussion = next(step for step in prepare["steps"] if step["name"] == "Upload discussion snapshot")
     assert identity["with"]["retention-days"] == 30
     assert discussion["with"]["retention-days"] == 1
+    suffix = "${{ github.run_id }}-${{ github.run_attempt }}"
+    assert identity["with"]["name"] == f"gemini-review-target-{suffix}"
+    assert discussion["with"]["name"] == f"gemini-review-context-{suffix}"
+    download = next(
+        step for step in jobs["gemini"]["steps"] if step["name"] == "Download discussion snapshot"
+    )
+    assert download["with"]["name"] == discussion["with"]["name"]
 
 
 if __name__ == "__main__":

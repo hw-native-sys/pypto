@@ -54,24 +54,26 @@ def comment_event():
 @pytest.mark.parametrize(
     "body,expected",
     [
-        ("@pypto-codex review", True),
+        ("/ai-review", True),
         ("Explanation first.\n\n/ai-review\n", True),
-        ("@PYPTO-CODEX review", True),
-        ("Please @pypto-codex review", False),
+        ("/AI-REVIEW", True),
+        ("Please /ai-review", False),
         ("> /ai-review", False),
-        ("    @pypto-codex review", False),
-        ("\t@pypto-codex review", False),
-        ("  \t@pypto-codex review", False),
-        ("Example:\n\n    @pypto-codex review\n", False),
-        ("    Example\n\n@pypto-codex review", True),
-        ("   @pypto-codex review", True),
-        ("```\n    ```\n@pypto-codex review\n```", False),
-        ("```\n@pypto-codex review\n```", False),
-        ("~~~text\n@pypto-codex review\n~~~", False),
-        ("```\nexample\n```\n@pypto-codex review", True),
-        ("@pypto-codex reviewer", False),
+        ("    /ai-review", False),
+        ("\t/ai-review", False),
+        ("  \t/ai-review", False),
+        ("Example:\n\n    /ai-review\n", False),
+        ("    Example\n\n/ai-review", True),
+        ("   /ai-review", True),
+        ("```\n    ```\n/ai-review\n```", False),
+        ("```\n/ai-review\n```", False),
+        ("~~~text\n/ai-review\n~~~", False),
+        ("```\nexample\n```\n/ai-review", True),
+        ("/ai-reviewer", False),
         ("@codex review", False),
-        ("@pypto-codex review; touch /tmp/bad", False),
+        ("@pypto-codex review", False),
+        ("@PYPTO-CODEX review", False),
+        ("/ai-review; touch /tmp/bad", False),
     ],
 )
 def test_explicit_command(collector, body, expected):
@@ -81,20 +83,20 @@ def test_explicit_command(collector, body, expected):
 @pytest.mark.parametrize(
     "body,expected",
     [
-        ("> Example:\n@pypto-codex review", False),
-        ("> Example:\ncontinued text\n@pypto-codex review", False),
-        ("> > Nested quote\n@pypto-codex review", False),
-        ("   > Example:\n@pypto-codex review", False),
-        ("> Example:\n>\n@pypto-codex review", False),
-        ("> Example:\n\n@pypto-codex review", True),
-        ("> Example:\n    \n@pypto-codex review", True),
-        ("> Example:\n\t\n@pypto-codex review", True),
-        ("Explanation:\n@pypto-codex review", True),
-        ("```\n> Literal text\n```\n@pypto-codex review", True),
-        ("    > Literal text\n@pypto-codex review", True),
-        ("\\> Escaped marker\n@pypto-codex review", True),
-        ("> First quote\n\n> Next quote\n@pypto-codex review", False),
-        ("> Example:\n\n```\n@pypto-codex review\n```", False),
+        ("> Example:\n/ai-review", False),
+        ("> Example:\ncontinued text\n/ai-review", False),
+        ("> > Nested quote\n/ai-review", False),
+        ("   > Example:\n/ai-review", False),
+        ("> Example:\n>\n/ai-review", False),
+        ("> Example:\n\n/ai-review", True),
+        ("> Example:\n    \n/ai-review", True),
+        ("> Example:\n\t\n/ai-review", True),
+        ("Explanation:\n/ai-review", True),
+        ("```\n> Literal text\n```\n/ai-review", True),
+        ("    > Literal text\n/ai-review", True),
+        ("\\> Escaped marker\n/ai-review", True),
+        ("> First quote\n\n> Next quote\n/ai-review", False),
+        ("> Example:\n\n```\n/ai-review\n```", False),
     ],
 )
 def test_commands_after_quoted_text(collector, body, expected):
@@ -120,7 +122,7 @@ def test_commands_after_quoted_text(collector, body, expected):
 )
 def test_command_requires_bare_closing_fence(collector, opener, closer, expected):
     """Fence-like content must not expose a command that is still inside a block."""
-    assert collector.requests_review(f"{opener}\nexample\n{closer}\n@pypto-codex review") is expected
+    assert collector.requests_review(f"{opener}\nexample\n{closer}\n/ai-review") is expected
 
 
 @pytest.mark.parametrize(

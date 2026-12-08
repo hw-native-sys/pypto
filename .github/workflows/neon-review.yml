@@ -1,0 +1,275 @@
+name: Neon Review
+
+# This file must already exist on the default branch of the base repository.
+# The trusted runner prepares the PR source for a read-only mount in the review container.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+  issue_comment:
+    types: [created]
+  # Retargets call this workflow after the previous approval has been revoked.
+  workflow_call:
+
+permissions: {}
+
+jobs:
+  prepare:
+    # Only these trusted entry points own review runs and their runner resources.
+    if: >-
+      (github.workflow_ref == format('{0}/.github/workflows/neon-review.yml@{1}', github.repository, github.ref) ||
+       github.workflow_ref == format('{0}/.github/workflows/neon-review-retarget.yml@{1}', github.repository, github.ref)) &&
+      vars.NEON_REVIEW_ENABLED == 'true' &&
+      ((github.event_name == 'pull_request_target' &&
+        github.event.pull_request.base.ref == 'main' &&
+        github.event.pull_request.draft == false &&
+        (github.event.sender.type != 'Bot' || github.event.action == 'edited')) ||
+       (github.event_name == 'issue_comment' && github.event.issue.pull_request &&
+        github.event.sender.type != 'Bot'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: neon-prepare-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      ready: ${{ steps.context.outputs.ready }}
+      number: ${{ steps.context.outputs.number }}
+      head: ${{ steps.context.outputs.head }}
+      base: ${{ steps.context.outputs.base }}
+      base_ref: ${{ steps.context.outputs.base_ref }}
+    steps:
+      - name: Checkout trusted context collector
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Authorize trigger and collect current discussion
+        id: context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AI_REVIEW_RERUN_TOKEN: ${{ github.event_name == 'issue_comment' && secrets.AI_REVIEW_RERUN_TOKEN || '' }}
+        run: python .github/scripts/prepare_ai_review.py "$RUNNER_TEMP/discussion.json"
+      - name: Upload review routing identity
+        if: steps.context.outputs.ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gemini-review-target-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/review-target.json
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload discussion snapshot
+        if: steps.context.outputs.ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: gemini-review-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/discussion.json
+          if-no-files-found: error
+          retention-days: 1
+
+  gemini:
+    name: neon-review
+    needs: prepare
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' }}
+    runs-on: [self-hosted, Linux, ARM64, cpu-codex]
+    timeout-minutes: &gemini_job_minutes 50
+    concurrency:
+      group: gemini-review-${{ needs.prepare.outputs.number }}
+      cancel-in-progress: true
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      completed: ${{ steps.model.outputs.completed }}
+    env:
+      GEMINI_REVIEW_IMAGE: localhost:5000/pypto-gemini-review@sha256:886e02ba2f1612d52f7c4ec76ff8b6d25e1b8c586be90ee3c006fcf52af0b99e
+    steps:
+      - name: Record Gemini job deadline before checkout and lock acquisition
+        env:
+          JOB_TIMEOUT_MINUTES: *gemini_job_minutes
+        run: echo "GEMINI_JOB_DEADLINE=$(( $(date +%s) + JOB_TIMEOUT_MINUTES * 60 ))" >> "$GITHUB_ENV"
+
+      - name: Checkout trusted Gemini driver and review policy
+        id: trusted
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Download discussion snapshot
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: gemini-review-context-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ai-review-context
+
+      - name: Prepare read-only Gemini review inputs
+        id: workspace
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head }}
+          GH_TOKEN: ${{ github.token }}
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_NO_LAZY_FETCH: "1"
+        run: |
+          set -euo pipefail
+          workdir=$(mktemp -d "$RUNNER_TEMP/gemini-review.XXXXXXXX")
+          printf 'path=%s\n' "$workdir" >>"$GITHUB_OUTPUT"
+          # Only these explicitly mounted files need to be readable by the container UID.
+          umask 022
+          mkdir "$workdir/input"
+          cd "$workdir/input"
+          git init --quiet --template= workspace
+          # Retry interrupted transfers only. Authentication, ref and integrity errors remain terminal.
+          for delay in 5 15 0; do
+            if LC_ALL=C git -C workspace -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              fetch --no-tags --no-recurse-submodules "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
+              "$BASE_SHA" "$HEAD_SHA" 2>"$workdir/fetch.log"; then
+              break
+            else
+              fetch_status=$?
+            fi
+            cat "$workdir/fetch.log" >&2
+            if (( delay == 0 )) || ! grep -Eq \
+              -e '^error: RPC failed; (curl (6|7|16|18|28|52|55|56|92) |HTTP (429|50[0234]) )' \
+              -e '^fatal: (early EOF|unable to access .*: The requested URL returned error: (429|50[0234]))$' \
+              "$workdir/fetch.log"; then
+              exit "$fetch_status"
+            fi
+            echo "Retrying the interrupted Gemini source fetch in $delay seconds" >&2
+            sleep "$delay"
+          done
+          git -C workspace config core.hooksPath /dev/null
+          git -C workspace config core.symlinks false
+          git -C workspace checkout --quiet --detach --no-recurse-submodules "$HEAD_SHA"
+          test "$(git -C workspace rev-parse HEAD)" = "$HEAD_SHA"
+          test "$(git -C workspace rev-parse --is-shallow-repository)" = false
+          git -C workspace rev-list --objects --missing=error "$BASE_SHA" "$HEAD_SHA" >/dev/null
+
+      - name: Review in an isolated Gemini session
+        id: model
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+          PR_NUMBER: ${{ needs.prepare.outputs.number }}
+          BASE_SHA: ${{ needs.prepare.outputs.base }}
+          HEAD_SHA: ${{ needs.prepare.outputs.head }}
+          REVIEW_DIR: ${{ steps.workspace.outputs.path }}
+          GIT_TERMINAL_PROMPT: "0"
+          GIT_CONFIG_NOSYSTEM: "1"
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_NO_LAZY_FETCH: "1"
+        run: python .github/scripts/run_gemini_review.py review --model gemini-4-neon-high --effort high "$REVIEW_DIR"
+
+      - name: Upload review result
+        id: upload_review
+        if: steps.model.outputs.completed == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: &gemini_result_upload
+          name: gemini-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.model.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 9
+          include-hidden-files: false
+          overwrite: true
+
+      - name: Wait before retrying review result upload
+        if: ${{ !cancelled() && steps.upload_review.outcome == 'failure' }}
+        run: sleep 10
+
+      - name: Retry review result upload
+        id: upload_review_retry
+        if: ${{ !cancelled() && steps.upload_review.outcome == 'failure' }}
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: *gemini_result_upload
+
+      - name: Wait before final review result upload attempt
+        if: ${{ !cancelled() && steps.upload_review_retry.outcome == 'failure' }}
+        run: sleep 30
+
+      - name: Final review result upload attempt
+        id: upload_review_final
+        if: ${{ !cancelled() && steps.upload_review_retry.outcome == 'failure' }}
+        timeout-minutes: 2
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: *gemini_result_upload
+
+      - name: Remove this attempt's Gemini review containers and private networks
+        if: ${{ always() && steps.trusted.outcome == 'success' && steps.model.outcome != 'skipped' }}
+        timeout-minutes: 2
+        run: python .github/scripts/cleanup_ai_review_resources.py --current-gemini
+
+      - name: Remove temporary Gemini review files
+        if: ${{ always() && steps.workspace.outputs.path != '' }}
+        env:
+          REVIEW_DIR: ${{ steps.workspace.outputs.path }}
+        run: rm -rf -- "$REVIEW_DIR"
+
+  publish:
+    needs: [prepare, gemini]
+    if: ${{ always() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: neon-publish-${{ needs.prepare.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_NUMBER: ${{ needs.prepare.outputs.number }}
+      REVIEW_HEAD_SHA: ${{ needs.prepare.outputs.head }}
+      REVIEW_BASE_SHA: ${{ needs.prepare.outputs.base }}
+      REVIEW_BASE_REF: ${{ needs.prepare.outputs.base_ref }}
+
+    steps:
+      # Execute publisher code from the trusted workflow commit, never the PR head.
+      - name: Checkout trusted publisher
+        id: trusted
+        if: ${{ always() }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
+      - name: Download Gemini feedback
+        id: gemini_result
+        if: ${{ !cancelled() && steps.trusted.outcome == 'success' && needs.gemini.result == 'success' && needs.gemini.outputs.completed == 'true' }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: gemini-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gemini-review-artifact
+
+      - name: Publish Gemini feedback and decide approval
+        id: decision
+        if: ${{ !cancelled() && steps.gemini_result.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUTO_APPROVE: ${{ vars.NEON_REVIEW_AUTO_APPROVE }}
+        run: python .github/scripts/publish_ai_review.py "$RUNNER_TEMP/gemini-review-artifact/response.txt"
+
+      - name: Withdraw prior approval when the decision could not complete
+        if: ${{ always() && steps.trusted.outcome == 'success' && (cancelled() || steps.decision.outcome != 'success') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python .github/scripts/publish_ai_review.py --withdraw-current

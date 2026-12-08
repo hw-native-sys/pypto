@@ -21,8 +21,10 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 from urllib.parse import quote
 
-MARKER = "<!-- pypto-codex-review -->"
 GEMINI_MARKER = "<!-- pypto-gemini-review -->"
+# Read the retired marker only to withdraw approvals issued before the cutover.
+PRIOR_APPROVAL_MARKERS = (GEMINI_MARKER, "<!-- pypto-codex-review -->")
+TRIGGER_SCOPES = ("mainline_dsl", "common_edge", "changed_public_api", "raw_ir_or_synthetic")
 MAX_BYTES = 60000
 DIFF_READ_ERRORS = (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError)
 _MISSING = object()
@@ -48,14 +50,17 @@ class ReviewFormatError(ValueError):
         super().__init__(f"field={field} reason={reason} expected={expected} actual={actual}")
 
 
-def is_review_workflow(path: object, *, include_legacy: bool = True) -> bool:
-    """Match the exact caller workflow path reported by Actions, optionally suffixed with @ref."""
+def is_review_workflow(path: object, *, include_previous_names: bool = False) -> bool:
+    """Recognize Neon entry points. Old names are valid only for reclaiming Gemini resources."""
     if not isinstance(path, str):
         return False
     workflow = path.partition("@")[0]
-    if workflow == ".github/workflows/codex-review.yml":
-        return include_legacy
-    return workflow in (".github/workflows/ai-review.yml", ".github/workflows/ai-review-retarget.yml")
+    if workflow in (".github/workflows/neon-review.yml", ".github/workflows/neon-review-retarget.yml"):
+        return True
+    return include_previous_names and workflow in (
+        ".github/workflows/ai-review.yml",
+        ".github/workflows/ai-review-retarget.yml",
+    )
 
 
 def github_api(endpoint: str, payload: dict | None = None, *, paginate: bool = False) -> Any:
@@ -87,7 +92,7 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict:
 
 
 def read_review(path: Path) -> str:
-    """Read a bounded UTF-8 artifact from either reviewer."""
+    """Read a bounded UTF-8 artifact from the reviewer."""
     if path.is_symlink() or not path.is_file() or not 0 < path.stat().st_size <= MAX_BYTES:
         raise ValueError("Review must be a non-empty regular file of at most 60000 bytes")
     return path.read_text(encoding="utf-8")
@@ -128,8 +133,18 @@ def parse_review(text: str) -> dict[str, Any]:
     findings = cast("list[object]", review["findings"])
     for index, item in enumerate(findings):
         path = f"$.findings[{index}]"
-        # Accept older artifacts on workflow reruns; new output includes location.
-        finding = _review_object(item, path, ("title", "body"), ("location", "existing_comment_id"))
+        finding = _review_object(
+            item,
+            path,
+            ("title", "body", "trigger_scope", "pre_existing"),
+            ("location", "existing_comment_id"),
+        )
+        if finding["trigger_scope"] not in TRIGGER_SCOPES:
+            raise ReviewFormatError(
+                f"{path}.trigger_scope", "invalid_scope", ", ".join(TRIGGER_SCOPES), finding["trigger_scope"]
+            )
+        if type(finding["pre_existing"]) is not bool:
+            raise ReviewFormatError(f"{path}.pre_existing", "wrong_type", "boolean", finding["pre_existing"])
         if "existing_comment_id" in finding and "location" not in finding:
             raise ReviewFormatError(f"{path}.location", "missing_field", "required with existing_comment_id")
         reference = finding.get("existing_comment_id")
@@ -149,34 +164,24 @@ def parse_review(text: str) -> dict[str, Any]:
     return review
 
 
-def extract_session(events: Path, output: Path) -> str:
-    """Validate a completed exec event stream and return its exact root session ID."""
-    session_id = None
-    final_text = None
-    completed = False
-    with events.open() as stream:
-        for line in stream:
-            event = json.loads(line)
-            if event.get("type") == "thread.started":
-                candidate = event.get("thread_id", "")
-                if session_id is not None or not re.fullmatch(
-                    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", candidate
-                ):
-                    raise ValueError("Invalid or ambiguous Codex session ID")
-                session_id = candidate
-            elif event.get("type") == "item.completed":
-                item = event["item"]
-                if item.get("type") == "agent_message":
-                    final_text = item.get("text")
-            elif event.get("type") == "turn.completed":
-                completed = True
-            elif event.get("type") in {"turn.failed", "error"}:
-                raise ValueError("Codex session did not complete successfully")
-    if not completed or session_id is None or not isinstance(final_text, str):
-        raise ValueError("Missing completed Codex review or session ID")
-    output.write_text(final_text)
-    parse_review(read_review(output))
-    return session_id
+def publication_review(review: dict) -> dict:
+    """Keep excluded findings out of approvals, inline comments and the free-text summary."""
+    findings = [
+        finding
+        for finding in review["findings"]
+        if not finding["pre_existing"]
+        and finding["trigger_scope"] != "raw_ir_or_synthetic"
+        and not finding["title"].lstrip().startswith("[P3]")
+    ]
+    if len(findings) == len(review["findings"]):
+        return review
+    if review["verdict"] == "incomplete":
+        verdict, summary = "incomplete", "Review coverage is incomplete."
+    elif findings:
+        verdict, summary = "findings", "Actionable findings are listed below."
+    else:
+        verdict, summary = "pass", "Review complete. No actionable P0-P2 findings."
+    return {"verdict": verdict, "summary": summary, "findings": findings}
 
 
 def finding_location(finding: dict) -> dict | None:
@@ -246,7 +251,7 @@ def summary_finding(finding: dict) -> str:
 
 
 def render_findings(
-    repo: str, endpoint: str, head: str, merge_base: str | None, findings: list, *, marker: str = MARKER
+    repo: str, endpoint: str, head: str, merge_base: str | None, findings: list
 ) -> tuple[str, list]:
     """Split findings into validated inline comments and a lossless summary fallback."""
     if not findings:
@@ -268,7 +273,7 @@ def render_findings(
         if item.get("id")
         and not item.get("in_reply_to_id")
         and (item.get("user") or {}).get("login") == "github-actions[bot]"
-        and (item.get("body") or "").startswith(marker)
+        and (item.get("body") or "").startswith(GEMINI_MARKER)
     }
     by_path = {item["filename"]: item for item in files}
     renames = {
@@ -282,7 +287,7 @@ def render_findings(
         for item in previous
         if (item.get("user") or {}).get("login") == "github-actions[bot]"
         and item.get("original_commit_id") == head
-        and (item.get("body") or "").startswith(marker)
+        and (item.get("body") or "").startswith(GEMINI_MARKER)
     }
     summary = ""
     comments = []
@@ -303,8 +308,7 @@ def render_findings(
             continue
         if location:
             path, line, side = location["path"], location["line"], location["side"]
-            label = "**Gemini Review**\n\n" if marker == GEMINI_MARKER else ""
-            body = f"{marker}\n{label}{text}"
+            body = f"{GEMINI_MARKER}\n**Neon Review**\n\n{text}"
             key = (path, line, side, body)
             if (side, line) in anchors.get(path, set()):
                 if key in seen:
@@ -365,30 +369,36 @@ def matches_revision(pr: dict, head: str, base_ref: str) -> bool:
     )
 
 
-def approval_blocker(
-    endpoint: str, pr: dict, review: dict, gemini_verdict: str | None, enabled: bool
-) -> str | None:
+def approval_blocker(endpoint: str, pr: dict, review: dict, enabled: bool) -> str | None:
     """Return why human review is needed, or None if all approval gates pass."""
     if not enabled:
         return "Automatic approval is disabled"
     if pr["user"]["login"] == "github-actions[bot]":
         return "GitHub Actions cannot approve its own pull request"
+    if review["verdict"] == "findings":
+        return "Gemini reported findings"
     if review["verdict"] != "pass":
-        return "Codex reported findings or an incomplete review"
-    if gemini_verdict != "pass":
-        return {
-            "findings": "Gemini reported findings",
-            "incomplete": "Gemini review was incomplete",
-        }.get(gemini_verdict, "A verified Gemini review is unavailable")
-    files = github_api(f"{endpoint}/files?per_page=100", paginate=True)
-    if len(files) != pr["changed_files"] or not files:
+        return "Gemini review was incomplete"
+    try:
+        files = github_api(f"{endpoint}/files?per_page=100", paginate=True)
+    except DIFF_READ_ERRORS:
+        # Keep the review visible when GitHub cannot supply the files needed for approval.
+        files = []
+    if not isinstance(files, list) or len(files) != pr["changed_files"] or not files:
         return "Cannot verify the complete changed-file list"
-    if any(
-        sensitive_path(item[key])
-        for item in files
-        for key in ("filename", "previous_filename")
-        if key in item
-    ):
+    paths = set()
+    for item in files:
+        if not isinstance(item, dict):
+            return "Cannot verify the complete changed-file list"
+        names = [item.get("filename")]
+        if item.get("status") == "renamed" or "previous_filename" in item:
+            names.append(item.get("previous_filename"))
+        if not all(isinstance(name, str) and name for name in names):
+            return "Cannot verify the complete changed-file list"
+        paths.update(names)
+    if "runtime" in paths:
+        return "Submodule changes require human review"
+    if any(sensitive_path(path) for path in paths):
         return "Automation or agent-policy changes require human review"
     return None
 
@@ -410,7 +420,7 @@ def revoke_approvals(repo: str, number: str) -> None:
         if (
             previous["user"]["login"] == "github-actions[bot]"
             and previous["state"] == "APPROVED"
-            and (previous["body"] or "").startswith(MARKER)
+            and (previous["body"] or "").startswith(PRIOR_APPROVAL_MARKERS)
         ):
             command = [
                 "gh",
@@ -438,9 +448,8 @@ def publish(
     base: str,
     base_ref: str,
     enabled: bool,
-    gemini_verdict: str | None = None,
 ) -> str:
-    """Replace our approval only when both models passed on the current diff."""
+    """Replace our approval with the validated Gemini review of the current diff."""
     endpoint = pull_request_endpoint(repo, number)
     if any(not re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (head, base)):
         raise ValueError("Expected full commit SHA values")
@@ -452,13 +461,17 @@ def publish(
     revoke_approvals(repo, number)
     if path is None:
         return "Withdrew any previous AI approval for the current revision"
-    review = parse_review(read_review(path))
+    review = publication_review(parse_review(read_review(path)))
     reviewed_merge_base = optional_merge_base_sha(repo, base, head)
     current_merge_base = optional_merge_base_sha(repo, pr["base"]["sha"], head)
-    diff_verified = reviewed_merge_base is not None and current_merge_base == reviewed_merge_base
-    reason = approval_blocker(endpoint, pr, review, gemini_verdict, enabled)
-    if not diff_verified:
-        reason = "Cannot verify that the reviewed PR diff is current"
+    if reviewed_merge_base and current_merge_base and current_merge_base != reviewed_merge_base:
+        return "Skipped obsolete PR diff"
+    diff_verified = reviewed_merge_base is not None and current_merge_base is not None
+    reason = (
+        approval_blocker(endpoint, pr, review, enabled)
+        if diff_verified
+        else "Cannot verify that the reviewed PR diff is current"
+    )
     approve = reason is None
 
     findings_body, comments = render_findings(
@@ -469,16 +482,21 @@ def publish(
     latest = github_api(endpoint)
     if not matches_revision(latest, head, base_ref):
         return "Skipped PR updated during publication"
-    if diff_verified and optional_merge_base_sha(repo, latest["base"]["sha"], head) != reviewed_merge_base:
-        diff_verified = False
-        reason = "Cannot verify that the reviewed PR diff is current"
-        approve = False
-        findings_body, comments = render_findings(repo, endpoint, head, None, review["findings"])
-    heading = "AI Review" if approve else "Codex Review"
-    body = f"{MARKER}\n## {heading}\n\nReviewed `{head}` against base `{base}`.\n\n"
-    body += "> Automated assessment of untrusted PR content; not a guarantee of correctness.\n\n"
-    body += review["summary"] + findings_body
-    body += "\n\nCodex and Gemini both passed." if approve else f"\n\nNo automatic approval: {reason}."
+    if diff_verified:
+        latest_merge_base = optional_merge_base_sha(repo, latest["base"]["sha"], head)
+        if latest_merge_base and latest_merge_base != reviewed_merge_base:
+            return "Skipped PR diff updated during publication"
+        if latest_merge_base is None:
+            reason = "Cannot verify that the reviewed PR diff is current"
+            approve = False
+            findings_body, comments = render_findings(repo, endpoint, head, None, review["findings"])
+    body = (
+        f"{GEMINI_MARKER}\n## Neon Review\n\nReviewed `{head}` against base `{base}`. "
+        f"Review verdict: `{review['verdict']}`.\n\n"
+        f"<pre>{html.escape(review['summary'], quote=False)}</pre>{findings_body}"
+    )
+    if reason:
+        body += f"\n\nNo automatic approval: {reason}."
     if len(body.encode()) + sum(len(item["body"].encode()) for item in comments) > MAX_BYTES:
         raise ValueError("Rendered review exceeds 60000 bytes")
     posted = github_api(
@@ -518,88 +536,19 @@ def publish(
     return "Approved reviewed commit" if approve else f"Commented: {reason}"
 
 
-def publish_gemini(path: Path, repo: str, number: str, head: str, base: str, base_ref: str) -> str | None:
-    """Post escaped feedback and return the validated verdict for this commit."""
-    endpoint = pull_request_endpoint(repo, number)
-    feedback = read_review(path).strip()
-    if not feedback:
-        raise ValueError("Gemini returned an empty response")
-    try:
-        review: dict[str, Any] = parse_review(feedback)
-    except (ValueError, RecursionError):
-        # Older launchers returned prose. Preserve their feedback without granting a vote.
-        review = {"verdict": "incomplete", "summary": feedback, "findings": []}
-    pr = github_api(endpoint)
-    if not matches_revision(pr, head, base_ref):
-        return None
-    merge_base = optional_merge_base_sha(repo, base, head)
-    current_base = pr["base"]["sha"]
-    if current_base != base:
-        current = optional_merge_base_sha(repo, current_base, head)
-        if current and merge_base and current != merge_base:
-            return None
-        if current is None:
-            merge_base = None
-    findings, comments = render_findings(
-        repo, endpoint, head, merge_base, review["findings"], marker=GEMINI_MARKER
-    )
-    latest = github_api(endpoint)
-    if not matches_revision(latest, head, base_ref):
-        return None
-    if latest["base"]["sha"] != current_base:
-        current = optional_merge_base_sha(repo, latest["base"]["sha"], head)
-        if current and merge_base and current != merge_base:
-            return None
-        if current is None:
-            merge_base = None
-            findings, comments = render_findings(
-                repo, endpoint, head, None, review["findings"], marker=GEMINI_MARKER
-            )
-    verdict = review["verdict"] if merge_base else "incomplete"
-    body = (
-        f"{GEMINI_MARKER}\n## Gemini Review\n\nReviewed `{head}` against base `{base}`. "
-        f"Verdict: `{verdict}`.\n\n"
-        f"<pre>{html.escape(review['summary'], quote=False)}</pre>{findings}"
-    )
-    if len(body.encode()) + sum(len(comment["body"].encode()) for comment in comments) > MAX_BYTES:
-        raise ValueError("Rendered Gemini review exceeds 60000 bytes")
-    github_api(
-        f"{endpoint}/reviews",
-        {
-            "commit_id": head,
-            "event": "COMMENT",
-            "body": body,
-            **({"comments": comments} if comments else {}),
-        },
-    )
-    return verdict
-
-
 if __name__ == "__main__":
-    if sys.argv[1] == "--extract-session":
-        print(extract_session(Path(sys.argv[2]), Path(sys.argv[3])))
-    elif sys.argv[1] == "--revoke":
+    if sys.argv[1] == "--revoke":
         revoke_approvals(os.environ["GH_REPO"], os.environ["PR_NUMBER"])
     else:
-        target = (
-            os.environ["GH_REPO"],
-            os.environ["PR_NUMBER"],
-            os.environ["REVIEW_HEAD_SHA"],
-            os.environ["REVIEW_BASE_SHA"],
-            os.environ["REVIEW_BASE_REF"],
-        )
-        if sys.argv[1] == "--gemini":
-            verdict = publish_gemini(Path(sys.argv[2]), *target)
-            if verdict is not None:
-                with Path(os.environ["GITHUB_OUTPUT"]).open("a") as stream:
-                    stream.write(f"verdict={verdict}\n")
-        else:
-            path = None if sys.argv[1] == "--withdraw-current" else Path(sys.argv[1])
-            print(
-                publish(
-                    path,
-                    *target,
-                    enabled=os.environ.get("AUTO_APPROVE") == "true",
-                    gemini_verdict=os.environ.get("GEMINI_VERDICT"),
-                )
+        path = None if sys.argv[1] == "--withdraw-current" else Path(sys.argv[1])
+        print(
+            publish(
+                path,
+                os.environ["GH_REPO"],
+                os.environ["PR_NUMBER"],
+                os.environ["REVIEW_HEAD_SHA"],
+                os.environ["REVIEW_BASE_SHA"],
+                os.environ["REVIEW_BASE_REF"],
+                enabled=os.environ.get("AUTO_APPROVE") == "true",
             )
+        )

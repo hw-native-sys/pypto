@@ -25,6 +25,20 @@
           "body": {
             "type": "string"
           },
+          "trigger_scope": {
+            "type": "string",
+            "description": "The path that triggers the failure. Use changed_public_api only for a supported low-level contract changed by this PR.",
+            "enum": [
+              "mainline_dsl",
+              "common_edge",
+              "changed_public_api",
+              "raw_ir_or_synthetic"
+            ]
+          },
+          "pre_existing": {
+            "type": "boolean",
+            "description": "True if the same failure already reproduced with the same input at the PR merge base."
+          },
           "location": {
             "anyOf": [
               {
@@ -72,6 +86,8 @@
         "required": [
           "title",
           "body",
+          "trigger_scope",
+          "pre_existing",
           "location",
           "existing_comment_id"
         ]

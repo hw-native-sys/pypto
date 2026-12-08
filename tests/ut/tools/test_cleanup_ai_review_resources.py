@@ -10,7 +10,6 @@
 
 import importlib.util
 import json
-import os
 import subprocess
 import time
 from pathlib import Path
@@ -20,7 +19,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-LABEL = "org.pypto.codex-review."
+LABEL = "org.pypto.gemini-review."
 
 
 @pytest.fixture
@@ -58,7 +57,7 @@ def host(cleaner, monkeypatch):
                 return "\n".join(state[kind])
             key, expected = args[args.index("--filter") + 1].removeprefix("label=").split("=")
             prefix = key.removesuffix("repository")
-            assert args[-1] == cleaner.RESOURCE_FORMAT.replace(LABEL, prefix)
+            assert prefix == LABEL and args[-1] == cleaner.RESOURCE_FORMAT
             return "\n".join(
                 json.dumps([identity, labels.get(prefix + "run", ""), labels.get(prefix + "attempt", "")])
                 for identity, labels in state[kind].items()
@@ -83,14 +82,14 @@ def add_attempt(host, run="100", attempt="1", *, status="completed", repository=
         "id": int(run),
         "run_attempt": int(attempt),
         "repository": {"id": int(repository), "full_name": "owner/repo"},
-        "path": ".github/workflows/ai-review.yml",
+        "path": ".github/workflows/neon-review.yml",
         "status": status,
         "conclusion": "cancelled",
     }
 
 
 def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, monkeypatch):
-    add_attempt(host)
+    add_attempt(host, repository="43")
     labels = {
         "org.pypto.gemini-review.repository": "42",
         "org.pypto.gemini-review.run": "100",
@@ -121,7 +120,7 @@ def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, mon
 
     monkeypatch.setattr(cleaner, "command", racing_docker)
     monkeypatch.setattr(time, "sleep", lambda _: None)
-    cleaner.reconcile("owner/repo", "42", provider="gemini", current_attempt=("100", "1"))
+    cleaner.reconcile("owner/repo", "42", current_attempt=("100", "1"))
     assert attempts == {"sidecar": 2, "private": 2}
     assert host["removed"] == [("container", "gemini"), ("network", "private")]
     assert set(host["container"]) == {"container-100-1"}
@@ -132,9 +131,9 @@ def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, mon
 @pytest.mark.parametrize(
     "conclusion,workflow",
     [
-        ("cancelled", "codex-review.yml"),
+        ("cancelled", "neon-review.yml"),
         ("failure", "ai-review.yml"),
-        ("success", "ai-review-retarget.yml"),
+        ("success", "neon-review-retarget.yml"),
         ("timed_out", "ai-review-retarget.yml@refs/heads/main"),
     ],
 )
@@ -181,7 +180,8 @@ def test_unverifiable_owner_aborts_before_any_removal(cleaner, host, error):
         {"run_attempt": 2},
         {"repository": {"id": 43, "full_name": "owner/repo"}},
         {"repository": {"id": 42, "full_name": "other/repo"}},
-        {"path": ".github/workflows/codex-review-cleanup.yml"},
+        {"path": ".github/workflows/codex-review.yml"},
+        {"path": ".github/workflows/neon-review-cleanup.yml"},
         {"path": None},
     ],
 )
@@ -195,7 +195,12 @@ def test_wrong_github_identity_never_authorizes_removal(cleaner, host, change):
 
 def test_foreign_legacy_and_shared_resources_are_untouched(cleaner, host):
     add_attempt(host, repository="43")
-    host["network"].update({"egress": {}, "codex-review-100-1-12345": {LABEL + "run": "100"}})
+    retired = {
+        "org.pypto.codex-review.repository": "42",
+        "org.pypto.codex-review.run": "100",
+        "org.pypto.codex-review.attempt": "1",
+    }
+    host["network"].update({"egress": {}, "codex-network": retired})
     host["container"].update({"relay": {}, "codex-proxy-100-1-12345": {}})
     cleaner.reconcile("owner/repo", "42")
     assert not host["removed"]
@@ -239,74 +244,19 @@ def test_failed_removal_rechecks_existence(cleaner, monkeypatch, kind, still_exi
         cleaner.remove(kind, "abc123")
 
 
-@pytest.fixture
-def workflow():
-    return yaml.safe_load((ROOT / ".github/workflows/ai-review.yml").read_text())
-
-
-@pytest.mark.parametrize("docker_fails", [False, True])
-def test_independent_cleanup_runs_without_review_shell(tmp_path, workflow, docker_fails):
-    """Execute the real always-step against leftovers when the review shell's trap never ran."""
-    steps = {step["name"]: step for step in workflow["jobs"]["review"]["steps"]}
-    step = steps["Remove review containers and network"]
-    assert step["if"] == "${{ always() }}"
-    assert step["timeout-minutes"] == 2
-    snapshots = [tmp_path / "auth", tmp_path / "patterns"]
-    for snapshot in snapshots:
-        snapshot.write_text("test credential snapshot")
-    calls = tmp_path / "docker-calls"
-    # Check the scope filters in the shell actually executed, not just YAML text.
-    fake_docker = r"""
-    docker() {
-      printf '%s\n' "$*" >>"$CALLS"
-      if [ "$1 $2" = "container ls" ] || [ "$1 $2" = "network ls" ]; then
-        [[ "$*" == *"label=org.pypto.codex-review.repository=42"* ]] || return 9
-        [[ "$*" == *"label=org.pypto.codex-review.run=100"* ]] || return 9
-        [[ "$*" == *"label=org.pypto.codex-review.attempt=2"* ]] || return 9
-        [ "$DOCKER_FAILS" = 0 ] || return 1
-        if [ "$1" = container ]; then printf 'agent-id\nproxy-id\n'; else echo network-id; fi
-      fi
-    }
-    """
-    result = subprocess.run(
-        ["bash", "-c", fake_docker + step["run"]],
-        env=os.environ
-        | {
-            "CALLS": str(calls),
-            "DOCKER_FAILS": str(int(docker_fails)),
-            "REPOSITORY_ID": "42",
-            "GITHUB_RUN_ID": "100",
-            "GITHUB_RUN_ATTEMPT": "2",
-            "CODEX_AUTH_SNAPSHOT": str(snapshots[0]),
-            "CODEX_SECRET_PATTERNS": str(snapshots[1]),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert (result.returncode != 0) == docker_fails, result.stderr
-    assert all(not snapshot.exists() for snapshot in snapshots)
-    commands = calls.read_text().splitlines()
-    if docker_fails:
-        assert not any(" rm " in command for command in commands)
-    else:
-        assert "container rm --force agent-id proxy-id" in commands
-        assert commands[-1] == "network rm network-id"
-    assert not any("volume" in command or "prune" in command for command in commands)
-
-
-def test_workflow_records_identities_and_loads_trusted_cleaner(workflow):
-    job = workflow["jobs"]["review"]
-    steps = {step["name"]: step for step in job["steps"]}
-    names = list(steps)
-    assert names.index("Prepare review resource identities") < names.index("Review in an isolated container")
-    assert names.index("Remove review containers and network") < names.index("Remove review checkout")
+def test_workflow_uses_trusted_cleaner_after_gemini_runs():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/neon-review.yml").read_text())
+    job = workflow["jobs"]["gemini"]
+    trusted = next(step for step in job["steps"] if step.get("id") == "trusted")
+    assert trusted["with"]["ref"] == "${{ github.workflow_sha }}"
     assert job["permissions"]["actions"] == "read"
-    review = steps["Review in an isolated container"]["run"]
-    assert 'git show "$TRUSTED_WORKFLOW_SHA:.github/scripts/cleanup_ai_review_resources.py"' in review
-    assert review.index('python "$resource_cleaner"') < review.index("docker network create")
-    # Every ephemeral container creation carries ownership, including session helpers.
-    assert review.count('"${resource_labels[@]}"') == 6
+    cleanup, remove_files = job["steps"][-2:]
+    assert cleanup["run"] == "python .github/scripts/cleanup_ai_review_resources.py --current-gemini"
+    assert cleanup["if"] == (
+        "${{ always() && steps.trusted.outcome == 'success' && steps.model.outcome != 'skipped' }}"
+    )
+    assert cleanup["timeout-minutes"] == 2
+    assert "REVIEW_DIR" in remove_files["env"]
 
 
 if __name__ == "__main__":
