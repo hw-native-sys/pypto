@@ -124,3 +124,67 @@ def test_tensor_updates_reuse_one_reservation(tmp_path):
     assert len(writes) == 2 and writes[0] == writes[1]
     assert "pto.tstore" not in vec
     assert "pto.tmatmul" in cube
+
+
+@pl.jit
+def _loop_updates(
+    base: pl.Tensor[[48, 32], pl.FP32],
+    patch: pl.Tensor[[16, 32], pl.BF16],
+    weight: pl.Tensor[[32, 32], pl.FP32],
+    out: pl.Out[pl.Tensor[[48, 32], pl.FP32]],
+    steps: pl.Scalar[pl.INDEX],
+):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="loop_updates"):
+        mat = pl.slice(base, [48, 32], [0, 0])
+        for _, (carry, row) in pl.range(steps, init_values=(mat, pl.const(16, pl.INDEX))):
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                carry = pl.assemble(carry, pl.cast(patch, pl.FP32), [row, 0])
+            updated, _next_row = pl.yield_(carry, row + 16)
+        out[:, :] = pl.matmul(updated, weight, out_dtype=pl.FP32)
+    return out
+
+
+def test_loop_carried_mat_keeps_its_reservation(tmp_path):
+    _compile(tmp_path, passes.MemoryPlanner.PYPTO, _loop_updates)
+    text = next(tmp_path.rglob("loop_updates.pto")).read_text()
+    cube, vec = text.split("func.func @loop_updates_aiv", 1)
+    cube_init, cube_loop = cube.split("scf.for", 1)
+    vec_init, vec_loop = vec.split("scf.for", 1)
+    cube_body, cube_final = cube_loop.split("\n  }", 1)
+    vec_body, _ = vec_loop.split("\n  }", 1)
+    assert cube_init.count("pto.reserve_buffer ") == vec_init.count("pto.import_reserved_buffer ") == 1
+    assert cube_body.count("pto.set_intra_block") == cube_body.count("pto.wait_intra_block") == 2
+    assert "pto.tmatmul" in cube_final
+    assert (
+        vec_body.index("pto.wait_intra_block")
+        < vec_body.index("pto.tinsert")
+        < vec_body.index("pto.set_intra_block")
+    )
+    assert re.search(r"iter_args\([^)]*\) -> \(index\)", vec_body)
+    assert "scf.yield" in vec_body
+    assert "pto.tpush_to_aic" not in vec
+
+
+def test_shared_update_cannot_overwrite_another_loops_seed(tmp_path):
+    @pl.jit
+    def update(
+        base: pl.Tensor[[32, 32], pl.FP32],
+        patch: pl.Tensor[[16, 32], pl.BF16],
+        weight: pl.Tensor[[32, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        steps: pl.Scalar[pl.INDEX],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="two_consumers"):
+            mat = pl.load(base, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                src = pl.cast(pl.load(patch, [0, 0], [16, 32]), pl.FP32)
+                updated = pl.assemble(mat, src, [16, 0])
+            for i, _original in pl.while_(init_values=(0, mat)):
+                pl.cond(i < steps)
+                replacement = pl.load(weight, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                _next, rhs = pl.yield_(i + 1, replacement)
+            out = pl.store(pl.matmul(updated, rhs), [0, 0], out)
+        return out
+
+    with pytest.raises(ValueError, match="exclusive use of the overwritten SSA value"):
+        _compile(tmp_path, passes.MemoryPlanner.PYPTO, update)

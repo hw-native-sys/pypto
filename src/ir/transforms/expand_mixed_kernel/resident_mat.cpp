@@ -77,8 +77,47 @@ class FindUpdates : public IRVisitor {
   std::unordered_map<const Var*, size_t> cube_reads;
   std::unordered_map<const Var*, size_t> uses;
   std::unordered_map<const Var*, VarPtr> predecessors;
+  std::unordered_map<const Var*, const Var*> loop_results;
 
  protected:
+  void VisitStmt_(const ForStmtPtr& op) override {
+    // Count actual value uses. IterArg visits ordinarily revisit their seed,
+    // and the default visitor also visits result definitions as if they were uses.
+    VisitExpr(op->start_);
+    VisitExpr(op->stop_);
+    VisitExpr(op->step_);
+    for (const auto& carry : op->iter_args_) {
+      VisitExpr(carry->initValue_);
+      auto seed = AsVarLike(carry->initValue_);
+      auto root = roots.find(seed.get());
+      if (!region_ && op->kind_ == ForKind::Sequential && root != roots.end()) {
+        roots.emplace(carry.get(), root->second);
+        predecessors.emplace(carry.get(), seed);
+      }
+    }
+    VisitControlFlowBody(op->body_);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      auto yielded = AsVarLike(op->body_->yield_values_[i]);
+      auto root = roots.find(op->iter_args_[i].get());
+      if (root == roots.end() || !updated_.count(yielded.get()) || roots.at(yielded.get()) != root->second) {
+        continue;
+      }
+      const auto* result = op->return_vars_[i].get();
+      roots.emplace(result, root->second);
+      predecessors.emplace(result, yielded);
+      updated_.insert(result);
+      loop_results.emplace(yielded.get(), result);
+    }
+  }
+
+  void VisitStmt_(const WhileStmtPtr& op) override {
+    for (const auto& carry : op->iter_args_) VisitExpr(carry->initValue_);
+    VisitExpr(op->condition_);
+    VisitControlFlowBody(op->body_);
+  }
+
+  void VisitExpr_(const IterArgPtr& op) override { VisitVarLike_(op); }
+
   void VisitStmt_(const SplitAivScopeStmtPtr& op) override {
     const auto* previous = region_;
     region_ = op.get();
@@ -111,6 +150,7 @@ class FindUpdates : public IRVisitor {
             source->GetMemorySpace() == MemorySpace::Vec) {
           roots.emplace(op->var_.get(), root->second);
           predecessors.emplace(op->var_.get(), target);
+          updated_.insert(op->var_.get());
         }
       }
     }
@@ -121,13 +161,14 @@ class FindUpdates : public IRVisitor {
     if (!region_ && core_affinity::ClassifyCallAffinity(call) == core_affinity::CoreAffinity::CUBE) {
       for (const auto& arg : call->args_) {
         auto var = AsVarLike(arg);
-        if (var && predecessors.count(var.get())) ++cube_reads[var.get()];
+        if (var && updated_.count(var.get())) ++cube_reads[var.get()];
       }
     }
     IRVisitor::VisitExpr_(call);
   }
 
  private:
+  std::unordered_set<const Var*> updated_;
   std::unordered_set<const AssignStmt*> direct_updates_;
   const SplitAivScopeStmt* region_ = nullptr;
 };
@@ -138,6 +179,20 @@ class PlaceUpdates : public IRMutator {
       : bindings_(std::move(bindings)), kernel_(std::move(kernel)) {}
 
  protected:
+  ExprPtr VisitVarDefinition(const VarPtr& var) override {
+    auto binding = bindings_.find(var.get());
+    if (binding == bindings_.end()) return IRMutator::VisitVarDefinition(var);
+    auto placed_root = var_remap_.find(binding->second);
+    if (placed_root == var_remap_.end()) return IRMutator::VisitVarDefinition(var);
+    auto type = placed_root->second->GetType();
+    if (auto carry = As<IterArg>(var)) {
+      return std::make_shared<IterArg>(carry->name_hint_, type, VisitExpr(carry->initValue_), carry->span_);
+    }
+    auto result = std::make_shared<Var>(var->name_hint_, type, var->span_);
+    var_remap_[var.get()] = result;
+    return result;
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto it = bindings_.find(op->var_.get());
     if (it == bindings_.end()) return IRMutator::VisitStmt_(op);
@@ -174,15 +229,41 @@ VarPtr Bind(std::vector<StmtPtr>& stmts, const std::string& name, const CallPtr&
   return var;
 }
 
-// An A5 AIV uses a local event in [0,15]. The cube addresses its second
-// subblock's bank at +16. SYNCALL owns 12/13 and FFTS reserves 14/15.
-class EventUsage : public IRVisitor {
+class SharedMatUsage : public IRVisitor {
  public:
   bool has_updates = false;
   bool unknown_events = false;
+  // A5 uses the second AIV's event bank at +16. SYNCALL owns local IDs
+  // 12/13 and FFTS reserves 14/15, leaving 0 through 11 for this handoff.
   std::array<bool, 12> used{};
+  std::unordered_set<const IterArg*> resident_carries;
 
  protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    auto call = As<Call>(op->value_);
+    if (call && call->HasAttr(kReservation)) {
+      reservations_[op->var_.get()] = call->GetAttr<std::string>(kReservation);
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override {
+    for (const auto& carry : op->iter_args_) {
+      auto seed = reservations_.find(AsVarLike(carry->initValue_).get());
+      if (seed != reservations_.end()) reservations_.emplace(carry.get(), seed->second);
+    }
+    IRVisitor::VisitStmt_(op);
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto* carry = op->iter_args_[i].get();
+      auto seed = reservations_.find(carry);
+      auto yielded = reservations_.find(AsVarLike(op->body_->yield_values_[i]).get());
+      if (seed != reservations_.end() && yielded != reservations_.end() && seed->second == yielded->second) {
+        resident_carries.insert(carry);
+        reservations_.emplace(op->return_vars_[i].get(), seed->second);
+      }
+    }
+  }
+
   void VisitExpr_(const CallPtr& op) override {
     has_updates |= IsOp(op, "tile.assemble") && op->HasAttr(kReservation);
     if (IsOp(op, "system.set_intra_block") || IsOp(op, "system.wait_intra_block") ||
@@ -205,14 +286,43 @@ class EventUsage : public IRVisitor {
     }
     IRVisitor::VisitExpr_(op);
   }
+
+ private:
+  std::unordered_map<const Var*, std::string> reservations_;
 };
 
 class LowerUpdates : public IRMutator {
  public:
-  LowerUpdates(std::string kernel, int ready, int done)
-      : kernel_(std::move(kernel)), ready_(ready), done_(done) {}
+  LowerUpdates(std::string kernel, int ready, int done, const std::unordered_set<const IterArg*>& carries)
+      : kernel_(std::move(kernel)), ready_(ready), done_(done), carries_(carries) {}
 
  protected:
+  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
+    if (carries_.empty()) return IRMutator::VisitStmt_(op);
+    std::vector<IterArgPtr> iter_args;
+    std::vector<VarPtr> results;
+    std::vector<ExprPtr> yields;
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      if (!carries_.count(op->iter_args_[i].get())) {
+        iter_args.push_back(op->iter_args_[i]);
+        results.push_back(op->return_vars_[i]);
+        yields.push_back(op->body_->yield_values_[i]);
+      } else {
+        // The payload lives in the outer reservation. Drop only this SSA
+        // carry; both peers execute the loop and each iteration's handshake.
+        auto seed = VisitExpr(op->iter_args_[i]->initValue_);
+        var_remap_[op->iter_args_[i].get()] = seed;
+        var_remap_[op->return_vars_[i].get()] = seed;
+      }
+    }
+    if (iter_args.size() == op->iter_args_.size()) return IRMutator::VisitStmt_(op);
+    auto loop = MutableCopy(op);
+    loop->iter_args_ = std::move(iter_args);
+    loop->return_vars_ = std::move(results);
+    loop->body_ = op->body_->WithYieldValues(std::move(yields));
+    return IRMutator::VisitStmt_(ForStmtPtr(loop));
+  }
+
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     auto original = As<Call>(op->value_);
     if (!original || !original->HasAttr(kReservation)) return IRMutator::VisitStmt_(op);
@@ -307,6 +417,7 @@ class LowerUpdates : public IRMutator {
   std::string kernel_;
   int ready_;
   int done_;
+  const std::unordered_set<const IterArg*>& carries_;
   std::unordered_map<std::string, VarPtr> peers_;
 };
 
@@ -325,16 +436,27 @@ FunctionPtr Place(const FunctionPtr& func) {
   if (!CanPlace(func)) return func;
   FindUpdates scan;
   scan.VisitStmt(func->body_);
+  // A cube read of the body's yielded value finishes before the next
+  // iteration releases its AIV writers. The loop result must itself have
+  // only cube uses (or be dead) so the handle cannot escape elsewhere.
+  std::unordered_set<const Var*> cube_read_yields;
+  for (const auto& [yielded, result] : scan.loop_results) {
+    auto reads = scan.cube_reads.find(result);
+    const size_t cube_uses = reads == scan.cube_reads.end() ? 0 : reads->second;
+    if (scan.cube_reads.count(yielded) && scan.uses[result] == cube_uses) cube_read_yields.insert(yielded);
+  }
   Bindings bindings;
   for (const auto& [consumer_input, reads] : scan.cube_reads) {
-    CHECK_SPAN(scan.uses.at(consumer_input) == reads, consumer_input->span_)
+    CHECK_SPAN(scan.uses.at(consumer_input) == reads + cube_read_yields.count(consumer_input),
+               consumer_input->span_)
         << "The result of a shared Mat update must be consumed on the cube outside the split region";
     const auto* result = consumer_input;
     const auto* root = scan.roots.at(result);
     while (result != root && !bindings.count(result)) {
       bindings.emplace(result, root);
       result = scan.predecessors.at(result).get();
-      CHECK_SPAN(scan.uses[result] == 1, result->span_)
+      const size_t cube_uses = cube_read_yields.count(result) ? scan.cube_reads.at(result) : 0;
+      CHECK_SPAN(scan.uses[result] == 1 + cube_uses, result->span_)
           << "A shared Mat update needs exclusive use of the overwritten SSA value";
     }
     bindings.emplace(root, root);
@@ -347,7 +469,7 @@ FunctionPtr Place(const FunctionPtr& func) {
 
 FunctionPtr Lower(const FunctionPtr& func) {
   if (!func->HasAttr(kAttrSplitAiv)) return func;
-  EventUsage usage;
+  SharedMatUsage usage;
   usage.VisitStmt(func->body_);
   if (!usage.has_updates) return func;
   CHECK_SPAN(!usage.unknown_events, func->span_)
@@ -359,7 +481,8 @@ FunctionPtr Lower(const FunctionPtr& func) {
   CHECK_SPAN(available_events.size() >= 2, func->span_)
       << "A resident Mat update requires two free intra-block events";
   auto result = MutableCopy(func);
-  result->body_ = LowerUpdates(func->name_, available_events[0], available_events[1]).VisitStmt(func->body_);
+  result->body_ = LowerUpdates(func->name_, available_events[0], available_events[1], usage.resident_carries)
+                      .VisitStmt(func->body_);
   return result;
 }
 

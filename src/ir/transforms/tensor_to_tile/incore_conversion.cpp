@@ -638,6 +638,19 @@ class ConsumerSpaceCollector : public IRVisitor {
     in_resident_region_ = previous;
   }
 
+  void VisitStmt_(const ForStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    if (resident_updates_.empty() || op->kind_ != ForKind::Sequential || in_resident_region_) return;
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto value = AsVarLike(op->body_->yield_values_[i]);
+      if (!value || !resident_updates_.count(value.get())) continue;
+      // The cube's demand on the loop result must reach the update, its
+      // iteration argument, and the initial slice (including a zero-trip loop).
+      propagation_edges_.emplace_back(op->return_vars_[i].get(), value.get());
+      resident_updates_.insert(op->return_vars_[i].get());
+    }
+  }
+
   /// A loop carry's demand is equally a demand on the value that seeds it: the
   /// two share one buffer for the whole loop, so an accumulator allocated
   /// before the loop must be built the way the body's `tile.matmul_acc` reads
@@ -695,10 +708,11 @@ class ConsumerSpaceCollector : public IRVisitor {
         const bool resident_update = in_resident_region_ && output_type &&
                                      output_type->dtype_ == DataType::FP32 &&
                                      output_type->shape_.size() == 2 && IsOp(call, "tensor.assemble");
+        if (resident_update) resident_updates_.insert(op->var_.get());
         if (resident_update || (op_reg.IsRegistered(call->op_->name_) &&
                                 op_reg.GetEntry(call->op_->name_).OutputMemoryInheritsInput())) {
           for (const auto& arg : call->args_) {
-            if (auto arg_var = As<Var>(arg); arg_var && is_shaped(arg_var->GetType())) {
+            if (auto arg_var = AsVarLike(arg); arg_var && is_shaped(arg_var->GetType())) {
               propagation_edges_.emplace_back(op->var_.get(), arg_var.get());
               break;
             }
@@ -748,6 +762,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   const OpConversionRegistry& registry_;
   bool allow_resident_mat_;
   bool in_resident_region_ = false;
+  std::unordered_set<const Var*> resident_updates_;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
   std::unordered_set<const Var*> row_coefficients_;
   std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;

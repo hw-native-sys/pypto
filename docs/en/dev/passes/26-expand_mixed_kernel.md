@@ -34,6 +34,13 @@ imports the same reservation, packs its source into NZ if needed, and issues
 AIV0 and AIV1 before the cube reads the updated Mat. The original contents
 outside the window survive. The author supplies the data dependencies and offsets.
 
+A sequential `pl.range` can carry the Mat across iterations. Initialize the
+carry with the base slice and yield the updated carry after each split region.
+Both peers keep the same L1 reservation across the loop. Each iteration waits
+for both subblocks, and a zero-trip loop leaves the initial matrix intact.
+The cube can also read the updated Mat inside the loop. Its read finishes
+before either subblock overwrites the same rows on the next iteration.
+
 For example, each AIV can update a distinct 16-row window of a local matrix.
 The matmul consumes all 48 rows, including the first 16 from `base`.
 
