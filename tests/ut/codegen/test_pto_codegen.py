@@ -1063,7 +1063,7 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
 
     @pl.function(type=core)
     def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
-        while pl.scalar.ld_dev(flags, 0) == 0:
+        while pl.scalar.ld_dev(flags, 0) == 0 and pl.tile.get_block_idx() == 0:
             pl.scalar.st_dev(out, 1, 42)
 
     mlir = _generate_default_mlir(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown()))

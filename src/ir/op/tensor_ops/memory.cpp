@@ -952,7 +952,7 @@ REGISTER_OP("scalar.st_dev")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
     .add_argument("value", "Value to write (ScalarType)")
     .set_arg_effect(0, ArgEffect::Write)
-    .set_write_channel(WriteChannel::Scalar)
+    .set_output_reuses_input(0)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       auto result = DeduceTensorWriteType(args, kwargs);

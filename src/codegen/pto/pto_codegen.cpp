@@ -3655,7 +3655,20 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
     const auto result = GetCurrentResultVar();
     (*op_info->validate_func)(op, result ? result->GetType() : nullptr);
   }
+  // The while before-region preserves every nested scalar call, including
+  // siblings of the polling read. Give assignment-style emitters their own
+  // destination; expression-style emitters may instead return an existing SSA.
+  const bool poll_operand = fs_.emitting_poll_condition && As<ScalarType>(op->GetType());
+  std::string saved_target;
+  if (poll_operand) {
+    saved_target = std::exchange(fs_.current_result_buf, NewTemp());
+    fs_.current_expr_value.clear();
+  }
   std::string mlir_line = op_info->codegen_func(op, *this);
+  if (poll_operand) {
+    if (fs_.current_expr_value.empty()) fs_.current_expr_value = fs_.current_result_buf;
+    fs_.current_result_buf = std::move(saved_target);
+  }
   if (!mlir_line.empty()) {
     Emit(mlir_line);
   }
@@ -3774,15 +3787,6 @@ std::string PTOCodegen::LocSuffix() const {
 }
 
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
-  if (auto call = As<ir::Call>(expr); call && ir::IsOp(call, "scalar.ld_dev")) {
-    // A read nested in a polling condition has no assignment destination.
-    // Materialize it at the use site on every evaluation of the condition.
-    const auto result = NewTemp();
-    auto saved = std::exchange(fs_.current_result_buf, result);
-    VisitExpr(call);
-    fs_.current_result_buf = std::move(saved);
-    return result;
-  }
   if (auto item = As<ir::TupleGetItemExpr>(expr);
       item && (ir::IsVecRegType(item->GetType()) || ir::IsMaskRegType(item->GetType()))) {
     auto tuple = AsVarLike(item->tuple_);

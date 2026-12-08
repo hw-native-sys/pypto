@@ -859,7 +859,10 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
         }
       }
     } else if (auto while_stmt = As<WhileStmt>(loop)) {
-      if (auto call = As<Call>(while_stmt->condition_)) {
+      // Polling reads stay nested in the condition so each iteration sees fresh GM data.
+      OperandCallCollector condition;
+      condition.VisitExpr(while_stmt->condition_);
+      for (const auto& call : condition.calls) {
         AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
                           simt_store_spans);
       }

@@ -8648,6 +8648,21 @@ class TestRegistryDrivenParamDirections:
         assert before is not None and after is not None
         return {param.name_hint: after.param_directions[i] for i, param in enumerate(before.params)}
 
+    def test_device_flag_poll_and_payload_store_share_destination(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.AIV)
+            def kernel(self, flags: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
+                while pl.scalar.ld_dev(flags, 63) == 0:
+                    pl.scalar.st_dev(flags, 62, 1)
+                payload = pl.full([32], dtype=pl.INT32, value=42)
+                flags[0:32] = payload
+                pl.system.fence()
+                cleared = pl.scalar.st_dev(flags, 63, 0)
+                return cleared
+
+        assert self._directions(Prog)["flags"] == ir.ParamDirection.InOut
+
     @pytest.mark.parametrize("read_destination", [False, True])
     def test_write_through_view_tracks_only_payload_reads(self, read_destination):
         load_source = "v" if read_destination else "src"

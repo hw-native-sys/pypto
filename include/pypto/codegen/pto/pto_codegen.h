@@ -1371,6 +1371,7 @@ class PTOCodegen : public CodegenBase {
 
     ir::FunctionPtr current_function;
     ir::VarPtr current_result_var;
+    bool emitting_poll_condition = false;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
     /// Paired L0 data derived from a boxed slice, requiring descriptor-based binding.

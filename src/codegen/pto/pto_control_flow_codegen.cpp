@@ -27,6 +27,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/scalar_device_access.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
@@ -1003,7 +1004,9 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     EmitStructural("scf.while : () -> () {");
     IncreaseIndent();
 
+    fs_.emitting_poll_condition = ir::transform_utils::ContainsScalarDeviceLoad(op->condition_);
     VisitExpr(op->condition_);
+    fs_.emitting_poll_condition = false;
     std::string cond = fs_.current_expr_value;
     fs_.current_expr_value = "";
     Emit("scf.condition(" + cond + ")");
@@ -1074,7 +1077,9 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     // Before region: register before-region args, evaluate condition
     register_ssa_iter_args(before_arg_names);
 
+    fs_.emitting_poll_condition = ir::transform_utils::ContainsScalarDeviceLoad(op->condition_);
     VisitExpr(op->condition_);
+    fs_.emitting_poll_condition = false;
     std::string cond = fs_.current_expr_value;
     fs_.current_expr_value = "";
 
