@@ -11,6 +11,7 @@
 
 import pytest
 from pypto.language.parser.scope_manager import ScopeManager, SSAViolationError
+from pypto.pypto_core import DataType, ir
 
 
 class TestScopeManager:
@@ -160,6 +161,40 @@ class TestScopeManager:
         assert sm.is_defined("x")
         # y is no longer accessible after exiting its scope
         assert not sm.is_defined("y")
+
+
+@pytest.mark.parametrize(
+    ("scope_type", "stop_at_graph", "isolated"),
+    [
+        ("scope", True, False),
+        ("graph", False, False),
+        ("graph", True, True),
+        ("simt", False, True),
+        ("function", False, True),
+    ],
+)
+def test_assignment_scope_boundaries(scope_type, stop_at_graph, isolated):
+    manager = ScopeManager()
+    outer = ir.Var("x", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+    manager.define_var("x", outer)
+    manager.enter_scope("for")
+    assert manager.lookup_var("x") is outer
+    sibling = ir.Var("x", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+    manager.enter_scope("else", branch_targets={"x": sibling})
+    manager.enter_scope(scope_type)
+
+    # Reads can still capture outer values. Only the mutable assignment search is bounded.
+    assert manager.lookup_var("x") is outer
+    expected_target = None if isolated else sibling
+    assert manager.lookup_branch_target("x", stop_at_graph=stop_at_graph) is expected_target
+    assert manager.loop_reads_outer("x", stop_at_graph=stop_at_graph) is (not isolated)
+
+    manager.define_var("x", outer)
+    manager.enter_scope("while")
+    assert manager.lookup_var("x") is outer
+    manager.enter_scope("else", branch_targets={"x": sibling})
+    assert manager.loop_reads_outer("x", stop_at_graph=stop_at_graph)
+    assert manager.lookup_branch_target("x", stop_at_graph=stop_at_graph) is sibling
 
 
 if __name__ == "__main__":

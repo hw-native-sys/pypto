@@ -302,7 +302,7 @@ class DispatchSemantics:
                     collect(target)
             elif isinstance(node, ast.AnnAssign):
                 collect(node.target)
-        bindings = (self.services.scope_manager.lookup_var(name) for name in names)
+        bindings = (self.services.scope_manager.lookup_binding(name) for name in names)
         self.record_produced_vars([var for var in bindings if isinstance(var, ir.Var)], tid_var)
 
     def record_produced_vars(self, bindings: "list[ir.Var]", tid_var: "ir.Var") -> None:

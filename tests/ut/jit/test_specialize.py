@@ -434,11 +434,7 @@ class TestSpecialize:
     def test_matches_hand_written_program_after_passes(self):
         """The specialized program lowers to the same IR as the reference.
 
-        Asserted after the pass pipeline, not before: the specializer renames
-        SSA-rebound locals (``out`` becomes ``out_v1``), so the two programs are
-        only textually different beforehand. Running both through the same
-        strategy is the equivalence that matters — it is what the harness
-        compiles.
+        Both programs run through the same pass strategy used by compilation.
 
         The JIT functions are declared here, rather than at module level,
         because function names are part of the IR: they must match the

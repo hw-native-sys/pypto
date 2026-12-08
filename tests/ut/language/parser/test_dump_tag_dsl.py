@@ -555,5 +555,51 @@ class P:
 """)
 
 
+def test_rebinding_in_one_branch_preserves_sibling_dump_tag():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(self, a: pl.Tensor[[16], pl.FP32]):
+            tile = pl.load(a, [0], [16])
+            pl.store(tile, [0], a)
+
+        @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+        def main(self, a: pl.Tensor[[16], pl.FP32], b: pl.Tensor[[16], pl.FP32], flag: pl.Scalar[pl.BOOL]):
+            x = a
+            pl.dump_tag(x)
+            if flag:
+                x = b
+            else:
+                self.kernel(x)
+            self.kernel(x)
+
+    sibling, after_merge = _kernel_calls(Program)
+    assert sibling.attrs["dump_vars"][0].same_as(sibling.args[0])
+    assert "dump_vars" not in after_merge.attrs
+
+
+def test_returning_loop_preserves_zero_trip_dump_tag():
+    program = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16], pl.FP32]):
+        tile = pl.load(a, [0], [16])
+        pl.store(tile, [0], a)
+
+    @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+    def main(self, a: pl.Tensor[[16], pl.FP32], b: pl.Tensor[[16], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        x = a
+        pl.dump_tag(x)
+        for i in pl.range(n):
+            x = b
+            return x
+        self.kernel(x)
+        return x
+""")
+    (call,) = _kernel_calls(program)
+    assert call.attrs["dump_vars"][0].same_as(call.args[0])
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

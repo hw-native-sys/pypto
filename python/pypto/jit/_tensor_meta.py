@@ -34,6 +34,7 @@ from ._call_syntax import dependency_call
 from ._call_syntax import writeback_return_operand as _writeback_return_operand
 from ._scalar_meta import ScalarTypes
 from ._specialize_body import BodyTransformer, return_value
+from ._specialize_types import merge_tensor_metas
 from .specializer import (
     DynDim,
     ShapeDim,
@@ -1220,33 +1221,6 @@ def _declared_dim_values(
     return declarations
 
 
-def _merge_tensor_metas(lhs: TensorMeta | None, rhs: TensorMeta | None) -> TensorMeta | None:
-    """Merge equal tensor types without losing known layout or dynamic-axis identity."""
-    if (
-        lhs is None
-        or rhs is None
-        or lhs.shape != rhs.shape
-        or lhs.dtype != rhs.dtype
-        or lhs.is_distributed != rhs.is_distributed
-    ):
-        return None
-    # An omitted annotation layout spells ND, not an arbitrary layout wildcard.
-    lhs_layout = _ir.TensorLayout.ND if lhs.layout is None else lhs.layout
-    rhs_layout = _ir.TensorLayout.ND if rhs.layout is None else rhs.layout
-    if lhs_layout != rhs_layout:
-        return None
-    if any(
-        isinstance(old, DynDim) and old.synthesized and old is not new
-        for old, new in zip(lhs.shape, rhs.shape, strict=True)
-    ):
-        return None
-    # Keep explicit ND so a later helper annotation cannot overwrite it as unspecified.
-    result = rhs if lhs.layout is None and rhs.layout is not None else lhs
-    # A branch join retains only extent identities proved by both arms.
-    runtime_dims = {axis: dim for axis, dim in lhs.runtime_dims.items() if rhs.runtime_dims.get(axis) is dim}
-    return replace(result, inexact_axes=lhs.inexact_axes | rhs.inexact_axes, runtime_dims=runtime_dims)
-
-
 def _resolve_dim_binop(elt: ast.BinOp, resolve: Callable[[ast.expr], _DimValue]) -> _DimValue:
     lhs = resolve(elt.left)
     rhs = resolve(elt.right)
@@ -1750,7 +1724,7 @@ def _walk_local_tensor_meta_stmts(
     def join_tuple(name: str, left: _TupleMeta | None, right: _TupleMeta | None) -> None:
         tuple_undo.append((name, tuples.get(name)))
         if left is not None and right is not None and len(left) == len(right):
-            tuples[name] = tuple(_merge_tensor_metas(x, y) for x, y in zip(left, right, strict=True))
+            tuples[name] = tuple(merge_tensor_metas(x, y) for x, y in zip(left, right, strict=True))
         else:
             tuples.pop(name, None)
 
@@ -1794,7 +1768,7 @@ def _walk_local_tensor_meta_stmts(
             lhs = true_tensors.get(name, local.get(name))
             rhs = false_tensors.get(name, local.get(name))
             tensor_undo.append((name, local.get(name)))
-            merged = _merge_tensor_metas(lhs, rhs)
+            merged = merge_tensor_metas(lhs, rhs)
             if merged is not None:
                 local[name] = merged
             else:
@@ -1965,7 +1939,7 @@ def _preview_static_expressions(
 ) -> _StaticPreview:
     """Preview the real body rewrite once, recording expressions emitted as constants.
 
-    Runtime names left by alpha-renaming must never resolve through globals.
+    Local runtime bindings take precedence over globals.
     Shape aliases are constants only where the real transformer inlines them;
     ordinary and annotated scalar assignments remain variables even if their
     initializer is known. Source positions associate the copy with the input AST.
@@ -2042,7 +2016,7 @@ def _preview_static_expressions(
             for arg in func_def.args.args
             if arg.arg != "self" and arg.arg not in (constexpr_values or {})
         ],
-        initial_used_names={
+        local_names={
             node.id
             for node in ast.walk(func_def)
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)

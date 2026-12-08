@@ -48,6 +48,17 @@ shape_has_symbolic_dim = _shape_has_symbolic_dim
 simplify_shape_dims = _simplify_shape_dims
 
 
+def binding_types_match(lhs: ir.Type, rhs: ir.Type) -> bool:
+    """Whether two definitions can share a mutable pre-SSA variable."""
+    return (
+        isinstance(lhs, ir.UnknownType)
+        or isinstance(rhs, ir.UnknownType)
+        or types_match(lhs, rhs)
+        or tensor_types_differ_only_by_valid_shape(lhs, rhs)
+        or tile_types_differ_only_by_unset_memory_space(lhs, rhs)
+    )
+
+
 def fold_const_slice_extent(upper: object, lower: object) -> int | None:
     """Fold a slice extent when both bounds are compile-time constants."""
     upper_value = _const_int_value(upper)

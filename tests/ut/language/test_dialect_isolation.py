@@ -56,6 +56,10 @@ def test_constructs_optimizations_isolated_from_parser() -> None:
     _import_without_parser("pypto.language.constructs.optimizations")
 
 
+def test_jit_import_isolated_from_parser() -> None:
+    _import_without_parser("pypto.jit")
+
+
 def test_diagnostics_isolated_from_parser() -> None:
     _import_without_parser("pypto.language.diagnostics")
 

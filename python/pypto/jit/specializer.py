@@ -72,7 +72,7 @@ from pypto.pypto_core.ir import TensorLayout
 from . import _specialize_values as values
 from ._call_syntax import dependency_call
 from ._source import _UNBOUND, cache_in_snapshot, function_namespace
-from ._specialize_body import BodyTransformer, remap_peer_references, return_value
+from ._specialize_body import BodyTransformer, entry_binding_index, remap_peer_references, return_value
 from ._specialize_types import DynDim, ShapeDim, TensorMeta
 from .external._call_normalizer import CallBinding, normalize_calls
 from .external.contracts import KernelContract
@@ -226,7 +226,7 @@ class SpecializeContext:
     eager_tile_annotations: _EagerTileAnnotations = field(default_factory=_EagerTileAnnotations)
     annotation_dynvars: dict[str, str] = field(default_factory=dict[str, str])
     eager_return_annotation: Any = None
-    # An incoming Submit needs explicit result arity before its body is lowered.
+    # Submitted callees and externally launched entries need an explicit result ABI.
     requires_return_contract: bool = False
     return_metas: tuple[TensorMeta | None, ...] | None = None
 
@@ -1681,19 +1681,21 @@ def _validate_extern_return_mapping(
             )
 
 
-def _infer_expression_return_type(  # noqa: PLR0913
+def _resolved_return_annotation(  # noqa: PLR0913
     annotation: ast.expr | None,
     tensor_meta: Mapping[str, TensorMeta],
     py_globals: Mapping[str, Any],
     constexpr_values: Mapping[str, str] | None,
     eager_annotation: Any,
     *,
-    emit_declared_contract: bool,
+    tuple_element: bool = False,
 ) -> str | None:
-    """Emit a resolved declaration when Submit needs an explicit contract."""
-    if not emit_declared_contract:
-        return None
-    if isinstance(eager_annotation, _LangTensor) or _tuple_annotation_elements(eager_annotation) is not None:
+    """Render a declared return in the generated module's namespace."""
+    if (
+        isinstance(eager_annotation, _LangTensor)
+        or _tuple_annotation_elements(eager_annotation) is not None
+        or (tuple_element and isinstance(eager_annotation, _LangScalar))
+    ):
         from . import _arguments  # noqa: PLC0415 - annotation helpers import this module
 
         canonical = {
@@ -1705,7 +1707,14 @@ def _infer_expression_return_type(  # noqa: PLR0913
         namespace = {**canonical, **py_globals}
         namespace.update({name: _eval_annotation(text, canonical) for name, text in bindings.items()})
         resolved = _arguments.resolve_call_annotation(annotation, eager_annotation, namespace, bindings)
-        rendered = _extern_annotation_source(resolved)
+        rendered = (
+            _tile_annotation_source(resolved)
+            if isinstance(resolved, _LangScalar)
+            else _extern_annotation_source(resolved)
+        )
+    elif tuple_element and annotation is not None:
+        # Tuple slots also admit scalar and bare DSL spellings.
+        rendered = ast.unparse(_fold_const_names(annotation, py_globals, constexpr_values))
     else:
         rendered = _render_complete_return_annotation(annotation, py_globals, constexpr_values)
     known_names = {"pl", "pld", "tuple"} | {
@@ -1725,6 +1734,8 @@ def _infer_tuple_return_type(  # noqa: PLR0913
     dist_set: set[str],
     py_globals: Mapping[str, Any],
     return_metas: tuple[TensorMeta | None, ...] | None,
+    constexpr_values: Mapping[str, str] | None,
+    eager_annotation: Any,
 ) -> str | None:
     """Combine specialized tensor elements with declared scalar or opaque slots."""
     explicit_elements: list[ast.expr] | None = None
@@ -1752,6 +1763,7 @@ def _infer_tuple_return_type(  # noqa: PLR0913
 
     elt_annotations: list[str] = []
     has_bare_element = False
+    eager_elements = _tuple_annotation_elements(eager_annotation)
     for index, elt in enumerate(return_elts):
         inferred = return_metas[index] if return_metas and len(return_metas) == len(return_elts) else None
         if inferred is not None:
@@ -1766,15 +1778,18 @@ def _infer_tuple_return_type(  # noqa: PLR0913
                     is_distributed=elt.id in dist_set,
                 )
             )
-        elif explicit_elements is not None and isinstance(explicit_elements[index], ast.Subscript):
-            # Complete explicit element; fold module int constants in its shape
-            # to literals so the emitted source carries concrete extents.
-            folded = _fold_const_names(explicit_elements[index], py_globals)
-            elt_annotations.append(ast.unparse(folded))
         elif explicit_elements is not None:
-            # Un-inferrable element with a bare (shapeless) explicit annotation.
-            elt_annotations.append(ast.unparse(explicit_elements[index]))
-            has_bare_element = True
+            element = explicit_elements[index]
+            eager = (
+                eager_elements[index] if eager_elements and len(eager_elements) == len(return_elts) else None
+            )
+            rendered = _resolved_return_annotation(
+                element, tensor_meta, py_globals, constexpr_values, eager, tuple_element=True
+            )
+            if rendered is None:
+                return None
+            elt_annotations.append(rendered)
+            has_bare_element |= not isinstance(element, ast.Subscript)
         else:
             return None  # no explicit annotation at all — drop (pre-#2016)
 
@@ -1870,13 +1885,12 @@ def _infer_return_type(  # noqa: PLR0913
                 and _eval_annotation(ast.unparse(annotation.value), py_globals or {}) is _LangTuple
             )
         ):
-            return _infer_expression_return_type(
+            return _resolved_return_annotation(
                 annotation,
                 tensor_meta,
                 py_globals or {},
                 constexpr_values,
                 eager_annotation,
-                emit_declared_contract=True,
             )
         if return_metas and (
             all(meta is not None for meta in return_metas)
@@ -1892,7 +1906,14 @@ def _infer_return_type(  # noqa: PLR0913
             return None
         if isinstance(value, ast.Tuple):
             return _infer_tuple_return_type(
-                value.elts, annotation, tensor_meta, dist_set, py_globals or {}, return_metas
+                value.elts,
+                annotation,
+                tensor_meta,
+                dist_set,
+                py_globals or {},
+                return_metas,
+                constexpr_values,
+                eager_annotation,
             )
 
     # A TASK_ID (or another explicit Scalar) has no TensorMeta entry. Preserve
@@ -1914,13 +1935,14 @@ def _infer_return_type(  # noqa: PLR0913
         and (isinstance(value, ast.Call) or emit_expression_contract)
         and not (isinstance(value, ast.Name) and value.id in tensor_meta)
     ):
-        return _infer_expression_return_type(
+        if not emit_expression_contract:
+            return None
+        return _resolved_return_annotation(
             func_def.returns,
             tensor_meta,
             py_globals or {},
             constexpr_values,
             eager_annotation,
-            emit_declared_contract=emit_expression_contract,
         )
 
     # `return name`: use that name's tensor type if known.
@@ -1979,15 +2001,8 @@ def _materialize_implicit_entry_output(
     while saved_out in used_names:
         suffix += 1
         saved_out = f"{saved_base}{suffix}"
-    from pypto.language.parser.syntax_helpers import is_docstring_stmt, is_pl_call  # noqa: PLC0415
-
-    insertion_index = 1 if body and is_docstring_stmt(body[0]) else 0
-    while insertion_index < len(body) and is_pl_call(
-        getattr(body[insertion_index], "value", None), "func_attr"
-    ):
-        insertion_index += 1
     body.insert(
-        insertion_index,
+        entry_binding_index(body),
         ast.Assign(
             targets=[ast.Name(id=saved_out, ctx=ast.Store())],
             value=ast.Name(id=implicit_out, ctx=ast.Load()),
@@ -2259,9 +2274,6 @@ class Specializer:
         """
         self._class_name = class_name
         self._contexts = contexts
-        # Accumulated alias→original map across all specialized functions.
-        self._rename_map: dict[str, str] = {}
-        self._graph_rebinds: dict[str, dict[str, str | int] | None] = {}
         self._submit_return_arities: dict[str, int] = {}
         self._callee_contexts = {ctx.func_name: ctx for ctx in contexts}
         # generated-program absolute line → (orig_file, orig_line, orig_col),
@@ -2278,14 +2290,6 @@ class Specializer:
         # self-contained (mirrors the ``import pypto.language as pl`` line).
         self._needs_pld_import: bool = False
         self._external_calls: dict[str, CallBinding] = {}
-
-    @property
-    def rename_map(self) -> dict[str, str]:
-        """Return mapping from generated alias → original user variable name.
-
-        Only populated after ``specialize()`` has been called.
-        """
-        return dict(self._rename_map)
 
     @property
     def source_map(self) -> dict[int, tuple[str, int, int]]:
@@ -2305,7 +2309,6 @@ class Specializer:
             Python source string ready to pass to ``pl.parse()``.
         """
         self._fn_origin = []
-        self._graph_rebinds = {}
         self._needs_pld_import = False
         self._external_calls = {}
 
@@ -2337,13 +2340,6 @@ class Specializer:
         # Open @pl.program class
         lines.append("@pl.program")
         lines.append(f"class {self._class_name}:")
-        graph_rebinds = {
-            name: aliases for name, aliases in self._graph_rebinds.items() if aliases is not None
-        }
-        if graph_rebinds:
-            from pypto.language.parser.parser_state import JIT_GRAPH_REBINDS_ATTR  # noqa: PLC0415
-
-            lines.append(f"    {JIT_GRAPH_REBINDS_ATTR} = {graph_rebinds!r}")
         if self._submit_return_arities:
             from pypto.language.parser.parser_state import JIT_SUBMIT_RETURNS_ATTR  # noqa: PLC0415
 
@@ -2419,12 +2415,19 @@ class Specializer:
         ctx: SpecializeContext,
         out_params: list[str],
         distributed_params: set[str],
-        tensor_meta: dict[str, TensorMeta],
+        transformer: BodyTransformer,
         implicit_out: str | None,
     ) -> str | None:
+        # A parameter name in a return can now refer to a later local binding.
+        # Unknown results are inferred by the parser from the actual expression.
+        return_meta = {
+            name: meta for name in ctx.tensor_meta if (meta := transformer.tensor_meta(name)) is not None
+        }
+        if implicit_out is not None and implicit_out in ctx.tensor_meta:
+            return_meta[implicit_out] = ctx.tensor_meta[implicit_out]
         ret_type = _infer_return_type(
             func_def,
-            tensor_meta,
+            return_meta,
             out_params,
             distributed_params,
             ctx.py_globals,
@@ -2436,6 +2439,17 @@ class Specializer:
         )
         if ret_type is None and ctx.requires_return_contract and ctx.return_metas:
             self._submit_return_arities[ctx.func_name] = len(ctx.return_metas)
+        returned = return_value(_return_site(func_def))
+        operands = returned.elts if isinstance(returned, ast.Tuple) else [returned]
+        if func_def.returns is None and any(
+            isinstance(operand, ast.Name) and operand.id in ctx.tensor_meta and operand.id not in return_meta
+            for operand in operands
+        ):
+            # A rebound parameter may hold any result of a dependency call.
+            # Publish the parser's actual operand types in their original order.
+            if ctx.func_type != "inline":
+                self._submit_return_arities[ctx.func_name] = len(operands)
+            return None
         return ret_type
 
     def _specialize_function(self, ctx: SpecializeContext) -> list[str]:
@@ -2576,7 +2590,7 @@ class Specializer:
                 all_param_names,
             )
 
-        # Collect all names defined anywhere in the function to seed collision avoidance.
+        # Local definitions shadow identically named Python globals during folding.
         all_defined = {
             node.id
             for node in ast.walk(func_def)
@@ -2592,7 +2606,7 @@ class Specializer:
             constexpr_values=ctx.constexpr_values,
             dep_names=dep_names,
             param_names=all_param_names,
-            initial_used_names=all_defined,
+            local_names=all_defined,
             py_globals=ctx.py_globals,
             callee_contexts=self._callee_contexts,
             dep_func_names=ctx.dep_func_names,
@@ -2602,51 +2616,21 @@ class Specializer:
                 else {}
             ),
         )
-        new_body = [transformer.visit(stmt) for stmt in func_def.body]
-        self._graph_rebinds[ctx.func_name] = (
-            transformer.graph_rebinds if transformer.graph_rebinds or transformer.has_scope_capture else None
-        )
-        # Accumulate alias→original renames for error message rewriting.
-        # Don't overwrite entries from earlier functions — in multi-function JIT,
-        # two functions may independently generate the same alias (e.g. t_v1) for
-        # different user variables.  First-seen wins; per-function context is more
-        # accurate than a global override.
-        for alias, original in transformer.rename_map.items():
-            self._rename_map.setdefault(alias, original)
-        # Filter out None (deleted statements) and flatten lists
-        flat_body: list[ast.stmt] = []
-        for item in new_body:
-            if item is None:
-                continue
-            if isinstance(item, list):
-                flat_body.extend(cast("list[ast.stmt]", item))
-            else:
-                flat_body.append(item)
-
-        if not flat_body:
-            flat_body = [ast.Pass()]
+        flat_body = transformer.transform_function_body(func_def.body, all_defined, all_param_names)
 
         # Infer the signature from the same branch-specialized body that will
         # be emitted.  The original AST remains reserved for dependency
         # discovery and call-site binding above.
         return_def = copy.copy(func_def)
         return_def.body = flat_body
-        # Reassigned output parameters can appear under generated aliases.
-        # Keep their original parameter type contract for return inference.
-        aliases = transformer.rename_map
-        return_meta = ctx.tensor_meta | {
-            alias: ctx.tensor_meta[name] for alias, name in aliases.items() if name in ctx.tensor_meta
-        }
-        return_distributed = distributed_params | {
-            alias for alias, name in aliases.items() if name in distributed_params
-        }
+        implicit_out = _implicit_entry_output_name(func_def, ctx.func_type, out_params)
         ret_type = self._specialize_return_annotation(
             return_def,
             ctx,
             out_params,
-            return_distributed,
-            return_meta,
-            _implicit_entry_output_name(func_def, ctx.func_type, out_params),
+            distributed_params,
+            transformer,
+            implicit_out,
         )
         ret_ann = f" -> {ret_type}" if ret_type else ""
 
@@ -2683,7 +2667,7 @@ class Specializer:
         )
         # Capture each statement's original (dedented) position in DFS order
         # BEFORE fix_missing_locations runs (#1612). Surviving/expanded statements
-        # carry their original linenos; synthesized statements (loop bridges, the
+        # carry their original linenos; synthesized statements (the
         # empty-body `pass`, transformer-built nodes) have no lineno yet and read
         # as (0, 0) — fix_missing_locations would otherwise backfill them with the
         # function's lineno=1, which would mis-map them to the decorator line.

@@ -154,7 +154,7 @@ u = t_inline0
 w = pl.add(a, u)                         # original a + doubled result
 ```
 
-最后一行计算 `3A`,不会替换调用方的 `a` 而算出 `4A`。`@pl.jit.inline` 仍接受普通 tensor 形参:其直线代码的 alpha 重命名已能分离局部绑定,但循环体中的赋值仍需要本 pass 的保护。
+最后一行计算 `3A`,不会替换调用方的 `a` 而算出 `4A`。形参写入保护同样适用于使用普通 tensor 形参的 `@pl.jit.inline` 函数。
 
 普通标量这一行最容易出错。给定:
 
@@ -179,7 +179,7 @@ m: pl.Scalar[pl.INDEX] = n_inline0
 s: pl.Scalar[pl.INDEX] = k + m                # 原始的 k
 ```
 
-若改为在定义点替换 `k`,则会把 `k = k + 1` 插入调用方,静默算出 `2k + 2`。注意 JIT specializer 的 alpha 重命名**覆盖不到**这种情况:它只在名字首次绑定的作用域深度上重命名重绑定,因此写在 `pl.range` / `pl.spmd` 内的重绑定会以形参真实定义点的形式到达本 pass。
+若改为在定义点替换 `k`,则会把 `k = k + 1` 插入调用方,静默算出 `2k + 2`。JIT 特化保留形参名，因此本 pass 负责处理直线代码和循环中的形参写入。
 
 ## 边界情况
 

@@ -84,7 +84,10 @@ def call_operand(call: ast.Call, index: int | None, name: str) -> ast.expr | Non
 
 
 def writeback_return_operand(call: ast.Call) -> ast.expr | None:
-    """A store returns its exact destination; opaque calls never guess an Out."""
-    if ast.unparse(call.func) not in {"pl.store", "pl.tile.store"}:
-        return None
-    return call_operand(call, 2, "output_tensor")
+    """Return the destination of operations that preserve its tensor metadata."""
+    op = ast.unparse(call.func)
+    if op in {"pl.store", "pl.tile.store"}:
+        return call_operand(call, 2, "output_tensor")
+    if op in {"pl.assemble", "pl.tensor.assemble"}:
+        return call_operand(call, 0, "target")
+    return None

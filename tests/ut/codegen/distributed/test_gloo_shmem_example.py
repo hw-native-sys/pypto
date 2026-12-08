@@ -91,7 +91,7 @@ def test_eager_compile_preserves_storage_and_explicit_contexts(
 def test_ordinary_kernel_contract_explains_missing_communication_context(example):
     jit = example.tput_chip
     spec, _ = jit._resolve_specialization((), {}, allow_signature_mode=True)
-    program, _ = jit._compile_to_program_with_rename_map(
+    program = jit._compile_to_program(
         spec.tensor_meta, spec.scalar_dtypes, spec.constexpr_values, spec.per_func_dyn, pl
     )
     with pytest.raises(ValueError, match="require explicit communication contexts"):

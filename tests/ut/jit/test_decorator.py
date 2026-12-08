@@ -54,7 +54,6 @@ from pypto.jit.decorator import (
     _allocate_generated_names,
     _discover_dep_bindings,
     _discover_deps,
-    _rewrite_jit_error,
     jit,
 )
 from pypto.jit.specializer import DynDim, Specializer, TensorMeta
@@ -4501,16 +4500,6 @@ class TestInlineFuncIntegration:
     def test_inline_body_spliced_into_entry(self):
         """The inlined body's tile ops appear inside the (post-outline) entry.
 
-        Detailed structural equality between JIT-with-inline and hand-written
-        @pl.program is intentionally not asserted here: when the call site is
-        `c = inline(a, b, c)`, the parser SSA-renames the LHS to `c_v1`, and
-        the inline pass's substituted return Var does not match `c_v1` at Var
-        identity — so a redundant `c_v1 = c` survives. A side-effect call
-        (`inline(a, b, c)` — no LHS) avoids the rename but trips the
-        InOutUseDiscipline verifier (must read the post-call return). Both
-        equivalents are valid IRs, just structurally distinct from a fully
-        hand-written equivalent.
-
         The pass-level tests in tests/ut/ir/transforms/test_inline_functions.py
         cover detailed structural correctness (Phase 0d).
         """
@@ -5804,50 +5793,16 @@ class TestVariableRebinding:
         assert result is not None
 
     def test_rebind_error_shows_original_name(self):
-        """When a JIT compilation error occurs, error messages must show the
-        user's original variable name, not the internal renamed alias."""
-        rename_map = {"t_v1": "t", "x_v2": "x"}
-        exc = ValueError("Variable 't_v1' has type Tile but expected Scalar")
-        rewritten = _rewrite_jit_error(exc, rename_map)
-        assert "t_v1" not in str(rewritten)
-        assert "'t'" in str(rewritten)
+        @pl.jit
+        def kernel(a: pl.Tensor[[16], pl.FP16], flag: pl.Scalar[pl.BOOL]):
+            selected = a
+            if flag:
+                selected = 1
+            return selected
 
-    def test_no_rename_map_returns_original_exception(self):
-        """With an empty rename map, the original exception object is returned."""
-        exc = ValueError("some error")
-        result = _rewrite_jit_error(exc, {})
-        assert result is exc
-
-    def test_rebind_longer_alias_replaced_first(self):
-        """Longer aliases are replaced before shorter ones to avoid partial matches."""
-        rename_map = {"t_v1": "t", "t_v10": "t"}
-        exc = ValueError("'t_v10' and 't_v1' are both invalid")
-        rewritten = _rewrite_jit_error(exc, rename_map)
-        assert "t_v10" not in str(rewritten)
-        assert "t_v1" not in str(rewritten)
-
-    def test_rewrite_preserves_exception_fields(self):
-        """copy.copy preserves extra fields (e.g. message) for ParserError-style exceptions."""
-        exc = ParserTypeError("Variable 'x_v1' has wrong type", hint="use x instead")
-        result = _rewrite_jit_error(exc, {"x_v1": "x"})
-        assert "x_v1" not in str(result)
-        assert "x" in str(result)
-        # Extra fields are preserved via copy.copy
-        assert isinstance(result, ParserTypeError)
-        assert result.hint == "use x instead"  # type: ignore[attr-defined]
-
-    def test_rewrite_non_standard_exception_falls_back(self):
-        """Exceptions where copy.copy fails fall back to plain Exception."""
-
-        class WeirdError(Exception):
-            def __init__(self, code: int, msg: str) -> None:
-                super().__init__(msg)
-                self.code = code
-
-        exc = WeirdError(42, "Variable 'x_v1' is invalid")
-        result = _rewrite_jit_error(exc, {"x_v1": "x"})
-        assert "x_v1" not in str(result)
-        assert "x" in str(result)
+        with pytest.raises(ParserTypeError, match="Cannot reassign 'selected'") as error:
+            kernel.specialize()
+        assert "_v1" not in str(error.value)
 
 
 # ---------------------------------------------------------------------------
@@ -6567,7 +6522,7 @@ class TestRuntimeSizedLocalExtents:
             "rebound_source_shape_alias",
         ],
     )
-    def test_descriptor_reshape_local_integer_unary_plus_stays_unknown(self, source):
+    def test_descriptor_reshape_unary_plus_uses_current_shape_binding(self, source):
         """An inferred integer does not by itself prove unary plus can fold in generated source."""
 
         def transitive_shape_alias(src):
@@ -6606,7 +6561,11 @@ class TestRuntimeSizedLocalExtents:
         metas = extract_local_tensor_metas(
             bodies[source], seed_meta=seed, discover_deps=_discover_dep_bindings
         )
-        assert "flat" not in metas
+        if source == "rebound_source_shape_alias":
+            # The parameter was rebound to other before its width was folded.
+            assert metas["flat"].shape == (64,)
+        else:
+            assert "flat" not in metas
 
     @pytest.mark.parametrize(
         "rows_expr,total_expr,error",
@@ -6762,8 +6721,8 @@ class TestRuntimeSizedLocalExtents:
         ].shape == (1, 128)
         assert isinstance(entry.lower(), ir.Program)
 
-    def test_descriptor_reshape_static_shape_unary_plus_active_rename_rejected(self, monkeypatch):
-        """A shape assignment does not remove an earlier runtime SSA rename."""
+    def test_descriptor_reshape_static_shape_replaces_prior_scalar(self, monkeypatch):
+        """A folded shape replaces earlier scalar assignments in the same block."""
 
         def body(src: pl.Tensor[[1, 128], pl.INT8]):
             rows = 1
@@ -6782,11 +6741,9 @@ class TestRuntimeSizedLocalExtents:
         )
         entry = jit(body)
         seed = {"src": TensorMeta(shape=(1, 128), dtype=DataType.INT8)}
-        assert "view" not in extract_local_tensor_metas(
-            entry._func, seed_meta=seed, discover_deps=_discover_dep_bindings
-        )
-        with pytest.raises(UnsupportedFeatureError, match="Unsupported unary operator: UAdd"):
-            entry.specialize()
+        metas = extract_local_tensor_metas(entry._func, seed_meta=seed, discover_deps=_discover_dep_bindings)
+        assert metas["view"].shape == (1, 128)
+        assert entry.specialize().get_function("body") is not None
 
     def test_descriptor_reshape_arithmetic_alias_chain(self):
         """Transitive arithmetic aliases cross a dep boundary with no sample tensors."""

@@ -19,14 +19,13 @@ from pypto.ir.builder import ForLoopBuilder, IfStmtBuilder, WhileLoopBuilder
 from pypto.pypto_core import ir
 
 from .expr_evaluator import ExprEvaluator
-from .scope_manager import ScopeManager
+from .scope_manager import DivergentBinding, ScopeManager
 from .span_tracker import SpanTracker
 from .type_resolver import (
     TypeResolver,  # noqa: PLC2701
 )
 
 JIT_SUBMIT_RETURNS_ATTR = "__pypto_jit_submit_returns__"
-JIT_GRAPH_REBINDS_ATTR = "__pypto_jit_graph_rebinds__"
 
 
 class AssignCallback(Protocol):
@@ -73,6 +72,9 @@ class ParseCallbacks:
     bind_unpack_target: Callable[[ast.expr, ir.Expr, ir.Span], list[ir.Var]]
 
 
+CaptureBindings = dict[int, ir.Var | ir.ConstInt | DivergentBinding]
+
+
 class FunctionContext:
     """Function metadata shared by parsing components; reset at function entry."""
 
@@ -85,10 +87,7 @@ class FunctionContext:
         # Current function name (set during parse_function)
         self.func_name: str = ""
 
-        # Generated aliases to their predecessor. None marks handwritten
-        # DSL; a JIT function with only dispatch captures has an empty map.
-        self.jit_graph_rebinds: dict[str, str | int] | None = None
-        self.shadowed_capture_bindings: dict[int, ir.Var | ir.ConstInt] = {}
+        self.shadowed_capture_bindings: CaptureBindings = {}
 
         # Current function level (set during parse_function). Drives
         # context-scoped op constraints (e.g. pld.system.world_size is host-only).

@@ -43,7 +43,8 @@ from pypto.jit.specializer import (
     specialize,
     tile_annotation_fingerprints,
 )
-from pypto.language.parser.diagnostics import UndefinedVariableError
+from pypto.language.parser.control_flow_parser import ControlFlowParser
+from pypto.language.parser.diagnostics import ParserTypeError, UndefinedVariableError
 from pypto.pypto_core import DataType, ir, passes
 from pypto.runtime.runner import ExecutionMode, RunConfig
 
@@ -447,7 +448,7 @@ class TestBodyTransformer:
             "f", source, param_names=["c"], tensor_meta={"c": TensorMeta((128, 64), DataType.FP32)}
         )
         rendered = specialize("Before", [ctx])
-        assert "ready_v2 = pl.system.task_dummy(deps=[])" in rendered
+        assert "ready = pl.system.task_dummy(deps=[])" in rendered
         assert pl.parse_program(rendered).get_function("f") is not None
 
     def test_graph_plain_task_id_does_not_replace_outer_alias(self):
@@ -464,7 +465,7 @@ class TestBodyTransformer:
                     pl.system.task_dummy(deps=[ready, done])
         """
         rendered = specialize("Before", [_make_ctx("f", textwrap.dedent(source))])
-        assert "ready_v2 = pl.system.task_dummy(deps=[])" in rendered
+        assert "ready = pl.system.task_dummy(deps=[])" in rendered
         assert pl.parse_program(rendered).get_function("f") is not None
 
     @pytest.mark.parametrize(
@@ -492,7 +493,7 @@ class TestBodyTransformer:
             },
         )
         rendered = specialize("Before", [ctx])
-        assert "out_v1 =" in rendered
+        assert f"out = {rhs}" in rendered
         assert pl.parse_program(rendered).get_function("f") is not None
 
     def test_bind_dynamic_removed(self):
@@ -1472,7 +1473,7 @@ class TestSpecializerIntegration:
 
 
 class TestVariableRebinding:
-    """Tests for alpha-renaming of variable rebindings in BodyTransformer."""
+    """Specialization facts follow source-level bindings across control flow."""
 
     def _transform(self, src: str, tensor_meta: dict | None = None) -> str:
         src = textwrap.dedent(src)
@@ -1488,7 +1489,7 @@ class TestVariableRebinding:
             tensor_meta=tensor_meta or {},
             dep_names=set(),
             param_names=param_names,
-            initial_used_names=all_defined,
+            local_names=all_defined,
         )
         new_body = []
         for stmt in func_def.body:
@@ -1611,84 +1612,62 @@ class TestVariableRebinding:
             if isinstance(node, ast.Assign)
         )
 
-    def test_rebind_generates_fresh_name(self):
-        src = """
+    def test_rebinding_preserves_source_names(self):
+        source = """
             def f(a):
                 x = a
-                x = pl.load(x)
+                x = pl.cast(x, pl.FP32)
+                x: int = observe(x)
+                return x
         """
-        out = self._transform(src, tensor_meta={"a": TensorMeta((64,), DataType.FP32)})
-        assert "x =" in out
-        assert "x_v1 =" in out
-
-    def test_rebind_rhs_references_prior_alias(self):
-        src = """
-            def f(a):
-                x = a
-                x = pl.load(x)
-        """
-        out = self._transform(src, tensor_meta={"a": TensorMeta((64,), DataType.FP32)})
-        # The RHS of x_v1 = ... should reference the original x, not x_v1
-        assert "x_v1 = pl.load(x)" in out
-
-    def test_rebind_multiple_times(self):
-        src = """
-            def f():
-                x = a
-                x = b
-                x = c
-        """
-        out = self._transform(src)
-        assert "x =" in out
-        assert "x_v1 =" in out
-        assert "x_v2 =" in out
-
-    def test_later_reads_see_latest_alias(self):
-        src = """
-            def f(a):
-                x = a
-                x = pl.mul(x, 2.0)
-                y = x
-        """
-        out = self._transform(src, tensor_meta={"a": TensorMeta((64,), DataType.FP32)})
-        # y should be assigned the latest alias x_v1
-        assert "y = x_v1" in out
-
-    def test_ann_assign_rebind(self):
-        """Annotated assignment rebinding is alpha-renamed."""
-        src = """
-            def f():
-                x = a
-                x: int = b
-        """
-        out = self._transform(src)
-        assert "x =" in out
-        assert "x_v1:" in out
+        emitted = self._transform(source)
+        assert ast.dump(ast.parse(emitted)) == ast.dump(ast.parse(textwrap.dedent(source)))
 
     def test_rebind_supersedes_shape_inline(self):
-        """After a shape-inlined variable is rebound, reads see the new alias."""
-        src = """
+        out = self._transform(
+            """
             def f(a):
                 M, N = a.shape
                 M = some_call(M)
                 y = M
-        """
-        out = self._transform(src, tensor_meta={"a": TensorMeta((64, 32), DataType.FP32)})
-        # M is inlined (static), then M = some_call(...) becomes M_v1 = some_call(64)
-        # y = M should resolve to y = M_v1
-        assert "y = M_v1" in out
+            """,
+            tensor_meta={"a": TensorMeta((64, 32), DataType.FP32)},
+        )
+        assert "M = some_call(64)" in out
+        assert "y = M" in out
 
-    def test_param_rebind_generates_alias(self):
-        """Assigning to a function parameter generates a renamed alias."""
-        src = """
-            def f(x):
-                x = some_call(x)
-                y = x
+    @pytest.mark.parametrize("flag, expected", [(True, (8, 2)), (False, (4, 8))])
+    def test_runtime_if_materializes_divergent_shape_folds(self, flag, expected):
+        source = """
+            def f(a, b, flag):
+                rows = a.shape[0]
+                if flag:
+                    inner = rows
+                    rows = b.shape[0]
+                else:
+                    inner = rows // 2
+                return inner, rows
         """
-        out = self._transform(src)
-        # x is a param, so re-assignment generates x_v1; reads of x after rebinding → x_v1
-        assert "x_v1 = some_call(x)" in out
-        assert "y = x_v1" in out
+        emitted = self._transform(
+            source, {"a": TensorMeta((8,), DataType.FP32), "b": TensorMeta((2,), DataType.FP32)}
+        )
+        namespace = {}
+        exec(emitted, namespace)
+        assert namespace["f"](None, None, flag) == expected
+
+    def test_runtime_if_preserves_agreeing_shape_folds(self):
+        emitted = self._transform(
+            """
+            def f(a, flag):
+                if flag:
+                    rows = a.shape[0]
+                else:
+                    rows, = a.shape
+                return rows
+            """,
+            {"a": TensorMeta((8,), DataType.FP32)},
+        )
+        assert "return 8" in emitted
 
     def test_rebound_tensor_shape_reads_current_value(self):
         """Dimension arithmetic after a parameter rebind uses its new tensor."""
@@ -1744,8 +1723,8 @@ class TestVariableRebinding:
             (1, 128),
         )
 
-    def test_alias_skips_collision(self):
-        """Generated alias skips names already defined by the user."""
+    def test_user_version_suffix_is_preserved(self):
+        """A version-like spelling remains an independent user variable."""
         src = """
             def f():
                 x = a
@@ -1753,8 +1732,7 @@ class TestVariableRebinding:
                 x = c
         """
         out = self._transform(src)
-        # x_v1 is taken by user, so rebinding of x should skip to x_v2
-        assert "x_v2 =" in out
+        assert "x = c" in out
         assert "x_v1 = b" in out
 
     @pytest.mark.parametrize(
@@ -1792,12 +1770,6 @@ class TestVariableRebinding:
         assert deps.elts[0].id == expected, out
 
     def test_if_branch_rebind_not_renamed(self):
-        """Assignments inside if branches are not alpha-renamed.
-
-        The Parser handles if-branch variables via leak_vars=True (variables
-        are visible after the if), so renaming here would produce an alias
-        that only conditionally exists, breaking code after the if.
-        """
         src = """
             def f():
                 t = a
@@ -1825,8 +1797,7 @@ class TestVariableRebinding:
         assert "t_v1" not in out
         assert "y = t" in out
 
-    def test_parallel_for_rebind_with_bridge(self):
-        """Two parallel for loops assigning the same variable get a bridge assignment."""
+    def test_sibling_loops_preserve_carry_name(self):
         src = """
             def f():
                 for i in range(n):
@@ -1836,12 +1807,9 @@ class TestVariableRebinding:
                 y = x
         """
         out = self._transform(src)
-        # Bridge assignment inserted before the second loop
-        assert "x_v1 = x" in out
-        # Both LHS and RHS inside the second loop use x_v1
-        assert "x_v1 = some_op(x_v1)" in out
-        # Final read uses the latest alias
-        assert "y = x_v1" in out
+        assert "x_v1" not in out
+        assert "x = some_op(x)" in out
+        assert "y = x" in out
 
     def test_for_induction_shadows_scalar_alias_and_restores_it(self):
         out = self._transform("""
@@ -1855,12 +1823,11 @@ class TestVariableRebinding:
                     after_inner(i)
                 after_outer(i)
         """)
-        assert "for i in range(i_v1):" in out
-        assert "for i in range(i):" in out
+        assert out.count("for i in range(i):") == 2
         assert "before_inner(i)" in out
         assert "inner(i)" in out
         assert "after_inner(i)" in out
-        assert "after_outer(i_v1)" in out
+        assert "after_outer(i)" in out
 
     def test_for_induction_shadows_folded_shape_and_restores_it(self):
         out = self._transform(
@@ -1940,8 +1907,7 @@ class TestVariableRebinding:
                 consume(x, result)
         """)
         # Branch outputs update the carry inside the loop; only result escapes.
-        # Restoring the original spelling x here would read 99 instead of 100.
-        assert "consume(x_v1, result)" in out
+        assert "consume(x, result)" in out
 
     @pytest.mark.parametrize(
         ("wrapper", "transparent"),
@@ -1957,7 +1923,7 @@ class TestVariableRebinding:
     )
     def test_loop_yield_ownership_boundaries(self, wrapper, transparent):
         source = f"{wrapper}\n    nested = pl.yield_(1)\nresult = pl.yield_(2)"
-        names = BodyTransformer._loop_yield_targets(ast.parse(source).body)
+        names = ControlFlowParser.loop_yield_names(ast.parse(source).body)
         assert names == ({"nested", "result"} if transparent else {"result"})
 
     def test_nested_loop_yield_does_not_publish_outer_induction(self):
@@ -1971,18 +1937,9 @@ class TestVariableRebinding:
                         x = pl.yield_(x + 1)
                 consume(x)
         """)
-        assert "consume(x_v1)" in out
+        assert "consume(x)" in out
 
     def test_parallel_for_simple_rebind(self):
-        """Two sibling for loops, each a *fresh* (non-loop-carried) local of the
-        same name, are left untouched.
-
-        ``x`` is written before it is read in each loop body, so it is a fresh
-        per-loop local — not a carried value.  The renamer must NOT bridge it:
-        a bridge ``x_v1 = x`` would read loop ``i``'s local outside loop ``i``.
-        Both loops keep ``x`` and ``y`` reads it directly; the parser scopes
-        the sibling bodies, exactly as for a hand-written ``@pl.program``.
-        """
         src = """
             def f():
                 for i in range(n):
@@ -1996,14 +1953,6 @@ class TestVariableRebinding:
         assert "y = x" in out  # reads the leaked `x` directly, no bridge
 
     def test_parallel_for_carried_rebind(self):
-        """A genuine carry across sibling loops still gets a bridge.
-
-        Loop ``j`` reads ``acc`` (the value loop ``i`` left) before writing it
-        — even though the write ``acc = tmp`` is staged through a temporary and
-        is not self-referential.  ``acc`` is upward-exposed, so the renamer must
-        bridge it (``acc_v1 = acc``) to thread the carried value across the
-        loop boundary.
-        """
         src = """
             def f():
                 for i in range(n):
@@ -2014,8 +1963,8 @@ class TestVariableRebinding:
                 y = acc
         """
         out = self._transform(src)
-        assert "acc_v1 = acc" in out  # carried value bridged across the boundary
-        assert "y = acc_v1" in out
+        assert "acc_v1" not in out
+        assert "y = acc" in out
 
     def test_sibling_loops_reuse_inner_local_no_bridge(self):
         """Regression: a loop-local reused across sibling loops is not bridged.
@@ -2062,14 +2011,6 @@ class TestVariableRebinding:
         assert "use(vlen)" in out
 
     def test_if_branch_local_intra_rebind_kept(self):
-        """A branch-local rebound *within* one branch still gets versioned.
-
-        ``x`` is assigned twice inside the same then-branch — a genuine
-        straight-line rebind — so the second write is aliased to ``x_v1`` and
-        the in-branch read follows it.  Only *cross-branch* reuse is exempt.
-        The read is kept inside the branch so ``x`` is defined on every path
-        that reaches it.
-        """
         src = """
             def f(c):
                 if c:
@@ -2078,8 +2019,8 @@ class TestVariableRebinding:
                     use(x)
         """
         out = self._transform(src)
-        assert "x_v1 = 2" in out  # intra-branch rebind still versioned
-        assert "use(x_v1)" in out  # in-branch read follows the rename
+        assert "x = 2" in out
+        assert "use(x)" in out
 
     def test_single_for_loop_carried_unchanged(self):
         """A single for loop with loop-carried variable is NOT renamed."""
@@ -2189,9 +2130,8 @@ class TestInferReturnType:
         ann = _infer_return_type(func_def, meta, ["out"])
         assert ann == "tuple[pl.Tensor, pl.Scalar[pl.TASK_ID]]"
 
-    def test_explicit_tuple_element_without_globals_stays_symbolic(self):
-        """No ``py_globals`` (or an unknown name) leaves the annotation as-is —
-        folding only substitutes names bound to module int/float/bool constants."""
+    def test_explicit_tuple_element_only_keeps_declared_symbolic_dimensions(self):
+        """An unresolved factory local cannot appear in the generated signature."""
         func_def = _parse_func(
             """
             def f(out) -> tuple[pl.Tensor[[BATCH, 128], pl.FP32], pl.Tensor]:
@@ -2199,8 +2139,10 @@ class TestInferReturnType:
             """
         )
         meta = {"out": self._meta()}
+        assert _infer_return_type(func_def, meta, ["out"]) is None
+        meta["out"] = self._meta((DynDim("BATCH", "BATCH", 32), 32))
         ann = _infer_return_type(func_def, meta, ["out"])
-        assert ann == "tuple[pl.Tensor[[BATCH, 128], pl.FP32], pl.Tensor[[32, 32], pl.FP32]]"
+        assert ann == "tuple[pl.Tensor[[BATCH, 128], pl.FP32], pl.Tensor[[BATCH, 32], pl.FP32]]"
 
     @pytest.mark.parametrize("return_expr", ["tid", "0", "tid + 1"])
     def test_scalar_return_annotation_preserved_for_any_expression(self, return_expr):
@@ -3998,6 +3940,498 @@ def test_constexpr_branch_rebinding_survives_specialization(mode, condition, tak
     assert namespace["select"]() == (2 if taken else 1)
 
 
+@pytest.fixture(params=["program", "jit"])
+def parse_bindings(request, tmp_path):
+    """Feed the same function through both public parser input forms."""
+
+    def parse(body):
+        signature = "a: pl.Tensor[[16], pl.FP16], b: pl.Tensor[[16], pl.FP32], flag: pl.Scalar[pl.BOOL]"
+        source = f"def f({signature}):\n" + textwrap.indent(textwrap.dedent(body).strip(), "    ")
+        if request.param == "jit":
+            path = tmp_path / "bindings.py"
+            source = "@pl.jit\n" + source
+            path.write_text(source)
+            namespace = {"pl": pl}
+            exec(compile(source, str(path), "exec"), namespace)
+            return namespace["f"].specialize()
+        method = source.replace("def f(", "def f(self, ")
+        source = "@pl.program\nclass Bindings:\n" + textwrap.indent("@pl.function\n" + method, "    ")
+        return pl.parse_program(source)
+
+    return parse
+
+
+def _binding_body(program: ir.Program) -> list[ir.Stmt]:
+    func = program.get_function("f")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    return list(func.body.stmts)
+
+
+def test_binding_changes_type_then_merges(parse_bindings):
+    program = parse_bindings("""
+        x = a
+        if flag:
+            x = a
+            x = pl.cast(x, pl.FP32)
+        else:
+            x = b
+        return x
+    """)
+    branch = _binding_body(program)[1]
+    assert isinstance(branch, ir.IfStmt)
+    assert not branch.return_vars
+    after = passes.convert_to_ssa()(program)
+    passes.run_verifier()(after)
+    branch, returned = _binding_body(after)[-2:]
+    assert isinstance(branch, ir.IfStmt) and isinstance(returned, ir.ReturnStmt)
+    assert any(v.same_as(returned.value[0]) for v in branch.return_vars)
+    assert isinstance(returned.value[0].type, ir.TensorType) and returned.value[0].type.dtype == DataType.FP32
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_incompatible_sibling_bindings(parse_bindings, live):
+    body = """
+        if flag:
+            tmp = a
+        else:
+            tmp = b
+        RETURN
+    """.replace("RETURN", "return tmp" if live else "tmp = 1\n        return tmp")
+    if live:
+        with pytest.raises(ParserTypeError, match="Cannot reassign 'tmp' with a different type"):
+            parse_bindings(body)
+    else:
+        passes.run_verifier()(passes.convert_to_ssa()(parse_bindings(body)))
+
+
+def test_else_cannot_read_then_local(parse_bindings):
+    with pytest.raises(UndefinedVariableError, match="Undefined variable 'tmp'"):
+        parse_bindings("""
+            if flag:
+                tmp = a
+            else:
+                tmp = pl.cast(tmp, pl.FP32)
+            return b
+        """)
+
+
+@pytest.mark.parametrize("header", ["for i in pl.range(2)", "while flag"])
+def test_incompatible_backedge_after_outer_read(parse_bindings, header):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'value' with a different type"):
+        parse_bindings(f"""
+            value = a
+            {header}:
+                value = pl.cast(value, pl.FP32)
+            return b
+        """)
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+def test_zero_trip_type_conflict_at_transfer(parse_bindings, transfer):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'value' with a different type"):
+        parse_bindings(f"""
+            value = a
+            for i in pl.range(2):
+                value = b
+                {transfer}
+            return value
+        """)
+
+
+def test_loop_index_and_sibling_locals(parse_bindings):
+    program = parse_bindings("""
+        i = 10
+        for i in pl.range(i):
+            tile = pl.load(a, [0], [16])
+        for j in pl.range(i):
+            tile = pl.load(b, [0], [8])
+        return i
+    """)
+    initial, first, second, returned = _binding_body(program)
+    assert isinstance(initial, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+    assert isinstance(first, ir.ForStmt) and isinstance(second, ir.ForStmt)
+    assert initial.var.same_as(first.stop) and initial.var.same_as(second.stop)
+    assert returned.value[0].same_as(initial.var)
+    passes.run_verifier()(passes.convert_to_ssa()(program))
+
+
+@pytest.mark.parametrize("terminator", ["break", "continue"])
+def test_terminating_branch_bindings(parse_bindings, terminator):
+    program = parse_bindings(f"""
+        x = 0
+        for i in pl.range(2):
+            if flag:
+                x = pl.const(2, pl.INT32)
+                x = 1
+                {terminator}
+            else:
+                x = i
+            x = x + 1
+        return x
+    """)
+    initial, loop, returned = _binding_body(program)
+    assert isinstance(initial, ir.AssignStmt) and isinstance(loop, ir.ForStmt)
+    assert isinstance(returned, ir.ReturnStmt) and returned.value[0].same_as(initial.var)
+    branch = loop.body.stmts.stmts[0]
+    assert isinstance(branch, ir.IfStmt)
+    write, transfer = branch.then_body.stmts.stmts[-2:]
+    assert isinstance(write, ir.AssignStmt) and write.var.same_as(initial.var)
+    assert isinstance(transfer, ir.BreakStmt if terminator == "break" else ir.ContinueStmt)
+    passes.run_verifier()(passes.convert_to_ssa()(passes.ctrl_flow_transform()(program)))
+
+
+def test_graph_capture_restores_scalar(parse_bindings):
+    program = parse_bindings("""
+        index = 0
+        with pl.graph("recording"):
+            index = 1
+            with pl.at(level=pl.Level.CORE_GROUP) as index:
+                tile = pl.load(b, [0], [16])
+                pl.store(tile, [0], b)
+        return index
+    """)
+    initial, graph, returned = _binding_body(program)
+    assert isinstance(initial, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+    assert isinstance(graph, ir.GraphScopeStmt) and isinstance(graph.body, ir.SeqStmts)
+    write = graph.body.stmts[0]
+    assert isinstance(write, ir.AssignStmt)
+    assert write.var.same_as(initial.var)
+    assert returned.value[0].same_as(write.var)
+    passes.run_verifier()(passes.convert_to_ssa()(program))
+
+
+def test_graph_task_id_does_not_merge_with_sibling_branch(parse_bindings):
+    program = parse_bindings("""
+        if flag:
+            ready = pl.system.task_dummy(deps=[])
+        else:
+            with pl.graph("rec"):
+                ready = pl.system.task_dummy(deps=[])
+                with pl.at(level=pl.Level.CORE_GROUP, deps=[ready]):
+                    tile = pl.load(b, [0], [16])
+                    pl.store(tile, [0], b)
+        return b
+    """)
+    branch = _binding_body(program)[0]
+    assert isinstance(branch, ir.IfStmt)
+    (then_ready,) = ir.flatten_to_stmts(branch.then_body.stmts)
+    (graph,) = ir.flatten_to_stmts(branch.else_body.stmts)
+    assert isinstance(then_ready, ir.AssignStmt) and isinstance(graph, ir.GraphScopeStmt)
+    graph_ready, consumer = ir.flatten_to_stmts(graph.body)
+    assert isinstance(consumer, ir.InCoreScopeStmt) and isinstance(graph_ready, ir.AssignStmt)
+    assert consumer.attrs["manual_dep_edges"][0].same_as(graph_ready.var)
+    assert not graph_ready.var.same_as(then_ready.var)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        ssa = passes.convert_to_ssa()(program)
+        branch = _binding_body(ssa)[0]
+        assert isinstance(branch, ir.IfStmt)
+        assert not branch.return_vars
+        assert not branch.else_body.yield_values
+        outlined = passes.outline_graph_scopes()(ssa)
+        recorded = outlined.get_function("rec")
+        assert recorded is not None and recorded.func_type == ir.FunctionType.Graph
+        passes.run_verifier()(outlined)
+
+
+def test_graph_capture_restores_typed_write(parse_bindings):
+    program = parse_bindings("""
+        selected = a
+        with pl.graph("recording"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(b, [0], [16])
+                selected = pl.store(tile, [0], b)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[selected]):
+                tile = pl.load(b, [0], [16])
+                pl.store(tile, [0], b)
+        tensor = selected
+        selected = 1
+        return selected
+    """)
+    initial, graph, tensor, final, returned = _binding_body(program)
+    assert isinstance(initial, ir.AssignStmt) and isinstance(final, ir.AssignStmt)
+    assert isinstance(tensor, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+    assert isinstance(graph, ir.GraphScopeStmt) and isinstance(graph.body, ir.SeqStmts)
+    assert initial.var.name_hint == final.var.name_hint == "selected"
+    assert not initial.var.same_as(final.var)
+    assert returned.value[0].same_as(final.var)
+    producer, consumer = (s for s in graph.body.stmts if isinstance(s, ir.InCoreScopeStmt))
+    assert isinstance(producer.body, ir.SeqStmts)
+    stored = producer.body.stmts[-1]
+    assert isinstance(stored, ir.AssignStmt) and tensor.value.same_as(stored.var)
+    assert consumer.attrs["manual_dep_edges"][0].same_as(producer.attrs["task_id_var"])
+    passes.run_verifier()(passes.convert_to_ssa()(program))
+
+
+def test_recaptured_graph_tensor_uses_last_dispatch_write(parse_bindings):
+    program = parse_bindings("""
+        selected = a
+        with pl.graph("recording"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(a, [0], [16])
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[selected]) as selected:
+                tile = pl.load(b, [0], [16])
+                selected = pl.store(tile, [0], b)
+        return selected
+    """)
+    after = passes.convert_to_ssa()(program)
+    passes.run_verifier()(after)
+    returned = _binding_body(after)[-1]
+    assert isinstance(returned, ir.ReturnStmt) and isinstance(returned.value[0].type, ir.TensorType)
+    assert returned.value[0].type.dtype == DataType.FP32
+
+
+@pytest.mark.parametrize("other", ["continue", "return a"])
+def test_nested_loop_transfers_keep_zero_trip_type(parse_bindings, other):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'value' with a different type"):
+        parse_bindings(f"""
+            value = a
+            for i in pl.range(2):
+                value = i
+                if flag:
+                    break
+                else:
+                    {other}
+            return value
+        """)
+
+
+@pytest.mark.parametrize("read", ["else:\n                    return value", "return value"])
+def test_continue_reconciles_even_when_the_outer_read_is_on_another_path(parse_bindings, read):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'value' with a different type"):
+        parse_bindings(f"""
+            value = a
+            for i in pl.range(2):
+                if flag:
+                    value = i
+                    continue
+                {read}
+            return b
+        """)
+
+
+def test_conditional_task_id_is_owned_by_graph(parse_bindings):
+    program = parse_bindings("""
+        ready = pl.system.task_dummy(deps=[])
+        with pl.graph("rec"):
+            if flag:
+                ready = None
+        return ready
+    """)
+    outer, graph, returned = _binding_body(program)
+    assert isinstance(outer, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+    assert returned.value[0].same_as(outer.var)
+    assert isinstance(graph, ir.GraphScopeStmt)
+    assert all(not var.same_as(outer.var) for var in ir.collect_def_vars(graph.body))
+
+
+@pytest.mark.parametrize("read_inside", [True, False])
+def test_conditional_graph_task_id_shadows_tensor(parse_bindings, read_inside):
+    body = """
+        x = a
+        with pl.graph("rec"):
+            if flag:
+                x = None
+            INSIDE
+        return x
+    """.replace("INSIDE", "tmp = x" if read_inside else "")
+    if read_inside:
+        with pytest.raises(ParserTypeError, match="Cannot reassign 'x' with a different type"):
+            parse_bindings(body)
+    else:
+        initial, _, returned = _binding_body(parse_bindings(body))
+        assert isinstance(initial, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+        assert returned.value[0].same_as(initial.var)
+
+
+@pytest.mark.parametrize("header", ["if flag", "for i in pl.range(2)", "while flag"])
+@pytest.mark.parametrize("read_selected", [True, False])
+def test_conditional_graph_recapture_conflict_on_read(parse_bindings, header, read_selected):
+    body = f"""
+        selected = a
+        with pl.graph("rec"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(a, [0], [16])
+            {header}:
+                with pl.at(level=pl.Level.CORE_GROUP, deps=[selected]) as selected:
+                    tile = pl.load(b, [0], [16])
+                    selected = pl.store(tile, [0], b)
+        return {"selected" if read_selected else "a"}
+    """
+    if read_selected:
+        with pytest.raises(
+            ParserTypeError, match=r"Cannot reassign 'selected' with a different type: was .*FP16.*got .*FP32"
+        ):
+            parse_bindings(body)
+    else:
+        passes.run_verifier()(passes.convert_to_ssa()(parse_bindings(body)))
+
+
+def test_graph_recapture_merges_both_tensor_writes(parse_bindings):
+    program = parse_bindings("""
+        c = pl.cast(a, pl.FP32)
+        selected = a
+        with pl.graph("rec"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(a, [0], [16])
+            if flag:
+                with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                    tile = pl.load(b, [0], [16])
+                    selected = pl.store(tile, [0], b)
+            else:
+                with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                    tile = pl.load(c, [0], [16])
+                    selected = pl.store(tile, [0], c)
+        return selected
+    """)
+    after = passes.convert_to_ssa()(program)
+    passes.run_verifier()(after)
+    func = after.get_function("f")
+    cast, _, graph, returned = _binding_body(after)
+    assert func is not None and isinstance(cast, ir.AssignStmt)
+    assert isinstance(graph, ir.GraphScopeStmt) and isinstance(returned, ir.ReturnStmt)
+    branch = next(stmt for stmt in ir.flatten_to_stmts(graph.body) if isinstance(stmt, ir.IfStmt))
+    index = next(i for i, var in enumerate(branch.return_vars) if var.same_as(returned.value[0]))
+    for arm, destination in [(branch.then_body, func.params[1]), (branch.else_body, cast.var)]:
+        scope = next(stmt for stmt in arm.stmts.stmts if isinstance(stmt, ir.InCoreScopeStmt))
+        store = ir.flatten_to_stmts(scope.body)[-1]
+        assert isinstance(store, ir.AssignStmt) and isinstance(store.value, ir.Call)
+        assert store.value.args[-1].same_as(destination)
+        # The else arm may copy its store to the common pre-SSA destination.
+        yielded = arm.yield_values[index]
+        if not yielded.same_as(store.var):
+            copy = arm.stmts.stmts[-1]
+            assert isinstance(copy, ir.AssignStmt) and copy.value.same_as(store.var)
+            assert yielded.same_as(copy.var)
+
+
+@pytest.mark.parametrize("transfer", ["", "break", "continue"])
+def test_loop_graph_recapture_carries_compatible_write(parse_bindings, transfer):
+    program = parse_bindings(f"""
+        selected = b
+        with pl.graph("rec"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(b, [0], [16])
+            for i in pl.range(2):
+                with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                    # Force a fresh FP32 Var for the final write.
+                    selected = a
+                    tile = pl.load(b, [0], [16])
+                    selected = pl.store(tile, [0], b)
+                {transfer}
+        return selected
+    """)
+    after = passes.convert_to_ssa()(passes.ctrl_flow_transform()(program))
+    passes.run_verifier()(after)
+    graph, returned = _binding_body(after)[-2:]
+    assert isinstance(graph, ir.GraphScopeStmt) and isinstance(returned, ir.ReturnStmt)
+    loop = next(stmt for stmt in ir.flatten_to_stmts(graph.body) if isinstance(stmt, ir.ForStmt))
+    assert any(var.same_as(returned.value[0]) for var in loop.return_vars)
+
+
+def test_loop_backedge_reads_restored_graph_tensor(parse_bindings):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'selected' with a different type"):
+        parse_bindings("""
+            selected = a
+            for i in pl.range(2):
+                prior = selected
+                with pl.graph("rec"):
+                    with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                        tile = pl.load(a, [0], [16])
+                    if flag:
+                        with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                            tile = pl.load(b, [0], [16])
+                            selected = pl.store(tile, [0], b)
+            return b
+        """)
+
+
+@pytest.mark.parametrize("transfer", ["break", "continue"])
+def test_graph_recapture_conflict_on_one_loop_edge(parse_bindings, transfer):
+    with pytest.raises(ParserTypeError, match="Cannot reassign 'selected' with a different type"):
+        parse_bindings(f"""
+            selected = a
+            with pl.graph("rec"):
+                with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                    tile = pl.load(a, [0], [16])
+                for i in pl.range(2):
+                    if flag:
+                        with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                            tile = pl.load(b, [0], [16])
+                            selected = pl.store(tile, [0], b)
+                        {transfer}
+            return selected
+        """)
+
+
+@pytest.mark.parametrize("targets, axes", [("a, cols", [1, 0]), ("a, a", [1])])
+def test_shape_unpack_reads_dynamic_axes_before_rebinding_tensor(targets, axes):
+    transformer = BodyTransformer(
+        {"a": TensorMeta((DynDim("M", "M", 8), DynDim("N", "N", 16)), DataType.FP32)}, set()
+    )
+    tree = transformer.visit(ast.parse(f"{targets} = a.shape"))
+    assert isinstance(tree, ast.Module)
+    assert [ast.unparse(s) for s in tree.body] == [
+        f"{'cols' if len(axes) == 2 and i == 0 else 'a'} = pl.tensor.dim(a, {axis})"
+        for i, axis in enumerate(axes)
+    ]
+
+
+def test_packed_cast_shape_uses_tensor_cast_geometry():
+    @pl.jit
+    def kernel(a: pl.Tensor[[8, 16], pl.FP4E2M1X2]):
+        a = pl.cast(a, pl.BF16)
+        return a.shape
+
+    func = kernel.specialize().get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    returned = func.body.stmts[-1]
+    assert isinstance(returned, ir.ReturnStmt)
+    (shape,) = returned.value
+    assert isinstance(shape, ir.MakeTuple)
+    assert [v.value for v in shape.elements if isinstance(v, ir.ConstInt)] == [8, 32]
+
+
+def test_inline_rebound_parameter_keeps_body_local_slice_extent():
+    @pl.jit.inline
+    def sliced(a: pl.Tensor[[16], pl.FP32], cfg: pl.Tensor[[1], pl.INT32]):
+        n = pl.tensor.read(cfg, [0])
+        a = pl.slice(a, [n], [0])
+        return a
+
+    @pl.jit
+    def entry(a: pl.Tensor[[16], pl.FP32], cfg: pl.Tensor[[1], pl.INT32]):
+        view = sliced(a, cfg)
+        return pl.tensor.read(view, [0])
+
+    program = entry.specialize()
+    passes.run_verifier()(passes.inline_functions()(passes.convert_to_ssa()(program)))
+
+
+def test_rebound_parameter_preserves_anchored_entry_extent():
+    M = pl.dynamic("M")
+    N = pl.dynamic("N")
+
+    @pl.jit
+    def kernel(a: pl.Tensor[[M], pl.FP32], b: pl.Tensor[[N], pl.FP32]):
+        pl.func_attr({"split_aic": True})
+        _entry_a_dim_0 = 1  # An authored name must remain independent of the saved extent.
+        a = b
+        out = pl.create_tensor([M], pl.FP32)
+        return out, a, _entry_a_dim_0
+
+    after = passes.convert_to_ssa()(kernel.specialize())
+    passes.run_verifier()(after)
+    func = after.get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    create = func.body.stmts[-2]
+    assert isinstance(create, ir.AssignStmt) and isinstance(create.var.type, ir.TensorType)
+    a_type, b_type = (v.type for v in func.params)
+    assert isinstance(a_type, ir.TensorType) and isinstance(b_type, ir.TensorType)
+    extent = create.var.type.shape[0]
+    assert extent.same_as(a_type.shape[0]) and not extent.same_as(b_type.shape[0])
+
+
 @pytest.mark.parametrize("iterations", [0, 4])
 def test_jit_while_graph_capture_becomes_taskid_carry(iterations):
     """Native SSA carries completion; full codegen rejects orchestration while."""
@@ -4145,12 +4579,11 @@ def test_jit_conditional_capture_preserves_sibling_loop_carry(enabled):
         assert launches[0].deps[0].unique_id == carries[0].unique_id
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_jit_branch_merge_preserves_last_capture_binding(enabled):
+def test_jit_branch_merge_preserves_last_capture_binding():
     """A branch-local rebind must export latest, rather than its first capture."""
 
     @pl.jit
-    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]):
+    def chain(c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], enabled: pl.Scalar[pl.BOOL]):
         with pl.manual_scope():
             with pl.at(level=pl.Level.CORE_GROUP) as seed:
                 pl.store(pl.load(c, [0, 0], [128, 128]), [0, 0], c)
@@ -4331,7 +4764,7 @@ def test_jit_graph_tensor_rebinding_with_same_name_task_capture_is_exported(writ
     (selected,) = (
         var
         for var in ir.collect_def_vars(graph.body)
-        if var.name_hint == "selected_v1" and isinstance(var.type, ir.TensorType)
+        if var.name_hint == "selected" and isinstance(var.type, ir.TensorType)
     )
     assert value.same_as(selected)
 
@@ -4372,7 +4805,7 @@ def test_jit_graph_capture_keeps_tensor_written_in_device_body(repeat_capture, o
     (selected,) = (
         var
         for var in ir.collect_def_vars(device_scope.body)
-        if var.name_hint == "selected_v1" and isinstance(var.type, ir.TensorType)
+        if var.name_hint == "selected" and isinstance(var.type, ir.TensorType)
     )
     assert value.same_as(selected)
     if overwrite:
@@ -4519,11 +4952,12 @@ def test_jit_dispatch_capture_then_tensor_assignment(capture_kind, write_scope):
     returned = function.body.stmts[-1]
     assert isinstance(returned, ir.ReturnStmt)
     (value,) = returned.value
-    (original,) = (
+    original, *reassignments = (
         stmt.var
         for stmt in function.body.stmts
-        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "selected_v1"
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "selected"
     )
+    assert all(var.same_as(original) for var in reassignments)
     assert value.same_as(original)
 
 
@@ -4555,11 +4989,12 @@ def test_jit_dispatch_capture_then_scalar_assignment(capture_kind):
     returned = function.body.stmts[-1]
     assert isinstance(returned, ir.ReturnStmt)
     (value,) = returned.value
-    (original,) = (
+    original, *reassignments = (
         stmt.var
         for stmt in function.body.stmts
-        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "index_v1"
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "index"
     )
+    assert all(var.same_as(original) for var in reassignments)
     assert value.same_as(original)
 
 
@@ -4783,11 +5218,12 @@ def test_jit_dispatch_capture_then_task_id_array_assignment(recorded):
     function = pl.parse_program(specialize("Before", [ctx])).get_function("f")
     assert function is not None
     assert isinstance(function.body, ir.SeqStmts)
-    (original,) = (
+    original, *reassignments = (
         stmt.var
         for stmt in function.body.stmts
-        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "ids_v1"
+        if isinstance(stmt, ir.AssignStmt) and stmt.var.name_hint == "ids"
     )
+    assert all(var.same_as(original) for var in reassignments)
     runtime = next(stmt for stmt in function.body.stmts if isinstance(stmt, ir.RuntimeScopeStmt))
     assert isinstance(runtime.body, ir.SeqStmts)
     scope_body = runtime.body
@@ -4839,7 +5275,7 @@ def test_jit_dispatch_capture_then_rebinding_keeps_parameter_dim_immutable():
     (parameter,) = function.params
     assert isinstance(parameter.type, ir.TensorType)
     assert isinstance(value, ir.Var)
-    assert value.name_hint == "rows_v1"
+    assert value.name_hint == "rows"
     assert not value.same_as(parameter.type.shape[0])
 
 

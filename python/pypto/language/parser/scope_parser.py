@@ -12,7 +12,6 @@
 import ast
 import keyword as _keyword_mod
 import warnings
-from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -40,6 +39,7 @@ from .enum_utils import (
 )
 from .parser_state import FunctionContext, ParseCallbacks, ParserServices
 from .region_context import RegionContext
+from .scope_manager import DivergentBinding
 from .source_comments import SourceCommentTracker
 from .syntax_helpers import (
     is_cache_policy_marker,
@@ -1536,7 +1536,7 @@ class ScopeParser:
         # reads each one off the scope and threads it onto the synthesised Submit;
         # ``predicate`` in particular carries live SSA Vars (the operand tensor and
         # its indices), which ConvertToSSA versions via SubstScopeAttrs.
-        previous_capture = self._previous_dispatch_capture(optional_vars.id)
+        previous_capture = self.services.scope_manager.lookup_binding(optional_vars.id, stop_at_graph=True)
         tid_var = self.services.builder.var(optional_vars.id, ir.ScalarType(DataType.TASK_ID), span=span)
         self.bind_dispatch_capture(optional_vars.id, tid_var, span)
         scope_attrs = self.build_spmd_scope_attrs(
@@ -1677,11 +1677,8 @@ class ScopeParser:
                         self.services.builder.assign(loop_var, ir_op.tile.get_block_idx(span=span), span=span)
                         self.callbacks.body(stmt.body)
                 self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
-                # Leak vars to parent so post-store rebindings (e.g.
-                # ``out = pl.store(...)`` inside the body) remain visible to
-                # subsequent statements like ``return out``. Matches Python's
-                # own for-loop variable-leaking semantics.
-                self.services.scope_manager.exit_scope(leak_vars=True)
+                # Export body writes while keeping the hardware index local.
+                self.services.scope_manager.exit_scope(leak_vars=True, exclude_names={loop_var_name})
 
     def parse_split_aiv_for_loop(self, stmt: ast.For, iter_call: ast.Call) -> None:
         """Parse ``for aiv_id in pl.split_aiv(2, mode=...): body`` into a
@@ -1852,7 +1849,7 @@ class ScopeParser:
                 with self.regions.split_aiv_mode_context(split_mode):
                     self.callbacks.body(stmt.body)
                 self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
-                self.services.scope_manager.exit_scope(leak_vars=True)
+                self.services.scope_manager.exit_scope(leak_vars=True, exclude_names={loop_var_name})
 
     def merge_forward_sticky_dump(
         self,
@@ -1948,7 +1945,7 @@ class ScopeParser:
                 self.regions.distributed_hierarchy_context(scope_kind, level),
             ):
                 self.services.scope_manager.enter_scope(
-                    "graph" if scope_kind == ir.ScopeKind.Graph else "scope"
+                    {ir.ScopeKind.Graph: "graph", ir.ScopeKind.Reg: "reg"}.get(scope_kind, "scope")
                 )
                 self.callbacks.body(stmt.body)
                 self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
@@ -1959,7 +1956,11 @@ class ScopeParser:
                     {
                         name
                         for name, value in self.services.scope_manager.scopes[-1].items()
-                        if isinstance(value, ir.Expr) and is_dep_var_type(value.type)
+                        if (isinstance(value, ir.Expr) and is_dep_var_type(value.type))
+                        or (
+                            isinstance(value, DivergentBinding)
+                            and (is_dep_var_type(value.expected_type) or is_dep_var_type(value.got_type))
+                        )
                     }
                     if scope_kind == ir.ScopeKind.Graph
                     else None
@@ -1974,83 +1975,50 @@ class ScopeParser:
             if isinstance(value, ir.Var) and (local_task_ids is None or name not in local_task_ids)
         ]
         if local_task_ids:
-            self.restore_graph_rebinds(bindings, local_task_ids, span)
+            self._restore_shadowed_graph_bindings(bindings, local_task_ids)
             # A TaskId can hide an earlier assignment to a caller's tensor
             # in the symbol table. Check the actual IR definition by identity.
-            shadowed_tensors = {
+            shadowed_bindings = {
                 value.unique_id
                 for name in local_task_ids
-                if isinstance(value := self.services.scope_manager.lookup_var(name), ir.Var)
-                and isinstance(value.type, (ir.TensorType, ir.DistributedTensorType))
+                if isinstance(value := self.services.scope_manager.lookup_binding(name), ir.Var)
             }
-            if shadowed_tensors:
+            if shadowed_bindings:
                 exported.extend(
                     var
                     for var in ir.collect_def_vars(scope.get_result().body)
-                    if var.unique_id in shadowed_tensors
+                    if var.unique_id in shadowed_bindings
                 )
         return exported
 
-    def restore_graph_rebinds(
-        self, bindings: dict[str, Any], local_task_ids: set[str], span: "ir.Span"
-    ) -> None:
+    def _restore_shadowed_graph_bindings(self, bindings: dict[str, Any], local_task_ids: set[str]) -> None:
         """Restore bindings shadowed by recorded TaskIds."""
-        if self.function.jit_graph_rebinds is None:
-            return
         manager = self.services.scope_manager
         for name in local_task_ids:
             captured = bindings[name]
-            outer = manager.lookup_var(name)
+            outer = manager.lookup_binding(name)
             entry = outer if isinstance(outer, (ir.Var, ir.ConstInt)) else None
             if (
                 isinstance(captured, ir.Var)
                 and (shadowed := self.capture_predecessor(captured, entry)) is not None
             ):
-                if entry is None or not shadowed.same_as(entry):
+                if isinstance(shadowed, DivergentBinding) or entry is None or not shadowed.same_as(entry):
                     manager.define_var(name, shadowed)
-                continue
-            for previous in self.graph_rebind_predecessors(name):
-                if isinstance(previous, int):
-                    manager.define_var(name, ir.ConstInt(previous, DataType.INDEX, span))
-                    break
-                if (value := manager.lookup_var(previous)) is not None:
-                    manager.define_var(name, value)
-                    break
-
-    def graph_rebind_predecessors(self, name: str) -> Iterator[str | int]:
-        aliases = self.function.jit_graph_rebinds or {}
-        # Each generated alias points to an older name or a folded dimension.
-        for _ in aliases:
-            previous = aliases.get(name)
-            if previous is None:
-                break
-            yield previous
-            if isinstance(previous, int):
-                break
-            name = previous
 
     def remember_graph_dispatch_tensor(
         self, attrs: "list[tuple[str, Any]] | None", bindings: dict[str, Any]
     ) -> None:
         """Keep a captured dispatch's actual tensor write as its typed predecessor."""
-        if not self.function.jit_graph_rebinds or not self.regions.is_inside_scope(ir.ScopeKind.Graph):
+        if not self.regions.is_inside_scope(ir.ScopeKind.Graph):
             return
         tid = next((value for key, value in attrs or () if key == "task_id_var"), None)
         if not isinstance(tid, ir.Var):
             return
         name = tid.name_hint
-        for binding_name, value in reversed(bindings.items()):
-            if (
-                isinstance(value, ir.Var)
-                and isinstance(value.type, (ir.TensorType, ir.DistributedTensorType))
-                and (binding_name == name or name in self.graph_rebind_predecessors(binding_name))
-            ):
-                self.function.shadowed_capture_bindings[tid.unique_id] = value
-                manager = self.services.scope_manager
-                current = manager.lookup_var(name)
-                if isinstance(current, ir.Var) and current.same_as(value):
-                    manager.define_var(name, tid)
-                break
+        value = bindings.get(name)
+        if isinstance(value, ir.Var) and isinstance(value.type, (ir.TensorType, ir.DistributedTensorType)):
+            self.function.shadowed_capture_bindings[tid.unique_id] = value
+            self.services.scope_manager.define_var(name, tid, allow_redef=True)
 
     def parse_graph_scope(
         self, stmt: ast.With, context_expr: ast.Call, optional_vars: "ast.expr | None" = None
@@ -2148,7 +2116,11 @@ class ScopeParser:
             )
 
         capture_name = optional_vars.id if isinstance(optional_vars, ast.Name) else None
-        previous_capture = self._previous_dispatch_capture(capture_name) if capture_name is not None else None
+        previous_capture = (
+            self.services.scope_manager.lookup_binding(capture_name, stop_at_graph=True)
+            if capture_name is not None
+            else None
+        )
         calendar_hash = (
             self.dispatch.parse_calendar_hash_kwarg("pl.graph()", [keywords["calendar_hash"]])
             if "calendar_hash" in keywords
@@ -2252,7 +2224,11 @@ class ScopeParser:
         # pending-comment stack here and re-push it so the scope, emitted
         # next, absorbs them.
         capture_name = optional_vars.id if isinstance(optional_vars, ast.Name) else None
-        previous_capture = self._previous_dispatch_capture(capture_name) if capture_name is not None else None
+        previous_capture = (
+            self.services.scope_manager.lookup_binding(capture_name, stop_at_graph=True)
+            if capture_name is not None
+            else None
+        )
         tid_var = self.emit_scope_task_id_placeholder(scope_attrs, span)
         if tid_var is not None and isinstance(optional_vars, ast.Name):
             self.bind_dispatch_capture(optional_vars.id, tid_var, span)
@@ -2503,17 +2479,6 @@ class ScopeParser:
 
         return attrs if attrs else None
 
-    def _previous_dispatch_capture(self, name: str) -> Any:
-        # Graph completion IDs belong to the recording. Crossing its lexical
-        # boundary would turn a shadowing capture into a write to the caller.
-        manager = self.services.scope_manager
-        for kind, bindings in zip(reversed(manager.scope_types), reversed(manager.scopes), strict=True):
-            if name in bindings:
-                return bindings[name]
-            if kind == "graph":
-                break
-        return None
-
     def _finalize_dispatch_capture(
         self, name: str, tid: "ir.Var", previous_capture: Any, span: "ir.Span"
     ) -> "ir.Var":
@@ -2525,18 +2490,27 @@ class ScopeParser:
             isinstance(previous_capture, ir.Var)
             and isinstance(previous_capture.type, ir.ScalarType)
             and previous_capture.type.dtype == DataType.TASK_ID
+            and manager.can_write_var(previous_capture, tid.type)
             and not manager.strict_ssa
         ):
+            # The incoming TaskId is the mutable SSA destination. A tensor
+            # written during this dispatch now lies underneath that identity.
+            shadowed = self.function.shadowed_capture_bindings.get(tid.unique_id)
+            if isinstance(shadowed, DivergentBinding) or (
+                shadowed is not None and not is_dep_var_type(shadowed.type)
+            ):
+                self.function.shadowed_capture_bindings[previous_capture.unique_id] = shadowed
             manager.define_var(name, previous_capture, span=span)
             return self.callbacks.assign(name, tid, span)
         return tid
 
     def bind_dispatch_capture(self, name: str, tid: "ir.Var", span: "ir.Span") -> None:
         manager = self.services.scope_manager
-        if self.function.jit_graph_rebinds is not None:
-            previous = manager.lookup_var(name)
-            if isinstance(previous, (ir.Var, ir.ConstInt)) and not previous.same_as(tid):
-                self.function.shadowed_capture_bindings[tid.unique_id] = previous
+        previous = manager.lookup_binding(name)
+        if isinstance(previous, DivergentBinding) or (
+            isinstance(previous, (ir.Var, ir.ConstInt)) and not previous.same_as(tid)
+        ):
+            self.function.shadowed_capture_bindings[tid.unique_id] = previous
         manager.define_var(name, tid, span=span)
 
     def capture_predecessor(
@@ -2545,12 +2519,12 @@ class ScopeParser:
         stop_at: "ir.Var | ir.ConstInt | None" = None,
         *,
         allow_task_array: bool = False,
-    ) -> "ir.Var | ir.ConstInt | None":
+    ) -> "ir.Var | ir.ConstInt | DivergentBinding | None":
         """Find the prior typed binding, stopping at a visible outer binding if given."""
         predecessors = self.function.shadowed_capture_bindings
         while (previous := predecessors.get(capture.unique_id)) is not None:
             if (
-                isinstance(previous, ir.ConstInt)
+                isinstance(previous, (ir.ConstInt, DivergentBinding))
                 or not is_dep_var_type(previous.type)
                 or (allow_task_array and isinstance(previous.type, ir.ArrayType))
                 or (stop_at is not None and previous.same_as(stop_at))
@@ -2645,7 +2619,7 @@ class ScopeParser:
         for node in ast.walk(stmt):
             if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Store):
                 continue
-            binding = self.services.scope_manager.lookup_var(node.id)
+            binding = self.services.scope_manager.lookup_binding(node.id)
             if isinstance(binding, ir.Var) and isinstance(binding.type, ir.ScalarType):
                 if binding.unique_id not in seen_bindings:
                     seen_bindings.add(binding.unique_id)

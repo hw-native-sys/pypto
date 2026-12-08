@@ -7,12 +7,13 @@ shapes both.
 
 ## Concept
 
-PyPTO's IR is **SSA**: every binding is written exactly once. That is invisible in
-straight-line code — the parser renames `x` for you as often as you rebind it — but at a
-loop boundary or a branch merge it becomes visible, because there is no single place for
-the compiler to put the second write.
+The parser preserves source names. Straight-line assignments can change a variable's
+type. A value carried into another iteration or read after a conditional must have
+compatible types on the paths that reach that read. Sibling branches can use the same
+name for independent temporaries of different types. In `for i in pl.range(i)`, the bound
+uses the outer `i`, and the loop index stays local to the body.
 
-`pl.yield_` is the answer. It names the value that leaves a scope:
+`pl.yield_` explicitly names the value that leaves a scope:
 
 - In a loop, the yielded value becomes the next iteration's input and, after the last
   iteration, the loop's result.
@@ -21,8 +22,8 @@ the compiler to put the second write.
 
 You do not always write `yield_` yourself. Rebinding a name inside a loop is the ordinary
 way to accumulate, and the parser turns it into a carried value for you — `init_values=`
-plus `yield_` is the same thing spelled out, and it is mandatory only for `pl.while_`. A
-branch that produces a value, on the other hand, must always yield from both arms.
+plus `yield_` is the same thing spelled out, and it is mandatory only for `pl.while_`. Assignments
+to a common name in both branches can also produce an implicit result.
 Everything else on this page is a variation on those rules.
 
 Four loop constructs share one syntax and differ only in what the compiler is told:
@@ -143,8 +144,7 @@ runtime call and cannot appear anywhere else.
 
 ### Conditionals
 
-A branch that produces a value must yield from **both** arms, with the same number and
-types of values:
+For an explicit branch result, yield the same number and types of values from both arms.
 
 ```python
 for i, (prev,) in pl.range(4, init_values=(init,)):
@@ -160,11 +160,11 @@ nothing in either arm.
 
 ### SSA, and when you have to think about it
 
-Write ordinary Python — rebind names freely. The parser renames:
+Compatible assignments share a variable until SSA conversion.
 
 ```python
 result = pl.mul(x, 2.0)
-result = pl.add(result, 1.0)      # fine; the parser produces two bindings
+result = pl.add(result, 1.0)      # SSA conversion versions both definitions
 ```
 
 `@pl.function(strict_ssa=True)` makes the parser reject a rebind instead, which is

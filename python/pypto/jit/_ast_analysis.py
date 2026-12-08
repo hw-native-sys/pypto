@@ -180,7 +180,7 @@ def body_local_names(func: Any) -> frozenset[str]:
 
     A local shadows a same-named module or closure binding, so anything that
     folds a free name must consult this first. The specializer applies the same
-    rule through ``BodyTransformer._used_names``; keeping one definition here
+    rule through ``BodyTransformer._local_names``; keeping one definition here
     is what stops a folded value and the emitted source from disagreeing.
     """
     return _definition_local_names(get_func_def(func))

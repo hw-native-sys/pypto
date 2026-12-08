@@ -170,7 +170,7 @@ class SpanTracker:
         Returns ``None`` when no source map is active or the line is absent
         (e.g. a synthesized statement) — the caller then emits the generated
         coordinates. The mapped span underlines from the statement's original
-        start column (#1612: alpha-renaming makes exact end columns unreliable).
+        start column (#1612: specialization can change expression widths).
 
         Map entries hold AST coordinates, so the column needs the same
         0-to-1-indexed shift as any other span. No byte-to-character correction

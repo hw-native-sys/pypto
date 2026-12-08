@@ -175,6 +175,10 @@ Graph 的完成任务号。它复用 `pl.at`/`pl.spmd` 已有的 Submit 元数�
 不得跨界。编译产物可以用新参数再次调用，但 Definition 缓存属于每次
 orchestration run，不属于 Python callable 的整个生命周期。
 
+在 `@pl.program` 和 `@pl.jit` 中，录制体内的 dispatch 可以通过 `as ready` 复用张量或
+标量的名字。同一次录制中后续的 dispatch 可以使用 `deps=[ready]`。离开 Graph 后，该名字
+重新指向被 TaskId 遮蔽的值，包括被捕获的 dispatch 在其体内用该名字写入的张量。
+
 ### 子函数返回的张量会保留 shape 和 dtype
 
 特化会给每个生成的参数打上具体的 shape 和 dtype，因此子函数返回的张量必须能追溯到某个来源。
@@ -419,7 +423,7 @@ ir.compile(program, output_dir="build/out", backend_type=BackendType.Ascend910)
 
 它不接受 `config=`：这里不跑任何 Pass，`RunConfig` 没有可配置的东西。只有当每个张量参数都带完整形状注解时才能省略采样实参 —— 裸 `pl.Tensor` 没有形状可读。
 
-> 两个特化出相同程序的 kernel，是在 **Pass 之后**才相等，而不是之前：特化器会重命名 SSA 重绑定的局部量（`out` 变成 `out_v1`），规范化会消除这个差异。要和手写 `@pl.program` 断言等价，请比较 `lower()` 的结果。
+> JIT 特化保留局部变量名。手写程序和特化后的 kernel 使用相同的解析器绑定规则。要检查运行所配置 Pass 后的等价性，请比较 `lower()` 的结果。
 
 另有三个访问器可以在不做任何特化的情况下读取签名：`param_names`（按声明顺序）、`output_param_names`（`pl.Out[...]` 与 `pl.InOut[...]` 参数，同样按声明顺序）、以及 `__name__`。
 

@@ -31,7 +31,7 @@ def compile_eager_kernel(jit: JITFunction, *meta: torch.Tensor | int, output_dir
     from pypto.ir.compile import _compile_artifact  # noqa: PLC0415
 
     specialization, _ = jit._resolve_specialization(meta, {}, allow_signature_mode=True)
-    program, _ = jit._compile_to_program_with_rename_map(
+    program = jit._compile_to_program(
         specialization.tensor_meta,
         specialization.scalar_dtypes,
         specialization.constexpr_values,

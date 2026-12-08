@@ -16,6 +16,7 @@ import re
 import runpy
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 
 import pypto.language as pl
@@ -26,6 +27,7 @@ from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit import decorator
 from pypto.jit._specialize_body import BodyTransformer
 from pypto.jit._specialize_types import TensorMeta
+from pypto.jit.specializer import SpecializeContext, specialize
 from pypto.runtime import ExecutionMode, RunConfig
 
 
@@ -212,6 +214,110 @@ def conditional_shape_rebind(src: pl.Tensor[[1, 32], pl.FP32], dst: pl.InOut[pl.
     with pl.simt_scope(dims=(32, 1, 1)):
         pl.simt.store(dst, (0, n - 32), pl.const(1.0, pl.FP32))
     return dst
+
+
+def test_simt_private_assignment_does_not_merge_with_sibling_branch():
+    @pl.jit.aiv
+    def kernel(dst: pl.InOut[pl.Tensor[[1, 4], pl.FP32]], flag: pl.Scalar[pl.BOOL]):
+        if flag:
+            x = 1
+            with pl.simt_scope(dims=(1, 1, 1)):
+                pl.simt.store(dst, (0, x), pl.const(1.0, pl.FP32))
+        else:
+            with pl.simt_scope(dims=(1, 1, 1)):
+                x = 2
+                pl.simt.store(dst, (0, x), pl.const(1.0, pl.FP32))
+        return dst
+
+    func = kernel.specialize().get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    branch = func.body.stmts[0]
+    assert isinstance(branch, ir.IfStmt)
+    then_x, _ = ir.flatten_to_stmts(branch.then_body.stmts)
+    (simt,) = ir.flatten_to_stmts(branch.else_body.stmts)
+    assert isinstance(simt, ir.SimtScopeStmt) and isinstance(then_x, ir.AssignStmt)
+    private_x, store = ir.flatten_to_stmts(simt.body)
+    assert isinstance(private_x, ir.AssignStmt) and isinstance(store, ir.EvalStmt)
+    assert isinstance(store.expr, ir.Call) and isinstance(store.expr.args[1], ir.MakeTuple)
+    assert store.expr.args[1].elements[1].same_as(private_x.var)
+    assert not private_x.var.same_as(then_x.var)
+
+
+def test_simt_private_type_change_does_not_rebind_loop_input():
+    @pl.jit.aiv
+    def kernel(dst: pl.InOut[pl.Tensor[[1, 4], pl.FP32]], count: pl.Scalar[pl.INDEX]):
+        x = 1
+        while x < count:
+            with pl.simt_scope(dims=(1, 1, 1)):
+                x = pl.const(2, pl.INT32)
+                pl.simt.store(dst, (0, x), pl.const(1.0, pl.FP32))
+            x = x + 1
+        return dst
+
+    func = kernel.specialize().get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    initial_x, loop, _ = func.body.stmts
+    assert isinstance(initial_x, ir.AssignStmt) and isinstance(loop, ir.WhileStmt)
+    simt, update = ir.flatten_to_stmts(loop.body.stmts)
+    assert isinstance(simt, ir.SimtScopeStmt) and isinstance(update, ir.AssignStmt)
+    private_x, _ = ir.flatten_to_stmts(simt.body)
+    assert isinstance(private_x, ir.AssignStmt)
+    assert update.var.same_as(initial_x.var)
+    assert not private_x.var.same_as(initial_x.var)
+
+
+def test_simt_store_target_can_shadow_divergent_outer_binding():
+    source = textwrap.dedent("""
+        def kernel(dst: pl.InOut[pl.Tensor[[1, 4], pl.FP32]], flag: pl.Scalar[pl.BOOL]):
+            x = dst
+            if flag:
+                x = 1
+            with pl.simt_scope(dims=(1, 1, 1)):
+                x = 2
+                pl.simt.store(dst, (0, x), pl.const(1.0, pl.FP32))
+            return dst
+    """)
+    context = SpecializeContext(
+        func_name="kernel",
+        source=source,
+        func_type="aiv",
+        level=None,
+        param_names=["dst", "flag"],
+        tensor_meta={"dst": TensorMeta((1, 4), DataType.FP32)},
+        scalar_dtypes={"flag": DataType.BOOL},
+    )
+    func = pl.parse_program(specialize("Program", [context])).get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    scope = func.body.stmts[-2]
+    assert isinstance(scope, ir.SimtScopeStmt)
+    private, store = ir.flatten_to_stmts(scope.body)
+    assert isinstance(private, ir.AssignStmt) and isinstance(store, ir.EvalStmt)
+    assert isinstance(store.expr, ir.Call) and isinstance(store.expr.args[1], ir.MakeTuple)
+    assert store.expr.args[1].elements[1].same_as(private.var)
+
+
+@pytest.mark.parametrize("setup", ["x = dst\n        if flag:\n            x = 1", "x = 1"])
+def test_simt_launch_overwrites_incompatible_binding(setup):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.SIMT)
+    def helper(self, dst: pl.InOut[pl.Tensor[[32], pl.FP32]]):
+        pl.simt.store(dst, (0,), pl.const(1.0, pl.FP32))
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, dst: pl.Tensor[[32], pl.FP32], flag: pl.Scalar[pl.BOOL]) -> pl.Tensor[[32], pl.FP32]:
+        {setup}
+        x = pl.simt.launch(self.helper, dst, block_dims=(32, 1, 1), result_param_indices=(0,))
+        return x
+""")
+    func = program.get_function("kernel")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    launch, returned = func.body.stmts[-2:]
+    assert isinstance(launch, ir.SimtLaunchStmt) and isinstance(returned, ir.ReturnStmt)
+    assert returned.value[0].same_as(launch.results[0])
+    ir.assert_structural_equal(launch.results[0].type, func.params[0].type)
+    passes.run_verifier()(passes.convert_to_ssa()(program))
 
 
 def test_while_keeps_folded_shape_after_simt_private_write():
@@ -960,9 +1066,11 @@ def test_public_simt_interface_examples_device_compile(tmp_path, filename, entry
     script = """
 import runpy
 import sys
+import textwrap
 from pathlib import Path
 from pypto import CacheConfig
 from pypto.backend import BackendType
+from pypto.jit.specializer import SpecializeContext, specialize
 from pypto.runtime import ExecutionMode, RunConfig
 from pypto.runtime.kernel_compiler import KernelCompiler
 
@@ -1066,6 +1174,7 @@ def test_simt_interfaces_device_compile(tmp_path, entry_name):
     script = """
 import runpy
 import sys
+import textwrap
 from pathlib import Path
 from pypto.runtime.kernel_compiler import KernelCompiler
 
@@ -1103,6 +1212,7 @@ def test_remainder_acceptance_ignores_host_fp_mode(flush, corruption):
 import math
 import runpy
 import sys
+import textwrap
 import pytest
 import torch
 

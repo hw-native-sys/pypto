@@ -24,6 +24,7 @@ from pypto.language.parser.diagnostics import (
     InvalidOperationError,
     ParserError,
     ParserTypeError,
+    SSAViolationError,
 )
 from pypto.language.parser.diagnostics.renderer import ErrorRenderer
 
@@ -295,19 +296,6 @@ class TestTypeMismatchReassignment:
         assert isinstance(create_stmt.var.type, ir.TensorType)
         assert ir.structural_equal(mul_stmt.var.type, create_stmt.var.type)
 
-    def test_reassign_different_shape_raises(self):
-        """Reassigning with a different tensor shape raises ParserTypeError."""
-
-        with pytest.raises(ParserTypeError, match="Cannot reassign"):
-
-            @pl.function
-            def func(  # noqa: F841
-                x: pl.Tensor[[16, 16], pl.FP32],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
-                t = pl.create_tensor([16, 16], dtype=pl.FP32)  # noqa: F841
-                t = pl.create_tensor([4, 4], dtype=pl.FP32)  # different shape  # noqa: F841
-                return x
-
     def test_reassign_inferred_matmul_valid_shape_survives_ssa(self):
         """Rebinding preserves the inferred RHS view for SSA to version."""
 
@@ -321,6 +309,7 @@ class TestTypeMismatchReassignment:
                 acc = pl.matmul(av, bv, out_dtype=pl.FP32)
                 return acc
 
+        ir.assert_structural_equal(Program, pl.parse_program(ir.python_print(Program)))
         after = pypto.passes.convert_to_ssa()(Program)
         printed = ir.python_print(after)
         assert "valid_shape=[17, 24]" in printed
@@ -335,8 +324,8 @@ class TestTypeMismatchReassignment:
             "pl.Tensor[[32, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.NZ, valid_shape=[17, 24])]",
         ],
     )
-    def test_valid_shape_rebinding_does_not_relax_other_type_fields(self, result_type):
-        """Valid-region refinement does not permit dtype, shape, stride or layout changes."""
+    def test_binding_storage_contract(self, result_type):
+        """Sequential writes can change storage contract, a live merge cannot."""
         source = f"""
 @pl.program
 class Program:
@@ -346,8 +335,23 @@ class Program:
         acc = b
         return acc
 """
-        with pytest.raises(ParserTypeError, match="Cannot reassign"):
-            pl.parse(source)
+        program = pl.parse_program(source)
+        func = program.get_function("main")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        first, second, returned = func.body.stmts
+        assert isinstance(first, ir.AssignStmt) and isinstance(second, ir.AssignStmt)
+        assert isinstance(returned, ir.ReturnStmt)
+        assert first.var.name_hint == second.var.name_hint == "acc"
+        assert not first.var.same_as(second.var)
+        assert second.var.same_as(returned.value[0])
+        assert ir.structural_equal(second.var.type, func.params[1].type)
+        pypto.passes.run_verifier()(pypto.passes.convert_to_ssa()(program))
+        for header in ("if flag", "for i in pl.range(1)", "while flag"):
+            conditional = source.replace("self, a:", "self, flag: pl.Scalar[pl.BOOL], a:").replace(
+                "        acc = b", f"        {header}:\n            acc = b"
+            )
+            with pytest.raises(ParserTypeError, match="Cannot reassign 'acc' with a different type"):
+                pl.parse(conditional)
 
 
 class TestBugClassErrorsAreNotWrapped:
@@ -476,6 +480,82 @@ class TestBugClassErrorsAreNotWrapped:
             def bad_kernel(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.BF16]:
                 result: pl.Tensor[[64], pl.BF16] = pl.tensor.cast(x, target_type=pl.BF16)
                 return result
+
+
+def test_returning_loop_body_keeps_zero_trip_binding():
+    @pl.program
+    class Program:
+        @pl.function
+        def main(self, count: pl.Scalar[pl.INDEX], a: pl.Tensor[[4], pl.FP32]):
+            value = a
+            for i in pl.range(count):
+                copied = pl.add(value, 1.0)
+                value = i
+                return pl.slice(copied, [1], [value])
+            return value
+
+    func = Program.get_function("main")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    initial, _, returned = func.body.stmts
+    assert isinstance(initial, ir.AssignStmt) and isinstance(returned, ir.ReturnStmt)
+    assert returned.value[0].same_as(initial.var)
+
+
+def test_strict_ssa_branch_cannot_overwrite_outer_binding():
+    with pytest.raises(SSAViolationError, match="Variable 'x' is already defined"):
+
+        @pl.function(strict_ssa=True)
+        def overwrite(a: pl.Tensor[[4], pl.FP32], b: pl.Tensor[[4], pl.FP32], flag: pl.Scalar[pl.BOOL]):
+            x = a
+            if flag:
+                x = b
+            return x
+
+    @pl.function(strict_ssa=True)
+    def fresh(b: pl.Tensor[[4], pl.FP32], flag: pl.Scalar[pl.BOOL]):
+        if flag:
+            y = b
+            pl.add(y, 1.0)
+        return b
+
+    assert isinstance(fresh, ir.Function)
+
+
+def test_strict_ssa_recorded_dispatch_restores_task_id():
+    @pl.function(strict_ssa=True)
+    def record(a: pl.Tensor[[4], pl.FP32]):
+        with pl.graph("rec"):
+            with pl.at(level=pl.Level.CORE_GROUP) as selected:
+                tile = pl.load(a, [0], [4])
+                selected = pl.store(tile, [0], a)
+            with pl.at(level=pl.Level.CORE_GROUP, deps=[selected]):
+                tile = pl.load(a, [0], [4])
+                pl.store(tile, [0], a)
+        return selected
+
+    assert isinstance(record.body, ir.SeqStmts)
+    graph = record.body.stmts[0]
+    assert isinstance(graph, ir.GraphScopeStmt)
+    first, second = (s for s in ir.flatten_to_stmts(graph.body) if isinstance(s, ir.InCoreScopeStmt))
+    assert second.attrs["manual_dep_edges"][0].same_as(first.attrs["task_id_var"])
+
+
+def test_authored_valid_shape_on_reassignment_is_preserved():
+    program = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function
+    def main(self, x: pl.Tensor[[16, 16], pl.FP32]):
+        v = pl.tensor.set_validshape(x, 8, 16)
+        v: pl.Tensor[[16, 16], pl.FP32, pl.TensorView(valid_shape=[8, 16])] = pl.tensor.mul(x, x)
+        return v
+""")
+    func = pypto.passes.convert_to_ssa()(program).get_function("main")
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    first, second, _ = func.body.stmts
+    assert isinstance(first, ir.AssignStmt) and isinstance(second, ir.AssignStmt)
+    ir.assert_structural_equal(first.var.type, second.value.type)
+    ir.assert_structural_equal(first.var.type, second.var.type)
 
 
 if __name__ == "__main__":

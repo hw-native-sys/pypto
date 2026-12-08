@@ -14,7 +14,7 @@
 ///
 /// Three linear sweeps, each visiting every node once:
 ///
-///   1. ``ScopeIndex``    -- definition scopes, matmul provenance, and tile use counts.
+///   1. ``ScopeIndex``    -- definition scopes, matmul provenance, and tile/carry use counts.
 ///                           Scope membership and exclusive uses can be checked without
 ///                           scanning the loop body for each carry.
 ///   2. ``CarryAnalyzer`` -- decides, per carry, the valid shape to declare. Reads types
@@ -30,6 +30,7 @@
 
 #include "pypto/ir/transforms/utils/narrow_loop_carry.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -62,6 +63,13 @@ namespace narrow_loop_carry {
 
 namespace {
 
+bool HasPositiveTripCount(const ForStmtPtr& loop) {
+  auto start = As<ConstInt>(loop->start_);
+  auto stop = As<ConstInt>(loop->stop_);
+  auto step = As<ConstInt>(loop->step_);
+  return start && stop && step && step->value_ > 0 && start->value_ < stop->value_;
+}
+
 /// Recognize a split-K update that runs directly before the loop's yield and
 /// overwrites its input on the first iteration of a statically nonempty loop.
 AssignStmtPtr FindPredicatedInitUpdate(const ForStmtPtr& loop) {
@@ -72,10 +80,8 @@ AssignStmtPtr FindPredicatedInitUpdate(const ForStmtPtr& loop) {
   auto call = update ? As<Call>(update->value_) : nullptr;
   if (!IsOp(call, "tile.matmul_acc") || call->args_.size() != 4) return nullptr;
 
+  if (!HasPositiveTripCount(loop)) return nullptr;
   auto start = As<ConstInt>(loop->start_);
-  auto stop = As<ConstInt>(loop->stop_);
-  auto step = As<ConstInt>(loop->step_);
-  if (!start || !stop || !step || step->value_ <= 0 || start->value_ >= stop->value_) return nullptr;
   // Simplify may already have folded the first-iteration test for a one-trip loop.
   if (auto constant = As<ConstBool>(call->args_[3])) return constant->value_ ? update : nullptr;
   auto eq = As<Eq>(call->args_[3]);
@@ -154,9 +160,11 @@ class ScopeIndex : public IRVisitor {
     return it == defining_call_.end() ? nullptr : it->second;
   }
 
+  [[nodiscard]] bool IsUnread(const Var* var) const { return !uses_.count(var); }
+
   [[nodiscard]] bool HasOneTileUse(const Var* var) const {
-    auto it = tile_uses_.find(var);
-    return it != tile_uses_.end() && it->second == 1;
+    auto it = uses_.find(var);
+    return it != uses_.end() && it->second == 1;
   }
 
   [[nodiscard]] bool IsMatmulResult(const ExprPtr& expr) const {
@@ -191,7 +199,7 @@ class ScopeIndex : public IRVisitor {
 
  protected:
   void VisitVarLike_(const VarPtr& op) override {
-    if (As<TileType>(op->GetType())) ++tile_uses_[op.get()];
+    if (As<TileType>(op->GetType()) || As<IterArg>(op)) ++uses_[op.get()];
   }
 
   // References to an IterArg read the carry. Only its loop header reads the seed.
@@ -277,7 +285,7 @@ class ScopeIndex : public IRVisitor {
   std::map<const Stmt*, std::pair<size_t, size_t>> loop_span_;
   std::map<const Var*, CallPtr> defining_call_;
   std::map<const Var*, TypePtr> matmul_results_;
-  std::map<const Var*, size_t> tile_uses_;
+  std::map<const Var*, size_t> uses_;
 };
 
 struct CarryDecision {
@@ -298,7 +306,12 @@ class CarryAnalyzer : public IRVisitor {
  protected:
   void VisitStmt_(const ForStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    Decide(op, tensor_mode_ ? nullptr : FindPredicatedInitUpdate(op));
+    // A straight-line, nonempty loop whose carry is never read overwrites
+    // its seed before it is observable, even when the seed aliases an input.
+    bool overwrites_seed = tensor_mode_ && HasPositiveTripCount(op) &&
+                           std::all_of(op->body_->stmts_->stmts_.begin(), op->body_->stmts_->stmts_.end(),
+                                       [](const StmtPtr& stmt) { return As<AssignStmt>(stmt) != nullptr; });
+    Decide(op, tensor_mode_ ? nullptr : FindPredicatedInitUpdate(op), overwrites_seed);
   }
 
   void VisitStmt_(const WhileStmtPtr& op) override {
@@ -339,7 +352,8 @@ class CarryAnalyzer : public IRVisitor {
   }
 
   template <typename LoopPtr>
-  void Decide(const LoopPtr& loop, const AssignStmtPtr& predicated_update = nullptr) {
+  void Decide(const LoopPtr& loop, const AssignStmtPtr& predicated_update = nullptr,
+              bool overwrites_seed = false) {
     const auto& iter_args = loop->iter_args_;
     if (iter_args.empty()) return;
     const auto yields = loop->body_->yield_values_;
@@ -347,11 +361,17 @@ class CarryAnalyzer : public IRVisitor {
 
     for (size_t i = 0; i < iter_args.size(); ++i) {
       if (tensor_mode_) {
-        auto narrowed = NarrowedTensorValidShape(As<TensorType>(iter_args[i]->GetType()),
-                                                 As<TensorType>(index_.MatmulProductType(yields[i])));
         auto seed = AsVarLike(iter_args[i]->initValue_);
-        if (narrowed && seed && IsOp(index_.DefiningCall(seed.get()), "tensor.create") &&
-            index_.IsMatmulResult(yields[i]) && ExtentsAreVisibleBefore(*narrowed, loop)) {
+        if (!seed) continue;
+        TypePtr result_type;
+        if (overwrites_seed && index_.IsUnread(iter_args[i].get())) {
+          result_type = yields[i]->GetType();
+        } else if (IsOp(index_.DefiningCall(seed.get()), "tensor.create")) {
+          result_type = index_.MatmulProductType(yields[i]);
+        }
+        auto narrowed =
+            NarrowedTensorValidShape(As<TensorType>(iter_args[i]->GetType()), As<TensorType>(result_type));
+        if (narrowed && ExtentsAreVisibleBefore(*narrowed, loop)) {
           decisions_[static_cast<const Var*>(iter_args[i].get())] = {std::move(*narrowed), std::nullopt};
         }
         continue;
@@ -479,8 +499,8 @@ class CarryRewriter : public IRMutator {
     }
     if (tensor_mode_ && IsOp(call, "tensor.matmul_acc") && OperandsMoved(op->value_, value)) {
       auto acc_type = As<TensorType>(call->args_[0]->GetType());
-      if (acc_type && acc_type->shape_.size() == 2 && acc_type->tensor_view_ &&
-          !acc_type->tensor_view_->valid_shape.empty()) {
+      if (!acc_type || acc_type->shape_.size() != 2) return BindResult(op, assign, value);
+      if (const auto& view = acc_type->tensor_view_; view && !view->valid_shape.empty()) {
         // Keep matmul_acc's public deducer unchanged. Narrow its fresh SSA
         // result explicitly to the repaired carry's region before yielding it.
         auto raw = std::make_shared<Var>(op->var_->name_hint_ + "_full", value->GetType(), op->span_);
@@ -708,7 +728,6 @@ class CarryRewriter : public IRMutator {
     for (const auto& extent : decision.valid_shape) visited_valid.push_back(VisitExpr(extent));
 
     if (tensor_mode_) {
-      if (!IsOp(index_.DefiningCall(seed.get()), "tensor.create")) return nullptr;
       auto narrowed = OpRegistry::GetInstance().Create(
           "tensor.set_validshape", {VisitExpr(seed), visited_valid[0], visited_valid[1]}, iter_arg->span_);
       auto narrowed_var =

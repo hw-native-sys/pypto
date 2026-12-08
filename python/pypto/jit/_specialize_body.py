@@ -9,26 +9,29 @@
 
 """Stateful AST body rewriting for JIT source specialization.
 
-Each transformer owns one function's tensor metadata, renaming, and lexical
+Each transformer owns one function's tensor metadata, folded dimensions, and lexical
 scope state. Metadata previews subclass the same transformer so their folding
 and rebinding rules stay aligned with emitted source.
 """
 
 import ast
 from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pypto.language.diagnostics import ParserError
-from pypto.pypto_core import arith, ir
+from pypto.pypto_core import DataType, arith, ir
 
 from . import _specialize_values as values
 from ._call_syntax import (
     GRAPH_DISPATCH_KEYWORDS,
     PLACEMENT_KEYWORDS,
     SUBMIT_DISPATCH_KEYWORDS,
+    call_operand,
     dependency_call,
+    writeback_return_operand,
 )
-from ._specialize_types import DynDim, TensorMeta
+from ._specialize_types import DynDim, TensorMeta, merge_tensor_metas
 
 if TYPE_CHECKING:
     from .specializer import SpecializeContext
@@ -41,6 +44,16 @@ def return_value(node: ast.Return | None) -> ast.expr | None:
     if node is None or (isinstance(node.value, ast.Constant) and node.value.value is None):
         return None
     return node.value
+
+
+def entry_binding_index(body: list[ast.stmt]) -> int:
+    """Insert generated bindings after the docstring and all function attributes."""
+    from pypto.language.parser.syntax_helpers import is_docstring_stmt, is_pl_call  # noqa: PLC0415
+
+    index = 1 if body and is_docstring_stmt(body[0]) else 0
+    while index < len(body) and is_pl_call(getattr(body[index], "value", None), "func_attr"):
+        index += 1
+    return index
 
 
 def _restore_bindings(
@@ -113,7 +126,7 @@ class BodyTransformer(ast.NodeTransformer):
         tensor_meta: dict[str, TensorMeta],
         dep_names: set[str],
         param_names: list[str] | None = None,
-        initial_used_names: set[str] | None = None,
+        local_names: set[str] | None = None,
         py_globals: Mapping[str, Any] | None = None,
         callee_contexts: "Mapping[str, SpecializeContext] | None" = None,
         dep_func_names: dict[str, str] | None = None,
@@ -141,6 +154,7 @@ class BodyTransformer(ast.NodeTransformer):
         # via ``_dyn_dim_expr`` so the annotation-only DynVar doesn't leak past
         # SSA conversion. Each DynVar anchors at the first parameter dim it's
         # bound to; the AST is built fresh per use site to avoid node sharing.
+        self._entry_dims: dict[str, str] = {}
         self._dynvar_anchors: dict[str, tuple[str, int]] = {}
         for pname, meta in tensor_meta.items():
             for i, dim in enumerate(meta.shape):
@@ -154,158 +168,95 @@ class BodyTransformer(ast.NodeTransformer):
         # constant values when all dimensions are static.  Used by visit_Name
         # to inline constants and by visit_Assign to suppress the assignment.
         self._shape_inlined: dict[str, int] = {}
-        # Alpha-renaming support: tracks how many times each local has been assigned
-        # (so we can generate x_v1, x_v2, ... on rebindings).
-        self._assign_count: dict[str, int] = {}
-        # Maps local variable name → current (latest) renamed alias.
-        # Empty until the variable is assigned a second time.
-        self._var_renames: dict[str, str] = {}
-        # Reverse map: generated alias → original user variable name.
-        # Used to rewrite error messages so users see their original names.
-        self._alias_to_original: dict[str, str] = {}
-        # Tracks the scope depth at which each variable was first assigned.
-        # Rebindings at a deeper scope (e.g. inside a for/with) are loop-carried
-        # updates and must NOT be renamed.
-        self._assign_depth: dict[str, int] = {}
-        self._scope_depth: int = 0
-        self._graph_captures: dict[str, str] | None = None
-        self.graph_rebinds: dict[str, str | int] = {}
-        self.has_scope_capture = False
-        self._simt_depth: int = 0
+        # Locals shadow Python globals even before their first assignment.
+        self._local_names = set(local_names or ()) | set(param_names or ()) | tensor_meta.keys()
+        self._runtime_shapes: set[str] = set()
+        self._conditional_shapes: set[str] = set()
+        self._graph_captures: set[str] | None = None
+        self._simt_depth = 0
         self._simt_runtime_names: set[str] = set()
-        self._while_runtime_names: set[str] = set()
-        # Pre-register function parameters as "already assigned at depth 0" so
-        # that body assignments like `x = pl.load(x, ...)` are treated as
-        # rebindings and get alpha-renamed to `x_v1`.
-        for name in param_names or []:
-            self._assign_count[name] = 1
-            self._assign_depth[name] = 0
-        # Track all names pre-defined by the user (params + all Store targets) to
-        # avoid generating aliases that collide with user-defined variables.
-        self._used_names: set[str] = (initial_used_names or set()) | set(param_names or [])
 
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    def _record_first_assign(self, var_name: str) -> None:
-        """Record a first (or tuple-unpack) assignment so later rebindings can be renamed."""
-        if var_name not in self._assign_count:
-            self._assign_count[var_name] = 1
-            self._assign_depth[var_name] = self._scope_depth
-        self._used_names.add(var_name)
-
-    def _rebind(self, var_name: str) -> str:
-        """Generate a fresh name for a rebinding of ``var_name``.
-
-        Returns the new name and updates ``_var_renames`` so subsequent reads
-        of ``var_name`` resolve to the new alias.  Skips candidate names that
-        are already used by the user to avoid collisions.
-        """
-        count = self._assign_count[var_name]
-        new_name = f"{var_name}_v{count}"
-        # Skip any candidate that collides with a user-defined name.
-        while new_name in self._used_names:
-            count += 1
-            new_name = f"{var_name}_v{count}"
-        self._assign_count[var_name] = count + 1
+    def _forget(self, name: str) -> None:
+        self._local_names.add(name)
+        self._shape_inlined.pop(name, None)
+        self._meta.pop(name, None)
         if self._graph_captures is not None:
-            folded = self._active_shape_fold(var_name)
-            previous = self._var_renames.get(var_name, var_name)
-            self.graph_rebinds[new_name] = previous if folded is None else folded
-        self._var_renames[var_name] = new_name
-        self._alias_to_original[new_name] = var_name
-        self._used_names.add(new_name)
-        return new_name
+            self._graph_captures.discard(name)
 
-    @property
-    def rename_map(self) -> dict[str, str]:
-        """Return mapping from generated alias → original user variable name."""
-        return dict(self._alias_to_original)
-
-    def _known_tensor_name(self, name: str) -> str | None:
-        """Resolve known metadata without falling back to a rebound parameter."""
-        current = self._var_renames.get(name, name)
-        if current == name and name in self._var_renames:
+    def tensor_meta(self, name: str) -> TensorMeta | None:
+        """Known metadata for the currently visible tensor binding."""
+        if self._graph_captures is not None and name in self._graph_captures:
             return None
-        return current if current in self._meta else None
+        return self._meta.get(name)
 
-    def _record_tensor_meta(self, name: str, meta: TensorMeta | None, *, reuses_name: bool = False) -> None:
-        """Keep metadata per emitted SSA name; invalidate conflicting scoped writes."""
-        if not reuses_name:
-            if meta is None:
-                self._meta.pop(name, None)
-            else:
-                self._meta[name] = meta
-        elif meta is None or meta != self._meta.get(name):
-            if name in self._alias_to_original:
-                self._meta.pop(name, None)
-            elif name in self._meta:
-                # Keep the original parameter metadata for its original version.
-                self._var_renames[name] = name
-        elif self._var_renames.get(name) == name:
-            self._var_renames.pop(name)
-
-    def _active_shape_fold(self, name: str) -> int | None:
-        # A fold from a forgotten sibling binding can still be needed after
-        # a constexpr branch, but cannot serve as this scope's predecessor.
-        if name in self._assign_count and name not in self._var_renames:
-            return self._shape_inlined.get(name)
+    def _assigned_tensor_meta(self, value: ast.expr | None) -> TensorMeta | None:
+        """Track exact shape/dtype facts after specializing a producer's operands."""
+        if isinstance(value, ast.Name):
+            return self.tensor_meta(value.id)
+        if not isinstance(value, ast.Call):
+            return None
+        destination = writeback_return_operand(value)
+        if isinstance(destination, ast.Name):
+            return self.tensor_meta(destination.id)
+        op = ast.unparse(value.func)
+        if op not in {"pl.cast", "pl.tensor.cast", "pl.create_tensor", "pl.tensor.create"}:
+            return None
+        create = op in {"pl.create_tensor", "pl.tensor.create"}
+        dtype = call_operand(value, 1, "dtype" if create else "target_type")
+        if (
+            not isinstance(dtype, ast.Attribute)
+            or not isinstance(dtype.value, ast.Name)
+            or dtype.value.id != "pl"
+        ):
+            return None
+        result_dtype = getattr(DataType, dtype.attr, None)
+        if not isinstance(result_dtype, DataType):
+            return None
+        if create:
+            shape = call_operand(value, 0, "shape")
+            if isinstance(shape, (ast.List, ast.Tuple)) and all(
+                isinstance(dim, ast.Constant) and type(dim.value) is int for dim in shape.elts
+            ):
+                layout = ir.TensorLayout.ND
+                if (layout_node := call_operand(value, 2, "layout")) is not None:
+                    spelling = ast.unparse(layout_node)
+                    if not spelling.startswith(("pl.TensorLayout.", "pl.")):
+                        return None
+                    layout = getattr(ir.TensorLayout, spelling.rsplit(".", 1)[-1], None)
+                    if not isinstance(layout, ir.TensorLayout):
+                        return None
+                return TensorMeta(
+                    tuple(cast(int, cast(ast.Constant, dim).value) for dim in shape.elts),
+                    result_dtype,
+                    layout,
+                )
+        else:
+            source = call_operand(value, 0, "input") or call_operand(value, 0, "tensor")
+            if isinstance(source, ast.Name) and (meta := self.tensor_meta(source.id)) is not None:
+                # Packed FP4 casts change the storage extent along the packing axis.
+                # Leave sub-byte geometry to tensor.cast's layout-aware deducer.
+                packed = (DataType.FP4E1M2X2, DataType.FP4E2M1X2)
+                if any(dt in packed or dt.get_bit() < 8 for dt in (meta.dtype, result_dtype)):
+                    return None
+                return replace(meta, dtype=result_dtype)
         return None
 
-    def _is_folded_graph_capture(self, name: str) -> bool:
-        # A capture of a folded name has an alias for the TaskId but no
-        # runtime predecessor for an assignment to reuse.
-        alias = self._var_renames.get(name)
-        return (
+    def _visit_simple_assign(self, node: ast.Assign | ast.AnnAssign) -> ast.stmt:
+        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+        assert isinstance(target, ast.Name)
+        # Evaluate the RHS (and any annotation) against the previous binding.
+        self.generic_visit(node)
+        if (
             self._graph_captures is not None
-            and alias is not None
-            and self._graph_captures.get(name) == alias
-            and isinstance(self.graph_rebinds.get(alias), int)
-        )
-
-    def _needs_alpha_rename(self, name: str) -> bool:
-        # A folded name has no IR binding for the Graph body to assign to.
-        return self._scope_depth == self._assign_depth[name] or (
-            self._graph_captures is not None
-            and (self._active_shape_fold(name) is not None or self._is_folded_graph_capture(name))
-        )
-
-    def _visit_simple_assign(self, node: ast.Assign) -> ast.stmt:
-        """Handle a single-target name assignment with alpha-renaming support."""
-        var_name = cast(ast.Name, node.targets[0]).id
-        source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
-        value_meta = self._meta.get(source) if source is not None else None
-        visited_value = self.visit(node.value)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
-        if var_name in self._assign_count:
-            # Only rename at the same scope where the variable was first defined.
-            # Rebindings at a deeper scope (inside for/with) are loop-carried
-            # updates — do not rename them.
-            if self._needs_alpha_rename(var_name):
-                new_name = self._rebind(var_name)
-                self._record_tensor_meta(new_name, value_meta)
-                new_node = ast.Assign(
-                    targets=[ast.Name(id=new_name, ctx=ast.Store())],
-                    value=visited_value,
-                )
-                ast.copy_location(new_node, node)
-                ast.fix_missing_locations(new_node)
-                return new_node
-            # Deeper scope: if the variable has an active rename (from a bridge
-            # assignment), apply it to the LHS so the loop body consistently
-            # uses the renamed alias (e.g. x_v1 = some_op(x_v1)).
-            if var_name in self._var_renames:
-                renamed = self._var_renames[var_name]
-                node.targets = [ast.Name(id=renamed, ctx=ast.Store())]
-            self._record_tensor_meta(self._var_renames.get(var_name, var_name), value_meta, reuses_name=True)
-            node.value = visited_value
+            and isinstance(node.value, ast.Call)
+            and ast.unparse(node.value.func) in {"pl.system.task_dummy", "pl.system.task_invalid"}
+        ):
+            self._graph_captures.add(target.id)
             return node
-        # First assignment: record and keep original name.
-        self._record_first_assign(var_name)
-        self._record_tensor_meta(var_name, value_meta)
-        node.value = visited_value
+        meta = self._assigned_tensor_meta(node.value)
+        self._forget(target.id)
+        if meta is not None:
+            self._meta[target.id] = meta
         return node
 
     def _visit_chained_assign(self, node: ast.Assign) -> list[ast.stmt]:
@@ -316,8 +267,6 @@ class BodyTransformer(ast.NodeTransformer):
         for target in node.targets:
             assignment = ast.copy_location(ast.Assign(targets=[target], value=value), node)
             assignments.append(self._visit_simple_assign(assignment))
-            # Clear an old inlined shape after reading the original RHS.
-            self._shape_inlined.pop(cast(ast.Name, target).id, None)
             value = ast.copy_location(ast.Name(id=first_name, ctx=ast.Load()), node.value)
         return assignments
 
@@ -345,14 +294,19 @@ class BodyTransformer(ast.NodeTransformer):
             )
         )
 
+    def _anchor_expr(self, name: str) -> ast.expr:
+        if name in self._entry_dims:
+            return ast.Name(self._entry_dims[name], ast.Load())
+        return self._dyn_dim_expr(*self._dynvar_anchors[name])
+
     def _shape_tuple_node(self, param_name: str) -> ast.Tuple:
         meta = self._meta[param_name]
         elts = [self._shape_dim_node(param_name, i) for i in range(len(meta.shape))]
         return ast.Tuple(elts=elts, ctx=ast.Load())
 
     def _shape_dim_node(self, param_name: str, dim_idx: int) -> ast.expr:
-        d = self._meta[param_name].shape[dim_idx]
-        if isinstance(d, DynDim) or param_name in self._alias_to_original:
+        d = self._meta[param_name].actual_dim(dim_idx)
+        if not isinstance(d, int):
             return self._dyn_dim_expr(param_name, dim_idx)
         return ast.Constant(value=d)
 
@@ -382,55 +336,39 @@ class BodyTransformer(ast.NodeTransformer):
         return cast("ast.stmt", self.generic_visit(node))
 
     def _needs_runtime_shape_write(self, name: str) -> bool:
-        return name in self._while_runtime_names or (
-            self._simt_depth > 0 and name in self._simt_runtime_names
-        )
+        return name in self._runtime_shapes or (self._simt_depth > 0 and name in self._simt_runtime_names)
 
     def _expand_shape_unpacking(
-        self, node: ast.Assign, param_name: str, target_names: list[ast.expr]
+        self, node: ast.Assign, param_name: str, targets: list[ast.expr]
     ) -> list[ast.stmt]:
-        """Expand known shape dimensions without introducing tuple values."""
         meta = self._meta[param_name]
         stmts: list[ast.stmt] = []
-        for i, (tgt, dim) in enumerate(zip(target_names, meta.shape, strict=True)):
-            if not isinstance(tgt, ast.Name):
+        # Read the original tensor for every axis. Rebinding the source is
+        # deferred until the end, and only its last occurrence is observable.
+        source_write: ast.stmt | None = None
+        for axis, target in enumerate(targets):
+            if not isinstance(target, ast.Name):
                 continue
-            if tgt.id in self._var_renames or self._needs_runtime_shape_write(tgt.id):
-                # Keep the current binding updated after scalar renaming or a
-                # conditional write. Folding only the source name would leave
-                # reads pointing at its old alias. Expand tuples into scalars
-                # because a tuple temporary is illegal inside SIMT.
-                value = (
-                    self._dyn_dim_expr(param_name, i)
-                    if isinstance(dim, DynDim) or param_name in self._alias_to_original
-                    else ast.Constant(value=dim)
-                )
-                assignment = ast.Assign(
-                    targets=[tgt], value=value, lineno=node.lineno, col_offset=node.col_offset
-                )
-                stmts.append(self._visit_simple_assign(assignment))
-            elif isinstance(dim, DynDim) or param_name in self._alias_to_original:
-                # Dynamic dim: emit M = pl.tensor.dim(<param>, i) so the
-                # DynVar name never appears as a runtime expression.
-                lhs_name = tgt.id
-                if lhs_name in self._assign_count:
-                    lhs_name = self._rebind(lhs_name)
-                else:
-                    self._record_first_assign(tgt.id)
-                stmts.append(
-                    ast.Assign(
-                        targets=[ast.Name(id=lhs_name, ctx=ast.Store())],
-                        value=self._dyn_dim_expr(param_name, i),
-                        lineno=node.lineno,
-                        col_offset=node.col_offset,
-                    )
-                )
+            dim = meta.actual_dim(axis)
+            if target.id == param_name:
+                source_write = None
+            self._forget(target.id)
+            if not isinstance(dim, int):
+                value = self._dyn_dim_expr(param_name, axis)
+            elif self._needs_runtime_shape_write(target.id):
+                value = ast.Constant(value=dim)
+                if target.id in self._conditional_shapes:
+                    self._shape_inlined[target.id] = dim
             else:
-                # Static dim: inline constant, suppress assignment
-                self._record_first_assign(tgt.id)
-                if self._is_folded_graph_capture(tgt.id):
-                    self._var_renames.pop(tgt.id)
-                self._shape_inlined[tgt.id] = dim
+                self._shape_inlined[target.id] = dim
+                continue
+            assignment = ast.copy_location(ast.Assign(targets=[target], value=value), node)
+            if target.id == param_name:
+                source_write = assignment
+            else:
+                stmts.append(assignment)
+        if source_write is not None:
+            stmts.append(source_write)
         return stmts
 
     def visit_Assign(self, node: ast.Assign) -> ast.stmt | list[ast.stmt] | None:
@@ -451,7 +389,7 @@ class BodyTransformer(ast.NodeTransformer):
             if is_pl_dynamic:
                 anchor = next(
                     (
-                        self._dynvar_anchors[target.id]
+                        target.id
                         for target in node.targets
                         if isinstance(target, ast.Name) and target.id in self._dynvar_anchors
                     ),
@@ -461,7 +399,7 @@ class BodyTransformer(ast.NodeTransformer):
                     return None
                 # The declaration is promoted, but its chained aliases still
                 # need the same runtime value even when only one is anchored.
-                node.value = ast.copy_location(self._dyn_dim_expr(*anchor), node.value)
+                node.value = ast.copy_location(self._anchor_expr(anchor), node.value)
 
         if len(node.targets) > 1 and all(isinstance(target, ast.Name) for target in node.targets):
             return self._visit_chained_assign(node)
@@ -473,7 +411,7 @@ class BodyTransformer(ast.NodeTransformer):
             and isinstance(node.value, ast.Attribute)
             and node.value.attr == "shape"
             and isinstance(node.value.value, ast.Name)
-            and (param_name := self._known_tensor_name(node.value.value.id)) is not None
+            and self.tensor_meta(param_name := node.value.value.id) is not None
         ):
             meta = self._meta[param_name]
             target_names = node.targets[0].elts
@@ -484,96 +422,42 @@ class BodyTransformer(ast.NodeTransformer):
         if (
             len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            # An active alias normally needs a scalar write. A capture
-            # backed by a folded shape has no scalar Var to update.
-            and (
-                node.targets[0].id not in self._var_renames
-                or self._is_folded_graph_capture(node.targets[0].id)
-            )
-            and not self._needs_runtime_shape_write(node.targets[0].id)
             and isinstance(node.value, ast.Subscript)
             and isinstance(node.value.value, ast.Attribute)
             and node.value.value.attr == "shape"
             and isinstance(node.value.value.value, ast.Name)
-            and node.value.value.value.id in self._meta
-            and node.value.value.value.id not in self._var_renames
+            and self.tensor_meta(node.value.value.value.id) is not None
             and isinstance(node.value.slice, ast.Constant)
             and isinstance(node.value.slice.value, int)
         ):
             param_name = node.value.value.value.id
             dim_idx = node.value.slice.value
-            dim = self._meta[param_name].shape[dim_idx]
-            if not isinstance(dim, DynDim):
-                self._var_renames.pop(node.targets[0].id, None)
-                self._shape_inlined[node.targets[0].id] = dim
-                self._record_first_assign(node.targets[0].id)
-                return None
+            dim = self._meta[param_name].actual_dim(dim_idx)
+            if isinstance(dim, int):
+                name = node.targets[0].id
+                self._forget(name)
+                runtime = self._needs_runtime_shape_write(name)
+                if not runtime or name in self._conditional_shapes:
+                    self._shape_inlined[name] = dim
+                node.value = ast.copy_location(ast.Constant(value=dim), node.value)
+                return node if runtime else None
 
-        # Default: visit the RHS first (applies existing renames to operands),
-        # then handle rebinding rename on the LHS.
         if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             return self._visit_simple_assign(node)
 
-        # Keep destructuring as one assignment so all RHS reads see the
-        # previous iteration, including when two loop-carried values swap.
-        if self._while_runtime_names:
-            for target in node.targets:
-                self._retarget_while_store(target)
+        self.generic_visit(node)
+        for target in node.targets:
+            for name in self._names_by_ctx(target, ast.Store):
+                self._forget(name)
+        return node
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.stmt:
+        if node.value is not None and isinstance(node.target, ast.Name):
+            return self._visit_simple_assign(node)
         return cast("ast.stmt", self.generic_visit(node))
 
-    def _retarget_while_store(self, target: ast.expr) -> None:
-        if isinstance(target, ast.Name) and target.id in self._while_runtime_names:
-            target.id = self._var_renames.get(target.id, target.id)
-        elif isinstance(target, (ast.Tuple, ast.List)):
-            for item in target.elts:
-                self._retarget_while_store(item)
-        elif isinstance(target, ast.Starred):
-            self._retarget_while_store(target.value)
-
-    def visit_AnnAssign(self, node: ast.AnnAssign) -> ast.stmt | None:
-        """Handle annotated assignments (``x: T = value``) with alpha-renaming."""
-        if node.value is None:
-            return cast("ast.stmt", self.generic_visit(node))
-        if not isinstance(node.target, ast.Name):
-            return cast("ast.stmt", self.generic_visit(node))
-        var_name = node.target.id
-        source = self._known_tensor_name(node.value.id) if isinstance(node.value, ast.Name) else None
-        value_meta = self._meta.get(source) if source is not None else None
-        node.value = self.visit(node.value)
-        # Inline shape constants in the local annotation too (e.g. a body-level
-        # ``x: pl.Tile[[1, W_PAD], pl.FP32]`` where ``W_PAD`` is a module-level
-        # int). Without this the un-inlined name leaks into the generated source
-        # and the parser rejects it ("Unknown shape variable: W_PAD").
-        node.annotation = self.visit(node.annotation)
-        if self._simt_depth:
-            self._shape_inlined.pop(var_name, None)
-        if var_name in self._assign_count:
-            if self._needs_alpha_rename(var_name):
-                new_name = self._rebind(var_name)
-                self._record_tensor_meta(new_name, value_meta)
-                new_node = ast.AnnAssign(
-                    target=ast.Name(id=new_name, ctx=ast.Store()),
-                    annotation=node.annotation,
-                    value=node.value,
-                    simple=node.simple,
-                )
-                ast.copy_location(new_node, node)
-                ast.fix_missing_locations(new_node)
-                return new_node
-            current_name = self._var_renames.get(var_name, var_name)
-            node.target = ast.copy_location(ast.Name(id=current_name, ctx=ast.Store()), node.target)
-            self._record_tensor_meta(current_name, value_meta, reuses_name=True)
-        else:
-            self._record_first_assign(var_name)
-            self._record_tensor_meta(var_name, value_meta)
-        return cast("ast.stmt", node)
-
-    # ------------------------------------------------------------------
-    # Expression-level transforms
-    # ------------------------------------------------------------------
-
     def visit_Name(self, node: ast.Name) -> ast.expr:
-        """Replace inlined shape constants, renamed rebindings, DynVar runtime
+        """Replace inlined shape constants, DynVar runtime
         references, and free names bound to renderable values.
 
         Scalar *parameters* are deliberately not replaced: they are runtime
@@ -584,18 +468,13 @@ class BodyTransformer(ast.NodeTransformer):
         they admit exactly the same values.
         """
         if isinstance(node.ctx, ast.Load):
-            # Check active renames first — a rebinding supersedes any earlier inlining.
-            if node.id in self._var_renames:
-                return ast.Name(id=self._var_renames[node.id], ctx=ast.Load())
-            # A constexpr parameter folds to its call-site value. This must
-            # precede the ``_used_names`` guard below: a parameter is always a
-            # local, so that guard would skip it and the name would survive into
-            # the generated source as an undefined free variable.
             constexpr_text = self._constexpr.get(node.id)
             if constexpr_text is not None:
                 folded = ast.parse(constexpr_text, mode="eval").body
                 return ast.fix_missing_locations(ast.copy_location(folded, node))
-            if node.id in self._shape_inlined:
+            if node.id in self._shape_inlined and not (
+                self._graph_captures and node.id in self._graph_captures
+            ):
                 return ast.Constant(value=self._shape_inlined[node.id])
             # DynVar runtime references — e.g. pl.create_tensor([M, HIDDEN], ...).
             # Substitute M with pl.tensor.dim(P, k) where (P, k) is the first
@@ -605,17 +484,16 @@ class BodyTransformer(ast.NodeTransformer):
             #
             # Skipped when the name was assigned earlier in the body (a
             # ``M, N = a.shape`` Case 2 rebind, the ``M = pl.dynamic("M")``
-            # assignment, or any user shadowing) — ``_used_names`` covers all
+            # assignment, or any user shadowing) — ``_local_names`` covers all
             # those cases. Otherwise the substitution fires for the bare
             # module-level DynVar reference.
-            if node.id in self._dynvar_anchors and node.id not in self._used_names:
-                pname, dim_idx = self._dynvar_anchors[node.id]
-                return self._dyn_dim_expr(pname, dim_idx)
+            if node.id in self._dynvar_anchors and node.id not in self._local_names:
+                return self._anchor_expr(node.id)
             # Free-name inlining: only when the name is not also a local (function
             # param or assigned-in-body) — those take priority. ``_py_globals``
             # is the defining function's own globals plus its closure cells, so a
             # constant from an enclosing factory folds the same as a module one.
-            if node.id not in self._used_names:
+            if node.id not in self._local_names:
                 folded = values.fold_free_name(node.id, self._py_globals, node)
                 if folded is not None:
                     return folded
@@ -624,14 +502,11 @@ class BodyTransformer(ast.NodeTransformer):
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
         """Replace a.shape → tuple and a.dtype → pl.XXX."""
         reference = values.math_constant_reference(node)
-        if reference is not None and reference.split(".", 1)[0] not in self._used_names:
+        if reference is not None and reference.split(".", 1)[0] not in self._local_names:
             folded = values.fold_free_name(reference, self._py_globals, node)
             if folded is not None:
                 return folded
-        if (
-            isinstance(node.value, ast.Name)
-            and (param_name := self._known_tensor_name(node.value.id)) is not None
-        ):
+        if isinstance(node.value, ast.Name) and self.tensor_meta(param_name := node.value.id) is not None:
             if node.attr == "shape":
                 return self._shape_tuple_node(param_name)
             if node.attr == "dtype":
@@ -650,13 +525,10 @@ class BodyTransformer(ast.NodeTransformer):
             isinstance(node.value, ast.Attribute)
             and node.value.attr == "shape"
             and isinstance(node.value.value, ast.Name)
-            and node.value.value.id in self._meta
+            and self.tensor_meta(node.value.value.id) is not None
         ):
             param_name = node.value.value.id
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, int):
-                if param_name in self._var_renames:
-                    # The parameter's original shape no longer describes this value.
-                    return self._dyn_dim_expr(self._var_renames[param_name], node.slice.value)
                 return self._shape_dim_node(param_name, node.slice.value)
         return cast("ast.expr", self.generic_visit(node))
 
@@ -751,6 +623,39 @@ class BodyTransformer(ast.NodeTransformer):
             return cast("ast.expr", self.generic_visit(new_node))
         return cast("ast.expr", self.generic_visit(node))
 
+    def transform_function_body(
+        self, body: list[ast.stmt], written: set[str], params: list[str]
+    ) -> list[ast.stmt]:
+        """Bind annotation extents at entry when their source parameter can be overwritten."""
+        if not any(param in written for param, _ in self._dynvar_anchors.values()):
+            return self._visit_scoped_body(body)
+        used = set[str]().union(*(self._names_by_ctx(stmt, ast.Load) for stmt in body))
+        referenced = used | written
+        reserved = self._local_names | referenced | self._dynvar_anchors.keys()
+        prefix: list[ast.stmt] = []
+        for name, (param, axis) in self._dynvar_anchors.items():
+            if param not in written or name not in referenced or name in params:
+                continue
+            local = f"_entry_{param}_dim_{axis}"
+            while local in reserved:
+                local += "_"
+            reserved.add(local)
+            self._local_names.add(local)
+            self._entry_dims[name] = local
+            prefix.append(
+                ast.Assign(targets=[ast.Name(local, ast.Store())], value=self._dyn_dim_expr(param, axis))
+            )
+            if name in written and name in used:
+                # Source writes shadow this local, leaving the captured extent
+                # available for any later explicit dynamic declaration.
+                prefix.append(
+                    ast.Assign(targets=[ast.Name(name, ast.Store())], value=ast.Name(local, ast.Load()))
+                )
+        rewritten = self._visit_scoped_body(body)
+        index = entry_binding_index(rewritten)
+        rewritten[index:index] = prefix
+        return rewritten
+
     def _visit_scoped_body(self, statements: list[ast.stmt]) -> list[ast.stmt]:
         """Visit statements within a nested scope, flattening lists and dropping None."""
         result: list[ast.stmt] = []
@@ -774,32 +679,11 @@ class BodyTransformer(ast.NodeTransformer):
         statements: list[ast.stmt],
         written: set[str],
         exposed: set[str],
-        *,
-        may_skip_loops: bool = False,
     ) -> None:
         """Record names *read before being written* within ``statements``.
 
-        A name whose first appearance (in execution order) is a read is
-        *upward-exposed* — live on entry to this body, hence a genuine
-        loop-carried value.  A name first written is a fresh body-local.
-        ``_classify_loop_locals`` uses this to tell genuine carries apart
-        from fresh per-loop locals that merely share a name with a sibling
-        scope's local: a write-before-read name in a sibling loop is a new
-        variable, and bridging it (``x_v1 = x``) would emit a read of ``x``
-        outside its defining scope.
-
-        ``written`` and ``exposed`` are accumulators threaded through nested
-        bodies so execution order is respected across compound statements.
-
-        SIMT callers set ``may_skip_loops`` because an assignment in a loop
-        body does not initialize a private scalar when the loop runs zero times.
-
-        Names bound only inside a comprehension or lambda are not
-        statement-level assignments, so they never enter ``_assign_count`` and
-        are never ``_classify_loop_locals`` candidates.  ``_names_by_ctx`` does
-        walk into those nested scopes, but only statement *targets* feed
-        ``written`` here — a comprehension/lambda local can at most leak a
-        harmless extra entry into ``exposed``, never affecting classification.
+        SIMT private writes can require materializing a folded incoming scalar.
+        A loop can execute zero times and only writes in both if arms are definite.
         """
         for stmt in statements:
             if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
@@ -819,14 +703,14 @@ class BodyTransformer(ast.NodeTransformer):
                 written.update(tgt_names)
             elif isinstance(stmt, ast.For):
                 exposed.update(self._names_by_ctx(stmt.iter, ast.Load) - written)
-                body_written = set(written) if may_skip_loops else written
+                body_written = set(written)
                 body_written.update(self._names_by_ctx(stmt.target, ast.Store))
-                self._collect_upward_exposed(stmt.body, body_written, exposed, may_skip_loops=may_skip_loops)
-                self._collect_upward_exposed(stmt.orelse, written, exposed, may_skip_loops=may_skip_loops)
-            elif isinstance(stmt, ast.While) and may_skip_loops:
+                self._collect_upward_exposed(stmt.body, body_written, exposed)
+                self._collect_upward_exposed(stmt.orelse, written, exposed)
+            elif isinstance(stmt, ast.While):
                 exposed.update(self._names_by_ctx(stmt.test, ast.Load) - written)
-                self._collect_upward_exposed(stmt.body, set(written), exposed, may_skip_loops=may_skip_loops)
-                self._collect_upward_exposed(stmt.orelse, written, exposed, may_skip_loops=may_skip_loops)
+                self._collect_upward_exposed(stmt.body, set(written), exposed)
+                self._collect_upward_exposed(stmt.orelse, written, exposed)
             elif isinstance(stmt, ast.If):
                 exposed.update(self._names_by_ctx(stmt.test, ast.Load) - written)
                 # then/else are alternative paths: analyze each from the same
@@ -835,12 +719,10 @@ class BodyTransformer(ast.NodeTransformer):
                 # on either path; it is definitely written after the ``if``
                 # only if written on both (no ``else`` → no definite write).
                 then_written = set(written)
-                self._collect_upward_exposed(stmt.body, then_written, exposed, may_skip_loops=may_skip_loops)
+                self._collect_upward_exposed(stmt.body, then_written, exposed)
                 if stmt.orelse:
                     else_written = set(written)
-                    self._collect_upward_exposed(
-                        stmt.orelse, else_written, exposed, may_skip_loops=may_skip_loops
-                    )
+                    self._collect_upward_exposed(stmt.orelse, else_written, exposed)
                     written.update(then_written & else_written)
             elif isinstance(stmt, ast.With):
                 for item in stmt.items:
@@ -849,245 +731,70 @@ class BodyTransformer(ast.NodeTransformer):
                         written.update(self._names_by_ctx(item.optional_vars, ast.Store))
                 # SIMT can read enclosing values, but its writes are private.
                 body_written = written.copy() if "simt_scope" in _with_scope_names(stmt) else written
-                self._collect_upward_exposed(stmt.body, body_written, exposed, may_skip_loops=may_skip_loops)
+                self._collect_upward_exposed(stmt.body, body_written, exposed)
             else:
                 # Expr / Return / Assert / ... — pure reads.
                 exposed.update(self._names_by_ctx(stmt, ast.Load) - written)
 
-    def _classify_loop_locals(self, statements: list[ast.stmt]) -> tuple[list[str], list[str]]:
-        """Classify same-depth name collisions in a loop body into ``(carried, fresh)``.
-
-        A name is considered only if it (1) is already in ``_assign_count`` and
-        (2) had its first assignment at the current scope depth — i.e. it
-        collides with an existing same-depth binding.  Such a name is:
-
-        - *carried* — a genuine loop-carried rebind — when it is upward-exposed
-          (read before written) in the body.  It needs a bridge assignment
-          (``x_v1 = x``) so the carried value threads across the loop boundary.
-        - *fresh* — a new body-local that merely reuses a sibling scope's name
-          (both sit at the same ``_scope_depth``).  It must be neither bridged
-          (the source ``x`` would be read outside its defining scope) nor
-          renamed (the alias would be undefined when the loop runs zero times).
-
-        Depth alone cannot tell these apart — two sibling loop bodies share a
-        depth.  ``visit_For`` drops *fresh* names from the rename bookkeeping so
-        the body re-declares them cleanly, exactly how the ``@pl.program``
-        parser scopes sibling loop bodies.
-        """
-        carried: list[str] = []
-        fresh: list[str] = []
-        seen: set[str] = set()
-        # Names read before written in the body — the only valid bridge sources.
-        exposed: set[str] = set()
-        self._collect_upward_exposed(statements, set(), exposed)
-        for stmt in statements:
-            if isinstance(stmt, ast.Assign):
-                targets = stmt.targets
-            elif isinstance(stmt, ast.AnnAssign):
-                targets = [stmt.target]
-            else:
+    def _materialize_shapes(self, names: set[str], site: ast.stmt) -> list[ast.stmt]:
+        prefix: list[ast.stmt] = []
+        for name in sorted(names & self._shape_inlined.keys()):
+            if self._graph_captures and name in self._graph_captures:
                 continue
-            # Collect every stored name — covers plain, tuple-unpacking
-            # (``x, y = ...``) and chained (``a = b = ...``) targets.
-            # Subscript/attribute targets contribute nothing: their base is a
-            # Load, not a rebind.
-            for target in targets:
-                for name in self._names_by_ctx(target, ast.Store):
-                    if name in seen:
-                        continue
-                    if name in self._assign_count and self._scope_depth == self._assign_depth.get(name, -1):
-                        seen.add(name)
-                        (carried if name in exposed else fresh).append(name)
-        return carried, fresh
-
-    def _forget_rename_bookkeeping(self, name: str) -> None:
-        """Drop all rename bookkeeping for ``name``.
-
-        After this call ``name`` is unknown to the renamer, so the next
-        assignment to it is treated as a first binding (no rename, no bridge).
-        Used to discard sibling-scope locals — fresh loop-body locals and
-        then-branch locals — that must not leak into a sibling scope.
-        """
-        self._assign_count.pop(name, None)
-        self._assign_depth.pop(name, None)
-        self._var_renames.pop(name, None)
-        self._meta.pop(name, None)
-
-    def _make_bridge_assignments(self, rebind_vars: list[str]) -> list[ast.stmt]:
-        """Create bridge assignments (``x_v1 = x``) and apply renames for each variable.
-
-        After this call, ``_var_renames`` is updated so that subsequent reads of the
-        original name resolve to the new alias.  The ``_assign_depth`` is updated to
-        the current (outer) scope depth so that assignments inside the loop body are
-        treated as deeper-scope (loop-carried) and NOT renamed again.
-
-        The returned statements should be inserted before the scope that contains
-        the rebinding assignments.
-        """
-        bridges: list[ast.stmt] = []
-        for var_name in rebind_vars:
-            # Get the current read-name for this variable (could already be an alias)
-            current_name = self._var_renames.get(var_name, var_name)
-            folded = self._active_shape_fold(var_name)
-            source = self._known_tensor_name(var_name)
-            value_meta = self._meta.get(source) if source is not None else None
-            new_name = self._rebind(var_name)
-            self._record_tensor_meta(new_name, value_meta)
-            # Update assign_depth to the outer scope so the loop body sees a
-            # depth mismatch and does NOT trigger another rebind.
-            self._assign_depth[var_name] = self._scope_depth
-            bridge = ast.Assign(
-                targets=[ast.Name(id=new_name, ctx=ast.Store())],
-                value=ast.Name(id=current_name, ctx=ast.Load())
-                if folded is None
-                else ast.Constant(value=folded),
-                lineno=0,
-                col_offset=0,
+            value = ast.Constant(value=self._shape_inlined.pop(name))
+            prefix.append(
+                ast.copy_location(ast.Assign(targets=[ast.Name(name, ast.Store())], value=value), site)
             )
-            ast.fix_missing_locations(bridge)
-            bridges.append(bridge)
-        return bridges
+        return prefix
 
-    @classmethod
-    def _loop_yield_targets(cls, statements: list[ast.stmt]) -> set[str]:
-        """Collect outputs using the parser's yield ownership boundaries."""
+    def _visit_loop(self, node: ast.For | ast.While, scoped: set[str]) -> ast.stmt | list[ast.stmt]:
         from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
 
-        names: set[str] = set()
-        for stmt in ControlFlowParser.iter_yield_assignments(statements):
-            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
-            for target in targets:
-                names.update(cls._names_by_ctx(target, ast.Store))
-        return names
-
-    @classmethod
-    def _for_scoped_names(cls, node: ast.For) -> set[str]:
-        if _scope_call_name(node.iter) == "while_":
-            return cls._names_by_ctx(node.target, ast.Store)
-        target = node.target
-        if isinstance(target, ast.Tuple) and target.elts:
-            target = target.elts[0]
-        return {target.id} if isinstance(target, ast.Name) else set()
-
-    @classmethod
-    def _enclosing_writes(cls, node: ast.AST) -> set[str]:
-        """Collect stores visible to the enclosing loop, respecting nested loop bindings."""
-        if isinstance(node, ast.Name):
-            return {node.id} if isinstance(node.ctx, ast.Store) else set()
         written: set[str] = set()
-        if isinstance(node, ast.For):
-            for child in (node.target, *node.body):
-                written.update(cls._enclosing_writes(child))
-            written.difference_update(cls._for_scoped_names(node))
-            # An assignment-form yield publishes its target even when it has
-            # the same name as a private loop binding.
-            written.update(cls._loop_yield_targets(node.body))
-            children = (node.iter, *node.orelse)
-        elif isinstance(node, ast.With) and "simt_scope" in _with_scope_names(node):
-            # visit_With processes the context items before saving the outer
-            # bindings and restores those bindings after the SIMT body.
-            children = node.items
-        else:
-            children = ast.iter_child_nodes(node)
-        for child in children:
-            written.update(cls._enclosing_writes(child))
-        return written
+        invalidated: set[str] = set()
+        for stmt in node.body:
+            for name, rhs in ControlFlowParser.enclosing_assignments(stmt):
+                written.add(name)
+                destination = writeback_return_operand(rhs) if isinstance(rhs, ast.Call) else None
+                if not isinstance(destination, ast.Name) or destination.id != name:
+                    invalidated.add(name)
+        outputs = ControlFlowParser.loop_yield_names(node.body)
+        before_meta, before_shapes = self._meta.copy(), self._shape_inlined.copy()
+        prefix = self._materialize_shapes(written - scoped, node)
+        private_captures = (self._graph_captures or set()) & (scoped - outputs)
+        for name in scoped:
+            self._forget(name)
+        # Loop writes may reach both the next iteration and the zero-trip exit.
+        # Fold expressions only with facts valid on every visit to the body.
+        # A self-writeback returns its destination on every iteration. Its
+        # incoming metadata is invariant only if every write has this form.
+        for name in invalidated:
+            self._meta.pop(name, None)
+        runtime = self._runtime_shapes
+        self._runtime_shapes = runtime | written
+        if isinstance(node, ast.While):
+            node.test = self.visit(node.test)
+        node.body = self._visit_scoped_body(node.body)
+        self._runtime_shapes = runtime
+        for name in written | outputs:
+            if (merged := merge_tensor_metas(self._meta.get(name), before_meta.get(name))) is None:
+                self._meta.pop(name, None)
+            else:
+                self._meta[name] = merged
+            self._shape_inlined.pop(name, None)
+        if self._graph_captures is not None:
+            self._graph_captures.difference_update(scoped - outputs)
+            self._graph_captures.update(private_captures)
+        _restore_bindings(self._meta, before_meta, scoped - outputs)
+        _restore_bindings(self._shape_inlined, before_shapes, scoped - outputs)
+        return [*prefix, node] if prefix else node
 
     def visit_For(self, node: ast.For) -> ast.stmt | list[ast.stmt]:
-        """Visit For loop, incrementing scope depth for its body.
-
-        Before entering the body, classify same-depth name collisions
-        (:meth:`_classify_loop_locals`).  A *carried* name gets a bridge
-        assignment (``x_v1 = x``) before the loop plus a rename inside it,
-        preserving loop-carried semantics across two sibling loops.  A *fresh*
-        name — a new body-local that merely reuses a sibling loop's name — is
-        dropped from the rename bookkeeping so the body re-declares it cleanly:
-        neither bridged nor renamed.
-        """
         node.iter = self.visit(node.iter)
-        # Range-like iterators bind an induction variable; pl.while_ binds only
-        # carries. Both shadow incoming aliases/folds inside the body, but the
-        # parser publishes assignment-form yield targets as post-loop results.
-        is_explicit_while = _scope_call_name(node.iter) == "while_"
-        scoped_names = self._for_scoped_names(node)
-        yielded_names = self._loop_yield_targets(node.body)
-        saved = (
-            {name: self._meta[name] for name in scoped_names if name in self._meta},
-            {name: self._shape_inlined[name] for name in scoped_names if name in self._shape_inlined},
-            {name: self._assign_count[name] for name in scoped_names if name in self._assign_count},
-            {name: self._assign_depth[name] for name in scoped_names if name in self._assign_depth},
-            {name: self._var_renames[name] for name in scoped_names if name in self._var_renames},
-        )
-        outer_depth = self._scope_depth
-        for name in scoped_names:
-            self._forget_rename_bookkeeping(name)
-            self._shape_inlined.pop(name, None)
-            self._var_renames[name] = name  # Also shadows constexpr/free-name folding.
-            self._assign_count[name] = 1
-            # Carry updates belong to the loop's incoming binding. Marking
-            # them body-local would alpha-rename the yield target unnecessarily.
-            self._assign_depth[name] = outer_depth if is_explicit_while else outer_depth + 1
-        try:
-            self._scope_depth += 1
-            carried, fresh = self._classify_loop_locals(node.body)
-            carried = [name for name in carried if name not in scoped_names]
-            fresh = [name for name in fresh if name not in scoped_names]
-            self._scope_depth -= 1
-            # Carried names: bridge + rename so the carried value threads across.
-            bridges = self._make_bridge_assignments(carried)
-            # Fresh names: forget the same-depth sibling binding so the body's
-            # assignment is treated as a first binding (no rename, no bridge).
-            for name in fresh:
-                self._forget_rename_bookkeeping(name)
-            self._scope_depth += 1
-            node.body = self._visit_scoped_body(node.body)
-            self._scope_depth -= 1
-            if bridges:
-                return bridges + [node]
-            return node
-        finally:
-            self._scope_depth = outer_depth
-            # A yield-LHS is an output definition even when it reuses a target
-            # name. Only unpublished loop-local bindings restore the outer value.
-            restore_names = scoped_names - yielded_names
-            _restore_bindings(self._meta, saved[0], restore_names)
-            _restore_bindings(self._shape_inlined, saved[1], restore_names)
-            _restore_bindings(self._assign_count, saved[2], restore_names)
-            _restore_bindings(self._assign_depth, saved[3], restore_names)
-            _restore_bindings(self._var_renames, saved[4], restore_names)
+        return self._visit_loop(node, self._names_by_ctx(node.target, ast.Store))
 
     def visit_While(self, node: ast.While) -> ast.stmt | list[ast.stmt]:
-        """Keep the condition, body writes, and loop exit on the same binding."""
-        bridges: list[ast.stmt] = []
-        outer_runtime_names = self._while_runtime_names
-        if not self._simt_depth:
-            # Sibling loops can reuse a body-local name. A read in the
-            # condition counts as a read before the first body assignment.
-            self._scope_depth += 1
-            try:
-                carried, fresh = self._classify_loop_locals([ast.Expr(value=node.test), *node.body])
-            finally:
-                self._scope_depth -= 1
-            # A folded dimension has no defining IR assignment. Materialize
-            # it before testing the condition, including for zero iterations.
-            written = self._enclosing_writes(node) & self._assign_count.keys()
-            runtime_names = written.difference(fresh)
-            folded = sorted(name for name in runtime_names if self._active_shape_fold(name) is not None)
-            bridges = self._make_bridge_assignments(list(dict.fromkeys([*carried, *folded])))
-            self._while_runtime_names = outer_runtime_names | runtime_names
-            for name in fresh:
-                self._forget_rename_bookkeeping(name)
-                self._shape_inlined.pop(name, None)
-        node.test = self.visit(node.test)
-        self._scope_depth += 1
-        try:
-            node.body = self._visit_scoped_body(node.body)
-        finally:
-            self._scope_depth -= 1
-            self._while_runtime_names = outer_runtime_names
-        if node.orelse:
-            node.orelse = self._visit_scoped_body(node.orelse)
-        return [*bridges, node] if bridges else node
+        return self._visit_loop(node, set())
 
     @staticmethod
     def _is_attribute_call(expr: ast.expr | None, name: str) -> bool:
@@ -1121,24 +828,6 @@ class BodyTransformer(ast.NodeTransformer):
             elif isinstance(stmt, ast.For) and cls._is_attribute_call(stmt.iter, "split_aiv"):
                 yield from cls.selected_yield_assignments(stmt.body)
 
-    def _visit_inactive_branch(self, statements: list[ast.stmt]) -> list[ast.stmt]:
-        """Transform a constexpr-dead branch without publishing its bindings."""
-        state = (
-            self._meta.copy(),
-            self._shape_inlined.copy(),
-            self._assign_count.copy(),
-            self._assign_depth.copy(),
-            self._var_renames.copy(),
-        )
-        graph_captures = self._graph_captures
-        if graph_captures is not None:
-            self._graph_captures = graph_captures.copy()
-        try:
-            return self._visit_scoped_body(statements)
-        finally:
-            self._meta, self._shape_inlined, self._assign_count, self._assign_depth, self._var_renames = state
-            self._graph_captures = graph_captures
-
     def _visit_literal_if(self, node: ast.If, condition: bool) -> list[ast.stmt]:
         """Emit only the live arm, binding explicit results without an IfStmt."""
         selected = node.body if condition else node.orelse
@@ -1147,197 +836,107 @@ class BodyTransformer(ast.NodeTransformer):
         return self._visit_scoped_body(selected)
 
     def visit_If(self, node: ast.If) -> ast.stmt | list[ast.stmt]:
-        """Visit If; treat the two branches as mutually-exclusive sibling scopes.
+        from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
 
-        A name first-assigned inside the then-branch is branch-local: the
-        else-branch can never *read* it, so an else-branch assignment of the
-        same name is a fresh local, not a rebind.  Drop then-branch-introduced
-        names before visiting the else-branch so it re-declares them cleanly —
-        no cross-branch rename.  Without this the else-branch assignment is
-        treated as a same-depth rebind (then/else share one ``_scope_depth``)
-        and aliased to ``x_v1``, which is then read out of its defining branch.
-
-        This mirrors :meth:`_classify_loop_locals` for sibling loops.  Per-branch
-        leaks and the conditional merge are handled by the Parser
-        (``exit_scope(leak_vars=True)``) and ConvertToSSA, as for ``@pl.program``.
-        """
         node.test = self.visit(node.test)
-        capture_condition = _constant_condition(node.test)
-        if capture_condition is not None and any(
-            isinstance(item, ast.withitem) and isinstance(item.optional_vars, ast.Name)
-            for stmt in (*node.body, *node.orelse)
-            for item in ast.walk(stmt)
-        ):
-            # Keep both bodies for the parser's yield handling. Isolate the
-            # inactive capture so it cannot overwrite the live binding.
-            self._scope_depth += 1
-            if capture_condition:
-                if node.orelse:
-                    node.orelse = self._visit_inactive_branch(node.orelse)
-                node.body = self._visit_scoped_body(node.body)
-            else:
-                node.body = self._visit_inactive_branch(node.body)
-                if node.orelse:
-                    node.orelse = self._visit_scoped_body(node.orelse)
-            self._scope_depth -= 1
-            return node
-
         condition = values.literal_condition(node.test)
+        if condition is None:
+            condition = _constant_condition(node.test)
         if condition is not None:
             return self._visit_literal_if(node, condition)
-        self._scope_depth += 1
-        before = set(self._assign_count)
-        node.body = self._visit_scoped_body(node.body)
-        if node.orelse:
-            # then-branch locals are invisible to the else-branch: forget them
-            # so a same-named else-branch assignment is a fresh first binding.
-            for name in set(self._assign_count) - before:
-                self._forget_rename_bookkeeping(name)
-            node.orelse = self._visit_scoped_body(node.orelse)
-        self._scope_depth -= 1
-        return node
 
-    def _visit_with_captures(self, node: ast.With) -> tuple[dict[str, str], list[ast.stmt]]:
-        """Rewrite capture names and materialize folded host predecessors."""
-        captures: dict[str, str] = {}
+        written = ControlFlowParser.enclosing_writes(node)
+        conditional = self._conditional_shapes
+        self._conditional_shapes = conditional | written
+        before_shapes = self._shape_inlined.copy()
+        prefix = self._materialize_shapes(written, node)
+        self._shape_inlined = before_shapes.copy()
+        before_meta = self._meta.copy()
+        runtime = self._runtime_shapes
+        self._runtime_shapes = runtime | written
+        captures = self._graph_captures
+        if captures is not None:
+            self._graph_captures = captures.copy()
+        node.body = self._visit_scoped_body(node.body)
+        then_meta, then_shapes, then_captures = self._meta, self._shape_inlined, self._graph_captures
+        self._meta, self._shape_inlined, self._graph_captures = before_meta, before_shapes, captures
+        if node.orelse:
+            node.orelse = self._visit_scoped_body(node.orelse)
+        self._meta = {
+            name: merged
+            for name, value in self._meta.items()
+            if (merged := merge_tensor_metas(then_meta.get(name), value)) is not None
+        }
+        self._shape_inlined = {k: v for k, v in self._shape_inlined.items() if then_shapes.get(k) == v}
+        if captures is not None and then_captures is not None:
+            captures.update(then_captures)
+        self._runtime_shapes = runtime
+        self._conditional_shapes = conditional
+        return [*prefix, node] if prefix else node
+
+    def visit_With(self, node: ast.With) -> ast.stmt | list[ast.stmt]:
+        kinds = _with_scope_names(node)
+        captures: set[str] = set()
         prefix: list[ast.stmt] = []
+        enclosing_graph = self._graph_captures
         for item in node.items:
             item.context_expr = self.visit(item.context_expr)
             if isinstance(item.optional_vars, ast.Name):
-                self.has_scope_capture = True
-                original = item.optional_vars
-                # Use a fresh capture alias when the caller only has a
-                # folded literal, so the parser can restore that predecessor.
-                folded = self._active_shape_fold(original.id)
-                captured = (
-                    self._rebind(original.id)
-                    if self._graph_captures is not None and folded is not None
-                    else self._var_renames.get(original.id, original.id)
-                )
-                # An outer dispatch may be followed by a write to this scalar.
-                # Materialize the folded predecessor so the parser can restore
-                # it when the temporary TaskId binding is overwritten.
-                if self._graph_captures is None and folded is not None:
-                    assignment = ast.Assign(
-                        targets=[ast.Name(id=captured, ctx=ast.Store())], value=ast.Constant(value=folded)
-                    )
-                    prefix.append(ast.copy_location(assignment, node))
-                if self._graph_captures is not None:
-                    self._graph_captures[original.id] = captured
-                item.optional_vars = ast.copy_location(ast.Name(id=captured, ctx=ast.Store()), original)
-                captures[original.id] = captured
+                name = item.optional_vars.id
+                captures.add(name)
+                if enclosing_graph is None:
+                    prefix.extend(self._materialize_shapes({name}, node))
                 if _scope_call_name(item.context_expr) != "graph":
-                    self._var_renames[original.id] = captured
-                    self._shape_inlined.pop(original.id, None)
-                    self._record_tensor_meta(captured, None)
-            elif item.optional_vars is not None:
-                item.optional_vars = self.visit(item.optional_vars)
-        return captures, prefix
+                    if enclosing_graph is None:
+                        self._forget(name)
+                    else:
+                        enclosing_graph.add(name)
 
-    def visit_With(self, node: ast.With) -> ast.stmt | list[ast.stmt]:
-        """Visit With block, incrementing scope depth for its body."""
-        scope_names = _with_scope_names(node)
-        graph = "graph" in scope_names
-        captures, capture_prefix = self._visit_with_captures(node)
-        simt = "simt_scope" in scope_names
-        # SIMT assignments are per-thread. Folding a local shape or renaming a
-        # shadowed scalar must not change the caller's later specialization.
-        # Generated-name reservations and diagnostic aliases remain global to
-        # this function so distinct regions never reuse a generated name.
-        state = None
-        if simt or graph:
-            state = (
-                self._meta.copy(),
-                self._shape_inlined.copy(),
-                self._assign_count.copy(),
-                self._assign_depth.copy(),
-                self._var_renames.copy(),
-                self._simt_runtime_names,
+        if "simt_scope" in kinds:
+            # Private scalars can read a folded host value before their first write.
+            meta, shapes = self._meta.copy(), self._shape_inlined.copy()
+            runtime = self._simt_runtime_names
+            self._simt_runtime_names = set[str]().union(
+                *(
+                    self._names_by_ctx(child, ast.Store)
+                    for child in ast.walk(node)
+                    if isinstance(child, (ast.If, ast.For, ast.While))
+                )
             )
-        if simt:
-            self._simt_runtime_names = set()
-            pending: list[tuple[ast.AST, bool]] = [(stmt, False) for stmt in node.body]
-            while pending:
-                current, conditional = pending.pop()
-                conditional = conditional or isinstance(current, (ast.If, ast.For, ast.While))
-                if conditional and isinstance(current, ast.Name) and isinstance(current.ctx, ast.Store):
-                    self._simt_runtime_names.add(current.id)
-                pending.extend((child, conditional) for child in ast.iter_child_nodes(current))
-            # A private binding is a runtime scalar even when its incoming
-            # value came from a folded shape. Materialize live-in constants,
-            # and retain conditionally rebound scalar assignments so conditional
-            # writes cannot leave either stale constants or undefined names.
             written = self._names_by_ctx(node, ast.Store)
             exposed: set[str] = set()
-            self._collect_upward_exposed(node.body, set(), exposed, may_skip_loops=True)
-            incoming = [(name, value) for name, value in self._shape_inlined.items() if name in written]
-            prefix: list[ast.stmt] = []
-            for name, value in incoming:
-                self._shape_inlined.pop(name)
-                if name in exposed:
-                    assignment = ast.Assign(
-                        targets=[ast.Name(id=name, ctx=ast.Store())], value=ast.Constant(value=value)
-                    )
-                    prefix.append(ast.fix_missing_locations(ast.copy_location(assignment, node)))
-            node.body = prefix + node.body
+            self._collect_upward_exposed(node.body, set(), exposed)
+            private = self._materialize_shapes(written & exposed, node)
+            for name in written:
+                self._shape_inlined.pop(name, None)
+            if enclosing_graph is not None:
+                self._graph_captures = enclosing_graph.copy()
             self._simt_depth += 1
-        previous_graph = self._graph_captures
-        if graph:
-            self._graph_captures = {}
-        self._scope_depth += 1
-        try:
+            node.body = private + self._visit_scoped_body(node.body)
+            self._simt_depth -= 1
+            self._graph_captures = enclosing_graph
+            self._meta, self._shape_inlined, self._simt_runtime_names = meta, shapes, runtime
+        else:
+            if "graph" in kinds:
+                from pypto.language.parser.control_flow_parser import ControlFlowParser  # noqa: PLC0415
+
+                self._graph_captures = set()
+                # Ordinary TaskId assignments are graph-local too. Give the
+                # parser a real predecessor for any folded scalar they hide.
+                written = set[str]().union(*(ControlFlowParser.enclosing_writes(stmt) for stmt in node.body))
+                shapes = self._shape_inlined.copy()
+                prefix.extend(self._materialize_shapes(written, node))
+                self._shape_inlined = shapes
             node.body = self._visit_scoped_body(node.body)
-        finally:
-            self._scope_depth -= 1
-            graph_locals = self._graph_captures if graph else None
-            self._graph_captures = previous_graph
-            if simt:
-                self._simt_depth -= 1
-            if state is not None and simt:
-                (
-                    self._meta,
-                    self._shape_inlined,
-                    self._assign_count,
-                    self._assign_depth,
-                    self._var_renames,
-                    self._simt_runtime_names,
-                ) = state
-            elif state is not None and graph_locals:
-                old_meta, old_shapes, old_counts, old_depths, old_renames, _ = state
-                # Keep a new shape fold or a later alpha-renamed live-out.
-                # The parser handles any alpha-renamed local TaskIds.
-                graph_locals = {
-                    name
-                    for name in graph_locals
-                    if self._active_shape_fold(name) is None
-                    and (
-                        (current := self._var_renames.get(name, name)) == old_renames.get(name, name)
-                        or current not in self.graph_rebinds
-                    )
-                }
-                meta_names = (
-                    graph_locals
-                    | {old_renames.get(name, name) for name in graph_locals}
-                    | {self._var_renames.get(name, name) for name in graph_locals}
-                )
-                _restore_bindings(self._meta, old_meta, meta_names)
-                _restore_bindings(self._shape_inlined, old_shapes, graph_locals)
-                _restore_bindings(self._assign_count, old_counts, graph_locals)
-                _restore_bindings(self._assign_depth, old_depths, graph_locals)
-                _restore_bindings(self._var_renames, old_renames, graph_locals)
-                # The parser may recover a tensor written by the captured
-                # dispatch under the old spelling. Resolve later shape and
-                # dtype reads from that typed binding.
-                for name in graph_locals:
-                    self._meta.pop(self._var_renames.get(name, name), None)
-        # A capture binds the dispatch result, not a body-local reassignment
-        # of the same spelling. Do not create another alpha version here:
-        # the parser reuses the source Var and native SSA builds carries/phis.
-        for original, captured in captures.items():
-            self._var_renames[original] = captured
-            self._shape_inlined.pop(original, None)
-            self._record_tensor_meta(captured, None)
-        return [*capture_prefix, node] if capture_prefix else node
+            self._graph_captures = enclosing_graph
+        for name in captures:
+            if enclosing_graph is None:
+                self._forget(name)
+                # A later folded assignment restores a real scalar over this TaskId.
+                self._runtime_shapes.add(name)
+            else:
+                enclosing_graph.add(name)
+        return [*prefix, node] if prefix else node
 
 
 class _PeerReferenceTransformer(ast.NodeTransformer):

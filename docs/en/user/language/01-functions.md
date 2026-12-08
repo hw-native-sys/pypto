@@ -227,6 +227,11 @@ Recorded-internal TaskIds and computed returns still cannot escape the Graph.
 A compiled program can be called again with fresh arguments, but the runtime
 Definition cache belongs to each orchestration run, not to the Python callable.
 
+In both `@pl.program` and `@pl.jit`, a dispatch inside the recording can reuse a
+tensor or scalar name in `as ready`. Later dispatches in that recording can use
+`deps=[ready]`. At graph exit the name again refers to the value the TaskId shadowed,
+including a tensor written under that name by the captured dispatch.
+
 ### What a sub-function hands back keeps its shape and dtype
 
 Specialization stamps every generated parameter with a concrete shape and dtype, so a
@@ -527,10 +532,9 @@ It takes no `config=`: no pass runs here, so a `RunConfig` would have nothing to
 configure. Sample arguments may be omitted only when every tensor parameter is annotated
 with full shapes — a bare `pl.Tensor` has none to read.
 
-> Two kernels that specialize to the same program compare equal **after** passes, not
-> before: the specializer renames SSA-rebound locals (`out` becomes `out_v1`), and
-> canonicalization removes the difference. Compare `lower()` output when asserting
-> equivalence against a hand-written `@pl.program`.
+> JIT specialization preserves local variable names. Hand-written programs and specialized
+> kernels use the same parser binding rules. Compare `lower()` results to check equivalence
+> after the configured passes.
 
 Three accessors describe the signature without specializing anything: `param_names` (in
 declaration order), `output_param_names` (the `pl.Out[...]` and `pl.InOut[...]` params,

@@ -974,6 +974,14 @@ class Before:
         c = self.layer(a, c, active)
         return c
 """)
+        # The then-only dimension alias has no sibling write requiring a join variable.
+        branch = ir.flatten_to_stmts(_graph_func(before, "layer").body)[0]
+        assert isinstance(branch, ir.IfStmt)
+        assert all(
+            stmt.var.name_hint != "cap"
+            for stmt in branch.then_body.stmts.stmts
+            if isinstance(stmt, ir.AssignStmt)
+        )
         expected = pl.parse_program("""
 T = pl.dynamic("T")
 W = pl.dynamic("W")

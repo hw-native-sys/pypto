@@ -57,12 +57,10 @@ JITFunction.__call__ flow
 """
 
 import ast
-import copy
 import functools
 import inspect
 import json
 import os
-import re
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -108,39 +106,6 @@ from .specializer import (
 if TYPE_CHECKING:
     from pypto.jit.external.protocols import ExternalJITBinding
     from pypto.runtime.kernel.session import KernelConfig
-
-# ---------------------------------------------------------------------------
-# Error message rewriting for JIT compilation
-# ---------------------------------------------------------------------------
-
-
-def _rewrite_jit_error(exc: Exception, rename_map: dict[str, str]) -> Exception:
-    """Replace internal alpha-renamed aliases (e.g. ``x_v1``) with the user's
-    original variable name (``x``) in the exception message.
-
-    Uses word-boundary matching to avoid partial replacements (e.g. replacing
-    ``max_v1`` when the alias is ``x_v1``). Sorts aliases longest-first so
-    longer aliases are matched before any shorter prefix aliases.
-    """
-    if not rename_map:
-        return exc
-    msg = str(exc)
-    for alias in sorted(rename_map, key=len, reverse=True):
-        original = rename_map[alias]
-        msg = re.sub(rf"\b{re.escape(alias)}\b", original, msg)
-    if msg == str(exc):
-        return exc
-    # Use copy.copy to preserve all exception fields (span, hint, note,
-    # source_lines for ParserError subclasses) then patch the message.
-    try:
-        new_exc = copy.copy(exc)
-        new_exc.args = (msg,)
-        if hasattr(new_exc, "message"):
-            object.__setattr__(new_exc, "message", msg)
-    except Exception:  # noqa: BLE001
-        # If copy fails (e.g. non-standard __init__), fall back to plain Exception.
-        new_exc = Exception(msg)
-    return new_exc
 
 
 def _ptoas_available() -> bool:
@@ -1588,11 +1553,9 @@ class JITFunction:
         be given the program before any pass has touched it. Passing
         ``lower()``'s result there would run the pipeline a second time.
 
-        Two JIT kernels that specialize to the same program compare equal
-        *after* passes, not before: the specializer renames SSA-rebound locals
-        (``out`` becomes ``out_v1``), which canonicalization removes. Compare
-        ``lower()`` output when asserting equivalence against a hand-written
-        ``@pl.program``.
+        JIT specialization preserves source variable names. To compare the
+        results of a configured pass strategy, compare the programs from
+        ``lower()``.
 
         Args:
             *args: Positional sample arguments matching the decorated function.
@@ -1672,7 +1635,7 @@ class JITFunction:
             kwargs,
             allow_signature_mode=True,
         )
-        pre_pass, rename_map = self._compile_to_program_with_rename_map(
+        pre_pass = self._compile_to_program(
             specialization.tensor_meta,
             specialization.scalar_dtypes,
             specialization.constexpr_values,
@@ -1681,19 +1644,13 @@ class JITFunction:
         )
         lower_kwargs = _run_config_lower_kwargs(run_config) if run_config is not None else {}
         platform = run_config.platform if run_config is not None else None
-        try:
-            return _run_pass_pipeline(
-                pre_pass,
-                operation="lower",
-                platform=platform,
-                inherit_outer_report_instruments=False,
-                **lower_kwargs,
-            ).transformed_program
-        except Exception as exc:
-            rewritten = _rewrite_jit_error(exc, rename_map)
-            if rewritten is exc:
-                raise
-            raise rewritten from exc
+        return _run_pass_pipeline(
+            pre_pass,
+            operation="lower",
+            platform=platform,
+            inherit_outer_report_instruments=False,
+            **lower_kwargs,
+        ).transformed_program
 
     # ------------------------------------------------------------------
     # Compilation
@@ -1744,30 +1701,23 @@ class JITFunction:
                     ctx.external_binding.prepare(ctx, platform, runtime, ir_compile_kwargs["output_dir"])
         specializer = Specializer(class_name, contexts)
         source = specializer.specialize()
-        rename_map = specializer.rename_map
-        try:
-            parsed = pl.parse(source, filename=self._diagnostic_filename, source_map=specializer.source_map)
-            if preflight is not None:
-                preflight(parsed)
-            skip_ptoas = not _ptoas_available()
-            if ir_compile_kwargs.get("output_dir") is None:
-                ir_compile_kwargs["output_dir"] = make_default_output_dir(parsed.name)
-            if contract is not None:
-                from pypto.ir.compile import _compile_artifact  # noqa: PLC0415
+        parsed = pl.parse(source, filename=self._diagnostic_filename, source_map=specializer.source_map)
+        if preflight is not None:
+            preflight(parsed)
+        skip_ptoas = not _ptoas_available()
+        if ir_compile_kwargs.get("output_dir") is None:
+            ir_compile_kwargs["output_dir"] = make_default_output_dir(parsed.name)
+        if contract is not None:
+            from pypto.ir.compile import _compile_artifact  # noqa: PLC0415
 
-                return _compile_artifact(
-                    parsed,
-                    contract=contract,
-                    skip_ptoas=skip_ptoas,
-                    _explicit_comm_contexts=contract is ArtifactExecutionMode.KERNEL,
-                    **ir_compile_kwargs,
-                )
-            return ir_compile(parsed, skip_ptoas=skip_ptoas, **ir_compile_kwargs)
-        except Exception as exc:
-            rewritten = _rewrite_jit_error(exc, rename_map)
-            if rewritten is exc:
-                raise
-            raise rewritten from exc
+            return _compile_artifact(
+                parsed,
+                contract=contract,
+                skip_ptoas=skip_ptoas,
+                _explicit_comm_contexts=contract is ArtifactExecutionMode.KERNEL,
+                **ir_compile_kwargs,
+            )
+        return ir_compile(parsed, skip_ptoas=skip_ptoas, **ir_compile_kwargs)
 
     def _compile_to_program(
         self,
@@ -1778,39 +1728,13 @@ class JITFunction:
         pl: Any,
     ) -> Any:
         """Specialize entry + deps and return the parsed pre-pass ``ir.Program``."""
-        program, _rename_map = self._compile_to_program_with_rename_map(
-            tensor_meta,
-            scalar_dtypes,
-            constexpr_values,
-            per_func_dyn,
-            pl,
-        )
-        return program
-
-    def _compile_to_program_with_rename_map(
-        self,
-        tensor_meta: dict[str, TensorMeta],
-        scalar_dtypes: dict[str, DataType],
-        constexpr_values: dict[str, str],
-        per_func_dyn: dict[int, dict[str, dict[int, DynDim]]],
-        pl: Any,
-    ) -> tuple[Any, dict[str, str]]:
-        """Return the parsed pre-pass program and specializer rename map."""
         contexts = self._build_contexts(tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn)
         if any(ctx.external_binding is not None for ctx in contexts):
             raise ValueError("Provider bindings require compile() with an explicit target platform")
         class_name = f"_jit_{self.__name__}"
         specializer = Specializer(class_name, contexts)
         source = specializer.specialize()
-        rename_map = specializer.rename_map
-        try:
-            program = pl.parse(source, filename=self._diagnostic_filename, source_map=specializer.source_map)
-            return program, rename_map
-        except Exception as exc:
-            rewritten = _rewrite_jit_error(exc, rename_map)
-            if rewritten is exc:
-                raise
-            raise rewritten from exc
+        return pl.parse(source, filename=self._diagnostic_filename, source_map=specializer.source_map)
 
     def _build_contexts(
         self,
@@ -1930,6 +1854,7 @@ class JITFunction:
                         peer_func_names=peer_names_by_variant.get(key, {}),
                         peer_func_scope_ambiguous=key in ambiguous_peer_scopes,
                         auto_scope=self._auto_scope,
+                        requires_return_contract=key in plan.submitted,
                     )
                 )
                 continue

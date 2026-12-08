@@ -46,13 +46,17 @@ program_ssa = ssa_pass(program)
 6. **跨作用域的 escaping 防护**：`RuntimeScopeStmt`、`SplitAivScopeStmt` 和 `RegScopeStmt` 将作用域出口处的活跃变量传递到作用域体内。在 `InCoreScopeStmt` 等提取边界，`ConvertScope` 将 `future_needs_` 限制为进入作用域时已可见的变量。这可以避免作用域外的引用将作用域内的循环变量提升为初始值未定义的迭代参数。作用域体内首次定义的变量仍然可以在作用域外替换，供 `OutlineIncoreScopes` 等后续 pass 使用。
 7. **保留**：保持现有 SSA 构造不变
 
+当张量的新版本改变有效形状时，使用该张量的 tensor 算子根据新的操作数推导结果类型，嵌套调用也遵循此规则。
+
 对于新建的二维 tensor 累加器，matmul 的 yield 有效范围可能小于 `tensor.create` 种子。
 验证前，`NarrowTensorMatmulCarries` 在有效范围表达式于循环外可见时，通过
 `tensor.set_validshape` 收窄完整种子，并重新推导携带值及其使用处的类型。累加分支也显式
 收窄结果到同一范围，`tensor.matmul_acc` 本身的类型推导不变。乘积分支提供有效范围，
-不依赖 then/else 顺序，也不会静默合并不同乘积的范围。该处理仅适用于 matmul
-系列 yield 和新建的完整种子；其他携带值、循环内定义的范围保持原有行为。
+不依赖 then/else 顺序，也不会静默合并不同乘积的范围。对于可证明至少执行一次且循环体仅含顺序赋值的循环，
+如果循环从不读取携带的初始张量，第一轮便会覆盖它，因此也可以将完整种子收窄至 yield 的有效范围。
+循环内定义的范围仍不参与收窄。
 Tensor-to-tile 转换仍负责协调最终 Acc 布局和 compact 模式。
+收窄完成后，如果分支合流处或循环携带值中经重推导的张量 `valid_shape` 仍不一致，SSA 转换会报错。
 
 **关键变换**：
 

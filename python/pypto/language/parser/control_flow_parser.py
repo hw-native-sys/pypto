@@ -10,8 +10,9 @@
 """Structured control flow, loop-carried values and yield bindings."""
 
 import ast
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from pypto.ir.printer import python_print
@@ -23,15 +24,18 @@ from .diagnostics import (
     InvalidOperationError,
     ParserSyntaxError,
     ParserTypeError,
+    SSAViolationError,
 )
-from .parser_state import ControlFlowState, ParseCallbacks, ParserServices
+from .parser_state import CaptureBindings, ControlFlowState, ParseCallbacks, ParserServices
+from .scope_manager import DivergentBinding
 from .scope_parser import ScopeParser
 from .source_comments import SourceCommentTracker
-from .syntax_helpers import is_const_int, is_dsl_call
+from .syntax_helpers import is_const_int, is_dep_var_type, is_dsl_call
 from .type_resolver import (
     _is_dump_call,  # noqa: PLC2701
     _is_index_expr_type,  # noqa: PLC2701
 )
+from .type_semantics import binding_types_match
 
 VALID_ITERATORS = {"hardware_loop", "range", "parallel", "unroll", "pipeline", "while_", "spmd", "split_aiv"}
 
@@ -64,6 +68,17 @@ ITERATOR_TO_KIND = {
 }
 
 
+@dataclass
+class _LoopEdges:
+    scope: int
+    private: set[str]
+    incoming_captures: CaptureBindings
+    capture_outputs: CaptureBindings
+    reaches_loop_edge: bool = False
+    outputs: dict[str, Any] = field(default_factory=dict[str, Any])
+    backedge_conflicts: dict[str, DivergentBinding] = field(default_factory=dict[str, DivergentBinding])
+
+
 class ControlFlowParser:
     """Structured control flow, loop-carried values and yield bindings."""
 
@@ -83,6 +98,7 @@ class ControlFlowParser:
         self.flow = flow
         self.scopes = scopes
         self.services = services
+        self._plain_loops: list[_LoopEdges] = []
 
     @contextmanager
     def yield_tracking_scope(self) -> Generator[None, None, None]:
@@ -243,6 +259,196 @@ class ControlFlowParser:
             loop.return_var(f"{target.id}_out")
         self.services.builder.set_yield(values, span)
 
+    @staticmethod
+    def _terminates(body: list[ast.stmt]) -> bool:
+        if not body:
+            return False
+        last = body[-1]
+        if isinstance(last, ast.If):
+            return ControlFlowParser._terminates(last.body) and ControlFlowParser._terminates(last.orelse)
+        if isinstance(last, ast.With):
+            return ControlFlowParser._terminates(last.body)
+        return isinstance(last, (ast.Break, ast.Continue, ast.Return))
+
+    def _can_assign(self, value: Any) -> bool:
+        return type(value) is ir.Var and value.unique_id not in self.scopes.function.param_dim_symbols
+
+    @classmethod
+    def loop_yield_names(cls, body: list[ast.stmt]) -> set[str]:
+        return {
+            node.id
+            for stmt in cls.iter_yield_assignments(body)
+            for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target])
+            for node in ast.walk(target)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+        }
+
+    @classmethod
+    def enclosing_writes(cls, node: ast.AST) -> set[str]:
+        return {name for name, _ in cls.enclosing_assignments(node)}
+
+    @classmethod
+    def enclosing_assignments(cls, node: ast.AST) -> Iterator[tuple[str, ast.expr | None]]:
+        """Yield writes visible in the enclosing region and their RHS for simple assignments."""
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if len(targets) == 1 and isinstance(targets[0], ast.Name):
+                yield targets[0].id, node.value
+                return
+        if isinstance(node, ast.Name):
+            if isinstance(node.ctx, ast.Store):
+                yield node.id, None
+        elif isinstance(node, ast.For):
+            private = cls.enclosing_writes(node.target) - cls.loop_yield_names(node.body)
+            for stmt in node.body:
+                for name, rhs in cls.enclosing_assignments(stmt):
+                    if name not in private:
+                        yield name, rhs
+        elif isinstance(node, ast.With) and any(
+            is_dsl_call(item.context_expr, "simt_scope") for item in node.items
+        ):
+            for item in node.items:
+                yield from cls.enclosing_assignments(item)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from cls.enclosing_assignments(child)
+
+    def _immutable_join_inputs(
+        self, body: list[ast.stmt], span: ir.Span, private: set[str]
+    ) -> dict[str, ir.Var]:
+        """Give immutable dimensions and literals a separate pre-SSA join identity."""
+        manager = self.services.scope_manager
+        seeds: dict[str, ir.Var] = {}
+        if not manager.strict_ssa:
+            for name in sorted(set[str]().union(*(self.enclosing_writes(stmt) for stmt in body)) - private):
+                value = manager.lookup_binding(name)
+                if isinstance(value, ir.ConstInt) or (
+                    isinstance(value, ir.Var) and value.unique_id in self.scopes.function.param_dim_symbols
+                ):
+                    seeds[name] = self.services.builder.let(name, value, span=span)
+        return seeds
+
+    def _reconcile_binding(self, name: str, incoming: Any, value: Any, span: ir.Span) -> Any:
+        """At an open branch exit, give compatible writes a shared SSA input identity."""
+        if isinstance(incoming, DivergentBinding):
+            return incoming
+        if isinstance(value, DivergentBinding) or not isinstance(incoming, ir.Expr):
+            return value
+        if not isinstance(value, ir.Expr) or incoming.same_as(value):
+            return value
+        manager = self.services.scope_manager
+        if (isinstance(incoming, ir.Var) and not manager.can_write_var(incoming, value.type)) or (
+            isinstance(value, ir.Var) and not manager.can_write_var(value, incoming.type)
+        ):
+            # Publishing a RegScope local keeps its identity for a later read.
+            # An implicit join assignment here would move it across the boundary.
+            return value
+        if self.services.scope_manager.strict_ssa:
+            raise SSAViolationError(f"Variable '{name}' is already defined", span=span)
+        if not binding_types_match(incoming.type, value.type):
+            return DivergentBinding(name, incoming.type, value.type, span)
+        if isinstance(incoming, ir.Var) and self._can_assign(incoming):
+            self.services.builder.assign(incoming, value, span=span)
+            return incoming
+        return value
+
+    def _join_capture_bindings(
+        self,
+        targets: CaptureBindings,
+        values: CaptureBindings,
+        span: ir.Span,
+        *,
+        prepare_then: bool = False,
+        branch_inputs: CaptureBindings | None = None,
+    ) -> CaptureBindings:
+        """Join the hidden tensor definitions while assignments can still reach this edge."""
+        merged: CaptureBindings = {}
+        for key, target in targets.items():
+            if key not in values:
+                continue
+            value = values[key]
+            if branch_inputs is not None and value is branch_inputs.get(key):
+                # For a then-only write the unchanged input is the expected type.
+                target, value = value, target
+            if target is value:
+                merged[key] = value
+            elif prepare_then and (
+                not isinstance(target, ir.Expr)
+                or not isinstance(value, ir.Expr)
+                or not binding_types_match(target.type, value.type)
+            ):
+                # The sibling can overwrite an incompatible input with a compatible tensor.
+                merged[key] = value
+            elif isinstance(target, DivergentBinding):
+                merged[key] = target
+            elif isinstance(value, DivergentBinding):
+                merged[key] = value
+            else:
+                # Recapturing a dispatch only replaces its predecessor on a named tensor write.
+                writer = value if isinstance(value, ir.Var) else target
+                assert isinstance(writer, ir.Var)
+                merged[key] = self._reconcile_binding(writer.name_hint, target, value, span)
+        return merged
+
+    def _parse_plain_loop_body(
+        self, stmt: ast.For | ast.While, span: ir.Span, exclude_names: set[str]
+    ) -> None:
+        """Join the zero-trip path with the bindings on each actual loop edge."""
+        manager = self.services.scope_manager
+        function = self.scopes.function
+        incoming_tags = function.dump_tagged_vars.copy()
+        incoming_captures = function.shadowed_capture_bindings.copy()
+        edges = _LoopEdges(len(manager.scopes) - 1, exclude_names, incoming_captures, incoming_captures)
+        self._plain_loops.append(edges)
+        try:
+            self.callbacks.body(stmt.body)
+            if not self._terminates(stmt.body):
+                self._record_loop_edge(span, backedge=True)
+        finally:
+            self._plain_loops.pop()
+        reads = manager.loop_reads[-1]
+        manager.exit_scope()
+        function.shadowed_capture_bindings = edges.capture_outputs
+        if not edges.reaches_loop_edge:
+            function.dump_tagged_vars = incoming_tags
+        for name, conflict in edges.backedge_conflicts.items():
+            if name in reads:
+                raise conflict.error()
+        for name, value in edges.outputs.items():
+            manager.define_var(name, value, allow_redef=True, span=span)
+
+    def _record_loop_edge(self, span: ir.Span, *, backedge: bool) -> None:
+        """Write compatible loop inputs while the transfer's branch is still open."""
+        if not self._plain_loops:
+            return
+        manager = self.services.scope_manager
+        edges = self._plain_loops[-1]
+        if any(kind in ("for", "while") for kind in manager.scope_types[edges.scope + 1 :]):
+            return  # A nested explicit-yield loop owns the transfer.
+        edges.reaches_loop_edge = True
+        # Every reachable transfer must also agree with the zero-trip path.
+        captures = self._join_capture_bindings(
+            edges.incoming_captures, self.scopes.function.shadowed_capture_bindings, span
+        )
+        edges.capture_outputs = self._join_capture_bindings(edges.capture_outputs, captures, span)
+        bindings: dict[str, Any] = {}
+        for scope in manager.scopes[edges.scope :]:
+            bindings.update(scope)
+        for name, value in bindings.items():
+            if name in edges.private:
+                continue
+            incoming = self._join_input(name, value, before=edges.scope)
+            if isinstance(incoming, ir.Var) and isinstance(value, ir.Var):
+                previous = self.scopes.capture_predecessor(incoming, allow_task_array=True)
+                if isinstance(previous, ir.Expr) and previous.same_as(value):
+                    incoming = previous
+            merged = self._reconcile_binding(name, incoming, value, span)
+            if backedge and isinstance(merged, DivergentBinding):
+                edges.backedge_conflicts[name] = merged
+            if name in edges.outputs:
+                merged = self._reconcile_binding(name, edges.outputs[name], merged, span)
+            edges.outputs[name] = merged
+
     def parse_for_loop(self, stmt: ast.For) -> None:  # noqa: PLR0912
         """Parse for loop with pl.range(), pl.parallel(), pl.unroll(), or pl.while_().
 
@@ -382,6 +588,10 @@ class ControlFlowParser:
         if pipeline_stages is not None:
             attrs_dict = dict(attrs_dict) if attrs_dict else {}
             attrs_dict["pipeline_stages"] = pipeline_stages
+        plain = is_simple_for and not self.scan_for_yields(stmt.body)
+        if plain:
+            for name, seed in self._immutable_join_inputs(stmt.body, span, {loop_var_name}).items():
+                self.services.scope_manager.define_var(name, seed, allow_redef=True)
         with self.services.builder.for_loop(
             loop_var,
             range_args["start"],
@@ -407,7 +617,10 @@ class ControlFlowParser:
                 self.setup_iter_args(loop, iter_args_node, range_args["init_values"])
 
             with self.yield_tracking_scope():
-                self.callbacks.body(stmt.body)
+                if plain:
+                    self._parse_plain_loop_body(stmt, span, {loop_var_name})
+                else:
+                    self.callbacks.body(stmt.body)
                 self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
                 assert self.flow.current_yield_vars is not None  # Guaranteed by _yield_tracking_scope
                 loop_output_vars = self.flow.current_yield_vars[:]
@@ -426,8 +639,8 @@ class ControlFlowParser:
                     assert isinstance(iter_args_node, ast.Tuple)
                     self.set_implicit_loop_yield(loop, iter_args_node, span)
 
-            should_leak = is_simple_for and not loop_output_vars
-            self.services.scope_manager.exit_scope(leak_vars=should_leak)
+            if not plain:
+                self.services.scope_manager.exit_scope()
             self.flow.loop_kind_stack.pop()
             self.flow.in_for_loop = prev_in_for_loop
             self.flow.in_while_loop = prev_in_while_loop
@@ -831,9 +1044,12 @@ class ControlFlowParser:
         Args:
             stmt: While AST node
         """
-        # Parse natural while syntax: while condition:
-        condition = self.callbacks.expression(stmt.test)
         span = self.services.span_tracker.get_span(stmt)
+        for name, seed in self._immutable_join_inputs(stmt.body, span, set()).items():
+            self.services.scope_manager.define_var(name, seed, allow_redef=True)
+        # The condition is also read at the back-edge of the loop.
+        self.services.scope_manager.enter_scope("while")
+        condition = self.callbacks.expression(stmt.test)
         self.check_condition_is_bool(condition, "while", span)
         prev_loop_builder = self.flow.current_loop_builder
         prev_in_for_loop = self.flow.in_for_loop
@@ -843,18 +1059,113 @@ class ControlFlowParser:
             self.flow.current_loop_builder = loop
             self.flow.in_while_loop = True
             self.flow.loop_kind_stack.append("while")
-            self.services.scope_manager.enter_scope("while")
 
-            # Parse body statements
-            self.callbacks.body(stmt.body)
+            self._parse_plain_loop_body(stmt, span, set())
             self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
 
-            # Variables leak to outer scope (ConvertToSSA will handle)
-            self.services.scope_manager.exit_scope(leak_vars=True)
             self.flow.loop_kind_stack.pop()
             self.flow.in_for_loop = prev_in_for_loop
             self.flow.in_while_loop = prev_in_while_loop
             self.flow.current_loop_builder = prev_loop_builder
+
+    def _join_input(self, name: str, value: Any, *, before: int | None = None) -> Any:
+        manager = self.services.scope_manager
+        incoming = manager.lookup_binding(name, before=before)
+        # A caller tensor still supplies the unchanged arm's type. Two dependency
+        # values, however, may only share an assignment target inside the same recording.
+        if (
+            isinstance(value, ir.Expr)
+            and is_dep_var_type(value.type)
+            and isinstance(incoming, ir.Expr)
+            and is_dep_var_type(incoming.type)
+        ):
+            return manager.lookup_binding(name, before=before, stop_at_graph=True)
+        return incoming
+
+    def _parse_if_arms(
+        self, stmt: ast.If, if_builder: Any, plain: bool, span: ir.Span, seeds: dict[str, ir.Var]
+    ) -> None:
+        manager = self.services.scope_manager
+        function = self.scopes.function
+        incoming_tags = function.dump_tagged_vars.copy()
+        incoming_captures = function.shadowed_capture_bindings.copy()
+        manager.enter_scope("if")
+        self.callbacks.body(stmt.body)
+        self.comments.discard_tail_block_comments(
+            stmt.body, upper_line=self.comments.then_branch_tail_upper(stmt)
+        )
+        then = manager.exit_scope()
+        then_reaches = not self._terminates(stmt.body)
+        else_reaches = not self._terminates(stmt.orelse)
+        then_captures = function.shadowed_capture_bindings
+        if plain and then_reaches:
+            else_writes = set[str]().union(*(self.enclosing_writes(s) for s in stmt.orelse))
+            then_captures.update(
+                self._join_capture_bindings(incoming_captures, then_captures, span, prepare_then=True)
+            )
+            for name, value in then.items():
+                incoming = seeds.get(name, self._join_input(name, value))
+                if isinstance(incoming, ir.Expr) and isinstance(value, ir.Expr):
+                    if binding_types_match(incoming.type, value.type):
+                        value = self._reconcile_binding(name, incoming, value, span)
+                # A symbol used as a branch result needs a writable join identity.
+                if (
+                    isinstance(value, ir.Expr)
+                    and not self._can_assign(value)
+                    and name in else_writes
+                    and else_reaches
+                ):
+                    value = self.services.builder.let(name, value, span=span)
+                    manager.record_var_owner(value)
+                then[name] = value
+
+        # A tag identifies a value. Overwriting it in one arm cannot consume
+        # the tag on the incoming value seen by the sibling.
+        function.shadowed_capture_bindings = incoming_captures.copy()
+        then_tags = function.dump_tagged_vars
+        function.dump_tagged_vars = incoming_tags
+        other = {}
+        if stmt.orelse:
+            if_builder.else_()
+            targets = {name: var for name, var in then.items() if self._can_assign(var)}
+            manager.enter_scope("else", branch_targets=targets if plain and then_reaches else None)
+            self.callbacks.body(stmt.orelse)
+            self.comments.discard_tail_block_comments(stmt.orelse, upper_line=stmt.end_lineno)
+            other = manager.exit_scope()
+        if then_reaches and else_reaches:
+            function.shadowed_capture_bindings = self._join_capture_bindings(
+                then_captures, function.shadowed_capture_bindings, span, branch_inputs=incoming_captures
+            )
+            tagged_in_then = {var.unique_id for var in then_tags}
+            function.dump_tagged_vars = [
+                v for v in function.dump_tagged_vars if v.unique_id in tagged_in_then
+            ]
+        elif then_reaches:
+            function.shadowed_capture_bindings = then_captures
+            function.dump_tagged_vars = then_tags
+
+        if not plain:
+            return
+        # A terminating arm has already recorded its transfer. Publishing even
+        # the unchanged input here would hide a later read of the loop input.
+        reaching_then = then if then_reaches else {}
+        reaching_else = other if else_reaches else {}
+        for name in dict.fromkeys((*reaching_then, *reaching_else)):
+            incoming = seeds.get(
+                name, self._join_input(name, reaching_then.get(name, reaching_else.get(name)))
+            )
+            left = reaching_then.get(name, incoming)
+            right = reaching_else.get(name, incoming)
+            if not then_reaches or left is None:
+                merged = right
+            elif not else_reaches or right is None:
+                merged = left
+            elif name not in reaching_else:
+                merged = self._reconcile_binding(name, right, left, span)
+            else:
+                merged = self._reconcile_binding(name, left, right, span)
+            if merged is not None:
+                manager.define_var(name, merged, allow_redef=True, span=span)
 
     def parse_if_statement(self, stmt: ast.If) -> None:
         """Parse if statement with phi nodes.
@@ -871,45 +1182,22 @@ class ControlFlowParser:
         span = self.services.span_tracker.get_span(stmt)
         self.check_condition_is_bool(condition, "if", span)
 
-        # Track yield output variable names from both branches
-        then_yield_vars: list[tuple[str, ast.expr | None]] = []
-
+        then_yield_vars = self.scan_for_yields(stmt.body)
+        then_names = {name for name, _ in then_yield_vars}
+        then_yield_vars.extend(
+            (name, ann) for name, ann in self.scan_for_yields(stmt.orelse) if name not in then_names
+        )
+        seeds = (
+            {} if then_yield_vars else self._immutable_join_inputs([*stmt.body, *stmt.orelse], span, set())
+        )
+        previous_if = self.flow.current_if_builder, self.flow.in_if_stmt
         # Begin if statement
         with self.services.builder.if_stmt(condition, span) as if_builder:
             self.flow.current_if_builder = if_builder
             self.flow.in_if_stmt = True
 
             with self.yield_tracking_scope():
-                # Scan for yield variable names (without executing)
-                then_yield_vars = self.scan_for_yields(stmt.body)
-
-                # Also scan else branch to handle yields in both branches
-                if stmt.orelse:
-                    else_yield_vars = self.scan_for_yields(stmt.orelse)
-                    # Merge with then branch yields (then branch takes precedence for type)
-                    then_names = {name for name, _ in then_yield_vars}
-                    for name, annotation in else_yield_vars:
-                        if name not in then_names:
-                            then_yield_vars.append((name, annotation))
-
-                # Determine if we should leak variables (no explicit yields)
-                should_leak = not bool(then_yield_vars)
-
-                # Parse then branch (yield types captured via _current_yield_types)
-                self.services.scope_manager.enter_scope("if")
-                self.callbacks.body(stmt.body)
-                self.comments.discard_tail_block_comments(
-                    stmt.body, upper_line=self.comments.then_branch_tail_upper(stmt)
-                )
-                self.services.scope_manager.exit_scope(leak_vars=should_leak)
-
-                # Parse else branch if present
-                if stmt.orelse:
-                    if_builder.else_()
-                    self.services.scope_manager.enter_scope("else")
-                    self.callbacks.body(stmt.orelse)
-                    self.comments.discard_tail_block_comments(stmt.orelse, upper_line=stmt.end_lineno)
-                    self.services.scope_manager.exit_scope(leak_vars=should_leak)
+                self._parse_if_arms(stmt, if_builder, not then_yield_vars, span, seeds)
 
                 # Declare return vars AFTER parsing branches so captured yield types
                 # are available for unannotated yields (fixes issue #233 / #234)
@@ -936,8 +1224,7 @@ class ControlFlowParser:
                         output_var = if_result.return_vars[i]
                         self.services.scope_manager.define_var(var_name, output_var)
 
-        self.flow.in_if_stmt = False
-        self.flow.current_if_builder = None
+        self.flow.current_if_builder, self.flow.in_if_stmt = previous_if
 
     def parse_break(self, stmt: ast.Break) -> None:
         """Parse break statement.
@@ -947,6 +1234,7 @@ class ControlFlowParser:
         """
         span = self.services.span_tracker.get_span(stmt)
         self.validate_loop_control("break", span)
+        self._record_loop_edge(span, backedge=False)
         self.services.builder.break_stmt(span=span)
 
     def parse_continue(self, stmt: ast.Continue) -> None:
@@ -957,6 +1245,7 @@ class ControlFlowParser:
         """
         span = self.services.span_tracker.get_span(stmt)
         self.validate_loop_control("continue", span)
+        self._record_loop_edge(span, backedge=True)
         self.services.builder.continue_stmt(span=span)
 
     def validate_loop_control(self, keyword: str, span: ir.Span) -> None:

@@ -51,7 +51,7 @@ from .parser_state import (
     ProgramBindings,
 )
 from .region_context import RegionContext
-from .scope_manager import ScopeManager
+from .scope_manager import DivergentBinding, ScopeManager
 from .scope_parser import ScopeParser
 from .source_comments import SourceCommentTracker
 from .span_tracker import SpanTracker
@@ -73,6 +73,7 @@ from .type_resolver import (
 )
 from .type_semantics import (
     ShapeDimAliasExpander,
+    binding_types_match,
     collect_type_symbol_ids,
     normalize_inferred_type_for_annotation,
     shape_exprs_match,
@@ -964,6 +965,7 @@ class ASTParser:
                 and value_expr.type.dtype == DataType.INDEX
             ):
                 override_type = resolved
+        override_type = self._reassignment_annotation(var_name, value_expr, override_type)
         if isinstance(override_type, (ir.ScalarType, ir.TupleType)):
             value_expr = self._convert_annotation_scalars(value_expr, override_type, var_name)
         # If annotation syntax determines the result type more precisely than the
@@ -1010,17 +1012,43 @@ class ASTParser:
                 value_expr.span,
             )
 
-        # Reuse existing Var on reassignment (override_type is intentionally
-        # discarded — the Var's type was fixed at first definition; the SSA
-        # pass will create properly typed versioned copies later).
-        var = self._assign_or_let(var_name, value_expr, span, override_type)
-
-        # Register in scope
-        self.scope_manager.define_var(var_name, var, span=span)
+        self.scope_manager.define_var(
+            var_name, self._assign_or_let(var_name, value_expr, span, override_type), span=span
+        )
 
         # Track buffer metadata for attribute access (e.g., pipe_buf.base)
         if isinstance(stmt.value, ast.Call):
             self.ops.track_buffer_meta(var_name, stmt.value)
+
+    def _reassignment_annotation(
+        self, var_name: str, value_expr: ir.Expr, override_type: ir.Type | None
+    ) -> ir.Type | None:
+        # Before SSA the printer annotates every write with the mutable
+        # destination's original type. Preserve the RHS region when the op sets
+        # it explicitly (including a reset to full shape) or carries a narrowed view.
+        if (
+            isinstance(override_type, ir.TensorType)
+            and override_type.memref is None
+            and (
+                override_type.tensor_view is None
+                or not override_type.tensor_view.valid_shape
+                or (
+                    isinstance(value_expr, ir.Call)
+                    and value_expr.op.name == ir.get_op("tensor.set_validshape").name
+                )
+                or (
+                    isinstance(value_expr.type, ir.TensorType)
+                    and value_expr.type.tensor_view is not None
+                    and bool(value_expr.type.tensor_view.valid_shape)
+                )
+            )
+            and not types_match(override_type, value_expr.type)
+            and isinstance(existing := self.scope_manager.lookup_binding(var_name), ir.Var)
+            and types_match(existing.type, override_type)
+            and tensor_types_differ_only_by_valid_shape(override_type, value_expr.type)
+        ):
+            return value_expr.type
+        return override_type
 
     @staticmethod
     def _annotated_call_kwargs(call: ir.Call, annotation: ir.Type) -> Mapping[str, Any]:
@@ -1043,6 +1071,29 @@ class ASTParser:
             raise ParserTypeError("RowPlusOne tile.cast requires layout=pl.NZ", span=call.span)
         return {**call.kwargs, "compact": ir.CompactMode.row_plus_one.value}
 
+    def _mutable_assignment_target(
+        self, name: str, existing: Any, value_type: ir.Type, *, allow_iter_arg: bool = False
+    ) -> ir.Var | None:
+        if self.scope_manager.strict_ssa:
+            return None
+        stop_at_graph = is_dep_var_type(value_type)
+        if (
+            (type(existing) is ir.Var or (allow_iter_arg and isinstance(existing, ir.IterArg)))
+            and self.scope_manager.can_write_var(existing, value_type)
+            and binding_types_match(existing.type, value_type)
+        ):
+            return existing
+        # A fresh else definition can write directly to the then arm's final
+        # Var. Reads in the else arm still resolve exclusively in its own scope.
+        target = self.scope_manager.lookup_branch_target(name, stop_at_graph=stop_at_graph)
+        if (
+            target is not None
+            and self.scope_manager.can_write_var(target, value_type)
+            and binding_types_match(target.type, value_type)
+        ):
+            return target
+        return None
+
     def _assign_or_let(
         self,
         var_name: str,
@@ -1051,18 +1102,18 @@ class ASTParser:
         override_type: ir.Type | None = None,
     ) -> ir.Var:
         """Assign to existing Var if possible, otherwise create a new let binding."""
-        existing_var = self.scope_manager.lookup_var(var_name)
+        existing_var = self.scope_manager.lookup_binding(var_name)
+        previous_binding = existing_var
+        if isinstance(existing_var, DivergentBinding):
+            existing_var = None
         in_graph = self.regions.is_inside_scope(ir.ScopeKind.Graph)
-
-        if in_graph and is_dep_var_type(value_expr.type):
-            graph_scope = self.scope_manager.scope_types.index("graph")
-            # A recorded task ID may shadow an outer name, but must never
-            # assign through the outer Var and accidentally become a live-out.
-            if not any(var_name in scope for scope in self.scope_manager.scopes[graph_scope:]):
-                existing_var = None
-
         value_type = override_type or value_expr.type
         dependency_value = is_dep_var_type(value_type)
+
+        if in_graph and dependency_value:
+            # A recording owns its dependency IDs even when a caller uses the same name.
+            existing_var = self.scope_manager.lookup_binding(var_name, stop_at_graph=True)
+
         task_array = dependency_value and isinstance(value_type, ir.ArrayType)
         if (
             isinstance(existing_var, ir.Var)
@@ -1070,6 +1121,8 @@ class ASTParser:
             and (not dependency_value or task_array)
             and (previous := self.scopes.capture_predecessor(existing_var, allow_task_array=task_array))
             is not None
+            and not isinstance(previous, DivergentBinding)
+            and binding_types_match(previous.type, value_type)
         ):
             # Resume writes to the typed Var beneath the scalar captures.
             # A recreated dependency array in a Graph gets its own binding.
@@ -1100,23 +1153,10 @@ class ASTParser:
         if self.ops.is_param_dim_symbol(existing_var):
             existing_var = None
 
-        if existing_var is not None and type(existing_var) is ir.Var and not self.scope_manager.strict_ssa:
-            # Reject changes to the storage contract (#642). Pre-SSA tensor
-            # validity may refine per definition; SSA keeps each RHS's view.
-            if (
-                not isinstance(value_type, ir.UnknownType)
-                and not isinstance(existing_var.type, ir.UnknownType)
-                and not types_match(existing_var.type, value_type)
-                and not tensor_types_differ_only_by_valid_shape(existing_var.type, value_type)
-            ):
-                if not tile_types_differ_only_by_unset_memory_space(existing_var.type, value_type):
-                    raise ParserTypeError(
-                        f"Cannot reassign '{var_name}' with a different type: "
-                        f"was {ir.python_print_type(existing_var.type)}, "
-                        f"got {ir.python_print_type(value_type)}",
-                        span=span,
-                        hint="Use a different variable name for tensors with different shapes or dtypes",
-                    )
+        existing_var = self._mutable_assignment_target(var_name, existing_var, value_type)
+
+        if existing_var is not None:
+            if tile_types_differ_only_by_unset_memory_space(existing_var.type, value_type):
                 # Compatible: one side just has not been placed yet. Carry
                 # only the resolved space; this definition's metadata must not
                 # inherit a stale binding from the mutable Var's first value.
@@ -1140,6 +1180,12 @@ class ASTParser:
                         ),
                         value_expr.span,
                     )
+            # Dump tags select the value at the marker. The RHS has already
+            # consumed its tags, and subsequent dispatches see the new value.
+            if self.function.dump_tagged_vars:
+                self.function.dump_tagged_vars = [
+                    var for var in self.function.dump_tagged_vars if not var.same_as(existing_var)
+                ]
             self.function.shape_dim_aliases.pop(existing_var.unique_id, None)
             if (
                 isinstance(override_type, ir.TileType)
@@ -1170,6 +1216,12 @@ class ASTParser:
                 inferred.shape, inferred.dtype, None, inferred.tile_view, inferred.memory_space
             )
         var = self.builder.let(var_name, value_expr, type=override_type, span=span)
+        if (
+            in_graph
+            and dependency_value
+            and isinstance(previous_binding, (ir.Var, ir.ConstInt, DivergentBinding))
+        ):
+            self.function.shadowed_capture_bindings[var.unique_id] = previous_binding
         if isinstance(value_expr, ir.Call) and value_expr.op.name == ir.get_op("tensor.dim").name:
             self.function.shape_dim_aliases[var.unique_id] = value_expr
         return var
@@ -1697,10 +1749,9 @@ class ASTParser:
         results: list[ir.Var] = []
         for item, index in zip(targets, indices):
             assert isinstance(item, ast.Name)
-            previous = self.scope_manager.lookup_var(item.id)
-            if isinstance(previous, (ir.Var, ir.IterArg)) and not self.scope_manager.strict_ssa:
-                result = previous
-            else:
+            previous = self.scope_manager.lookup_binding(item.id)
+            result = self._mutable_assignment_target(item.id, previous, args[index].type, allow_iter_arg=True)
+            if result is None:
                 result = ir.Var(item.id, args[index].type, span)
             results.append(result)
         launch = ir.SimtLaunchStmt(callee, dims, args, results, indices, span)
@@ -1814,7 +1865,7 @@ class ASTParser:
             IR expression (Var from scope, or constant/tuple from closure)
         """
         var_name = name.id
-        var = self.scope_manager.lookup_var(var_name)
+        var = self.scope_manager.lookup_var(var_name, self.span_tracker.get_span(name))
 
         if var is not None:
             return var

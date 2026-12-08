@@ -46,16 +46,20 @@ program_ssa = ssa_pass(program)
 6. **Scope-Boundary Escaping Guard**: `RuntimeScopeStmt`, `SplitAivScopeStmt`, and `RegScopeStmt` pass live-out requirements through to their bodies. At outline boundaries such as `InCoreScopeStmt`, `ConvertScope` limits `future_needs_` to variables already visible at scope entry. This prevents a downstream use from promoting a scope-local loop variable with an undefined seed. Variables first defined inside the scope can still substitute outside it for later passes such as `OutlineIncoreScopes`.
 7. **Preservation**: Keep existing SSA constructs unchanged
 
+When a tensor version changes valid shape, tensor operators that consume it infer their result types from the new operands, including nested calls.
+
 For fresh 2D tensor accumulators, matmul yields can carry a narrower valid region than
 their `tensor.create` seed. Before verification, `NarrowTensorMatmulCarries` narrows the
 full seed with `tensor.set_validshape` when the extents are visible outside the loop,
 then retypes the carry and its uses. Accumulating branches explicitly narrow their
 results to that same region; `tensor.matmul_acc` inference itself is unchanged.
 The product branch supplies the region regardless of then/else order; distinct
-product regions are not silently merged. Only matmul-family yields and fresh full-box
-seeds qualify. Other carries and extents
-defined inside the loop retain their existing behavior. Tensor-to-tile conversion still
-reconciles the resulting Acc layout and compact mode.
+product regions are not silently merged. A loop containing only assignments can also
+narrow an unread full-box tensor seed to the yield's region when it provably executes
+at least once. The first iteration overwrites the seed before any use. Extents defined
+inside the loop remain ineligible. Tensor-to-tile conversion still reconciles the
+resulting Acc layout and compact mode.
+After narrowing, SSA conversion rejects incompatible re-inferred tensor `valid_shape` values at branch joins and loop carries.
 
 **Key transformations**:
 

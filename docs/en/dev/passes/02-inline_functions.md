@@ -156,7 +156,7 @@ u = t_inline0
 w = pl.add(a, u)                         # original a + doubled result
 ```
 
-The last line computes `3A`, rather than replacing the caller's `a` and computing `4A`. `@pl.jit.inline` still accepts bare tensor parameters: its straight-line alpha-renaming can already separate local bindings, but loop-body assignments also need this pass's protection.
+The last line computes `3A`, rather than replacing the caller's `a` and computing `4A`. The same parameter-write protection applies to `@pl.jit.inline` functions with bare tensor parameters.
 
 The last row is the one that is easy to get wrong. Given:
 
@@ -181,7 +181,7 @@ m: pl.Scalar[pl.INDEX] = n_inline0
 s: pl.Scalar[pl.INDEX] = k + m                # the ORIGINAL k
 ```
 
-Substituting `k` at the def-site instead would splice `k = k + 1` into the caller and silently compute `2k + 2`. Note that the JIT specializer's alpha-rename does **not** cover this: it renames a rebinding only at the scope depth where the name was first bound, so a rebind inside `pl.range` / `pl.spmd` reaches this pass as a genuine def-site of the param.
+Substituting `k` at the def-site instead would splice `k = k + 1` into the caller and silently compute `2k + 2`. JIT specialization preserves the parameter name, so this pass handles parameter writes in straight-line code and in loops.
 
 ## Edge cases
 

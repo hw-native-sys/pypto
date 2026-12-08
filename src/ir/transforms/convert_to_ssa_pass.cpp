@@ -27,12 +27,14 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
@@ -40,6 +42,7 @@
 #include "pypto/ir/transforms/utils/ssa_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -306,7 +309,8 @@ class SSAConverter {
 
   class ExprSubstituter : public IRMutator {
    public:
-    explicit ExprSubstituter(SSAConverter& converter) : converter_(converter), versions_(converter.cur_) {}
+    explicit ExprSubstituter(SSAConverter& converter, bool* retyped = nullptr)
+        : converter_(converter), versions_(converter.cur_), retyped_(retyped) {}
 
    protected:
     ExprPtr VisitExpr_(const VarPtr& op) override {
@@ -317,12 +321,41 @@ class SSAConverter {
       auto it = versions_.find(op.get());
       return it != versions_.end() ? it->second : op;
     }
+    // Substituting a newer tensor version can change its valid region. Propagate
+    // that refinement through nested tensor ops whose result type was inferred.
+    TypePtr SubstCallType(const CallPtr& original, const CallPtr& rewritten) {
+      const auto type = original->GetType();
+      if (As<TensorType>(type) && original->op_->name_.rfind("tensor.", 0) == 0) {
+        for (size_t i = 0; i < original->args_.size(); ++i) {
+          const auto old_type = original->args_[i]->GetType();
+          const auto new_type = rewritten->args_[i]->GetType();
+          if (old_type == new_type || !As<TensorType>(old_type) ||
+              structural_equal(converter_.SubstType(old_type), new_type)) {
+            continue;
+          }
+          const auto* entry = LookupOpEntry(original->op_);
+          if (entry && !entry->RequiresExplicitType()) {
+            const auto& infer = entry->GetDeduceType();
+            if (structural_equal(type, infer(original->args_, original->kwargs_))) {
+              auto inferred = infer(rewritten->args_, rewritten->kwargs_);
+              if (retyped_ && !structural_equal(converter_.SubstType(type), inferred)) {
+                *retyped_ = true;
+              }
+              return inferred;
+            }
+          }
+          break;
+        }
+      }
+      return converter_.SubstType(type);
+    }
+
     ExprPtr VisitExpr_(const CallPtr& op) override {
       // Substitute arguments first (base class recurses into nested Calls)
       auto result = IRMutator::VisitExpr_(op);
       // Then substitute within the Call's return type (e.g., TensorView.valid_shape)
       auto call = std::static_pointer_cast<const Call>(result);
-      auto new_type = converter_.SubstType(call->GetType());
+      auto new_type = SubstCallType(op, call);
       auto new_attrs = converter_.SubstCallAttrs(call->attrs_);
       bool type_changed = new_type.get() != call->GetType().get();
       bool attrs_changed = new_attrs.has_value();
@@ -360,9 +393,12 @@ class SSAConverter {
    private:
     SSAConverter& converter_;
     const std::unordered_map<const Var*, VarPtr>& versions_;
+    bool* retyped_;
   };
 
-  ExprPtr SubstExpr(const ExprPtr& e) { return e ? ExprSubstituter(*this).VisitExpr(e) : e; }
+  ExprPtr SubstExpr(const ExprPtr& e, bool* retyped = nullptr) {
+    return e ? ExprSubstituter(*this, retyped).VisitExpr(e) : e;
+  }
 
   /// Substitute reference-typed attrs on Call and Submit using MapAttrExprs.
   /// ExprPtr placement/launch attrs (worker, core_num), VarPtr and Var lists
@@ -495,7 +531,8 @@ class SSAConverter {
   // ── AssignStmt ─────────────────────────────────────────────────────
 
   StmtPtr ConvertAssign(const AssignStmtPtr& op) {
-    auto val = SubstExpr(op->value_);
+    bool retyped = false;
+    auto val = SubstExpr(op->value_, &retyped);
     auto key = op->var_.get();
     // A reused Var still has its first definition's type. Missing storage on
     // the new RHS is not a request to reuse that old binding (views commonly
@@ -508,6 +545,9 @@ class SSAConverter {
     }
     auto authoritative_type = GetAuthoritativeAssignmentType(lhs_type, val);
     auto var = AllocVersion(key, authoritative_type, op->var_->span_);
+    if (retyped || (As<Var>(val) && retyped_by_subst_.count(As<Var>(val).get()))) {
+      retyped_by_subst_.insert(var.get());
+    }
     auto result = MutableCopy(op);
     result->var_ = var;
     result->value_ = val;
@@ -1164,13 +1204,76 @@ class SSAConverter {
     return nullptr;
   }
 
+ public:
+  const std::unordered_set<const Var*>& RetypedBySubst() const { return retyped_by_subst_; }
+
+ private:
   // ── State ──────────────────────────────────────────────────────────
 
   std::unordered_map<const Var*, VarPtr> cur_;   // var pointer → latest version
   std::unordered_map<const Var*, int> ver_;      // var pointer → next version number
   std::unordered_set<const Var*> future_needs_;  // vars needed in subsequent stmts
-  std::vector<VarPtr> orig_params_;              // original function params
+  std::unordered_set<const Var*> retyped_by_subst_;
+  std::vector<VarPtr> orig_params_;  // original function params
   std::vector<ParamDirection> orig_param_directions_;
+};
+
+// Check final SSA types for values re-inferred by SubstCallType after carry
+// narrowing has had a chance to reconcile eligible loop carries.
+class ControlFlowTensorValidShapeChecker : public IRVisitor {
+ public:
+  explicit ControlFlowTensorValidShapeChecker(const std::unordered_set<const Var*>& retyped)
+      : retyped_(retyped) {}
+
+ private:
+  [[nodiscard]] bool IsRetyped(const ExprPtr& expr) const {
+    const auto var = As<Var>(expr);
+    return var && retyped_.count(var.get()) != 0;
+  }
+
+  static bool ValidShapesMatch(const ExprPtr& lhs, const ExprPtr& rhs) {
+    if (lhs->GetType() == rhs->GetType()) return true;
+    const auto left = As<TensorType>(lhs->GetType());
+    const auto right = As<TensorType>(rhs->GetType());
+    if (!left || !right) return true;
+    const auto& a = GetEffectiveTensorValidShape(*left);
+    const auto& b = GetEffectiveTensorValidShape(*right);
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(),
+                      [](const ExprPtr& x, const ExprPtr& y) { return structural_equal(x, y); });
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    if (op->HasElse()) {
+      const auto& then_values = op->then_body_->yield_values_;
+      const auto& else_values = op->else_body_->yield_values_;
+      for (size_t i = 0; i < std::min({op->return_vars_.size(), then_values.size(), else_values.size()});
+           ++i) {
+        if (!IsRetyped(then_values[i]) && !IsRetyped(else_values[i])) continue;
+        const auto& result = op->return_vars_[i];
+        CHECK_SPAN(ValidShapesMatch(result, then_values[i]) && ValidShapesMatch(result, else_values[i]),
+                   op->span_)
+            << "Incompatible tensor valid_shape across IfStmt branches for " << result->name_hint_;
+      }
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  template <typename LoopPtr>
+  void CheckLoop(const LoopPtr& op) {
+    const auto& yields = op->body_->yield_values_;
+    for (size_t i = 0; i < std::min({op->iter_args_.size(), op->return_vars_.size(), yields.size()}); ++i) {
+      if (!IsRetyped(yields[i])) continue;
+      const auto& arg = op->iter_args_[i];
+      CHECK_SPAN(ValidShapesMatch(arg, yields[i]) && ValidShapesMatch(arg, op->return_vars_[i]), op->span_)
+          << "Incompatible tensor valid_shape for loop carry " << arg->name_hint_;
+    }
+    IRVisitor::VisitStmt_(op);
+  }
+
+  void VisitStmt_(const ForStmtPtr& op) override { CheckLoop(op); }
+  void VisitStmt_(const WhileStmtPtr& op) override { CheckLoop(op); }
+
+  const std::unordered_set<const Var*>& retyped_;
 };
 
 FunctionPtr TransformConvertToSSA(const FunctionPtr& func) {
@@ -1184,7 +1287,11 @@ FunctionPtr TransformConvertToSSA(const FunctionPtr& func) {
     return func;
   }
   SSAConverter converter;
-  return narrow_loop_carry::NarrowTensorMatmulCarries(converter.ConvertFunction(func));
+  auto result = narrow_loop_carry::NarrowTensorMatmulCarries(converter.ConvertFunction(func));
+  if (!converter.RetypedBySubst().empty()) {
+    ControlFlowTensorValidShapeChecker(converter.RetypedBySubst()).VisitStmt(result->body_);
+  }
+  return result;
 }
 
 }  // namespace

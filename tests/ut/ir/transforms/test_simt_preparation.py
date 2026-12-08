@@ -585,6 +585,9 @@ class Before:
         result = pl.tile.store(product, [0, 0], out)
         return result
 """)
+    # Both launches define the same mutable result before SSA builds the join.
+    then_launch, else_launch = launches(before)
+    assert then_launch.results[0].same_as(else_launch.results[0])
     after = passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(before)))
     aic = function(after, "kernel_aic")
     statements = ir.flatten_to_stmts(aic.body)

@@ -55,6 +55,112 @@ class TestStraightLineCode:
         After = passes.convert_to_ssa()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    # Both nested mul calls must infer the valid region from the rebound SSA value.
+    def test_valid_shape_rebinding_retypes_nested_tensor_uses(self):
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
+                value = x
+                value = pl.tensor.set_validshape(value, n, 16)
+                result = pl.tensor.mul(value, pl.tensor.mul(value, value))
+                return result
+
+        @pl.program
+        class Expected:
+            @pl.function(strict_ssa=True)
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
+                original = x
+                narrowed = pl.tensor.set_validshape(original, n, 16)
+                result = pl.tensor.mul(narrowed, pl.tensor.mul(narrowed, narrowed))
+                return result
+
+        After = passes.convert_to_ssa()(Before)
+        ir.assert_structural_equal(After, Expected)
+
+    def test_overwritten_loop_carry_uses_yield_valid_shape(self):
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32]):
+                acc = x
+                for _ in pl.range(2):
+                    value = x
+                    value = pl.tensor.set_validshape(value, 8, 16)
+                    acc = pl.tensor.mul(value, value)
+                return acc
+
+        after = passes.convert_to_ssa()(Before)
+        passes.run_verifier()(after)
+        func = after.get_function("main")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        returned = func.body.stmts[-1]
+        assert isinstance(returned, ir.ReturnStmt)
+        result = returned.value[0].type
+        assert isinstance(result, ir.TensorType) and result.tensor_view is not None
+        assert [v.value for v in result.tensor_view.valid_shape if isinstance(v, ir.ConstInt)] == [8, 16]
+
+    def test_branch_rejects_incompatible_valid_shape(self):
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, x: pl.Tensor[[16, 16], pl.FP32], flag: pl.Scalar[pl.BOOL]):
+                if flag:
+                    value = x
+                    value = pl.tensor.set_validshape(value, 8, 16)
+                    result = pl.tensor.mul(value, value)
+                else:
+                    result = pl.tensor.mul(x, x)
+                return result
+
+        with pytest.raises(ValueError, match="Incompatible tensor valid_shape across IfStmt branches"):
+            passes.convert_to_ssa()(Before)
+
+    @pytest.mark.parametrize("header", ["for i in pl.range(n)", "while n > 0"])
+    def test_zero_trip_carry_rejects_incompatible_valid_shape(self, header):
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(self, x: pl.Tensor[[16, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
+        acc = x
+        {header}:
+            value = x
+            value = pl.tensor.set_validshape(value, 8, 16)
+            acc = pl.tensor.mul(value, value)
+        return acc
+""")
+        with pytest.raises(ValueError, match="Incompatible tensor valid_shape for loop carry"):
+            passes.convert_to_ssa()(before)
+
+    def test_matmul_branch_narrows_phi_and_loop_carry(self):
+        @pl.program
+        class Before:
+            @pl.function
+            def main(self, a: pl.Tensor[[32, 32], pl.FP16], b: pl.Tensor[[32, 32], pl.FP16]):
+                av = pl.tensor.set_validshape(a, 17, 32)
+                bv = pl.tensor.set_validshape(b, 32, 24)
+                acc = pl.create_tensor([32, 32], dtype=pl.FP32)
+                for i in pl.range(2):
+                    if i == 0:
+                        acc = pl.matmul(av, bv, out_dtype=pl.FP32)
+                    else:
+                        acc = pl.matmul_acc(acc, av, bv)
+                return acc
+
+        after = passes.convert_to_ssa()(Before)
+        passes.run_verifier()(after)
+        func = after.get_function("main")
+        assert func is not None and isinstance(func.body, ir.SeqStmts)
+        loop = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.ForStmt))
+        branch = next(stmt for stmt in loop.body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+        for result in [*loop.iter_args, *loop.return_vars, *branch.return_vars]:
+            assert isinstance(result.type, ir.TensorType) and result.type.tensor_view is not None
+            assert [d.value for d in result.type.tensor_view.valid_shape if isinstance(d, ir.ConstInt)] == [
+                17,
+                24,
+            ]
+
     def test_multiple_reassignments(self):
         """result = ...; result = ...; result = ... -> result_0, result_1, result_2"""
 
