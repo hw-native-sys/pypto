@@ -684,13 +684,12 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
-  const auto layout =
-      output_tensor_type->tensor_view_ ? output_tensor_type->tensor_view_->layout : TensorLayout::ND;
-  const bool conv = IsConvTensorLayout(layout);
+  const auto& dst_view = output_tensor_type->tensor_view_;
+  const bool conv = dst_view && IsConvTensorLayout(dst_view->layout);
   if (conv) {
     const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
-    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *output_tensor_type->tensor_view_,
-                      *offsets_tuple, sizes ? sizes->elements_ : output_tensor_type->shape_);
+    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *dst_view, *offsets_tuple,
+                      sizes ? sizes->elements_ : output_tensor_type->shape_);
   }
   // MX scale tensors are written in their logical 2-D coordinates here. The
   // LegalizeMxScaleTensorViews validates alignment while preserving these
@@ -761,6 +760,7 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   }
 
   if (scale) {
+    const auto layout = dst_view ? dst_view->layout : TensorLayout::ND;
     const bool nd = layout == TensorLayout::ND;
     const size_t rank = output_tensor_type->shape_.size();
     CHECK_SPAN(
