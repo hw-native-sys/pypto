@@ -706,8 +706,9 @@ void TypeChecker::CheckCastTypes(const CallPtr& call) {
   if (CastExtentsEqual(source, result, source->shape_, result->shape_)) return;
   // Storage boxing can change physical pitch without changing logical extents.
   if (tile_cast && CastExtentsEqual(source, result, GetValidShape(As<TileType>(source)),
-                                    GetValidShape(As<TileType>(result))))
+                                    GetValidShape(As<TileType>(result)))) {
     return;
+  }
   const auto kind = source->shape_.size() == result->shape_.size()
                         ? typecheck::ErrorType::SHAPE_VALUE_MISMATCH
                         : typecheck::ErrorType::SHAPE_DIMENSION_MISMATCH;
