@@ -43,6 +43,53 @@ def _reset_backend():
     backend.reset_for_testing()
 
 
+@pytest.mark.parametrize("extra_use", [False, True])
+def test_nested_matrix_left_yield_requires_unanimous_consumers(extra_use):
+    backend.set_backend_type(BackendType.Ascend950)
+    consumer = "other = pl.add(inner, inner)" if extra_use else ""
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.FP16], flag: pl.Scalar[pl.INT64],
+               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]) -> pl.Tensor[[32, 32], pl.FP32]:
+        mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        if flag == 0:
+            if flag == 1:
+                vec = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded = pl.tile.fillpad_expand(vec, [32, 32])
+                inner = pl.yield_(padded)
+            else:
+                inner = pl.yield_(mat)
+            {consumer}
+            lhs = pl.yield_(inner)
+        else:
+            lhs = pl.yield_(mat)
+        product = pl.matmul(lhs, mat)
+        result = pl.store(product, [0, 0], out)
+        return result
+""")
+    if extra_use:
+        with pytest.raises(ValueError, match="unresolved branch memory spaces"):
+            passes.infer_tile_memory_space()(program)
+        return
+    inferred = passes.infer_tile_memory_space()(program)
+    kernel = next(iter(inferred.functions.values()))
+    outer = next(stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.IfStmt))
+    inner = next(stmt for stmt in outer.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    for branch in (inner, outer):
+        for value in (
+            branch.return_vars[0],
+            branch.then_body.yield_values[0],
+            branch.else_body.yield_values[0],
+        ):
+            assert isinstance(value.type, ir.TileType)
+            assert value.type.memory_space == pl.Mem.Left
+            view = value.type.tile_view
+            assert view is None or view.pad == ir.PadValue.null
+
+
 class TestInferTileMemorySpaceKwargOps:
     """Test memory_space inference for ops that read from target_memory kwarg."""
 

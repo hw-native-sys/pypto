@@ -75,6 +75,7 @@ yield 查表与 init 载体查表都使用 `AsVarLike` 而非 `As<Var>`。原样
 对每个带 `return_vars_` 的 `IfStmt`，分析器同样从分支 yield 记录每个 TileType phi 的 memory space（使用已知的分支空间，两边都未知时才回退到结果变量的标注）。这是上述 `ForStmt` 循环携带传播的对偶，同样是关键的一步：若缺失，phi 永远不会进入 `var_memory_`，而所有查表的消费方都会在查不到时静默降级——`InheritFromInput` 会退化到从其他实参继承，阶段 2 的 `CheckInputConstraints` 会直接跳过该实参（**不**排入任何 `tile.move`，于是算子声明的输入空间就被违反了），阶段 3 也会跳过重新标注。暴露该问题的形态是：对 `if`/`else` 累加器 phi 做 `pl.cast` 时，尽管 `tile.cast` 要求 `Vec`，实参却仍停留在 `Acc`，使得 `ExpandMixedKernel` 找不到可下降为 `tpush_to_aiv` / `tpop_from_aic` 对的边界 `tile.move`。这里从 yield 推导而非直接读取 phi 的标注，是因为分支可能在同一轮运行中被重新推断（即上文的累加器模式），此时该标注已经过时。
 
 当两个分支的空间不同，且所有使用方都要求同一个 Left 或 Right 矩阵操作数时，推断在各分支内将 yield 值搬到该空间。Vec 到 Cube 的 FIFO 接收值在本分支消费，GM 输入仍可直接加载到 Mat。汇合的 tile 必须具有相同的数据类型、物理形状、有效区域和布局。仅由某一分支提供的填充保证在汇合处舍弃。
+仅当所有使用方的要求一致时，嵌套的 yield 才会向内层传递操作数空间要求。分支空间仍有冲突的结果不能凭原有类型标注传给外层 yield 或循环携带值。
 
 #### 阶段 1 的逐算子解析表
 
