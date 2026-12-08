@@ -218,6 +218,8 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
       pto_layout = "mx_a_zz";
     } else if (tensor_type->tensor_view_->layout == ir::TensorLayout::MX_B_NN) {
       pto_layout = "mx_b_nn";
+    } else if (tensor_type->tensor_view_->layout == ir::TensorLayout::MX_B_DN) {
+      pto_layout = "mx_b_dn";
     } else if (tensor_type->tensor_view_->layout == ir::TensorLayout::MX_A_ND) {
       pto_layout = "mx_a_nd";
     }

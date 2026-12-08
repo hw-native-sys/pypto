@@ -96,7 +96,7 @@ std::vector<ExprPtr> BlockMxShape(const std::vector<ExprPtr>& shape, TensorLayou
     return shape;
   }
 
-  const bool is_a = layout != TensorLayout::MX_B_NN;
+  const bool is_a = layout == TensorLayout::MX_A_ZZ;
   const size_t block_axis = is_a ? 0 : 1;
   const size_t group_axis = is_a ? 1 : 0;
   constexpr int64_t kRows = tile_view_semantics::kMXSFractalRows;
@@ -199,6 +199,7 @@ TypePtr BlockMxType(const TypePtr& type, const Span& span, bool logical_views) {
         << "MX layout does not support a partial tensor valid_shape yet; the whole tensor must be valid.";
     // PTOAS v0.74 owns physical packing; keep logical coordinates in the default pipeline.
     if (logical_views) return type;
+    CHECK_SPAN(view.layout != TensorLayout::MX_B_DN, span) << "MX_B_DN requires logical MX views for PTOAS";
     TensorView blocked_view(/*stride=*/{}, view.layout, view.valid_shape, view.pad);
     return std::make_shared<TensorType>(std::move(blocked_shape), tensor_type->dtype_, tensor_type->memref_,
                                         blocked_view);
@@ -470,16 +471,16 @@ class BlockMxMutator : public IRMutator {
 
     args[1] = BlockMxTupleArg(args[1], layout, op->span_, /*is_offsets=*/true, facts_, logical_views_);
     args[2] = BlockMxTupleArg(args[2], layout, op->span_, /*is_offsets=*/false, facts_, logical_views_);
-    if (layout == TensorLayout::MX_A_ND) {
+    if (layout == TensorLayout::MX_A_ND || layout == TensorLayout::MX_B_DN) {
       // Type inference intersects the request with the GM source valid region,
       // including clamp=True and source-level valid_shape. The authored fourth
       // operand can still contain the larger request, so using it here would
       // emit a DMA partition that reads beyond the source's compact rows.
-      // Tile and GM coordinates agree for rank-two MX_A_ND; keep the allocated
+      // Dense MX views share tile and GM coordinates; keep the allocated
       // tile shape, but transfer only its already-inferred valid rectangle.
       const auto result_type = As<TileType>(op->GetType());
       INTERNAL_CHECK_SPAN(result_type, op->span_)
-          << "Internal error: MX_A_ND tile.load result must carry a TileType";
+          << "Internal error: Dense MX tile.load result must carry a TileType";
       const auto valid = tile_view_semantics::GetEffectiveTileView(*result_type).valid_shape;
       auto valid_arg = std::make_shared<MakeTuple>(valid, op->span_);
       // Validate the effective group extent too: clamping must never truncate
@@ -518,6 +519,7 @@ class BlockMxMutator : public IRMutator {
     const TensorLayout layout = maybe_view->layout;
     INTERNAL_CHECK_SPAN(IsMxTensorLayout(layout), op->span_)
         << "Internal error: MX tile.store destination must use an MX layout";
+    CHECK_SPAN(layout != TensorLayout::MX_B_DN, op->span_) << "MX_B_DN is a GM source layout for tile.load";
     args[1] = BlockMxTupleArg(args[1], layout, op->span_, /*is_offsets=*/true, facts_, logical_views_);
     if (args.size() == 4) {
       args[3] = BlockMxTupleArg(args[3], layout, op->span_, /*is_offsets=*/false, facts_, logical_views_);

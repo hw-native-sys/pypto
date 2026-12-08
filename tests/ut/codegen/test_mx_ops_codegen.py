@@ -826,6 +826,35 @@ class Program:
 
 
 class TestMxMatmulCodegen:
+    def test_mx_b_dn_gm_windows_lower_to_nn_mat(self, tmp_path):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.AIC)
+            def main(self, scale_bytes: pl.Tensor[[10240], pl.FP8E8M0]):
+                first = pl.tensor.view(scale_bytes, [2048], offsets=[0])
+                tail = pl.tensor.view(scale_bytes, [8192], offsets=[2048])
+                first_view = pl.tensor.view(first, [8, 256], layout=pl.MX_B_DN)
+                tail_view = pl.tensor.view(tail, [32, 256], layout=pl.MX_B_DN)
+                first_nn = pl.load(first_view, [0, 0], [8, 256])
+                tail_nn = pl.load(tail_view, [0, 0], [40, 256], valid_shape=[32, 256])
+                first_zz = pl.tile.transpose_view(first_nn)
+                tail_zz = pl.tile.transpose_view(tail_nn)
+                _first = pl.tile.extract(first_zz, 0, 0, [256, 8], target_memory=pl.Mem.LeftScale)
+                _tail = pl.tile.extract(tail_zz, 0, 8, [256, 8], target_memory=pl.Mem.LeftScale)
+
+        mlir = _emit_incore_mlir(Program)
+        assert mlir.count("#pto.layout<mx_b_dn>") == 4
+        assert "!pto.partition_tensor_view<8x256x!pto.f8E8M0>" in mlir
+        assert "!pto.partition_tensor_view<32x256x!pto.f8E8M0>" in mlir
+        assert mlir.count("pto.textract") == 2
+        # The load and its transposed extract source must refer to the same L1 bytes.
+        addresses = dict(re.findall(r"(%\S+) = pto\.alloc_tile addr = (%\S+)", mlir))
+        loads = re.findall(r"pto\.tload .* outs\((%\S+) :", mlir)
+        extracts = re.findall(r"pto\.textract ins\((%[^,]+),", mlir)
+        assert len(loads) == len(extracts) == 2
+        assert [addresses[name] for name in loads] == [addresses[name] for name in extracts]
+        assert "pto::Layout::MX_B_DN" in _assemble_mx(mlir, tmp_path)
+
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_KEEP])
     def test_mx_scale_load_preserves_layout_with_explicit_l2_hint(self, tmp_path, planner, hint):

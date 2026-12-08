@@ -410,6 +410,8 @@ FP8E8M0 shaped alias（用于 GM 分核暂存）。在完整的 scale layout con
 `pld.tile.remote_load` 也拒绝 MX layout。`tensor.gather_row` / `tile.gather_row`
 同样拒绝 MX source。
 
+A5 上，`tensor.view(..., layout=pl.MX_B_DN)` 将连续的 E8M0 字节描述为列主序的 `[K/32, N]` GM 视图。`tile.load` 通过 BDN2NN 搬入 NN Mat，`tile.transpose_view` 将同一段 L1 字节作为 ZZ tile 供 `tile.extract` 读取到 LeftScale。
+
 打包 FP4 Tensor/Tile 的 shape、`valid_shape`、步长和偏移均按字节载体计数。
 Torch E2M1 x2 张量与显式标注的 UINT8 载体在 JIT 和编译后调用中保留这些维度，
 不进行单位换算。

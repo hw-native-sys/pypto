@@ -602,6 +602,7 @@ void BindIR(nb::module_& m) {
       .value("MX_A_ZZ", TensorLayout::MX_A_ZZ, "MX Left/A scale GM pack (ZZ)")
       .value("MX_B_NN", TensorLayout::MX_B_NN, "MX Right/B scale GM pack (NN)")
       .value("MX_A_ND", TensorLayout::MX_A_ND, "Row-major MX Left/A scales (TLOAD converts to L1 ZZ)")
+      .value("MX_B_DN", TensorLayout::MX_B_DN, "Column-major GM source for A5 BDN2NN scale loads")
       .value("NCHW", TensorLayout::NCHW)
       .value("NHWC", TensorLayout::NHWC)
       .value("NCDHW", TensorLayout::NCDHW)

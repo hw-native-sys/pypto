@@ -344,6 +344,7 @@ NZ = TensorLayout.NZ
 MX_A_ZZ = TensorLayout.MX_A_ZZ
 MX_B_NN = TensorLayout.MX_B_NN
 MX_A_ND = TensorLayout.MX_A_ND
+MX_B_DN = TensorLayout.MX_B_DN
 NCHW = TensorLayout.NCHW
 NHWC = TensorLayout.NHWC
 NCDHW = TensorLayout.NCDHW
@@ -630,6 +631,7 @@ __all__ = [
     "MX_A_ZZ",
     "MX_B_NN",
     "MX_A_ND",
+    "MX_B_DN",
     "NCHW",
     "NHWC",
     "NCDHW",

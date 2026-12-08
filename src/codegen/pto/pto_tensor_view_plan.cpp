@@ -49,7 +49,7 @@ TensorParameterView PrepareTensorParameterView(const ir::VarPtr& parameter, cons
   }
 
   const auto one = std::make_shared<ir::ConstInt>(1, DataType::INDEX, parameter->span_);
-  if (layout == ir::TensorLayout::DN) {
+  if (layout == ir::TensorLayout::DN || layout == ir::TensorLayout::MX_B_DN) {
     CHECK_SPAN(rank >= 2, parameter->span_) << "Tensor view DN layout requires rank >= 2, got " << rank;
     result.strides.push_back({rank - 2, ir::ExprPtr(one)});
     // Preserve the legacy higher-rank column-vector convention, where the
