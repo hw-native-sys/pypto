@@ -117,3 +117,7 @@ def test_runtime_owned_packed_source_preserves_its_handle(planner, kind, integer
         pto = tmp_path / "caller_owned.pto"
         pto.write_text(mlir)
         _run_ptoas(str(pto), str(pto.with_suffix(".cpp")), ["--pto-level=level3", "--pto-arch=a5"])
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
