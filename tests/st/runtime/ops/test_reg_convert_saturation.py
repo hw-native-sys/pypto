@@ -26,6 +26,7 @@ from dataclasses import replace
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from pypto import CacheConfig
 from pypto.backend import BackendType, pto_backend
 from pypto.runtime import ExecutionMode
@@ -294,6 +295,74 @@ def test_reg_convert_fp32_to_int32_clears_inherited_ctrl(test_config, monkeypatc
         expected_cycle = [1294967296, -1294967296, -2147483648, 1000, -1000, 0, 42, -42]
     expected = torch.tensor(expected_cycle, dtype=torch.int32).repeat(LANES // len(expected_cycle))
     torch.testing.assert_close(out.reshape(-1), expected, rtol=0, atol=0)
+
+
+def _masked_convert_case(
+    dtype, torch_dtype, rounding, *, source=pl.FP32, torch_source=torch.float32, sat=True
+):
+    lanes = 128
+    active = 65
+
+    @pl.jit.incore
+    def convert_kernel(
+        src: pl.Tensor[[1, lanes], source],
+        out: pl.Out[pl.Tensor[[1, lanes], dtype]],
+    ) -> pl.Tensor[[1, lanes], dtype]:
+        x_tile = pl.reshape(pl.load(src, [0, 0], [1, lanes], target_memory=pl.Mem.Vec), [lanes])
+        y_tile = pl.tile.create([lanes], dtype=dtype, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            x = pl.reg.load(x_tile, lanes=lanes)
+            keep = pl.reg.active_mask(active, lanes=lanes)
+            y = pl.reg.convert(x, dtype=dtype, rounding=rounding, saturate=sat, mask=keep)
+            y_tile = pl.reg.store(y_tile, value=y)
+        pl.store(pl.reshape(y_tile, [1, lanes]), [0, 0], out)
+        return out
+
+    @pl.jit
+    def entry(
+        src: pl.Tensor[[1, lanes], source],
+        out: pl.Out[pl.Tensor[[1, lanes], dtype]],
+    ) -> pl.Tensor[[1, lanes], dtype]:
+        return convert_kernel(src, out)
+
+    def golden(tensors):
+        src = tensors["src"]
+        if not sat:
+            expected = src.to(torch_dtype).clone()
+        elif torch_dtype.is_floating_point:
+            limit = torch.finfo(torch_dtype).max
+            expected = src.clamp(-limit, limit).to(torch_dtype)
+        else:
+            limits = torch.iinfo(torch_dtype)
+            expected = src.double().clamp(limits.min, limits.max).to(torch_dtype)
+        # Lane 64 starts a second FP32 register. The full store exposes the
+        # conversion result for every lane, including those cleared by its mask.
+        expected[:, active:] = 0
+        return expected
+
+    if torch_source.is_floating_point:
+        large = torch.finfo(torch_source).max if dtype == pl.BF16 or source == pl.FP16 else 3e9
+        values = [-large, large, -42.75, 42.75, 1.125, -1.125, 3.5, 0.5]
+    else:
+        values = [-32769, 32768, -129, 128, -42, 42, -1, 1]
+    values = torch.tensor(values, dtype=torch_source)
+    src = values.repeat(lanes // values.numel()).reshape(1, lanes)
+    out = torch.full((1, lanes), -1, dtype=torch_dtype)
+    name = f"masked_convert_{dtype}" if source == pl.FP32 else f"masked_convert_{source}_to_{dtype}"
+    return st.case(entry, src, out, name=name, golden=golden, rtol=0, atol=0)
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _masked_convert_case(pl.FP16, torch.float16, "R"),
+    _masked_convert_case(pl.BF16, torch.bfloat16, "R"),
+    _masked_convert_case(pl.INT16, torch.int16, "Z"),
+    _masked_convert_case(pl.INT32, torch.int32, "Z"),
+    _masked_convert_case(pl.FP32, torch.float32, None, source=pl.FP16, torch_source=torch.float16, sat=None),
+    _masked_convert_case(pl.INT16, torch.int16, None, source=pl.INT32, torch_source=torch.int32),
+)
+def test_reg_convert_source_mask_zeros_inactive_lanes(case_run):
+    case_run.assert_passed()
 
 
 @pytest.mark.platforms("a5")

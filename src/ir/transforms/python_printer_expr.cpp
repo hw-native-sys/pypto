@@ -985,6 +985,9 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
       constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};
       stream_ << kDirectPushKeywords[i - 1] << "=";
     }
+    if (i == 1 && IsOp(op, "reg.convert")) {
+      stream_ << "mask=";
+    }
 
     // Special handling for tile.alloc/tensor.alloc first argument (memory_space)
     if ((IsOp(op, "tile.alloc") || IsOp(op, "tensor.alloc")) && i == 0) {

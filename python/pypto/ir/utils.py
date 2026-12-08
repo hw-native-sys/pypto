@@ -30,7 +30,7 @@ _PYPTO_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _normalize_reg_block_stride(value: object) -> int | None:
-    """Normalize a literal 32-byte store stride; dynamic scalars are unsupported."""
+    """Normalize a literal register stride in 32-byte blocks."""
     # The DSL parser wraps literals in ConstInt, unlike direct Python calls.
     if isinstance(value, _ir.ConstInt):
         value = value.value
