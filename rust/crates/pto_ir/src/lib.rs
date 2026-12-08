@@ -122,15 +122,17 @@ impl Op {
         }
     }
 
+    /// `<indent><ssa> = <name> <args>`.
+    ///
+    /// ONE assignment token. The format string used to carry a literal `=` AND a
+    /// placeholder fed `"="`, so every SSA op rendered through this public API came out
+    /// as `%x = = pto.tload ...` -- invalid in both MLIR and PTO. None of the crate's
+    /// tests called `render`, which is why text that no assembler accepts survived in a
+    /// crate whose whole claim is that the shape of the emission is written once. The
+    /// test below asserts the WHOLE string: a `contains` of the mnemonic passed while
+    /// the separator was doubled.
     pub fn render(&self, ssa: &str, indent: usize) -> String {
-        format!(
-            "{}{} {} = {}{}",
-            " ".repeat(indent),
-            ssa,
-            "=",
-            "",
-            self.text()
-        )
+        format!("{}{} = {}", " ".repeat(indent), ssa, self.text())
     }
 
     fn text(&self) -> String {
@@ -255,6 +257,40 @@ pub enum Ty {
     Raw(String),
 }
 
+/// What a `name=` field in a raw type spelling says about one extent.
+///
+/// THREE states, not two. A field can be ABSENT -- the spelling predates the
+/// valid-shape fields, so the allocation extent is the only extent there is -- or
+/// PRESENT AND DYNAMIC (`v_col=?`), where the extent exists and is chosen at runtime,
+/// so nothing static follows from it. Collapsing those two into one `None` is what let
+/// a dynamic valid width be read as its allocation width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extent {
+    Known(u32),
+    Dynamic,
+    Absent,
+}
+
+/// Reads `name=` out of a raw type spelling.
+///
+/// `rows=` cannot match inside `v_row=` and `cols=` cannot match inside `v_col=` --
+/// neither is a substring of the other -- so a plain `find` is safe for both pairs.
+fn read_extent(s: &str, name: &str) -> Extent {
+    let Some(at) = s.find(name) else {
+        return Extent::Absent;
+    };
+    let digits: String = s[at + name.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    match digits.parse() {
+        Ok(n) => Extent::Known(n),
+        // Present, but not a number: `?` for a runtime extent, or a spelling this
+        // parser does not model. Both are unknown; neither is absent.
+        Err(_) => Extent::Dynamic,
+    }
+}
+
 impl Ty {
     pub fn tile(rows: u32, cols: u32, dtype: &str) -> Self {
         Ty::Tile {
@@ -277,15 +313,10 @@ impl Ty {
     pub fn shape(&self) -> Option<(u32, u32)> {
         match self {
             Ty::Tile { rows, cols, .. } => Some((*rows, *cols)),
-            Ty::Raw(s) => {
-                let field = |name: &str| -> Option<u32> {
-                    let at = s.find(name)? + name.len();
-                    let digits: String =
-                        s[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                    digits.parse().ok()
-                };
-                Some((field("rows=")?, field("cols=")?))
-            }
+            Ty::Raw(s) => match (read_extent(s, "rows="), read_extent(s, "cols=")) {
+                (Extent::Known(r), Extent::Known(c)) => Some((r, c)),
+                _ => None,
+            },
         }
     }
 
@@ -299,15 +330,27 @@ impl Ty {
         match self {
             Ty::Tile { rows, cols, .. } => Some((*rows, *cols)),
             Ty::Raw(s) => {
-                let field = |name: &str| -> Option<u32> {
-                    let at = s.find(name)? + name.len();
-                    let digits: String =
-                        s[at..].chars().take_while(|c| c.is_ascii_digit()).collect();
-                    digits.parse().ok()
+                // AN ABSENT FIELD FALLS BACK; A DYNAMIC ONE DOES NOT.
+                //
+                // `v_col=?` is a valid extent decided at RUNTIME, not a missing field
+                // (`src/codegen/pto/pto_type_utils.cpp` spells the `?`). Reading it as
+                // absent and falling back to `cols=` reported a logical width of 64 for a
+                // tile whose real width might be 32, and `compatible` then accepted it
+                // against a static 64-column tile. Unknown has to stay unknown: with
+                // `None`, `compatible` falls back to structural equality, so a dynamic
+                // tile matches only an identically spelled one -- conservative, and the
+                // only answer available without the runtime value.
+                let logical = |valid: &str, alloc: &str| -> Option<u32> {
+                    match read_extent(s, valid) {
+                        Extent::Known(n) => Some(n),
+                        Extent::Dynamic => None,
+                        Extent::Absent => match read_extent(s, alloc) {
+                            Extent::Known(n) => Some(n),
+                            _ => None,
+                        },
+                    }
                 };
-                let rows = field("v_row=").or_else(|| field("rows="))?;
-                let cols = field("v_col=").or_else(|| field("cols="))?;
-                Some((rows, cols))
+                Some((logical("v_row=", "rows=")?, logical("v_col=", "cols=")?))
             }
         }
     }
@@ -411,6 +454,68 @@ impl Binary {
             self.out.ssa,
             self.out.ty.render()
         )
+    }
+}
+
+#[cfg(test)]
+mod op_render_tests {
+    use super::*;
+
+    /// The whole string, not a `contains`. A `contains("pto.tload")` passed for two
+    /// years' worth of `%x = = pto.tload`, which is why this asserts equality.
+    #[test]
+    fn an_op_renders_with_one_assignment_token() {
+        assert_eq!(
+            Op::new("tile.add", "a, b").render("%x", 0),
+            "%x = tile.add a, b"
+        );
+        assert_eq!(
+            Op::new("pto.tload", "ins(%g : memref<64xf32>)").render("%x", 4),
+            "    %x = pto.tload ins(%g : memref<64xf32>)"
+        );
+    }
+
+    #[test]
+    fn an_op_with_no_operands_still_renders_one_token() {
+        assert_eq!(
+            Op::new("pto.barrier", "").render("%b", 2),
+            "  %b = pto.barrier"
+        );
+    }
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::*;
+
+    #[test]
+    fn an_absent_valid_extent_falls_back_to_the_allocation() {
+        let t = Ty::Raw("!pto.tile_buf<dtype=f32, rows=1, cols=64>".into());
+        assert_eq!(t.logical_shape(), Some((1, 64)));
+    }
+
+    /// `v_col=?` is a RUNTIME extent. Reading it as 64 let a tile whose real width
+    /// could be 32 pass against a static 64-column tile.
+    #[test]
+    fn a_dynamic_valid_extent_is_unknown_not_the_allocation() {
+        let dynamic = Ty::Raw("!pto.tile_buf<dtype=f32, rows=1, cols=64, v_row=1, v_col=?>".into());
+        assert_eq!(dynamic.logical_shape(), None);
+
+        let static_64 =
+            Ty::Raw("!pto.tile_buf<dtype=f32, rows=1, cols=64, v_row=1, v_col=64>".into());
+        assert!(
+            !compatible(&dynamic, &static_64),
+            "a dynamic valid width must not compare equal to a static one"
+        );
+        // Unknown falls back to structural equality, so the same spelling still passes.
+        assert!(compatible(&dynamic, &dynamic.clone()));
+    }
+
+    #[test]
+    fn a_dynamic_allocation_extent_is_also_unknown() {
+        let t = Ty::Raw("!pto.tile_buf<dtype=f32, rows=?, cols=64>".into());
+        assert_eq!(t.shape(), None);
+        assert_eq!(t.logical_shape(), None);
     }
 }
 
@@ -653,7 +758,89 @@ impl Reduce {
         if scols < 1 {
             return Err(format!("`{mnemonic}` reduces a zero-width row"));
         }
-        let _ = tmp;
+
+        // THE SCRATCH IS AN OPERAND, NOT A COMMENT.
+        //
+        // It used to be discarded with `let _ = tmp;` and then rendered anyway, so a 1x1
+        // scratch against a 1x64 source built and emitted. `DeduceTileRowReductionType`
+        // (`src/ir/op/tile_ops/reduction.cpp`) rejects that, and says why in its own
+        // words: "An undersized scratch tile compiles but produces silently incorrect
+        // results". Its four conditions are a tile, the input's dtype, the input's rank,
+        // and at least the input's extent in EVERY dimension; all four registered row
+        // reductions spell the contract as "Same-dtype scratch tile at least as large as
+        // the input".
+        //
+        // A tile, first. `Ty::Raw` is text, and carrying `rows=`/`cols=` does not make a
+        // tile buffer, while the IR's check is `As<TileType>`, which no other operand
+        // kind satisfies.
+        if let Ty::Raw(spelling) = &tmp.ty {
+            if !spelling.contains("tile_buf") {
+                return Err(format!(
+                    "`{mnemonic}` needs a tile as scratch; {} is spelled {spelling}",
+                    tmp.ssa
+                ));
+            }
+        }
+        // PHYSICAL extents, not logical. The C++ check reads `shape_`, the allocation,
+        // because the instruction writes the whole scratch buffer and not just the valid
+        // window. Rank needs no separate check here: `Ty::shape` is a pair for every
+        // variant, so this model is two-dimensional by construction.
+        let (Some((sprows, spcols)), Some((tprows, tpcols))) = (src.ty.shape(), tmp.ty.shape())
+        else {
+            return Err(format!(
+                "`{mnemonic}` needs physical extents on its source and scratch; got {:?} and {:?}",
+                src.ty, tmp.ty
+            ));
+        };
+        if tprows < sprows || tpcols < spcols {
+            return Err(format!(
+                "`{mnemonic}` reduces a {sprows}x{spcols} source through a {tprows}x{tpcols} \
+                 scratch: the scratch must be at least the source in every dimension, and an \
+                 undersized one is silently wrong on device rather than refused"
+            ));
+        }
+
+        // ONE dtype across all three operands.
+        //
+        // Every row reduction PTO spells -- `trowsum`, `trowmax`, `trowmin`, `trowprod`
+        // (`src/backend/ascend/pto_ops_shared.cpp`) -- preserves the element type: the IR
+        // deduces the result as `out_dtype.value_or(tile_type->dtype_)`, and only
+        // argmax/argmin override it. Those have no `trow*` mnemonic at all, so they
+        // cannot reach this constructor, and an f32 source into an f16 destination has no
+        // legal spelling here.
+        //
+        // An UNKNOWN dtype is refused rather than waved through. `compatible` does wave
+        // one through, deliberately, because tightening it would break converted sites
+        // that pass `Ty::Raw`; `Reduce` has no converted sites yet, and this crate has
+        // already been bitten once by a dtype check that was inert on every site it ran
+        // on (see `Ty::dtype`). Admitting an unknown here would rebuild that.
+        let named = [
+            ("source", &src.ty, &src.ssa),
+            ("scratch", &tmp.ty, &tmp.ssa),
+            ("destination", &dst.ty, &dst.ssa),
+        ];
+        let mut dtypes = Vec::with_capacity(3);
+        for (role, ty, ssa) in named {
+            match ty.dtype() {
+                Some(d) => dtypes.push((role, d)),
+                None => {
+                    return Err(format!(
+                        "`{mnemonic}` cannot read the {role} dtype of {ssa} from {ty:?}; a row \
+                         reduction preserves the element type, so an unchecked one is not a pass"
+                    ))
+                }
+            }
+        }
+        let (_, want) = dtypes[0];
+        for (role, got) in &dtypes[1..] {
+            if *got != want {
+                return Err(format!(
+                    "`{mnemonic}` reads {want} and spells its {role} {got}: a row reduction \
+                     preserves the element type"
+                ));
+            }
+        }
+
         Ok(Self {
             mnemonic: mnemonic.to_string(),
             src,
@@ -713,6 +900,56 @@ mod reduce_tests {
             .expect_err("rows cannot disappear");
         assert!(err.contains("keeps the row count"), "{err}");
     }
+
+    /// The IR's words: "an undersized scratch tile compiles but produces silently
+    /// incorrect results". This used to build and render the 1x1 scratch type.
+    #[test]
+    fn an_undersized_scratch_is_refused() {
+        let err = Reduce::new("pto.trowsum", v("%a", 1, 64), v("%t", 1, 1), v("%d", 1, 1))
+            .expect_err("a 1x1 scratch cannot serve a 1x64 reduction");
+        assert!(err.contains("at least the source"), "{err}");
+    }
+
+    #[test]
+    fn a_scratch_larger_than_the_source_is_accepted() {
+        Reduce::new(
+            "pto.trowsum",
+            v("%a", 1, 64),
+            v("%t", 1, 128),
+            v("%d", 1, 1),
+        )
+        .expect("padding the scratch up is what tensor-to-tile lowering does");
+    }
+
+    #[test]
+    fn a_scratch_that_is_not_a_tile_is_refused() {
+        let not_a_tile = Value::new("%t", Ty::Raw("!pto.partition_tensor_view<1x64xf32>".into()));
+        let err = Reduce::new("pto.trowsum", v("%a", 1, 64), not_a_tile, v("%d", 1, 1))
+            .expect_err("a partition view is not scratch");
+        assert!(err.contains("needs a tile as scratch"), "{err}");
+    }
+
+    /// `tile.row_sum` deduces its result as the INPUT dtype; only argmax/argmin
+    /// override it, and neither has a `trow*` mnemonic.
+    #[test]
+    fn a_row_reduction_cannot_change_the_element_type() {
+        let err = Reduce::new(
+            "pto.trowsum",
+            v("%a", 1, 64),
+            v("%t", 1, 64),
+            Value::new("%d", Ty::tile(1, 1, "f16")),
+        )
+        .expect_err("f32 in, f16 out has no legal spelling");
+        assert!(err.contains("preserves the element type"), "{err}");
+    }
+
+    #[test]
+    fn an_unreadable_dtype_is_refused_rather_than_waved_through() {
+        let no_dtype = Value::new("%t", Ty::Raw("!pto.tile_buf<rows=1, cols=64>".into()));
+        let err = Reduce::new("pto.trowsum", v("%a", 1, 64), no_dtype, v("%d", 1, 1))
+            .expect_err("an unchecked dtype is not a pass");
+        assert!(err.contains("cannot read the scratch dtype"), "{err}");
+    }
 }
 
 /// A tile store: `pto.tstore ins(tile : T) outs(view : PV)`.
@@ -730,7 +967,13 @@ pub struct Store {
 /// The extents a `!pto.partition_tensor_view<R x C x dtype>` spells.
 fn partition_extents(ty: &Ty) -> Option<(u32, u32)> {
     match ty {
-        Ty::Tile { rows, cols, .. } => Some((*rows, *cols)),
+        // A TILE IS NOT A VIEW. This arm used to hand back the tile's own extents, so
+        // `Store::new` accepted `Ty::tile(1, 64, "f32")` as a destination and `render`
+        // emitted `outs(%dst : !pto.tile_buf<...>)` -- a store into a tile buffer, which
+        // is the very operand kind the constructor's own error message says it will not
+        // take. A typed API has to be at least as strict as its own diagnostic. A typed
+        // partition view is the follow-up; until then only the raw spelling names one.
+        Ty::Tile { .. } => None,
         Ty::Raw(s) => {
             let at = s.find("partition_tensor_view<")? + "partition_tensor_view<".len();
             let body: String = s[at..].chars().take_while(|c| *c != '>').collect();
@@ -763,10 +1006,23 @@ impl Store {
                 dst.ty
             ));
         };
-        let padded = |n: u32| n.div_ceil(16) * 16;
-        let ok = (trows, tcols) == (vrows, vcols)
-            || (trows == vrows && vcols == padded(tcols))
-            || (tcols == vcols && vrows == padded(trows));
+        // The EXACT case first, so an extent too large to round is still storable
+        // through a view that matches it.
+        if (trows, tcols) == (vrows, vcols) {
+            return Ok(Self { src, dst });
+        }
+        // Rounding can leave u32: 4_294_967_281 padded to a 16-block is 4_294_967_296,
+        // one past `u32::MAX`. Unchecked, that panicked inside a constructor whose
+        // contract is to return `Err`, and in a release build it WRAPPED to zero -- so a
+        // 1x0 view passed for a 1x4_294_967_281 tile, which is the opposite of the check.
+        let padded = |n: u32| -> Option<u32> { n.div_ceil(16).checked_mul(16) };
+        let (Some(prows), Some(pcols)) = (padded(trows), padded(tcols)) else {
+            return Err(format!(
+                "`pto.tstore` cannot round a {trows}x{tcols} tile up to a block: the padded \
+                 extent does not fit in u32"
+            ));
+        };
+        let ok = (trows == vrows && vcols == pcols) || (tcols == vcols && vrows == prows);
         if !ok {
             return Err(format!(
                 "`pto.tstore` stores a {trows}x{tcols} tile through a {vrows}x{vcols} view, \
@@ -857,6 +1113,51 @@ pub fn compatible(a: &Ty, b: &Ty) -> bool {
         _ => true,
     };
     shapes && dtypes
+}
+
+#[cfg(test)]
+mod store_destination_tests {
+    use super::*;
+
+    /// `Store::new`'s own error says it needs a partition view. The extent helper
+    /// used to answer for `Ty::Tile` too, so a tile destination built and rendered
+    /// `outs(%dst : !pto.tile_buf<...>)`.
+    #[test]
+    fn a_tile_is_not_a_store_destination() {
+        let err = Store::new(
+            Value::new("%src", Ty::tile(1, 64, "f32")),
+            Value::new("%dst", Ty::tile(1, 64, "f32")),
+        )
+        .expect_err("a store writes a partition view, not another tile buffer");
+        assert!(err.contains("needs a partition view"), "{err}");
+    }
+
+    /// 4_294_967_281 rounded up to a 16-block is 4_294_967_296, one past `u32::MAX`:
+    /// a panic with overflow checks on, and a wrap to a 1x0 view without them.
+    #[test]
+    fn an_extent_that_cannot_be_rounded_is_refused_not_wrapped() {
+        let err = Store::new(
+            Value::new("%src", Ty::tile(1, 4_294_967_281, "f32")),
+            Value::new(
+                "%dst",
+                Ty::Raw("!pto.partition_tensor_view<1x0xf32>".into()),
+            ),
+        )
+        .expect_err("a wrapped padding must not pass as a view");
+        assert!(err.contains("does not fit in u32"), "{err}");
+    }
+
+    #[test]
+    fn an_unroundable_extent_still_stores_through_an_exact_view() {
+        Store::new(
+            Value::new("%src", Ty::tile(1, 4_294_967_281, "f32")),
+            Value::new(
+                "%dst",
+                Ty::Raw("!pto.partition_tensor_view<1x4294967281xf32>".into()),
+            ),
+        )
+        .expect("an exact view needs no rounding");
+    }
 }
 
 #[cfg(test)]

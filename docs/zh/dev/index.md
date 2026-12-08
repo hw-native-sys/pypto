@@ -14,6 +14,7 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 | [代码生成](codegen/index.md) | 把 IR lower 成 PTO-ISA 方言 MLIR 与编排层 C++ |
 | [后端](backend/index.md) | 通过 `BackendHandler` 做逐架构分派 |
 | [调试](debug/index.md) | 把 IR lower 成可执行的 PyTorch 脚本用于数值校验 |
+| [Rust 前端](rust/index.md) | `rust/` workspace 与 `pto_ir` 带类型发射核心 |
 
 ## 顶层主题
 
