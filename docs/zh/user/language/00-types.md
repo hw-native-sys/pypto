@@ -252,6 +252,10 @@ AIC `pl.load` 直接把 ND scales 转为 Mat ZZ，支持动态 compact 行基址
 `tensor.view(..., layout=pl.MX_A_ND)` 为相同字节建立别名，无需重新打包。
 `matmul_mx` scale 语义保持不变。
 
+`pl.MX_B_DN` 在 A5 上描述形状为 `[K/32, N]` 的连续列主序 FP8E8M0 GM 窗口。
+用 `pl.tensor.view(..., layout=pl.MX_B_DN)` 为连续字节建立视图，再用 `pl.load` 搬入 NN Mat tile。
+`pl.tile.transpose_view` 将同一段 L1 字节作为 ZZ tile，供后续提取到 LeftScale。
+
 这是唯一一处**要求**在 `pl.Tensor` 注解上写布局标记、而非不建议写的场景。MX 的 `pl.load` 可省略 `target_memory`；Python API 会选择 `pl.Mem.Mat`，`matmul_mx` 操作数放置会插入所需 move。常规 MX 子视图（`slice`、`reshape`、`transpose`、`reinterpret_view`）与 MX `remote_load` 会被拒绝。例外：FP8E8M0 的 `pl.tensor.view` 可在 packed ND backing 与 `MX_A_ZZ` / `MX_B_NN` / `MX_A_ND` 之间建立逻辑 rank-2 alias（`layout=mx_*`；PTOAS 提供 ISA 描述符）。矩阵乘本身是 `pl.matmul_mx` 及其 `_acc` / `_bias` 变体，每个操作数各接一块数据 tile 和一块 scale tile。每块 FP8 data tile 可独立选择 `FP8E4M3FN` 或 `FP8E5M2`，Tile API 还支持两侧均为打包 FP4。混合 FP4/FP8 操作数须先显式调用 `pl.cast(fp4_tile, pl.FP8E4M3FN)`。
 A5 上，连续 ND E2M1 tile 的物理载体列数为 32 的倍数时，转换只需一次直接 TCVT。
 Tile 输入还支持 `layout=pl.NZ`，直接解码到采用普通物理存储的 cube 可用 NZ。
