@@ -165,7 +165,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     definitions_.reset();
     submitting_sessions_.clear();
     handle_contexts_.reset();
-    deferred_gets_.reset();
+    deferred_transfers_.reset();
     current_plan_ = nullptr;
     current_alias_to_ctx_.clear();
     current_tuple_to_ctx_.clear();
@@ -307,21 +307,19 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
                                       call->GetType(), call->span_);
       }
       if (current_lhs_) submitting_sessions_[current_lhs_] = call->args_[3];
-      if (!is_put) {
-        if (!deferred_gets_) deferred_gets_ = CollectDeferredScatterGets(current_func_->body_);
-        auto attrs = call->attrs_;
-        const std::string mode = deferred_gets_->count(current_lhs_) ? "defer" : "wait";
-        auto entry = std::find_if(attrs.begin(), attrs.end(),
-                                  [](const auto& attr) { return attr.first == kAttrGetCompletionMode; });
-        if (entry != attrs.end()) {
-          entry->second = mode;
-        } else {
-          attrs.emplace_back(kAttrGetCompletionMode, mode);
-        }
-        return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs),
-                                      call->GetType(), call->span_);
+      if (!deferred_transfers_) deferred_transfers_ = CollectDeferredTileTransfers(current_func_->body_);
+      auto attrs = call->attrs_;
+      const std::string mode = deferred_transfers_->count(current_lhs_) ? "defer" : "wait";
+      auto entry = std::find_if(attrs.begin(), attrs.end(), [](const auto& attr) {
+        return attr.first == kAttrTileTransferCompletionMode;
+      });
+      if (entry != attrs.end()) {
+        entry->second = mode;
+      } else {
+        attrs.emplace_back(kAttrTileTransferCompletionMode, mode);
       }
-      return call;
+      return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
+                                    call->span_);
     }
 
     if (IsInCoreType(current_func_->func_type_) && IsOp(call, "pld.system.wait_event") &&
@@ -515,7 +513,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
   std::optional<std::unordered_map<const Var*, VarPtr>> handle_contexts_;
   const Var* current_lhs_ = nullptr;
-  std::optional<std::unordered_set<const Var*>> deferred_gets_;
+  std::optional<std::unordered_set<const Var*>> deferred_transfers_;
   std::vector<StmtPtr> pending_prefix_;
   std::unordered_set<std::string> local_ctx_names_;
   bool can_emit_prefix_ = false;

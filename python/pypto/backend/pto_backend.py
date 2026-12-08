@@ -444,6 +444,14 @@ _URMA_TRANSFER_INCLUDE = """\
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 extern "C" {
+// A native GET can change these policies on the same mutable session. Simpler
+// needs a published request with its own CQE for each deferred completion.
+static __aicore__ void pypto_urma_set_deferred_defaults(pto::comm::AsyncSession& session) {
+  session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
+  session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;
+  session.batchSize = UINT32_MAX;
+}
+
 static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) {
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   auto& workspace = comm_workspace<CommWorkspaceKind::URMA>(*comm);
@@ -556,6 +564,7 @@ static __aicore__ void pypto_urma_gather_put(
   dsb(DSB_DDR);
 #endif
   // Simpler publishes submission and registration failures to this task.
+  pypto_urma_set_deferred_defaults(session);
   send_request_entry(async, UrmaTput(&desc.destination, 1, &desc.source, 1), session);
 }
 #endif
@@ -1121,7 +1130,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
-                f"  pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);\n}} }}"
+                "  pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);\n} }"
             )
             continue
         if name == _URMA_SCATTER_OP:
@@ -1132,9 +1141,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
                 if native
                 else "  if (!desc) return;\n"
                 "  AsyncCtx async = get_async_ctx(args);\n"
-                "  session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;\n"
-                "  session.submitMode = pto::comm::AsyncSubmitMode::IMMEDIATE;\n"
-                "  session.batchSize = UINT32_MAX;\n"
+                "  pypto_urma_set_deferred_defaults(session);\n"
                 "  send_request_entry(async, UrmaTget(&desc->destination, 1, &desc->source, 1), session);"
             )
             scatter_wrappers.append(

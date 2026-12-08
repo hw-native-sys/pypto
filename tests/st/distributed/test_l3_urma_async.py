@@ -1927,68 +1927,11 @@ class TestL3UrmaAsyncChunking:
             )
 
 
-def _build_local_async(case: str, gather_pattern: str = "store"):
-    """Exchange peer data using ordinary GM or a second row of the registered window."""
-    registered_dst = case == "scatter_get_registered_dst"
-    scatter_into_scratch = case == "scatter_get_plain_dst"
-    nocqe_prefix = case == "scatter_get_nocqe_final"
+def _build_controlled_get(*, nocqe_prefix: bool):
     quarter = SIZE // 4
     half = SIZE // 2
     rank_stride = float(SIZE)
     half_stride = float(half)
-    gather_from_scratch = case == "gather_put_plain_src"
-    gather = gather_from_scratch or case == "gather_put_registered_src"
-    repeated_put = gather_pattern == "repeat"
-    readonly_put = gather_pattern == "readonly"
-    alias_put = gather_pattern == "alias"
-    window_rows = 3 if repeated_put else (2 if registered_dst or gather else 1)
-    output_rows = 2 if repeated_put else 1
-    readback_row = window_rows - output_rows
-
-    @pl.jit.incore
-    def fill(
-        inp: pl.Tensor[[1, SIZE], pl.FP32],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
-        return pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], data)
-
-    @pl.jit.incore
-    def rendezvous(
-        dep: pl.Tensor[[window_rows, SIZE], pl.FP32],
-        signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-    ) -> pld.DistributedTensor[[2, 1], pl.INT32]:
-        # dep orders publication after its producer's asynchronous completion.
-        rank = pld.rank(pld.get_comm_ctx(signal))
-        peer = 1 - rank
-        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
-        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
-        return signal
-
-    @pl.jit.incore
-    def put_local(
-        inp: pl.Tensor[[1, SIZE], pl.FP32],
-        ready: pld.DistributedTensor[[2, 1], pl.INT32],
-        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
-    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
-        peer = 1 - pld.rank(pld.get_comm_ctx(data))
-        # inp is a normal device allocation, never a communication-window view.
-        return pld.tensor.put_async(data, peer, inp)
-
-    @pl.jit.incore
-    def get_local(
-        data: pld.DistributedTensor[[window_rows, SIZE], pl.FP32],
-        ready: pld.DistributedTensor[[2, 1], pl.INT32],
-        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
-    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
-        ctx = pld.get_comm_ctx(data)
-        peer = 1 - pld.rank(ctx)
-        if scatter_into_scratch:
-            session = pld.system.make_session(ctx)
-            after, event = pld.tile.get_async(scratch, peer, data, session)
-            pld.system.defer_wait_event(event, session)
-            return after
-        else:
-            return pld.tensor.get_async(scratch, peer, data)
 
     @pl.jit.incore
     def controlled_get(
@@ -2056,7 +1999,72 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
             pl.store(pl.tile.full([1, 8], dtype=pl.FP32, value=-1.0), [0, 0], scratch)
         return scratch
 
-    fetch_local = controlled_get if nocqe_prefix or case == "scatter_get_batch_commit" else get_local
+    return controlled_get
+
+
+def _build_local_async(case: str, gather_pattern: str = "store"):
+    """Exchange peer data using ordinary GM or a second row of the registered window."""
+    registered_dst = case == "scatter_get_registered_dst"
+    scatter_into_scratch = case == "scatter_get_plain_dst"
+    gather_from_scratch = case == "gather_put_plain_src"
+    gather = gather_from_scratch or case == "gather_put_registered_src"
+    repeated_put = gather_pattern == "repeat"
+    readonly_put = gather_pattern == "readonly"
+    alias_put = gather_pattern == "alias"
+    window_rows = 3 if repeated_put else (2 if registered_dst or gather else 1)
+    output_rows = 2 if repeated_put else 1
+    readback_row = window_rows - output_rows
+
+    @pl.jit.incore
+    def fill(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        return pl.store(pl.load(inp, [0, 0], [1, SIZE]), [0, 0], data)
+
+    @pl.jit.incore
+    def rendezvous(
+        dep: pl.Tensor[[window_rows, SIZE], pl.FP32],
+        signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+    ) -> pld.DistributedTensor[[2, 1], pl.INT32]:
+        # dep orders publication after its producer's asynchronous completion.
+        rank = pld.rank(pld.get_comm_ctx(signal))
+        peer = 1 - rank
+        pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+        pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        return signal
+
+    @pl.jit.incore
+    def put_local(
+        inp: pl.Tensor[[1, SIZE], pl.FP32],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        peer = 1 - pld.rank(pld.get_comm_ctx(data))
+        # inp is a normal device allocation, never a communication-window view.
+        return pld.tensor.put_async(data, peer, inp)
+
+    @pl.jit.incore
+    def get_local(
+        data: pld.DistributedTensor[[window_rows, SIZE], pl.FP32],
+        ready: pld.DistributedTensor[[2, 1], pl.INT32],
+        scratch: pl.InOut[pl.Tensor[[1, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[1, SIZE], pl.FP32]:
+        ctx = pld.get_comm_ctx(data)
+        peer = 1 - pld.rank(ctx)
+        if scatter_into_scratch:
+            session = pld.system.make_session(ctx)
+            after, event = pld.tile.get_async(scratch, peer, data, session)
+            pld.system.defer_wait_event(event, session)
+            return after
+        else:
+            return pld.tensor.get_async(scratch, peer, data)
+
+    fetch_local = (
+        _build_controlled_get(nocqe_prefix=case == "scatter_get_nocqe_final")
+        if case in ("scatter_get_nocqe_final", "scatter_get_batch_commit")
+        else get_local
+    )
 
     @pl.jit.incore
     def scatter_get_local(
@@ -2194,6 +2202,8 @@ def _build_local_async(case: str, gather_pattern: str = "store"):
         "get_plain_dst": chip_get,
         "scatter_get_registered_dst": chip_scatter_get,
         "scatter_get_plain_dst": chip_get,
+        "scatter_get_nocqe_final": chip_get,
+        "scatter_get_batch_commit": chip_get,
         "gather_put_registered_src": chip_gather_put,
         "gather_put_plain_src": chip_gather_put,
     }[case]
@@ -2265,6 +2275,8 @@ def _check_gather_put_payloads(
 def test_gather_put_payload_control(test_config, device_ids, pattern):
     """Check peer payloads from read-only, aliased, and repeatedly read GM."""
     _check_gather_put_payloads(test_config, device_ids, "plain", f"gather-{pattern}", pattern=pattern)
+
+
 _SCRATCH_DST_CASES = (
     "get_plain_dst",
     "scatter_get_plain_dst",
@@ -2279,10 +2291,7 @@ _SCRATCH_DST_CASES = (
     [
         "put_plain_src",
         "scatter_get_registered_dst",
-        "scatter_get_plain_dst",
         "gather_put_registered_src",
-        "scatter_get_nocqe_final",
-        "scatter_get_batch_commit",
         *_SCRATCH_DST_CASES,
     ],
 )

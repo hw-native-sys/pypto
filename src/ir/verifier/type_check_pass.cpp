@@ -309,7 +309,7 @@ class AsyncHandleChecker : public IRVisitor {
   AsyncHandleChecker(StmtPtr body, std::vector<Diagnostic>& diagnostics)
       : definitions_(std::move(body)), diagnostics_(diagnostics) {}
 
-  std::unordered_set<const Var*> deferred_gets;
+  std::unordered_set<const Var*> deferred_transfers;
   void VisitStmt(const StmtPtr& stmt) override;
   void VisitExpr_(const CallPtr& op) override;
 
@@ -448,11 +448,11 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
       mismatch(
           "requires a preceding, unconsumed tile async transfer event in the same branch and loop iteration");
     }
-    if (IsOp(submit, "pld.tile.get_async") && IsOp(op, "pld.system.defer_wait_event")) {
-      if (!submit->kwargs_.empty()) {
+    if (IsOp(op, "pld.system.defer_wait_event")) {
+      if (IsOp(submit, "pld.tile.get_async") && !submit->kwargs_.empty()) {
         mismatch("requires wait_event when GET submission controls are specified");
       }
-      deferred_gets.insert(AsVarLike(producer.identity).get());
+      deferred_transfers.insert(AsVarLike(producer.identity).get());
     }
   }
   const bool implicit_session = IsOp(submit, "pld.tensor.get_async_event");
@@ -1136,7 +1136,7 @@ class TypeCheckPropertyVerifierImpl : public PropertyVerifier {
   }
 };
 
-std::unordered_set<const Var*> CollectDeferredScatterGets(const StmtPtr& body) {
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body) {
   std::vector<Diagnostic> diagnostics;
   AsyncHandleChecker checker(body, diagnostics);
   checker.VisitStmt(body);
@@ -1144,7 +1144,7 @@ std::unordered_set<const Var*> CollectDeferredScatterGets(const StmtPtr& body) {
     const auto& diag = diagnostics.front();
     CHECK_SPAN(false, diag.span) << diag.message;
   }
-  return std::move(checker.deferred_gets);
+  return std::move(checker.deferred_transfers);
 }
 
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier() {

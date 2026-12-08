@@ -66,7 +66,7 @@ class AsyncHandleDefinitions {
 };
 
 // Use the verifier's SSA provenance walk so aliases and nested regions select the same producer in lowering.
-std::unordered_set<const Var*> CollectDeferredScatterGets(const StmtPtr& body);
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body);
 }  // namespace pypto::ir
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_ASYNC_COMPLETION_H_

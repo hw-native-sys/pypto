@@ -2777,7 +2777,7 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     """The emitted MLIR names a symbol the generated C++ must actually define.
 
     The codegen tests below assert on ``func.call @pypto_urma_gather_put_f32`` in
-    MLIR, which comes from pto_urma_codegen.cpp. The definition comes from a
+    MLIR, which comes from the Ascend op registry. The definition comes from a
     different file, so a wrapper routed into the wrong bucket, or a dropped
     ``_URMA_GATHER_ADAPTER``, leaves the call referring to nothing and is caught
     only by the device compiler, which the unit lanes skip.
@@ -2791,6 +2791,10 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     adapter = _generate_urma_transfer_adapter(func)
     assert "pypto_urma_gather_put_f32" in adapter
     assert "pypto_urma_gather_put(args, comm, session, scratch, dst, src, bytes, peer);" in adapter
+    # A native GET can leave Final or deferred submission selected on the shared session.
+    assert adapter.index("pypto_urma_set_deferred_defaults(session);") < adapter.index(
+        "send_request_entry(async, UrmaTput("
+    )
     assert "PyptoGatherDescriptors" in adapter
     assert "UrmaTput(&desc.destination, 1, &desc.source, 1)" in adapter
     assert "comm->winSize" not in adapter
@@ -2802,10 +2806,13 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("with_get", [False, True], ids=["put", "put_and_get"])
-def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, with_get):
+@pytest.mark.parametrize("case", ["put", "put_and_get", "native_get_then_put"])
+def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, case):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is not available")
+
+    with_get = case == "put_and_get"
+    with_native_get = case == "native_get_then_put"
 
     @pl.program
     class P:
@@ -2815,6 +2822,18 @@ def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, with
         ):
             session = pld.system.make_session(pld.get_comm_ctx(window))
             destination = pl.tensor.view(window, [32], offsets=[0])
+            if with_native_get:
+                remote_src = pl.tensor.view(window, [32], offsets=[32])
+                local_dst = pl.tensor.view(window, [32], offsets=[64])
+                _, event = pld.tile.get_async(
+                    local_dst,
+                    1,
+                    remote_src,
+                    session,
+                    cqe_policy=pld.UrmaCqePolicy.Final,
+                    submit_mode=pld.AsyncSubmitMode.DeferAndSubmit,
+                )
+                pld.system.wait_event(event)
             _, sent = pld.tile.put_async(destination, 1, src, session)
             pld.system.defer_wait_event(sent, session)
             if with_get:
@@ -2837,7 +2856,8 @@ def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, with
     assert "pypto_urma_gather_put_f32(" in source
     assert f"{scratch_bytes} / sizeof(PyptoGatherDescriptors)" in source
     assert ("pypto_urma_scatter_get_f32(" in source) == with_get
-    if with_get:
+    assert ("pypto_urma_prepare_scatter_f32(" in source) == with_native_get
+    if with_get or with_native_get:
         assert f"{scratch_bytes} / sizeof(PyptoScatterDescriptors)" in source
 
 
@@ -3162,12 +3182,7 @@ def test_urma_gather_put_dynamic_size_is_forwarded_without_saturation():
 
 
 def test_urma_gather_put_wait_event_has_no_backend_lowering():
-    """In-kernel wait is unimplemented for PUT as it is for GET.
-
-    The mirror of the Scatter GET case above. RFC #3304's V2 example calls
-    ``pld.system.wait_event`` directly after a PUT, so the limitation is the one
-    a user is most likely to hit on this path.
-    """
+    """Simpler owns Gather PUT completion, including when Scatter GET has native wait support."""
 
     @pl.program
     class P:
@@ -3179,7 +3194,7 @@ def test_urma_gather_put_wait_event_has_no_backend_lowering():
             _, event = pld.tile.put_async(dst, 1, src, session)
             pld.system.wait_event(event)
 
-    with pytest.raises(ValueError, match="No codegen registered for operation: pld.system.wait_event"):
+    with pytest.raises(ValueError, match="Gather PUT requires defer_wait_event"):
         _generate_mlir_a5(P)
 
 

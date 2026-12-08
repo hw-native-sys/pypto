@@ -37,6 +37,7 @@
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -1437,7 +1438,7 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
   const auto* kind = is_put ? "Gather PUT" : "Scatter GET";
-  const auto* op_name = is_put ? "pld.tile.put_async" : "pld.tile.get_async";
+  const auto& op_name = op->op_->name_;
   const auto* urma = cg.GetBackend().GetExtension<AscendUrmaSpec>();
   CHECK_SPAN(urma, op->span_) << op_name << " requires the A5 backend";
   INTERNAL_CHECK_SPAN(dst && src, op->span_)
@@ -1481,8 +1482,11 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto element = cg.GetTypeString(type->dtype_);
   const std::string ptr = "!pto.ptr<" + element + ">";
   const auto suffix = element.rfind("!pto.", 0) == 0 ? element.substr(5) : element;
-  const auto mode = is_put ? "defer" : op->GetAttr<std::string>(ir::kAttrGetCompletionMode);
-  INTERNAL_CHECK_SPAN(mode == "wait" || mode == "defer", op->span_) << "missing Scatter GET completion mode";
+  const auto mode = op->GetAttr<std::string>(ir::kAttrTileTransferCompletionMode);
+  INTERNAL_CHECK_SPAN(mode == "wait" || mode == "defer", op->span_)
+      << "missing tile transfer completion mode";
+  // Simpler registers Gather PUT completion internally and returns no native event.
+  CHECK_SPAN(!is_put || mode == "defer", op->span_) << "Gather PUT requires defer_wait_event on A5";
   const bool native = mode == "wait";
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
   const auto name = (native ? "pypto_urma_prepare_scatter_" : adapter) + suffix;
@@ -1506,10 +1510,11 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
           " : !pto.async_session<urma> to " + kSessionRef);
   // The remote window supplies the peer mapping in both directions.
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
-  INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_) << kind << " has no CommContext bound to its window endpoint";
-  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " +
-                    session_ref + ", " + cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) +
-                    ", " + cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
+  INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
+      << kind << " has no CommContext bound to its window endpoint";
+  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
+                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+                    cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   const std::string call = "func.call @" + name + "(" + args + ") : " + signature;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);

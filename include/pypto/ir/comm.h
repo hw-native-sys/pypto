@@ -80,8 +80,8 @@ enum class CommEngine : int {
 enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
 enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
 
-// Lowering records the unique completion consumer of each Scatter GET after SSA verification.
-inline constexpr char kAttrGetCompletionMode[] = "completion_mode";
+// Lowering records the unique completion mode of each tile transfer after SSA verification.
+inline constexpr char kAttrTileTransferCompletionMode[] = "completion_mode";
 
 // Underlying values are stored in tile.mgather's integer `coalesce` kwarg.
 enum class MgatherCoalesceMode : int {
