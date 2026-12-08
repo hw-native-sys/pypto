@@ -1371,7 +1371,7 @@ def _prepare_directory_args(
     changed = [
         (slot, param)
         for slot, (param, lowered) in enumerate(zip(metadata.parameters, metadata.lowered_parameters))
-        if _input_requires_packing(param, lowered)
+        if _input_requires_packing(param, lowered, args[slot] if slot < len(args) else None)
     ]
     if not changed:
         return args, args
@@ -1390,9 +1390,7 @@ def _prepare_directory_args(
         for slot, param in changed:
             arg = args[slot]
             if isinstance(arg, torch.Tensor):
-                reference[slot] = _prepare_weight_tensor(
-                    arg, param, param.layout, default_source=param.layout
-                )
+                reference[slot] = _prepare_weight_tensor(arg, param, param, default_source=param.layout)
     return dispatch, reference
 
 

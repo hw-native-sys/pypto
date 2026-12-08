@@ -163,6 +163,14 @@ void TestCostModelHardwareEquations() {
   Require(a2a3.SupportsAccNzStore(acc_tile, gm_out), "a2a3 must support FP32 64x64 Acc->NZ store");
   Require(!a5.SupportsAccNzStore(acc_tile, gm_out), "a5 must reject Acc->NZ store");
 
+  auto edge_acc = acc_tile;
+  auto edge_gm = gm_out;
+  edge_acc.shape = edge_gm.shape = {48, 80};
+  RequireNear(a2a3.EstimateStoreCost(edge_acc, edge_gm, al::LayoutSpec::ND()), 48.0 * 80 * 4 / 118.0 + 499.2,
+              1e-9, "ND store edge rate");
+  RequireNear(a2a3.EstimateStoreCost(edge_acc, edge_gm, al::LayoutSpec::NZ()), 48.0 * 80 * 4 / 122.0 + 124.8,
+              1e-9, "NZ store edge rate");
+
   // MTE1 L0A vs L0B and Cube FP32 passes (a2a3 vs a5).
   auto l0a = MakeValue("l0a", "mv0", MemorySpace::Left, false, false, {al::LayoutSpec::FractalNZ()});
   l0a.shape = {64, 128};

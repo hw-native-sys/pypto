@@ -304,15 +304,9 @@ class PassManager:
         for factory in self._get_frontend_pass_factories(strategy):
             self._pipeline.add_pass(factory())
 
-        if backend is None and ctx is not None:
-            backend = ctx.try_get_backend()
         if backend is None:
-            # Standalone pipeline inspection must leave global target selection untouched.
-            backend = (
-                _backend_core.get_backend()
-                if _backend_core.is_backend_configured()
-                else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
-            )
+            backend = self._active_backend()
+        self._construction_backend = backend
         options = _backend_core.BackendLoweringOptions(
             self._construction_planner, self._construction_buffer_ir, analyze_auto_scopes_for_deps
         )
@@ -333,6 +327,19 @@ class PassManager:
             )
         backend.populate_lowering_passes(self._pipeline, options)
 
+    @staticmethod
+    def _active_backend() -> _backend_core.Backend:
+        ctx = passes.PassContext.current()
+        backend = ctx.try_get_backend() if ctx is not None else None
+        if backend is None:
+            # Standalone pipeline inspection must leave global target selection untouched.
+            backend = (
+                _backend_core.get_backend()
+                if _backend_core.is_backend_configured()
+                else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
+            )
+        return backend
+
     @property
     def passes(self) -> tuple[passes.Pass, ...]:
         """Get the pipeline's passes in execution order as an immutable snapshot."""
@@ -344,7 +351,7 @@ class PassManager:
         return self._pipeline.get_pass_names()
 
     def _check_planner_consistency(self) -> None:
-        """Reject memory-planner or Buffer IR mode changes after construction.
+        """Reject backend, memory-planner or Buffer IR mode changes after construction.
 
         The pass list is fixed at construction: DSA_RP drops ``MemoryReuse`` and
         PTOAS also drops ``AllocateMemoryAddr``. Storage planning and lowering
@@ -355,6 +362,10 @@ class PassManager:
         IR mode also fixes which storage verifiers are present and must match.
         """
         ctx = passes.PassContext.current()
+        if self._active_backend() is not self._construction_backend:
+            raise RuntimeError(
+                "PassManager backend changed after construction. Build and run it under the same backend."
+            )
         run_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         run_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
         if run_buffer_ir != self._construction_buffer_ir:

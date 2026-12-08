@@ -225,7 +225,7 @@ struct LayoutCostModel {
   double fixpipe_acc_to_nd_bytes_per_cycle = 118.0;
   double fixpipe_acc_to_nz_bytes_per_cycle = 122.0;
   double fixpipe_drain_fixed_cycles = 0.0;
-  double fixpipe_odd_n1_penalty_cycles = 2.6;
+  std::optional<double> fixpipe_odd_n1_penalty_cycles;
   double gm_pack_bytes_per_cycle = 64.0;
   double gm_pack_fixed_cycles = 120.0;
   double onchip_relayout_bytes_per_cycle = 256.0;
@@ -240,6 +240,7 @@ struct LayoutCostModel {
   [[nodiscard]] int64_t GmAccessGranularityBytes() const;
   [[nodiscard]] bool SupportsWideNzMatLoad() const;
 
+  [[nodiscard]] bool SupportsAccNzStoreColumns(int64_t columns) const;
   [[nodiscard]] bool SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const;
   [[nodiscard]] double EstimateVbrcbCost(int64_t rows) const;
 

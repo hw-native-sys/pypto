@@ -65,6 +65,42 @@ def _compile(
 
 
 @pytest.mark.parametrize(
+    "ascend_backend", [backend.BackendType.Ascend910, backend.BackendType.Ascend950], indirect=True
+)
+def test_private_store_with_unproven_column_window_keeps_nd(tmp_path, ascend_backend):
+    functions = """
+@pl.function(type=pl.FunctionType.InCore)
+def make(self, a: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
+         dst: pl.Out[pl.Tensor[[64,128], pl.FP32]], col: pl.Scalar[pl.INDEX]) -> pl.Tensor[[64,128], pl.FP32]:
+    ta = pl.load(a, [0,0], [64,64], target_memory=pl.Mem.Mat)
+    tw = pl.load(w, [0,0], [64,64], target_memory=pl.Mem.Mat)
+    return pl.store(pl.matmul(ta, tw), [0, pl.max(0, col & 1) * 64], dst)
+
+@pl.function(type=pl.FunctionType.InCore)
+def use(self, a: pl.Tensor[[64,128], pl.FP32], w: pl.Tensor[[128,64], pl.FP32],
+        dst: pl.Out[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+    ta = pl.load(a, [0,0], [64,128], target_memory=pl.Mem.Mat)
+    tw = pl.load(w, [0,0], [128,64], target_memory=pl.Mem.Mat)
+    return pl.store(pl.matmul(ta, tw), [0,0], dst)
+
+@pl.function(type=pl.FunctionType.Orchestration)
+def main(self, a: pl.Tensor[[64,64], pl.FP32], w: pl.Tensor[[64,64], pl.FP32],
+         v: pl.Tensor[[128,64], pl.FP32],
+         out: pl.Out[pl.Tensor[[64,64], pl.FP32]]) -> pl.Tensor[[64,64], pl.FP32]:
+    mid = pl.tensor.create([64,128], dtype=pl.FP32)
+    for i in pl.range(2):
+        mid = self.make(a, w, mid, i)
+    for j in pl.range(16):
+        out = self.use(mid, v, out)
+    return out
+"""
+    dump = _compile(tmp_path, functions, target=ascend_backend)
+    writer = _dump_function(dump, "make")
+    dst = writer.args.args[2]
+    assert dst.annotation is not None and "NZ" not in ast.unparse(dst.annotation)
+
+
+@pytest.mark.parametrize(
     ("bound", "name", "expected"),
     [
         ("128", "n", "NZ"),

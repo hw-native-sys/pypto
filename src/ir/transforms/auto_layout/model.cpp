@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
@@ -292,6 +293,10 @@ bool LayoutCostModel::SupportsWideNzMatLoad() const {
   return spec && spec->layout.supports_wide_nz_mat_load;
 }
 
+bool LayoutCostModel::SupportsAccNzStoreColumns(int64_t columns) const {
+  return columns > 0 && columns <= backend::GetAscend910L0Spec().acc_to_nz_gm_store_max_cols;
+}
+
 bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueNode& dst_node) const {
   if (TargetArch() == "a5") {
     return false;
@@ -302,6 +307,7 @@ bool LayoutCostModel::SupportsAccNzStore(const ValueNode& src_node, const ValueN
   const int64_t rows = dst_node.shape[dst_node.shape.size() - 2];
   const int64_t cols = dst_node.shape.back();
   return src_node.memory_space == MemorySpace::Acc && src_node.shape.size() >= 2 &&
+         SupportsAccNzStoreColumns(src_node.shape.back()) &&
          src_node.shape[src_node.shape.size() - 2] == rows && src_node.dtype == DataType::FP32 &&
          dst_node.dtype == DataType::FP32 && (rows % 16) == 0 && (cols % 16) == 0 &&
          IsNzCompatibleShape(dst_node.shape, dst_node.dtype);
@@ -518,8 +524,12 @@ double LayoutCostModel::EstimateStoreCost(const ValueNode& src_node, const Value
   while ((odd_n1 & 1) == 0) {
     odd_n1 >>= 1;
   }
-  const double odd_penalty =
-      static_cast<double>(m_rows) * fixpipe_odd_n1_penalty_cycles * static_cast<double>(odd_n1 - 1);
+  const auto& rates = backend::GetAscend910L0Spec().cost_model;
+  const double edge_rate = dst_layout == LayoutSpec::NZ() && SupportsAccNzStore(src_node, dst_node)
+                               ? rates.drain_penalty_cycles_nz.value_or(rates.drain_penalty_cycles)
+                               : rates.drain_penalty_cycles;
+  const double odd_penalty = static_cast<double>(m_rows) * fixpipe_odd_n1_penalty_cycles.value_or(edge_rate) *
+                             static_cast<double>(odd_n1 - 1);
   return fixpipe_drain_fixed_cycles + (total_bytes / bw) + odd_penalty;
 }
 

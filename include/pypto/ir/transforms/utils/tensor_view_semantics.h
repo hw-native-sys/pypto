@@ -343,19 +343,30 @@ inline std::vector<ExprPtr> NzStorePartitionShape(const std::vector<ExprPtr>& va
   return {index(1), groups(valid[1], c0), groups(valid[0], rows), index(rows), index(c0)};
 }
 
-// Both the blocking pass and emitter reject any store that relies on GM clipping.
-inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
-                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
-                                  const Span& span) {
+inline std::optional<size_t> FirstUnprovenNzStoreAxis(const std::vector<ExprPtr>& offsets,
+                                                      const std::vector<ExprPtr>& sizes,
+                                                      const std::vector<ExprPtr>& parent,
+                                                      const NzOffsetFacts& facts, const Span& span) {
   INTERNAL_CHECK_SPAN(
       offsets.size() == kNzBlockedRank && sizes.size() == kNzBlockedRank && parent.size() == kNzBlockedRank,
       span)
       << "Internal error: NZ store geometry must have rank five";
-  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
   for (size_t axis = 0; axis < kNzBlockedRank; ++axis) {
-    CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts),
-               span)
-        << "NZ tile.store requires the " << axes[axis] << " partition to fit the GM destination";
+    if (!scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts)) {
+      return axis;
+    }
+  }
+  return std::nullopt;
+}
+
+// Both the blocking pass and emitter reject any store that relies on GM clipping.
+inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
+                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
+                                  const Span& span) {
+  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
+  if (const auto axis = FirstUnprovenNzStoreAxis(offsets, sizes, parent, facts, span)) {
+    CHECK_SPAN(false, span) << "NZ tile.store requires the " << axes[*axis]
+                            << " partition to fit the GM destination";
   }
 }
 

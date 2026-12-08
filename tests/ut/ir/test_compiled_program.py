@@ -39,6 +39,7 @@ from pypto.ir.compiled_program import (
     _extract_param_infos,
     _param_info_from_dict,
     _param_info_to_dict,
+    _prepare_weight_tensor,
     _validate_device_tensor,
     _validate_stacked_tensor,
 )
@@ -48,6 +49,24 @@ from pypto.ir.distributed_compiled_program import (
 )
 from pypto.ir.param_info import _ParamInfo, bind_complete_args, collect_output_values
 from pypto.runtime import DeviceTensor, ExecutionMode, RunConfig, StackedDeviceTensor
+
+
+@pytest.mark.parametrize("dtype,torch_dtype", [(DataType.FP32, torch.float32), (DataType.INT32, torch.int32)])
+def test_prepared_nz_uses_artifact_block_width(dtype, torch_dtype):
+    logical = torch.arange(32 * 64, dtype=torch_dtype).reshape(32, 64)
+    entry = _ParamInfo("w", ir.ParamDirection.In, logical.shape, dtype, "ND")
+    nz16 = _ParamInfo("w", ir.ParamDirection.In, (1, 4, 2, 16, 16), dtype, "NZ", c0=16)
+    nz8 = _ParamInfo("w", ir.ParamDirection.In, (1, 8, 2, 16, 8), dtype, "NZ", c0=8)
+    packed = _prepare_weight_tensor(logical, entry, nz16)
+    for expected, storage in ((nz16, packed), (nz8, _prepare_weight_tensor(packed, entry, nz8))):
+        c0 = expected.c0
+        assert c0 is not None
+        rows, cols = torch.meshgrid(torch.arange(32), torch.arange(64), indexing="ij")
+        offsets = ((cols // c0) * 32 + rows) * c0 + cols % c0
+        assert torch.equal(storage.flatten()[offsets], logical)
+    assert torch.equal(_prepare_weight_tensor(packed, entry, entry), logical)
+    rebound, _ = _coerce_args((packed,), [entry], [], [], caller_name="test", lowered_param_infos=[entry])
+    assert isinstance(rebound[0], torch.Tensor) and torch.equal(rebound[0], logical)
 
 
 @contextlib.contextmanager

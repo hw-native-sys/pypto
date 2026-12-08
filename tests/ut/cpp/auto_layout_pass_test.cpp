@@ -44,6 +44,34 @@ using pypto::DataType;
 
 namespace {
 
+void TestAccNzStoreWindow(int64_t columns, int64_t column_offset, bool expect_nz) {
+  const auto span = ir::Span::unknown();
+  const auto source_type = std::make_shared<ir::TileType>(std::vector<int64_t>{16, columns}, DataType::FP32,
+                                                          std::nullopt, std::nullopt, ir::MemorySpace::Acc);
+  const auto output_type =
+      std::make_shared<ir::TensorType>(std::vector<int64_t>{16, 8192}, DataType::FP32, std::nullopt);
+  const auto source = std::make_shared<ir::Var>("acc", source_type, span);
+  const auto output = std::make_shared<ir::Var>("out", output_type, span);
+  const auto offsets = std::make_shared<ir::MakeTuple>(
+      std::vector<ir::ExprPtr>{ir::MakeIndexConst(0, span), ir::MakeIndexConst(column_offset, span)}, span);
+  const auto store = ir::OpRegistry::GetInstance().Create("tile.store", {source, offsets, output}, {}, span);
+  const auto kernel = std::make_shared<ir::Function>(
+      "kernel", std::vector<ir::VarPtr>{source, output},
+      std::vector<ir::ParamDirection>{ir::ParamDirection::In, ir::ParamDirection::Out},
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::EvalStmt>(store, span), span,
+      ir::FunctionType::InCore);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{kernel}, "acc_store_window", span);
+  al::LayoutCostModel model;
+  model.allow_external_output_relayout = true;
+  const auto instance = al::ExtractLayoutInstance(program, model);
+  assert(instance.operations.size() == 1);
+  const auto& configs = instance.operations.front().configs;
+  const auto has_nz = std::any_of(configs.begin(), configs.end(),
+                                  [](const auto& cfg) { return cfg.output_layout == al::LayoutSpec::NZ(); });
+  assert(has_nz == expect_nz);
+}
+
 std::string SignatureString(const std::unordered_map<std::string, al::LayoutSpec>& value_layouts) {
   std::vector<std::string> keys;
   keys.reserve(value_layouts.size());
@@ -1452,6 +1480,9 @@ void TestFloorDivisionAlignment() {
 
 int main() {
   pypto::backend::BackendConfig::SetBackendType(pypto::backend::BackendType::Ascend910);
+  TestAccNzStoreWindow(4080, 4096, true);
+  TestAccNzStoreWindow(4096, 4096, false);
+  TestAccNzStoreWindow(64, 8128, true);
   TestTransitiveParameterAlignment(true, false);
   TestTransitiveParameterAlignment(false, false);
   TestTransitiveParameterAlignment(true, true);

@@ -242,17 +242,18 @@ def _build_full_args(
     return all_tensors
 
 
-def _input_requires_packing(before: _ParamInfo, after: _ParamInfo) -> bool:
-    return before.direction == after.direction == ParamDirection.In and (before.layout, after.layout) in (
-        ("ND", "NZ"),
-        ("NZ", "ND"),
+def _input_requires_packing(before: _ParamInfo, after: _ParamInfo, arg: object = None) -> bool:
+    return before.direction == after.direction == ParamDirection.In and (
+        (before.layout, after.layout) in (("ND", "NZ"), ("NZ", "ND"))
+        or (before.layout == after.layout == "NZ" and before.c0 != after.c0)
+        or (before.layout in ("ND", "NZ") and getattr(arg, "_pypto_prepared_input", None) is not None)
     )
 
 
 def _prepare_weight_tensor(
     tensor: torch.Tensor,
     param: _ParamInfo,
-    target: str | None,
+    lowered: _ParamInfo,
     source: str | None = None,
     *,
     default_source: str | None = "ND",
@@ -267,19 +268,30 @@ def _prepare_weight_tensor(
             f"{param.name!r} expects {param.dtype} {param.shape}, got {tensor.dtype} {tensor.shape}"
         )
 
+    target = lowered.layout
+    source_c0 = param.c0 if param.layout == "NZ" else lowered.c0
     signature = (tuple(tensor.shape), tensor.dtype, tensor.storage_offset())
     marker = getattr(tensor, "_pypto_prepared_input", None)
     if source is None and marker is not None:
-        source, marked_signature = marker
+        source, marked_signature = marker[:2]
+        # Legacy markers were packed using the dtype-default C0.
+        source_c0 = marker[2] if len(marker) == 3 else None
         if marked_signature != signature or not tensor.is_contiguous():
             raise ValueError(f"Prepared input {param.name!r} has changed shape, dtype, or storage view")
     source = default_source if source is None else source
     if source not in ("ND", "NZ") or target not in ("ND", "NZ"):
         raise ValueError(f"Unsupported input layout for {param.name!r}: {source} to {target}")
 
-    prepared = _reorder_nd_nz(tensor, source, target)
+    if source == target == "NZ" and source_c0 != lowered.c0:
+        tensor = _reorder_nd_nz(tensor, "NZ", "ND", source_c0)
+        source = "ND"
+    prepared = _reorder_nd_nz(tensor, source, target, source_c0 if source == "NZ" else lowered.c0)
     if target != param.layout or target == "NZ":
-        prepared_marker = (target, (tuple(prepared.shape), prepared.dtype, prepared.storage_offset()))
+        prepared_marker = (
+            target,
+            (tuple(prepared.shape), prepared.dtype, prepared.storage_offset()),
+            lowered.c0,
+        )
         if prepared is tensor:
             if marker == prepared_marker:
                 return prepared
@@ -331,11 +343,11 @@ def _coerce_args(  # noqa: PLR0912 — branches for in-place vs return + scalar/
         lowered = None
         if lowered_param_infos is not None and index < len(lowered_param_infos):
             lowered = lowered_param_infos[index]
-        if lowered is not None and _input_requires_packing(info, lowered):
+        if lowered is not None and _input_requires_packing(info, lowered, arg):
             if (lowered.name, lowered.dtype) != (info.name, info.dtype):
                 raise ValueError(f"Incompatible lowered metadata for {info.name!r}")
             if isinstance(arg, torch.Tensor):
-                coerced.append(_prepare_weight_tensor(arg, info, lowered.layout, default_source=info.layout))
+                coerced.append(_prepare_weight_tensor(arg, info, lowered, default_source=info.layout))
                 continue
             if isinstance(arg, DeviceTensor):
                 _validate_device_tensor(arg, replace(info, layout="ND"))
@@ -606,7 +618,9 @@ class _RuntimeFacade:
         """Prepare immutable weights ahead of the benchmark dispatch loop."""
         params, outputs, returns = self._get_metadata()
         lowered = self._lowered_param_infos
-        if not any(_input_requires_packing(before, after) for before, after in zip(params, lowered)):
+        if not any(getattr(arg, "_pypto_prepared_input", None) is not None for arg in args) and not any(
+            _input_requires_packing(before, after) for before, after in zip(params, lowered)
+        ):
             return args
         # Benchmark dispatches reuse the same argument list. The coerced list
         # owns its packed inputs and any output buffers allocated for return style.
@@ -644,7 +658,7 @@ class _RuntimeFacade:
                     or (param.direction != ParamDirection.In and lowered.direction != ParamDirection.InOut)
                 ):
                     raise ValueError(f"Incompatible lowered direction for {name!r}")
-                if param.layout != lowered.layout:
+                if param.layout != lowered.layout or param.c0 != lowered.c0:
                     raise ValueError(f"Input layout policy does not permit changing {name!r}")
                 continue
             tensor = weights[name]
@@ -654,7 +668,7 @@ class _RuntimeFacade:
                 or param.shape is None
             ):
                 raise ValueError(f"{name!r} must be a read-only tensor")
-            prepared[name] = _prepare_weight_tensor(tensor, param, lowered.layout, source_layouts.get(name))
+            prepared[name] = _prepare_weight_tensor(tensor, param, lowered, source_layouts.get(name))
         if missing := weights.keys() - prepared.keys():
             raise ValueError(f"Unknown entry weights: {sorted(missing)}")
         return prepared

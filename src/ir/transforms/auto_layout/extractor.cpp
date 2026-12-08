@@ -793,6 +793,24 @@ bool IsNzCompatibleTileLoadCall(const CallPtr& call, const TypePtr& tensor_type,
          !(col_blocks > 1 && ((*shape)[rank - 2] - loaded_rows) > 65535);
 }
 
+// Alignment is established by the caller. Match the lowering proof before offering NZ.
+bool NzStoreWindowFits(const MakeTuplePtr& offsets, const TensorTypePtr& tensor, const TileTypePtr& tile,
+                       const tensor_view_semantics::NzOffsetFacts& facts) {
+  const auto& span = offsets->span_;
+  const auto one = std::make_shared<ConstInt>(1, DataType::INDEX, span);
+  for (size_t axis = 0; axis + 2 < tensor->shape_.size(); ++axis) {
+    if (!scalar_offset_facts::IsProvableWindowWithin(offsets->elements_[axis], one, tensor->shape_[axis],
+                                                     facts)) {
+      return false;
+    }
+  }
+  const auto physical =
+      tensor_view_semantics::BlockNzOffsets(offsets->elements_, tensor->shape_, tensor->dtype_, span, facts);
+  const auto sizes = tensor_view_semantics::NzStorePartitionShape(tile->shape_, tensor->dtype_, span);
+  const auto parent = tensor_view_semantics::BlockNzShape(tensor->shape_, tensor->dtype_, span);
+  return !tensor_view_semantics::FirstUnprovenNzStoreAxis(physical, sizes, parent, facts, span);
+}
+
 bool IsNzCompatibleVecTileStoreCall(const CallPtr& call, const TypePtr& tensor_type,
                                     const tensor_view_semantics::NzOffsetFacts& facts) {
   auto shape = IsNzCompatibleTensorType(tensor_type);
@@ -850,7 +868,8 @@ bool IsNzCompatibleVecTileStoreCall(const CallPtr& call, const TypePtr& tensor_t
     }
   }
   return CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 2], 16, facts) &&
-         CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 1], c0, facts);
+         CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 1], c0, facts) &&
+         NzStoreWindowFits(offsets_arg, tt, tile_type, facts);
 }
 
 bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type,
@@ -883,7 +902,8 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
   }
   const size_t rank = shape->size();
   if ((*tile_shape)[0] <= 0 || ((*tile_shape)[0] % 16) != 0 || (*tile_shape)[0] > 65535 ||
-      (*tile_shape)[1] <= 0 || ((*tile_shape)[1] % 16) != 0 || (*tile_shape)[0] != (*shape)[rank - 2]) {
+      !model.SupportsAccNzStoreColumns((*tile_shape)[1]) || ((*tile_shape)[1] % 16) != 0 ||
+      (*tile_shape)[0] != (*shape)[rank - 2]) {
     return false;
   }
   if (GetIntKwarg(call->kwargs_, "atomic", 0) != 0 || call->HasKwarg("pre_quant") ||
@@ -916,7 +936,8 @@ bool IsNzCompatibleTileStoreCall(const CallPtr& call, const TypePtr& tensor_type
   if (!IsConstValue(offsets_arg->elements_[rank - 2], 0)) {
     return false;
   }
-  return CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 1], 16, facts);
+  return CheckNzDivisibleAndNonNeg(offsets_arg->elements_[rank - 1], 16, facts) &&
+         NzStoreWindowFits(offsets_arg, tt, tile_type, facts);
 }
 
 bool FuncContainsTileExpands(const StmtPtr& stmt) {
@@ -3281,7 +3302,10 @@ class PostInferInstanceExtractor {
             continue;
           }
         } else {
-          if (d_lay == LayoutSpec::NZ() && !model_.SupportsAccNzStore(src_node, dst_node)) {
+          if (d_lay == LayoutSpec::NZ() &&
+              (!model_.SupportsAccNzStore(src_node, dst_node) ||
+               (dst_node.current_layout != LayoutSpec::NZ() &&
+                !IsNzCompatibleTileStoreCall(rhs, dst_arg->GetType(), facts, model_)))) {
             continue;
           }
           if (d_lay == LayoutSpec::DN()) {

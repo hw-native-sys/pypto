@@ -15,7 +15,7 @@ from typing import cast
 import pypto.language as pl
 import pytest
 from pypto import DataType, ir, passes
-from pypto.pypto_core.backend import Backend
+from pypto.pypto_core.backend import Backend, BackendType, get_backend_instance
 
 from .auto_layout_test_utils import run_through_auto_layout
 
@@ -222,6 +222,12 @@ class TestPassManagerBasics:
 
 class TestPassManagerExecution:
     """Test PassManager execution functionality."""
+
+    def test_reject_mismatched_backend(self, ascend_backend):
+        program = ir.Program([], "empty", ir.Span.unknown())
+        pm = ir.PassManager.get_strategy(backend=get_backend_instance(BackendType.Ascend950))
+        with pytest.raises(RuntimeError, match="backend changed"):
+            pm.run_passes(program)
 
     def test_run_with_implicit_default_strategy(self):
         """Test running PassManager with implicit Default strategy."""
