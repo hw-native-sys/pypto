@@ -177,6 +177,12 @@ class InitializationChecker : public IRVisitor {
     }
     if (auto source = op_predicates::GetBufferAliasSource(stmt->value_)) {
       BindAlias(stmt->var_, source);
+      if (IsSelected(Root(source)) && !HasDynamicExtents(As<TileType>(source->GetType())) &&
+          HasDynamicExtents(As<TileType>(stmt->var_->GetType()))) {
+        const auto coverage = ReadCoverage(stmt->var_);
+        aliases_[stmt->var_.get()] = stmt->var_.get();
+        if (coverage.ranges) AddCoverage(stmt->var_, *coverage.ranges);
+      }
       return;
     }
     auto call = As<Call>(stmt->value_);
@@ -383,6 +389,8 @@ class InitializationChecker : public IRVisitor {
         // Rebinding may select different storage on each iteration.
         aliases_[carries[i].get()] = nullptr;
         aliases_[results[i].get()] = nullptr;
+      } else if (trips && *trips > 0 && As<RegType>(carries[i]->GetType())) {
+        BindAlias(carries[i], carries[i]->initValue_);
       }
     }
   }
@@ -491,7 +499,6 @@ class InitializationChecker : public IRVisitor {
       return result;
     }
     auto state = initialized_.find(root);
-    if (state != initialized_.end() && !state->second.empty() && bytes <= 0) return result;
     result.ranges.emplace();
     if (state == initialized_.end() || bytes <= 0) return result;
     auto it = state->second.upper_bound(*origin);

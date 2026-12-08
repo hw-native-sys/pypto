@@ -337,8 +337,8 @@ class Before:
             initialize(program)
 
 
-@pytest.mark.parametrize("offset", [0, 64])
-def test_selected_view_meets_remote_and_static_writes(offset):
+@pytest.mark.parametrize("target,offset", [("view", 0), ("view", 64), ("sibling", 0)])
+def test_selected_view_meets_remote_and_static_writes(target, offset):
     program = parse_program(f"""
 import pypto.language as pl
 
@@ -354,6 +354,7 @@ class Before:
             selected = pl.yield_(right)
         window = pl.tile.set_validshape(selected, 1, valid)
         view = pl.reshape(window, [128])
+        sibling = pl.reshape(selected, [128])
         if remote:
             pl.tile.mark_remote_written(view)
         else:
@@ -361,9 +362,9 @@ class Before:
                 value = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
                 _ = pl.reg.store(view, value=value)
         with pl.reg_scope():
-            loaded = pl.reg.load(view, {offset}, lanes=64)
+            loaded = pl.reg.load({target}, {offset}, lanes=64)
 """)
-    if offset == 0:
+    if (target, offset) == ("view", 0):
         initialize(program)
     else:
         with pytest.raises(ValueError, match="uninitialized"):
@@ -656,7 +657,7 @@ class Before:
             initialize(program)
 
 
-@pytest.mark.parametrize("setup", ["loop-seed", "loop-result", "mask-join"])
+@pytest.mark.parametrize("setup", ["loop-seed", "loop-result", "mask-join", "rebound-mask"])
 def test_static_mask_holes_persist_through_control_flow(setup):
     source = """            seed = pl.reg.active_mask(0, lanes=64)
             for i, (mask,) in pl.range(1, init_values=(seed,)):
@@ -675,6 +676,13 @@ def test_static_mask_holes_persist_through_control_flow(setup):
             for i, (carry,) in pl.range(2, init_values=(seed,)):
                 mask = pl.yield_(carry)
             _ = pl.reg.store(buffer, value=value, mask=mask)"""
+    elif setup == "rebound-mask":
+        source = """            seed = pl.reg.active_mask(0, lanes=64)
+            full = pl.reg.full_mask(lanes=64)
+            for i, (carry,) in pl.range(2, init_values=(seed,)):
+                _ = pl.reg.store(buffer, value=value, mask=carry)
+                loaded = pl.reg.load(buffer, lanes=64)
+                mask = pl.yield_(full)"""
     program = parse_program(f"""
 import pypto.language as pl
 
@@ -795,8 +803,9 @@ class Before:
         initialize(program)
 
 
-def test_branch_of_non_dense_views_keeps_unwritten_arm_checked():
-    program = parse_program("""
+@pytest.mark.parametrize("partial", [False, True])
+def test_branch_of_non_dense_views_keeps_unwritten_bytes_checked(partial):
+    program = parse_program(f"""
 import pypto.language as pl
 
 @pl.program
@@ -805,6 +814,13 @@ class Before:
     def kernel(self, choose: pl.Scalar[pl.BOOL]):
         left = pl.tile.create([8, 8], pl.FP32, pl.Mem.Vec)
         right = pl.tile.create([8, 8], pl.FP32, pl.Mem.Vec)
+        if {partial}:
+            left_flat = pl.reshape(left, [64])
+            right_flat = pl.reshape(right, [64])
+            with pl.reg_scope():
+                value = pl.reg.broadcast(1.0, lanes=1, dtype=pl.FP32)
+                left_written = pl.reg.store(left_flat, value=value)
+                right_written = pl.reg.store(right_flat, value=value)
         if choose:
             left_view = pl.tile.transpose_view(left)
             selected = pl.yield_(left_view)
