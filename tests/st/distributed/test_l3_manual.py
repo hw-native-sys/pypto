@@ -139,6 +139,7 @@ class TestL3Manual:
         # registry to its children.
         w = Worker(
             level=3,
+            l2_transport="mailbox",
             device_ids=device_ids[:1],
             num_sub_workers=1,
             platform=test_config.platform,
