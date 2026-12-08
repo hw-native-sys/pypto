@@ -230,7 +230,7 @@ void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910)
     assert(pipeline->supports_runtime_bound);
     return;
   }
-  assert(mx->scale_addr_ratio == 16);
+  assert(mx->scale_addr_shift == 4);
   assert(urma->scatter_scratch_bytes == 4608);
   assert(simt->max_threads == 2048 && (simt->max_block_dims == std::array<int, 3>{2048, 2048, 2048}));
   assert((simt->register_tiers ==
