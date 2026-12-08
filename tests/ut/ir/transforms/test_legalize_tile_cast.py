@@ -977,5 +977,75 @@ def test_plain_nd_fp4_runtime_column_slice_retains_existing_bridge():
     ]
 
 
+@pytest.mark.parametrize("placed", [False, True])
+@pytest.mark.parametrize(("columns", "valid_rows"), [(16, 16), (32, 8)])
+def test_cast_bridge_preserves_placement_final_validity_and_attrs(placed, columns, valid_rows):
+    """A split carrier row needs fresh Vec bridge storage after memory inference."""
+    span = ir.Span.unknown()
+    memory = ir.MemorySpace.Vec if placed else None
+    source = ir.Var("source", ir.TileType([16, columns], pl.FP4E2M1X2, None, None, memory), span)
+    tmp = ir.Var("tmp", ir.TileType([1, 64], pl.INT8, None, None, memory), span)
+    valid_view = ir.TileView(valid_shape=[valid_rows, columns * 2]) if valid_rows != 16 else None
+    # An absent view is the canonical implicit layout; legalization must
+    # preserve it even when the final hop's inferred input has explicit stride.
+    result_type = ir.TileType([16, columns * 2], pl.FP8E4M3FN, None, valid_view, memory)
+    attrs = {"arg_directions": [ir.ArgDirection.Input, ir.ArgDirection.InOut], "test_metadata": "retained"}
+    kwargs = {"target_type": pl.FP8E4M3FN, "mode": 1, "saturation_mode": 0}
+    call = ir.Call(ir.get_op("tile.cast"), [source, tmp], kwargs, attrs, result_type, span)
+    result = ir.Var("result", result_type, span)
+    before = ir.Program(
+        [
+            ir.Function(
+                "kernel",
+                [source, tmp],
+                [result_type],
+                ir.SeqStmts([ir.AssignStmt(result, call, span), ir.ReturnStmt([result], span)], span),
+                span,
+                ir.FunctionType.AIV,
+            )
+        ],
+        "late_bridge",
+        span,
+    )
+    after = _run(before, BackendType.Ascend950)
+    assert _cast_pairs(after) == [
+        ("fp4e2m1x2", "bfloat16"),
+        ("bfloat16", "fp32"),
+        ("fp32", "fp8e4m3fn"),
+    ]
+
+    class Collector(ir.IRVisitor):
+        def __init__(self):
+            super().__init__()
+            self.assignments = []
+
+        def visit_assign_stmt(self, op):
+            if isinstance(op.value, ir.Call) and op.value.op.name == _TILE_CAST:
+                self.assignments.append(op)
+            super().visit_assign_stmt(op)
+
+    collector = Collector()
+    collector.visit_program(after)
+    assert len(collector.assignments) == 3
+    # A bridge hop lands in Vec either way: the pass copies a resolved placement
+    # onto it, and ``tile.cast``'s registered output memory supplies Vec when the
+    # final result is still unplaced (early legalization).
+    bridge_memory = memory or ir.MemorySpace.Vec
+    for assignment in collector.assignments[:-1]:
+        assert isinstance(assignment.var.type, ir.TileType)
+        assert isinstance(assignment.value.type, ir.TileType)
+        assert assignment.var.type.memory_space == bridge_memory
+        assert assignment.value.type.memory_space == bridge_memory
+        assert assignment.var.type.memref is None and assignment.value.type.memref is None
+        assert "test_metadata" not in assignment.value.attrs
+        assert "arg_directions" not in assignment.value.attrs
+    final = collector.assignments[-1]
+    assert final.var is result
+    assert final.value.type is result_type
+    assert final.value.attrs == attrs
+    assert final.value.kwargs == kwargs
+    assert final.value.args[1] is tmp
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

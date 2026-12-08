@@ -109,6 +109,7 @@ __all__ = [
 from pypto.ir.utils import (
     _elem_dtype,
     _get_span_or_capture,
+    resolve_cast_dtype,
     resolve_cast_mode,
     resolve_fixpipe_epilogue,
     resolve_saturation_mode,
@@ -1774,9 +1775,7 @@ def cast(
                 f"pl.cast: Scalar inputs do not support saturation_mode, got "
                 f"saturation_mode={saturation_mode!r}"
             )
-        # NOTE: the int spelling has no runtime path — DataType has no constructor
-        # from a type code (also true at the endpoint); kept verbatim under ignore.
-        dtype = DataType(target_type) if isinstance(target_type, int) else target_type  # type: ignore[reportCallIssue]
+        dtype = resolve_cast_dtype(target_type)
         return Scalar(expr=_ir_core.cast(_to_scalar_expr(input), dtype))
     raise TypeError(f"pl.cast: expected Tensor, Tile, or Scalar, got {type(input).__name__}")
 

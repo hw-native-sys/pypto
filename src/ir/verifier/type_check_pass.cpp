@@ -142,6 +142,8 @@ class TypeChecker : public IRVisitor {
 
   void CheckCcuArguments(const std::vector<ExprPtr>& args, const Span& span);
 
+  void CheckCastTypes(const CallPtr& call);
+
   /// Check packed numerical formats independently of layouts and return types.
   void CheckCallPackedFp4Formats(const OpPtr& callee_op, const std::vector<ExprPtr>& args, const Span& span,
                                  bool is_submit);
@@ -664,6 +666,54 @@ void TypeChecker::CheckCcuArguments(const std::vector<ExprPtr>& args, const Span
   }
 }
 
+void TypeChecker::CheckCastTypes(const CallPtr& call) {
+  const bool tile_cast = IsOp(call, "tile.cast");
+  if (!tile_cast && !IsOp(call, "tensor.cast")) return;
+  const std::string name = tile_cast ? "tile.cast" : "tensor.cast";
+  if (call->args_.empty() || call->args_.size() > (tile_cast ? 2U : 1U)) {
+    RecordError(typecheck::ErrorType::SIZE_MISMATCH, name + " has an invalid operand count", call->span_);
+    return;
+  }
+  const auto source = As<ShapedType>(call->args_[0]->GetType());
+  const auto result = As<ShapedType>(call->GetType());
+  // tensor.cast accepts tensor-like inputs but computes an ordinary TensorType result.
+  if (!source || !result || (tile_cast && (!As<TileType>(source) || !As<TileType>(result))) ||
+      (!tile_cast && (!AsTensorTypeLike(source) || !As<TensorType>(result)))) {
+    RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH, name + " has invalid source/result types",
+                call->span_);
+    return;
+  }
+  if (tile_cast && call->args_.size() == 2 && !As<TileType>(call->args_[1]->GetType())) {
+    RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH, name + " scratch must be a TileType", call->span_);
+    return;
+  }
+  try {
+    const auto target = ValidateCastAttributes(call->kwargs_, source->dtype_, name, call->span_);
+    if (target != result->dtype_) {
+      RecordError(typecheck::ErrorType::DTYPE_MISMATCH, name + " target_type disagrees with result dtype",
+                  call->span_);
+      return;
+    }
+  } catch (const ValueError& error) {
+    RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH, error.what(), call->span_);
+    return;
+  } catch (const TypeError& error) {
+    RecordError(typecheck::ErrorType::TYPE_KIND_MISMATCH, error.what(), call->span_);
+    return;
+  }
+  // Valid extents may intentionally differ after a full-box cross-core pop.
+  // General valid-shape bounds are already checked by TypeCheck per type.
+  if (CastExtentsEqual(source, result, source->shape_, result->shape_)) return;
+  // Storage boxing can change physical pitch without changing logical extents.
+  if (tile_cast && CastExtentsEqual(source, result, GetValidShape(As<TileType>(source)),
+                                    GetValidShape(As<TileType>(result))))
+    return;
+  const auto kind = source->shape_.size() == result->shape_.size()
+                        ? typecheck::ErrorType::SHAPE_VALUE_MISMATCH
+                        : typecheck::ErrorType::SHAPE_DIMENSION_MISMATCH;
+  RecordError(kind, name + " source/result logical shapes disagree", call->span_);
+}
+
 void TypeChecker::VisitExpr_(const CallPtr& op) {
   if (op) {
     if (IsOp(op, "pld.system.register_ccu")) {
@@ -678,6 +728,7 @@ void TypeChecker::VisitExpr_(const CallPtr& op) {
                     op->span_);
       }
     }
+    CheckCastTypes(op);
     CheckCcuArguments(op->args_, op->span_);
     CheckCallArgLayouts(op->op_, op->args_, op->span_, op->HasAttr(kAttrWorker));
     CheckCallPackedFp4Formats(op->op_, op->args_, op->span_, false);

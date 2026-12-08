@@ -61,6 +61,7 @@
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
@@ -340,7 +341,9 @@ class LegalizeTileCastMutator : public IRMutator {
     auto src_tile = As<TileType>(call->args_[0]->GetType());
     INTERNAL_CHECK_SPAN(src_tile, op->span_) << "tile.cast input must be TileType";
     DataType src = src_tile->dtype_;
-    DataType dst = call->GetKwarg<DataType>("target_type");
+    const auto result_tile = As<TileType>(call->GetType());
+    INTERNAL_CHECK_SPAN(result_tile, op->span_) << "tile.cast result must be TileType";
+    DataType dst = result_tile->dtype_;
     const int mode = call->GetKwarg<int>("mode", kCastModeRound);
 
     const bool explicit_nz = call->GetKwarg<TensorLayout>("layout", TensorLayout::ND) == TensorLayout::NZ;
@@ -348,7 +351,9 @@ class LegalizeTileCastMutator : public IRMutator {
     // lane splitting. NZ is an explicit native-only request; the
     // backend keeps its source-located geometry/alignment diagnostics for it.
     const bool allow_direct_fp4_to_fp8 =
-        addressed_fp4_cast_ && HasDirectFp4ToFp8SourceGeometry(src_tile) &&
+        src == DataType::FP4E2M1X2 && dst == DataType::FP8E4M3FN && addressed_fp4_cast_ &&
+        HasDirectFp4ToFp8SourceGeometry(src_tile) &&
+        CastExtentsEqual(src_tile, result_tile, GetValidShape(src_tile), GetValidShape(result_tile)) &&
         (explicit_nz || (!future_aiv_split_ && !HasSliceSource(call->args_[0])));
     const bool direct_pair = src == DataType::FP4E2M1X2 && dst == DataType::FP8E4M3FN;
     // Packed FP4 cannot use PTOAS treshape to acquire static valid columns.
@@ -399,6 +404,19 @@ class LegalizeTileCastMutator : public IRMutator {
 
     for (size_t i = 0; i + 1 < chain.size(); ++i) {
       ExprPtr cast_expr = MakeCast(cur, chain[i], mode, op->span_);
+      if (result_tile->memory_space_) {
+        // The late run follows memory inference and vector splitting. Fresh
+        // intermediate storage inherits the resolved placement, not the old
+        // result's MemRef. Early legalization leaves placement unresolved.
+        const auto hop = As<Call>(cast_expr);
+        const auto hop_type = As<TileType>(cast_expr->GetType());
+        INTERNAL_CHECK_SPAN(hop && hop_type, op->span_)
+            << "Internal error: native cast bridge must produce a tile Call";
+        const auto placed_type = std::make_shared<TileType>(hop_type->shape_, hop_type->dtype_, std::nullopt,
+                                                            hop_type->tile_view_, result_tile->memory_space_);
+        cast_expr =
+            std::make_shared<Call>(hop->op_, hop->args_, hop->kwargs_, hop->attrs_, placed_type, hop->span_);
+      }
       const std::string name =
           auto_name::BuildName(auto_name::GetBaseName(op->var_->name_hint_), "cast_" + chain[i].ToString(),
                                "tmp", static_cast<int>(temp_counter_++));
@@ -419,7 +437,8 @@ class LegalizeTileCastMutator : public IRMutator {
       final_args.push_back(VisitExpr(call->args_[i]));
     }
     auto final_assign = MutableCopy(op);
-    final_assign->value_ = OpRegistry::GetInstance().Create("tile.cast", final_args, final_kwargs, op->span_);
+    final_assign->value_ = std::make_shared<Call>(call->op_, std::move(final_args), std::move(final_kwargs),
+                                                  call->attrs_, call->GetType(), call->span_);
     stmts.push_back(std::move(final_assign));
 
     if (stmts.size() == 1) return stmts.front();

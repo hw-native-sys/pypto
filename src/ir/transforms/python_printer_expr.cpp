@@ -53,6 +53,7 @@
 #include "pypto/ir/simt.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/printer.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/python_printer.h"
@@ -480,7 +481,17 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // recorded Call. Type expressions use a separate printer and keep their DSL
   // spelling, as do Inline/InCore functions whose parser does not fold reads.
   const bool dimension_call = orchestration_function_ && IsOp(op, "tensor.dim");
-  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call &&
+  bool recorded_cast = false;
+  if (!storage_call && IsOp(op, "tile.cast")) {
+    try {
+      const auto inferred = OpRegistry::GetInstance().Create("tile.cast", op->args_, op->kwargs_, op->span_);
+      recorded_cast = !structural_equal(op->GetType(), inferred->GetType());
+    } catch (const pypto::Error&) {
+      // The verifier may print a cast that cannot be reconstructed through type inference.
+      recorded_cast = true;
+    }
+  }
+  if (!storage_call && !folded_flag && !folded_fixpipe_scale && !dimension_call && !recorded_cast &&
       (!distributed_type || (comm_domain_depth_ == 0 && !distributed_type->window_buffer_.has_value()))) {
     PrintCall(op);
     return;

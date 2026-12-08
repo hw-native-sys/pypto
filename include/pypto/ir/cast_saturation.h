@@ -69,6 +69,16 @@ inline std::optional<SaturationMode> DefaultSaturationModeFor(DataType dst) {
   return SaturationMode::kOn;
 }
 
+inline DataType GetCastTargetType(const CallPtr& call) {
+  for (const auto& [key, value] : call->kwargs_) {
+    if (key == "target_type") {
+      if (const auto* code = std::any_cast<int>(&value)) return static_cast<DataType>(*code);
+      return AnyCast<DataType>(value, "kwarg key: target_type");
+    }
+  }
+  throw TypeError("cast requires target_type");
+}
+
 /// The effective mode of a cast, reading the destination's default through for an
 /// absent kwarg. `nullopt` means the cast made no claim about saturation.
 ///
@@ -77,7 +87,7 @@ inline std::optional<int> GetSaturationMode(const CallPtr& call) {
   constexpr int kAbsent = -1;
   const int explicit_mode = call->GetKwarg<int>("saturation_mode", kAbsent);
   if (explicit_mode != kAbsent) return explicit_mode;
-  const auto fallback = DefaultSaturationModeFor(call->GetKwarg<DataType>("target_type"));
+  const auto fallback = DefaultSaturationModeFor(GetCastTargetType(call));
   if (!fallback.has_value()) return std::nullopt;
   return static_cast<int>(*fallback);
 }
@@ -103,7 +113,7 @@ inline SaturationMode EmittedSaturationModeFor(DataType dst) {
 
 inline int GetEmittedSaturationMode(const CallPtr& call) {
   if (const auto mode = GetSaturationMode(call)) return *mode;
-  return static_cast<int>(EmittedSaturationModeFor(call->GetKwarg<DataType>("target_type")));
+  return static_cast<int>(EmittedSaturationModeFor(GetCastTargetType(call)));
 }
 
 inline bool IsValidSaturationMode(int value) {

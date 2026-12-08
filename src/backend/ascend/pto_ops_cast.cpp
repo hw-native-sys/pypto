@@ -88,7 +88,7 @@ std::string EnsureDirectFp4CastView(const ir::ExprPtr& expr, codegen::PTOCodegen
   const auto tile = As<ir::TileType>(expr->GetType());
   INTERNAL_CHECK_SPAN(tile, expr->span_) << "Internal error: direct FP4 cast view requires a TileType";
   const auto memref = tile->memref_.value_or(nullptr);
-  CHECK_SPAN(codegen.EmitTileAddr() && memref && memref->byte_offset_, expr->span_)
+  CHECK_SPAN(codegen.EmitTileAddr(), expr->span_)
       << "Direct FP4 to FP8 casts require addressed PYPTO or DSA_RP tiles for static-column descriptors";
   const auto valid = ir::GetValidShape(tile);
   INTERNAL_CHECK_SPAN(valid.size() == 1 || valid.size() == 2, expr->span_)
@@ -112,8 +112,9 @@ std::string EnsureDirectFp4CastView(const ir::ExprPtr& expr, codegen::PTOCodegen
       components.v_row_dynamic, components.v_col_dynamic);
   const auto view = codegen.NewNamedTemp(name_hint);
   const auto operand = codegen.GetExprAsCode(expr);
-  if (const auto* subview = codegen.GetSubviewMaterialization(operand)) {
-    if (tile->dtype_ == DataType::FP4E2M1X2) {
+  const auto* subview = codegen.FindSubviewAncestor(operand);
+  if (subview || codegen.IsParameterBackedTile(tile) || !memref || !memref->byte_offset_) {
+    if (subview && tile->dtype_ == DataType::FP4E2M1X2) {
       CHECK_SPAN(subview->byte_offset_mod_32 == 0, expr->span_)
           << "Direct FP4 to FP8 conversion requires a provably 32-byte-aligned source subview; "
              "use packed column offsets divisible by 32, or load the window into its own aligned tile";
@@ -333,7 +334,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, AscendPtoTarget target, c
              "valid_shape for row tails";
     }
   }
-  CHECK_SPAN(!(src_type->dtype_.IsPackedFp4() || op->GetKwarg<DataType>("target_type").IsPackedFp4()) ||
+  CHECK_SPAN(!(src_type->dtype_.IsPackedFp4() || ir::GetCastTargetType(op).IsPackedFp4()) ||
                  src_view.blayout != ir::TileLayout::col_major || dense_fp4_dn,
              op->span_)
       << "Packed FP4 DN casts require full static dense tiles with zero start_offset; "
@@ -361,7 +362,7 @@ std::string MakeTcvtCodegenPTO(const Backend& backend, AscendPtoTarget target, c
     return "";
   }
   const bool explicit_tmp = op->args_.size() == 2;
-  const OpScratchRequest request{src_type->dtype_, std::nullopt, op->GetKwarg<DataType>("target_type"),
+  const OpScratchRequest request{src_type->dtype_, std::nullopt, ir::GetCastTargetType(op),
                                  saturation_mode == static_cast<int>(ir::SaturationMode::kOn), src_type};
   // Synthesis geometry does not constrain caller-owned scratch. In particular,
   // rank-one sources with explicit tmp are emitted as PTO [1, N] tiles.
