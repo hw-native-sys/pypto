@@ -29,7 +29,7 @@ def ld_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
     return Scalar(expr=call)
 
 
-def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike) -> ir.Expr:
+def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike) -> Tensor:
     """Write one integer to GM, bypassing the scalar L1 data cache."""
     span = _get_span_or_capture()
     if isinstance(value, ir.ConstInt) and value.dtype == DataType.INDEX:
@@ -41,6 +41,7 @@ def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike)
         operand = ir.ConstInt(value, tensor_type.dtype, span)
     else:
         operand = value.unwrap() if isinstance(value, Scalar) else value
-    return ir.create_op_call(
+    call = ir.create_op_call(
         "scalar.st_dev", [tensor.unwrap(), _coordinates(indices, span), operand], {}, span
     )
+    return Tensor(expr=call)
