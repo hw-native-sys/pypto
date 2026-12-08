@@ -364,6 +364,14 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // to the shared one, which no branch ever wrote.
         std::string ret_name =
             TryGetSharedTileBufHandle(tile_type, alloc_fields.type_str, then_value, else_value);
+        // An enclosing if may already have assigned this nested result its
+        // destination. Both inner arms must write that handle: L0 has no
+        // same-space tmov with which to copy the nested result afterwards.
+        if (auto dst = fs_.matrix_yield_destinations.find(GetVarKey(return_var));
+            dst != fs_.matrix_yield_destinations.end() &&
+            fs_.ssa_to_tile_buf_type.at(dst->second) == alloc_fields.type_str) {
+          ret_name = dst->second;
+        }
         const bool reuses_view = !ret_name.empty() && fs_.tile_view_scope.count(ret_name) != 0;
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.
@@ -458,7 +466,12 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // the branch is read elsewhere and must keep its own handle.
           if (!IsDefinedInBranch(src.get(), body->stmts_)) continue;
           auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
-          if (phi_it != fs_.var_to_mlir.end()) BindVarToMlir(src, phi_it->second);
+          if (phi_it == fs_.var_to_mlir.end()) continue;
+          BindVarToMlir(src, phi_it->second);
+          if (src_tile && (src_tile->memory_space_ == ir::MemorySpace::Left ||
+                           src_tile->memory_space_ == ir::MemorySpace::Right)) {
+            fs_.matrix_yield_destinations[GetVarKey(src)] = phi_it->second;
+          }
         }
       }
       fs_.yield_buffer.clear();

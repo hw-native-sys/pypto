@@ -342,6 +342,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       // alias. The Python frontend emits these when eliding no-op
       // tensor.fillpad(pad=zero) calls whose input already has a matching
       // valid_shape — the alias is value-identical to its source.
+      CheckResolved(src_var);
       auto src_it = var_memory_.find(src_var);
       if (src_it != var_memory_.end()) {
         var_memory_[op->var_] = src_it->second;
@@ -485,22 +486,25 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
 
       auto then_memory = YieldMemoryAt(then_yield, i);
       auto else_memory = YieldMemoryAt(else_yield, i);
-      if (then_memory && else_memory && *then_memory != *else_memory) {
-        // An L0 matrix operand is a common destination for a Mat load and a
-        // Vec computation. Finish the V2C transfer inside the defining arm:
-        // the temporary Mat receive belongs to its local FIFO slot.
-        if (auto target = demands_.MatrixOperandJoin(rv)) {
+      if (then_memory && else_memory) {
+        const auto target = demands_.MatrixOperandJoin(rv);
+        if (target) {
           const auto reaches_operand = [&](MemorySpace source) {
             return source == *target || source == MemorySpace::Mat || source == MemorySpace::Vec;
           };
-          if (reaches_operand(*then_memory) && reaches_operand(*else_memory)) {
+          // When both arms already produce L0, rebuild the result from their
+          // rewritten views as well: nested joins may have dropped padding.
+          if ((*then_memory != *else_memory || *then_memory == *target) && reaches_operand(*then_memory) &&
+              reaches_operand(*else_memory)) {
             operand_joins_[rv] = *target;
             var_memory_[rv] = *target;
             continue;
           }
         }
-        divergent_results_.insert(rv);
-        continue;
+        if (*then_memory != *else_memory) {
+          divergent_results_.insert(rv);
+          continue;
+        }
       }
 
       std::optional<MemorySpace> memory = then_memory.has_value() ? then_memory : else_memory;
@@ -524,10 +528,14 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     return ControlFlowSpace(AsVarLike(yield->yield_values_[i]));
   }
 
-  [[nodiscard]] std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
-    if (!var) return std::nullopt;
+  void CheckResolved(const VarPtr& var) const {
     CHECK_SPAN(!divergent_results_.count(var), var->span_)
         << "Control-flow tile " << var->name_hint_ << " has unresolved branch memory spaces";
+  }
+
+  [[nodiscard]] std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
+    if (!var) return std::nullopt;
+    CheckResolved(var);
     auto it = var_memory_.find(var);
     if (it != var_memory_.end()) return it->second;
     auto tile = As<TileType>(var->GetType());
@@ -630,6 +638,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     // co-argument (the Acc source, arg1), forcing the scratch into Acc.
     for (const auto& arg : call->args_) {
       if (auto var = AsVarLike(arg)) {
+        CheckResolved(var);
         auto it = var_memory_.find(var);
         if (it != var_memory_.end()) {
           return it->second;

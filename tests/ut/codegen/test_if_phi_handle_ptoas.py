@@ -117,6 +117,36 @@ def _ptoas_pto(program) -> str:
     return codegen.PTOCodegen().generate(_ir.Program([func], "kernel", optimized.span), emit_tile_addr=False)
 
 
+def test_nested_matrix_phi_producers_share_the_outer_handle():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 64], pl.FP16],
+            flag: pl.Scalar[pl.INT32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ) -> pl.Tensor[[32, 32], pl.FP32]:
+            a = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            b = pl.load(x, [0, 32], [32, 32], target_memory=pl.Mem.Mat)
+            if flag < 2:
+                if flag == 0:
+                    first = pl.yield_(pl.move(a, target_memory=pl.Mem.Right))
+                else:
+                    first = pl.yield_(pl.move(b, target_memory=pl.Mem.Right))
+                rhs = pl.yield_(first)
+            else:
+                rhs = pl.yield_(pl.move(a, target_memory=pl.Mem.Right))
+            lhs = pl.move(b, target_memory=pl.Mem.Left)
+            return pl.store(pl.matmul(lhs, rhs), [0, 0], out)
+
+    mlir = _ptoas_pto(Program)
+    moves = [line for line in mlir.splitlines() if "pto.tmov" in line and "loc=right" in line]
+    assert len(moves) == 3
+    assert all("loc=mat" in line for line in moves)
+    assert len({_first_group(r"outs\((%[A-Za-z0-9_]+)", line) for line in moves}) == 1
+
+
 def _planner_pto(program, planner: passes.MemoryPlanner) -> str:
     reset_for_testing()
     set_backend_type(BackendType.Ascend910)

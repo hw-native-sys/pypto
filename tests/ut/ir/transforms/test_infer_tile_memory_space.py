@@ -43,10 +43,16 @@ def _reset_backend():
     backend.reset_for_testing()
 
 
-@pytest.mark.parametrize("extra_use", [False, True])
-def test_nested_matrix_left_yield_requires_unanimous_consumers(extra_use):
+@pytest.mark.parametrize("use", ["matrix", "matrix_and_vec", "alias", "view"])
+def test_nested_matrix_left_yield_requires_unanimous_consumers(use):
     backend.set_backend_type(BackendType.Ascend950)
-    consumer = "other = pl.add(inner, inner)" if extra_use else ""
+    consumer = {
+        "matrix": "",
+        "matrix_and_vec": "other = pl.add(inner, inner)",
+        "alias": "forwarded = inner",
+        "view": "forwarded = pl.tile.set_validshape(inner, 32, 32)",
+    }[use]
+    yielded = "forwarded" if use in ("alias", "view") else "inner"
     program = pl.parse_program(f"""
 import pypto.language as pl
 @pl.program
@@ -63,14 +69,20 @@ class Program:
             else:
                 inner = pl.yield_(mat)
             {consumer}
-            lhs = pl.yield_(inner)
+            lhs = pl.yield_({yielded})
         else:
-            lhs = pl.yield_(mat)
+            if flag == 2:
+                alt = pl.yield_(mat)
+            else:
+                vec2 = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded2 = pl.tile.fillpad_expand(vec2, [32, 32])
+                alt = pl.yield_(padded2)
+            lhs = pl.yield_(alt)
         product = pl.matmul(lhs, mat)
         result = pl.store(product, [0, 0], out)
         return result
 """)
-    if extra_use:
+    if use != "matrix":
         with pytest.raises(ValueError, match="unresolved branch memory spaces"):
             passes.infer_tile_memory_space()(program)
         return
