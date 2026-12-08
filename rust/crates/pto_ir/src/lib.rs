@@ -257,6 +257,40 @@ pub enum Ty {
     Raw(String),
 }
 
+/// The outer type name a PTO spelling declares: `!pto.tile_buf<...>` -> `tile_buf`.
+///
+/// A SUBSTRING TEST IS NOT A TYPE TEST. The scratch check first shipped as
+/// `contains("tile_buf")`, which accepts `!pto.multi_tile_buf<!pto.tile_buf<...>,
+/// count=2>` -- the outer name ENDS with the inner one. The shape and dtype helpers
+/// then read the NESTED tile's metadata, so every later check passed while the operand
+/// was the wrong kind, and the renderer emitted the whole multi-buffer as the scratch.
+fn outer_type_name(s: &str) -> Option<&str> {
+    let body = s.trim().strip_prefix('!')?;
+    let head = &body[..body.find('<').unwrap_or(body.len())];
+    Some(head.rsplit('.').next().unwrap_or(head))
+}
+
+/// The dtype a `!pto.partition_tensor_view<R x C x dtype>` spells.
+///
+/// `None` for `Ty::Tile`, which is not a view -- see `partition_extents`.
+fn partition_dtype(ty: &Ty) -> Option<&str> {
+    match ty {
+        Ty::Tile { .. } => None,
+        Ty::Raw(s) => {
+            let at = s.find("partition_tensor_view<")? + "partition_tensor_view<".len();
+            let end = s[at..].find('>')? + at;
+            s[at..end].split('x').nth(2)
+        }
+    }
+}
+
+/// Whether a spelling declares an accumulator tile.
+///
+/// Only `Ty::Raw` can: `Ty::Tile`'s renderer hardcodes `loc=vec`.
+fn is_acc(ty: &Ty) -> bool {
+    matches!(ty, Ty::Raw(s) if s.contains("loc=acc"))
+}
+
 /// What a `name=` field in a raw type spelling says about one extent.
 ///
 /// THREE states, not two. A field can be ABSENT -- the spelling predates the
@@ -427,6 +461,56 @@ impl Binary {
                 lhs.ty, out.ty
             ));
         }
+
+        // `tile.div` IS THE ONE ELEMENTWISE BINARY WITH AN EXTRA CONTRACT.
+        //
+        // It is the only operator that passes `require_tdiv_contract = true` to
+        // `DeduceTileOpElementwiseBinaryType` (`src/ir/op/tile_ops/elementwise.cpp`),
+        // and that arm demands more than the valid_shape equality every binary needs:
+        // one dtype across src0, src1 and dst, drawn from {INT16, INT32, FP16, FP32};
+        // equal physical shape RANK; and every PHYSICAL dimension equal.
+        //
+        // `compatible` compares LOGICAL extents only, by design -- a col-major reduce
+        // tile and a row-major vector tile are legal operands for the ops that take
+        // them. So two tiles physically 1x8 and 1x16 whose valid widths are both 1x6
+        // pass `compatible` and are refused by the IR. For tdiv alone, physical equality
+        // has to be stated here as well.
+        if mnemonic.ends_with("tdiv") {
+            const TDIV_DTYPES: [&str; 4] = ["i16", "i32", "f16", "f32"];
+            for v in [&lhs, &rhs, &out] {
+                match v.ty.dtype() {
+                    Some(d) if TDIV_DTYPES.contains(&d) => {}
+                    Some(d) => {
+                        return Err(format!(
+                            "`{mnemonic}` takes a dtype in {TDIV_DTYPES:?}; {} is {d}",
+                            v.ssa
+                        ))
+                    }
+                    None => {
+                        return Err(format!(
+                            "`{mnemonic}` cannot read the dtype of {} from {:?}, and its contract \
+                             restricts the dtype, so an unchecked one is not a pass",
+                            v.ssa, v.ty
+                        ))
+                    }
+                }
+            }
+            let (Some(pl), Some(pr), Some(po)) = (lhs.ty.shape(), rhs.ty.shape(), out.ty.shape())
+            else {
+                return Err(format!(
+                    "`{mnemonic}` needs physical extents on all three operands; got {:?}, {:?} \
+                     and {:?}",
+                    lhs.ty, rhs.ty, out.ty
+                ));
+            };
+            if pl != pr || pl != po {
+                return Err(format!(
+                    "`{mnemonic}` mixes physical shapes {pl:?}, {pr:?} and {po:?}: tdiv requires \
+                     them equal, not merely the same logical extent"
+                ));
+            }
+        }
+
         Ok(Self {
             mnemonic: mnemonic.to_string(),
             lhs,
@@ -774,7 +858,7 @@ impl Reduce {
         // tile buffer, while the IR's check is `As<TileType>`, which no other operand
         // kind satisfies.
         if let Ty::Raw(spelling) = &tmp.ty {
-            if !spelling.contains("tile_buf") {
+            if outer_type_name(spelling) != Some("tile_buf") {
                 return Err(format!(
                     "`{mnemonic}` needs a tile as scratch; {} is spelled {spelling}",
                     tmp.ssa
@@ -943,6 +1027,32 @@ mod reduce_tests {
         assert!(err.contains("preserves the element type"), "{err}");
     }
 
+    /// `!pto.multi_tile_buf<!pto.tile_buf<...>, count=2>` ENDS with `tile_buf`, so the
+    /// first version of this check -- a `contains` -- accepted it, and the shape and
+    /// dtype helpers then read the nested tile's metadata.
+    #[test]
+    fn a_multi_tile_buffer_is_not_a_single_scratch_tile() {
+        let multi = Value::new(
+            "%t",
+            Ty::Raw(
+                "!pto.multi_tile_buf<!pto.tile_buf<dtype=f32, rows=1, cols=64>, count=2>".into(),
+            ),
+        );
+        let err = Reduce::new("pto.trowsum", v("%a", 1, 64), multi, v("%d", 1, 1))
+            .expect_err("a multi-buffer is not one scratch tile");
+        assert!(err.contains("needs a tile as scratch"), "{err}");
+    }
+
+    #[test]
+    fn a_raw_single_tile_scratch_is_still_accepted() {
+        let raw = Value::new(
+            "%t",
+            Ty::Raw("!pto.tile_buf<dtype=f32, rows=1, cols=64>".into()),
+        );
+        Reduce::new("pto.trowsum", v("%a", 1, 64), raw, v("%d", 1, 1))
+            .expect("the escape hatch must still work for a real tile spelling");
+    }
+
     #[test]
     fn an_unreadable_dtype_is_refused_rather_than_waved_through() {
         let no_dtype = Value::new("%t", Ty::Raw("!pto.tile_buf<rows=1, cols=64>".into()));
@@ -1006,6 +1116,39 @@ impl Store {
                 dst.ty
             ));
         };
+        // AN ACC SOURCE NARROWS THROUGH THE FIX PIPE, WHICH REACHES FOUR DTYPES.
+        //
+        // `SupportsAscendAccToGmDtype` (`src/backend/ascend/pto_ops_memory.cpp`) admits
+        // INT32/FP32/FP16/BF16 and nothing else. A byte destination is reachable only
+        // through `CheckAccWriteback`'s SCALED arm, which needs the quantization operand
+        // that `SupportsAscendGmPreQuant` gates -- and this renderer emits a plain
+        // `pto.tstore` with no such operand. So an Acc f32 tile into an i8 view is a
+        // form the backend refuses outright, and it used to be built and rendered here
+        // because `Store::new` read extents and never looked at the dtypes at all.
+        //
+        // This check sits BEFORE the exact-extent return: matching extents were exactly
+        // how the i8 case got through.
+        if is_acc(&src.ty) {
+            const FIX_PIPE: [&str; 4] = ["i32", "f32", "f16", "bf16"];
+            match partition_dtype(&dst.ty) {
+                Some(d) if FIX_PIPE.contains(&d) => {}
+                Some(d) => {
+                    return Err(format!(
+                        "`pto.tstore` narrows an Acc tile into {d}: the fix pipe reaches only \
+                         {FIX_PIPE:?}, and a byte destination needs the scaled path's \
+                         quantization operand, which this renderer does not emit"
+                    ))
+                }
+                None => {
+                    return Err(format!(
+                        "`pto.tstore` cannot read the destination dtype of {}, and an Acc source \
+                         needs it to check the fix-pipe narrowing",
+                        dst.ssa
+                    ))
+                }
+            }
+        }
+
         // The EXACT case first, so an extent too large to round is still storable
         // through a view that matches it.
         if (trows, tcols) == (vrows, vcols) {
@@ -1116,8 +1259,121 @@ pub fn compatible(a: &Ty, b: &Ty) -> bool {
 }
 
 #[cfg(test)]
+mod tdiv_tests {
+    use super::*;
+
+    fn raw(rows: u32, cols: u32, vcols: u32) -> Ty {
+        Ty::Raw(format!(
+            "!pto.tile_buf<loc=vec, dtype=f32, rows={rows}, cols={cols}, v_row={rows}, v_col={vcols}>"
+        ))
+    }
+
+    /// Physically 1x8 against 1x16, both logically 1x6: `compatible` passes them, and
+    /// `require_tdiv_contract` in the IR does not.
+    #[test]
+    fn tdiv_requires_equal_physical_shapes_not_merely_logical_ones() {
+        let lhs = Value::new("%a", raw(1, 8, 6));
+        let rhs = Value::new("%b", raw(1, 16, 6));
+        let out = Value::new("%o", raw(1, 8, 6));
+        assert!(
+            compatible(&lhs.ty, &rhs.ty),
+            "the premise: these pass the general rule"
+        );
+        let err = Binary::new("pto.tdiv", lhs, rhs, out)
+            .expect_err("tdiv needs the physical shapes equal");
+        assert!(err.contains("physical shapes"), "{err}");
+    }
+
+    #[test]
+    fn tdiv_accepts_equal_physical_shapes() {
+        Binary::new(
+            "pto.tdiv",
+            Value::new("%a", raw(1, 8, 6)),
+            Value::new("%b", raw(1, 8, 6)),
+            Value::new("%o", raw(1, 8, 6)),
+        )
+        .expect("equal physical and logical extents satisfy the contract");
+    }
+
+    #[test]
+    fn tdiv_refuses_a_dtype_outside_its_four() {
+        let err = Binary::new(
+            "pto.tdiv",
+            Value::new("%a", Ty::tile(1, 8, "bf16")),
+            Value::new("%b", Ty::tile(1, 8, "bf16")),
+            Value::new("%o", Ty::tile(1, 8, "bf16")),
+        )
+        .expect_err("bf16 is not in {i16, i32, f16, f32}");
+        assert!(err.contains("takes a dtype in"), "{err}");
+    }
+
+    /// The extra contract is tdiv's alone: `tadd` still takes two spellings of one
+    /// logical shape, which is what `compatible` exists to allow.
+    #[test]
+    fn the_extra_contract_does_not_leak_into_other_binaries() {
+        Binary::new(
+            "pto.tadd",
+            Value::new("%a", raw(1, 8, 6)),
+            Value::new("%b", raw(1, 16, 6)),
+            Value::new("%o", raw(1, 8, 6)),
+        )
+        .expect("only tdiv carries the physical-shape rule");
+        Binary::new(
+            "pto.tadd",
+            Value::new("%a", Ty::tile(1, 8, "bf16")),
+            Value::new("%b", Ty::tile(1, 8, "bf16")),
+            Value::new("%o", Ty::tile(1, 8, "bf16")),
+        )
+        .expect("only tdiv restricts the dtype set");
+    }
+}
+
+#[cfg(test)]
 mod store_destination_tests {
     use super::*;
+
+    fn acc(rows: u32, cols: u32) -> Ty {
+        Ty::Raw(format!(
+            "!pto.tile_buf<loc=acc, dtype=f32, rows={rows}, cols={cols}, v_row={rows}, v_col={cols}>"
+        ))
+    }
+    fn view(rows: u32, cols: u32, dtype: &str) -> Ty {
+        Ty::Raw(format!("!pto.partition_tensor_view<{rows}x{cols}x{dtype}>"))
+    }
+
+    /// The fix pipe narrows an Acc tile into INT32/FP32/FP16/BF16 only; a byte
+    /// destination needs a quantization operand this renderer does not emit. Matching
+    /// extents were exactly how this got through.
+    #[test]
+    fn an_acc_tile_cannot_be_stored_into_a_byte_view() {
+        let err = Store::new(
+            Value::new("%src", acc(16, 16)),
+            Value::new("%dst", view(16, 16, "i8")),
+        )
+        .expect_err("an unquantized Acc-to-INT8 store is refused by the backend");
+        assert!(err.contains("fix pipe reaches only"), "{err}");
+    }
+
+    #[test]
+    fn an_acc_tile_stores_through_the_dtypes_the_fix_pipe_reaches() {
+        for d in ["i32", "f32", "f16", "bf16"] {
+            Store::new(
+                Value::new("%src", acc(16, 16)),
+                Value::new("%dst", view(16, 16, d)),
+            )
+            .unwrap_or_else(|e| panic!("the fix pipe reaches {d}: {e}"));
+        }
+    }
+
+    /// The rule is Acc-specific: a vector tile is not narrowed by the fix pipe.
+    #[test]
+    fn a_vector_source_is_not_subject_to_the_fix_pipe_rule() {
+        Store::new(
+            Value::new("%src", Ty::tile(16, 16, "f32")),
+            Value::new("%dst", view(16, 16, "i8")),
+        )
+        .expect("only an Acc source goes through the fix pipe");
+    }
 
     /// `Store::new`'s own error says it needs a partition view. The extent helper
     /// used to answer for `Ty::Tile` too, so a tile destination built and rendered
