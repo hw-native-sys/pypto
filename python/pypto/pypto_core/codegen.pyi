@@ -212,9 +212,7 @@ class DistributedCodegen:
     def __init__(self) -> None:
         """Create a distributed code generator."""
 
-    def generate(
-        self, program: Program, chip_results: dict[str, OrchestrationResult] = {}, ccu_mode: str = "sched"
-    ) -> str:
+    def generate(self, program: Program, chip_results: dict[str, OrchestrationResult] = {}) -> str:
         """Generate distributed Python code from IR Program.
 
         Args:

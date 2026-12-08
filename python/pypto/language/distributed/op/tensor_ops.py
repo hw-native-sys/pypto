@@ -1072,12 +1072,14 @@ def allgather(
     ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
     rank count may be dynamic.
 
-    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 path for 2..64 ranks.
+    Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
+    and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
     All operands must be full contiguous windows in one domain; input is
     ``[1, SIZE]``, target ``[NR, SIZE]``, and signal INT32 ``[NR, 1]``.
 
     Args:
-        engine: ``CommEngine.Default`` or ``CommEngine.CCU`` (CHIP orchestration only).
+        engine: ``CommEngine.Default``, ``CommEngine.CCU_SCHED`` or ``CommEngine.CCU_MS``.
+            The CCU engines require CHIP orchestration.
         local_data: This rank's single chunk — ``[1, SIZE]`` :class:`pl.Tensor`
             (InCore) or ``[1, SIZE]`` :class:`pld.DistributedTensor` staging
             window (HOST).  Must differ from ``target``.

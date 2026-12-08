@@ -286,9 +286,9 @@ worker 创建时固定来源映射与文件列表，修改原来的字典或列�
 
 ### CCU 引擎需求
 
-完成 URMA/MTE 分组后，本 Pass 将每次实际分派的 CHIP allgather 的输入、目标和信号
-追踪到同一个通信域，在物化绑定时为该域添加 `ccu` 工作区引擎。未调用的 CHIP 函数和
-无关域不会申请 CCU 工作区。多次请求只产生一个引擎条目。
+本 Pass 将 CCU 模式传递到 allgather 的输入、目标和信号窗口。使用不同模式的独立窗口分到不同的域，
+即使它们使用同一组 worker。同一域内的请求必须使用相同的模式。物化绑定时为使用到的域添加
+`ccu` 工作区及对应模式。
 详见 [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 ### 显式 CCU 绑定

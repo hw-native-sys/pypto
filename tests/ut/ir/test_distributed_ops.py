@@ -3610,17 +3610,20 @@ def test_v2_dsl_make_session_rejects_non_enum_engine():
         dsl_dist_system.make_session(ctx, engine=cast(Any, "URMA"))
 
 
-@pytest.mark.parametrize("engine", [pld.CommEngine.Default, pld.CommEngine.CCU])
-def test_allgather_engine_builder_and_effects(engine):
+@pytest.mark.parametrize(
+    ("engine", "tag"),
+    [(pld.CommEngine.Default, None), (pld.CommEngine.CCU_SCHED, 2), (pld.CommEngine.CCU_MS, 3)],
+)
+def test_allgather_engine_builder_and_effects(engine, tag):
     span = ir.Span.unknown()
     data = ir.Var("data", ir.DistributedTensorType([1, 256], DataType.BF16), span)
     target = ir.Var("target", ir.DistributedTensorType([2, 256], DataType.BF16), span)
     signal = ir.Var("signal", ir.DistributedTensorType([2, 1], DataType.INT32), span)
     call = dist_tensor_ops.allgather(data, target, signal, engine=engine)
-    if engine == pld.CommEngine.CCU:
+    if tag is not None:
         assert type(call.kwargs["engine"]) is int
-        assert call.kwargs["engine"] == int(engine) == 2
-        assert "engine=pld.CommEngine.CCU" in ir.python_print(call, format=False)
+        assert call.kwargs["engine"] == int(engine) == tag
+        assert f"engine=pld.CommEngine.{engine.name}" in ir.python_print(call, format=False)
     else:
         assert "engine" not in call.kwargs
     assert call.type is target.type
@@ -3663,11 +3666,11 @@ def test_shared_comm_engine_is_checked_by_each_operation():
     data = _make_distributed_tensor_var("data", [1, 256], DataType.BF16, span)
     target = _make_distributed_tensor_var("target", [2, 256], DataType.BF16, span)
     signal = _make_distributed_tensor_var("signal", [2, 1], DataType.INT32, span)
-    with pytest.raises(ValueError, match="CommEngine.CCU"):
+    with pytest.raises(ValueError, match="CommEngine.CCU_SCHED"):
         dist_tensor_ops.allgather(data, target, signal, engine=pld.CommEngine.URMA)
     local = _make_tensor_var("local", [1, 256], DataType.BF16, span)
     with pytest.raises(ValueError, match="CommEngine.URMA"):
-        dist_tensor_ops.put_async(data, 0, local, engine=pld.CommEngine.CCU)
+        dist_tensor_ops.put_async(data, 0, local, engine=pld.CommEngine.CCU_SCHED)
 
 
 def test_allgather_rejects_unknown_ir_engine():

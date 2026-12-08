@@ -16,7 +16,7 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, TypedDict
 
 from pypto._artifact_contract import ArtifactExecutionMode, ExecutionCapabilities
 from pypto._environment import default_output_root
@@ -30,7 +30,7 @@ from pypto._target import (
 from pypto.backend import BackendType
 from pypto.backend._ptoas_fp4 import uses_mx_cube
 from pypto.backend._sync_strategy import validate_sync_strategy
-from pypto.backend.driver import CompileDriverOverrides, PartialCodegenError, get_compile_driver
+from pypto.backend.driver import PartialCodegenError, get_compile_driver
 from pypto.compile_profiling import CompileProfiler, get_active_profiler
 from pypto.pypto_core import backend as _backend_core
 from pypto.pypto_core import ir as _ir_core
@@ -142,6 +142,11 @@ def _add_headers_to_file(cpp_file: str) -> None:
 def _backend_type_for_platform(platform: str | None, fallback: BackendType) -> BackendType:
     """Return the codegen backend selected by a runtime platform string."""
     return _resolve_target(fallback, platform=platform)[0]
+
+
+class _DriverOverrides(TypedDict, total=False):
+    kernel_entry_scalar_count: int
+    sync_strategy: _passes.AutoSyncStrategy
 
 
 class _PassPipelineResult(NamedTuple):
@@ -549,7 +554,6 @@ def compile(  # noqa: PLR0913
         runtime=runtime,
         allow_reg_spill=allow_reg_spill,
         sync_strategy=sync_strategy,
-        ccu_mode=distributed_config.ccu_mode if distributed_config is not None else "sched",
     )
     lowered_program = result.lowered_program
     # Entry selection and execution wrappers belong to the public program API.
@@ -670,7 +674,6 @@ def _compile_to_files(  # noqa: PLR0913
     runtime: _passes.RuntimeKind | None = None,
     allow_reg_spill: bool = True,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
-    ccu_mode: str = "sched",
 ) -> _CompilationResult:
     """Run shared contract analysis, passes and codegen without execution wrappers."""
     from ._compile_contract import (  # noqa: PLC0415
@@ -783,7 +786,7 @@ def _compile_to_files(  # noqa: PLR0913
 
         driver = get_compile_driver(_backend_core.get_backend_instance(effective_backend_type))
         # Send opt-in keywords only when needed so existing drivers can use their default policy.
-        overrides: CompileDriverOverrides = {"ccu_mode": ccu_mode} if ccu_mode != "sched" else {}
+        overrides: _DriverOverrides = {}
         if kernel_scalar_count:
             overrides["kernel_entry_scalar_count"] = kernel_scalar_count
         if pipeline.sync_strategy != _passes.AutoSyncStrategy.EVENT:

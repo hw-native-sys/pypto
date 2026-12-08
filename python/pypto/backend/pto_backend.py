@@ -43,7 +43,7 @@ if sys.version_info >= (3, 11):
     from importlib.resources.abc import Traversable
 else:  # pragma: no cover - exercised only on Python < 3.11
     from importlib.abc import Traversable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from pypto._external_source import EXTERNAL_INCLUDE_DIRS_ATTR, decode_external_include_dirs
 from pypto._function_attrs import (
@@ -79,9 +79,6 @@ from ._sync_strategy import (
     validate_sync_strategy,
     write_sync_metadata,
 )
-
-if TYPE_CHECKING:
-    from typing_extensions import Unpack
 
 PartialCodegenError = driver.PartialCodegenError
 
@@ -2071,9 +2068,7 @@ def _ccu_config(entries: list[_codegen_core.CcuModule]) -> str:
     )
 
 
-def _render_builtin_kernel_sources(
-    sources: list[_codegen_core.BuiltinSourceSpec], ccu_mode: str = "sched"
-) -> dict[str, str]:
+def _render_builtin_kernel_sources(sources: list[_codegen_core.BuiltinSourceSpec]) -> dict[str, str]:
     """Render the complete artifact list selected by C++ codegen."""
     rendered: dict[str, str] = {}
     for source in sources:
@@ -2083,8 +2078,7 @@ def _render_builtin_kernel_sources(
                 f"builtin template_dir {source.template_dir!r} has no {source.template_file!r} "
                 f"for artifact {source.output_path!r}"
             )
-        variables = {**source.variables, "ccu_direct_hbm": "true" if ccu_mode == "sched" else "false"}
-        rendered[source.output_path] = _render_builtin_template(template, variables)
+        rendered[source.output_path] = _render_builtin_template(template, source.variables)
     return rendered
 
 
@@ -2565,8 +2559,9 @@ def generate(
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
+    kernel_entry_scalar_count: int = 0,
     allow_reg_spill: bool = True,
-    **overrides: "Unpack[driver.CompileDriverOverrides]",
+    sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> dict[str, str]:
     """Generate all PTO backend output files (kernels + orchestration + config).
 
@@ -2599,12 +2594,10 @@ def generate(
             None uses ``RuntimeKind.TENSORMAP_AND_RINGBUFFER``.
         kernel_entry_scalar_count: Runtime scalar slots for a KERNEL entry's
             callable identity. PROGRAM keeps its tensor-only signature.
-        ccu_mode: Built-in CCU AllGather path. Defaults to "sched".
 
     Returns:
         Dict mapping relative file paths to their content.
     """
-    sync_strategy = overrides.get("sync_strategy")
     if sync_strategy is None:
         ctx = _passes.PassContext.current()
         sync_strategy = ctx.get_sync_strategy() if ctx is not None else _passes.AutoSyncStrategy.EVENT
@@ -2619,10 +2612,6 @@ def generate(
         runtime = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
 
     ptoas = _PTOASOptions(memory_planner, sync_strategy, dump_ptoas_passes)
-    ccu_mode = overrides.get("ccu_mode", "sched")
-    if ccu_mode not in ("ms", "sched"):
-        raise ValueError("ccu_mode must be 'ms' or 'sched'")
-
     # Check for distributed functions (level >= HOST = Linqu level 3)
     has_distributed = any(
         f.level is not None and _ir_core.level_to_linqu_level(f.level) >= 3
@@ -2638,7 +2627,6 @@ def generate(
             emit_source_loc=emit_source_loc,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
-            ccu_mode=ccu_mode,
         )
 
     # L2-only program with multiple Orchestrations: emit each as a
@@ -2654,7 +2642,6 @@ def generate(
             emit_source_loc=emit_source_loc,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
-            ccu_mode=ccu_mode,
         )
 
     return _generate_single_chip(
@@ -2664,8 +2651,7 @@ def generate(
         ptoas=ptoas,
         emit_source_loc=emit_source_loc,
         runtime=runtime,
-        kernel_entry_scalar_count=overrides.get("kernel_entry_scalar_count", 0),
-        ccu_mode=ccu_mode,
+        kernel_entry_scalar_count=kernel_entry_scalar_count,
         allow_reg_spill=allow_reg_spill,
     )
 
@@ -2679,7 +2665,6 @@ def _generate_with_distributed(
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     allow_reg_spill: bool = True,
-    ccu_mode: str = "sched",
 ) -> dict[str, str]:
     """Generate artifacts for a distributed (L3+) program.
 
@@ -2711,13 +2696,12 @@ def _generate_with_distributed(
                 runtime=runtime,
                 allow_reg_spill=allow_reg_spill,
                 orchestration_results=chip_results,
-                ccu_mode=ccu_mode,
             )
             for path, content in chip_files.items():
                 result_files[f"next_levels/{func.name}/{path}"] = content
 
     cg = _codegen_core.DistributedCodegen()
-    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results, ccu_mode)
+    result_files["orchestration/host_orch.py"] = cg.generate(transformed_program, chip_results)
     result_files.update(_materialize_builtin_next_levels(cg.get_builtin_next_level_specs(), runtime))
 
     # 3. HOST SubWorker functions → sub_workers/{name}.py
@@ -2930,7 +2914,6 @@ def _generate_multi_chip(
     emit_source_loc: bool = True,
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     allow_reg_spill: bool = True,
-    ccu_mode: str = "sched",
 ) -> dict[str, str]:
     """Generate artifacts for an L2-only program with multiple Orchestrations.
 
@@ -2956,7 +2939,6 @@ def _generate_multi_chip(
             emit_source_loc=emit_source_loc,
             runtime=runtime,
             allow_reg_spill=allow_reg_spill,
-            ccu_mode=ccu_mode,
         )
         for path, content in chip_files.items():
             result_files[f"next_levels/{func.name}/{path}"] = content
@@ -3043,7 +3025,7 @@ def _validate_external_bridge_runtime(program: _ir_core.Program, runtime: _passe
                 raise ValueError(f"External runtime bridge for {function.name} requires {required}")
 
 
-def _generate_single_chip(  # noqa: PLR0913
+def _generate_single_chip(
     transformed_program: _ir_core.Program,
     output_dir: str,
     skip_ptoas: bool = False,
@@ -3053,7 +3035,6 @@ def _generate_single_chip(  # noqa: PLR0913
     runtime: _passes.RuntimeKind = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
     kernel_entry_scalar_count: int = 0,
     allow_reg_spill: bool = True,
-    ccu_mode: str = "sched",
     orchestration_results: dict[str, _codegen_core.OrchestrationResult] | None = None,
 ) -> dict[str, str]:
     """Generate artifacts for a single-chip (L0-L2) program.
@@ -3307,7 +3288,7 @@ def _generate_single_chip(  # noqa: PLR0913
             errors.append((orch_func.name, e))
     # Rendering consumes codegen metadata without changing its identities.
     # Keep template diagnostics outside the orchestration error wrapper.
-    result_files.update(_render_builtin_kernel_sources(builtin_sources, ccu_mode))
+    result_files.update(_render_builtin_kernel_sources(builtin_sources))
 
     if errors:
         report = _format_error_report(errors, output_dir)

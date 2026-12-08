@@ -19,7 +19,7 @@
 #error "CCU domain binding requires simpler device ABI v2"
 #endif
 #define PYPTO_CCU_INLINE __aicore__ inline
-#include "../../ccu/allgather_schedule.hpp"
+#include "../../ccu/allgather_schedule_{{ccu_mode}}.hpp"
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   auto *input = reinterpret_cast<__gm__ Tensor *>(args[0]);

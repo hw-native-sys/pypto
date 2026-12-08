@@ -110,7 +110,7 @@ def _run_config(value: Any, cache: CacheConfig | None, base: Path) -> RunConfig:
     if "distributed_config" in data:
         dist = _object(
             data["distributed_config"],
-            {"device_ids", "num_sub_workers", "runtime", "aicpu_thread_num", "ccu_mode"},
+            {"device_ids", "num_sub_workers", "runtime", "aicpu_thread_num"},
             "distributed_config",
         )
         if "device_ids" in dist and (

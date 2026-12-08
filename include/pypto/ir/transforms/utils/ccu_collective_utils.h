@@ -26,17 +26,33 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 
 namespace pypto::ir {
 
 inline constexpr const char* kCcuAllGatherTemplate = ":pypto.runtime.builtins.ccu.allgather";
+inline constexpr const char* kAttrCcuMode = "ccu_mode";
+
+inline const char* CcuModeName(CommEngine engine) {
+  INTERNAL_CHECK(IsCcuEngine(engine)) << "Expected a CCU communication engine";
+  return engine == CommEngine::kCCU_MS ? "ms" : "sched";
+}
+
+inline CommEngine ParseCcuMode(const std::string& mode, const Span& span) {
+  CHECK_SPAN(mode == "sched" || mode == "ms", span) << "Invalid CCU mode: " << mode;
+  return mode == "ms" ? CommEngine::kCCU_MS : CommEngine::kCCU_SCHED;
+}
+
+inline CommEngine GetDomainCcuEngine(const CommDomainScopeStmt& domain) {
+  return ParseCcuMode(domain.GetAttr<std::string>(kAttrCcuMode, "sched"), domain.span_);
+}
 
 template <typename CallLike>
 inline bool IsCcuAllGather(const std::shared_ptr<const CallLike>& call) {
   return IsOp(call, "pld.tensor.allgather") &&
-         call->template GetKwarg<int>("engine", static_cast<int>(CommEngine::kDefault)) ==
-             static_cast<int>(CommEngine::kCCU);
+         IsCcuEngine(static_cast<CommEngine>(
+             call->template GetKwarg<int>("engine", static_cast<int>(CommEngine::kDefault))));
 }
 
 inline bool IsCcuAllGatherBuiltin(const FunctionPtr& func) {
@@ -62,7 +78,14 @@ inline std::map<std::string, std::string> GetBuiltinTemplateVariables(const Func
 using CcuModuleIdentity = std::pair<std::string, std::map<std::string, std::string>>;
 
 inline CcuModuleIdentity GetCcuModuleIdentity(const FunctionPtr& definition) {
-  return {definition->GetAttr<std::string>(kAttrBuiltinTemplateDir), GetBuiltinTemplateVariables(definition)};
+  auto variables = GetBuiltinTemplateVariables(definition);
+  // Previously lowered definitions without a mode use the original SCHED path.
+  variables.try_emplace(kAttrCcuMode, "sched");
+  return {definition->GetAttr<std::string>(kAttrBuiltinTemplateDir), std::move(variables)};
+}
+
+inline CommEngine GetCcuDefinitionEngine(const CcuModuleIdentity& identity, const Span& span) {
+  return ParseCcuMode(identity.second.at(kAttrCcuMode), span);
 }
 
 // Resolve the actual CCU callee from the wrapper body, never a parallel attr.

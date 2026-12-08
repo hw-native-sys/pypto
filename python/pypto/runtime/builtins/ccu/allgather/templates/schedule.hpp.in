@@ -24,7 +24,7 @@
 #ifndef PYPTO_CCU_INLINE
 #define PYPTO_CCU_INLINE inline
 #endif
-namespace pypto_ccu {
+namespace pypto_ccu_{{ccu_mode}} {
 constexpr bool kDirectHbm = {{ccu_direct_hbm}};
 constexpr uint32_t kMsSize = 4096;
 constexpr uint32_t kMsBankStride = 8;
@@ -74,6 +74,7 @@ PYPTO_CCU_INLINE constexpr GoSize CalcGoSize(uint64_t bytes) {
   }
   return result;
 }
-}  // namespace pypto_ccu
+}  // namespace pypto_ccu_{{ccu_mode}}
+namespace pypto_ccu = pypto_ccu_{{ccu_mode}};
 #undef PYPTO_CCU_INLINE
 #endif  // PYPTO_CCU_ALLGATHER_SCHEDULE_HPP_

@@ -237,7 +237,7 @@ def test_uncalled_collective_does_not_provision_domains(
             target: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
-            return pld.tensor.allgather(inp, target, signal, engine=pld.CommEngine.CCU)
+            return pld.tensor.allgather(inp, target, signal, engine=pld.CommEngine.CCU_SCHED)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -321,7 +321,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
@@ -344,7 +344,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.CCU)
-        def __ccu_allgather_bf16_p2_2_16(
+        def __ccu_allgather_bf16_p2_2_16_sched(
             self,
             data: pld.DistributedTensor[[1, 16], pl.BF16],
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
@@ -352,13 +352,13 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
-                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2",
+                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2,ccu_mode=sched",
                 }
             )
             return dst
 
         @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
-        def __builtin_allgather_ccu__bf16_p2_2_16(
+        def __builtin_allgather_ccu__bf16_p2_2_16_sched(
             self,
             data: pld.DistributedTensor[[1, 16], pl.BF16],
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
@@ -368,7 +368,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             pl.func_attr(
                 {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
             )
-            self.__ccu_allgather_bf16_p2_2_16(data, dst)
+            self.__ccu_allgather_bf16_p2_2_16_sched(data, dst)
             return dst
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -379,7 +379,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
             order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
-            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16(
+            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16_sched(
                 src, dst, sig, order, attrs={"core_num": pl.const(1, pl.INDEX)}
             )
 
@@ -393,6 +393,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                 name="comm_d0",
                 devices=[0, 1],
                 engines=["ccu"],
+                attrs={"ccu_mode": "sched"},
                 slots=[
                     pl._dump.window_buffer("a__ssa_v0_window", base="a", size=32),
                     pl._dump.window_buffer("b__ssa_v0_window", base="b", size=64),
@@ -410,14 +411,14 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                         "pld.system.register_ccu",
                         [a],
                         pl._dump.CcuRegistration,
-                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16_sched", "chip_callee": "gather"},
                         attrs={"worker": pl.const(0, pl.INDEX)},
                     )
                     reg1 = pl._dump.call(
                         "pld.system.register_ccu",
                         [a],
                         pl._dump.CcuRegistration,
-                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16_sched", "chip_callee": "gather"},
                         attrs={"worker": pl.const(1, pl.INDEX)},
                     )
                     b = pl._dump.alloc_window_buffer(64, name="b")

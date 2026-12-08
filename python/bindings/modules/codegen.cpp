@@ -155,7 +155,6 @@ void BindCodegen(nb::module_& m) {
       .def(nb::init<>(), "Create a distributed code generator")
       .def("generate", &DistributedCodegen::Generate, nb::arg("program"),
            nb::arg("chip_results") = std::map<std::string, OrchestrationResult>{},
-           nb::arg("ccu_mode") = "sched",
            "Generate distributed Python code from IR Program.\n\n"
            "Args:\n"
            "    program: The IR Program (after OutlineHierarchyScopes)\n"

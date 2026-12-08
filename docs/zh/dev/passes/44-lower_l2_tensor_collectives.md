@@ -235,7 +235,7 @@ payload 窗口不同，复用同一个 InOut signal 也能建立此依赖。
 
 ## CCU allgather
 
-`engine=pld.CommEngine.CCU` 将 Ascend950 CHIP BF16 allgather 降低为 AIV wrapper 和
+`pld.CommEngine.CCU_SCHED` 和 `pld.CommEngine.CCU_MS` 将 Ascend950 CHIP BF16 allgather 降低为 AIV wrapper 和
 `FunctionType.CCU` native builtin 声明。支持输入窗口 `[1, N]`、目标 `[NR, N]`
 和 INT32 signal `[NR, 1]`，要求完整连续 ND 视图、静态正 shape、2–64 rank，
 以及 CHIP 中的直线调用序列。input 和 target 必须不同。编译器检查已知的视图步长。
@@ -252,8 +252,9 @@ InOut 调度效果，即使 native allgather 不打包它。方向和依赖先�
 `MaterializeDistTensorCtx` 为每个 DistributedTensor 追加 ctx，包括 wrapper 的
 三个窗口。编译器追加的 ctx 不进入 native 算法参数包，wrapper 总共有七个参数。
 
-CCU allgather 默认使用 `sched` 模式，直接写入对端 HBM。
-通过 `DistributedConfig(ccu_mode="ms")` 可选择 `ms` 模式，数据经 CCU MS 搬运至对端 HBM。
+`engine=pld.CommEngine.CCU_SCHED` 直接写入对端 HBM。
+`engine=pld.CommEngine.CCU_MS` 经 CCU MS 搬运至对端 HBM。算子选择的引擎决定生成的搬运代码和
+Simpler 的通信域模式。同一组 worker 上的独立窗口可以使用不同模式。
 
 ### 域内注册
 

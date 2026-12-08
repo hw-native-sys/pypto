@@ -256,9 +256,13 @@ class CcuLowerer : public IRMutator {
     const auto* backend = PassContext::CurrentBackend();
     CHECK_SPAN(backend->GetExtension<backend::CcuCollectiveSupport>() != nullptr, span)
         << "CCU allgather is unsupported by this backend; compiler lowering requires Ascend950";
-    const std::string entry = "dtype_cpp=bfloat16_t,nranks_cpp=" + std::to_string(nranks);
+    const auto engine = static_cast<CommEngine>(call->GetKwarg<int>("engine"));
+    const std::string mode = CcuModeName(engine);
+    const std::string entry =
+        "dtype_cpp=bfloat16_t,nranks_cpp=" + std::to_string(nranks) + ",ccu_mode=" + mode;
     auto token = Order("chip", span);
-    auto name = "__builtin_allgather_ccu__bf16_p" + std::to_string(nranks) + shape_key;
+    const auto suffix = std::to_string(nranks) + shape_key + "_" + mode;
+    auto name = "__builtin_allgather_ccu__bf16_p" + suffix;
     if (!kernels_->count(name)) {
       std::vector<VarPtr> params{
           std::make_shared<Var>("input",
@@ -268,7 +272,7 @@ class CcuLowerer : public IRMutator {
           std::make_shared<Var>(
               "signal", std::make_shared<DistributedTensorType>(signal->shape_, signal->dtype_), span),
           std::make_shared<Var>("order", OrderType(span), span)};
-      const auto definition_name = "__ccu_allgather_bf16_p" + std::to_string(nranks) + shape_key;
+      const auto definition_name = "__ccu_allgather_bf16_p" + suffix;
       if (!kernels_->count(definition_name)) {
         // Shapes select the wrapper; the native implementation accepts a runtime count.
         // Keep the declaration's DT signature for provenance and ctx forwarding.

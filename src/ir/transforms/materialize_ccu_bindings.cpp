@@ -115,6 +115,7 @@ struct Use {
   std::string definition;
   std::vector<size_t> params;
   int64_t ranks;
+  CommEngine engine;
 };
 struct CallableUses {
   std::vector<Use> requirements;
@@ -160,12 +161,12 @@ class Scan : public IRVisitor {
     auto ranks = As<ConstInt>(target->shape_[0]);
     CHECK_SPAN(ranks && ranks->value_ >= 2 && ranks->value_ <= 64, call->span_)
         << "CCU declaration requires a static rank count in 2..64";
+    const auto identity = GetCcuModuleIdentity(definition);
     auto [symbol, new_symbol] = uses_.representative.try_emplace(definition->name_);
     if (new_symbol) {
-      symbol->second =
-          modules_.try_emplace(GetCcuModuleIdentity(definition), definition->name_).first->second;
+      symbol->second = modules_.try_emplace(identity, definition->name_).first->second;
     }
-    Use use{symbol->second, {}, ranks->value_};
+    Use use{symbol->second, {}, ranks->value_, GetCcuDefinitionEngine(identity, call->span_)};
     // Includes signal even though it is not packed into native arguments.
     for (const auto& arg : call->args_) {
       if (!As<DistributedTensorType>(arg->GetType())) continue;
@@ -241,7 +242,7 @@ class HostBindings : public IRVisitor {
   Origins origins;
   std::map<const Expr*, std::map<int64_t, std::vector<VarPtr>>> bindings;
   std::map<const Var*, std::vector<StmtPtr>> after_alloc;
-  std::set<const CommDomainScopeStmt*> used_domains;
+  std::map<const CommDomainScopeStmt*, CommEngine> used_domains;
   std::set<std::string> names;
 
   void CheckWorkerCoverage() const {
@@ -490,7 +491,14 @@ class HostBindings : public IRVisitor {
       CHECK_SPAN(domain && domain->devices_.size() == static_cast<size_t>(use.ranks), call->span_)
           << "CCU collective Host domain size must match target rank count " << use.ranks;
       CheckMembers(device, domain, call->span_);
-      used_domains.insert(domain.get());
+      const auto [entry, inserted_domain] = used_domains.try_emplace(domain.get(), use.engine);
+      CHECK_SPAN(inserted_domain || entry->second == use.engine, call->span_)
+          << "Communication domain '" << domain->name_hint_ << "' cannot combine CCU_SCHED and CCU_MS";
+      if (verify_ || domain->HasAttr(kAttrCcuMode)) {
+        CHECK_SPAN(GetDomainCcuEngine(*domain) == use.engine, call->span_)
+            << "Communication domain '" << domain->name_hint_ << "' must use CCU mode "
+            << CcuModeName(use.engine);
+      }
       RegistrationKey key{domain.get(), call->op_->name_, use.definition, device.constant};
       if (!required.insert(key).second || verify_) continue;
       auto [it, inserted] = registrations_.try_emplace(key);
@@ -543,12 +551,15 @@ class Rewrite : public IRMutator {
     auto scope = As<CommDomainScopeStmt>(IRMutator::VisitStmt_(op));
     // Dispatch operands identify their owning domain after URMA/MTE grouping.
     // Only domains participating in a CCU request need the extra workspace.
-    if (!plan_.used_domains.count(op.get()) ||
-        std::find(scope->engines_.begin(), scope->engines_.end(), "ccu") != scope->engines_.end()) {
-      return scope;
-    }
+    const auto use = plan_.used_domains.find(op.get());
+    if (use == plan_.used_domains.end()) return scope;
     auto updated = MutableCopy(scope);
-    updated->engines_.emplace_back("ccu");
+    if (std::find(scope->engines_.begin(), scope->engines_.end(), "ccu") == scope->engines_.end()) {
+      updated->engines_.emplace_back("ccu");
+    }
+    if (!scope->HasAttr(kAttrCcuMode)) {
+      updated->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(use->second)));
+    }
     return updated;
   }
 
@@ -614,7 +625,7 @@ ProgramPtr ProcessCcuBindings(const ProgramPtr& program, bool verify_only) {
     plan.VisitStmt(func->body_);
     if (bound.found || verify_only) {
       plan.CheckWorkerCoverage();
-      for (const auto* domain : plan.used_domains) {
+      for (const auto& [domain, engine] : plan.used_domains) {
         CHECK_SPAN(
             std::find(domain->engines_.begin(), domain->engines_.end(), "ccu") != domain->engines_.end(),
             func->span_)

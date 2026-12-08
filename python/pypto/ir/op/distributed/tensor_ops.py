@@ -575,10 +575,11 @@ def allgather(
     **HOST builtin:** distinct input/target windows; lowered to
     ``builtin.tensor.allgather`` per chip (in-kernel TPUT push + barrier).
 
-    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 source path for 2..64 ranks.
+    Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
+    and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
 
     Args:
-        engine: ``CommEngine.Default`` or ``CommEngine.CCU``.
+        engine: ``CommEngine.Default``, ``CommEngine.CCU_SCHED`` or ``CommEngine.CCU_MS``.
         local_data: This rank's single chunk — Tensor [1, SIZE] (InCore) or
             [1, SIZE] DistributedTensor staging window (HOST).
         target: DistributedTensor [NR, SIZE] result window (window-as-result).

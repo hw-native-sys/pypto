@@ -274,7 +274,7 @@ calls are unsupported. See the [user contract](../../user/distributed/20-all_to_
 
 ## CCU allgather
 
-`engine=pld.CommEngine.CCU` lowers Ascend950 CHIP BF16 allgather to an AIV wrapper and a
+`pld.CommEngine.CCU_SCHED` and `pld.CommEngine.CCU_MS` lower Ascend950 CHIP BF16 allgather to an AIV wrapper and a
 `FunctionType.CCU` native builtin declaration. Supported operands are window
 input `[1, N]`, target `[NR, N]`, and INT32 signal `[NR, 1]`, with full contiguous
 ND views, static positive shapes, and 2–64 ranks. Calls must form a straight-line
@@ -296,9 +296,10 @@ pack it. Directions and dependencies are derived before domain materialization.
 all three wrapper windows. These compiler-added contexts are excluded from the
 native algorithm parameter pack; the wrapper has seven parameters in total.
 
-CCU allgather defaults to `sched`, which writes directly to peer HBM.
-Set `DistributedConfig(ccu_mode="ms")` to stage data in CCU MS before writing
-to peer HBM.
+`engine=pld.CommEngine.CCU_SCHED` writes directly to peer HBM.
+`engine=pld.CommEngine.CCU_MS` stages data in CCU MS before writing to peer HBM.
+The selected engine determines both the generated schedule and the Simpler communication domain's mode.
+Independent windows can use different modes on the same workers.
 
 ### Domain registration
 

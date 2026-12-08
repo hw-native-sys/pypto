@@ -659,7 +659,7 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 
 ### `pld.tensor.allgather`
 
-在 Ascend950（`a5`）上，`engine=pld.CommEngine.CCU` 通过 Simpler 的域绑定 ABI v2
+在 Ascend950（`a5`）上，`pld.CommEngine.CCU_SCHED` 和 `pld.CommEngine.CCU_MS` 通过 Simpler 的域绑定 ABI v2
 编译并执行 CHIP BF16 allgather。输入 `[1, N]`、目标 `[NR, N]` 和 INT32 signal
 `[NR, 1]` 必须是连续、完整的 ND 窗口，尺寸为静态正整数，支持 2–64 个 rank。
 每次直线调用的三个窗口必须同域，输入和目标必须独立。一个 CHIP 可在多次调用中使用不同域。

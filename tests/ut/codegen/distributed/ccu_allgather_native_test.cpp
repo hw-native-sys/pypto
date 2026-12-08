@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "ccu/allgather_schedule.hpp"
+#include TEST_CCU_SCHEDULE
 #include "platform_comm/ccu/ccu_native_abi.h"
 
 static_assert(pypto_ccu::kChunkBytes == (pypto_ccu::kDirectHbm ? 32U * 1024 : 4U * 1024));

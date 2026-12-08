@@ -74,8 +74,13 @@ inline bool IsAtomicAddDtype(DataType dtype) {
 enum class CommEngine : int {
   kDefault = 0,
   kURMA = 1,
-  kCCU = 2,
+  kCCU_SCHED = 2,  // Also the stored value of the original direct-HBM CCU engine.
+  kCCU_MS = 3,
 };
+
+inline bool IsCcuEngine(CommEngine engine) {
+  return engine == CommEngine::kCCU_SCHED || engine == CommEngine::kCCU_MS;
+}
 
 enum class UrmaCqePolicy { OneCqe, NoCqe, Final };
 enum class AsyncSubmitMode { Immediate, Defer, DeferAndSubmit };
@@ -136,8 +141,10 @@ inline std::string CommEngineToString(CommEngine engine) {
       return "Default";
     case CommEngine::kURMA:
       return "URMA";
-    case CommEngine::kCCU:
-      return "CCU";
+    case CommEngine::kCCU_SCHED:
+      return "CCU_SCHED";
+    case CommEngine::kCCU_MS:
+      return "CCU_MS";
     default:
       throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }

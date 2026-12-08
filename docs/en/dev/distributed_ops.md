@@ -777,7 +777,8 @@ ready barrier absorbs cross-rank launch skew.
 
 ### `pld.tensor.allgather`
 
-On Ascend950 (`a5`), `engine=pld.CommEngine.CCU` compiles and runs CHIP BF16 allgather using Simpler's domain-binding ABI v2.
+On Ascend950 (`a5`), `pld.CommEngine.CCU_SCHED` and `pld.CommEngine.CCU_MS` compile and run
+CHIP BF16 allgather using Simpler's domain-binding ABI v2.
 Each straight-line call requires full, packed ND windows with positive static shapes for 2–64 ranks. The input `[1, N]`, target `[NR, N]` and INT32 signal `[NR, 1]` must share a domain, and the input and target must be distinct.
 A CHIP can use several domains across calls. The default engine retains the HOST/InCore implementations. See [CCU lowering and execution](passes/44-lower_l2_tensor_collectives.md#ccu-allgather).
 

@@ -215,13 +215,33 @@ class AllocAndWindowCollector : public IRVisitor {
   std::unordered_map<const Var*, ExprPtr> var_defs;
 };
 
-// Index 0 is URMA; index 1 is MTE. MTE is an analysis-only requirement:
-// its runtime domain uses an empty workspace-engine list.
-using BufferEngines = std::unordered_map<const Var*, std::array<bool, 2>>;
+// MTE is an analysis-only requirement. CCU modes need separate communicators
+// even when two sets of windows cover exactly the same workers.
+enum EngineRequirement { kUrma, kMte, kCcuSched, kCcuMs, kEngineCount };
+using EngineUses = std::array<bool, kEngineCount>;
+using BufferEngines = std::unordered_map<const Var*, EngineUses>;
+using DomainEngines = std::pair<bool, CommEngine>;
 
-std::array<bool, 2> EnginesFor(const BufferEngines& engines, const Var* buffer) {
+EngineUses EnginesFor(const BufferEngines& engines, const Var* buffer) {
   const auto it = engines.find(buffer);
-  return it == engines.end() ? std::array<bool, 2>{} : it->second;
+  return it == engines.end() ? EngineUses{} : it->second;
+}
+
+void MergeEngineUses(EngineUses& combined, const EngineUses& uses) {
+  for (size_t i = 0; i < combined.size(); ++i) combined[i] |= uses[i];
+}
+
+DomainEngines EnginesForDomain(const EngineUses& uses, const EngineUses& combined) {
+  // Unclassified slots can share a single mode. In mixed coverage, allot them
+  // to the default group instead of arbitrarily choosing a CCU communicator.
+  const bool urma = uses[kUrma] || (!uses[kMte] && combined[kUrma] && !combined[kMte]);
+  if (uses[kCcuSched] || (!uses[kCcuMs] && combined[kCcuSched] && !combined[kCcuMs])) {
+    return {urma, CommEngine::kCCU_SCHED};
+  }
+  if (uses[kCcuMs] || (combined[kCcuMs] && !combined[kCcuSched])) {
+    return {urma, CommEngine::kCCU_MS};
+  }
+  return {urma, CommEngine::kDefault};
 }
 
 /// A host-orchestration function in PyPTO is declared as either
@@ -250,6 +270,13 @@ class BufferEngineCollector : public IRVisitor {
     return_lineage::ScopedTraceCache lineage_cache;
     for (const auto& [gv, func] : program_->functions_) {
       if (func->func_type_ == FunctionType::SIMT) continue;
+      if (IsCcuAllGatherBuiltin(func)) {
+        if (auto call = CcuWrapperCall(func, program_)) {
+          const auto mode = GetCcuDefinitionEngine(
+              GetCcuModuleIdentity(program_->GetFunction(call->op_->name_)), func->span_);
+          ccu_wrappers_.emplace(func->name_, mode == CommEngine::kCCU_MS ? kCcuMs : kCcuSched);
+        }
+      }
       auto& plan = plans_[func->name_];
       plan.returned_param_indices = return_lineage::ReturnedParamIndices(func, program_);
       const bool host_entry = IsHostOrch(func);
@@ -339,7 +366,7 @@ class BufferEngineCollector : public IRVisitor {
       for (size_t index : roles->context_args) {
         INTERNAL_CHECK_SPAN(index < args.size(), span) << "Collective is missing a remote operand";
         if (const auto* buffer = Resolve(args[index])) {
-          Record(buffer, roles->target_uses_urma && index == roles->context_args.front() ? 0 : 1);
+          Record(buffer, roles->target_uses_urma && index == roles->context_args.front() ? kUrma : kMte);
         }
       }
     }
@@ -349,10 +376,14 @@ class BufferEngineCollector : public IRVisitor {
       if (!callee || plan == plans_.end()) return;
       // Before context suffixes are appended, Submit supplies an ordinary
       // parameter prefix; omitted runtime-owned outputs have no actual buffer.
+      const auto wrapper = ccu_wrappers_.find(global->name_);
       for (size_t index : plan->second.dist_param_indices) {
         if (index >= args.size()) continue;
         if (const auto* actual = Resolve(args[index])) {
           callers_[callee->params_[index].get()].push_back(actual);
+          // The signal window shares the communicator even though the native
+          // definition only consumes the input and target windows.
+          if (wrapper != ccu_wrappers_.end()) Record(actual, wrapper->second);
         }
       }
       return;
@@ -371,7 +402,7 @@ class BufferEngineCollector : public IRVisitor {
     }
     INTERNAL_CHECK_SPAN(args.size() > target, span)
         << "Communication primitive is missing its window operand";
-    if (const auto* buffer = Resolve(args[target])) Record(buffer, urma ? 0 : 1);
+    if (const auto* buffer = Resolve(args[target])) Record(buffer, urma ? kUrma : kMte);
   }
 
   // A session may be constructed without issuing a GET. Provision each window
@@ -385,10 +416,10 @@ class BufferEngineCollector : public IRVisitor {
       auto ctx = session_contexts_.back();
       session_contexts_.pop_back();
       if (auto query = As<Call>(ctx); IsOp(query, "pld.system.get_comm_ctx")) {
-        if (const auto* window = Resolve(query->args_[0])) Record(window, 0);
+        if (const auto* window = Resolve(query->args_[0])) Record(window, kUrma);
       } else if (auto var = AsVarLike(ctx); var && visited.insert(var.get()).second) {
         if (auto window = ctx_to_window_.find(var.get()); window != ctx_to_window_.end()) {
-          Record(window->second, 0);
+          Record(window->second, kUrma);
         } else if (auto it = definitions.values.find(var.get()); it != definitions.values.end()) {
           session_contexts_.insert(session_contexts_.end(), it->second.begin(), it->second.end());
         }
@@ -397,26 +428,29 @@ class BufferEngineCollector : public IRVisitor {
   }
 
   std::vector<ExprPtr> session_contexts_;
-  void Record(const Var* buffer, size_t engine) {
+  void Record(const Var* buffer, EngineRequirement engine) {
     if (engines_[buffer][engine]) return;
     engines_[buffer][engine] = true;
     pending_.emplace_back(buffer, engine);
   }
-  static void Check(const Var* buffer, const std::array<bool, 2>& engines) {
-    CHECK_SPAN(!engines[0] || !engines[1], buffer->span_)
+  static void Check(const Var* buffer, const EngineUses& engines) {
+    CHECK_SPAN(!engines[kUrma] || !engines[kMte], buffer->span_)
         << "Communication buffer '" << buffer->name_hint_
         << "' cannot combine URMA async transfers with MTE primitives "
            "(remote_load/store, put/get, notify or collective operands), regardless of peer rank.";
+    CHECK_SPAN(!engines[kCcuSched] || !engines[kCcuMs], buffer->span_)
+        << "Communication buffer '" << buffer->name_hint_ << "' cannot combine CCU_SCHED and CCU_MS";
   }
 
   ProgramPtr program_;
   std::unordered_map<std::string, dist_tensor_alias::FunctionCtxPlan> plans_;
+  std::unordered_map<std::string, EngineRequirement> ccu_wrappers_;
   const dist_tensor_alias::DistParamAliasCollector* aliases_ = nullptr;
   std::unordered_map<const Var*, const Var*> ctx_to_window_;
   std::unordered_map<const Var*, VarPtr> roots_;
   std::unordered_map<const Var*, std::vector<const Var*>> callers_;
   BufferEngines engines_;
-  std::vector<std::pair<const Var*, size_t>> pending_;
+  std::vector<std::pair<const Var*, EngineRequirement>> pending_;
 };
 
 /// Detects whether a Call resolves to a chip-level Orchestration function (i.e.
@@ -905,56 +939,42 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
       std::set<std::string> names;
       StmtPtr VisitStmt_(const CommDomainScopeStmtPtr& op) override {
         auto updated = As<CommDomainScopeStmt>(IRMutator::VisitStmt_(op));
-        std::array<bool, 2> combined{};
+        EngineUses combined{};
         for (const auto& slot : updated->slots_) {
-          const auto uses = EnginesFor(engines_, slot->base_.get());
-          combined[0] |= uses[0];
-          combined[1] |= uses[1];
+          MergeEngineUses(combined, EnginesFor(engines_, slot->base_.get()));
         }
         // Explicit materialized IR may declare a workspace for an opaque
         // kernel. With no recognized uses, retain that declaration unchanged.
-        if (!combined[0] && !combined[1]) return updated;
-        std::array<std::vector<WindowBufferPtr>, 2> groups;
+        if (combined == EngineUses{}) return updated;
+        std::map<DomainEngines, size_t> indices;
+        std::vector<std::pair<bool, std::vector<WindowBufferPtr>>> groups;
         for (const auto& slot : updated->slots_) {
-          const auto uses = EnginesFor(engines_, slot->base_.get());
-          const bool urma = uses[0] || (!uses[1] && combined[0] && !combined[1]);
-          groups[urma ? 1 : 0].push_back(slot);
+          const auto key = EnginesForDomain(EnginesFor(engines_, slot->base_.get()), combined);
+          const auto [it, inserted] = indices.try_emplace(key, groups.size());
+          if (inserted) groups.emplace_back(key.first, std::vector<WindowBufferPtr>{});
+          groups[it->second].second.push_back(slot);
         }
         auto engines = updated->engines_;
-        const bool split = !groups[0].empty() && !groups[1].empty();
-        if (!split) {
-          const auto urma = std::find(engines.begin(), engines.end(), "urma");
-          if ((urma != engines.end()) == !groups[1].empty()) return updated;
-          if (groups[1].empty()) {
-            engines.erase(urma);
-          } else {
-            engines.emplace_back("urma");
-          }
-          auto result = MutableCopy(updated);
-          result->engines_ = std::move(engines);
-          return result;
-        }
+        const bool had_urma = std::find(engines.begin(), engines.end(), "urma") != engines.end();
+        if (groups.size() == 1 && groups.front().first == had_urma) return updated;
         engines.erase(std::remove(engines.begin(), engines.end(), "urma"), engines.end());
         // Keep the original name on the outer scope. New names are allocated
         // from one monotonic sequence, avoiding collisions with existing IR.
-        std::string name;
-        do {
-          name = "comm_engine_" + std::to_string(next_name_++);
-        } while (!names.insert(name).second);
-        const auto first = EnginesFor(engines_, updated->slots_.front()->base_.get());
-        const size_t outer_group = first[0] ? 1 : 0;
-        const size_t inner_group = 1 - outer_group;
-        auto inner = MutableCopy(updated);
-        inner->name_hint_ = std::move(name);
-        inner->slots_ = std::move(groups[inner_group]);
-        inner->engines_ = engines;
-        if (inner_group == 1) inner->engines_.emplace_back("urma");
-        auto outer = MutableCopy(updated);
-        outer->slots_ = std::move(groups[outer_group]);
-        outer->engines_ = std::move(engines);
-        if (outer_group == 1) outer->engines_.emplace_back("urma");
-        outer->body_ = inner;
-        return outer;
+        StmtPtr body = updated->body_;
+        for (size_t i = groups.size(); i-- > 0;) {
+          auto scope = MutableCopy(updated);
+          if (i != 0) {
+            do {
+              scope->name_hint_ = "comm_engine_" + std::to_string(next_name_++);
+            } while (!names.insert(scope->name_hint_).second);
+          }
+          scope->slots_ = std::move(groups[i].second);
+          scope->engines_ = engines;
+          if (groups[i].first) scope->engines_.emplace_back("urma");
+          scope->body_ = std::move(body);
+          body = std::move(scope);
+        }
+        return body;
       }
 
      private:
@@ -1112,33 +1132,27 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
   };
   std::vector<PendingDomain> pending;
   using Coverage = std::pair<DeviceDescriptor, std::string>;
-  std::map<Coverage, std::array<bool, 2>> coverage_engines;
+  std::map<Coverage, EngineUses> coverage_engines;
   std::unordered_map<const Var*, Coverage> coverage;
   for (const auto& rec : collector.allocs) {
     DeviceDescriptor merged;
     for (const auto& d : rec->seen) merged.Merge(d);
     auto key = std::make_pair(merged, rec->wb->memory_source_);
     coverage.emplace(rec->ptr_var.get(), key);
-    const auto uses = EnginesFor(engines, rec->ptr_var.get());
-    auto& combined = coverage_engines[key];
-    combined[0] |= uses[0];
-    combined[1] |= uses[1];
+    MergeEngineUses(coverage_engines[key], EnginesFor(engines, rec->ptr_var.get()));
   }
-  std::map<std::tuple<DeviceDescriptor, std::string, bool>, size_t> desc_to_index;
+  std::map<std::pair<Coverage, DomainEngines>, size_t> desc_to_index;
   for (const auto& rec : collector.allocs) {
-    const auto& [merged, memory_source] = coverage.at(rec->ptr_var.get());
+    const auto& key_coverage = coverage.at(rec->ptr_var.get());
     const auto uses = EnginesFor(engines, rec->ptr_var.get());
-    const auto combined = coverage_engines.at(coverage.at(rec->ptr_var.get()));
-    // Unclassified local-only slots may share a compatible domain. Prefer the
-    // default MTE/no-workspace group when both explicit categories are present.
-    const bool uses_urma = uses[0] || (!uses[1] && combined[0] && !combined[1]);
-    const auto key = std::make_tuple(merged, memory_source, uses_urma);
+    const auto domain_engines = EnginesForDomain(uses, coverage_engines.at(key_coverage));
+    const auto key = std::make_pair(key_coverage, domain_engines);
     auto it = desc_to_index.find(key);
     size_t index;
     if (it == desc_to_index.end()) {
       index = pending.size();
       desc_to_index.emplace(key, index);
-      pending.push_back({merged, {}, {}, rec->span, uses_urma});
+      pending.push_back({key_coverage.first, {}, {}, rec->span, domain_engines.first});
     } else {
       index = it->second;
     }

@@ -524,10 +524,10 @@ static void UpgradeAllGatherEngine(const OpPtr& op, std::vector<std::pair<std::s
         kwargs.erase(it);
       } else {
         CHECK_SPAN(*old == "ccu", span) << "Unknown legacy allgather engine: " << *old;
-        it->second = static_cast<int>(CommEngine::kCCU);
+        it->second = static_cast<int>(CommEngine::kCCU_SCHED);
       }
     } else if (const auto* tag = std::any_cast<int>(&it->second); tag && *tag == 1) {
-      it->second = static_cast<int>(CommEngine::kCCU);
+      it->second = static_cast<int>(CommEngine::kCCU_SCHED);
     }
     return;
   }

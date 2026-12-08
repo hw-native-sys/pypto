@@ -353,11 +353,11 @@ must then manage. Domain release remains owned by Simpler.
 
 ### CCU engine requirements
 
-After URMA/MTE grouping, the pass traces each dispatched CHIP allgather's
-input, target and signal to a single domain. It adds `ccu` to that domain's
-workspace engines during binding materialization. Uncalled CHIP functions and
-unrelated domains do not request a CCU workspace. Repeated requests retain a
-single engine entry. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
+The pass propagates the CCU mode to each allgather's input, target and signal
+windows. It puts independent windows that use different modes in separate domains,
+including on the same workers. All requests in a domain must agree on the mode.
+Binding materialization adds the `ccu` workspace and its mode to each used domain.
+See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
 
 ### Explicit CCU bindings
 

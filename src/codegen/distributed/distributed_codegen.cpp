@@ -122,11 +122,8 @@ void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr
 // ========================================================================
 
 std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
-                                         const std::map<std::string, OrchestrationResult>& chip_results,
-                                         const std::string& ccu_mode) {
+                                         const std::map<std::string, OrchestrationResult>& chip_results) {
   CHECK(program != nullptr) << "Cannot generate code for null program";
-  CHECK(ccu_mode == "sched" || ccu_mode == "ms") << "Invalid CCU mode: " << ccu_mode;
-  ccu_mode_ = ccu_mode;
   VerifyDistributedCodegenPreconditions(program);
   // Share recursive HOST return maps across all CHIP entries in this immutable
   // program. RAII clears the cache on normal return and exception unwinding.
@@ -864,7 +861,10 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     engines << "(";
     for (const auto& engine : op->engines_) engines << std::quoted(engine) << ",";
     engines << ")";
-    if (has_ccu) engines << "), ccu=CcuConfig(mode=" << std::quoted(ccu_mode_) << "))";
+    if (has_ccu) {
+      engines << "), ccu=CcuConfig(mode=" << std::quoted(ir::CcuModeName(ir::GetDomainCcuEngine(*op)))
+              << "))";
+    }
     engines << ",";
     emitter_.EmitLine(engines.str());
   }

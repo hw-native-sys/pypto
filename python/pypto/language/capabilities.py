@@ -149,7 +149,11 @@ def _register_contracts() -> None:
         _register(f"pl.{name}", requires="ir.reg_scope")
     _register("pl.hardware_loop", requires="ir.hardware_loop")
 
-    _register("pld.tensor.allgather", "pld.tensor.allgather", params={"CCU": "ascend.ccu_collective"})
+    _register(
+        "pld.tensor.allgather",
+        "pld.tensor.allgather",
+        params={"CCU_SCHED": "ascend.ccu_collective", "CCU_MS": "ascend.ccu_collective"},
+    )
     for name in ("tensor.put", "tile.put", "tensor.remote_store", "tile.remote_store"):
         _register(f"pld.{name}", f"pld.{name}", params=atomic)
     for name in (
