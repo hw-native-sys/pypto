@@ -42,6 +42,11 @@ print(pypto.cache_stats())
 `.program`；从缓存恢复的对象 `.program is None`，包括其他进程赢得构建竞争的情况。
 需要 `compile()` 返回 IR 时关闭持久缓存；此时单独选择兼容的私有对象。
 
+对于 L3 分布式程序，持久缓存键排除 `DistributedConfig` 中仅用于运行时的字段
+`device_ids`、`num_sub_workers` 和 `aicpu_thread_num`。恢复时绑定调用方的配置，
+省略时使用默认值。配置不同的请求在进程内缓存中保留独立的对象。磁盘缓存键仍包含
+由 `PassContext` 选择的编译期 Simpler 运行时 ABI。
+
 可写缓存中的构建跨协作进程去重。私有回退只合并同一进程内重叠请求；无效或不可写缓存、
 只读未命中不提供跨进程私有构建去重。编译错误向调用方传播，允许重试。不支持的 extern
 打包或构建期间变化的应用源码保留为私有结果。

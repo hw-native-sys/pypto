@@ -53,6 +53,13 @@ retains `.program`; a restored object has `.program is None`, including when
 another process wins the build race. Disable persistence when `compile()` must
 return IR. Disabling persistence selects compatible private objects separately.
 
+For L3 distributed programs, the persistent cache key excludes the runtime-only
+`DistributedConfig` fields `device_ids`, `num_sub_workers`, and `aicpu_thread_num`.
+Restoration binds the caller's configuration, using defaults when it is omitted.
+Requests with different configurations keep separate live objects in the process
+cache. The disk key still includes the compile-time Simpler runtime ABI selected
+by `PassContext`.
+
 The store deduplicates concurrent writable builds across cooperating processes.
 Private fallback results are shared only among overlapping calls in one process;
 invalid/unwritable storage and read-only misses do not provide cross-process

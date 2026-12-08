@@ -1340,6 +1340,7 @@ class JITFunction:
                         lookup_only=_lookup_only,
                         sdk_roots=sdk_roots,
                         source_before=persistent_digest,
+                        distributed_config=compile_kwargs.get("distributed_config"),
                     ),
                 )
             elif key in self._cache:
