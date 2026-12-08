@@ -47,6 +47,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 #include "src/ir/transforms/tensor_to_tile/internal.h"
 #include "src/ir/transforms/tensor_to_tile/type_propagation.h"
 
@@ -558,7 +559,8 @@ void MergeConsumerReq(ConsumerSpaceReq* existing, const ConsumerSpaceReq& incomi
  */
 class ConsumerSpaceCollector : public IRVisitor {
  public:
-  explicit ConsumerSpaceCollector(const OpConversionRegistry& registry) : registry_(registry) {}
+  ConsumerSpaceCollector(const OpConversionRegistry& registry, bool allow_resident_mat)
+      : registry_(registry), allow_resident_mat_(allow_resident_mat) {}
 
   [[nodiscard]] std::optional<ConsumerSpaceReq> GetConsumerReq(const Var* var) const {
     auto it = consumer_reqs_.find(var);
@@ -629,6 +631,13 @@ class ConsumerSpaceCollector : public IRVisitor {
     IRVisitor::VisitExpr_(call);
   }
 
+  void VisitStmt_(const SplitAivScopeStmtPtr& op) override {
+    const auto previous = in_resident_region_;
+    in_resident_region_ = allow_resident_mat_ && op->split_ == SplitMode::None;
+    IRVisitor::VisitStmt_(op);
+    in_resident_region_ = previous;
+  }
+
   /// A loop carry's demand is equally a demand on the value that seeds it: the
   /// two share one buffer for the whole loop, so an accumulator allocated
   /// before the loop must be built the way the body's `tile.matmul_acc` reads
@@ -681,8 +690,13 @@ class ConsumerSpaceCollector : public IRVisitor {
         // identity is the stricter `inherit && IsInplaceSafe()` and is answered
         // by `ResultAliasedArgIndex` elsewhere in this pass.
         auto& op_reg = OpRegistry::GetInstance();
-        if (op_reg.IsRegistered(call->op_->name_) &&
-            op_reg.GetEntry(call->op_->name_).OutputMemoryInheritsInput()) {
+        // The cube consumes the updated target. Propagate that demand to
+        // the original slice, while the patch keeps the vector consumer's layout.
+        const bool resident_update = in_resident_region_ && output_type &&
+                                     output_type->dtype_ == DataType::FP32 &&
+                                     output_type->shape_.size() == 2 && IsOp(call, "tensor.assemble");
+        if (resident_update || (op_reg.IsRegistered(call->op_->name_) &&
+                                op_reg.GetEntry(call->op_->name_).OutputMemoryInheritsInput())) {
           for (const auto& arg : call->args_) {
             if (auto arg_var = As<Var>(arg); arg_var && is_shaped(arg_var->GetType())) {
               propagation_edges_.emplace_back(op->var_.get(), arg_var.get());
@@ -732,6 +746,8 @@ class ConsumerSpaceCollector : public IRVisitor {
 
  private:
   const OpConversionRegistry& registry_;
+  bool allow_resident_mat_;
+  bool in_resident_region_ = false;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
   std::unordered_set<const Var*> row_coefficients_;
   std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
@@ -2064,7 +2080,7 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   // needs Mat-space loads).  Driven by InputSpaceReq metadata in OpConversionRegistry.
   // Then propagate demands backward through pass-through ops (tensor.fillpad etc.) so a
   // chain like `slice → fillpad → matmul` routes the slice's load directly into Mat.
-  ConsumerSpaceCollector consumer_collector(conv_registry);
+  ConsumerSpaceCollector consumer_collector(conv_registry, resident_mat::CanPlace(func));
   consumer_collector.VisitStmt(canonical_body);
 
   // Resolve the scope-declared GM cache policies onto this function's params.

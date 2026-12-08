@@ -66,6 +66,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
 namespace pypto {
 namespace ir {
@@ -108,7 +109,8 @@ class SplitRegionFinder : public IRVisitor {
 // handles on AIC, loses Vec operands of insert/extract, and stages moves via a
 // generic NZ-to-NZ copy that uses incorrect FP4 byte strides. Native NZ inserts
 // also need both handles on AIV; classifying them from the Mat target would
-// place MTE3 work on AIC. Explicit AIV kernels retain both handles.
+// place MTE3 work on AIC. A recognized resident Mat update binds its peer
+// handle during expansion. Explicit AIV kernels already have both handles.
 class NativeVecToMatTransferValidator : public IRVisitor {
  protected:
   void VisitExpr_(const CallPtr& call) override {
@@ -125,7 +127,8 @@ class NativeVecToMatTransferValidator : public IRVisitor {
         const bool nz_insert =
             spec &&
             spec->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
-        CHECK_SPAN(!source->dtype_.IsPackedFp4() && !nz_insert, call->span_)
+        CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!nz_insert || call->HasAttr(resident_mat::kReservation)),
+                   call->span_)
             << (nz_insert ? "A5 " + DataTypeToString(source->dtype_) + " NZ" : "Packed FP4")
             << " Vec-to-Mat transfer in a generic InCore function is unsupported "
                "by mixed-core expansion; use an explicit FunctionType.AIV function to keep both tile "
@@ -3278,6 +3281,7 @@ Pass ExpandMixedKernel() {
 
       NativeVecToMatTransferValidator native_transfer_validator;
       native_transfer_validator.VisitStmt(func->body_);
+      func = resident_mat::Lower(func);
 
       SplitRegionConsumer consumer;
       SplitRegionFinder finder;

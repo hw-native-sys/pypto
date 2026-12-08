@@ -890,6 +890,20 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
     return MakeSetFFTSCodegenPTO(op, codegen);
   });
 
+  reg("tile.bind_reserved_mat", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+    auto& codegen = AsPto(codegen_base);
+    CHECK_SPAN(codegen.EmitTileAddr(), op->span_)
+        << "A resident L1 update requires the PyPTO or DSA_RP memory planner to bind its shared address";
+    const auto addr = codegen.NewTemp();
+    codegen.Emit(addr + " = arith.extui " + codegen.GetExprAsCode(op->args_[0]) + " : i32 to i64");
+    const auto type = codegen.GetCurrentResultTileBufTypeString();
+    auto [rows, cols] = codegen.GetCurrentResultTpopValidShapeOperands(/*include_full_extent=*/true);
+    auto line = codegen.GetCurrentResultTarget() + " = pto.alloc_tile addr = " + addr;
+    if (!rows.empty()) line += " valid_row = " + rows + " valid_col = " + cols;
+    codegen.Emit(line + " : " + type);
+    return std::string{};
+  });
+
   reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)

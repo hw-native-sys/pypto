@@ -26,11 +26,36 @@ For **non-mixed InCore functions** (pure Cube or pure Vector), the pass converts
 
 After this pass, no `FunctionType::InCore` functions remain in the program.
 
-A5 BF16/FP32 NZ Vec-to-Mat `tile.assemble` requires an explicit `FunctionType.AIV`
-function. This pass rejects it in a generic InCore function before core
-classification: dispatching from its Mat target would place the MTE3 insertion
-on AIC and can discard a vector-produced source. Explicit AIV functions bypass
-expansion and retain both handles for the native transfer.
+On Ascend950, an FP32 matrix loaded before a `pl.split_aiv(2, mode=pl.SplitMode.NONE)`
+region can stay in L1 across a partial `pl.assemble` when the cube consumes the
+result. The cube reserves the Mat storage and loads the initial data. Each AIV
+imports the same reservation, packs its source into NZ if needed, and issues
+`TINSERT` at the requested offset. Intra-block events order the writes from
+AIV0 and AIV1 before the cube reads the updated Mat. The original contents
+outside the window survive. The author supplies the data dependencies and offsets.
+
+For example, each AIV can update a distinct 16-row window of a local matrix.
+The matmul consumes all 48 rows, including the first 16 from `base`.
+
+```python
+with pl.at(level=pl.Level.CORE_GROUP):
+    mat = pl.slice(base, [48, 64], [0, 0])
+    for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+        row = lane * 16
+        patch = pl.slice(post, [16, 64], [row, 0])
+        mat = pl.assemble(mat, pl.cast(patch, pl.FP32), [16 + row, 0])
+    out[:, :] = pl.matmul(mat, weight, out_dtype=pl.FP32)
+```
+
+The destination is a fully valid, rank-2 FP32 slice of an ND tensor, with both
+dimensions aligned to NZ boxes. For a nonempty insert the row offset can depend
+on the lane, while the column offset and valid width must be compile-time
+multiples of eight FP32 elements. Each update takes ownership of its target and
+appears directly in the split body so both lanes reach the handoff. The group
+needs two available intra-block event IDs. Groups with a cross-core FIFO or a
+runtime-selected event require separate synchronization planning. PyPTO and
+DSA-RP support the shared address binding. Explicit AIV kernels also support
+native BF16 and FP32 NZ inserts, including RowPlusOne sources.
 
 ### Dynamic parameter and return types
 

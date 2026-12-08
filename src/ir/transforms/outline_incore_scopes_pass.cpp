@@ -32,6 +32,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
 namespace pypto {
 namespace ir {
@@ -238,8 +239,9 @@ Pass OutlineIncoreScopes() {
     // Every dispatch predicate that survives this pass must have landed on a
     // Submit in a body that dispatches. Swept over the final function list so
     // the bodies the loop above skipped are covered too.
-    for (const auto& fn : all_outlined_functions) {
+    for (auto& fn : all_outlined_functions) {
       if (fn && fn->body_) AssertDispatchPredicatesHaveACarrier(fn);
+      fn = resident_mat::Place(fn);
     }
 
     // Create new program with all functions

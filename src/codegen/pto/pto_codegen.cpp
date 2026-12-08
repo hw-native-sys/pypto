@@ -3473,7 +3473,16 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         // GetCurrentResultTileBufTypeString() can emit the `-> type` annotation.
         result_tile_type = tile_type;
         const auto writeback = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-        if (writeback && As<TileType>(call->args_[*writeback]->GetType())) {
+        // An AIV has no Mat allocation of its own. A memref-less Mat insert
+        // writes through the borrowed destination descriptor.
+        if (IsAIVFunction() && tile_type->memory_space_ == ir::MemorySpace::Mat &&
+            ir::IsOp(call, "tile.assemble")) {
+          const auto target = GetExprAsCode(call->args_[0]);
+          const auto target_type = GetSSATileBufType(target);
+          result_buf = target_type == GetTileBufTypeStringFromTileType(tile_type)
+                           ? target
+                           : EnsureTileView(target, target_type, tile_type, "writeback_view");
+        } else if (writeback && As<TileType>(call->args_[*writeback]->GetType())) {
           // The result still borrows the input slot. Define a typed alias of
           // that handle before the DPS emitter writes it; a fresh SSA name
           // alone would leave its destination undefined. A view preserves

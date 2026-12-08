@@ -38,7 +38,8 @@ struct AscendCrossCoreSpec {
   bool requires_split_load_tpop_workaround = false;
   /// Native NZ Vec-to-Mat inserts require both handles on an explicit AIV.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
-  bool rejects_mixed_fp32_nz_vec_to_mat_assemble = false;
+  /// FP32 NZ TINSERT accepts an AIV writer and a group-local L1 destination.
+  bool supports_fp32_nz_vec_to_mat_insert = false;
   [[nodiscard]] bool RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const;
 };
 

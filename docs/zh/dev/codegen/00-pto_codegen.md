@@ -300,7 +300,9 @@ NZ 布局（`col_major`、`row_major`、fractal 512）。Mat 目标使用标准�
 单次传输最多覆盖 4095 个列块。只要 `set_validshape` 更新后的源窗口可能非空，
 列宽就须满足相同限制，包括通过别名和循环回边生效的更新。
 如果有一个维度已知为零，更新可使用任意合法列宽，包括运行时取值。
-共享 L1 的生命周期以及与 Cube 消费者之间的同步由混合内核管理。
+当 CORE_GROUP 中的 AIV 局部更新 FP32 矩阵时，编译器可以为 Mat 预留一块共享 L1，
+并在 AIC 消费前同步两个 AIV 的写入。适用的数据流见
+[ExpandMixedKernel](../passes/26-expand_mixed_kernel.md)。
 
 **Acc 写回上的 FIXPIPE epilogue。** **发生类型转换的** `Acc → Mat` assemble，
 以及**任何** `Acc → GM` store，都是 cube 的 fix-pipe 在排空 L0C——它可以在写出的
