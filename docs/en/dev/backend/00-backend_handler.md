@@ -48,7 +48,9 @@ Both targets register the following contracts in `backend/ascend/`.
   Mat scratch precision, and the calibrated `AscendL0CostModel`. The tile
   chooser and physical allocator use the same L0C alignment rule.
   `SupportsMatToBiasMove` checks source and bias dtypes. The Acc-to-NZ GM
-  store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on 910 and zero on 950.
+  store limit `acc_to_nz_gm_store_max_cols` is 4095 columns on both 910 and 950.
+  `AscendFixpipeSpec` describes the writeback conversion modes, including
+  scaled FP32-to-FP32 TSTORE on 950 (not TMOV, TINSERT or TEXTRACT).
 - `AscendCrossCoreSpec` describes transport and local rings, transfer layout,
   Fixpipe epilogues, and synchronization workarounds. The pure transfer-view
   and consumer-ring planners take this spec explicitly.

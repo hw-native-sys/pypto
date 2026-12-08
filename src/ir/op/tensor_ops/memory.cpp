@@ -303,7 +303,10 @@ TypePtr DeduceTensorSliceType(const std::vector<ExprPtr>& args,
   std::optional<TensorView> result_tv;
   if (!result_strides.empty() || result_layout != TensorLayout::ND ||
       !AreExprVectorsEqual(valid_shape, new_shape) || result_pad != PadValue::null) {
-    result_tv = TensorView(std::move(result_strides), result_layout, valid_shape, result_pad);
+    result_tv = TensorView(std::move(result_strides), result_layout, valid_shape, result_pad,
+                           result_layout == TensorLayout::NZ && tensor_type->tensor_view_
+                               ? tensor_type->tensor_view_->c0
+                               : std::nullopt);
   }
   if (auto dt = As<DistributedTensorType>(args[0]->GetType())) {
     return std::make_shared<DistributedTensorType>(new_shape, tensor_type->dtype_, std::nullopt,

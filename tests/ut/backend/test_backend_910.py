@@ -63,6 +63,7 @@ class TestBackend910MemoryPath:
             # UB connections
             (ir.MemorySpace.Vec, ir.MemorySpace.DDR, [ir.MemorySpace.Vec, ir.MemorySpace.DDR]),
             # L1 connections
+            (ir.MemorySpace.Mat, ir.MemorySpace.DDR, [ir.MemorySpace.Mat, ir.MemorySpace.DDR]),
             (ir.MemorySpace.Mat, ir.MemorySpace.Left, [ir.MemorySpace.Mat, ir.MemorySpace.Left]),
             (ir.MemorySpace.Mat, ir.MemorySpace.Right, [ir.MemorySpace.Mat, ir.MemorySpace.Right]),
             (ir.MemorySpace.Mat, ir.MemorySpace.Bias, [ir.MemorySpace.Mat, ir.MemorySpace.Bias]),

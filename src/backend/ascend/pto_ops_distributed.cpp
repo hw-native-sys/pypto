@@ -1451,7 +1451,7 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
           }
           const auto dst = ir::AsTensorTypeLike(call->args_[1]->GetType());
           if (!dst) return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
-          if (dst->dtype_ == DataType::BF16 && !SupportsAscendBf16AtomicAdd(target)) {
+          if (dst->dtype_ == DataType::BF16 && !SupportsAscendRemoteBf16AtomicAdd(target)) {
             return {OpSupportStatus::Unsupported,
                     "pld.tile.remote_store with atomic=AtomicType.Add into a bf16 window is not supported on "
                     "the 'a5' backend; "

@@ -391,6 +391,10 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
         auto pad = TryStringToPadValue(pad_str);
         CHECK(pad.has_value()) << "Unknown PadValue: " << pad_str;
         tensor_view.pad = *pad;
+      } else if (key == "c0") {
+        int64_t c0;
+        p->val.convert(c0);
+        tensor_view.c0 = c0;
       }
       // Older serialized IR may omit "valid_shape" or "pad"; defaults stay
       // fully valid and PadValue::null, respectively.

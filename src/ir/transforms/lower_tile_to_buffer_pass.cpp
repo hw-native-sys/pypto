@@ -1186,7 +1186,7 @@ class TileToBufferMutator : public IRMutator {
   }
 
   StmtPtr LowerCall(const CallPtr& call, const VarPtr& result) {
-    CHECK_SPAN(!GetFixpipeScaleOperand(call), call->span_)
+    CHECK_SPAN(!GetFixpipeScaleOperand(call) && !GetFixpipeScalarOperand(call), call->span_)
         << "LowerTileToBuffer: packed FIXPIPE scales require a Buffer transfer recipe";
     INTERNAL_CHECK_SPAN(call->op_, call->span_) << "Internal error: device call has no operator";
     // Pipeline membership only constrains storage planning, whose result is

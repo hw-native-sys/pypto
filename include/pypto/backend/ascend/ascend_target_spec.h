@@ -64,6 +64,9 @@ struct AscendMemorySpec {
   uint32_t l2_cache_line_bytes = 0;
   /// Tile innermost dimension threshold for the GM performance hint.
   uint32_t recommended_innermost_dim_bytes = 0;
+  /// A5 also transfers boxed 64-bit integers and byte floats from Vec to NZ GM.
+  bool supports_extended_nz_dma_types = false;
+  [[nodiscard]] bool SupportsNzDmaDataType(DataType dtype) const;
 };
 
 struct AscendTargetSpec {

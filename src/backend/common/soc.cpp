@@ -150,7 +150,7 @@ const SoC& Create910SoC() {
     mem_graph[ir::MemorySpace::DDR] = {ir::MemorySpace::Vec, ir::MemorySpace::Mat};
     mem_graph[ir::MemorySpace::Vec] = {ir::MemorySpace::DDR};
     mem_graph[ir::MemorySpace::Mat] = {ir::MemorySpace::Left, ir::MemorySpace::Right, ir::MemorySpace::Bias,
-                                       ir::MemorySpace::Scaling};
+                                       ir::MemorySpace::Scaling, ir::MemorySpace::DDR};
     mem_graph[ir::MemorySpace::Acc] = {ir::MemorySpace::Mat, ir::MemorySpace::DDR};
 
     return SoC(die, 1, std::move(mem_graph));

@@ -3866,6 +3866,60 @@ class ConvStore:
         with pytest.raises((ValueError, InvalidOperationError), match=error):
             self._generate_mlir_all_incore(pl.parse_program(source), backend_type=arch)
 
+    @pytest.mark.parametrize("per_column", [False, True])
+    def test_conv_store_preserves_window_and_runtime_scale(self, per_column):
+        scale = (
+            "pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)"
+            if per_column
+            else "control"
+        )
+        program = pl.parse_program(f"""
+@pl.program
+class ConvStore:
+    @pl.function(type=pl.FunctionType.AIC)
+    def writeback(self, words: pl.Tensor[[1, 32], pl.UINT64], control: pl.Scalar[pl.UINT64],
+                  out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]):
+        acc = pl.tile.create([32, 32], pl.INT32, target_memory=pl.Mem.Acc)
+        return pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant={scale})
+""")
+        mlir = self._generate_mlir_all_incore(program, backend_type=BackendType.Ascend950)
+        store = next(line for line in mlir.splitlines() if "pto.tstore ins(" in line)
+        assert "!pto.partition_tensor_view<1x32x2x16xf16" in store
+        if per_column:
+            assert re.search(r" fp %.*loc=scaling", store)
+        else:
+            assert re.search(r", %\w+ : i64\) outs", store)
+
+    def test_a5_per_column_extract_to_hif8(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[32, 64], pl.FP16],
+                y: pl.Tensor[[64, 32], pl.FP16],
+                scale: pl.Tensor[[1, 32], pl.UINT64],
+                weights: pl.Tensor[[32, 32], pl.HF8],
+                output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+            ):
+                a = pl.tile.load(x, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(y, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                words = pl.tile.load(scale, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                fp = pl.tile.move(words, pl.Mem.Scaling)
+                window = pl.tile.extract(
+                    acc, 16, 0, [16, 32], target_memory=pl.Mem.Mat, dtype=pl.HF8, pre_quant=fp
+                )
+                w = pl.tile.load(weights, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                result = pl.tile.matmul(pl.tile.move(window, pl.Mem.Left), pl.tile.move(w, pl.Mem.Right))
+                return pl.tile.store(result, [0, 0], output)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        extract = next(line for line in mlir.splitlines() if "pto.textract ins(" in line and " fp " in line)
+        assert "loc=acc, dtype=f32" in extract
+        assert "loc=scaling, dtype=ui64" in extract
+        assert "loc=mat, dtype=!pto.hif8" in extract
+
     @pytest.fixture
     def vector_fixpipe_program(self):
         @pl.program
@@ -3919,6 +3973,27 @@ class ConvStore:
         assert re.search(r"pto\.tinsert ins\(.* fp %.*loc=scaling", mlir)
         assert re.search(r"pto\.textract ins\(.* fp %.*loc=scaling", mlir)
 
+    @pytest.mark.parametrize("columns", [256, 272, 512])
+    def test_a2a3_fbuf_capacity(self, columns):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self, words: pl.Tensor[[1, columns], pl.INT64], out: pl.Out[pl.Tensor[[16, 32], pl.FP16]]
+            ):
+                packed = pl.tile.load(words, [0, 0], [1, columns], target_memory=pl.Mem.Mat)
+                acc = pl.tile.create([16, 32], pl.INT32, target_memory=pl.Mem.Acc)
+                return pl.tile.store(acc, [0, 0], out, pre_quant=pl.tile.move(packed, pl.Mem.Scaling))
+
+        if columns > 256:
+            with pytest.raises(
+                (pypto.Error, ValueError), match=r"Scaling buffer usage .* exceeds platform limit \(2048"
+            ):
+                self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend910)
+        else:
+            assert "pto.tstore" in self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend910)
+        assert "pto.tstore" in self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+
     def test_a5_vector_fixpipe_assembles(self, tmp_path, vector_fixpipe_program):
         mlir = self._generate_mlir_all_incore(vector_fixpipe_program, backend_type=BackendType.Ascend950)
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling.*reluPreMode", mlir), mlir
@@ -3937,7 +4012,8 @@ class ConvStore:
         assert "TMOV_FP" in cpp
         assert "TileType::Scaling" in cpp
 
-    def test_a5_vector_fixpipe_distributed_store(self):
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_vector_fixpipe_distributed_store(self, backend_type):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
@@ -3955,7 +4031,7 @@ class ConvStore:
                 c = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
                 return pl.tile.store(c, [0, 0], out, pre_quant=fp)
 
-        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=backend_type)
         assert re.search(r"pto\.tstore ins\(.* fp %.*loc=scaling", mlir), mlir
 
     @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
@@ -4247,6 +4323,57 @@ class Program:
 
         with pytest.raises(ValueError, match="requires a full-width Acc"):
             codegen.PTOCodegen().generate(Prog)
+
+    @pytest.mark.parametrize("control_dtype", [pl.FP32, pl.INT64, pl.UINT64])
+    def test_runtime_scalar_store_controls(self, control_dtype):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                k: pl.Tensor[[32, 64], pl.INT8],
+                q: pl.Tensor[[64, 32], pl.INT8],
+                control: pl.Scalar[control_dtype],
+                out: pl.Out[pl.Tensor[[32, 32], pl.INT8]],
+            ) -> pl.Tensor[[32, 32], pl.INT8]:
+                a = pl.tile.load(k, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(q, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+                return pl.tile.store(acc, [0, 0], out, pre_quant=control)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=BackendType.Ascend950)
+        assert re.search(r"pto\.tstore ins\(.*?, %[^ ]+ : i64\) outs", mlir), mlir
+        if control_dtype == pl.FP32:
+            assert "arith.bitcast" in mlir and "arith.extui" in mlir and "arith.ori" in mlir
+            assert str(1 << 46) in mlir
+        else:
+            assert "arith.bitcast" not in mlir and "arith.ori" not in mlir
+
+    @pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_chained_store_aliases_distinguish_numeric_and_packed_scale(self, arch):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[32, 32], pl.INT8],
+                b: pl.Tensor[[32, 32], pl.INT8],
+                out: pl.InOut[pl.Tensor[[32, 64], pl.FP16]],
+            ) -> pl.Tensor[[32, 64], pl.FP16]:
+                lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(lhs, rhs)
+                first = pl.store(acc, [0, 0], out, pre_quant=pl.const(0x3F800000, pl.INT64))
+                return pl.tile.store(acc, [0, 32], first, pre_quant=0x3F800000)
+
+        mlir = self._generate_mlir_all_incore(Prog, backend_type=arch)
+        words = dict(re.findall(r"(%[\w]+) = arith.constant (\d+) : i64", mlir))
+        stores = re.findall(r"pto.tstore ins\(.*?, (%[\w]+) : i64\) outs\((%[\w]+)", mlir)
+        # An explicitly typed word is 1.0f's bits, while a Python integer
+        # denotes a numerical multiplier that is itself converted to FP32.
+        assert [int(words[scale]) for scale, _ in stores] == [0x3F800000, 0x4E7E0000]
+        partitions = dict(re.findall(r"(%[\w]+) = pto.partition_view (%[\w]+)", mlir))
+        assert partitions[stores[0][1]] == partitions[stores[1][1]]
 
     def test_acc_to_gm_store_emits_pre_quant_operand_and_relu_attr(self):
         """The same epilogue on the direct-to-GM path, where the packed scale is a
@@ -5855,13 +5982,11 @@ class TestTileMoveAddressValidation:
         )
 
         inp = ir.Var("inp", ir.TensorType([size, size], DataType.BF16), span)
-        out = ir.Var("out", ir.TensorType([size, size], DataType.BF16), span)
 
         src_ty = ir.TileType([size, size], DataType.BF16, src_memref, None, ir.MemorySpace.Vec)
         dst_ty = ir.TileType([size, size], DataType.BF16, dst_memref, dst_view, dst_space)
         src = ir.Var("src_nd", src_ty, span)
         dst = ir.Var("dst_layout", dst_ty, span)
-        result = ir.Var("result", ir.TensorType([size, size], DataType.BF16), span)
 
         zero = ir.ConstInt(0, DataType.INDEX, span)
         dim = ir.ConstInt(size, DataType.INDEX, span)
@@ -5876,26 +6001,14 @@ class TestTileMoveAddressValidation:
             dst_ty,
             span,
         )
-        store = ir.Call(ir.Op("tile.store"), [dst, offsets, out], result.type, span)
-
         body = ir.SeqStmts(
-            [
-                ir.SeqStmts(
-                    [
-                        ir.AssignStmt(src, load, span),
-                        ir.AssignStmt(dst, move, span),
-                        ir.AssignStmt(result, store, span),
-                    ],
-                    span,
-                ),
-                ir.ReturnStmt([result], span),
-            ],
+            [ir.AssignStmt(src, load, span), ir.AssignStmt(dst, move, span), ir.ReturnStmt([], span)],
             span,
         )
         func = ir.Function(
             name,
-            [(inp, ir.ParamDirection.In), (out, ir.ParamDirection.Out)],
-            [ir.TensorType([size, size], DataType.BF16)],
+            [(inp, ir.ParamDirection.In)],
+            [],
             body,
             span,
             ir.FunctionType.InCore,
@@ -5903,9 +6016,9 @@ class TestTileMoveAddressValidation:
         return ir.Program([func], f"{name}_program", span)
 
     @staticmethod
-    def _generate_mlir(program: ir.Program) -> str:
+    def _generate_mlir(program: ir.Program, target=BackendType.Ascend910) -> str:
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
+        backend.set_backend_type(target)
         return codegen.PTOCodegen().generate(program)
 
     @pytest.mark.parametrize(
@@ -5959,7 +6072,7 @@ class TestTileMoveAddressValidation:
             name="move_vec_to_mat_at_zero",
             dst_space=ir.MemorySpace.Mat,
         )
-        mlir = self._generate_mlir(program)
+        mlir = self._generate_mlir(program, BackendType.Ascend950)
         tmovs = [line for line in mlir.splitlines() if "pto.tmov" in line]
         assert len(tmovs) == 1
         assert "loc=vec" in tmovs[0]
@@ -5997,10 +6110,10 @@ class TestTileMoveAddressValidation:
 class TestTileStoreAttrsCodegen:
     """Tests for optional tile.store phase and atomic PTO attributes."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -6056,7 +6169,7 @@ class TestTileStoreAttrsCodegen:
     # plain loaded Vec tile stored to a GM tensor of the same dtype -> a `loc=vec`
     # atomic store on the AIV UB->GM (MTE3) pipe. These vector-path dtypes are not
     # constrained by the Acc->GM whitelist (that only bounds the cube path).
-    def _assert_vec_atomic_store(self, dtype, mlir_dt, cols=16):
+    def _assert_vec_atomic_store(self, dtype, mlir_dt, cols=16, backend_type=BackendType.Ascend910):
         # `cols` widens the tile so the row byte size (cols * sizeof(dtype)) meets
         # ptoas' 32-byte row alignment — int8 needs 32 cols (16 would be 16 bytes).
         @pl.program
@@ -6066,7 +6179,7 @@ class TestTileStoreAttrsCodegen:
                 t = pl.load(x, [0, 0], [16, cols])
                 pl.store(t, [0, 0], out, atomic=pl.AtomicType.Add)
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
         assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
         assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
@@ -6084,9 +6197,9 @@ class TestTileStoreAttrsCodegen:
         """fp16 vector (AIV) atomic-add store (set_atomic_f16)."""
         self._assert_vec_atomic_store(pl.FP16, "f16")
 
-    def test_atomic_add_store_bf16_emits_atomic_type(self):
-        """bf16 vector (AIV) atomic-add store (set_atomic_bf16; A2/A3 only)."""
-        self._assert_vec_atomic_store(pl.BF16, "bf16")
+    @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_atomic_add_store_bf16_emits_atomic_type(self, backend_type):
+        self._assert_vec_atomic_store(pl.BF16, "bf16", backend_type=backend_type)
 
     def test_atomic_add_store_int32_emits_atomic_type(self):
         """int32 vector (AIV) atomic-add store (set_atomic_s32)."""
@@ -6108,6 +6221,53 @@ class TestTileStoreAttrsCodegen:
         assert all("stPhase" not in line and "atomicType" not in line for line in tstore_lines), (
             f"plain store must not emit optional attributes, got:\n{tstore_lines}"
         )
+
+    def test_quantized_stores_emit_partial_then_final_phase(self):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs_gm: pl.Tensor[[16, 32], pl.INT8],
+                rhs_gm: pl.Tensor[[32, 32], pl.INT8],
+                out: pl.Tensor[[32, 32], pl.FP16],
+            ):
+                lhs = pl.load(lhs_gm, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                rhs = pl.load(rhs_gm, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                result = pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.Final)
+                pl.store(result, [0, 0], out, pre_quant=0.5, st_phase=pl.STPhase.Partial)
+                pl.store(result, [16, 0], out, pre_quant=1.0, st_phase=pl.STPhase.Final)
+
+        stores = [line for line in self._generate_mlir(Program).splitlines() if "pto.tstore " in line]
+        assert len(stores) == 2
+        assert "stPhase = #pto<st_phase partial>" in stores[0]
+        assert "stPhase = #pto<st_phase final>" in stores[1]
+
+    @pytest.mark.parametrize("target", [BackendType.Ascend910, BackendType.Ascend950])
+    def test_per_column_stores_preserve_partial_and_final(self, target):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                lhs: pl.Tensor[[16, 32], pl.INT8],
+                rhs: pl.Tensor[[32, 32], pl.INT8],
+                words: pl.Tensor[[1, 32], pl.UINT64],
+                out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+            ):
+                left = pl.load(lhs, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+                right = pl.load(rhs, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+                packed = pl.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+                scale = pl.tile.move(packed, pl.Mem.Scaling)
+                acc = pl.tile.matmul(left, right, acc_phase=pl.AccPhase.Final)
+                pl.store(acc, [0, 0], out, pre_quant=scale, st_phase=pl.STPhase.Partial)
+                pl.store(acc, [16, 0], out, pre_quant=scale, st_phase=pl.STPhase.Final)
+
+        mlir = self._generate_mlir(Program, backend_type=target)
+        stores = [line for line in mlir.splitlines() if "pto.tstore " in line]
+        assert len(stores) == 2
+        for store, phase in zip(stores, ("partial", "final"), strict=True):
+            assert " fp %" in store and f"stPhase = #pto<st_phase {phase}>" in store
 
     def test_final_store_phase_emits_st_phase(self):
         """The supported final store phase maps to the exact PTO attribute."""
@@ -6177,49 +6337,14 @@ class Program:
             f"expected one combined store attribute dictionary, got:\n{tstore_lines}"
         )
 
-    def test_atomic_add_bf16_rejected_on_ascend950(self):
-        """bf16 atomic-add is A2/A3-only; on Ascend950 (A5) the program is rejected.
-
-        The IR-level dtype gate is backend-agnostic (a program may target A2/A3),
-        so bf16 atomic passes op validation. The backend-aware guard is the
-        ``AtomicAddDtypeValid`` property verifier, which ``PassPipeline`` runs at
-        pipeline input — the error carries the user's own span instead of
-        deferring to a downstream pto-isa ``static_assert``. Per-verifier
-        coverage of all four atomic sites lives in
-        ``tests/ut/ir/verifier/test_atomic_add_dtype.py``.
-        """
-        # Capture the prior backend so the A5 override does not leak; it may be
-        # unset (get_backend_type raises when no backend is configured yet).
-        try:
-            prev_backend = backend.get_backend_type()
-        except Exception:
-            prev_backend = None
-        backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend950)
-        try:
-
-            @pl.program
-            class Prog:
-                @pl.function(type=pl.FunctionType.InCore)
-                def kernel(self, x: pl.Tensor[[16, 16], pl.BF16], out: pl.Tensor[[16, 16], pl.BF16]):
-                    t = pl.load(x, [0, 0], [16, 16])
-                    pl.store(t, [0, 0], out, atomic=pl.AtomicType.Add)
-
-            with pytest.raises(pypto.Error, match="AtomicAddDtypeValid"):
-                PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Prog)
-        finally:
-            backend.reset_for_testing()
-            if prev_backend is not None:
-                backend.set_backend_type(prev_backend)
-
 
 class TestTensorAssembleAtomicCodegen:
     """Tests for tensor.assemble atomic-add — lowers to tile.store with atomicType."""
 
-    def _generate_mlir(self, program_cls) -> str:
+    def _generate_mlir(self, program_cls, backend_type=BackendType.Ascend910) -> str:
         """Run PassManager and PTOCodegen on the given program, return MLIR string."""
         backend.reset_for_testing()
-        backend.set_backend_type(BackendType.Ascend910)
+        backend.set_backend_type(backend_type)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         optimized = pm.run_passes(program_cls)
@@ -6230,63 +6355,31 @@ class TestTensorAssembleAtomicCodegen:
         single = ir.Program([target], target.name, optimized.span)
         return codegen_instance.generate(single)
 
-    def test_atomic_add_assemble_emits_atomic_type(self):
-        """pl.assemble(..., atomic=AtomicType.Add) into a GM output lowers to an atomic-add store."""
-
+    @pytest.mark.parametrize(
+        "dtype,atomic,backend_type",
+        [
+            (pl.FP32, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.FP32, pl.AtomicType.None_, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend910),
+            (pl.BF16, pl.AtomicType.Add, BackendType.Ascend950),
+        ],
+    )
+    def test_assemble_store_atomic_type(self, dtype, atomic, backend_type):
         @pl.program
         class Prog:
             @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
+            def kernel(self, x: pl.Tensor[[16, 16], dtype], out: pl.Tensor[[16, 16], dtype]):
                 y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
+                out = pl.assemble(out, y, [0, 0], atomic=atomic)
                 return out
 
-        mlir = self._generate_mlir(Prog)
+        mlir = self._generate_mlir(Prog, backend_type)
         tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered pto.tstore, got:\n{tstore_lines}"
-        )
-
-    def test_plain_assemble_omits_atomic_type(self):
-        """A plain pl.assemble lowers to a plain store — no atomicType attribute."""
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.FP32], out: pl.Tensor[[16, 16], pl.FP32]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0])
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("atomicType" not in line for line in tstore_lines), (
-            f"plain assemble must not emit atomicType, got:\n{tstore_lines}"
-        )
-
-    def test_atomic_add_bf16_target_emits_atomic_type(self):
-        """atomic=Add into a bf16 GM target is a hardware atomic-add dtype on A2/A3.
-
-        The bf16 assemble lowers to a bf16 atomic-add tile.store (set_atomic_bf16
-        on pto-isa), so the emitted pto.tstore must carry the atomic_add attribute.
-        """
-
-        @pl.program
-        class Prog:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(self, x: pl.Tensor[[16, 16], pl.BF16], out: pl.Tensor[[16, 16], pl.BF16]):
-                y = pl.add(x, x)
-                out = pl.assemble(out, y, [0, 0], atomic=pl.AtomicType.Add)
-                return out
-
-        mlir = self._generate_mlir(Prog)
-        tstore_lines = [line.strip() for line in mlir.splitlines() if "pto.tstore" in line]
-        assert tstore_lines, f"no pto.tstore line emitted:\n{mlir}"
-        assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines), (
-            f"expected atomic_add attribute on the lowered bf16 pto.tstore, got:\n{tstore_lines}"
-        )
+        assert tstore_lines
+        if atomic == pl.AtomicType.Add:
+            assert all("{atomicType = #pto<atomic_type atomic_add>}" in line for line in tstore_lines)
+        else:
+            assert all("atomicType" not in line for line in tstore_lines)
 
     def test_atomic_add_tile_target_rejected(self):
         """atomic=Add into an on-chip tile is rejected — no global-memory destination."""

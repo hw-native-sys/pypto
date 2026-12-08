@@ -40,6 +40,11 @@
 
 namespace pypto {
 
+namespace ir::scalar_offset_facts {
+class ScalarOffsetFactStore;
+struct ScalarOffsetFacts;
+}  // namespace ir::scalar_offset_facts
+
 namespace codegen {
 
 struct TensorParameterView;
@@ -120,6 +125,11 @@ class PTOCodegen : public CodegenBase {
   explicit PTOCodegen(const backend::Backend* backend);
 
   ~PTOCodegen() override = default;
+
+  /// Build the current program's SSA alignment/range facts only if an emitter needs them.
+  [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
+  // The complete lowered program supplies caller/launch facts for units emitted separately.
+  void SetScalarOffsetProgram(const ir::ProgramPtr& program);
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }
@@ -578,8 +588,8 @@ class PTOCodegen : public CodegenBase {
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
-  /// The native scaled move reads the live Acc descriptor. Its result's valid
-  /// shape must agree with every descriptor update that can reach the move.
+  /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
+  /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
@@ -955,6 +965,8 @@ class PTOCodegen : public CodegenBase {
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
   // Retained for the generation call: owns original Vars used as alias keys.
   ir::ProgramPtr vf_program_;
+  ir::ProgramPtr scalar_offset_program_;
+  std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
   // Bound regions own cloned Vars referenced by emission state. Both these
   // regions and tuple alias mappings are cleared on the next GenerateImpl;
   // per-function identities remain distinct within a multi-entry generation.
@@ -1027,7 +1039,7 @@ class PTOCodegen : public CodegenBase {
   void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
   [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
                                                                     size_t position) const;
-  void ValidateFixpipeMoveShapes() const;
+  void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
@@ -1295,7 +1307,7 @@ class PTOCodegen : public CodegenBase {
       std::vector<ir::ExprPtr> shape;
       std::vector<size_t> predecessors;
     };
-    struct ScaledMoveShape {
+    struct WritebackShape {
       std::string descriptor;
       std::vector<ir::ExprPtr> expected;
       ir::Span span;
@@ -1308,7 +1320,7 @@ class PTOCodegen : public CodegenBase {
     };
     std::vector<ShapeNode> shape_nodes{ShapeNode{}};
     size_t shape_position = 0;
-    std::vector<ScaledMoveShape> scaled_move_shapes;
+    std::vector<WritebackShape> writeback_shapes;
     std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
@@ -1467,7 +1479,7 @@ class PTOCodegen : public CodegenBase {
       unaligned_valid_column_updates.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
-      scaled_move_shapes.clear();
+      writeback_shapes.clear();
       scaled_insert_shapes.clear();
       tpop_tile_names.clear();
       c2v_views.clear();

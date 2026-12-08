@@ -89,6 +89,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/flatten_tile_nd_to_2d/rewrite_internal.h"
 
 namespace pypto {
@@ -842,8 +843,11 @@ ChainVerdict JudgeChain(ChainCollector& graph, const std::vector<const Var*>& me
         auto store = use.call;
         auto offsets = store->args_.size() >= 2 ? As<MakeTuple>(store->args_[1]) : nullptr;
         auto out_type = store->args_.size() >= 3 ? AsTensorTypeLike(store->args_[2]->GetType()) : nullptr;
-        if (store->args_.size() != 3 || !offsets || !out_type ||
-            offsets->elements_.size() != head.nd_shape.size() ||
+        // Scalar FIXPIPE controls are invariant across the split pages. Explicit
+        // partition windows and per-column scale tiles need separate splitting rules.
+        const bool implicit_window =
+            store->args_.size() == 3 || (store->args_.size() == 4 && GetFixpipeScalarOperand(store));
+        if (!implicit_window || !offsets || !out_type || offsets->elements_.size() != head.nd_shape.size() ||
             out_type->shape_.size() != head.nd_shape.size()) {
           verdict.reason =
               "the accumulator is stored through a tile.store whose window this pass cannot split "

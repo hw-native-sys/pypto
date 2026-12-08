@@ -244,7 +244,7 @@ def _run_ptoas(
             "ptoas binary not found. Set PTOAS_ROOT to the extracted release directory, "
             f"or add ptoas to your PATH.\nDownload from: {_PTOAS_RELEASES_URL}"
         )
-    _check_ptoas_version(ptoas_bin)
+    version = _check_ptoas_version(ptoas_bin)
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
@@ -266,7 +266,7 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
-        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}")
+        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 
 _KERNEL_HEADER = """\
@@ -2917,13 +2917,16 @@ def _generate_multi_chip(
 def _generate_pto_bundle(
     program: _ir_core.Program,
     *,
+    generator: _codegen_core.PTOCodegen | None = None,
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner,
     emit_source_loc: bool,
     is_group: bool = False,
 ) -> tuple[str, tuple[_codegen_core.VFHelper, ...], dict[str, list[str]]]:
     """Retain combined diagnostic output; execution consumes structured artifacts."""
-    generator = _codegen_core.PTOCodegen()
+    if generator is None:
+        generator = _codegen_core.PTOCodegen()
+        generator.set_scalar_offset_program(program)
     emit_tile_addr = memory_planner != _passes.MemoryPlanner.PTOAS
     if skip_ptoas:
         return (
@@ -3062,6 +3065,8 @@ def _generate_single_chip(
     # so ptoas runs at --pto-level=level2 (which rejects any addr operand).
     # Source locations let ptoas name the user's .py line instead of a line in
     # the generated artifact (which, under @pl.jit, the user never sees).
+    generator = _codegen_core.PTOCodegen()
+    generator.set_scalar_offset_program(transformed_program)
     units: list[_CodegenUnit] = []
 
     # Grouped functions: one MLIR module per group
@@ -3087,6 +3092,7 @@ def _generate_single_chip(
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 grouped_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
@@ -3139,6 +3145,7 @@ def _generate_single_chip(
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 single_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,

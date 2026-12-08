@@ -280,7 +280,8 @@ std::optional<TensorView> MakeWindowTensorView(const std::shared_ptr<const Tenso
       // A blocked NZ shape *is* row-major, so it takes the ordinary path; that
       // only matters if this helper is ever reached after pass 14.
       if (new_view->layout == TensorLayout::NZ &&
-          !tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_)) {
+          !tensor_view_semantics::IsBlockedNzShape(tensor_type->shape_, tensor_type->dtype_,
+                                                   tensor_type->tensor_view_->c0)) {
         return std::nullopt;
       }
       new_view->stride =

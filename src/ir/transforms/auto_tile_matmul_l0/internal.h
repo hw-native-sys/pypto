@@ -60,6 +60,7 @@ struct DirectGmStoreInfo {
   CallPtr call;
   bool blocked_nz = false;
   int64_t full_m = 0;
+  int64_t c0 = 0;  ///< Destination C0 alignment in logical elements.
 
   [[nodiscard]] bool is_nz() const { return full_m != 0; }
 };

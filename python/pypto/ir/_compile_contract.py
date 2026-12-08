@@ -117,8 +117,8 @@ def validate_lowered_signature(logical: Sequence[ParamInfo], lowered: Sequence[P
                 len(before.shape) == 3 and before.shape[0] == -1 and all(d > 0 for d in before.shape[1:])
             ):
                 raise ValueError(f"Unsupported dynamic NZ shape {before.shape}")
-            expected = tuple(block_nz_shape(before.shape, dtype))
-        if expected != after.shape or before.layout != after.layout:
+            expected = tuple(block_nz_shape(before.shape, dtype, before.c0))
+        if expected != after.shape or before.layout != after.layout or before.c0 != after.c0:
             raise ValueError(
                 f"Lowering changed external storage for {before.name!r}: {before.shape} -> {after.shape}"
             )

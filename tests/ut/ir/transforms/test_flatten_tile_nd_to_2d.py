@@ -3311,6 +3311,50 @@ class TestFlattenTileNdTo2DBatchMatmul:
         tup = cast(ir.MakeTuple, expr)
         return [cast(ir.ConstInt, elem).value for elem in tup.elements]
 
+    @pytest.mark.parametrize("scale_dtype", [pl.FP32, pl.INT64, pl.UINT64])
+    def test_fused_batch_store_keeps_fixpipe_operand_on_every_page(self, scale_dtype):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                lhs: pl.Tensor[[2, 16, 32], pl.FP16],
+                rhs: pl.Tensor[[2, 32, 32], pl.FP16],
+                scale: pl.Scalar[scale_dtype],
+                out: pl.InOut[pl.Tensor[[3, 16, 32], pl.FP16]],
+            ) -> pl.Tensor[[3, 16, 32], pl.FP16]:
+                a = pl.tile.load(lhs, [0, 0, 0], [2, 16, 32], target_memory=pl.Mem.Mat)
+                b = pl.tile.load(rhs, [0, 0, 0], [2, 32, 32], target_memory=pl.Mem.Mat)
+                acc = pl.tile.batch_matmul(a, b)
+                out = pl.tile.store(acc, [1, 0, 0], out, pre_quant=scale)
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                lhs: pl.Tensor[[2, 16, 32], pl.FP16],
+                rhs: pl.Tensor[[2, 32, 32], pl.FP16],
+                scale: pl.Scalar[scale_dtype],
+                out: pl.InOut[pl.Tensor[[3, 16, 32], pl.FP16]],
+            ) -> pl.Tensor[[3, 16, 32], pl.FP16]:
+                lhs_view = pl.tensor.view(lhs, [32, 32])
+                a = pl.tile.load(lhs_view, [0, 0], [32, 32], [32, 32], target_memory=pl.Mem.Mat)
+                rhs_view = pl.tensor.view(rhs, [64, 32])
+                b = pl.tile.load(rhs_view, [0, 0], [64, 32], [64, 32], target_memory=pl.Mem.Mat)
+                a0 = pl.tile.slice(a, [16, 32], [0, 0])
+                b0 = pl.tile.slice(b, [32, 32], [0, 0])
+                acc0 = pl.tile.matmul(a0, b0)
+                out0 = pl.tile.store(acc0, [1, 0, 0], out, [1, 16, 32], pre_quant=scale)
+                a1 = pl.tile.slice(a, [16, 32], [16, 0])
+                b1 = pl.tile.slice(b, [32, 32], [32, 0])
+                acc1 = pl.tile.matmul(a1, b1)
+                out1 = pl.tile.store(acc1, [2, 0, 0], out0, [1, 16, 32], pre_quant=scale)
+                return out1
+
+        ir.assert_structural_equal(passes.flatten_tile_nd_to_2d()(Before), Expected)
+
     def test_batch_matmul_default_load_keeps_whole_fit_path(self):
         """Batch-matmul-only default loads use whole-load slicing in the fit path, staged in Mat.
 

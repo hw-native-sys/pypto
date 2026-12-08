@@ -537,7 +537,23 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
     if (!param || !args[i]) continue;
     auto want = TensorLayoutOf(param->GetType());
     auto got = TensorLayoutOf(args[i]->GetType());
-    if (!want || !got || *want == *got) continue;
+    if (!want || !got) continue;
+    if (*want == *got) {
+      if (*want == TensorLayout::NZ) {
+        const auto expected_type = AsTensorTypeLike(param->GetType());
+        const auto actual_type = AsTensorTypeLike(args[i]->GetType());
+        const auto expected_c0 =
+            expected_type->tensor_view_ ? expected_type->tensor_view_->c0.value_or(8) : 8;
+        const auto actual_c0 = actual_type->tensor_view_ ? actual_type->tensor_view_->c0.value_or(8) : 8;
+        if (expected_c0 != actual_c0) {
+          RecordError(
+              typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH,
+              "NZ C0 width mismatch at argument " + std::to_string(i) + " of call to '" + callee->name_ + "'",
+              span);
+        }
+      }
+      continue;
+    }
     // DN is the one layout a parameter cannot declare: ``pl.Tensor[..., pl.DN]``
     // is rejected by the parser, and a DN value is *derived* at the use site
     // (``pl.transpose(x, -2, -1)``, or a slice of such a view) rather than
@@ -817,6 +833,12 @@ void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, 
                              : tensor2->shape_;
     check_shape(valid1, valid2, "Valid shape");
 
+    if (tensor1->tensor_view_ && tensor2->tensor_view_ && tensor1->tensor_view_->layout == TensorLayout::NZ &&
+        tensor2->tensor_view_->layout == TensorLayout::NZ &&
+        tensor1->tensor_view_->c0.value_or(8) != tensor2->tensor_view_->c0.value_or(8)) {
+      RecordError(typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH, "Tensor NZ C0 width mismatch in " + context,
+                  span);
+    }
     const auto pad1 = tensor1->tensor_view_ ? tensor1->tensor_view_->pad : PadValue::null;
     const auto pad2 = tensor2->tensor_view_ ? tensor2->tensor_view_->pad : PadValue::null;
     if (pad1 != pad2) {

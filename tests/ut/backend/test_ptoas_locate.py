@@ -385,7 +385,7 @@ def test_required_ptoas_prevents_silent_compilation_skip(tmp_path, compiler, req
 )
 def test_run_ptoas_reports_process_failure(monkeypatch, returncode, stdout, stderr, expected):
     monkeypatch.setattr(pto_backend, "_find_ptoas_binary", lambda: "ptoas")
-    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: None)
+    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: "ptoas 0.79")
     monkeypatch.setattr(
         pto_backend.subprocess,
         "run",
@@ -393,7 +393,7 @@ def test_run_ptoas_reports_process_failure(monkeypatch, returncode, stdout, stde
     )
     with pytest.raises(RuntimeError) as exc:
         pto_backend._run_ptoas("kernel.pto", "kernel.cpp")
-    assert str(exc.value) == f"ptoas compilation failed: {expected}"
+    assert str(exc.value) == f"ptoas compilation failed: {expected}\nAssembler: ptoas 0.79"
 
 
 def test_version_probe_omits_runtime_injection_but_assembly_keeps_it(tmp_path, monkeypatch):

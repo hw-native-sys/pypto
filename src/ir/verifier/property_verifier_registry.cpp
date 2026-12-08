@@ -79,7 +79,7 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   Register(IRProperty::AccToGmStoreValid, CreateAccToGmStoreValidPropertyVerifier);
   Register(IRProperty::FixpipeEpilogueValid, CreateFixpipeEpilogueValidPropertyVerifier);
   Register(IRProperty::AccCompactValid, CreateAccCompactValidPropertyVerifier);
-  // AtomicAddDtypeValid: an atomic-add into a bf16 GM destination is A2/A3-only
+  // AtomicAddDtypeValid: native BF16 atomic support depends on the backend and store mode
   // (Backend::CheckOpSupport). Decidable on the user's own IR, so
   // it sits in GetStructuralProperties() and fires at pipeline input rather than
   // after a particular pass.

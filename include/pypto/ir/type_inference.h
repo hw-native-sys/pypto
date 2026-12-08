@@ -387,6 +387,7 @@ bool SupportsA5FixpipeScale(DataType src, DataType dst, bool to_gm);
 
 /// True for scalar INT64/UINT64 control words or packed per-column words in FBUF.
 [[nodiscard]] bool HasPackedFixpipeControl(const CallPtr& call);
+[[nodiscard]] bool HasFixpipeScale(const CallPtr& call);
 
 /// Validate a per-column FIXPIPE writeback, including the packed scale geometry.
 void ValidateFixpipeVectorWriteback(const TileTypePtr& acc, const TileTypePtr& scale, DataType dtype,

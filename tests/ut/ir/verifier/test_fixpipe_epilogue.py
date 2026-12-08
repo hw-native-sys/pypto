@@ -166,8 +166,6 @@ def _verify_extract(prog, target):
         (BackendType.Ascend910, "FP32", "FP16", "factor", "does not support fp32 -> fp16"),
         (BackendType.Ascend910, "FP32", "UINT8", "channels", "does not support fp32 -> uint8"),
         (BackendType.Ascend910, "INT32", "INT16", "factor", "does not support int32 -> int16"),
-        (BackendType.Ascend950, "FP32", "HF8", "channels", "does not support fp32 -> hf8"),
-        (BackendType.Ascend950, "FP32", "HF8", "word", "does not support fp32 -> hf8"),
         (BackendType.Ascend950, "FP32", "FP32", "factor", "does not support fp32 -> fp32"),
     ],
 )
@@ -177,15 +175,17 @@ def test_extract_rejects_unsupported_scale(target, src, dst, control, message):
 
 
 @pytest.mark.parametrize(
-    ("target", "src", "control"),
+    ("target", "src", "dst", "control"),
     [
-        (BackendType.Ascend910, "INT32", "factor"),
-        (BackendType.Ascend950, "FP32", "0.0"),
-        (BackendType.Ascend950, "INT32", "channels"),
+        (BackendType.Ascend910, "INT32", "FP16", "factor"),
+        (BackendType.Ascend950, "FP32", "FP16", "0.0"),
+        (BackendType.Ascend950, "INT32", "FP16", "channels"),
+        (BackendType.Ascend950, "FP32", "HF8", "channels"),
+        (BackendType.Ascend950, "FP32", "HF8", "word"),
     ],
 )
-def test_extract_accepts_supported_scale(target, src, control):
-    _verify_extract(_scaled_extract(src=src, control=control), target)
+def test_extract_accepts_supported_scale(target, src, dst, control):
+    _verify_extract(_scaled_extract(src, dst, control), target)
 
 
 @pytest.mark.parametrize(
@@ -436,6 +436,27 @@ class TestAccToGmPreQuant:
         message = str(excinfo.value)
         assert "no scale-bearing fp32 -> fp16 mode" in message, message
         assert "Supported destinations from a 'fp32' accumulator here are int8/uint8" in message, message
+
+    def test_a2a3_rejects_a5_only_per_column_fp32_to_fp16(self):
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tensor[[M, K], pl.FP16],
+                b: pl.Tensor[[K, N], pl.FP16],
+                words: pl.Tensor[[1, N], pl.UINT64],
+                out: pl.Out[pl.Tensor[[M, N], pl.FP16]],
+            ):
+                left = pl.tile.load(a, [0, 0], [M, K], target_memory=pl.Mem.Mat)
+                right = pl.tile.load(b, [0, 0], [K, N], target_memory=pl.Mem.Mat)
+                acc = pl.tile.matmul(pl.tile.move(left, pl.Mem.Left), pl.tile.move(right, pl.Mem.Right))
+                packed = pl.tile.load(words, [0, 0], [1, N], target_memory=pl.Mem.Mat)
+                return pl.tile.store(acc, [0, 0], out, pre_quant=pl.tile.move(packed, pl.Mem.Scaling))
+
+        with pytest.raises(pypto.Error, match="AccToGmStoreValid"):
+            _run(Prog, BackendType.Ascend910)
+        _run(Prog, BackendType.Ascend950)
 
     @pytest.mark.parametrize("kwarg", ["pre_quant", "pre_relu"])
     def test_epilogue_on_a_vec_source_store_is_rejected(self, kwarg):

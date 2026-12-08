@@ -1260,7 +1260,9 @@ def test_rank_one_fp4_to_fp8_direct_cast_keeps_nd_vector_support(tmp_path):
         assert cpp.read_text().count("TCVT(") == 1
 
 
-def _vec_fp8_nz_store_ir(*, source_dtype=pl.FP8E4M3FN, nz_source=True, valid_rows=32, options=None):
+def _vec_nz_store_ir(
+    *, source_dtype=pl.FP8E4M3FN, output_dtype=pl.FP8E4M3FN, nz_source=True, valid_rows=32, options=None
+):
     span = ir.Span.unknown()
     source_view = ir.TileView(
         valid_shape=[valid_rows, 256],
@@ -1272,7 +1274,7 @@ def _vec_fp8_nz_store_ir(*, source_dtype=pl.FP8E4M3FN, nz_source=True, valid_row
     )
     output = ir.Var(
         "output",
-        ir.TensorType([32, 256], pl.FP8E4M3FN, tensor_view=ir.TensorView(layout=ir.TensorLayout.NZ)),
+        ir.TensorType([32, 256], output_dtype, tensor_view=ir.TensorView(layout=ir.TensorLayout.NZ)),
         span,
     )
     offsets = ir.MakeTuple([ir.ConstInt(0, pl.INDEX, span)] * 2, span)
@@ -1293,19 +1295,19 @@ def _vec_fp8_nz_store_ir(*, source_dtype=pl.FP8E4M3FN, nz_source=True, valid_row
 @pytest.mark.parametrize(
     ("options", "valid_rows", "nz_source", "source_dtype", "error"),
     [
-        ({"atomic": 1}, 32, True, pl.FP8E4M3FN, "requires a plain store"),
-        ({"pre_quant": 1.0}, 32, True, pl.FP8E4M3FN, "requires a plain store"),
-        ({"pre_relu": True}, 32, True, pl.FP8E4M3FN, "requires a plain store"),
-        ({"st_phase": 1}, 32, True, pl.FP8E4M3FN, "requires a plain store"),
-        ({}, 17, True, pl.FP8E4M3FN, "complete 16x32 boxes"),
+        ({"atomic": 1}, 32, True, pl.FP8E4M3FN, "cannot atomically add"),
+        ({"pre_quant": 1.0}, 32, True, pl.FP8E4M3FN, "does not support FIXPIPE"),
+        ({"pre_relu": True}, 32, True, pl.FP8E4M3FN, "does not support FIXPIPE"),
+        ({"st_phase": 1}, 32, True, pl.FP8E4M3FN, "does not support FIXPIPE"),
+        ({}, 17, True, pl.FP8E4M3FN, "complete NZ boxes"),
         ({}, 32, False, pl.FP8E4M3FN, "requires a standard 512-byte NZ tile"),
-        ({}, 32, True, pl.FP8E5M2, "supports only FP8E4M3FN"),
+        ({}, 32, True, pl.INT32, "equal bitwidth"),
     ],
 )
 def test_vec_fp8_nz_store_rejects_unsupported_modes(options, valid_rows, nz_source, source_dtype, error):
     reset_for_testing()
     set_backend_type(BackendType.Ascend950)
-    program = _vec_fp8_nz_store_ir(
+    program = _vec_nz_store_ir(
         source_dtype=source_dtype, nz_source=nz_source, valid_rows=valid_rows, options=options
     )
     with pytest.raises(ValueError, match=error):
@@ -1318,7 +1320,7 @@ def test_vec_fp8_nz_store_backend_capability_is_independent_of_acc_store(backend
 
     reset_for_testing()
     set_backend_type(backend_type)
-    program = _vec_fp8_nz_store_ir()
+    program = _vec_nz_store_ir()
     function = program.get_function("vec_nz_store")
     assert function is not None and isinstance(function.body, ir.EvalStmt)
     assert isinstance(function.body.expr, ir.Call)
@@ -1327,8 +1329,115 @@ def test_vec_fp8_nz_store_backend_capability_is_independent_of_acc_store(backend
     if backend_type == BackendType.Ascend950:
         assert "[1, 8, 2, 16, 32]" in passes.block_nz_tensor_views()(program).as_python()
     else:
-        with pytest.raises(ValueError, match="requires the A5 FP8 NZ store capability"):
+        with pytest.raises(ValueError, match="supported source and destination types"):
             passes.block_nz_tensor_views()(program)
+
+
+@pytest.mark.parametrize("arch", [BackendType.Ascend910, BackendType.Ascend950])
+@pytest.mark.parametrize(
+    "source,destination,a2a3,a5",
+    [
+        (pl.INT8, pl.UINT8, True, True),
+        (pl.INT16, pl.BF16, True, True),
+        (pl.FP32, pl.INT32, True, True),
+        (pl.UINT64, pl.INT64, False, True),
+        (pl.FP8E5M2, pl.FP8E4M3FN, False, True),
+        (pl.HF8, pl.UINT8, False, True),
+        (pl.FP8E8M0, pl.UINT8, False, True),
+        (pl.FP4E2M1X2, pl.FP4E2M1X2, False, False),
+    ],
+)
+def test_vec_nz_dma_dtype_profiles(arch, source, destination, a2a3, a5):
+    reset_for_testing()
+    set_backend_type(arch)
+    supported = a2a3 if arch == BackendType.Ascend910 else a5
+    if not supported:
+        program = _vec_nz_store_ir(source_dtype=source, output_dtype=destination)
+        with pytest.raises(ValueError, match="supported source and destination types"):
+            passes.block_nz_tensor_views()(program)
+        return
+
+    c0 = 256 // destination.get_bit()
+    col_blocks = 256 // c0
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 256],
+                source,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[32, 256], destination, pl.NZ],
+        ) -> pl.Tensor[[32, 256], destination, pl.NZ]:
+            stored = pl.tile.store(tile, [0, 0], out)
+            return stored
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 256],
+                source,
+                pl.Mem.Vec,
+                pl.TileView(
+                    valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
+                ),
+            ],
+            out: pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ],
+        ) -> pl.Tensor[[1, col_blocks, 2, 16, c0], destination, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(tile, [0, 0, 0, 0, 0], out, [1, col_blocks, 2, 16, c0])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "sizes", "error"),
+    [
+        ([0, 0, 0, 0, 0], [1, 7, 2, 16, 32], "partition must match"),
+        ([0, 0, 0, 1, 0], [1, 8, 2, 16, 32], "fractal row partition to fit the GM destination"),
+    ],
+)
+def test_vec_nz_codegen_checks_the_already_blocked_partition(offsets, sizes, error):
+    set_backend_type(BackendType.Ascend950)
+    span = ir.Span.unknown()
+    base = ir.Var("source_base", ir.PtrType(), span)
+    backing = ir.MemRef(base, ir.ConstInt(0, pl.INT64, span), 32 * 256, span)
+    view = ir.TileView(
+        valid_shape=[32, 256], blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major
+    )
+    source = ir.Var("source", ir.TileType([32, 256], pl.FP8E4M3FN, backing, view, ir.MemorySpace.Vec), span)
+    out = ir.Var(
+        "output",
+        ir.TensorType([1, 8, 2, 16, 32], pl.FP8E4M3FN, tensor_view=ir.TensorView(layout=ir.TensorLayout.NZ)),
+        span,
+    )
+
+    def indices(values):
+        return ir.MakeTuple([ir.ConstInt(value, pl.INDEX, span) for value in values], span)
+
+    store = ir.Call(
+        ir.get_op("tile.store"), [source, indices(offsets), out, indices(sizes)], {}, out.type, span
+    )
+    function = ir.Function(
+        "vec_nz_store",
+        [(source, ir.ParamDirection.In), (out, ir.ParamDirection.Out)],
+        [],
+        ir.EvalStmt(store, span),
+        span,
+        ir.FunctionType.AIV,
+    )
+    with pytest.raises(ValueError, match=error):
+        codegen.PTOCodegen().generate(ir.Program([function], function.name, span))
 
 
 def test_direct_fp4_to_fp8_keeps_runtime_rows_with_static_columns(tmp_path):

@@ -99,7 +99,9 @@ class ShapeMatcher {
     auto other = As<TensorType>(actual);
     if (!tensor || !other || tensor->memref_ || other->memref_ || !HasLayoutOnlyView(tensor) ||
         !HasLayoutOnlyView(other) || tensor->tensor_view_.has_value() != other->tensor_view_.has_value() ||
-        (tensor->tensor_view_ && tensor->tensor_view_->layout != other->tensor_view_->layout) ||
+        (tensor->tensor_view_ &&
+         (tensor->tensor_view_->layout != other->tensor_view_->layout ||
+          tensor->tensor_view_->c0.value_or(8) != other->tensor_view_->c0.value_or(8))) ||
         tensor->dtype_ != other->dtype_ || tensor->shape_.size() != other->shape_.size()) {
       return Conflict();
     }

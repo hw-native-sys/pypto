@@ -659,11 +659,9 @@ void ValidateConvStore(const Span& span, const TileType& tile, const TensorType&
 TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
                             const std::vector<std::pair<std::string, std::any>>& kwargs,
                             const std::string& op_name) {
-  // The fourth operand is either an ND partition shape from FlattenTileNdTo2D or
-  // the packed per-column parameters for a rank-2 Acc writeback.
-  CHECK(args.size() == 3 || args.size() == 4)
+  CHECK(args.size() >= 3 && args.size() <= 5)
       << "The operator " << op_name
-      << " requires tile, offsets, output_tensor, and optionally partition shapes or a FIXPIPE scale tile";
+      << " requires tile, offsets, output_tensor, an optional partition shape and optional FIXPIPE controls";
 
   // First argument must be TileType
   auto tile_type = As<TileType>(args[0]->GetType());
@@ -686,10 +684,12 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << " requires third argument to be a TensorType or DistributedTensorType, but got "
       << args[2]->GetType()->TypeName();
   ValidateDmaInnerStride(output_tensor_type, args[2]->span_, op_name);
-  if (output_tensor_type->tensor_view_ && IsConvTensorLayout(output_tensor_type->tensor_view_->layout)) {
+  const auto& dst_view = output_tensor_type->tensor_view_;
+  const bool conv = dst_view && IsConvTensorLayout(dst_view->layout);
+  if (conv) {
     const auto sizes = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
-    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *output_tensor_type->tensor_view_,
-                      *offsets_tuple, sizes ? sizes->elements_ : output_tensor_type->shape_);
+    ValidateConvStore(args[2]->span_, *tile_type, *output_tensor_type, *dst_view, *offsets_tuple,
+                      sizes ? sizes->elements_ : output_tensor_type->shape_);
   }
   // MX scale tensors are written in their logical 2-D coordinates here. The
   // LegalizeMxScaleTensorViews validates alignment while preserving these
@@ -733,24 +733,19 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   }
 
   MakeTuplePtr shapes_tuple;
-  const auto scale = args.size() == 4 ? As<TileType>(args[3]->GetType()) : nullptr;
-  if (scale) {
-    const auto layout =
-        output_tensor_type->tensor_view_ ? output_tensor_type->tensor_view_->layout : TensorLayout::ND;
-    CHECK_SPAN((IsConvTensorLayout(layout) ||
-                (layout == TensorLayout::ND && output_tensor_type->shape_.size() == 2)) &&
-                   offsets_tuple->elements_.size() == output_tensor_type->shape_.size(),
-               args[2]->span_)
-        << op_name
-        << " with a FIXPIPE scale requires a rank-2 ND tensor or a convolution tensor with matching offsets";
-    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant") && GetIntKwarg(kwargs, "atomic", 0) == 0 &&
-                   GetIntKwarg(kwargs, "st_phase", 0) == 0 && GetIntKwarg(kwargs, "cache", 0) == 0,
-               args[3]->span_)
-        << op_name
-        << " cannot combine a FIXPIPE scale tile with scalar pre_quant, atomic, st_phase, or cache";
-    ValidateFixpipeVectorWriteback(tile_type, scale, output_tensor_type->dtype_, /*to_gm=*/true,
-                                   args[0]->span_, op_name);
-  } else if (args.size() == 4) {
+  const auto runtime_scale = args.size() > 3 ? As<ScalarType>(args.back()->GetType()) : nullptr;
+  if (runtime_scale) {
+    const auto dtype = runtime_scale->dtype_;
+    CHECK_SPAN(dtype == DataType::FP32 || dtype == DataType::INT64 || dtype == DataType::UINT64,
+               args.back()->span_)
+        << op_name << " requires an FP32 multiplier or an INT64/UINT64 control word";
+    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant"), args.back()->span_)
+        << op_name << " cannot combine literal and runtime scalar scales";
+  }
+  const auto scale = args.size() > 3 ? As<TileType>(args.back()->GetType()) : nullptr;
+  const size_t data_args = args.size() - static_cast<size_t>(runtime_scale || scale);
+  CHECK(data_args == 3 || data_args == 4) << op_name << " expects at most one store partition shape";
+  if (data_args == 4) {
     shapes_tuple = As<MakeTuple>(args[3]);
     CHECK(shapes_tuple)
         << "The operator " << op_name
@@ -764,6 +759,39 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         << shapes_tuple->elements_.size() << " shapes and " << offsets_tuple->elements_.size() << " offsets";
   }
 
+  if (scale) {
+    const auto layout = dst_view ? dst_view->layout : TensorLayout::ND;
+    const bool nd = layout == TensorLayout::ND;
+    const size_t rank = output_tensor_type->shape_.size();
+    CHECK_SPAN(
+        (nd || layout == TensorLayout::NZ || conv) && rank >= 2 && offsets_tuple->elements_.size() == rank,
+        args[2]->span_)
+        << op_name
+        << " with a FIXPIPE scale requires an ND matrix window, an NZ destination, or a convolution tensor";
+    if (conv) {
+      CHECK_SPAN(GetIntKwarg(kwargs, "atomic", 0) == 0 && GetIntKwarg(kwargs, "st_phase", 0) == 0 &&
+                     GetIntKwarg(kwargs, "cache", 0) == 0,
+                 args.back()->span_)
+          << op_name << " cannot combine a convolution FIXPIPE scale tile with atomic, st_phase, or cache";
+    }
+    if (nd && shapes_tuple) {
+      // TStoreAccNz2nd drains exactly one matrix. Leading batch offsets choose
+      // its location, while the partition dimensions must match the Acc valid area.
+      const auto valid = tile_view_semantics::GetEffectiveTileView(*tile_type).valid_shape;
+      for (size_t axis = 0; axis < rank; ++axis) {
+        const auto& size = shapes_tuple->elements_[axis];
+        const auto count = As<ConstInt>(size);
+        CHECK_SPAN(axis + 2 < rank ? count && count->value_ == 1
+                                   : valid.size() == 2 && AreExprsEqual(size, valid[axis + 2 - rank]),
+                   size->span_)
+            << op_name << " FIXPIPE ND partition must describe one matrix matching the Acc valid shape";
+      }
+    }
+    CHECK_SPAN(!GetOptionalDoubleKwarg(kwargs, "pre_quant"), args.back()->span_)
+        << op_name << " cannot combine a FIXPIPE scale tile with scalar pre_quant";
+    ValidateFixpipeVectorWriteback(tile_type, scale, output_tensor_type->dtype_, /*to_gm=*/true,
+                                   args[0]->span_, op_name);
+  }
   // Optional atomic-add combine mode (split-K accumulation into GM). Absent =
   // AtomicType::kNone (plain overwrite store).
   int atomic = GetKwarg<int>(kwargs, "atomic", 0);
@@ -771,17 +799,13 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " atomic kwarg must be AtomicType.None_ or AtomicType.Add, but got int " << atomic;
   if (atomic == static_cast<int>(AtomicType::kAdd)) {
-    const DataType& dt = tile_type->dtype_;
-    // Hardware atomic-add dtypes. bf16 is honoured on the A2/A3 (Ascend910) and
-    // kirinX90 profiles (pto-isa SetAtomicAdd<bfloat16_t> -> set_atomic_bf16);
-    // it is NOT supported on the A5/kirin9030 store path, where a bf16 atomic
-    // store is rejected downstream by the pto-isa static_assert.
-    CHECK(dt == DataType::FP32 || dt == DataType::BF16 || dt == DataType::FP16 || dt == DataType::INT32 ||
-          dt == DataType::INT16 || dt == DataType::INT8)
+    const DataType& dt = output_tensor_type->dtype_;
+    // Atomic combination occurs in the GM destination dtype after conversion.
+    // The architecture-specific BF16 cases are checked by AtomicAddDtypeValid.
+    CHECK(IsAtomicAddDtype(dt))
         << "The operator " << op_name
-        << " with atomic=AtomicType.Add requires an fp32/bf16/fp16/int32/int16/int8 tile (hardware "
-           "atomic-add "
-           "dtypes), but got "
+        << " with atomic=AtomicType.Add requires an fp32/bf16/fp16/int32/int16/int8 destination tensor "
+           "(hardware atomic-add dtypes), but got "
         << dt.ToString();
   }
 
@@ -792,9 +816,10 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
         cache != static_cast<int>(CachePolicy::kNotAllocDrop))
       << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";
   const int st_phase = GetKwarg<int>(kwargs, "st_phase", static_cast<int>(STPhase::kUnspecified));
-  CHECK(st_phase == static_cast<int>(STPhase::kUnspecified) || st_phase == static_cast<int>(STPhase::kFinal))
+  CHECK(IsValidSTPhase(st_phase))
       << "The operator " << op_name
-      << " requires st_phase to be STPhase.Unspecified or STPhase.Final, but got int " << st_phase;
+      << " requires st_phase to be STPhase.Unspecified, STPhase.Partial, or STPhase.Final, but got int "
+      << st_phase;
 
   // ---- Valid-region union -------------------------------------------------
   // A store writes into the destination tensor, so the tensor it returns holds
@@ -1716,7 +1741,7 @@ REGISTER_OP("tile.load")
 
 REGISTER_OP("tile.store")
     .set_op_category("TileOp")
-    .set_description("Copy data from unified buffer (tile) to tensor")
+    .set_description("Copy data from an on-chip tile to a tensor")
     .add_argument("tile", "Source tile (TileType)")
     .add_argument("offsets", "Offsets in each dimension (TupleType of integer ScalarType)")
     .add_argument("output_tensor", "Output tensor (TensorType)")
@@ -1726,12 +1751,13 @@ REGISTER_OP("tile.store")
     .set_attr<int>("cache")
     // FIXPIPE pre-ops on an Acc->GM writeback (`pto.tstore`): `pre_quant` is an
     // FP32 scale the accumulator is multiplied by on the way out, `pre_relu` an
-    // activation applied after that multiply and the destination clamp. Both are
+    // activation applied before that multiply. The destination clamp comes last. Both are
     // meaningless for a Vec source and rejected there by `AccToGmStoreValid`.
     .set_attr<double>("pre_quant")
     .set_attr<bool>("pre_relu")
-    .set_input_memory(0, {MemorySpace::Vec, MemorySpace::Acc})
+    .set_input_memory(0, {MemorySpace::Vec, MemorySpace::Acc, MemorySpace::Mat})
     .set_input_memory(3, MemorySpace::Scaling)
+    .set_input_memory(4, MemorySpace::Scaling)
     .set_output_reuses_input(2)
     // A plain store overwrites the region it lands on: the untouched remainder
     // is neither loaded nor re-stored, so nothing moves *into* the kernel and

@@ -238,7 +238,7 @@ def test_ascend_extension_values(is_910):
     assert cross_core.requires_split_load_tpop_workaround == is_910
     assert cross_core.requires_vto_c_fractal_adapt != is_910
     assert cross_core.splits_cube_to_vector_transport_in_hardware != is_910
-    assert l0.acc_to_nz_gm_store_max_cols == (4095 if is_910 else 0)
+    assert l0.acc_to_nz_gm_store_max_cols == 4095
     assert l0.requires_low_precision_mat_scratch == is_910
     assert backend.get_backend_instance(arch) is target_backend
     assert not backend.is_backend_configured()
@@ -275,6 +275,9 @@ def test_capacity_queries_use_owning_soc(configured, arch):
         assert target_backend.get_mem_size(space) == capacities.get(space, 0)
     assert target_backend.get_mem_size(ir.MemorySpace.LeftScale) == (
         4096 if arch == backend.BackendType.Ascend950 else 0
+    )
+    assert target_backend.get_mem_size(ir.MemorySpace.Scaling) == (
+        4096 if arch == backend.BackendType.Ascend950 else 2048
     )
     assert target_backend.get_mem_size(ir.MemorySpace.ScalarLocal) == 0
     assert backend.is_backend_configured() == (configured is not None)

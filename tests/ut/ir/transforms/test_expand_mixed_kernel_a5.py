@@ -185,6 +185,75 @@ class Expected:
     ir.assert_structural_equal(_expand_raw(before), expected)
 
 
+@pytest.mark.parametrize("column", [16, 32], ids=["overlap", "disjoint"])
+@pytest.mark.parametrize("control", ["factor", "words"])
+def test_scaled_cube_store_seeds_vector_output_loop(column, control):
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[32, 32], pl.BF16], factor: pl.Scalar[pl.FP32],
+             raw: pl.Tensor[[1, 32], pl.INT64],
+             y: pl.Out[pl.Tensor[[32, 64], pl.BF16]]) -> pl.Tensor[[32, 64], pl.BF16]:
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        packed = pl.load(raw, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        words = pl.move(packed, target_memory=pl.Mem.Scaling)
+        written = pl.store(acc, [0, 0], y, pre_quant={control})
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        for half in pl.range(2):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            written = pl.store(chunk, [half * 16, {column}], written)
+        return written
+""")
+    if column < 32:
+        with pytest.raises(ValueError, match="disjoint.*output loop"):
+            _expand_raw(before)
+        return
+
+    output = "pl.Tensor[[32, 64], pl.BF16]"
+    params = (
+        "x: pl.Tensor[[32, 32], pl.BF16], factor: pl.Scalar[pl.FP32], "
+        f"raw: pl.Tensor[[1, 32], pl.INT64], y: pl.Out[{output}]"
+    )
+    scale_setup = ""
+    if control == "words":
+        scale_setup = """
+        packed = pl.load(raw, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        words = pl.move(packed, target_memory=pl.Mem.Scaling)"""
+
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main_aic(self, {params}):
+        mat = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.move(mat, target_memory=pl.Mem.Left)
+        rhs = pl.move(mat, target_memory=pl.Mem.Right)
+        acc = pl.matmul(lhs, rhs)
+        {scale_setup}
+        written = pl.store(acc, [0, 0], y, pre_quant={control})
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main_aiv(self, {params}) -> {output}:
+        vec = pl.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Vec)
+        for half, (current,) in pl.range(2, init_values=(y,)):
+            chunk = pl.tile.slice(vec, [16, 32], [half * 16, 0])
+            stored = pl.store(chunk, [half * 16, 32], current)
+            result = pl.yield_(stored)
+        return result
+
+    @pl.function(type=pl.FunctionType.Group)
+    def main(self, {params}) -> {output}:
+        self.main_aic(x, factor, raw, y)
+        self.main_aiv(x, factor, raw, y)
+        return y
+""")
+    ir.assert_structural_equal(_expand_raw(before), expected)
+
+
 @pytest.mark.parametrize(
     ("earlier_tile", "earlier_column", "cube_dest", "loop_seed", "supported"),
     [

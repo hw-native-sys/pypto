@@ -25,7 +25,8 @@ class Backend;
 enum class AscendPtoTarget { kA2A3, kA5 };
 
 [[nodiscard]] bool SupportsAscendOrderingCompare(AscendPtoTarget target, const DataType& dtype);
-[[nodiscard]] bool SupportsAscendBf16AtomicAdd(AscendPtoTarget target);
+[[nodiscard]] bool SupportsAscendRemoteBf16AtomicAdd(AscendPtoTarget target);
+[[nodiscard]] bool SupportsAscendLocalBf16AtomicAdd(const Backend& backend, AscendPtoTarget target);
 [[nodiscard]] bool SupportsAscendVecFp8NzStore(AscendPtoTarget target);
 [[nodiscard]] bool SupportsAscendAccToGmDtype(const DataType& dtype);
 [[nodiscard]] bool SupportsAscendGmPreQuant(AscendPtoTarget target, const DataType& src, const DataType& dst);
