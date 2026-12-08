@@ -616,6 +616,26 @@ class Program:
             pl.parse_program(program)
 
 
+@pytest.mark.parametrize("control", ["factor", "packed"])
+def test_hif8_peer_extract_preserves_scale(control):
+    program = _peer_quant_program(
+        dst_shape=[64, 32],
+        args=f"split=0, aiv_subblockid=1, src_offset=[0, 16], pre_quant={control}",
+        src="FP32",
+        dst="HF8",
+        packed=control == "packed",
+    )
+    mlir = generated_mlir(program)
+    extract = next(line for line in mlir.splitlines() if "pto.textract ins(" in line)
+    assert "loc=acc, dtype=f32" in extract
+    assert "loc=vec, dtype=!pto.hif8" in extract
+    assert "#pto.acc_to_vec_mode<single_mode_vec1>" in extract
+    if control == "packed":
+        assert " fp " in extract and "loc=scaling, dtype=i64" in extract
+    else:
+        assert ", index, index, i64)" in extract
+
+
 @pytest.mark.parametrize(
     "args,shape,src,dst,words,match",
     [
@@ -623,7 +643,6 @@ class Program:
         ("split=0, pre_quant=0.5", [64, 64], "INT32", "FP16", 64, "aiv_subblockid"),
         ("pre_quant=0.5", [64, 64], "FP32", "FP32", 64, "Unsupported direct FIXPIPE scale"),
         ("src_offset=[0, 16], pre_relu=True", [32, 32], "INT32", "INT32", 64, "for a source window"),
-        ("src_offset=[0, 16], pre_quant=0.5", [64, 32], "FP32", "HF8", 64, "for a source window"),
         ("src_offset=[0, 16], pre_quant=packed", [32, 32], "INT32", "FP16", 32, "scale word"),
         ("src_offset=[0, 8], pre_quant=packed", [32, 32], "INT32", "FP16", 64, "multiple of 16"),
         ("src_offset=[0, 48], pre_quant=0.5", [32, 32], "INT32", "FP16", 64, "exceeds tile"),

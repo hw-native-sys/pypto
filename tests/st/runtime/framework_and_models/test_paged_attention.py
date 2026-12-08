@@ -35,7 +35,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.models.paged_attention import (
+from examples.models.paged_attention.basic import (
     build_paged_attention_program,
     build_paged_attention_unaligned_program,
     kernel_online_update,
@@ -464,7 +464,7 @@ class OnlineUpdateTestCase(PTOTestCase):
 class PagedAttentionTestCase(PTOTestCase):
     """Test case for paged attention using build_paged_attention_program.
 
-    Delegates program construction to paged_attention_example.py so that the ST
+    Delegates program construction to examples/models/paged_attention/01_basic.py so that the ST
     always exercises the same program definition as the example.
 
     Tensor layout (all 2D, flattened):

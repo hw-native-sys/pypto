@@ -10,13 +10,17 @@
 
 """CPU preparation and eager KERNEL dispatch for caller-owned SHMEM windows."""
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from pypto.ir._artifact_metadata import ArtifactMetadata
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.jit.decorator import JITFunction
+from pypto.torch.launch import _load_native
 
 
 def compile_eager_kernel(jit: JITFunction, *meta: torch.Tensor | int, output_dir: str) -> CompiledArtifact:
@@ -85,3 +89,49 @@ def run_eager_kernel(artifact: CompiledArtifact, *values: Any) -> Any:
         append_contexts=True,
     )
     return launch.invoke(artifact, frame, config)
+
+
+def close_kernel_runner(owner: Any, reset_graphs: Callable[[], None] | None) -> None:
+    """Fence all device work before destroying graphs or releasing their buffers."""
+    sync_error = None
+    try:
+        try:
+            owner.npu.synchronize()
+        except RuntimeError as exc:
+            # A fence can report an earlier asynchronous error. Require a
+            # successful device-wide fence before destroying replayable graphs.
+            sync_error = exc
+            owner.npu.synchronize()
+        if reset_graphs is not None:
+            reset_graphs()
+    except BaseException as exc:
+        # The worker process is exiting. Pin both the buffers and the graph
+        # owner across Python finalization if use or destruction is unresolved.
+        _load_native().retain_until_exit((owner, reset_graphs))
+        if owner.state is not None:
+            owner.state.retain_shutdown_failure(exc)
+        raise
+    if owner.state is not None:
+        # close() also retires failed submissions before closing the worker.
+        owner.state.close()
+    if sync_error is not None:
+        raise sync_error
+
+
+@contextmanager
+def collective_graph_capture(group: dist.ProcessGroup | None) -> Iterator[None]:
+    """Every rank must complete recording before any rank replays SHMEM work."""
+    error = None
+    try:
+        yield
+    except BaseException as exc:
+        error = exc
+    # Gloo writes its receive buffers outside vLLM's inference-mode context.
+    with torch.inference_mode(False):
+        errors: list[str | None] = [None] * dist.get_world_size(group)
+        dist.all_gather_object(errors, str(error) if error is not None else None, group=group)
+    if error is not None:
+        raise error
+    for rank, message in enumerate(errors):
+        if message is not None:
+            raise RuntimeError(f"Graph capture failed on group rank {rank}: {message}")

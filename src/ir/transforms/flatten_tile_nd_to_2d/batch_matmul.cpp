@@ -717,10 +717,15 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
   const Span& store_span = direct_store.detected ? direct_store.store_call->span_ : span;
   const Span& store_stmt_span = direct_store.detected ? direct_store.store_assign->span_ : span;
   ExprPtr current_store_tensor;
+  ExprPtr direct_store_control;
   MakeTuplePtr direct_store_offsets;
   std::vector<ExprPtr> direct_store_shape;
   if (direct_store.detected) {
-    current_store_tensor = Substitute(direct_store.store_call->args_[2], ctx.var_map);
+    const auto& store = direct_store.store_call;
+    if (GetFixpipeScalarOperand(store) || GetFixpipeScaleOperand(store)) {
+      direct_store_control = Substitute(store->args_.back(), ctx.var_map);
+    }
+    current_store_tensor = Substitute(store->args_[2], ctx.var_map);
     direct_store_offsets = As<MakeTuple>(Substitute(direct_store.store_call->args_[1], ctx.var_map));
     auto store_tensor_type = As<TensorType>(current_store_tensor->GetType());
     CHECK(store_tensor_type) << "FlattenTileNdTo2D: tile.batch_matmul direct store target must be TensorType";
@@ -770,6 +775,14 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
     ExprPtr batch_result = matmul_var;
     auto batch_result_type = As<TileType>(matmul_var->GetType());
     bool needs_cast = batch_result_type && batch_result_type->dtype_ != orig_result_type->dtype_;
+    if (direct_store.detected && needs_cast) {
+      const auto& store = direct_store.store_call;
+      CHECK_SPAN(!direct_store_control && !GetOptionalDoubleKwarg(store->kwargs_, "pre_quant") &&
+                     !store->GetKwarg<bool>("pre_relu", false),
+                 store_span)
+          << "A batch_matmul store with a FIXPIPE epilogue must drain the native accumulator before a Vec "
+             "cast";
+    }
     if (!direct_store.detected || needs_cast) {
       std::vector<std::pair<std::string, std::any>> move_kw = {
           {"target_memory", MemorySpace::Vec},
@@ -802,6 +815,7 @@ BatchMatmulResult LowerBatchMatmul(const AssignStmtPtr& assign, const CallPtr& c
       if (!direct_store_shape.empty()) {
         store_args.push_back(std::make_shared<MakeTuple>(direct_store_shape, store_span));
       }
+      if (direct_store_control) store_args.push_back(direct_store_control);
       auto batch_store =
           op_registry.Create("tile.store", store_args, direct_store.store_call->kwargs_, store_span);
       batch_store = WithRemappedCallAttrs(direct_store.store_call, batch_store, ctx);

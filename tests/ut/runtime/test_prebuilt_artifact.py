@@ -13,11 +13,13 @@ import importlib
 import json
 import shutil
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import asdict, replace
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from threading import Event
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -30,7 +32,7 @@ from pypto._identity import ToolchainIdentity, digest_record
 from pypto.backend import BackendType
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.ir.compiled_program import _COMPILED_META_SCHEMA, CompiledProgram
-from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram
+from pypto.ir.distributed_compiled_program import _META_SCHEMA, DistributedCompiledProgram, DistributedConfig
 from pypto.jit import _artifact_manifest
 from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
 from pypto.jit._persistent import JITArtifactStore
@@ -97,7 +99,13 @@ def _chip(root: Path) -> None:
     )
 
 
-def _generated(root: Path, kind: BuildKind, platform: str = "a2a3sim") -> None:
+def _generated(
+    root: Path,
+    kind: BuildKind,
+    platform: str = "a2a3sim",
+    *,
+    distributed_config: DistributedConfig | None = None,
+) -> None:
     meta: dict[str, Any] = dict(
         schema=_COMPILED_META_SCHEMA,
         supported_execution_modes=["program"],
@@ -116,11 +124,9 @@ def _generated(root: Path, kind: BuildKind, platform: str = "a2a3sim") -> None:
             _chip(root / "next_levels" / name)
         meta.update(
             schema=_META_SCHEMA,
-            distributed_config=dict(
-                device_ids=[0, 1],
-                num_sub_workers=0,
-                runtime="test_runtime",
-                aicpu_thread_num=2,
+            distributed_config=asdict(
+                distributed_config
+                or DistributedConfig(device_ids=[0, 1], runtime="test_runtime", aicpu_thread_num=2)
             ),
         )
         _write(root / "distributed_meta.json", json.dumps(meta))
@@ -180,6 +186,12 @@ def _publish(tmp_path, kind):
     result = store.get_or_build(_key(), _spec(kind), lambda root: _generated(root, kind))
     assert result.disposition is BuildDisposition.PUBLISHED and result.handle is not None
     return store, result.handle
+
+
+def test_single_chip_restore_rejects_distributed_config(tmp_path):
+    store, handle = _publish(tmp_path, BuildKind.SINGLE_CHIP)
+    with pytest.raises(ValueError, match="distributed_config is only valid for distributed artifacts"):
+        restore_artifact(store, handle, tmp_path / "runs", distributed_config=DistributedConfig())
 
 
 @pytest.mark.parametrize("kind", list(BuildKind))
@@ -1347,6 +1359,170 @@ def test_automatic_jit_publication_ready_restore_and_disabled_ir(tmp_path, fake_
         private = kernel.compile(config=private_config)
         assert private.program is not None and len(builds) == 2
         assert kernel.compile(config=private_config) is private
+
+
+@pytest.fixture
+def distributed_jit_case(tmp_path, fake_runtime, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
+    monkeypatch.setattr("pypto.jit._persistent.capture_toolchain", lambda *args: _key().environment)
+
+    def compile_(*args, output_dir, distributed_config=None, **kwargs):
+        context = passes.PassContext.current()
+        assert context is not None
+        runtime = passes.runtime_kind_to_name(context.get_runtime())
+        dc = replace(distributed_config or DistributedConfig(), runtime=runtime)
+        root = Path(output_dir)
+        _generated(root, BuildKind.DISTRIBUTED, distributed_config=dc)
+        return DistributedCompiledProgram.from_dir(root)
+
+    build = Mock(side_effect=compile_)
+
+    def make_kernel():
+        @pl.jit.host
+        def kernel():
+            pass
+
+        monkeypatch.setattr(kernel, "_compile", build)
+        return kernel
+
+    return make_kernel, build
+
+
+@pytest.mark.parametrize("stage", list(ArtifactState))
+@pytest.mark.parametrize(
+    ("original_dc", "requested_dc"),
+    [
+        pytest.param(DistributedConfig([0, 1]), DistributedConfig([2, 3]), id="device-ids"),
+        pytest.param(None, DistributedConfig([0, 1, 2, 3]), id="default-to-four-devices"),
+        pytest.param(DistributedConfig([0]), DistributedConfig([0, 1, 2, 3]), id="one-to-four-devices"),
+        pytest.param(DistributedConfig(), DistributedConfig(num_sub_workers=2), id="sub-workers"),
+        pytest.param(DistributedConfig(), DistributedConfig(aicpu_thread_num=4), id="aicpu-threads"),
+        pytest.param(
+            DistributedConfig([0, 1], num_sub_workers=2, aicpu_thread_num=4), None, id="restore-defaults"
+        ),
+    ],
+)
+def test_distributed_runtime_config_reuses_persistent_artifacts(
+    tmp_path, distributed_jit_case, fake_runtime, stage, original_dc, requested_dc
+):
+    make_kernel, build = distributed_jit_case
+    kernel = make_kernel()
+    cache = CacheConfig(enabled=True, root=tmp_path / "cache")
+    original = RunConfig(execution_mode=ExecutionMode.SIM, cache_config=cache, distributed_config=original_dc)
+    if requested_dc is not None:
+        requested_dc = replace(requested_dc, device_ids=list(requested_dc.device_ids))
+    requested = replace(original, distributed_config=requested_dc)
+    use = kernel.compile if stage is ArtifactState.GENERATED else kernel.warmup
+    binary_build = fake_runtime.runner._compile_and_assemble
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        first = use(config=original)
+        handle = first._artifact_runtime.handle
+        assert handle.spec.state is stage
+        assert first._distributed_config == replace(
+            original_dc or DistributedConfig(), runtime="host_build_graph"
+        )
+        build.assert_called_once()
+        assert binary_build.call_count == (2 if stage is ArtifactState.BINARY_READY else 0)
+        build.reset_mock(side_effect=True)
+        build.side_effect = AssertionError("unexpected generation")
+        binary_build.reset_mock(side_effect=True)
+        binary_build.side_effect = AssertionError("unexpected binary compilation")
+
+        same_process = use(config=requested)
+        assert same_process is not first
+        assert set(kernel._artifact_objects.values()) == {first, same_process}
+        assert use(config=original) is first
+        assert use(config=requested) is same_process
+        kernel._artifact_objects.clear()
+        fresh_process = use(config=requested)
+
+    expected = replace(requested_dc or DistributedConfig(), runtime="host_build_graph")
+    assert fresh_process is not same_process
+    if requested_dc is not None:
+        expected = replace(expected, device_ids=list(expected.device_ids))
+        requested_dc.device_ids.append(9)
+    for restored in (same_process, fresh_process):
+        assert isinstance(restored, DistributedCompiledProgram)
+        assert restored._artifact_runtime is not None
+        assert restored._artifact_runtime.handle == handle
+        assert restored._distributed_config == expected
+    build.assert_not_called()
+    binary_build.assert_not_called()
+
+
+def test_distributed_persistent_key_tracks_pass_context_runtime(tmp_path, distributed_jit_case):
+    make_kernel, build = distributed_jit_case
+    kernel = make_kernel()
+    config = RunConfig(
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=tmp_path / "cache"),
+        distributed_config=DistributedConfig(device_ids=[2, 3]),
+    )
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        tmr = kernel.compile(config=config)
+    kernel._artifact_objects.clear()
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        hbg = kernel.compile(config=config)
+    assert tmr._artifact_runtime.handle.key != hbg._artifact_runtime.handle.key
+    assert tmr._distributed_config.runtime == "tensormap_and_ringbuffer"
+    assert hbg._distributed_config.runtime == "host_build_graph"
+    assert build.call_count == 2
+
+
+@pytest.mark.parametrize("mode", ["readonly", "published", "unpackageable"])
+def test_distributed_build_flight_rebinds_shared_result(tmp_path, distributed_jit_case, monkeypatch, mode):
+    make_kernel, build = distributed_jit_case
+    leader_kernel, follower_kernel = make_kernel(), make_kernel()
+    root = tmp_path / "cache"
+    config = RunConfig(
+        execution_mode=ExecutionMode.SIM,
+        cache_config=CacheConfig(enabled=True, root=root, readonly=mode == "readonly"),
+    )
+    leader_started, follower_waiting, release_build = Event(), Event(), Event()
+    compile_ = build.side_effect
+
+    def wait_then_build(*args, **kwargs):
+        leader_started.set()
+        assert release_build.wait(timeout=10)
+        return compile_(*args, **kwargs)
+
+    class ObservedFuture(Future):
+        def result(self, timeout=None):
+            follower_waiting.set()
+            return super().result(timeout)
+
+    build.side_effect = wait_then_build
+    monkeypatch.setattr("pypto.jit.artifact_cache.Future", ObservedFuture)
+    if mode == "unpackageable":
+        monkeypatch.setattr(
+            "pypto.runtime._artifact_sources.package_generated_sources",
+            Mock(side_effect=UnsupportedArtifactInput("cannot package fixture")),
+        )
+
+    def compile_on(kernel, device_ids):
+        with passes.PassContext([]):
+            return kernel.compile(config=replace(config, distributed_config=DistributedConfig(device_ids)))
+
+    # Each JIT function has its own object-cache lock. Both resolve the same store key.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(compile_on, leader_kernel, [0, 1])
+        try:
+            assert leader_started.wait(timeout=10)
+            follower = pool.submit(compile_on, follower_kernel, [2, 3])
+            assert follower_waiting.wait(timeout=10)
+        finally:
+            release_build.set()
+        first, second = leader.result(timeout=10), follower.result(timeout=10)
+
+    build.assert_called_once()
+    assert first is not second
+    assert first._distributed_config.device_ids == [0, 1]
+    assert second._distributed_config.device_ids == [2, 3]
+    assert first.output_dir == second.output_dir
+    if mode == "readonly":
+        assert not root.exists()
 
 
 @pytest.fixture

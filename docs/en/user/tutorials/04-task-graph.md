@@ -7,7 +7,7 @@
 Getting the runtime to execute the graph you meant, rather than the one it inferred.
 
 > **Prerequisites:** [Your first operator](00-elementwise.md).
-> **Companion file:** `examples/intermediate/07_task_graph.py`.
+> **Companion file:** `examples/orchestration/01_task_graph.py`.
 > **Reference:** [Tasks and Ordering](../tasks/index.md).
 
 ## What you are building

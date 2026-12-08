@@ -57,7 +57,7 @@ docker run --rm -it \
   "$PYPTO_IMAGE"
 ```
 
-进入容器后，用 `pypto-doctor` 自检环境，用 `python $PYPTO_SRC/examples/beginner/01_hello_world.py`
+进入容器后，用 `pypto-doctor` 自检环境，用 `python $PYPTO_SRC/examples/basics/01_hello_world.py`
 在卡上跑一个内核。
 
 #### 方式二：从源码安装
@@ -131,18 +131,18 @@ claude plugin install pypto-user@pypto-skills
 
 ### 运行示例
 
-PyPTO 包含按复杂度组织的示例：
+PyPTO 按主题组织示例。[示例导览](docs/zh/user/01-installation.md#examples-目录导览)介绍全部七个主题。
 
 #### 1. Hello World（最简单的程序）
 
 ```bash
-python examples/beginner/01_hello_world.py
+python examples/basics/01_hello_world.py
 ```
 
-#### 2. 入门与进阶示例（逐元素、矩阵乘、softmax 等）
+#### 2. Kernel 模式（融合、规约、分块）
 
 ```bash
-python examples/intermediate/02_softmax.py
+python examples/kernels/02_softmax.py
 ```
 
 #### 3. 模型示例（FFN、paged attention、LLaMA 等）

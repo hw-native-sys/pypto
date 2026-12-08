@@ -157,13 +157,13 @@ tutorials: nothing exists in code without being teachable from an example.
 
 The ladder is one stop on a longer path. The tiered single-device examples
 teach the `pl` language this ladder assumes — it needs only
-`examples/beginner/` and `examples/intermediate/`. The stages below are a
+`examples/basics/` and `examples/kernels/`. The stages below are a
 recommended progression; only the first two are prerequisites for the ladder,
 and the later stages are optional follow-ups:
 
-- the `pl` language: `examples/beginner/` → `examples/intermediate/`
+- the `pl` language: `examples/basics/` → `examples/kernels/`
 - the distributed ladder: `examples/distributed/01 … 16` (this series, P ≥ 2)
-- at scale: `examples/advanced/` → `examples/models/`
+- at scale: `examples/orchestration/` → `examples/models/`
 - applications: pypto-lib (distributed MoE, model JIT decode)
 
 The distributed ladder is the only stop that needs more than one device.

@@ -250,8 +250,12 @@ def test_group_mask_geometry(active):
 
 def test_group_mask_dynamic_count_and_invalid_geometry():
     active = ir.Var("n", ir.ScalarType(DataType.INDEX), SPAN)
-    with pytest.raises(ValueError, match="power-of-two"):
+    with pytest.raises(ValueError, match=r"create_group_mask.*power-of-two group_size.*15.*constant"):
         pl.reg.create_group_mask(active, num_groups=4, group_size=15)
+    # The same geometry is valid when the active count is known at compile time.
+    mask_type = pl.reg.create_group_mask(7, num_groups=4, group_size=15).unwrap().type
+    assert isinstance(mask_type, ir.RegType)
+    assert mask_type.lanes == 60
     result = pl.reg.create_group_mask(active, num_groups=4, group_size=16).unwrap()
     assert isinstance(result, ir.Call)
     assert result.args[0] is active

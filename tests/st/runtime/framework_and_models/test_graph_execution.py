@@ -44,7 +44,7 @@ import torch
 from pypto.ir.printer import python_print
 from pypto.pypto_core import passes
 
-from examples.advanced import moe_graph_predicate as moe
+from examples.orchestration import moe_graph_predicate as moe
 
 ROWS = 128
 COLS = 128

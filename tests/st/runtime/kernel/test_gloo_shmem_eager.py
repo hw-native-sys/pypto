@@ -9,7 +9,7 @@
 
 """Two-rank eager compute -> SHMEM -> eager compute integration.
 
-First prepare examples/distributed/08_gloo_shmem_collectives.py --prepare-only
+First prepare examples/distributed/gloo_shmem_collectives.py --prepare-only
 on the CPU. Set PYPTO_SHMEM_EAGER_ARTIFACTS to that directory and launch this
 file with torchrun --standalone --nproc_per_node=2 -m pytest -n 0.
 Each rank owns its pytest process; xdist must not duplicate rank identities.
@@ -28,7 +28,7 @@ import pytest
     reason="requires torchrun with two allocated NPUs and CPU-prepared artifacts",
 )
 def test_existing_eager_worker_can_compute_communicate_and_compute(monkeypatch):
-    path = Path(__file__).resolve().parents[4] / "examples/distributed/08_gloo_shmem_collectives.py"
+    path = Path(__file__).resolve().parents[4] / "examples/distributed/gloo_shmem_collectives.py"
     monkeypatch.syspath_prepend(str(path.parent))
     monkeypatch.setattr(
         sys,

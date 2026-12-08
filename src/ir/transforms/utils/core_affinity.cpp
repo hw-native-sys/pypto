@@ -23,6 +23,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
 namespace pypto {
 namespace ir {
@@ -133,6 +134,17 @@ CoreAffinity ClassifyCallAffinity(const CallPtr& call) {
   auto& registry = OpRegistry::GetInstance();
   if (!registry.IsRegistered(op->name_)) return CoreAffinity::SHARED;
   const auto& entry = registry.GetEntry(op->name_);
+
+  if (call->HasAttr(resident_mat::kVectorPeer) &&
+      (IsOp(op, "system.import_peer_buffer") || IsOp(op, "tile.bind_reserved_mat") ||
+       IsOp(op, "tile.assemble"))) {
+    return CoreAffinity::VECTOR;
+  }
+  if (call->HasAttr(resident_mat::kCubeOwner) &&
+      (IsOp(op, "system.reserve_buffer") || IsOp(op, "tile.bind_reserved_mat"))) {
+    return CoreAffinity::CUBE;
+  }
+  if (IsOp(op, "tile.assemble") && call->HasAttr(resident_mat::kReservation)) return CoreAffinity::MIXED;
 
   // 1. Explicit override — cross-core ops, SPMD shared ops, tile.create/alloc.
   if (auto fixed = entry.GetCoreAffinity()) return *fixed;

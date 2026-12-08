@@ -34,6 +34,10 @@
 
 namespace pypto::ir::tensor_view_semantics {
 
+inline TensorLayout GetTensorLayout(const TensorType& type) {
+  return type.tensor_view_ ? type.tensor_view_->layout : TensorLayout::ND;
+}
+
 /// Compute the product of static shape dimensions; returns -1 if any dim is dynamic.
 inline int64_t ComputeShapeProduct(const std::vector<ExprPtr>& shape) {
   int64_t product = 1;
@@ -139,7 +143,12 @@ inline void CheckNzLogicalRank(size_t rank, const char* what, const Span& span =
 /// Derived from the bit width; sub-byte INT4, UINT4, HF4, and BOOL have no
 /// supported NZ addressing contract here. Both packed FP4 x2 formats use
 /// eight-bit byte carriers, so one C0 line contains 32 carrier elements.
-inline int64_t NzC0Elems(DataType dtype) {
+inline int64_t NzC0Elems(DataType dtype, std::optional<int64_t> c0 = std::nullopt) {
+  if (c0) {
+    CHECK((dtype == DataType::FP32 || dtype == DataType::INT32) && (*c0 == 8 || *c0 == 16))
+        << "Explicit NZ c0 is supported for FP32 and INT32, with width 8 or 16";
+    return *c0;
+  }
   const auto bits = static_cast<int64_t>(dtype.GetBit());
   CHECK(bits >= 8) << "NZ layout does not support the sub-byte dtype '" << dtype.ToString() << "' (" << bits
                    << " bits per element) yet. This is a current PyPTO limitation, not a hardware one. "
@@ -162,7 +171,8 @@ inline int64_t NzC0Elems(DataType dtype) {
 /// test, not a proof of provenance — an ordinary ND tensor that happens to end
 /// in ``[16, c0]`` also satisfies it. Callers use it to assert that a tensor
 /// *tagged* NZ has been blocked, never to infer that a tensor *is* NZ.
-inline bool IsBlockedNzShape(const std::vector<ExprPtr>& shape, DataType dtype) {
+inline bool IsBlockedNzShape(const std::vector<ExprPtr>& shape, DataType dtype,
+                             std::optional<int64_t> c0 = std::nullopt) {
   if (shape.size() != kNzBlockedRank) return false;
   // A predicate must answer, not throw: a dtype with no NZ C0 line simply has
   // no blocked form. ``NzC0Elems`` raises for those, so screen them here.
@@ -170,7 +180,7 @@ inline bool IsBlockedNzShape(const std::vector<ExprPtr>& shape, DataType dtype) 
   if (bits < 8 || kNzC0SizeBit % bits != 0) return false;
   auto fractal = As<ConstInt>(shape[shape.size() - 2]);
   auto line = As<ConstInt>(shape.back());
-  return fractal && line && fractal->value_ == kNzFractalRow && line->value_ == NzC0Elems(dtype);
+  return fractal && line && fractal->value_ == kNzFractalRow && line->value_ == NzC0Elems(dtype, c0);
 }
 
 /// Rewrite a logical shape ``[B, R, C]`` (or ``[R, C]``) into the canonical
@@ -267,9 +277,10 @@ inline ExprPtr FoldNzLeadingOffsets(const std::vector<ExprPtr>& offsets,
 }
 
 inline std::vector<ExprPtr> BlockNzShape(const std::vector<ExprPtr>& shape, DataType dtype,
-                                         const Span& span = Span::unknown()) {
+                                         const Span& span = Span::unknown(),
+                                         std::optional<int64_t> c0_override = std::nullopt) {
   CheckNzLogicalRank(shape.size(), "shape", span);
-  const int64_t c0 = NzC0Elems(dtype);
+  const int64_t c0 = NzC0Elems(dtype, c0_override);
 
   auto rows = As<ConstInt>(shape[shape.size() - 2]);
   auto cols = As<ConstInt>(shape.back());
@@ -305,6 +316,37 @@ constexpr int kNzDivideStepBudget = scalar_offset_facts::kScalarOffsetProofStepB
 using scalar_offset_facts::IsProvableMultipleOf;
 using scalar_offset_facts::IsProvableNonNegative;
 
+// TSTORE's GM descriptor counts whole boxes, while the tile's valid shape
+// counts elements. Keep the same division and batch geometry at both stages.
+inline std::vector<ExprPtr> NzStorePartitionShape(const std::vector<ExprPtr>& valid, DataType dtype,
+                                                  const Span& span,
+                                                  std::optional<int64_t> c0_override = std::nullopt) {
+  const auto index = [&](int64_t value) { return std::make_shared<ConstInt>(value, DataType::INDEX, span); };
+  const auto groups = [&](const ExprPtr& extent, int64_t divisor) -> ExprPtr {
+    if (const auto fixed = As<ConstInt>(extent)) return index(fixed->value_ / divisor);
+    return MakeFloorDiv(extent, index(divisor), span);
+  };
+  const int64_t c0 = NzC0Elems(dtype, c0_override);
+  constexpr int64_t rows = kNzFractalRow;
+  return {index(1), groups(valid[1], c0), groups(valid[0], rows), index(rows), index(c0)};
+}
+
+// Both the blocking pass and emitter reject any store that relies on GM clipping.
+inline void ValidateNzStoreWindow(const std::vector<ExprPtr>& offsets, const std::vector<ExprPtr>& sizes,
+                                  const std::vector<ExprPtr>& parent, const NzOffsetFacts& facts,
+                                  const Span& span) {
+  INTERNAL_CHECK_SPAN(
+      offsets.size() == kNzBlockedRank && sizes.size() == kNzBlockedRank && parent.size() == kNzBlockedRank,
+      span)
+      << "Internal error: NZ store geometry must have rank five";
+  constexpr const char* axes[] = {"batch", "column", "row window", "fractal row", "C0"};
+  for (size_t axis = 0; axis < kNzBlockedRank; ++axis) {
+    CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets[axis], sizes[axis], parent[axis], facts),
+               span)
+        << "NZ tile.store requires the " << axes[axis] << " partition to fit the GM destination";
+  }
+}
+
 /// Block a ``tile.load``'s ``valid_shape`` into NZ coordinates.
 ///
 /// Unlike ``BlockNzShape`` the row extent may be dynamic: a ragged last tile
@@ -315,12 +357,13 @@ using scalar_offset_facts::IsProvableNonNegative;
 /// ``BlockNzOffsets`` divides an offset whole rather than re-associating it. The
 /// column extent is the contiguous C0 line and stays static.
 inline std::vector<ExprPtr> BlockNzValidShape(const std::vector<ExprPtr>& valid, DataType dtype,
-                                              const Span& span, const NzOffsetFacts& facts) {
+                                              const Span& span, const NzOffsetFacts& facts,
+                                              std::optional<int64_t> c0_override = std::nullopt) {
   CheckNzLogicalRank(valid.size(), "valid_shape", span);
   const ExprPtr& rows = valid[valid.size() - 2];
-  if (As<ConstInt>(rows)) return BlockNzShape(valid, dtype, span);
+  if (As<ConstInt>(rows)) return BlockNzShape(valid, dtype, span, c0_override);
 
-  const int64_t c0 = NzC0Elems(dtype);
+  const int64_t c0 = NzC0Elems(dtype, c0_override);
   auto cols = As<ConstInt>(valid.back());
   CHECK_SPAN(cols && cols->value_ > 0 && cols->value_ % c0 == 0, span)
       << "NZ layout requires a static valid_shape[-1] that is a positive multiple of c0 = " << c0
@@ -365,9 +408,10 @@ inline std::vector<ExprPtr> BlockNzValidShape(const std::vector<ExprPtr>& valid,
 inline std::vector<ExprPtr> BlockNzOffsets(const std::vector<ExprPtr>& offsets,
                                            const std::vector<ExprPtr>& parent_shape, DataType dtype,
                                            const Span& span = Span::unknown(),
-                                           const NzOffsetFacts& facts = {}) {
+                                           const NzOffsetFacts& facts = {},
+                                           std::optional<int64_t> c0_override = std::nullopt) {
   CheckNzLogicalRank(offsets.size(), "offsets", span);
-  const int64_t c0 = NzC0Elems(dtype);
+  const int64_t c0 = NzC0Elems(dtype, c0_override);
 
   // A constant keeps its own diagnostic: the offending value is in hand, so the
   // message can name it. Only a symbolic offset needs the proof machinery, and
@@ -493,7 +537,8 @@ inline std::vector<ExprPtr> BuildLogicalStridesFromLayout(const std::vector<Expr
   if (ndim == 0) return {};
 
   // NZ / MX join the row-major family once their shapes are blocked.
-  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout)) {
+  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout) ||
+      IsConvTensorLayout(layout)) {
     return BuildRowMajorStrides(shape);
   }
 

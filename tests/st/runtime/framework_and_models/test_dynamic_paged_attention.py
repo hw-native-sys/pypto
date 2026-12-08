@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 import torch
-from examples.models.paged_attention_dynamic import (
+from examples.models.paged_attention.dynamic import (
     build_dynamic_paged_attention_program,
 )
 from harness.core.harness import DataType, PTOTestCase, TensorSpec

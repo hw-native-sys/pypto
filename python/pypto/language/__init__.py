@@ -344,6 +344,10 @@ NZ = TensorLayout.NZ
 MX_A_ZZ = TensorLayout.MX_A_ZZ
 MX_B_NN = TensorLayout.MX_B_NN
 MX_A_ND = TensorLayout.MX_A_ND
+NCHW = TensorLayout.NCHW
+NHWC = TensorLayout.NHWC
+NCDHW = TensorLayout.NCDHW
+NC1HWC0 = TensorLayout.NC1HWC0
 
 # Re-export DataType constants for convenience
 FP4E2M1X2 = DataType.FP4E2M1X2  # packed carrier (PTOAS / Torch)
@@ -626,6 +630,10 @@ __all__ = [
     "MX_A_ZZ",
     "MX_B_NN",
     "MX_A_ND",
+    "NCHW",
+    "NHWC",
+    "NCDHW",
+    "NC1HWC0",
     "FP4E2M1X2",
     "FP4E1M2X2",
     "fp4e2m1x2",

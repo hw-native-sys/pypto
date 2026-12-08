@@ -245,5 +245,67 @@ def test_channel_scale_roundtrip_as_keyword_operand():
     ir.assert_structural_equal(Prog, _reparse(Prog))
 
 
+def test_runtime_scalar_store_roundtrips_with_explicit_partition_shape():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            acc: pl.Tile[[32, 64], pl.INT32, pl.Mem.Acc],
+            scale: pl.Scalar[pl.FP32],
+            out: pl.Out[pl.Tensor[[2, 32, 64], pl.FP16]],
+        ):
+            return pl.tile.store(acc, [1, 0, 0], out, shapes=[1, 32, 64], pre_quant=scale)
+
+    text = ir.python_print(Prog, format=False)
+    assert "pre_quant=scale" in text
+    ir.assert_structural_equal(Prog, _reparse(Prog))
+
+
+def test_blocked_nz_store_roundtrips_scaling_tile_after_partition():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            acc: pl.Tile[[32, 32], pl.INT32, pl.Mem.Acc],
+            words: pl.Tile[[1, 32], pl.INT64, pl.Mem.Scaling],
+            out: pl.Out[pl.Tensor[[1, 6, 2, 16, 16], pl.FP16, pl.NZ]],
+        ):
+            return pl.tile.store(acc, [0, 2, 0, 0, 0], out, shapes=[1, 2, 2, 16, 16], pre_quant=words)
+
+    text = ir.python_print(Prog, format=False)
+    assert "pre_quant=words" in text
+    ir.assert_structural_equal(Prog, _reparse(Prog))
+
+
+def test_folded_fp32_store_operand_preserves_call_structure():
+    @pl.program
+    class Prog:
+        @pl.function(type=pl.FunctionType.AIC)
+        def kernel(
+            self,
+            acc: pl.Tile[[32, 32], pl.INT32, pl.Mem.Acc],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP16]],
+        ):
+            return pl._dump.call(
+                "tile.store",
+                [acc, (0, 0), out, pl.const(0.5, pl.FP32)],
+                pl.Tensor[[32, 32], pl.FP16],
+            )
+
+    ir.assert_structural_equal(Prog, _reparse(Prog))
+
+
+def test_direct_push_printer_preserves_final_scalar_keyword():
+    span = ir.Span.unknown()
+    acc = ir.Var("acc", ir.TileType([16, 32], pl.INT32, memory_space=ir.MemorySpace.Acc), span)
+    dst = ir.Var("dst", ir.TileType([16, 32], pl.FP16, memory_space=ir.MemorySpace.Vec), span)
+    offset = ir.MakeTuple([ir.ConstInt(0, pl.INDEX, span), ir.ConstInt(0, pl.INDEX, span)], span)
+    scale = ir.Var("scale", ir.ScalarType(pl.FP32), span)
+    call = ir.Call(ir.get_op("tile.tpush_to_aiv_direct"), [acc, dst, offset, scale], ir.TupleType([]), span)
+    assert "pre_quant=scale)" in ir.python_print(call, format=False)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

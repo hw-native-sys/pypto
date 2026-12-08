@@ -14,8 +14,8 @@ matmul_mx(..., scale, ...)
 
 `tile.bind_scale_addr` creates a scale handle whose address is derived from the
 Left/Right payload. It moves no scale bytes. `tile.extract_into` writes into the
-handle and returns an SSA value that aliases it. The PTO emitters map the
-two operations to `pto.tget_scale_addr` and `pto.textract`, respectively.
+handle and returns an SSA value that aliases it. At level3 codegen assigns the paired address when allocating the scale handle,
+then emits `pto.textract` to fill it.
 Other producers continue to use `tile.tget_scale_addr(scale, data)`. The
 address operations accept the resolved `(LeftScale, Left)` and
 `(RightScale, Right)` pairs for FP8E4M3FN, FP8E5M2, or packed FP4 payloads. The new
@@ -60,7 +60,7 @@ Walk each InCore-variant body. For every `tile.matmul_mx` / `tile.matmul_mx_acc`
 
 ### Conservative binding reuse
 
-`tget_scale_addr` mutates the physical scale buffer address in place (`dst_addr = src_addr >> SHIFT_MX_ADDR`). Repeating an unchanged binding after a scale consumer makes PTOAS attempt to hoist it across that consumer to the original Mat→Scale fill, which PTOAS 0.70 rejects. The pass therefore retains only the latest scale/data binding for each of the Left and Right sides within straight-line code.
+The internal binding records the scale/payload relationship for address allocation. The pass reuses the latest identical binding on each L0 side within straight-line code.
 
 SSA identity alone is insufficient because aliases may share a mutable buffer. A different pair replaces that side's state; any non-MX operation taking or producing a Left/LeftScale or Right/RightScale tile invalidates the corresponding side. Unknown calls and control-flow boundaries clear both sides. Mat loads and Acc stores do not invalidate these bindings. State tracking takes constant space and preserves the pass's linear traversal.
 
@@ -70,13 +70,11 @@ An explicit earlier `tget_scale_addr` also invalidates the state. Consequently, 
 
 For a scale tile produced directly by `tile.extract`, codegen associates its
 destination with the corresponding MX data operand before emitting `textract`.
-Unlike Mat-to-scale `tmov`, PTOAS 0.78 does not hoist a later
-`tget_scale_addr` before this write. With a fixed, aligned A5 L0 allocation,
-codegen instead assigns the scale address directly (`data_byte_address / 16`),
-avoiding a scalar pipe dependency between extracts. Boxed L0 subviews and
-their aliases use descriptor-based runtime binding because their logical
-MemRef offsets do not describe physical fractal addresses. Otherwise the binding
-is emitted before the extraction, once the associated data tile is defined.
+MX Cube programs require the PYPTO or DSA_RP memory planner. At level3 the scale destination for both `tmov` and `textract` is allocated at
+`payload_byte_address >> 4`. A fixed payload address folds to a constant.
+For a dynamic payload address codegen emits `arith.shrui`. Boxed L0 slices
+use the physical pointer from the live tile descriptor because their logical
+MemRef offsets do not describe their fractal addresses.
 Direct scale extraction requires the paired data tile to be defined first
 and the scale result to feed its paired MX binding directly (without intervening
 aliases), so the scale's lifetime cannot exceed that of its L0 data allocation.
@@ -94,4 +92,3 @@ view is also valid when its descriptor dominates the extraction.
 
 - Op registration / type checks: `src/ir/op/tile_ops/matmul_mx.cpp`
 - Memory-space solving for MX operands: [`InferTileMemorySpace`](22-infer_tile_memory_space.md)
-- PTOAS may reorder `tget_scale_addr` before Mat→Scale `tmov` (`PTOA5NormalizeTMovPass`)

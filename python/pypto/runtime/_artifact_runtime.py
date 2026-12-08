@@ -98,13 +98,24 @@ class ArtifactRuntime:
             return chips
 
 
-def _restore_artifact_metadata(handle: ArtifactHandle) -> Any:
+def _restore_artifact_metadata(handle: ArtifactHandle, *, distributed_config: Any = None) -> Any:
     """Restore the consumer contract before importing generated/runtime code."""
     from pypto.ir.compiled_artifact import CompiledArtifact  # noqa: PLC0415
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram  # noqa: PLC0415
 
-    cls = CompiledArtifact if handle.spec.build_kind is BuildKind.SINGLE_CHIP else DistributedCompiledProgram
-    compiled = cls.from_dir(handle.directory)
+    if distributed_config is not None:
+        if handle.spec.build_kind is not BuildKind.DISTRIBUTED:
+            raise ValueError("distributed_config is only valid for distributed artifacts")
+        compiled = DistributedCompiledProgram.from_dir(
+            handle.directory, distributed_config=distributed_config
+        )
+    else:
+        cls = (
+            CompiledArtifact
+            if handle.spec.build_kind is BuildKind.SINGLE_CHIP
+            else DistributedCompiledProgram
+        )
+        compiled = cls.from_dir(handle.directory)
     if compiled.execution_capabilities != handle.spec.execution_capabilities:
         raise ValueError("Artifact manifest capabilities do not match compiled metadata")
     compiled.execution_capabilities.require(handle.key.contract)
@@ -176,6 +187,7 @@ def restore_artifact(
     *,
     _validated_manifest: dict[str, Any] | None = None,
     consumer: ArtifactExecutionMode = ArtifactExecutionMode.PROGRAM,
+    distributed_config: Any = None,
 ) -> Any:
     """Restore metadata without IR, and attach the explicit artifact loading policy."""
     manifest = (
@@ -183,7 +195,7 @@ def restore_artifact(
         if _validated_manifest is None
         else _validated_manifest
     )
-    compiled = _restore_artifact_metadata(handle)
+    compiled = _restore_artifact_metadata(handle, distributed_config=distributed_config)
     compiled.execution_capabilities.require(consumer)
     runtime = ArtifactRuntime(store, handle, compiled.platform, run_directory)
     runtime._manifest = manifest

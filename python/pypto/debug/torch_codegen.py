@@ -55,6 +55,18 @@ def _torch_dtype(dt: DataType) -> str:
 
 
 def _validate_reference_type(typ: _ir.Type) -> None:
+    if (
+        isinstance(typ, _ir.TensorType)
+        and typ.tensor_view is not None
+        and typ.tensor_view.layout
+        in (
+            _ir.TensorLayout.NCHW,
+            _ir.TensorLayout.NHWC,
+            _ir.TensorLayout.NCDHW,
+            _ir.TensorLayout.NC1HWC0,
+        )
+    ):
+        raise ValueError("torch_codegen does not implement convolution-layout writeback")
     if isinstance(typ, (_ir.TensorType, _ir.TileType, _ir.BufferType, _ir.ScalarType)):
         _torch_dtype(typ.dtype)
     elif isinstance(typ, _ir.TupleType):
@@ -64,11 +76,54 @@ def _validate_reference_type(typ: _ir.Type) -> None:
         _validate_reference_type(typ.element_type)
 
 
-def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> None:
-    _validate_reference_type(op.type)
+def _reference_call_kwargs(op: _ir.Call, arg_strs: list[str], a5_fixpipe: bool) -> dict[str, Any]:
     op_name = op.op.name
     args = op.args
-    if len(args) == 5 and op_name == "tile.extract" and isinstance(args[4].type, _ir.ScalarType):
+    kw = dict(op.kwargs) if op.kwargs else {}
+    if op_name == _ir.get_op("tile.load").name:
+        view = getattr(args[0].type, "tensor_view", None)
+        if view is not None and view.layout == _ir.TensorLayout.NZ:
+            kw["_nz"] = True
+            kw["_nz_c0"] = view.c0
+    elif op_name == _ir.get_op("tile.store").name:
+        src, dst = args[0].type, args[2].type
+        if (
+            a5_fixpipe
+            and isinstance(src, _ir.TileType)
+            and isinstance(dst, _ir.TensorType)
+            and src.dtype in (DataType.FP32, DataType.INT32)
+            and dst.dtype in (DataType.FP32, DataType.FP16, DataType.BF16, DataType.INT8, DataType.UINT8)
+        ):
+            kw["_a5_acc_dtype"] = _torch_dtype(src.dtype)
+        if isinstance(src, _ir.TileType) and src.memory_space in (_ir.MemorySpace.Vec, _ir.MemorySpace.Mat):
+            kw["_dma_copy"] = True
+        if len(args) > 3 and isinstance(args[3], _ir.MakeTuple):
+            kw["_partition"] = arg_strs[3]
+        dest_view = getattr(dst, "tensor_view", None)
+        if dest_view is not None and dest_view.layout == _ir.TensorLayout.NZ:
+            kw["_nz"] = True
+            kw["_nz_c0"] = dest_view.c0
+        if len(args) >= 4:
+            control = args[-1].type
+            if isinstance(control, _ir.ScalarType):
+                kw["_runtime_scale" if control.dtype == DataType.FP32 else "_packed_scale"] = arg_strs[-1]
+            elif isinstance(control, _ir.TileType):
+                kw["_packed_scale"] = arg_strs[-1]
+        if (
+            "_packed_scale" in kw
+            and isinstance(dst, _ir.TensorType)
+            and dst.dtype in (DataType.HF8, DataType.FP8E4M3FN)
+        ):
+            raise ValueError("torch_codegen does not implement packed FIXPIPE control words for FP8 stores")
+    return kw
+
+
+def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> None:
+    op_name = op.op.name
+    args = op.args
+    _validate_reference_type(op.type)
+    is_extract = op_name == _ir.get_op("tile.extract").name
+    if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.ScalarType):
         if args[4].type.dtype != DataType.FP32:
             raise ValueError("torch_codegen does not implement packed FIXPIPE control words for tile.extract")
     if op_name == _ir.get_op("tile.assemble").name:
@@ -80,23 +135,11 @@ def _validate_reference_call(op: _ir.Call, backend: _backend.Backend | None) -> 
         or (len(args) == 2 and isinstance(args[1].type, _ir.ScalarType))
     ):
         raise ValueError("torch_codegen does not implement scalar FIXPIPE conversion for tile.move")
-    # A vector FIXPIPE epilogue uses packed control words. Ordinary move
-    # and store handlers would silently discard the per-channel conversion.
-    if (
-        (
-            len(args) == 5
-            and op_name == _ir.get_op("tile.extract").name
-            and isinstance(args[4].type, _ir.TileType)
-        )
-        or (len(args) == 2 and op_name == _ir.get_op("tile.move").name)
-        or (
-            len(args) == 4
-            and op_name == _ir.get_op("tile.store").name
-            and isinstance(args[3].type, _ir.TileType)
-        )
-    ):
+    if len(args) == 2 and op_name == _ir.get_op("tile.move").name:
         raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
-    if backend is not None and op_name == "tile.extract":
+    if len(args) == 5 and is_extract and isinstance(args[4].type, _ir.TileType):
+        raise ValueError(f"torch_codegen does not implement per-channel FIXPIPE conversion for {op_name}")
+    if backend is not None and is_extract:
         result = backend.check_op_support(op)
         if result.status == _backend.OpSupportStatus.Unsupported:
             raise ValueError(result.reason)
@@ -622,10 +665,20 @@ def _mask_valid_region(tensor, shapes, valid_shape):
         tensor._pypto_full_shape = shapes_t
     return tensor
 
-def _tile_load(tensor, offsets, shapes, valid_shape=None):
+def _tile_load(tensor, offsets, shapes, valid_shape=None, nz=False, nz_c0=None):
     offsets_t = _coerce_shape(offsets)
     shapes_t = _coerce_shape(shapes)
     slices = tuple(slice(o, o + s) for o, s in zip(offsets_t, shapes_t))
+    if nz:
+        c0 = nz_c0 or 32 // tensor.element_size()
+        if len(shapes_t) == 5:
+            panel = tensor[slices].transpose(-4, -3).transpose(-3, -2)
+            tile = panel.reshape(shapes_t[0] * shapes_t[2] * 16, shapes_t[1] * c0)
+            valid = _coerce_shape(valid_shape) if valid_shape is not None else shapes_t
+            return _mask_valid_region(tile, tile.shape, (valid[0] * valid[2] * 16, valid[1] * c0))
+        rows, cols = tensor.shape[-2:]
+        boxes = tensor.reshape(*tensor.shape[:-2], cols // c0, rows // 16, 16, c0)
+        tensor = boxes.transpose(-4, -3).transpose(-3, -2).reshape(tensor.shape)
     tile = tensor[slices].clone()
     actual_shape = tuple(tile.shape)
     # Pad to requested shape if source is smaller (boundary case)
@@ -639,15 +692,66 @@ def _tile_load(tensor, offsets, shapes, valid_shape=None):
     v_shape = tuple(min(v, a) for v, a in zip(v_shape, actual_shape))
     return _mask_valid_region(tile, shapes_t, v_shape)
 
-def _tile_store(tile, offsets, output_tensor, atomic=0):
+def _fixpipe_word_multiplier(words, width, dtype):
+    if isinstance(words, torch.Tensor):
+        bits = words.to(torch.int64)
+        if bits.ndim:
+            bits = bits.reshape(-1)[:width]
+    else:
+        word = int(words)
+        bits = torch.tensor(word if word < 1 << 63 else word - (1 << 64), dtype=torch.int64)
+    # The ordinary FP32 multiplier occupies bits 0..31. Wider output has
+    # no sign flag; signed INT8 sets bit 46. Other modes require an ISA model.
+    expected_high = 1 << 14 if dtype == torch.int8 else 0
+    if torch.any((bits >> 32) != expected_high):
+        raise ValueError("torch_codegen does not implement these packed FIXPIPE mode bits")
+    return bits.to(torch.int32).view(torch.float32)
+
+def _tile_store(tile, offsets, output_tensor, atomic=0, scale=None, relu=False, partition=None, nz=False,
+                a5_acc_dtype=None, packed_scale=None, dma_copy=False, nz_c0=None):
     offsets_t = _coerce_shape(offsets)
     valid_shape = getattr(tile, "_pypto_valid_shape", tuple(tile.shape))
-    slices = tuple(slice(o, o + s) for o, s in zip(offsets_t, valid_shape))
-    valid_slices = tuple(slice(0, s) for s in valid_shape)
+    value = _buffer_read(tile, valid_shape)
+    if relu:
+        value = torch.relu(value)
+    if dma_copy and value.dtype != output_tensor.dtype:
+        if value.element_size() != output_tensor.element_size():
+            raise ValueError("torch_codegen needs equal element widths for DMA bit reinterpretation")
+        value = value.view(output_tensor.dtype)
+    if packed_scale is not None:
+        scale = _fixpipe_word_multiplier(packed_scale, value.shape[-1], output_tensor.dtype)
+    if scale is not None:
+        if a5_acc_dtype is not None:
+            # A5 FIXPIPE reads the sign, exponent and top ten fraction bits of the FP32 scale.
+            bits = torch.as_tensor(scale, dtype=torch.float32).view(torch.int32)
+            scale = (bits & -8192).view(torch.float32)
+        value = value.float() * scale
+        dtype = output_tensor.dtype
+        if dtype in (torch.int8, torch.uint8):
+            limits = torch.iinfo(dtype)
+            value = value.round().clamp(limits.min, limits.max)
+        elif a5_acc_dtype != torch.float32:
+            limit = torch.finfo(dtype).max
+            value = value.clamp(-limit, limit)
+        value = value.to(dtype)
+    target = output_tensor
+    if nz:
+        c0 = nz_c0 or 32 // target.element_size()
+        rows, cols = value.shape
+        value = value.reshape(rows // 16, 16, cols // c0, c0).permute(2, 0, 1, 3)
+        if target.ndim != 5 or tuple(target.shape[-2:]) != (16, c0):
+            leading = target.shape[:-2]
+            parent_rows, parent_cols = target.shape[-2:]
+            target = target.view(*leading, parent_cols // c0, parent_rows // 16, 16, c0)
+            offsets_t = (*offsets_t[:-2], offsets_t[-1] // c0, offsets_t[-2] // 16, 0, 0)
+    if partition is not None and len(offsets_t) > 2 and not nz:
+        value = value.reshape(_coerce_shape(partition))
+    shape = (1,) * (len(offsets_t) - value.ndim) + tuple(value.shape)
+    slices = tuple(slice(o, o + s) for o, s in zip(offsets_t, shape))
     if atomic:
-        output_tensor[slices] += tile[valid_slices]
+        target[slices] += value.to(target.dtype)
     else:
-        output_tensor[slices] = tile[valid_slices]
+        target[slices] = value
     return output_tensor
 
 def _buffer_set_valid(buffer, valid_shape):
@@ -1055,13 +1159,34 @@ def _kw_dtype(kw: dict[str, Any]) -> str:
 
 def _handle_tile_load(a: list[str], kw: dict[str, Any]) -> str:
     # args: [tensor, offsets_tuple, shapes_tuple, valid_shape_tuple]
-    return f"_tile_load({a[0]}, {a[1]}, {a[2]}, {a[3]})"
+    options = ", nz=True" if kw.get("_nz") else ""
+    if kw.get("_nz_c0") is not None:
+        options += f", nz_c0={kw['_nz_c0']}"
+    return f"_tile_load({a[0]}, {a[1]}, {a[2]}, {a[3]}{options})"
 
 
 def _handle_tile_store(a: list[str], kw: dict[str, Any]) -> str:
     # args: [tile, offsets_tuple, output_tensor] or [tile, offsets_tuple, output_tensor, shapes]
     atomic = int(kw.get("atomic", 0))
-    return f"_tile_store({a[0]}, {a[1]}, {a[2]}, atomic={atomic})"
+    scale = kw.get("_runtime_scale")
+    if scale is None and "pre_quant" in kw:
+        scale = f"float({str(kw['pre_quant'])!r})"
+    options = "" if scale is None else f", scale={scale}"
+    if "_packed_scale" in kw:
+        options += f", packed_scale={kw['_packed_scale']}"
+    if kw.get("_dma_copy"):
+        options += ", dma_copy=True"
+    if kw.get("pre_relu"):
+        options += ", relu=True"
+    if "_partition" in kw:
+        options += f", partition={kw['_partition']}"
+    if kw.get("_nz"):
+        options += ", nz=True"
+    if kw.get("_nz_c0") is not None:
+        options += f", nz_c0={kw['_nz_c0']}"
+    if "_a5_acc_dtype" in kw and (scale is not None or "_packed_scale" in kw):
+        options += f", a5_acc_dtype={kw['_a5_acc_dtype']}"
+    return f"_tile_store({a[0]}, {a[1]}, {a[2]}, atomic={atomic}{options})"
 
 
 def _handle_create(a: list[str], kw: dict[str, Any]) -> str:
@@ -1767,6 +1892,7 @@ class TorchCodegen(_ir.IRVisitor):
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
         if backend_type is None and _backend.is_backend_configured():
             backend_type = _backend.get_backend_type()
+        self._a5_fixpipe = backend_type == _backend.BackendType.Ascend950
         self._backend: _backend.Backend | None = None
         self._hardware_c2v_split = False
         if backend_type is not None:
@@ -2113,7 +2239,7 @@ class TorchCodegen(_ir.IRVisitor):
 
         # Evaluate arguments
         arg_strs = [self._visit_expr_str(a) for a in op.args]
-        kw = dict(op.kwargs) if op.kwargs else {}
+        kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe)
 
         if self._visit_buffer_call(op, arg_strs):
             return

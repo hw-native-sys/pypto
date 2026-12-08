@@ -118,20 +118,22 @@ def quant_mx_raw(
     FP4 output halves physical and valid columns; native FP4 additionally
     requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
 
-    Both workspaces use the source dtype. Axis0 workspaces have valid shape
-    ``[valid_rows/32, valid_cols]`` and the same physical column stride as src.
-    Axis1 may use flat valid shape ``[1, valid_rows*valid_cols/32]``; FP16/BF16
-    OCP scaling capacity must round this group count up to 128 elements.
-    Workspaces are write-only. FP4E2M1X2 returns native carriers; MXFP8 returns
+    The source is row-major and unboxed. Both write-only workspaces use the source
+    dtype. Their physical storage covers the group count on axis1, doubled for
+    scaling on the unrolled FP32 path. Axis0 needs one source row pitch per
+    group row. The workspaces' own valid shapes do not determine these addresses.
+    Use a contiguous region within a workspace tile. PTOAS v0.79 rounds flat
+    axis1 scaling capacity to 128 elements for B16 or 64 for FP32. Boxed
+    workspaces require the PYPTO or DSA_RP memory planner in this version.
+    FP4E2M1X2 returns native carriers; MXFP8 returns
     INT8 carrier bytes. Exponents are flat by default on axis1 and grouped on axis0.
-    Set ``canonical_axis1=True`` for FP32 axis1 inputs with at least two valid
-    rows. This mode permits padded input columns and returns a UINT8
+    Set ``canonical_axis1=True`` for padded input columns and a UINT8
     exponent tile with valid shape ``[valid_rows, valid_cols/32]`` and a
-    32-byte aligned row stride. Both workspaces must hold a compact prefix
-    of ``valid_rows*valid_cols/32`` values with 32-byte aligned physical rows.
-    Use one flat workspace row when a grouped row is too narrow.
+    32-byte aligned row stride. PTOAS v0.79 accepts this mode for FP32 with
+    at least two valid rows and rejects flat axis1 B16 NV quantization.
     ``interleave=True`` interleaves adjacent axis0 exponent groups along columns;
-    FP16/BF16 physical and valid source rows must then be divisible by 64.
+    Physical and valid source rows must then be divisible by 64. PTOAS v0.79
+    accepts interleaved FP16/BF16 sources.
     """
     call_expr = _ir_ops.tquant_mx_raw(
         src.unwrap(),
@@ -162,7 +164,15 @@ def tmov_x2zz(
 
     ``tmp`` is a write-only workspace. Axis1 requires capacity
     ``64 + ceil(rows/16) * cols`` bytes (typically 32-byte-aligned by the
-    caller) and ``dst_rows``/``dst_cols`` for the ZZ ``[M, G]`` shape. Axis0
+    caller) and ``dst_rows``/``dst_cols`` for the ZZ ``[M, G]`` shape. Its
+    source is either the legacy-flat ``[1, dst_rows*dst_cols]`` exponent run or
+    an already-shaped ``[dst_rows, dst_cols]`` tile; a shaped multi-row source
+    must be compact, with its physical column stride equal to its valid column
+    count, because the exponents are read as one contiguous run. Either form
+    needs physical capacity for ``align16(dst_rows) * dst_cols`` bytes, since
+    the conversion zeroes the row padding in place: a shaped source for
+    ``dst_rows=17`` is physically ``[32, dst_cols]`` with valid
+    ``[17, dst_cols]``. Axis0
     (TMovDnTo2Zz) still requires a Vec tmp operand; use a minimal 32-byte-aligned
     pad.
     """

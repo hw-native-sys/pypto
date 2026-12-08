@@ -115,12 +115,12 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | ---- | ---- | ---- |
 | **内存** | `tile.get_block_idx` | 获取 block 索引（返回 UINT64 标量） |
 | - | `tile.load` | TensorType → TileType（DDR 到统一缓冲区） |
-| - | `tile.store` | TileType → TensorType（统一缓冲区到 DDR） |
+| - | `tile.store` | TileType → TensorType（Vec/Acc 写回 DDR，Ascend 910 还支持 Mat 写回 DDR）。Mat DMA 按位复制等位宽元素，源和目标采用匹配的 ND、DN 或 NZ 布局；平铺传输以完整的 32 字节块为单位。 |
 | - | `tile.move` | 在 memory space 之间搬移 tile（`target_memory`）—— 见 [tile.move 的结果 view](#tilemove-的结果-view) |
 | **逐元素** | `tile.add/sub/mul/div` | Tile-Tile 操作 |
 | - | `tile.adds/subs/muls/divs` | Tile-Scalar 操作。**常量**标量操作数会采用 tile 的元素 dtype（裸整数字面量否则会被解析为 `index`，而任何 `pto.t*s` 算子都不接受它）——但整数 tile 上的浮点字面量仍保持 FP32，以保留类型提升语义。显式的 `pl.const(v, dtype)` 属于用户的有意标注，与任何非常量表达式一样保持不变；非常量的 `index` 标量（循环变量、`pl.dim`）会被拒绝——需用 `pl.cast` 转换。`tensor.*s` 同理。 |
 | **一元** | `tile.sqrt` | 逐元素平方根 |
-| **量化** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 量化，返回 `{quant, FP8E8M0 scale}`。`dtype` 为 FP8E4M3FN（输入 FP16/BF16/FP32）或 FP4E2M1X2（输入仅 FP16/BF16）。axis1 将 `[M,K]` 转为 FP4 `[M,K/2]`；axis0 将 `[N,K]` 转为 `[K,N/2]`。scale 仍为 `[M,K/32]` / `[K/32,N]`。要求完整有效区域、`K % 64 == 0`、axis1 `M % 16 == 0`、axis0 `N % 32 == 0`；FP4 axis0 因 ISA carrier 行跨度还要求 `N % 64 == 0`。默认 `quant_scale_alg="ocp"`；FP16/BF16 的 NV 仅支持 axis0。Packed FP4 使用 PYPTO 或 DSA_RP 内存规划器。[Pass 13](../passes/15-lower_composite_ops.md) 生成 TQUANT 和指数 X-to-ZZ TMOV。FP4 tile 结果需经受支持的 Mat→Left/Right 放置后用于 `matmul_mx`；`tensor.matmul_mx` 也支持原生打包 FP4，逻辑 M/K/N 按 32/64/64 对齐（见 [FP4](../fp4.md)）。 `pl.tile.quant_mx_raw` 暴露原生 TQUANT 和 UINT8 指数，无上述 scale 分块对齐限制：axis1 允许任意正 M 和 K%32（原生 FP4 K%64）；支持静态部分有效区域（axis1 物理列须等于有效列）。 |
+| **量化** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 量化，返回 `{quant, FP8E8M0 scale}`。`dtype` 为 FP8E4M3FN（输入 FP16/BF16/FP32）或 FP4E2M1X2（输入仅 FP16/BF16）。axis1 将 `[M,K]` 转为 FP4 `[M,K/2]`；axis0 将 `[N,K]` 转为 `[K,N/2]`。scale 仍为 `[M,K/32]` / `[K/32,N]`。要求完整有效区域、`K % 64 == 0`、axis1 `M % 16 == 0`、axis0 `N % 32 == 0`；FP4 axis0 因 ISA carrier 行跨度还要求 `N % 64 == 0`。默认 `quant_scale_alg="ocp"`；FP16/BF16 的 NV 仅支持 axis0。Packed FP4 使用 PYPTO 或 DSA_RP 内存规划器。[Pass 13](../passes/15-lower_composite_ops.md) 生成 TQUANT 和指数 X-to-ZZ TMOV。FP4 tile 结果需经受支持的 Mat→Left/Right 放置后用于 `matmul_mx`；`tensor.matmul_mx` 也支持原生打包 FP4，逻辑 M/K/N 按 32/64/64 对齐（见 [FP4](../fp4.md)）。 `pl.tile.quant_mx_raw` 暴露原生 TQUANT 和 UINT8 指数，无上述 scale 分块对齐限制：axis1 允许任意正 M 和 K%32（原生 FP4 K%64）；支持静态部分有效区域（axis1 物理列须等于有效列）。 其工作区按物理容量校验，而非仅校验有效区域。 |
 | **变换** | `tile.slice` | 提取子 tile，静态 shape，可选动态 valid_shape |
 | - | `tile.extract` | 从 `src` 在 `(index_row, index_col)` 处提取子 tile，对应 TEXTRACT（Mat→Left/Right，Acc→Mat）。结果 layout 取自 `target_memory` 的隐式 view；`Left`/`Right` 例外，使用 TEXTRACT 侧的 L0 格式（与 `tile.move` 的 TMOV 侧不同）。Acc→Mat 的 FIXPIPE 窗口支持 `dtype`、标量 `pre_quant`（常量乘数、运行时 FP32 乘数或打包的 INT64/UINT64 控制字）和 `pre_relu`。窗口的起始列必须是 16 的整数倍，以满足 L0C 的 64 字节对齐要求。ReLU 在缩放之前执行。INT32→FP16 可直接在片上写出反量化的子块。A5 支持通过 `pre_quant` 传入打包的 `Mem.Scaling` tile。即使 `src` 是切片，第 `k` 个控制字也对应原始累加器的第 `k` 列。窗口的绝对起始列必须是 16 的整数倍常量。 |
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` 生成此 IR 操作。A5 标准 TEXTRACT 写入已有的连续、全有效 Left/Right 目标，并返回同一存储。与新分配结果的 `tile.extract` 不同，目标可为动态 L0 槽位视图。不支持保留父级 pitch 的半块拷贝。 |
@@ -147,31 +147,67 @@ Packed `FP4E2M1X2` 的 tile 字节别名需要 PYPTO 或 DSA_RP；PTOAS 0.65
 planner 要求；编排层另支持 shape 相同的 FP4/字节别名。
 Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
 
-### 按列 FIXPIPE 写回 {#per-column-fixpipe-writeback}
+### 累加器与 DMA 写回 {#per-column-fixpipe-writeback}
 
-`pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` 将按列量化融合到
-Acc→GM 的 ND 写回。`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
+向卷积布局的 GM 张量写回时，在目标张量上声明物理布局。Ascend950 支持
+`pl.NHWC`、`pl.NCHW`、`pl.NCDHW`，Ascend910 支持按完整内部通道块写回
+`pl.NC1HWC0`。例如，给定形状为 `[32, 32]` 的 INT32 Acc 和
+`out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`，
+`pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
+写入第 16–47 个通道和第 8–23 列（从 0 开始计数）。偏移与窗口大小均按声明的轴顺序填写；
+省略 `shapes` 时取整个目标张量的形状。使用逐列缩放 tile 写回卷积布局时，`atomic`、`cache` 和 `st_phase` 均须使用默认值。
+A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验问题由 [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) 跟踪。
+
+`pl.store(tile, offsets, out, ...)` 和 `pl.tile.store(tile, offsets, out, ...)` 都生成
+`pto.tstore` 并返回 `out`。源 tile 所在的存储区和目标元素类型决定写回方式。
+
+| 源和量化参数 | Ascend 910（A2/A3） | Ascend 950（A5） |
+| ------------ | ------------------- | ---------------- |
+| Vec DMA | 支持等位宽搬运，NZ 按完整分形块写回 | NZ 还支持原生 8 位浮点类型 |
+| Mat DMA | 支持 ND、DN、NZ。平铺 DMA 按完整的 32 字节块搬运，内轴步长为 1 | PTOAS 接受 Vec 和 Acc 源 |
+| Acc，无缩放 | FP32 → FP32、FP16 或 BF16。INT32 → INT32 | 同 A2/A3 |
+| Acc，标量或逐列缩放 | FP32 → INT8、UINT8。INT32 → INT8、UINT8、FP16 | FP32 → INT8、UINT8、FP16、BF16、FP32、FP8E4M3FN、HF8。INT32 → INT8、UINT8、FP16、BF16 |
+| `Mem.Scaling` 中的逐列控制字 | 2 KiB（256 个字） | 4 KiB（512 个字） |
+| 写回缓存提示 | 默认 | `NORMAL_FIRST_VICTIM`、`NORMAL_LAST_VICTIM`、`NORMAL_PERSISTENT`、`NOT_ALLOC_CLEAN` |
+
+所有列共用系数时，传入 Python 数值或 FP32 标量。传入有明确 INT64/UINT64 类型的标量时，
+其位模式作为打包的硬件控制字。使用不同列系数时，将一行打包的 INT64/UINT64 加载到 Mat，
+再移到 `pl.Mem.Scaling`。物理列数补齐到 16 的倍数，每个有效 Acc 列至少需要一个有效控制字。
+FBUF 用 PYPTO 或 DSA_RP 规划器分配。
+
+向高维 ND 张量中的矩阵写回时，分区形状的各个前导维取 1，例如在 `[batch, row, col]` 写入
+`[1, rows, cols]`。Acc 写入 NZ 时，起始列须位于目标 C0 边界。只写一个 C0 块时可在 16 行对齐的位置写入部分行，跨多个 C0 块时须覆盖该 panel 的所有行。
+当编译器能证明列数满足对齐要求且源和目标窗口均在边界内时，Acc 的有效列数可以是运行时表达式。普通写回的列数为 0 时，GM 中的值保持不变。
+
+`pre_relu=True` 在缩放前执行 ReLU。`st_phase=pl.STPhase.Partial` 检查 final 生产者的
+unit flag，`pl.STPhase.Final` 将其清除。A2/A3 和 A5 的 PTO-ISA 也支持逐列控制与这两个
+阶段组合。PyPTO 会在逐列 `pto.tstore` 上保留指定阶段。PTOAS 0.80 在汇编时拒绝这个组合，
+默认阶段可以汇编。见 [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808)。
+原子加按转换后的 GM 类型累加，目标类型支持 FP32、FP16、BF16、INT32、INT16、INT8，
+具体组合还须满足上表的搬运和转换要求。
+
+A5 转为 FP16、BF16、INT8、UINT8 或 FP32 时，使用 FP32 系数的符号位、指数和最高 10 位尾数。
+FP32 累加值写入浮点目标时可能溢出为无穷大。INT32 累加值写入 FP16 或 BF16 时饱和到有限范围。
+写入整数目标时，先就近取偶并饱和，再执行可选的原子加。
+
+`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)` 将转换结果写到
 NZ Mat tile，供后续 Cube 运算消费。通过 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)`
 可将转换后的窗口写入已有的非紧凑 NZ Mat tile。Acc 的行必须完全有效，有效宽度和列偏移（包括运行时偏移）均须按目标类型的 32 字节对齐。
-第一个缩放参数对应源窗口的第一列。这三个操作均可通过 `pre_relu=True` 在转换前
+第一个缩放参数对应源窗口的第一列。这两个 Mat 操作均可通过 `pre_relu=True` 在转换前
 对累加器应用 ReLU。
 
 Ascend910 的 INT32→INT16 写回读取 INT64/UINT64 控制字的第 35 至 32 位，算术右移位数为该字段加一。Python 数字及 FP32 标量用作乘数。
 在 Ascend950 上，`tile.move` 设置 `slayout=pl.TileLayout.none_box` 并指定行主或列主 `blayout` 即可输出 ND 或 DN Mat，目标行距或列距须按 32 字节对齐。
-对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。TINSERT 和 TEXTRACT 没有此参数。
+对标记为 Final 的累加器，整块 Acc→Mat 移动可传 `st_phase=pl.STPhase.Partial` 检查并保留标志，再用 `pl.STPhase.Final` 检查并清除。PTO-ISA 的 Acc→Mat TINSERT 和 TEXTRACT 也支持这两个阶段。
+PTOAS 0.79 会丢弃它们的阶段，因此 PyPTO 仅在整块移动上公开该参数。在 A5 上，PyPTO 可用 TEXTRACT 将 FP32 累加器窗口转换为 HiF8，通过 `tile.extract` 写到 Mat，
+或通过 `tpush_to_aiv(..., split=0, src_offset=...)` 写到单个 Vec 通道。
+两种写法的 `pre_quant` 均接受标量或逐列 Scaling tile。PTOAS 0.79 会在汇编阶段拒绝这两种转换。
+见 [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) 和 [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810)。
 
 在 Ascend910 和 Ascend950 上，INT32 Acc 移动到 FP16 Mat 时可传入 `pre_quant=0.25` 等标量，为所有列应用同一缩放系数。
 Ascend910 支持 INT32 到 FP16、INT8 或 UINT8，以及 FP32 到 INT8。Ascend950 支持 INT32 或 FP32 到 FP16、BF16、INT8 或 UINT8，以及 FP32 到 HF8 或 FP8E4M3FN。
 传入 FP32 标量可在运行时指定倍率，传入 INT64/UINT64 标量可直接使用打包的 FIXPIPE 控制字。
 使用 `pl.tile.set_validshape` 更新 Acc 的有效形状后，将返回的句柄传给带缩放的 `tile.move`。Mat 结果会继承该有效区域。
-
-先将一行打包的 INT64 或 UINT64 量化参数加载到 Mat，再移动到
-`pl.Mem.Scaling` 得到 `scale`。参数 tile 的物理列数必须是 16 的倍数，且每个有效 Acc 列至少需要一个有效的
-参数字。FIXPIPE 缓冲区（Ascend910 为 2 KiB，Ascend950 为 4 KiB）独立于 MX scale 缓冲区，由 PyPTO 内存规划器分配。
-
-向 `tile.store` 或 `tile.assemble` 的 `pre_quant` 传数值表示所有列共用一个 scale。按列量化的 store
-执行普通覆盖写，使用默认的写回阶段和缓存策略。INT32 Acc 可转换为 FP16、BF16、INT8 或 UINT8。
-FP32 Acc 还支持 FP8E4M3FN 和 HF8，写回 GM 时也可输出 FP32。
 
 ### 逐行整数反量化（Ascend910 和 Ascend950）
 
@@ -180,13 +216,13 @@ FP32 Acc 还支持 FP8E4M3FN 和 HF8，写回 GM 时也可输出 FP32。
 | `tile.dequant` | 行主序有符号 INT8 或 INT16 tile，以及 FP32 scale 和 offset 列 tile | 物理形状和有效形状均与源 tile 相同的 FP32 tile |
 
 `pl.tile.dequant(src, scale, offset)` 生成 `pto.tdequant`，对每个有效元素计算
-`(float(src[i,j]) - offset[i,0]) * scale[i,0]`。scale 和 offset 均只有一列有效数据，
+`(float(src[i,j]) - offset[i,0]) * scale[i,0]`。scale 和 offset 取每个有效行的第 0 列，包括形状为 `[rows, 8]` 的行主序或列主序参数 tile；
 有效行数与源 tile 相同。由于 PTO ISA 指令使用同一个模板类型，scale 和 offset 必须使用相同的物理形状和布局。
 系数视图（包括 reshape 和显式缩小有效形状的 subview）在降低前被复制到具有对齐物理行数且形状一致的 FP32 列 tile。
 拷贝按原视图的步长读取有效系数。
 
-A5 指令始终读取完整的 64 元素源向量，包括最后不足 64 列的部分。两个后端均要求源 tile 的物理行按 32 字节对齐，
-物理列数至少达到有效列数向上取整到 64 的倍数后的值。有效列数在运行时确定时，物理列数须为 64 的倍数。
+两个后端均要求源 tile 的物理行按 32 字节对齐。Ascend910 根据有效列数掩蔽尾块。
+Ascend950 始终读取完整的 64 元素源向量。最后一次读取需落在源 tile 的物理容量内，可以增加物理列数，也可以在有效行后预留足够的空行。
 例如，对于形状为 `[16, 96]` 的张量，`pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 会分配所需的物理列数，并读取 96 列有效数据。
 

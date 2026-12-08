@@ -291,7 +291,7 @@ assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 
 Explicit `compile()` specializes and caches a program; calling the returned
 program dispatches it with `RunConfig`. This supports host tensors on device or
-simulator platforms, as in `examples/beginner/01_hello_world.py`. Direct
+simulator platforms, as in `examples/basics/01_hello_world.py`. Direct
 `@pl.jit` calls instead require `pypto.torch.init()` and NPU tensors; see
 [Torch eager kernels](../dev/runtime/kernel-mode.md).
 
@@ -325,4 +325,4 @@ effect.
 - [Language Guide](language/index.md) — the full surface: tile-level authoring, `pl.load` / `pl.store`, memory spaces, and the `@pl.function` / `@pl.program` form `@pl.jit` specializes into.
 - [Operations](ops/index.md) — the operator surface across `pl.*`, `pl.tensor.*`, and `pl.tile.*`.
 - [Running on Device](00-getting_started.md) — resident device tensors, explicit dispatch, benchmarking, distributed execution.
-- `examples/beginner/` and `examples/intermediate/` — tile-level kernels in the same `@pl.jit` idiom.
+- `examples/basics/` and `examples/kernels/` — tile-level kernels in the same `@pl.jit` idiom.

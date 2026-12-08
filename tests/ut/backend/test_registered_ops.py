@@ -49,6 +49,7 @@ def test_backend_inventory_preserves_architecture_exclusions():
             "tile.gemv_mx",
             "tile.gemv_mx_acc",
             "tile.gemv_mx_bias",
+            "tile.bind_reserved_mat",
             "tile.bind_scale_addr",
             "tile.extract_into",
             "tile.quant",

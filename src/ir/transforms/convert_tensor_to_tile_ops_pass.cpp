@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/utils/narrow_loop_carry.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 #include "src/ir/transforms/tensor_to_tile/internal.h"
 
 namespace pypto {
@@ -76,6 +77,7 @@ Pass ConvertTensorToTileOps() {
       // their bodies and signatures intact.
       if (ShouldConvertTensorToTileOps(func)) {
         auto result = TransformIncoreFunction(func);
+        result.func = resident_mat::Place(result.func);
         all_added_outputs.emplace(func->name_, std::move(result.added_outputs));
         all_transformed_funcs.emplace(func->name_, result.func);
         functions_phase1.push_back(result.func);

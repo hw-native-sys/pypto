@@ -418,7 +418,7 @@ later unrolls the batched form into per-batch 2D ops.
 
 ### Row-wise integer quantization
 
-`pl.quant(src, scale, offset=None)` and `pl.dequant(src, scale, offset)` accept either tensors or tiles. Both use FP32 coefficient columns of shape `[rows, 1]`. Tensor coefficients need a positive, compile-time row capacity and may have a dynamic valid row count. On Ascend950, quantization rounds `src * scale` to saturated INT8, or `src * scale + offset` to saturated UINT8, rounding ties to even. On Ascend910 and Ascend950, dequantization computes `(float(src) - offset) * scale` for signed INT8 or INT16 input. Tensor calls lower to the existing tile operations and retain the source valid region. The physical tile must cover all 64-column vector reads.
+`pl.quant(src, scale, offset=None)` and `pl.dequant(src, scale, offset)` accept either tensors or tiles. Tensor calls use FP32 coefficient columns of shape `[rows, 1]`. Tile dequantization also accepts wider unboxed coefficient tiles and reads column zero. Tensor coefficients need a positive, compile-time row capacity and may have a dynamic valid row count. On Ascend950, quantization rounds `src * scale` to saturated INT8, or `src * scale + offset` to saturated UINT8, rounding ties to even. On Ascend910 and Ascend950, dequantization computes `(float(src) - offset) * scale` for signed INT8 or INT16 input. Tensor calls lower to the existing tile operations and retain the source valid region. On Ascend950, the physical tile must cover all 64-column vector reads.
 
 ### MX block-scale matmul (Ascend950)
 
@@ -451,11 +451,11 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 
 #### MX / Ascend950: pto-isa constraints
 
-Cube uses separate `TileType::ScaleLeft` and `TileType::ScaleRight` buffers. The logical scale fractal is 32. Loads use `TLoadMxCube*` (AZZ2ZZ) for row-major `mx_a_zz` or col-major `mx_b_nn`. `TMov` `CommonCheckMX` allows UINT8 Mat to FP8E8M0 scale moves. Fill scales only after the destination has been bound to the corresponding Left/Right address. `GetScaleAddr` supplies this address at runtime; a direct scale extraction can instead use the statically paired A5 address. The provisional allocation is no longer used after runtime binding.
+Cube uses separate `TileType::ScaleLeft` and `TileType::ScaleRight` buffers. The logical scale fractal is 32. Loads use `TLoadMxCube*` (AZZ2ZZ) for row-major `mx_a_zz` or col-major `mx_b_nn`. `TMov` `CommonCheckMX` allows UINT8 Mat to FP8E8M0 scale moves. Fill scales only after the destination has been bound to the corresponding Left/Right address. At level3 the scale allocation uses the corresponding payload byte address shifted right by four.
 
 #### MX / Ascend950: PTOAS constraints
 
-PTOAS uses one `loc=scaling`. EmitC recovers the side. UINT8 in that location selects Fixpipe scaling, so promote during the shape-matched Mat-to-scale `tmov`. Reshape flat `[1,G]` scales to the logical A or B shape while they are still UINT8 in Mat. `PTOA5NormalizeTMovPass` moves `tget_scale_addr` before a Mat-to-scale `tmov` fill. For direct `textract` of packed FP8E8M0 scales, codegen binds the destination before the write (or statically pairs the allocation). Codegen emits logical rank-2 `make_tensor_view` with `#pto.layout` (PTOAS InferPTOLayout and EmitC map it to physical packing). PTOAS supports `pto.tmatmul.mx`, `.acc`, `.bias`, `pto.tget_scale_addr`, and `pto.tquant.mx` via [LowerCompositeOps](../passes/15-lower_composite_ops.md).
+PTOAS uses one `loc=scaling`. EmitC recovers the side. UINT8 in that location selects Fixpipe scaling, so promote during the shape-matched Mat-to-scale `tmov`. Reshape flat `[1,G]` scales to the logical A or B shape while they are still UINT8 in Mat. MX Cube programs require the PYPTO or DSA_RP memory planner. Codegen assigns the scale address before any Mat-to-scale move or direct scale extraction.
 
 ### Tile-only GEMV family (A2/A3)
 
@@ -510,7 +510,7 @@ whose unit flags the MAD did not set. Use a matching accumulator window, or
 keep the update partial until the whole valid rectangle is finalized.
 
 On a unit-flag-aware path, the final accumulator producer must be paired with
-`pl.store(..., st_phase=pl.STPhase.Final)`, or on A5
+a GM store or whole Acc-to-Mat move with `st_phase=pl.STPhase.Final`, or on A5
 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`. The final producer sets the unit flag
 and the final store checks and clears it; a plain store intentionally keeps the
 default `pl.STPhase.Unspecified` behavior. A check-only peer TMOV may
@@ -519,7 +519,8 @@ bind the final producer's result and store that exact value in the same
 straight-line control-flow region. A missing or mismatched pair is rejected
 before code generation because it can otherwise stall device execution.
 Before its matching store clears the flag, a final result may be
-forwarded through a plain SSA alias or read by a check-only peer writeback. This
+forwarded through a plain SSA alias or read by a GM, Mat, or supported peer writeback with `st_phase=pl.STPhase.Partial`.
+Each Partial store may write another output region and leaves the flag set. This
 also prevents a view or copy from hiding an unsafe accumulator reuse. A complete pair inside a branch or loop body is supported; carrying a
 pending final result across a branch, loop, or scope boundary is rejected.
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) preserves this contract:
@@ -812,7 +813,7 @@ See [TPUSH/TPOP ISA Reference](../../reference/pto-isa/01-tpush_tpop.md) and [Bu
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | An AIV-local session reusable across peers and transfer directions |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | A pair containing an alias of the local destination and a completion event |
 | `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window |
+| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
 | `pld.system.wait_event(event[, session])` | A BOOL success flag after waiting in the issuing kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement registering the event for completion by the issuing task |
 

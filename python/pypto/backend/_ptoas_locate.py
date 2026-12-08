@@ -21,7 +21,7 @@ from pypto._environment import toolchain_probe_env
 # the `PTOAS_VERSION` pin in toolchain/versions.env that CI installs, since an
 # installed PyPTO wheel does not ship that file.
 # tests/ut/backend/test_ptoas_locate.py fails when they differ.
-PTOAS_MIN_VERSION = "v0.79"
+PTOAS_MIN_VERSION = "v0.80"
 PTOAS_RELEASES_URL = "https://github.com/hw-native-sys/PTOAS/releases"
 
 # `ptoas --version` prints e.g. "ptoas 0.61"; a dev build may append a suffix.
@@ -67,17 +67,21 @@ def _parse_version(text: str) -> tuple[int, ...]:
     return tuple(int(part) for part in text.removeprefix("v").split("."))
 
 
-def check_ptoas_version(ptoas_bin: str) -> str:
+def check_ptoas_version(ptoas_bin: str, *, refresh: bool = False) -> str:
     """Reject a ``ptoas`` older than :data:`PTOAS_MIN_VERSION`.
 
     Older assemblers can reject generated instruction forms or produce incorrect
-    code. The ``ptoas --version`` probe runs once per executable per process.
-    Concurrent callers wait for that result instead of re-probing.
-    A failed check is not remembered, so fixing ``PTOAS_ROOT`` takes effect.
+    code. The ``ptoas --version`` probe runs once per executable per process
+    unless ``refresh=True`` is requested (for example after tool-selection
+    context such as ``PATH`` or ``cwd`` changed). Concurrent callers wait for
+    that result instead of re-probing. A failed check is not remembered, so
+    fixing ``PTOAS_ROOT`` takes effect.
 
     Args:
         ptoas_bin: Path to the ``ptoas`` executable, e.g. from
             :func:`find_ptoas_binary`.
+        refresh: When ``True``, bypass any cached result for ``ptoas_bin``,
+            evicting stale cache state before re-probing.
 
     Returns:
         The probe's complete ``--version`` text. Callers identifying the
@@ -95,7 +99,9 @@ def check_ptoas_version(ptoas_bin: str) -> str:
         # repointed symlink can make one path string name a different ptoas.
         # The probe itself still runs the unresolved path, as callers do.
         cache_key = os.path.realpath(ptoas_bin)
-        if cache_key in _verified_binaries:
+        if refresh:
+            _verified_binaries.pop(cache_key, None)
+        elif cache_key in _verified_binaries:
             return _verified_binaries[cache_key]
         install_hint = (
             f"Install PTOAS {PTOAS_MIN_VERSION} or newer from {PTOAS_RELEASES_URL} "

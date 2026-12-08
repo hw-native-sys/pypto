@@ -285,7 +285,7 @@ MIGRATION_FAMILIES = (
         ),
     ),
     MigrationFamily(
-        "G15: A5 quantization, MX and scale binding",
+        "G15: A5 quantization, MX and address binding",
         (
             "tile.matmul_mx",
             "tile.matmul_mx_acc",
@@ -294,6 +294,7 @@ MIGRATION_FAMILIES = (
             "tile.gemv_mx_acc",
             "tile.gemv_mx_bias",
             "tile.bind_scale_addr",
+            "tile.bind_reserved_mat",
             "tile.extract_into",
             "tile.quant",
             "tile.tget_scale_addr",
@@ -391,6 +392,7 @@ MIGRATION_FAMILIES = (
             "pld.tile.put",
             "pld.system.make_session",
             "pld.tile.get_async",
+            "pld.tile.put_async",
             "pld.system.defer_wait_event",
             "pld.tensor.get_async",
             "pld.tensor.put_async",

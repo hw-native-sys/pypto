@@ -9576,5 +9576,75 @@ class TestChainedInPlaceIfPhis:
         )
 
 
+def test_input_rmsnorm_keeps_four_stages_and_shared_scratch():
+    """Keep four pipelined RMSNorm reductions within the legacy Tile IR UB budget."""
+    BATCH = 16
+    HIDDEN = 8192
+    RMSNORM_K_CHUNK = 512
+    EPS = 1e-6
+    HIDDEN_INV = 1.0 / HIDDEN
+
+    @pl.jit
+    def input_rmsnorm(
+        hidden_states: pl.Tensor[[BATCH, HIDDEN], pl.BF16],
+        input_rms_weight: pl.Tensor[[1, HIDDEN], pl.FP32],
+        normed_states: pl.Out[pl.Tensor[[BATCH, HIDDEN], pl.BF16]],
+    ) -> pl.Tensor[[BATCH, HIDDEN], pl.BF16]:
+        """Two-pass RMSNorm: variance reduction, then normalisation × gamma."""
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="rmsnorm"):
+            partial_sq = pl.full([1, BATCH], dtype=pl.FP32, value=0.0)
+
+            for kb in pl.pipeline(HIDDEN // RMSNORM_K_CHUNK, stage=4):
+                k0 = kb * RMSNORM_K_CHUNK
+                x_chunk = pl.cast(hidden_states[:, k0 : k0 + RMSNORM_K_CHUNK], target_type=pl.FP32)
+                partial_sq = pl.add(
+                    partial_sq,
+                    pl.reshape(pl.row_sum(pl.mul(x_chunk, x_chunk)), [1, BATCH]),
+                )
+
+            variance = pl.reshape(pl.add(pl.mul(partial_sq, HIDDEN_INV), EPS), [BATCH, 1])
+            inv_rms = pl.recip(pl.sqrt(variance))
+
+            for kb in pl.pipeline(HIDDEN // RMSNORM_K_CHUNK, stage=4):
+                k0 = kb * RMSNORM_K_CHUNK
+                x_chunk = pl.cast(hidden_states[:, k0 : k0 + RMSNORM_K_CHUNK], target_type=pl.FP32)
+                gamma = input_rms_weight[:, k0 : k0 + RMSNORM_K_CHUNK]
+                normed = pl.col_expand_mul(pl.row_expand_mul(x_chunk, inv_rms), gamma)
+                normed_states = pl.assemble(normed_states, pl.cast(normed, target_type=pl.BF16), [0, k0])
+        return normed_states
+
+    # Each stage reduces sequentially, so one 32 KiB scratch allocation can serve all four.
+    backend.reset_for_testing()
+    try:
+        with passes.PassContext([], enable_buffer_ir=False):
+            post_pass = input_rmsnorm.lower()
+    finally:
+        backend.reset_for_testing()
+    function = post_pass.get_function("rmsnorm")
+    assert function is not None
+    scratch_bases: list[ir.Var] = []
+    allocation_bytes: list[int] = []
+
+    class Storage(ir.IRVisitor):
+        def visit_call(self, op: ir.Call) -> None:
+            if op.op.name == ir.get_op("tile.row_sum").name:
+                scratch = op.args[1]
+                assert isinstance(scratch.type, ir.TileType)
+                assert scratch.type.memref is not None
+                scratch_bases.append(scratch.type.memref.base_)
+            elif op.op.name == ir.get_op("tile.alloc").name:
+                size = op.args[1]
+                assert isinstance(size, ir.ConstInt)
+                allocation_bytes.append(size.value)
+            super().visit_call(op)
+
+    Storage().visit_stmt(function.body)
+    assert len(scratch_bases) == 4, "Preserve the original four-stage reduction schedule"
+    assert all(base.same_as(scratch_bases[0]) for base in scratch_bases), (
+        "Sequential reductions must retain scratch reuse"
+    )
+    assert sum(allocation_bytes) <= 188416, "The original schedule must fit the 910 UB budget"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

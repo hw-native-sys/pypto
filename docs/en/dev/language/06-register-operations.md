@@ -131,19 +131,25 @@ and active-lane counts. No table entry implies support for other dtypes.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `load(tile, offset=0, *, lanes)` | `tile`: source Tile in Vec UB memory. `offset`: starting element index (INDEX Scalar or integer literal). Reads `lanes` consecutive elements. | VecReg with `lanes` and Tile dtype | `T` + FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, FP8E5M2 |
+| `load(tile, offset=0, *, lanes, block_stride=None)` | Read `lanes` consecutive elements or whole 32-byte blocks from a Vec UB Tile. `offset` is the starting element index (INDEX Scalar or integer literal). | VecReg with `lanes` and Tile dtype | `T`. Contiguous loads also accept FP4E2M1X2, FP4E1M2X2, FP8E4M3FN, and FP8E5M2. |
 | `store(tile, offset=0, value=None, mask=None, *, block_stride=None)` | `tile`: destination Vec Tile. `offset`: starting element index. `value`: required VecReg despite the Python default. `mask`: optional write mask. Only active lanes are written; other destination elements are preserved. | Tile alias of `tile` | `T`; value and Tile dtype must match |
 
 `block_stride` is an optional positive static integer in `[1, 32767]`, measured
-in **32-byte blocks**; `offset` remains in elements. Omission preserves the
-contiguous store. For element size `E`, block width `B = 32 / E`, active lane
-`i` writes element `offset + (i // B) * block_stride * B + i % B`.
+in **32-byte blocks**. The `offset` is in elements. Omitting the stride selects
+contiguous access. For element size `E` and block width `B = 32 / E`, lane
+`i` addresses element `offset + (i // B) * block_stride * B + i % B`.
+A block-strided load requires `lanes` to be a multiple of `B` and each
+accessed block to be initialized. PTOAS lowers it to `vsldb`.
+The compiler proves sparse initialization up to 256 blocks or initialized
+intervals per access. A fully initialized bounding interval also proves the
+load safe.
 Inactive lanes and gaps retain their prior contents. Static bounds include the
 last strided block; initialization checks credit only active written blocks.
 Dynamic offsets remain caller-managed. The memory-effect query returns the
 conservative bounding interval, including gaps, for dependency/lifetime analysis.
-PyPTO emits the stride as an `i16` operand and a predicate with the vector's lane count.
-If the mask is omitted, PyPTO emits `PAT_ALL`. PTOAS lowers BF16 block-stride stores to `vsstb`.
+For both operations, PyPTO emits the stride as an `i16` operand.
+A block-strided `reg.store` also emits a predicate with the vector's lane count,
+using `PAT_ALL` when the mask is omitted. PTOAS lowers BF16 block-stride stores to `vsstb`.
 For example, `pl.reg.store(dst, 16, values, mask, block_stride=16)` writes
 128 BF16 lanes into eight NZ panels at element offsets `16, 272, ..., 1808`.
 Dynamic stride scalars are not exposed in this initial API.
@@ -314,7 +320,7 @@ and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/C
 
 Squeeze-store uses physical micro instructions for its alignment state. A
 register scope containing a stream uses physical register codegen throughout.
-It currently supports full 256-byte loads/stores,
+It currently supports contiguous full 256-byte loads/stores,
 scalar broadcast, index generation, reinterpretation, comparisons, selection,
 mask generation/logic, and squeeze. Other operations or partial register shapes
 are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
@@ -341,7 +347,7 @@ inputs and zeroes inactive result lanes.
 | `add` | `lhs + rhs` | `T` |
 | `sub` | `lhs - rhs` | `T` |
 | `mul` | `lhs * rhs` | FP16, BF16, FP32, INT16, UINT16, INT32, UINT32 |
-| `div` | `lhs / rhs` | `F` |
+| `div` | `lhs / rhs` | `F + I16_32` |
 | `minimum` | Elementwise minimum | `T` |
 | `maximum` | Elementwise maximum | `T` |
 
@@ -480,8 +486,8 @@ with pl.reg_scope():
 
 ## Dtype conversion
 
-`convert(value, *, dtype, rounding=None, saturate=None)` returns a VecReg with the
-same lanes and destination `dtype`, except packed FP4 decoding doubles the lane count. `value` is the source VecReg. `rounding`
+`convert(value, *, dtype, mask=None, rounding=None, saturate=None)` returns a VecReg with the
+destination `dtype` and preserves the lane count for ordinary conversions. Packed FP4 decoding doubles the lane count and encoding halves it. `value` is the source VecReg. `rounding`
 selects rounding for supported narrowing conversions; `saturate` explicitly
 chooses saturation. They are not universal flags: only the pairs below accept them.
 
@@ -516,18 +522,34 @@ chooses saturation. They are not universal flags: only the pairs below accept th
 | FP32 | FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
 | FP16 / BF16 | FP8E4M3FN / FP8E5M2 | R/A/H/Z (DSL default R) | Required (True or False) |
 | FP8E4M3FN / FP8E5M2 | FP16 / BF16 | Must be omitted | Must be omitted |
+| HF8 | FP32 / FP16 / BF16 | Must be omitted | Must be omitted |
+| FP32 / FP16 | HF8 | Must be omitted | Required (True or False) |
+| BF16 | FP4E2M1X2 / FP4E1M2X2 | R/A/F/Z/C (DSL default R) | Must be omitted |
+| INT32 | UINT16 / UINT8 | Must be omitted | Required (True or False) |
+| INT16 | UINT8 | Must be omitted | Required (True or False) |
+| UINT32 | INT16 | Must be omitted | Required (True or False) |
+| UINT32 / UINT16 | INT8 | Must be omitted | Required: False |
 
 R rounds to nearest with ties to even; A rounds away from zero; F rounds
 toward negative infinity; C toward positive infinity; Z toward zero and H rounds half up where listed.
 `saturate=True` selects saturation (clamping to the target range);
 `saturate=False` selects non-saturating conversion.
-Same-dtype DSL conversion returns the original register if both optional
-attributes are omitted. Other dtype pairs are rejected.
-FP8 conversions preserve logical lanes as compact FP8 values.
+Every supported conversion accepts a `mask` with one predicate per source
+lane. Inactive source lanes produce zero. A packed FP4 source predicate governs
+both BF16 outputs from that byte. For BF16-to-FP4 encoding, each predicate
+governs one BF16 value before adjacent lanes are packed.
+PyPTO normally passes the source predicate directly to `pto.vmi.vcvt`.
+For integer widening and non-saturating integer narrowing, PTOAS v0.79
+uses operations without a predicate operand. PyPTO clears inactive source
+lanes with a predicated bitwise operation before converting. Packed FP4
+encoding also clears inactive BF16 lanes before pairing. Omitting `mask`
+converts all logical lanes.
+`convert` requires different source and destination dtypes.
+FP8 and HF8 conversions preserve logical lanes as compact byte values.
 Use `interpret_cast(result, dtype=pl.UINT8)` to store their raw bytes through
-an integer Tile. FP8 arithmetic and direct register stores remain unsupported.
-Packed FP4-to-BF16 converts each carrier to a native VMI `bf16x2` element, then
-reinterprets it as two consecutive BF16 lanes; no lookup table is used.
+an integer Tile. FP8 and HF8 arithmetic and direct register stores remain unsupported.
+Packed FP4 conversion uses native VMI `bf16x2` for each pair of adjacent BF16
+lanes. Use `interpret_cast(result, dtype=pl.UINT8)` to store the packed bytes.
 
 Raw IR/Builder calls must supply normalized rounding explicitly
 where required; the defaults above are supplied by the DSL wrapper.
@@ -657,7 +679,7 @@ instructions without a corresponding listed API are not exposed through `pl.reg`
 
 | API | PTOAS operation | Contract |
 | --- | --------------- | -------- |
-| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | Preserve every bit, without numeric conversion. Source and destination use `T`; result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
+| `interpret_cast(value, *, dtype)` | `vinterpret_cast` | Preserve every bit. The destination uses `T`. The source can use `T`, FP8E4M3FN, FP8E5M2, or HF8. Packed FP4 (FP4E2M1X2 or FP4E1M2X2) can be reinterpreted as UINT8 only. Result lanes equal `input_lanes * input_bits / output_bits`, which must be integral. |
 | `chist(acc, source, mask)` | `vchist` | `result[b] = acc[b] + count(active source <= b)`, modulo 65536. |
 | `dhist(acc, source, mask)` | `vdhist` | `result[b] = acc[b] + count(active source == b)`, modulo 65536. |
 | `create_group_mask(active_elems_per_group, *, num_groups, group_size)` | `create_group_mask` | Return a BOOL MaskReg with `num_groups * group_size` lanes. Lane `i` is active iff `i % group_size < active_elems_per_group`. |
@@ -677,12 +699,12 @@ is an INDEX scalar or integer literal in `[0, group_size]`; dynamic counts are
 supported and callers must keep them in range. Constant counts are validated.
 These four APIs have no `pmode` argument and access no UB memory themselves.
 
-PTOAS 0.70 restricts **dynamic** grouped masks to power-of-two `group_size`
-and 32-bit consumers (b32 mask granularity). Use constant active counts for
-byte/halfword consumers, including histograms. Other dynamic granularities
-are rejected by PTOAS lowering. VF helpers support mixed Tile dtypes through
-typed pointers derived from one shared UB base; offsets use each Tile's own
-element width.
+On A5, dynamic grouped masks require a power-of-two `group_size` and support
+8-, 16-, and 32-bit consumers, including UINT8 histogram inputs. For other
+positive group sizes, pass a constant active count.
+
+VF helpers derive typed pointers from one shared UB base and express offsets
+in each Tile's own elements.
 
 The optional `base_offset` is a scalar INDEX offset in source/destination elements,
 added to the Tile view origin before applying the unsigned vector indices.

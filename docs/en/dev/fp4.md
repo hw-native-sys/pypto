@@ -67,7 +67,7 @@ below. Native MXFP4 quantization supports E2M1 only.
 | `fillpad`, `fillpad_expand`, `fillpad_inplace` | Both formats, ND Vec; zero/min/max padding preserves the valid carrier rectangle |
 | DN numerical casts | Full static dense 2D BF16↔packed or packed↔packed; PYPTO/DSA_RP static addresses; partial, padded, and boxed cases are rejected |
 | Direct packed `reshape` or `transpose` | Unsupported; reshape a byte alias where the existing alias contract permits it |
-| Native packed FP4 `matmul_mx` | Tensor and Tile APIs: both formats and mixed E2M1/E1M2 pairs, FP32 accumulator; requires PTOAS v0.79 or a compatible newer build |
+| Native packed FP4 `matmul_mx` | Tensor and Tile APIs: both formats and mixed E2M1/E1M2 pairs, FP32 accumulator; requires PTOAS v0.80 or a compatible newer build |
 | MXFP4 `quant_mx` | E2M1 only, FP16/BF16 source, OCP or supported axis0 NV; PYPTO/DSA_RP static allocation |
 | `pl.tile.quant_mx_raw` | Native E2M1 payload (INT8 for MXFP8) and raw UINT8 exponents with explicit workspaces; static partial validity and axis0 interleaving |
 | Ascend910/A2A3 packed FP4 execution | Unsupported |
@@ -90,7 +90,7 @@ PyPTO keeps the carrier ABI above and expands the packed axis of Mat/Left/Right
 physical and valid dimensions when emitting PTO. GM and Vec descriptors retain
 carrier dimensions; allocation byte sizes are unchanged. Executable generation
 probes the selected assembler's logical operand, accumulator, and scale geometry
-before enabling native FP4 MX. Select PTOAS v0.79 or a compatible newer build
+before enabling native FP4 MX. Select PTOAS v0.80 or a compatible newer build
 via `PTOAS_ROOT`. IR-only generation (`skip_ptoas=True`) remains available.
 
 ## Numerical cast constraints
@@ -119,7 +119,7 @@ addressed direct path. The result keeps logical
 `[M, 2*K]` dimensions while its NZ descriptor controls physical storage.
 NZ physical rows must be divisible by 16; use `valid_shape` for row tails.
 The layout option is Tile-only. E1M2 and FP8E5M2 do not have this direct path.
-This path requires PTOAS v0.79 or newer and the matching pinned A5 ISA.
+This path requires PTOAS v0.80 or newer and the matching pinned A5 ISA.
 
 For a direct NZ cast, the source `tile.slice` retains its parent row pitch and runtime row offset.
 Its UB address must be provably 32-byte aligned: use static packed column
@@ -143,7 +143,8 @@ signed zero, so physical-byte acceptance uses A5 hardware.
 For a padded NZ tile to send with `tpush_to_aic`, set
 `compact=pl.CompactMode.row_plus_one` on the cast or its result's `TileView`.
 If the cast requests RowPlusOne and its result explicitly annotates an NZ
-`TileView`, that annotation must also select RowPlusOne.
+`TileView`, that annotation must also select RowPlusOne and omit `stride`.
+The NZ descriptor derives its panel pitch from the padded row count.
 
 ```python
 fp8_nz = pl.cast(
@@ -236,8 +237,13 @@ cannot reshape its custom FP4 type into the required static-valid descriptor.
 
 `pl.tile.quant_mx_raw` keeps source orientation and returns native packed data
 plus UINT8 exponent codes without composite scale boxing. Workspaces use the
-source dtype. Axis0 workspaces retain the source physical column stride; axis1
-FP16/BF16 OCP scaling capacity rounds the group count up to 128 elements.
+source dtype. Axis0 needs one source row pitch per group row, and axis1 needs one
+element per group for each workspace, doubled for scaling on the unrolled FP32 path.
+Their own valid shapes and strides do not affect the instruction’s workspace indexing.
+PyPTO emits zero-copy views for PTOAS v0.79. This assembler additionally rounds
+flat axis1 scaling storage to 128 elements for FP16/BF16 or 64 for FP32.
+Contiguous boxed workspaces are supported with PYPTO and DSA_RP. The PTOAS
+level2 planner requires unboxed workspace views.
 Static partial valid regions are supported; axis1 requires tight physical/valid
 columns and FP4 physical columns divisible by 64. Axis0 groups 32 valid rows;
 `interleave=True` requires FP16/BF16 physical and valid rows divisible by 64.

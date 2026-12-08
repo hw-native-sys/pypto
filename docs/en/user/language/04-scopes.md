@@ -600,18 +600,18 @@ run only on an allocated A5 device. The runnable examples default to compile-onl
 
 | Example | Use case |
 | ------- | -------- |
-| [Strided copy](../../../../examples/advanced/07_simt_strided_copy.py) | Three-dimensional threads, GM subviews with different row pitches, two outputs and preserved guards/tails |
-| [Warp compaction](../../../../examples/advanced/04_simt_compaction.py) | Stable indices/counts using ballot or shuffle scan |
-| [Mixed row update](../../../../examples/advanced/06_simt_row_update.py) | Tile producer → SIMT update → Tile consumer, old Tile preservation and SIMD comparison |
-| [Atomic histogram](../../../../examples/advanced/08_simt_atomic_histogram.py) | Contending atomic counts, old-value tickets and bitwise membership masks |
-| [Scalar conversion](../../../../examples/advanced/09_simt_scalar_conversion.py) | FP16/BF16 conversion, explicit integer rounding, FP32 bitcast and sign-bit manipulation |
+| [Strided copy](../../../../examples/a5/04_simt_strided_copy.py) | Three-dimensional threads, GM subviews with different row pitches, two outputs and preserved guards/tails |
+| [Warp compaction](../../../../examples/a5/02_simt_compaction.py) | Stable indices/counts using ballot or shuffle scan |
+| [Mixed row update](../../../../examples/a5/03_simt_row_update.py) | Tile producer → SIMT update → Tile consumer, old Tile preservation and SIMD comparison |
+| [Atomic histogram](../../../../examples/a5/05_simt_atomic_histogram.py) | Contending atomic counts, old-value tickets and bitwise membership masks |
+| [Scalar conversion](../../../../examples/a5/06_simt_scalar_conversion.py) | FP16/BF16 conversion, explicit integer rounding, FP32 bitcast and sign-bit manipulation |
 
 ```bash
-python examples/advanced/07_simt_strided_copy.py --dims 8 4 8 --valid 257
-python examples/advanced/08_simt_atomic_histogram.py --valid 47
-python examples/advanced/09_simt_scalar_conversion.py --valid 47
+python examples/a5/04_simt_strided_copy.py --dims 8 4 8 --valid 257
+python examples/a5/05_simt_atomic_histogram.py --valid 47
+python examples/a5/06_simt_scalar_conversion.py --valid 47
 task-submit --device auto --max-time 600 --run \
-  'python examples/advanced/07_simt_strided_copy.py --device "$TASK_DEVICE" --dims 8 4 8 --valid 257'
+  'python examples/a5/04_simt_strided_copy.py --device "$TASK_DEVICE" --dims 8 4 8 --valid 257'
 ```
 
 Use the configured project environment for both commands. See the

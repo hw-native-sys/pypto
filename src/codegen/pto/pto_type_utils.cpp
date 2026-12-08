@@ -52,7 +52,7 @@ std::string FormatMatmulTf32Attr(const ir::CallPtr& call, const std::string& tar
 bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor) {
   const auto layout = tensor.tensor_view_ ? tensor.tensor_view_->layout : ir::TensorLayout::ND;
   return tensor.shape_.size() >= 2 && ir::IsConstValue(tensor.shape_.back(), 1) &&
-         !ir::IsMxTensorLayout(layout) && !tensor.dtype_.IsPackedFp4();
+         !ir::IsMxTensorLayout(layout) && !ir::IsConvTensorLayout(layout) && !tensor.dtype_.IsPackedFp4();
 }
 
 std::string DataTypeToMLIR(DataType dtype) {

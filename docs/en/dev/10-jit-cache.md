@@ -53,6 +53,13 @@ retains `.program`; a restored object has `.program is None`, including when
 another process wins the build race. Disable persistence when `compile()` must
 return IR. Disabling persistence selects compatible private objects separately.
 
+For L3 distributed programs, the persistent cache key excludes the runtime-only
+`DistributedConfig` fields `device_ids`, `num_sub_workers`, and `aicpu_thread_num`.
+Restoration binds the caller's configuration, using defaults when it is omitted.
+Requests with different configurations keep separate live objects in the process
+cache. The disk key still includes the compile-time Simpler runtime ABI selected
+by `PassContext`.
+
 The store deduplicates concurrent writable builds across cooperating processes.
 Private fallback results are shared only among overlapping calls in one process;
 invalid/unwritable storage and read-only misses do not provide cross-process
@@ -192,7 +199,7 @@ identities; it does not add an independent expected-version or pin audit.
 | PyPTO | Package Python source and bundled codegen template contents, the actually imported native extension's full GNU ELF Build-ID, and the running Python interpreter's version/ABI, resolved executable path and native Build-ID (or content hash). |
 | Runtime | A clean source checkout revision or installed build revision, actual native extension Build-ID, runtime Python sources, and available runtime/PTO-ISA build metadata. A dirty source checkout bypasses persistence. |
 | PTO-ISA | The revision selected by the runtime's `pto_isa.pin`. Checkout acquisition and validation happen on compilation misses. |
-| PTOAS | For a standard wheel launcher: the selected Python interpreter's version, ABI cache tag and native Build-ID (or content hash), the selected PTOAS wheel's `METADATA`/`WHEEL`/`RECORD`, its selected NumPy wheel record, native compiler Build-ID, interpreter startup `.pth` files and observed non-stdlib startup modules. The `ptoas`, `ptodsl`, `TileOps`, and `SoftOps` package origins and search paths must stay inside that wheel; external redirects bypass persistence. Only PTOAS→NumPy and NumPy→no dependencies are supported; other declared requirements bypass persistence. Missing startup or wheel evidence and unsupported launchers also bypass persistence. Standalone ELF builds use Build-ID. |
+| PTOAS | For a standard wheel launcher: the selected Python interpreter's version, ABI cache tag and native Build-ID (or content hash), the selected PTOAS wheel's `METADATA`/`WHEEL`/`RECORD`, its selected NumPy wheel record, native compiler Build-ID, interpreter startup `.pth` files and observed non-stdlib startup modules. The `ptoas`, `ptodsl`, `TileOps`, and `SoftOps` package origins and search paths must stay inside that wheel; external redirects bypass persistence. Only PTOAS→NumPy and NumPy→no dependencies are supported; other declared requirements bypass persistence. Missing startup or wheel evidence still bypasses persistence. For non-wheel wrapper launchers (such as `ptoas.sh` or other executable shell wrappers): the launcher's invoked and resolved paths, file digest, and complete `ptoas --version` output validated by `check_ptoas_version()`; launchers that are non-executable, fail `--version`, or report an unsupported version bypass persistence, and replacing an underlying binary in place without changing `--version` or the launcher requires bumping `PYPTO_CACHE_EPOCH` or clearing the cache. Standalone ELF builds use Build-ID. |
 | Device and orchestration tools | Selected compiler paths/versions, the invoked executable's and executed GCC driver's Build-IDs, and GCC helper Build-IDs, plus CANN installation build version and linker Build-ID. Unrecognized compiler wrappers, non-ELF executed GCC drivers, CCEC compiler or device linker launchers, or missing CANN build versions bypass persistence. The CCEC compiler and device linker must be executable ELF files; ELF files without a Build-ID use a content hash. |
 
 Native files without a usable Build-ID fall back to content hashing. Build IDs

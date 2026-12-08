@@ -232,11 +232,11 @@ class SnapshotIndex : public IRVisitor {
     }
     if (entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) return;
     // Unknown can hide reserved on-chip effects (for example tfree/next
-    // tpop reusing a cross-core ring). The one route-specific exception is
-    // tile.store: it reads its Tile source and writes only its GM Tensor
-    // destination, including atomic stores. Keep its explicit arg effects.
+    // tpop reusing a cross-core ring). A scalar GM read has no hidden on-chip
+    // write. A tile.store reads its Tile source and writes only its GM Tensor
+    // destination, including atomic stores. Keep both explicit arg effects.
     if (entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::Unknown &&
-        !IsOp(call, "tile.store")) {
+        !IsOp(call, "tile.store") && !IsOp(call, "tensor.read")) {
       opaque_.push_back(point);
     }
     for (size_t i = 0; i < call->args_.size(); ++i) {

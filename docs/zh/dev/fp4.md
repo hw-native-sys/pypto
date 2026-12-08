@@ -59,7 +59,7 @@ PyPTO 提供两种不同的打包 FP4 数据类型。本页介绍它们共用的
 | `fillpad`、`fillpad_expand`、`fillpad_inplace` | 两种格式的 ND Vec；零值、最小值和最大值填充均保留有效载体矩形 |
 | DN 数值转换 | 完整静态连续的二维 BF16↔打包或打包↔打包转换；使用 PYPTO/DSA_RP 静态地址；部分有效、带填充及分块布局均被拒绝 |
 | 直接对打包类型执行 `reshape` 或 `transpose` | 不支持；在现有别名契约允许时，先对字节别名执行 reshape |
-| 原生打包 FP4 `matmul_mx` | Tensor 和 Tile API 支持两种格式及 E2M1/E1M2 混合组合，使用 FP32 累加器；需要 PTOAS v0.79 或兼容的更新版本 |
+| 原生打包 FP4 `matmul_mx` | Tensor 和 Tile API 支持两种格式及 E2M1/E1M2 混合组合，使用 FP32 累加器；需要 PTOAS v0.80 或兼容的更新版本 |
 | MXFP4 `quant_mx` | 仅 E2M1，输入为 FP16/BF16，支持 OCP 和 axis0 上受支持的 NV 路径；使用 PYPTO/DSA_RP 静态分配 |
 | `pl.tile.quant_mx_raw` | 显式提供工作区，返回原生 E2M1 数据（MXFP8 返回 INT8）及原始 UINT8 指数；支持静态部分有效区域和 axis0 交错 |
 | Ascend910/A2A3 上执行打包 FP4 | 不支持 |
@@ -77,7 +77,7 @@ Mat→Left/Right 搬运随布局切换打包轴，不进行数值转换。直接
 
 PyPTO 保留上述载体 ABI，在输出 PTO 时扩展 Mat/Left/Right 的打包轴物理和有效维度。
 GM 和 Vec 描述符仍使用载体维度，分配字节数不变。生成可执行代码前会探测所选汇编器的
-操作数、累加器和 scale 逻辑维度。通过 `PTOAS_ROOT` 选择 PTOAS v0.79 或兼容的更新版本。仅生成 IR（`skip_ptoas=True`）仍可用于检查。
+操作数、累加器和 scale 逻辑维度。通过 `PTOAS_ROOT` 选择 PTOAS v0.80 或兼容的更新版本。仅生成 IR（`skip_ptoas=True`）仍可用于检查。
 
 ## 数值转换限制
 
@@ -99,7 +99,7 @@ fp8_nz = pl.cast(packed, pl.FP8E4M3FN, layout=pl.NZ)
 已按 lane 编写的内核几何不再拆分，仍可使用直接路径。显式 NZ 请求要求使用有地址的直接路径。结果保持逻辑 `[M, 2*K]` 维度，
 NZ 描述符决定物理存储。NZ 的物理行数须为 16 的倍数，有效行尾通过 `valid_shape` 表达。
 该布局选项仅支持 Tile。E1M2 和 FP8E5M2 没有此直接路径。
-该路径需要 PTOAS v0.79 或更新版本及匹配的 A5 ISA。
+该路径需要 PTOAS v0.80 或更新版本及匹配的 A5 ISA。
 
 直接转换为 NZ 时，源 `tile.slice` 保留父 tile 的行跨度和动态行偏移。源窗口的 UB 地址必须能证明为
 32 字节对齐，因此静态打包列偏移须为 32 的倍数。父行跨度为 32 字节的倍数时，
@@ -120,7 +120,7 @@ A5 上还可通过 Vec plain store 写入匹配的 `pl.NZ` FP8E4M3FN GM 张量�
 要通过 `tpush_to_aic` 传输带 padding 的 NZ tile，可在 cast 或其结果的
 `TileView` 中设置 `compact=pl.CompactMode.row_plus_one`。
 若 cast 指定 RowPlusOne 且其结果带有显式的 NZ `TileView` 注解，该注解也必须选择
-RowPlusOne。
+RowPlusOne 并省略 `stride`。NZ 描述符根据填充后的行数计算面板步距。
 
 ```python
 fp8_nz = pl.cast(
@@ -201,8 +201,11 @@ axis1 将 `[M,K]` 转为数据 `[M,K/2]` 和缩放因子 `[M,K/32]`；axis0 将 
 提供静态地址，因为 PTOAS 无法将其自定义 FP4 类型 reshape 为所需的静态有效描述符。
 
 `pl.tile.quant_mx_raw` 保持源朝向，返回原生打包数据及 UINT8 指数编码，不进行复合
-缩放因子分块。工作区使用源 dtype；axis0 工作区保留源的物理列跨度，axis1 的
-FP16/BF16 OCP 缩放工作区容量将组数向上取整到 128 个元素。
+缩放因子分块。工作区使用源 dtype。axis0 每个分组行需要一整行源 tile 的物理容量；
+axis1 的两个工作区每组各需一个元素，FP32 展开路径的 scaling 容量翻倍。
+指令按源 tile 计算工作区地址，PyPTO 为 PTOAS v0.79 生成零拷贝视图。
+该汇编器还要求扁平 axis1 的 scaling 容量向上对齐至 128 个 FP16/BF16 元素或 64 个 FP32 元素。
+PYPTO 和 DSA_RP 规划器可使用物理连续的分形工作区，PTOAS level2 规划器要求工作区视图无分形。
 支持静态部分有效区域；axis1 要求物理列数等于有效列数，且 FP4 物理列数为 64 的倍数。
 axis0 每 32 个有效行分组；`interleave=True` 要求 FP16/BF16 的物理行数和有效行数
 均为 64 的倍数。量化入口见[算子目录](../user/ops/01-catalog.md)。

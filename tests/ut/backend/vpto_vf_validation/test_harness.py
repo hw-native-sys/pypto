@@ -82,8 +82,8 @@ def test_timeout_keeps_partial_diagnostics(tmp_path):
         "tests/st/runtime/vpto/test_simt_ir_onboard.py",
         "tests/st/runtime/vpto/test_vpto_vf_onboard.py",
         "tests/ut/backend/vpto_vf_validation/test_alias_sync.py",
-        "examples/runtime/vf_emitc_vpto.py",
-        "examples/runtime/vf_adapter_ub_overlap.py",
+        "examples/a5/07_vf_emitc_vpto.py",
+        "examples/a5/08_vf_adapter_ub_overlap.py",
     ],
 )
 def test_worker_imports_outside_checkout(tmp_path, relative_path, run_without_optional_runtime):

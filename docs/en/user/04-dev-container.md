@@ -160,7 +160,7 @@ those still require hardware validation. Unknown pairs fail validation.
 Then run a kernel on the card:
 
 ```bash
-python $PYPTO_SRC/examples/beginner/01_hello_world.py
+python $PYPTO_SRC/examples/basics/01_hello_world.py
 ```
 
 The final line is:
@@ -796,7 +796,7 @@ docker run --rm \
   -e ASCEND_SLOG_PRINT_TO_STDOUT=1 \
   -e ASCEND_GLOBAL_LOG_LEVEL=1 \
   "$PYPTO_IMAGE" \
-  -c 'python $PYPTO_SRC/examples/beginner/01_hello_world.py' \
+  -c 'python $PYPTO_SRC/examples/basics/01_hello_world.py' \
   > slog.txt 2>&1
 ```
 

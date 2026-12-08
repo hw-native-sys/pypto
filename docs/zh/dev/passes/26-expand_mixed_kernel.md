@@ -25,10 +25,38 @@ mixed 函数级 AUTO 拆半已移除，包括跳过 `LowerAutoVectorSplit` 直�
 
 该 Pass 执行后，程序中不再存在 `FunctionType::InCore` 函数。
 
-A5 BF16 NZ Vec-to-Mat `tile.assemble` 要求显式 `FunctionType.AIV` 函数。
-本 Pass 在核心分类前拒绝通用 InCore 函数中的此操作：按 Mat 目标分类会将 MTE3
-插入错误地放到 AIC，还可能丢弃由向量计算产生的源数据。
-显式 AIV 函数跳过展开，保留原生搬运所需的两个句柄。
+在 Ascend950 上，如果 AIC 会消费更新后的 BF16 或 FP32 矩阵，在
+`pl.split_aiv(2, mode=pl.SplitMode.NONE)` 区域之前加载的矩阵可以在局部
+`pl.assemble` 更新期间驻留 L1。AIC 为 Mat 预留空间并加载初值。两个 AIV
+导入同一块预留空间，在需要时将源数据转换为 NZ，再用 `TINSERT` 写入指定窗口。
+块内事件依次放行 AIV0 和 AIV1，待两侧写入完成后 AIC 才读取 Mat。窗口外保留原值。
+用户只需指定数据依赖和插入偏移。
+
+顺序执行的 `pl.range` 可以跨迭代传递同一个 Mat。用初始切片初始化循环变量，
+在每次 split 区域之后用 `pl.yield_` 返回更新后的值。两个核在整个循环中共享同一块
+L1 预留空间，每一轮都等待两个 AIV 完成写入。循环执行零次时保留初始矩阵。
+Cube 也可以在循环内读取更新后的 Mat。只有本轮读取结束后，两个 AIV 才能在下一轮覆盖相同的行。
+
+例如，两个 AIV 可以各自更新局部矩阵中的 16 行。随后矩阵乘读取全部 48 行，
+其中前 16 行保留 `base` 的初值。
+
+```python
+with pl.at(level=pl.Level.CORE_GROUP):
+    mat = pl.slice(base, [48, 64], [0, 0])
+    for lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+        row = lane * 16
+        patch = pl.slice(post, [16, 64], [row, 0])
+        mat = pl.assemble(mat, pl.cast(patch, pl.FP32), [16 + row, 0])
+    out[:, :] = pl.matmul(mat, weight, out_dtype=pl.FP32)
+```
+
+目标是 ND 张量中完整有效的二维切片，两轴均按 NZ 分块对齐。写入数据与目标类型相同。
+非空插入的行偏移可以由 AIV 编号计算，列偏移和有效列数须在编译期确定，
+且均为 16 个 BF16 或 8 个 FP32 元素的倍数。每次更新
+独占目标，直接写在 split 循环体中，让两个 AIV 都能到达同步点。该核组需要
+两个空闲的块内事件 ID。包含跨核 FIFO 或运行时选择事件 ID 的核组需要单独规划
+同步。PyPTO 和 DSA-RP 支持共享地址绑定。显式 AIV 函数也支持 BF16 和 FP32
+NZ 插入，包括使用 RowPlusOne 布局的源 tile。
 
 ### 动态参数类型与返回类型
 

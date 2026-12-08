@@ -311,15 +311,20 @@ class AsyncHandleChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& op) override;
 
  private:
-  // A GET and its completion must execute in the same branch and loop iteration.
+  // A tile async transfer and its completion must execute in the same branch and loop
+  // iteration. Both directions carry the event at tuple index 1, so one pending set covers
+  // pld.tile.get_async and pld.tile.put_async alike.
   struct Region {
-    // Ancestor sets stay unchanged while visiting a child: completion consumes only a local GET.
+    // Ancestor sets stay unchanged while visiting a child: completion consumes only a local
+    // transfer.
     bool outer_pending_on_return;
     bool outer_pending_on_loop_exit;
-    std::unordered_set<const Var*> pending_gets;
-    [[nodiscard]] bool PendingOnReturn() const { return outer_pending_on_return || !pending_gets.empty(); }
+    std::unordered_set<const Var*> pending_transfers;
+    [[nodiscard]] bool PendingOnReturn() const {
+      return outer_pending_on_return || !pending_transfers.empty();
+    }
     [[nodiscard]] bool PendingOnLoopExit() const {
-      return outer_pending_on_loop_exit || !pending_gets.empty();
+      return outer_pending_on_loop_exit || !pending_transfers.empty();
     }
   };
   Region* region_ = nullptr;
@@ -356,9 +361,9 @@ void AsyncHandleChecker::VisitStmt(const StmtPtr& stmt) {
         region_ && region_->PendingOnReturn(), !loop_body && region_ && region_->PendingOnLoopExit(), {}};
     auto* outer = std::exchange(region_, &region);
     IRVisitor::VisitStmt(stmt);
-    if (!region.pending_gets.empty()) {
+    if (!region.pending_transfers.empty()) {
       Report(stmt->span_,
-             "pld.tile.get_async requires exactly one wait_event or defer_wait_event "
+             "a tile async transfer requires exactly one wait_event or defer_wait_event "
              "in the same branch and loop iteration");
     }
     region_ = outer;
@@ -371,7 +376,8 @@ void AsyncHandleChecker::VisitStmt(const StmtPtr& stmt) {
 void AsyncHandleChecker::CheckExit(const StmtPtr& stmt) {
   if (IsA<ReturnStmt>(stmt) ? region_->PendingOnReturn() : region_->PendingOnLoopExit()) {
     Report(stmt->span_,
-           "control flow can exit before the wait_event or defer_wait_event for pld.tile.get_async");
+           "control flow can exit before the wait_event or defer_wait_event for a tile async "
+           "transfer");
   }
 }
 
@@ -399,10 +405,10 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   const auto mismatch = [&](const std::string& message) {
     Report(op->span_, op->op_->name_ + " " + message);
   };
-  if (IsOp(op, "pld.tile.get_async")) {
+  if (IsTileAsyncTransfer(op)) {
     auto assign = As<AssignStmt>(statement_);
     if (assign && assign->value_ == op) {
-      region_->pending_gets.insert(assign->var_.get());
+      region_->pending_transfers.insert(assign->var_.get());
     } else {
       mismatch("requires a bound event for wait_event or defer_wait_event");
     }
@@ -429,10 +435,9 @@ void AsyncHandleChecker::CheckAsyncOperands(const CallPtr& op) {
   }
   const auto producer = definitions_.EventProducer(op->args_[0]);
   auto submit = As<Call>(producer.value);
-  if (IsOp(submit, "pld.tile.get_async") &&
-      !region_->pending_gets.erase(AsVarLike(producer.identity).get())) {
+  if (IsTileAsyncTransfer(submit) && !region_->pending_transfers.erase(AsVarLike(producer.identity).get())) {
     mismatch(
-        "requires a preceding, unconsumed pld.tile.get_async event in the same branch and loop iteration");
+        "requires a preceding, unconsumed tile async transfer event in the same branch and loop iteration");
   }
   const bool implicit_session = IsOp(submit, "pld.tensor.get_async_event");
   const bool explicit_session = IsTileAsyncTransfer(submit);
@@ -532,7 +537,23 @@ void TypeChecker::CheckCallArgLayouts(const OpPtr& callee_op, const std::vector<
     if (!param || !args[i]) continue;
     auto want = TensorLayoutOf(param->GetType());
     auto got = TensorLayoutOf(args[i]->GetType());
-    if (!want || !got || *want == *got) continue;
+    if (!want || !got) continue;
+    if (*want == *got) {
+      if (*want == TensorLayout::NZ) {
+        const auto expected_type = AsTensorTypeLike(param->GetType());
+        const auto actual_type = AsTensorTypeLike(args[i]->GetType());
+        const auto expected_c0 =
+            expected_type->tensor_view_ ? expected_type->tensor_view_->c0.value_or(8) : 8;
+        const auto actual_c0 = actual_type->tensor_view_ ? actual_type->tensor_view_->c0.value_or(8) : 8;
+        if (expected_c0 != actual_c0) {
+          RecordError(
+              typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH,
+              "NZ C0 width mismatch at argument " + std::to_string(i) + " of call to '" + callee->name_ + "'",
+              span);
+        }
+      }
+      continue;
+    }
     // DN is the one layout a parameter cannot declare: ``pl.Tensor[..., pl.DN]``
     // is rejected by the parser, and a DN value is *derived* at the use site
     // (``pl.transpose(x, -2, -1)``, or a slice of such a view) rather than
@@ -812,6 +833,12 @@ void TypeChecker::CheckTypeEquality(const TypePtr& type1, const TypePtr& type2, 
                              : tensor2->shape_;
     check_shape(valid1, valid2, "Valid shape");
 
+    if (tensor1->tensor_view_ && tensor2->tensor_view_ && tensor1->tensor_view_->layout == TensorLayout::NZ &&
+        tensor2->tensor_view_->layout == TensorLayout::NZ &&
+        tensor1->tensor_view_->c0.value_or(8) != tensor2->tensor_view_->c0.value_or(8)) {
+      RecordError(typecheck::ErrorType::TENSOR_LAYOUT_MISMATCH, "Tensor NZ C0 width mismatch in " + context,
+                  span);
+    }
     const auto pad1 = tensor1->tensor_view_ ? tensor1->tensor_view_->pad : PadValue::null;
     const auto pad2 = tensor2->tensor_view_ ? tensor2->tensor_view_->pad : PadValue::null;
     if (pad1 != pad2) {

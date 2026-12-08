@@ -244,7 +244,7 @@ def _run_ptoas(
             "ptoas binary not found. Set PTOAS_ROOT to the extracted release directory, "
             f"or add ptoas to your PATH.\nDownload from: {_PTOAS_RELEASES_URL}"
         )
-    _check_ptoas_version(ptoas_bin)
+    version = _check_ptoas_version(ptoas_bin)
 
     timeout = _get_ptoas_timeout()
     cmd = [ptoas_bin, pto_path, "-o", output_path]
@@ -266,7 +266,7 @@ def _run_ptoas(
     if result.returncode != 0:
         status = f"signal {-result.returncode}" if result.returncode < 0 else f"exit code {result.returncode}"
         detail = result.stderr.strip() or result.stdout.strip() or "no diagnostic output"
-        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}")
+        raise RuntimeError(f"ptoas compilation failed: ({status}) {detail}\nAssembler: {version}")
 
 
 _KERNEL_HEADER = """\
@@ -484,6 +484,7 @@ static __aicore__ void pypto_urma_scatter_get(
   constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
   if (width == 0 || session.qpIdxBase / width >= slots ||
       peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
+      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -502,6 +503,54 @@ static __aicore__ void pypto_urma_scatter_get(
 #endif
   // Simpler publishes submission and registration failures to this task.
   send_request_entry(async, UrmaTget(&desc.destination, 1, &desc.source, 1), session);
+}
+#endif
+"""
+
+_URMA_GATHER_ADAPTER = """\
+#if defined(PTO_URMA_SUPPORTED)
+// One cache line per physical sender in the task's GM scratch tensor. The
+// immediate submission consumes both descriptors before this slot is reused.
+struct alignas(64) PyptoGatherDescriptors {
+  pto::comm::GatherDestination destination;
+  pto::comm::GatherSegment source;
+};
+static_assert(sizeof(PyptoGatherDescriptors) == 64);
+
+template <typename T>
+static __aicore__ void pypto_urma_gather_put(
+    __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
+  AsyncCtx async = get_async_ctx(raw_args);
+  if (!session.valid) return;  // The builder already published the error.
+  auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
+  // PUT's window-bound endpoint is dst, where GET's is src. The offset is taken
+  // from this rank's window and re-based onto the peer's, exactly as V1 does for
+  // whichever endpoint is remote.
+  const auto offset = reinterpret_cast<uint64_t>(dst) - comm->windowsIn[comm->rankId];
+  const auto width = session.cfg.urma.qpCount;
+  constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoGatherDescriptors);
+  if (width == 0 || session.qpIdxBase / width >= slots ||
+      peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
+      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId)) {
+    pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    pto2::detail::defer_flush(async);
+    return;
+  }
+  auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[session.qpIdxBase / width];
+  desc.destination.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
+  desc.destination.segCount = 1;
+  desc.destination.peer = static_cast<uint32_t>(peer);
+  desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
+  desc.source.length = static_cast<uint32_t>(nbytes);
+#if !defined(__CPU_SIM)
+  // The caller orders payload writes before submission. Publish the descriptors
+  // here after this sender has prepared them.
+  pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
+  dsb(DSB_DDR);
+#endif
+  // Simpler publishes submission and registration failures to this task.
+  send_request_entry(async, UrmaTput(&desc.destination, 1, &desc.source, 1), session);
 }
 #endif
 """
@@ -924,7 +973,9 @@ _BUFFER_CAST_OP = _ir_core.get_op("buffer.cast").name
 _URMA_PUT_ASYNC_OP = _ir_core.get_op("pld.tensor.put_async").name
 _URMA_GET_ASYNC_OP = _ir_core.get_op("pld.tensor.get_async").name
 _URMA_SCATTER_OP = _ir_core.get_op("pld.tile.get_async").name
+_URMA_GATHER_OP = _ir_core.get_op("pld.tile.put_async").name
 _URMA_SESSION_OP = _ir_core.get_op("pld.system.make_session").name
+_URMA_TILE_OPS = frozenset({_URMA_SCATTER_OP, _URMA_GATHER_OP})
 
 
 def _function_uses_ops(
@@ -1025,7 +1076,7 @@ def _collect_urma_transfer_dtypes(func: _ir_core.Function) -> set[tuple[str, _Da
         def visit_call(self, op: _ir_core.Call) -> None:
             ir_op = getattr(op, "op", None)
             if isinstance(ir_op, _ir_core.Op) and op.args:
-                if ir_op.name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, _URMA_SCATTER_OP}:
+                if ir_op.name in {_URMA_PUT_ASYNC_OP, _URMA_GET_ASYNC_OP, *_URMA_TILE_OPS}:
                     endpoint = op.args[0].type
                     if isinstance(endpoint, _ir_core.TensorType):
                         self.pairs.add((ir_op.name, endpoint.dtype))
@@ -1049,20 +1100,27 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         parts.append(_URMA_SESSION_ADAPTER)
     wrappers: list[str] = []
     scatter_wrappers: list[str] = []
+    gather_wrappers: list[str] = []
     for name, dtype in sorted(pairs, key=lambda item: (item[0], str(item[1]))):
         suffix = _codegen_core.data_type_to_mlir(dtype)
-        if name == _URMA_SCATTER_OP:
+        if name in _URMA_TILE_OPS:
             suffix = suffix.removeprefix("!pto.")
         if suffix.startswith("!pto.") or suffix in {"index", "i1"}:
             raise ValueError(f"{name} does not support element type {suffix!r}")
         cpp_type = dtype.to_c_type_string()
-        if name == _URMA_SCATTER_OP:
-            scatter_wrappers.append(
-                f'extern "C" {{ static __aicore__ void pypto_urma_scatter_get_{suffix}(\n'
+        if name in _URMA_TILE_OPS:
+            # Both directions take the same argument order; only the helper they
+            # forward to differs. dst/src keep their op meaning, so the Gather
+            # helper treats dst as the remote endpoint and Scatter treats src as
+            # one.
+            helper = "pypto_urma_scatter_get" if name == _URMA_SCATTER_OP else "pypto_urma_gather_put"
+            bucket = scatter_wrappers if name == _URMA_SCATTER_OP else gather_wrappers
+            bucket.append(
+                f'extern "C" {{ static __aicore__ void {helper}_{suffix}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
                 "    int64_t bytes, int64_t peer) {\n"
-                "  pypto_urma_scatter_get(args, comm, session, scratch, dst, src, bytes, peer);\n} }"
+                f"  {helper}(args, comm, session, scratch, dst, src, bytes, peer);\n}} }}"
             )
             continue
         is_put = name == _URMA_PUT_ASYNC_OP
@@ -1085,10 +1143,13 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         parts.append(
             _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "\n\n".join(wrappers))
         )
-    if scatter_wrappers:
-        scratch_bytes = _get_urma_scatter_scratch_bytes()
-        adapter = _URMA_SCATTER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", str(scratch_bytes))
-        parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *scatter_wrappers, "#endif"])
+    for template, typed_wrappers in (
+        (_URMA_SCATTER_ADAPTER, scatter_wrappers),
+        (_URMA_GATHER_ADAPTER, gather_wrappers),
+    ):
+        if typed_wrappers:
+            adapter = template.replace("__PYPTO_SCATTER_BYTES__", str(_get_urma_descriptor_scratch_bytes()))
+            parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *typed_wrappers, "#endif"])
     return "\n".join(parts)
 
 
@@ -1884,10 +1945,10 @@ def _get_extra_ptoas_flags() -> list[str]:
     return spec.extra_ptoas_flags
 
 
-def _get_urma_scatter_scratch_bytes() -> int:
+def _get_urma_descriptor_scratch_bytes() -> int:
     spec = _backend_core.get_ascend_urma_spec()
     if spec is None:
-        raise ValueError("URMA scatter adapter requires an Ascend URMA specification")
+        raise ValueError("URMA tile transfer adapter requires an Ascend URMA specification")
     return spec.scatter_scratch_bytes
 
 
@@ -2856,13 +2917,16 @@ def _generate_multi_chip(
 def _generate_pto_bundle(
     program: _ir_core.Program,
     *,
+    generator: _codegen_core.PTOCodegen | None = None,
     skip_ptoas: bool,
     memory_planner: _passes.MemoryPlanner,
     emit_source_loc: bool,
     is_group: bool = False,
 ) -> tuple[str, tuple[_codegen_core.VFHelper, ...], dict[str, list[str]]]:
     """Retain combined diagnostic output; execution consumes structured artifacts."""
-    generator = _codegen_core.PTOCodegen()
+    if generator is None:
+        generator = _codegen_core.PTOCodegen()
+        generator.set_scalar_offset_program(program)
     emit_tile_addr = memory_planner != _passes.MemoryPlanner.PTOAS
     if skip_ptoas:
         return (
@@ -3001,6 +3065,8 @@ def _generate_single_chip(
     # so ptoas runs at --pto-level=level2 (which rejects any addr operand).
     # Source locations let ptoas name the user's .py line instead of a line in
     # the generated artifact (which, under @pl.jit, the user never sees).
+    generator = _codegen_core.PTOCodegen()
+    generator.set_scalar_offset_program(transformed_program)
     units: list[_CodegenUnit] = []
 
     # Grouped functions: one MLIR module per group
@@ -3026,6 +3092,7 @@ def _generate_single_chip(
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 grouped_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=_group_memory_planner(members, ptoas.memory_planner),
                 emit_source_loc=emit_source_loc,
@@ -3078,6 +3145,7 @@ def _generate_single_chip(
             ir_record = StageRecord(name="ir_to_mlir", start=time.perf_counter())
             pto_code, helpers, entry_helpers = _generate_pto_bundle(
                 single_program,
+                generator=generator,
                 skip_ptoas=skip_ptoas,
                 memory_planner=ptoas.memory_planner,
                 emit_source_loc=emit_source_loc,

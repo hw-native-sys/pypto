@@ -135,7 +135,7 @@ Parse DSL code from strings or files for dynamic code generation:
 - Returns `ir.Function` or `ir.Program` based on what's found
 - Single function/program per parse (raises `ValueError` otherwise)
 - Produces identical `ir.Function`/`ir.Program` objects as decorators
-- See `examples/utils/parse_from_text.py` for examples
+- See [Round-tripping IR through text](../../user/tools/00-debugging.md#round-tripping-ir-through-text).
 
 **Deprecated aliases** (still supported):
 
@@ -318,7 +318,7 @@ class MathOps:
 - Text parsing: `pl.parse(code)`, `pl.loads(path)` (auto-detects program/function)
 - Printing: `program.as_python()` generates valid `@pl.program` class; pass `concise=True` to omit intermediate type annotations
 
-**Examples**: See `examples/utils/cross_function_calls.py`
+**Examples**: See `examples/basics/07_cross_function_calls.py`
 
 ## Limitations and Testing
 

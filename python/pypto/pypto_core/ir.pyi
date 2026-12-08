@@ -407,6 +407,10 @@ class TensorLayout(enum.Enum):
 
     MX_A_ND = ...
     """Row-major MX Left/A scales; TLOAD converts to L1 ZZ."""
+    NCHW = ...
+    NHWC = ...
+    NCDHW = ...
+    NC1HWC0 = ...
 
 class TileLayout(enum.Enum):
     """Tile layout enumeration (shared by blayout and slayout)."""
@@ -478,6 +482,9 @@ class TensorView:
     pad: PadValue
     """Pad mode for out-of-valid-shape accesses (default PadValue.null)."""
 
+    c0: int | None
+    """Optional NZ column block width."""
+
     @overload
     def __init__(self) -> None:
         """Create an empty tensor view with default ND layout."""
@@ -489,6 +496,7 @@ class TensorView:
         layout: TensorLayout | None = ...,
         valid_shape: Sequence[Expr | int | Scalar] | None = ...,
         pad: PadValue = ...,
+        c0: int | None = ...,
     ) -> None:
         """Create a tensor view with stride, layout, optional valid shape, and optional pad.
 

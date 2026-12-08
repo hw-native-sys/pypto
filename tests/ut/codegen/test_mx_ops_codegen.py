@@ -23,6 +23,7 @@ from pypto.backend import BackendType, pto_backend, reset_for_testing, set_backe
 from pypto.backend._ptoas_fp4 import uses_native_fp4_mx
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
+from pypto.ir.compile import _run_pass_pipeline
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.pypto_core import codegen, passes
 
@@ -35,16 +36,16 @@ def _reset_backend_after_test():
 
 
 def _run_default_pipeline(program, backend_type=BackendType.Ascend950, planner=passes.MemoryPlanner.PYPTO):
-    """Run the Default pipeline for an explicitly selected backend."""
     reset_for_testing()
-    set_backend_type(backend_type)
     with passes.PassContext([], memory_planner=planner):
-        return PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        return _run_pass_pipeline(program, operation="compile", backend_type=backend_type)
 
 
 def _emit_incore_mlir(program, backend_type=BackendType.Ascend950, planner=passes.MemoryPlanner.PYPTO) -> str:
-    """Run Default pipeline and concatenate AIC/AIV MLIR."""
-    optimized = _run_default_pipeline(program, backend_type, planner)
+    """Run the compiler's planner selection and concatenate AIC/AIV MLIR."""
+    pipeline = _run_default_pipeline(program, backend_type, planner)
+    optimized = pipeline.transformed_program
+    planner = pipeline.memory_planner
     parts: list[str] = []
     for func in optimized.functions.values():
         if func.func_type in (pl.FunctionType.Orchestration, pl.FunctionType.Group):
@@ -53,6 +54,26 @@ def _emit_incore_mlir(program, backend_type=BackendType.Ascend950, planner=passe
         result = codegen.PTOCodegen().generate(single, emit_tile_addr=planner != passes.MemoryPlanner.PTOAS)
         parts.append(result if isinstance(result, str) else "".join(result.values()))
     return "\n".join(parts)
+
+
+def _assert_fixed_mx_scale_addresses(mlir):
+    """Check each Matrix instruction reads the scale allocated for its payload."""
+    addresses = {
+        name: int(address)
+        for name, address in re.findall(r"(%\S+) = pto\.alloc_tile addr = %c(\d+)_i64", mlir)
+    }
+    for view, base in re.findall(r"(%\S+) = pto\.treshape (%\S+) :", mlir):
+        if base in addresses:
+            addresses[view] = addresses[base]
+    assert "pto.tget_scale_addr" not in mlir
+    instructions = re.findall(r"pto\.t(?:matmul|gemv)\.mx(\.acc|\.bias)? ins\((.*?) :", mlir)
+    assert instructions
+    for variant, operands in instructions:
+        names = operands.split(", ")
+        start = int(variant == ".acc")
+        a, sa, b, sb = names[start : start + 4]
+        assert addresses[sa] == addresses[a] >> 4
+        assert addresses[sb] == addresses[b] >> 4
 
 
 def _assemble_mx(mlir, tmp_path, planner=passes.MemoryPlanner.PYPTO, *, require_native_views=True):
@@ -193,7 +214,7 @@ class Program:
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
     @pl.program
     class Program:
@@ -210,9 +231,13 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
             bm = pl.load(b, [0, 0], [256, 256], target_memory=pl.Mem.Mat)
             sam = pl.load(sa, [0, 0], [64, 8], target_memory=pl.Mem.Mat)
             sbm = pl.load(sb, [0, 0], [8, 256], target_memory=pl.Mem.Mat)
-            a0 = pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+            a0: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[0], pl.Mem.Left] = pl.tile.extract(
+                am, 0, 0, [64, 128], target_memory=pl.Mem.Left
+            )
             b0 = pl.tile.extract(bm, 0, 0, [128, 256], target_memory=pl.Mem.Right)
-            a1 = pl.tile.extract(am, 0, 128, [64, 128], target_memory=pl.Mem.Left)
+            a1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("lhs", slots=2)[1], pl.Mem.Left] = pl.tile.extract(
+                am, 0, 128, [64, 128], target_memory=pl.Mem.Left
+            )
             b1 = pl.tile.extract(bm, 128, 0, [128, 256], target_memory=pl.Mem.Right)
             sa0 = pl.tile.extract(sam, 0, 0, [64, 4], target_memory=pl.Mem.LeftScale)
             sb0 = pl.tile.extract(sbm, 0, 0, [4, 256], target_memory=pl.Mem.RightScale)
@@ -230,33 +255,131 @@ def test_mx_scale_extract_is_bound_before_the_write(tmp_path, planner):
         if "pto.textract " in line and "loc=scaling" in line.split("outs(", 1)[1]
     ]
     assert len(extracts) == 4
-    if planner == passes.MemoryPlanner.PYPTO:
-        # The physical scale address is paired to the data allocation before
-        # extraction, even when the independent scale allocator chose a
-        # different second-slot address. No scalar pipe round trip is needed.
-        addresses = {
-            name: int(offset)
-            for name, offset in re.findall(r"(%\S+) = pto\.alloc_tile addr = %c(\d+)_i64", mlir)
-        }
-        assert "pto.tget_scale_addr " not in mlir
-        for line in lines:
-            if "pto.tmatmul.mx" not in line:
-                continue
-            a, sa, b, sb = line.split("ins(", 1)[1].split(" :", 1)[0].split(", ")[-4:]
-            assert addresses[sa] == addresses[a] // 16
-            assert addresses[sb] == addresses[b] // 16
+    _assert_fixed_mx_scale_addresses(mlir)
+    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    ("slot", "other", "dtype"),
+    [
+        ("1", "0", "INDEX"),
+        ("slot % 2", "(slot + 1) % 2", "INDEX"),
+        ("s0", "s1", "INDEX"),
+        ("s0", "s1", "INT64"),
+    ],
+)
+def test_mx_scale_move_uses_payload_slot(tmp_path, slot, other, dtype):
+    selectors = "s0 = slot % 2\n        s1 = (slot + 1) % 2" if slot == "s0" else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIC)
+    def main(
+        self,
+        a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+        b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
+        sa: pl.Tensor[[64, 8], pl.FP8E8M0, pl.MX_A_ZZ],
+        sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+        out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+        slot: pl.Scalar[pl.{dtype}],
+    ):
+        {selectors}
+        am = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+        bm = pl.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+        sam = pl.load(sa, [0, 0], [64, 4], target_memory=pl.Mem.Mat)
+        sam1 = pl.load(sa, [0, 4], [64, 4], target_memory=pl.Mem.Mat)
+        sbm = pl.load(sb, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
+        lhs: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("a_slots", slots=2)[{slot}], pl.Mem.Left] = (
+            pl.move(am, pl.Mem.Left)
+        )
+        lhs1: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("a_slots", slots=2)[{other}], pl.Mem.Left] = (
+            pl.move(am, pl.Mem.Left)
+        )
+        rhs = pl.move(bm, pl.Mem.Right)
+        scale = pl.move(sam, pl.Mem.LeftScale)
+        scale1 = pl.move(sam1, pl.Mem.LeftScale)
+        right_scale = pl.move(sbm, pl.Mem.RightScale)
+        result = pl.matmul_mx(lhs, scale, rhs, right_scale)
+        alias = pl.set_validshape(lhs, 64, 128)
+        result = pl.matmul_mx_acc(result, alias, scale, rhs, right_scale)
+        result = pl.matmul_mx_acc(result, lhs1, scale1, rhs, right_scale)
+        pl.store(result, [0, 0], out)
+""")
+    pipeline = _run_default_pipeline(program)
+    mlir = codegen.PTOCodegen().generate(pipeline.transformed_program)
+    assert "pto.tget_scale_addr" not in mlir
+    if slot == "1":
+        _assert_fixed_mx_scale_addresses(mlir)
+        assert "%c512_i64" in mlir  # 64 * 128 bytes in the second payload slot, shifted by four.
     else:
-        for index, destination in extracts:
-            bindings = [
-                i
-                for i, line in enumerate(lines)
-                if "pto.tget_scale_addr " in line and f"outs({destination} :" in line
-            ]
-            assert len(bindings) == 1 and bindings[0] < index
-    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path, planner=planner)
+        assert re.search(r"arith\.shrui %\S+, %c4_i64 : i64", mlir)
+    cpp = _assemble_mx(mlir, tmp_path)
+    assert "TMATMUL_MX(" in cpp
+    assert "GetScaleAddr(" not in cpp
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_group_with_loop_carried_mx_scale_preserves_ptoas_planner():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIC)
+        def cube(
+            self,
+            a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+            b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
+            sa: pl.Tensor[[64, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            pl.func_attr({"ptoas_plan_memory": True})
+            am = pl.load(a, [0, 0], [64, 128], target_memory=pl.Mem.Mat)
+            bm = pl.load(b, [0, 0], [128, 64], target_memory=pl.Mem.Mat)
+            sam = pl.load(sa, [0, 0], [64, 4], target_memory=pl.Mem.Mat)
+            sbm = pl.load(sb, [0, 0], [4, 64], target_memory=pl.Mem.Mat)
+            lhs = pl.move(am, pl.Mem.Left)
+            rhs = pl.move(bm, pl.Mem.Right)
+            seed = pl.move(sam, pl.Mem.LeftScale)
+            right_scale = pl.move(sbm, pl.Mem.RightScale)
+            for _, (carry,) in pl.range(count, init_values=(seed,)):
+                result = pl.matmul_mx(lhs, carry, rhs, right_scale)
+                pl.store(result, [0, 0], out)
+                final = pl.yield_(carry)
+            result = pl.matmul_mx(lhs, final, rhs, right_scale)
+            pl.store(result, [0, 0], out)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec(self):
+            pl.func_attr({"ptoas_plan_memory": True})
+            pl.system.set_intra_block(1, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.Group)
+        def main(
+            self,
+            a: pl.Tensor[[64, 128], pl.FP8E4M3FN],
+            b: pl.Tensor[[128, 64], pl.FP8E4M3FN],
+            sa: pl.Tensor[[64, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            sb: pl.Tensor[[4, 64], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+            count: pl.Scalar[pl.INDEX],
+        ):
+            self.cube(a, b, sa, sb, out, count)
+            self.vec()
+
+    with pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"):
+        _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+    pipeline = _run_default_pipeline(Program)
+    groups, _ = pto_backend._build_group_mapping(pipeline.transformed_program)
+    members = groups["main"]
+    assert len(members) == 2
+    assert pipeline.memory_planner == passes.MemoryPlanner.PYPTO
+    assert pto_backend._group_memory_planner(members, pipeline.memory_planner) == passes.MemoryPlanner.PTOAS
+    module = ir.Program(members, "main", Program.span)
+    with pytest.raises(ValueError, match="MX Cube scale addresses require"):
+        codegen.PTOCodegen().generate(module, emit_tile_addr=False)
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_rejects_scale_before_paired_data(planner):
     """A scale-first write may outlive the data slot reused by the previous pair."""
 
@@ -296,7 +419,7 @@ def test_mx_scale_extract_rejects_scale_before_paired_data(planner):
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_accepts_defined_inplace_data_alias(tmp_path, planner):
     """SetValidShape updates an existing descriptor without allocating another L0 tile."""
 
@@ -326,10 +449,10 @@ def test_mx_scale_extract_accepts_defined_inplace_data_alias(tmp_path, planner):
 
     mlir = _emit_incore_mlir(Program, planner=planner)
     assert "pto.set_validshape" in mlir
-    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path, planner=planner)
+    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("alias", [False, True])
 @pytest.mark.parametrize("overlap", [False, True])
 def test_mx_scale_extract_shared_data_lifetimes(planner, alias, overlap):
@@ -374,7 +497,7 @@ class Program:
         assert "pto.tmatmul.mx.acc" in _emit_incore_mlir(program, planner=planner)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(
     "producer", ["bound-extract", "bound-extract-reuse", "move", "move-alias", "extract-alias"]
 )
@@ -435,7 +558,7 @@ class Program:
         with pytest.raises(ValueError, match="MX scale TEXTRACT output must only be used"):
             _emit_incore_mlir(program, planner=planner)
     elif overlap:
-        lowered = ir.python_print(_run_default_pipeline(program, planner=planner))
+        lowered = ir.python_print(_run_default_pipeline(program, planner=planner).transformed_program)
         if producer.startswith("bound-extract"):
             assert "tile.bind_scale_addr" in lowered and "tile.extract_into" in lowered
         assert "tile.tget_scale_addr" in lowered
@@ -447,7 +570,7 @@ class Program:
         assert "pto.tmatmul.mx.acc" in _emit_incore_mlir(program, planner=planner)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("control", ["if", "for", "while", "for-iter", "while-iter"])
 @pytest.mark.parametrize("same_side", [False, True])
 def test_mx_scale_extract_tracks_control_flow_scale_lifetimes(planner, control, same_side):
@@ -460,10 +583,11 @@ def test_mx_scale_extract_tracks_control_flow_scale_lifetimes(planner, control, 
         else "sa0 = pl.tile.extract(sbm, 0, 0, [4, 256], target_memory=pl.Mem.RightScale)"
     )
     if control == "if":
-        flow = """if flag > 0:
-            selected = pl.move(sam, pl.Mem.LeftScale)
+        selected_type = 'pl.Tile[[64, 4], pl.FP8E8M0, pl.MemRef("selected"), pl.Mem.LeftScale]'
+        flow = f"""if flag > 0:
+            selected: {selected_type} = pl.move(sam, pl.Mem.LeftScale)
         else:
-            selected = pl.move(sam1, pl.Mem.LeftScale)"""
+            selected: {selected_type} = pl.move(sam1, pl.Mem.LeftScale)"""
     elif control in {"for", "for-iter"}:
         flow = """seed = pl.move(sam, pl.Mem.LeftScale)
         for i, (carried,) in pl.range(flag, init_values=(seed,)):
@@ -512,7 +636,9 @@ class Program:
         sam = pl.load(sa, [0, 0], [64, 4], target_memory=pl.Mem.Mat)
         sam1 = pl.load(sa, [0, 4], [64, 4], target_memory=pl.Mem.Mat)
         sbm = pl.load(sb, [0, 0], [4, 256], target_memory=pl.Mem.Mat)
-        a0 = pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+        a0: pl.Tile[[64, 128], pl.FP8E4M3FN, pl.MemRef("a_slots", slots=2)[1], pl.Mem.Left] = (
+            pl.tile.extract(am, 0, 0, [64, 128], target_memory=pl.Mem.Left)
+        )
         b0 = pl.tile.extract(bm, 0, 0, [128, 256], target_memory=pl.Mem.Right)
         {initial}
         {flow}
@@ -524,11 +650,18 @@ class Program:
         ):
             _emit_incore_mlir(program, planner=planner)
     else:
-        assert "pto.tmatmul.mx" in _emit_incore_mlir(program, planner=planner)
+        mlir = _emit_incore_mlir(program, planner=planner)
+        assert "pto.tmatmul.mx" in mlir
+        if control == "if":
+            _assert_fixed_mx_scale_addresses(mlir)
+            writes = re.findall(r"pto\.tmov .*?outs\((%\S+) : !pto.tile_buf<loc=scaling", mlir)
+            assert len(writes) == 2
+            for write in writes:
+                assert f"{write} = pto.alloc_tile addr = %c512_i64" in mlir
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_mx_scale_extract_accepts_dominating_reshape(tmp_path, planner):
     # The reshape may define a fresh pto.treshape handle rather than alloc_tile.
     @pl.program
@@ -555,14 +688,10 @@ def test_mx_scale_extract_accepts_dominating_reshape(tmp_path, planner):
             return pl.store(acc, [0, 0], out)
 
     mlir = _emit_incore_mlir(Program, planner=planner)
-    if planner == passes.MemoryPlanner.PTOAS:
-        view = re.search(r"(%\S+) = pto\.treshape", mlir)
-        assert view
-        assert mlir.index(f"pto.tget_scale_addr ins({view[1]} :") > view.start()
-    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path, planner=planner)
+    assert "TEXTRACT(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("side, offset", [("left", 128), ("left", 512), ("right", 128)])
 @pytest.mark.parametrize("write_into", [False, True])
 def test_mx_scale_extract_uses_runtime_binding_for_boxed_l0_subview(
@@ -627,26 +756,31 @@ class Program:
 """)
     # The control-flow boundary preserves the direct scale extract rather than
     # letting InsertMxScaleAddr rewrite it to an explicitly bound destination.
-    lowered = ir.python_print(_run_default_pipeline(program, planner=planner))
+    lowered = ir.python_print(_run_default_pipeline(program, planner=planner).transformed_program)
     assert "tile.tget_scale_addr" in lowered
     mlir = _emit_incore_mlir(program, planner=planner)
     view = re.search(r"(%\S+) = pto\.subview", mlir)
     assert view, mlir
-    bindings = list(re.finditer(rf"pto\.tget_scale_addr ins\({re.escape(view[1])} :.*?outs\((%\S+) :", mlir))
-    assert len(bindings) == 1, mlir
-    destination = bindings[0][1]
+    assert "pto.tget_scale_addr" not in mlir
+    ptr = re.search(rf"(%\S+) = pto.tile_buf_addr {re.escape(view[1])} :", mlir)
+    assert ptr
+    raw = re.search(rf"(%\S+) = pto.castptr {re.escape(ptr[1])} : .* -> i64", mlir)
+    assert raw
+    shift = re.search(rf"(%\S+) = arith.shrui {re.escape(raw[1])}, %c4_i64", mlir)
+    assert shift
+    binding = re.search(rf"(%\S+) = pto.alloc_tile addr = {re.escape(shift[1])} ", mlir)
+    assert binding
+    destination = binding[1]
     extract = re.search(rf"pto\.textract .*?outs\({re.escape(destination)} :", mlir)
-    assert extract and view.start() < bindings[0].start() < extract.start(), mlir
+    assert extract and view.start() < binding.start() < extract.start(), mlir
     # The fixed-address planner also emits an unused allocation for the
     # logical slice offset; the 128-byte case is not PTOAS-aligned. Keep
     # that regression at the IR level and assemble the aligned case.
-    if find_ptoas_binary() is not None and not (
-        planner == passes.MemoryPlanner.PYPTO and side == "left" and offset == 128
-    ):
-        assert "TMATMUL_MX(" in _assemble_mx(mlir, tmp_path, planner=planner)
+    if find_ptoas_binary() is not None and not (side == "left" and offset == 128):
+        assert "TMATMUL_MX(" in _assemble_mx(mlir, tmp_path)
 
 
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("share_parent", [False, True])
 def test_mx_scale_extract_boxed_l0_subview_backing_lifetimes(planner, share_parent):
     # Row-major MemRefs make two row windows of one boxed parent look disjoint.
@@ -874,9 +1008,9 @@ class Program:
         assert f"loc=right, dtype=!pto.{token}, rows=128, cols=64" in mlir
         assert "loc=acc, dtype=f32, rows=32, cols=64" in mlir
         assert "pto.tmatmul.mx.acc" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
-        optimized = _run_default_pipeline(Program)
+        optimized = _run_default_pipeline(Program).transformed_program
         assert uses_native_fp4_mx(optimized)
 
         def unsupported():
@@ -942,6 +1076,13 @@ class Program:
                 out = pl.assemble(out, pl.matmul_mx(a, sa, b, sb), [0, 0])
                 return out
 
+        if planner == passes.MemoryPlanner.PTOAS:
+            with (
+                passes.PassContext([], memory_planner=planner),
+                pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"),
+            ):
+                ir.compile(Program, backend_type=BackendType.Ascend950, output_dir=str(tmp_path))
+            return
         mlir = _emit_incore_mlir(Program, planner=planner)
         lhs_token = "f4E2M1x2" if lhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
         rhs_token = "f4E2M1x2" if rhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
@@ -950,8 +1091,8 @@ class Program:
         assert f"loc=right, dtype=!pto.{rhs_token}, rows=128, cols=192" in mlir
         assert f"loc=acc, dtype=f32, rows={m}, cols=192" in mlir
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
-        cpp = _assemble_mx(mlir, tmp_path, planner)
+        _assert_fixed_mx_scale_addresses(mlir)
+        cpp = _assemble_mx(mlir, tmp_path)
         assert "TMATMUL_MX(" in cpp
 
     @pytest.mark.parametrize(
@@ -1186,7 +1327,7 @@ class Program:
         assert "{layout = #pto.layout<mx_b_nn>}" in mlir
 
     @pytest.mark.ptoas_compile
-    def test_emits_tmatmul_mx_and_tget(self, tmp_path):
+    def test_emits_tmatmul_mx_with_paired_scale_addresses(self, tmp_path):
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -1208,7 +1349,7 @@ class Program:
         mlir = _emit_incore_mlir(Program)
         _assemble_mx(mlir, tmp_path)
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
         assert "loc=scaling" in mlir
         assert "f8E4M3FN" in mlir or "f8E4M3" in mlir
         assert "!pto.f8E8M0" in mlir
@@ -1225,10 +1366,6 @@ class Program:
         assert "strides = [%c2_index, %c1_index]" in mx_a_view
         assert "shape = [%c2_index, %c64_index]" in mx_b_view
         assert "strides = [%c64_index, %c1_index]" in mx_b_view
-        # Mat→scale fill stays source-order; PTOAS later reorders bind-before-fill.
-        lines = mlir.splitlines()
-        first_tget = next(i for i, line in enumerate(lines) if "pto.tget_scale_addr" in line)
-        assert any("pto.tmov" in line and "scaling" in line for i, line in enumerate(lines) if i < first_tget)
 
     def test_mx_scale_extract_binds_write_destination(self):
         """Verify that TEXTRACT fills the same bound scale handle the MX matmul reads.
@@ -1273,13 +1410,10 @@ class Program:
         scale_extracts = [
             i for i, line in enumerate(lines) if "pto.textract" in line and "loc=scaling" in line
         ]
-        bindings = [i for i, line in enumerate(lines) if "pto.tget_scale_addr" in line]
-        assert len(scale_extracts) == len(bindings) == 2
-        for extract, bind in zip(scale_extracts, bindings, strict=True):
-            assert bind < extract
-            bind_destination = lines[bind].split(" outs(", 1)[1].split(" : ", 1)[0]
-            extract_destination = lines[extract].split(" outs(", 1)[1].split(" : ", 1)[0]
-            assert bind_destination == extract_destination
+        _assert_fixed_mx_scale_addresses(mlir)
+        mx = next(line for line in lines if "pto.tmatmul.mx ins(" in line)
+        a, sa, b, sb = mx.split("ins(", 1)[1].split(" :", 1)[0].split(", ")
+        assert [lines[i].split(" outs(", 1)[1].split(" :", 1)[0] for i in scale_extracts] == [sa, sb]
 
     @pytest.mark.ptoas_compile
     def test_nd_backing_alias_emits_logical_mx_views(self, tmp_path):
@@ -1351,7 +1485,9 @@ class Program:
                 pl.assemble(scale_out, scale, [0, 0])
                 return data_out, scale_out
 
-        optimized = _run_default_pipeline(Program)
+        pipeline = _run_default_pipeline(Program, planner=passes.MemoryPlanner.PTOAS)
+        assert pipeline.memory_planner == passes.MemoryPlanner.PTOAS
+        optimized = pipeline.transformed_program
         kernel = next(func for func in optimized.functions.values() if ir.is_incore_type(func.func_type))
         scale_params = [
             param.type
@@ -1426,7 +1562,7 @@ class Program:
                 tbs = pl.load(b_s, [0, 0], [2, 64])
                 pl.store(pl.matmul_mx(ta, tas, tb, tbs), [0, 0], out)
 
-        assert not uses_native_fp4_mx(_run_default_pipeline(Program))
+        assert not uses_native_fp4_mx(_run_default_pipeline(Program).transformed_program)
         mlir = _emit_incore_mlir(Program)
         # E2M1 now widens exactly in one pass. The explicit NZ destination
         # also removes the layout-only Vec move before the MX peer transfer.
@@ -1439,7 +1575,7 @@ class Program:
         assert len(vec_layout_moves) == (1 if cast_layout is None else 0)
         assert "dtype=!pto.f4E2M1x2, rows=128, cols=32" in mlir
         assert "pto.tmatmul.mx" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
     @pytest.mark.parametrize("dtype", [pl.INT4, pl.UINT4, pl.HF4])
     def test_a2a3_rejects_all_four_bit_incore_abis(self, dtype):
@@ -1507,7 +1643,7 @@ class Program:
         mlir = _emit_incore_mlir(Program)
         # Reuse unchanged bindings: a second bind would hoist across the first
         # MX consumer and is rejected by PTOAS v0.70 (PTOAS #1691).
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
         acc_line = next(line for line in mlir.splitlines() if "pto.tmatmul.mx.acc" in line)
         ins_acc = acc_line.split("ins(", 1)[1].split(",", 1)[0].strip()
         outs_acc = acc_line.split("outs(", 1)[1].split(":", 1)[0].strip()
@@ -1599,7 +1735,7 @@ class Program:
 
         mlir = _emit_incore_mlir(Program)
         assert "pto.tmatmul.mx.bias" in mlir
-        assert mlir.count("pto.tget_scale_addr") == 2
+        _assert_fixed_mx_scale_addresses(mlir)
 
     @pytest.mark.parametrize(("lhs_dtype", "rhs_dtype"), _MX_FP8_PAIRS)
     @pytest.mark.parametrize(
@@ -1644,14 +1780,7 @@ class Program:
         rhs_pto = _PTO_FP8_SPELLING[rhs_dtype]
         assert f"loc=left, dtype={lhs_pto}," in mlir
         assert f"loc=right, dtype={rhs_pto}," in mlir
-        # Each side's scale-addr derivation reads that side's own data dtype; a
-        # dtype hardcoded in the MX path would make the two sides agree wrongly.
-        tget_lines = [line for line in mlir.splitlines() if "pto.tget_scale_addr" in line]
-        left_tget = [line for line in tget_lines if "loc=left," in line]
-        right_tget = [line for line in tget_lines if "loc=right," in line]
-        assert len(left_tget) + len(right_tget) == len(tget_lines) == 2
-        assert f"loc=left, dtype={lhs_pto}," in left_tget[0]
-        assert f"loc=right, dtype={rhs_pto}," in right_tget[0]
+        _assert_fixed_mx_scale_addresses(mlir)
         for pto_op in ("pto.tmatmul.mx ", "pto.tmatmul.mx.acc ", "pto.tmatmul.mx.bias "):
             line = next(line for line in mlir.splitlines() if pto_op in line)
             assert f"loc=left, dtype={lhs_pto}," in line
@@ -1708,13 +1837,7 @@ class Program:
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={m}, cols={groups}" in matmul
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={n}" in matmul
         assert "loc=acc, dtype=f32," in matmul
-        # Each side's scale-addr binding is derived from that side's own data tile.
-        tget_lines = [line for line in mlir.splitlines() if "pto.tget_scale_addr" in line]
-        assert len(tget_lines) == 2
-        (left_tget,) = [line for line in tget_lines if "loc=left," in line]
-        (right_tget,) = [line for line in tget_lines if "loc=right," in line]
-        assert f"loc=left, dtype={lhs_pto}," in left_tget
-        assert f"loc=right, dtype={rhs_pto}," in right_tget
+        _assert_fixed_mx_scale_addresses(mlir)
         # Scale operands keep their MX GM layouts through the synthesized loads.
         assert "#pto.layout<mx_a_zz>" in mlir
         assert "#pto.layout<mx_b_nn>" in mlir
@@ -1979,7 +2102,7 @@ class Program:
         if suffix == ".acc":
             assert line.split("ins(")[1].split(",")[0] == line.split("outs(")[1].split(" :")[0]
     assert mlir.count("stPhase = #pto<st_phase final>") == 2
-    assert mlir.count("pto.tget_scale_addr") == 2
+    _assert_fixed_mx_scale_addresses(mlir)
     if use_gemv:
         scale_view = next(
             line for line in mlir.splitlines() if "_scale_vector = pto.make_tensor_view" in line
@@ -2015,7 +2138,7 @@ def test_gemv_mx_packed_fp4_l0a_keeps_one_logical_row(tmp_path):
             c = pl.gemv_mx(lhs, lhs_scale, rhs, rhs_scale)
             pl.store(c, [0, 0], out)
 
-    assert uses_native_fp4_mx(_run_default_pipeline(Program))
+    assert uses_native_fp4_mx(_run_default_pipeline(Program).transformed_program)
     mlir = _emit_incore_mlir(Program)
     line = next(line for line in mlir.splitlines() if "pto.tgemv.mx ins(" in line)
     assert "loc=left, dtype=!pto.f4E2M1x2, rows=1, cols=1024" in line

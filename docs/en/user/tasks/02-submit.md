@@ -217,9 +217,9 @@ like any other. See [Control Flow](../language/02-control-flow.md).
 
 | Example | Shows |
 | ------- | ----- |
-| `examples/intermediate/07_task_graph.py` | One inferred edge and one declared edge, side by side |
-| `examples/models/02_vector_dag.py` | Three InCore kernels wired into a DAG from one entry |
-| `examples/utils/phase_fence_dep_compression.py` | Four fan-out stages, each gating on the previous stage's whole TaskId array |
+| `examples/orchestration/01_task_graph.py` | One inferred edge and one declared edge, side by side |
+| `examples/orchestration/02_vector_dag.py` | Three InCore kernels wired into a DAG from one entry |
+| `examples/orchestration/04_phase_fence_dep_compression.py` | Four fan-out stages, each gating on the previous stage's whole TaskId array |
 
 ## See Also
 

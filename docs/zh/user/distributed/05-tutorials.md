@@ -146,12 +146,12 @@
 ## 阅读路径（Reading path）
 
 本阶梯是更长路径上的一站。分层的单设备示例教授本阶梯所假设的 `pl` 语言——
-它只需要 `examples/beginner/` 与 `examples/intermediate/`。下面的阶段是推荐的
+它只需要 `examples/basics/` 与 `examples/kernels/`。下面的阶段是推荐的
 推进顺序；只有前两个是本阶梯的前置，后面的阶段是可选的后续：
 
-- `pl` 语言：`examples/beginner/` → `examples/intermediate/`
+- `pl` 语言：`examples/basics/` → `examples/kernels/`
 - 分布式阶梯：`examples/distributed/01 … 16`（本系列，P ≥ 2）
-- 更大规模：`examples/advanced/` → `examples/models/`
+- 更大规模：`examples/orchestration/` → `examples/models/`
 - 应用：pypto-lib（分布式 MoE、模型 JIT decode）
 
 分布式阶梯是唯一需要多于一个设备的站点。

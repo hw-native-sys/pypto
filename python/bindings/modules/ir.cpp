@@ -602,6 +602,10 @@ void BindIR(nb::module_& m) {
       .value("MX_A_ZZ", TensorLayout::MX_A_ZZ, "MX Left/A scale GM pack (ZZ)")
       .value("MX_B_NN", TensorLayout::MX_B_NN, "MX Right/B scale GM pack (NN)")
       .value("MX_A_ND", TensorLayout::MX_A_ND, "Row-major MX Left/A scales (TLOAD converts to L1 ZZ)")
+      .value("NCHW", TensorLayout::NCHW)
+      .value("NHWC", TensorLayout::NHWC)
+      .value("NCDHW", TensorLayout::NCDHW)
+      .value("NC1HWC0", TensorLayout::NC1HWC0)
       .export_values();
 
   // PadValue enum - must be before both TensorView and TileView since both carry it
@@ -631,18 +635,21 @@ void BindIR(nb::module_& m) {
   nb::class_<TensorView>(ir, "TensorView",
                          "Tensor view representation with stride, layout, valid shape, and pad mode")
       .def(nb::init<>(), "Create an empty tensor view")
-      .def(nb::init<const std::vector<ExprPtr>&, TensorLayout, const std::vector<ExprPtr>&, PadValue>(),
+      .def(nb::init<const std::vector<ExprPtr>&, TensorLayout, const std::vector<ExprPtr>&, PadValue,
+                    std::optional<int64_t>>(),
            nb::arg("stride"), nb::arg("layout"), nb::arg("valid_shape") = std::vector<ExprPtr>{},
-           nb::arg("pad") = PadValue::null,
+           nb::arg("pad") = PadValue::null, nb::arg("c0") = nb::none(),
            "Create a tensor view with stride, layout, optional valid shape, and optional pad")
-      .def(nb::init<const std::vector<int64_t>&, TensorLayout, const std::vector<int64_t>&, PadValue>(),
+      .def(nb::init<const std::vector<int64_t>&, TensorLayout, const std::vector<int64_t>&, PadValue,
+                    std::optional<int64_t>>(),
            nb::arg("stride"), nb::arg("layout"), nb::arg("valid_shape") = std::vector<int64_t>{},
-           nb::arg("pad") = PadValue::null,
+           nb::arg("pad") = PadValue::null, nb::arg("c0") = nb::none(),
            "Create a tensor view with integer stride, layout, optional integer valid shape, and optional pad")
       .def_rw("stride", &TensorView::stride, "Stride for each dimension")
       .def_rw("layout", &TensorView::layout, "Tensor layout type")
       .def_rw("valid_shape", &TensorView::valid_shape, "Valid shape for each dimension")
-      .def_rw("pad", &TensorView::pad, "Pad mode for out-of-valid-shape accesses");
+      .def_rw("pad", &TensorView::pad, "Pad mode for out-of-valid-shape accesses")
+      .def_rw("c0", &TensorView::c0, "NZ column block width");
 
   // ---------------------------------------------------------------------------
   // tensor_view_semantics free functions (RFC #1300 §2.2/§2.3)

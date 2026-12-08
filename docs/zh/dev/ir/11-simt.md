@@ -197,7 +197,7 @@ warp、部分活跃集合、ballot bit 31、有符号归约、shuffle 子组及�
 
 ### 稳定路由索引与组合 scan
 
-[`examples/advanced/04_simt_compaction.py`](../../../../examples/advanced/04_simt_compaction.py)
+[`examples/a5/02_simt_compaction.py`](../../../../examples/a5/02_simt_compaction.py)
 在两个 warp 内分别将非零 INT32 标志压缩为有序输入索引。例如标志
 `[0, 1, 0, -1, ...]` 对应首行输出 `[1, 3]`，计数为 `2`。每行容量为 32，
 计数之后的单元保留初始值。调用方保证 `0 <= valid <= 64`。
@@ -220,7 +220,7 @@ scan 由已有操作组合，不新增原生指令。
 
 ### Tile/SIMT 混合行更新
 
-[`examples/advanced/06_simt_row_update.py`](../../../../examples/advanced/06_simt_row_update.py)
+[`examples/a5/03_simt_row_update.py`](../../../../examples/a5/03_simt_row_update.py)
 比较使用八个行系数更新 `[8, 64]` FP32 Tile 的两种方式。每行中小于运行时
 `valid` 的列更新为 `(src + 1) * scale`，其他列保留 seed。
 后续 Tile 消费者为全部元素加 2 并写出结果；第二个输出在更新**之后**读取原始

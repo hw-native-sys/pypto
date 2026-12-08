@@ -261,26 +261,8 @@ PeerViewInfo EmitCommRemoteView(const DistTensorBinding& target, const ExprPtr& 
     }
   }
 
-  std::string layout_str = "nd";
-  switch (layout) {
-    case ir::TensorLayout::DN:
-      layout_str = "dn";
-      break;
-    case ir::TensorLayout::NZ:
-      layout_str = "nz";
-      break;
-    case ir::TensorLayout::MX_A_ZZ:
-      layout_str = "mx_a_zz";
-      break;
-    case ir::TensorLayout::MX_B_NN:
-      layout_str = "mx_b_nn";
-      break;
-    case ir::TensorLayout::MX_A_ND:
-      layout_str = "mx_a_nd";
-      break;
-    case ir::TensorLayout::ND:
-      break;
-  }
+  CHECK_SPAN(!ir::IsConvTensorLayout(layout), peer_expr->span_)
+      << "Distributed remote access does not support convolution GM layouts";
 
   std::string peer_view = codegen.NewTemp();
   std::ostringstream view_type;
@@ -319,7 +301,7 @@ PeerViewInfo EmitCommRemoteView(const DistTensorBinding& target, const ExprPtr& 
     if (i > 0) mv << ", ";
     mv << stride_ssa[i];
   }
-  mv << "] {layout = #pto.layout<" << layout_str << ">} : " << view_type.str();
+  mv << "]" << codegen::PTOCodegen::GetTensorViewLayoutAttr(layout) << " : " << view_type.str();
   codegen.Emit(mv.str());
 
   return {peer_view, view_type.str(), peer_ptr};
@@ -1469,7 +1451,7 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
           }
           const auto dst = ir::AsTensorTypeLike(call->args_[1]->GetType());
           if (!dst) return {OpSupportStatus::Unknown, "remote_store requires a destination window"};
-          if (dst->dtype_ == DataType::BF16 && !SupportsAscendBf16AtomicAdd(target)) {
+          if (dst->dtype_ == DataType::BF16 && !SupportsAscendRemoteBf16AtomicAdd(target)) {
             return {OpSupportStatus::Unsupported,
                     "pld.tile.remote_store with atomic=AtomicType.Add into a bf16 window is not supported on "
                     "the 'a5' backend; "
@@ -1563,11 +1545,16 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget target,
     AsPto(backend).EmitUrmaMakeSession(op);
     return std::string{};
   });
+  reg("pld.tile.put_async", [](const ir::CallPtr& op, codegen::CodegenBase& backend) {
+    AsPto(backend).EmitUrmaGatherPut(op);
+    return std::string{};
+  });
   reg("pld.tile.get_async", [](const ir::CallPtr& op, codegen::CodegenBase& backend) {
     AsPto(backend).EmitUrmaScatterGet(op);
     return std::string{};
   });
-  // The verifier pairs the event with its GET, whose helper registers completion at submission.
+  // The verifier pairs the event with its GET or PUT, whose helper registers completion at
+  // submission.
   reg("pld.system.defer_wait_event", [](const ir::CallPtr&, codegen::CodegenBase&) { return std::string{}; });
   // V1 asynchronous URMA transfer, emitted straight from the tensor-level op
   // (no tile staging, no lower-to-tile step).

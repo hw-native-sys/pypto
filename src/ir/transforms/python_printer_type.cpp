@@ -516,6 +516,11 @@ std::string IRPythonPrinter::PrintTensorView(const TensorView& tensor_view,
   maybe_comma();
   oss << "layout=" << prefix_ << ".TensorLayout." << TensorLayoutToString(tensor_view.layout);
 
+  if (tensor_view.c0) {
+    maybe_comma();
+    oss << "c0=" << *tensor_view.c0;
+  }
+
   // pad — omit if null (default)
   if (has_non_default_pad) {
     maybe_comma();

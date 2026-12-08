@@ -82,6 +82,7 @@ def _histogram_body(bins):
         a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
         c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
         limit_count = pl.cast(n * 4, pl.INT32)
+        active = pl.cast(n, pl.INDEX)
         with pl.reg_scope():
             x = pl.reg.load(a, lanes=256)
             acc = pl.reg.load(c, lanes=bins)
@@ -91,8 +92,11 @@ def _histogram_body(bins):
             seed = pl.reg.full_mask(lanes=256)
             prefix = pl.reg.compare(idx, limit, seed, predicate="lt")
             mask = pl.reg.mask_and(grouped, prefix)
-            h = pl.reg.chist(acc, x, mask)
-            d = pl.reg.dhist(acc, x, mask)
+            # First update consumes the runtime per-group count directly; the
+            # second retains coverage of the constant mask intersected with a prefix.
+            dynamic_mask = pl.reg.create_group_mask(active, num_groups=4, group_size=64)
+            h = pl.reg.chist(acc, x, dynamic_mask)
+            d = pl.reg.dhist(acc, x, dynamic_mask)
             h2 = pl.reg.chist(h, x, mask)
             c = pl.reg.store(c, offset=256, value=h)
             c = pl.reg.store(c, offset=512, value=d)
@@ -123,10 +127,11 @@ def _reinterpret_body():
         a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
         c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
         active = pl.cast(n // 4, pl.INDEX)
+        narrow_active = pl.cast(n, pl.INDEX)
         with pl.reg_scope():
             x = pl.reg.load(a, lanes=64)
             bytes_ = pl.reg.interpret_cast(x, dtype=pl.UINT8)
-            mask = pl.reg.create_group_mask(37, num_groups=4, group_size=64)
+            mask = pl.reg.create_group_mask(narrow_active, num_groups=4, group_size=64)
             zero = pl.reg.broadcast(0, lanes=256, dtype=pl.UINT8)
             selected = pl.reg.select(mask, bytes_, zero)
             words = pl.reg.interpret_cast(selected, dtype=pl.UINT32)
@@ -134,6 +139,10 @@ def _reinterpret_body():
             restored = pl.reg.interpret_cast(floats, dtype=pl.UINT32)
             halves = pl.reg.interpret_cast(x, dtype=pl.FP16)
             half_bits = pl.reg.interpret_cast(halves, dtype=pl.UINT16)
+            half_mask = pl.reg.create_group_mask(narrow_active, num_groups=2, group_size=64)
+            half_zero = pl.reg.broadcast(0, lanes=128, dtype=pl.UINT16)
+            selected_halves = pl.reg.select(half_mask, half_bits, half_zero)
+            selected_half_words = pl.reg.interpret_cast(selected_halves, dtype=pl.UINT32)
             bfloat = pl.reg.interpret_cast(half_bits, dtype=pl.BF16)
             restored_half = pl.reg.interpret_cast(bfloat, dtype=pl.UINT32)
             dynamic_mask = pl.reg.create_group_mask(active, num_groups=4, group_size=16)
@@ -146,6 +155,7 @@ def _reinterpret_body():
             c = pl.reg.store(c, offset=192, value=restored_half)
             c = pl.reg.store(c, offset=256, value=restored_signed)
             c = pl.reg.store(c, offset=320, value=dynamic_selected)
+            c = pl.reg.store(c, offset=384, value=selected_half_words)
         c = pl.reshape(c, [1, 1024])
         pl.store(c, [0, 0], out)
         return out
@@ -463,7 +473,7 @@ def _build(output):
     pin = _environment()
     output.mkdir(parents=True, exist_ok=True)
     manifest = {"runtime_commit": pin.installed, "cases": []}
-    recorder = runpy.run_path(str(ROOT / "examples/runtime/vf_emitc_vpto.py"))["_record_compilation"]
+    recorder = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
     for case in CASES:
         directory = output / case
         compiled = _program(case).compile(
@@ -545,8 +555,11 @@ def _inputs(case, repeat):
         values[32:64] = np.resize(np.roll(pattern / 8.0, repeat), 32)
         return values
     if case.startswith("histogram"):
-        patterns = np.array([0, 1, 126, 127, 128, 129, 254, 255], dtype=np.uint8)
-        return np.resize(np.roll(patterns, repeat), 256)
+        # A permutation makes every misplaced lane visible in the 256-bin result.
+        # Repeated boundary values also exercise multiple hits and accumulator wraparound.
+        if repeat == 0:
+            return (np.arange(256, dtype=np.uint16) * 127).astype(np.uint8)
+        return np.resize(np.array([0, 1, 126, 127, 128, 129, 254, 255], dtype=np.uint8), 256)
     if case == "reinterpret":
         patterns = np.array(
             [0, 0x80000000, 0x3F800000, 0x7FC12345, 0x7F800000, 0xFF800000, 0x12345678, 0xFFFFFFFF],
@@ -630,19 +643,24 @@ def _golden(case, data, n):
         return expected
     if case.startswith("histogram"):
         bins = 128 if case == "histogram128" else 256
-        active = (np.arange(256) % 64 < 37) & (np.arange(256) < n * 4)
-        counts = np.bincount(data[active].astype(np.int64), minlength=256)
+        lanes = np.arange(256)
+        counts = np.bincount(data[lanes % 64 < n], minlength=256)
+        second_mask = (lanes % 64 < 37) & (lanes < n * 4)
+        second_counts = np.bincount(data[second_mask], minlength=256)
         cumulative = np.cumsum(counts)[:bins]
         acc = expected[:bins].astype(np.uint64)
         expected[256 : 256 + bins] = ((acc + cumulative) % 65536).astype(np.uint16)
         expected[:bins] = ((acc + cumulative) % 65536).astype(np.uint16)
-        expected[512 : 512 + bins] = ((acc + 2 * counts[:bins]) % 65536).astype(np.uint16)
-        expected[768 : 768 + bins] = ((acc + 2 * cumulative) % 65536).astype(np.uint16)
+        expected[512 : 512 + bins] = (acc + counts[:bins] + second_counts[:bins]).astype(np.uint16)
+        expected[768 : 768 + bins] = (acc + cumulative + np.cumsum(second_counts)[:bins]).astype(np.uint16)
         return expected
     if case == "reinterpret":
         bits = data[:64].view(np.uint8).copy()
-        bits[np.arange(256) % 64 >= 37] = 0
+        bits[np.arange(256) % 64 >= n] = 0
         expected[64:128] = bits.view(np.uint32)
+        halves = data[:64].view(np.uint16).copy()
+        halves[np.arange(128) % 64 >= n] = 0
+        expected[384:448] = halves.view(np.uint32)
         expected[320:384] = np.where(np.arange(64) % 16 < n // 4, data[:64], 0)
         for offset in (128, 192, 256):
             expected[offset : offset + 64] = data[:64]

@@ -32,6 +32,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 
 namespace pypto {
 namespace ir {
@@ -96,6 +97,8 @@ void ClearRedundantFullValidShape(std::vector<ExprPtr>& valid_shape, const std::
 }
 
 void ValidateTensorViewValues(const TensorView& view) {
+  CHECK(!view.c0 || (view.layout == TensorLayout::NZ && (*view.c0 == 8 || *view.c0 == 16)))
+      << "TensorView c0 must be 8 or 16 and requires NZ layout";
   detail::CheckValueOperands(view.stride, Span::unknown(), "TensorView stride");
   detail::CheckValueOperands(view.valid_shape, Span::unknown(), "TensorView valid_shape");
 }
@@ -139,23 +142,24 @@ void ValidateRowPlusOneTile(const std::optional<TileView>& tile_view, const std:
 
   const auto& view = *tile_view;
   CHECK((!memory_space || *memory_space == MemorySpace::Vec) &&
-        (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16) && view.blayout == TileLayout::col_major &&
-        view.slayout == TileLayout::row_major && view.fractal == 512)
-      << "RowPlusOne requires a BF16 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+        (dtype == DataType::FP8E4M3FN || dtype == DataType::BF16 || dtype == DataType::FP32) &&
+        view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major && view.fractal == 512)
+      << "RowPlusOne requires a BF16, FP32 or FP8E4M3FN Vec tile with standard 512-byte NZ layout";
+  // The native NZ descriptor derives its padded panel pitch from the tile shape.
+  CHECK(view.stride.empty()) << "RowPlusOne requires an implicit panel pitch. Omit TileView.stride";
   CHECK(shape.size() == 2) << "RowPlusOne requires a static 2D tile shape";
   const auto rows = As<ConstInt>(shape[0]);
   const auto cols = As<ConstInt>(shape[1]);
-  // Every NZ panel spans 32 bytes per logical row (16 BF16 or 32 FP8 elements).
-  const int64_t panel_cols = dtype == DataType::BF16 ? 16 : 32;
+  const int64_t panel_cols = tensor_view_semantics::NzC0Elems(dtype);
   CHECK(rows && cols && rows->value_ > 0 && cols->value_ > 0 && rows->value_ % 16 == 0 &&
         cols->value_ % panel_cols == 0)
       << "RowPlusOne requires positive static rows divisible by 16 and columns divisible by " << panel_cols;
-  // BF16 register stores address the full padded NZ allocation in physical
-  // element coordinates. A nonzero (or unknown) view origin would shift the
-  // row/panel alignment and can bypass the store's padding and bounds checks.
-  if (dtype == DataType::BF16 && view.start_offset) {
+  // The native Vec-to-Mat insert addresses panels relative to the full UB tile.
+  // A shifted origin would change which row is padding.
+  if ((dtype == DataType::BF16 || dtype == DataType::FP32) && view.start_offset) {
     const auto origin = As<ConstInt>(view.start_offset);
-    CHECK(origin && origin->value_ == 0) << "BF16 RowPlusOne requires zero start_offset";
+    CHECK(origin && origin->value_ == 0)
+        << DataTypeToString(dtype) << " RowPlusOne requires zero start_offset";
   }
   // The producer and split transfer must derive the same padded pitch.
   CHECK(view.valid_shape.empty()) << "RowPlusOne requires the full logical tile to be valid";
@@ -251,6 +255,14 @@ std::string TensorLayoutToString(TensorLayout layout) {
       return "MX_B_NN";
     case TensorLayout::MX_A_ND:
       return "MX_A_ND";
+    case TensorLayout::NCHW:
+      return "NCHW";
+    case TensorLayout::NHWC:
+      return "NHWC";
+    case TensorLayout::NCDHW:
+      return "NCDHW";
+    case TensorLayout::NC1HWC0:
+      return "NC1HWC0";
     default:
       throw TypeError("Unknown TensorLayout value: " + std::to_string(static_cast<int>(layout)));
   }
@@ -270,6 +282,10 @@ TensorLayout StringToTensorLayout(const std::string& str) {
   } else if (str == "MX_A_ND") {
     return TensorLayout::MX_A_ND;
   }
+  if (str == "NCHW") return TensorLayout::NCHW;
+  if (str == "NHWC") return TensorLayout::NHWC;
+  if (str == "NCDHW") return TensorLayout::NCDHW;
+  if (str == "NC1HWC0") return TensorLayout::NC1HWC0;
   throw TypeError("Unknown TensorLayout string: " + str);
 }
 
@@ -396,20 +412,22 @@ ShapedType::ShapedType(DataType dtype, const std::vector<int64_t>& shape, std::o
     : ShapedType(dtype, MakeShapeExprs(shape), std::move(memref)) {}
 
 TensorView::TensorView(std::vector<ExprPtr> stride_, TensorLayout layout_, std::vector<ExprPtr> valid_shape_,
-                       PadValue pad_)
-    : stride(std::move(stride_)), layout(layout_), valid_shape(std::move(valid_shape_)), pad(pad_) {
+                       PadValue pad_, std::optional<int64_t> c0_)
+    : stride(std::move(stride_)), layout(layout_), valid_shape(std::move(valid_shape_)), pad(pad_), c0(c0_) {
   ValidateTensorViewValues(*this);
 }
 
 TensorView::TensorView(const std::vector<int64_t>& stride_ints, TensorLayout layout_,
-                       const std::vector<int64_t>& valid_shape_ints, PadValue pad_)
-    : layout(layout_), pad(pad_) {
+                       const std::vector<int64_t>& valid_shape_ints, PadValue pad_,
+                       std::optional<int64_t> c0_)
+    : layout(layout_), pad(pad_), c0(c0_) {
   for (int64_t s : stride_ints) {
     stride.push_back(std::make_shared<ConstInt>(s, DataType::INDEX, Span::unknown()));
   }
   for (int64_t v : valid_shape_ints) {
     valid_shape.push_back(std::make_shared<ConstInt>(v, DataType::INDEX, Span::unknown()));
   }
+  ValidateTensorViewValues(*this);
 }
 
 TileView::TileView(std::vector<ExprPtr> valid_shape_, std::vector<ExprPtr> stride_, ExprPtr start_offset_,
@@ -456,12 +474,16 @@ TensorType::TensorType(std::vector<ExprPtr> shape, DataType dtype, std::optional
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, std::move(shape), std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32 || dtype_ == DataType::INT32)
+      << "Explicit NZ c0 is supported for FP32 and INT32";
 }
 
 TensorType::TensorType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,
                        std::optional<TensorView> tensor_view)
     : ShapedType(dtype, shape, std::move(memref)), tensor_view_(std::move(tensor_view)) {
   CanonicalizeTensorViewInPlace(tensor_view_, shape_);
+  CHECK(!tensor_view_ || !tensor_view_->c0 || dtype_ == DataType::FP32 || dtype_ == DataType::INT32)
+      << "Explicit NZ c0 is supported for FP32 and INT32";
 }
 
 TileType::TileType(const std::vector<int64_t>& shape, DataType dtype, std::optional<MemRefPtr> memref,

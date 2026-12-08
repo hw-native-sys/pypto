@@ -7,7 +7,7 @@
 把 `c = a + b` 写四遍，每一版都更接近真实 kernel 的写法。
 
 > **前置**：[类型](../language/00-types.md) 与 [函数](../language/01-functions.md)。
-> **配套文件**：`examples/beginner/02_elementwise.py`。
+> **配套文件**：`examples/basics/02_elementwise.py`。
 
 ## 你要做的东西
 
@@ -142,7 +142,7 @@ assert torch.allclose(out, a + b, rtol=1e-5, atol=1e-5)
 跑完整文件：
 
 ```bash
-python examples/beginner/02_elementwise.py
+python examples/basics/02_elementwise.py
 ```
 
 ## 边界情况
@@ -160,9 +160,9 @@ python examples/beginner/02_elementwise.py
 
 | 示例 | 变的是 |
 | ---- | ------ |
-| `examples/beginner/03_scalar_ops.py` | 用标量操作数替代第二个 tile |
-| `examples/beginner/04_activation.py` | 用 `relu` / SiLU 替代 `add` |
-| `examples/beginner/06_concat.py` | 两个 tile 写进同一个输出的互不相交列区间 |
+| `examples/basics/03_scalar_ops.py` | 用标量操作数替代第二个 tile |
+| `examples/basics/04_activation.py` | 用 `relu` / SiLU 替代 `add` |
+| `examples/basics/06_concat.py` | 两个 tile 写进同一个输出的互不相交列区间 |
 
 ## 下一步
 

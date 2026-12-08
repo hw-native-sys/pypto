@@ -1,0 +1,25 @@
+name: Neon Review Auth Maintenance
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  gemini-auth-maintenance:
+    if: vars.NEON_REVIEW_ENABLED == 'true'
+    runs-on: [self-hosted, Linux, ARM64, cpu-codex]
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted Gemini session manager
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Refresh persistent Gemini authentication
+        run: python .github/scripts/run_gemini_review.py auth-maintenance --model gemini-4-neon-high

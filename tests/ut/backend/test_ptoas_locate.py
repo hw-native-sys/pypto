@@ -270,6 +270,25 @@ def test_failed_check_is_not_cached(tmp_path):
     check_ptoas_version(str(ptoas))
 
 
+def test_refresh_reprobes_and_evicts_stale_cache_on_failure(tmp_path):
+    ptoas = tmp_path / "bin" / "ptoas"
+    _make_versioned_ptoas(ptoas, f"ptoas {_PINNED}.1")
+    assert check_ptoas_version(str(ptoas)) == f"ptoas {_PINNED}.1"
+    assert _calls(ptoas) == ["--version"]
+
+    _make_versioned_ptoas(ptoas, f"ptoas {_PINNED}.2")
+    assert check_ptoas_version(str(ptoas)) == f"ptoas {_PINNED}.1"
+    assert check_ptoas_version(str(ptoas), refresh=True) == f"ptoas {_PINNED}.2"
+    assert check_ptoas_version(str(ptoas)) == f"ptoas {_PINNED}.2"
+    assert _calls(ptoas) == ["--version", "--version"]
+
+    _make_versioned_ptoas(ptoas, f"ptoas {_OLDER}")
+    with pytest.raises(RuntimeError, match=rf"is version {_OLDER}"):
+        check_ptoas_version(str(ptoas), refresh=True)
+    with pytest.raises(RuntimeError, match=rf"is version {_OLDER}"):
+        check_ptoas_version(str(ptoas))
+
+
 def test_relative_path_cannot_reuse_another_directorys_result(tmp_path, monkeypatch):
     """A relative PTOAS_ROOT names a different ptoas once the cwd changes."""
     current, stale = tmp_path / "current", tmp_path / "stale"
@@ -366,7 +385,7 @@ def test_required_ptoas_prevents_silent_compilation_skip(tmp_path, compiler, req
 )
 def test_run_ptoas_reports_process_failure(monkeypatch, returncode, stdout, stderr, expected):
     monkeypatch.setattr(pto_backend, "_find_ptoas_binary", lambda: "ptoas")
-    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: None)
+    monkeypatch.setattr(pto_backend, "_check_ptoas_version", lambda _: "ptoas 0.79")
     monkeypatch.setattr(
         pto_backend.subprocess,
         "run",
@@ -374,7 +393,7 @@ def test_run_ptoas_reports_process_failure(monkeypatch, returncode, stdout, stde
     )
     with pytest.raises(RuntimeError) as exc:
         pto_backend._run_ptoas("kernel.pto", "kernel.cpp")
-    assert str(exc.value) == f"ptoas compilation failed: {expected}"
+    assert str(exc.value) == f"ptoas compilation failed: {expected}\nAssembler: ptoas 0.79"
 
 
 def test_version_probe_omits_runtime_injection_but_assembly_keeps_it(tmp_path, monkeypatch):

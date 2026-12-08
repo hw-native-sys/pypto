@@ -589,8 +589,7 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
     const int lane = GetKwargOr<int>(kwargs, "aiv_subblockid", -1);
     CHECK(lane == 0 || lane == 1) << "Direct tpush_to_aiv split=0 requires aiv_subblockid 0 or 1";
     if (scale || scalar) {
-      CHECK(SupportsA5FixpipeScale(acc->dtype_, dst->dtype_, /*to_gm=*/false) &&
-            !(src_offset && dst->dtype_ == DataType::HF8))
+      CHECK(SupportsA5FixpipeScale(acc->dtype_, dst->dtype_, /*to_gm=*/false))
           << "Unsupported direct FIXPIPE scale from " << acc->dtype_.ToString() << " to "
           << dst->dtype_.ToString() << (src_offset ? " for a source window" : "");
     }
@@ -700,6 +699,27 @@ TypePtr DeduceDirectAivPush(const std::vector<ExprPtr>& args,
 }
 
 }  // namespace
+
+// The named reservation owns the L1 bytes. Either member of the group can
+// construct a descriptor for them without acquiring a second Mat allocation.
+REGISTER_OP("tile.bind_reserved_mat")
+    .set_description("Bind a Mat descriptor to the base of a group L1 reservation")
+    .set_op_category("CrossCoreOp")
+    .add_argument("address", "Base returned by reserve_buffer or import_peer_buffer")
+    .add_argument("shape", "Physical Mat shape")
+    .set_attr<DataType>("dtype")
+    .set_output_memory(MemorySpace::Mat)
+    .no_execution_memory_access()
+    .f_deduce_type([](const auto& args, const auto& kwargs) -> TypePtr {
+      CHECK(args.size() == 2) << "tile.bind_reserved_mat requires a reservation address and shape";
+      const auto addr = As<ScalarType>(args[0]->GetType());
+      const auto shape = As<MakeTuple>(args[1]);
+      CHECK(addr && addr->dtype_ == DataType::INT32 && shape && shape->elements_.size() == 2)
+          << "tile.bind_reserved_mat requires an i32 address and a rank-2 shape";
+      const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", "tile.bind_reserved_mat");
+      return std::make_shared<TileType>(shape->elements_, dtype, std::nullopt, std::nullopt,
+                                        MemorySpace::Mat);
+    });
 
 REGISTER_OP("tile.tpush_to_aiv_direct")
     .set_description("Drain an Acc tile directly to peer AIV UB with FIXPIPE")

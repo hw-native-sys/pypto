@@ -28,7 +28,7 @@ from typing import Any
 import pypto.language as pl
 import pytest
 import torch
-from examples.models.paged_attention_multi_config import (
+from examples.models.paged_attention.multi_config import (
     BLOCK_SIZE,
     HEAD_DIM,
     N_UNROLL,

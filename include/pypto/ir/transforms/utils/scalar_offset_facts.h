@@ -16,7 +16,6 @@
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"
@@ -27,10 +26,18 @@ namespace pypto::ir::scalar_offset_facts {
 // Shared across the entire proof, including all caller paths through a parameter.
 constexpr int kScalarOffsetProofStepBudget = 256;
 
+struct LoopRange {
+  ExprPtr start;
+  ExprPtr stop;
+  ExprPtr step;
+};
+
 struct ScalarOffsetFacts {
   // All callbacks are optional. Missing bindings (including loop endpoints) return null.
   std::function<ExprPtr(const VarPtr&)> definition;
-  std::function<std::pair<ExprPtr, ExprPtr>(const VarPtr&)> loop_range;
+  std::function<LoopRange(const VarPtr&)> loop_range;
+  // Exclusive launch widths for every SPMD site reaching a block index.
+  std::function<const std::vector<ExprPtr>*(const VarPtr&)> block_counts;
   std::function<bool(const VarPtr&)> is_non_negative;
   // A nonempty list covers every known caller. A missing source invalidates the whole list.
   std::function<const std::vector<ExprPtr>*(const VarPtr&)> parameter_sources;
@@ -48,7 +55,8 @@ class ScalarOffsetFactStore {
  private:
   class Collector;
   std::unordered_map<VarPtr, ExprPtr> definitions_;
-  std::unordered_map<VarPtr, std::pair<ExprPtr, ExprPtr>> loop_bindings_;
+  std::unordered_map<VarPtr, LoopRange> loop_bindings_;
+  std::unordered_map<VarPtr, std::vector<ExprPtr>> block_counts_;
   std::unordered_set<VarPtr> non_negative_vars_;
   std::unordered_map<VarPtr, std::vector<ExprPtr>> parameter_sources_;
   std::unordered_set<VarPtr> unknown_params_;
@@ -57,6 +65,11 @@ class ScalarOffsetFactStore {
 // Check alignment without reassociating fixed-width arithmetic. The consumer divides
 // the original offset as a whole to preserve its evaluation before division.
 bool IsProvableMultipleOf(const ExprPtr& expr, int64_t divisor, const ScalarOffsetFacts& facts, int* budget);
+bool IsProvableAtMost(const ExprPtr& expr, int64_t limit, const ScalarOffsetFacts& facts, int* budget);
+// Prove that a nonnegative window fits its parent without relying on clamping.
+bool IsProvableWindowWithin(const ExprPtr& offset, const ExprPtr& extent, const ExprPtr& parent,
+                            const ScalarOffsetFacts& facts);
+bool IsProvablePositive(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
 bool IsProvableNonNegative(const ExprPtr& expr, const ScalarOffsetFacts& facts, int* budget);
 
 }  // namespace pypto::ir::scalar_offset_facts

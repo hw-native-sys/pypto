@@ -17,6 +17,8 @@ scalar bindings and tensor addresses remain fixed across repeated requests.
 
 import hashlib
 import json
+import logging
+from collections.abc import Callable
 from pathlib import Path
 
 import pypto.torch
@@ -25,14 +27,30 @@ import torch.distributed as dist
 from pypto.runtime.kernel.context import get_process_kernel_state
 from pypto.runtime.shmem_gloo import acquire_gloo_shmem_window
 
-from examples.distributed.gloo_shmem_utils import load_eager_kernel, run_eager_kernel
+from examples.distributed.gloo_shmem_utils import (
+    close_kernel_runner,
+    collective_graph_capture,
+    load_eager_kernel,
+    run_eager_kernel,
+)
 from examples.models.qwen3_tp import kernels as k
+
+logger = logging.getLogger(__name__)
 
 
 class Runner:
     """Own model storage and dispatch only PyPTO kernels for model arithmetic."""
 
-    def __init__(self, artifacts: Path, weights: Path, rank: int, local_rank: int, *, capture: bool) -> None:
+    def __init__(
+        self,
+        artifacts: Path,
+        weights: Path,
+        rank: int,
+        local_rank: int,
+        *,
+        capture: bool,
+        gloo_group: dist.ProcessGroup | None = None,
+    ) -> None:
         manifest = json.loads((artifacts / "manifest.json").read_text())
         digest = hashlib.sha256(Path(k.__file__).read_bytes()).hexdigest()
         if manifest["world_size"] != k.TP_WORLD or manifest["source_sha256"] != digest:
@@ -46,6 +64,7 @@ class Runner:
         self.device = f"npu:{local_rank}"
         self.weights_path = weights / f"rank{rank}.pt"
         self.capture = capture
+        self.gloo_group = gloo_group
         self.fuse_attention = True
         runtime = next(iter(self.programs.values())).runtime_name
         self.group_eager_layers = (
@@ -73,13 +92,14 @@ class Runner:
             device=self.device,
             slot_names=("partial", "signal"),
             slot_nbytes=(k.TOK * k.HIDDEN * 4, k.TP_WORLD * 4),
+            gloo_group=gloo_group,
         )
         self.shared = self.window.as_torch_tensor("partial", (k.TOK, k.HIDDEN), torch.float32)
         self.signal = self.window.as_torch_tensor("signal", (k.TP_WORLD, 1), torch.int32)
         self.signal.zero_()
         # A peer may notify this slot immediately after initialization.
         self.npu.synchronize(self.signal.device)
-        dist.barrier()
+        dist.barrier(group=self.gloo_group)
         self.layers: list[dict[str, torch.Tensor]] = []
         self.position = 0
         self.graphs = {}
@@ -139,13 +159,15 @@ class Runner:
         run_eager_kernel(self.programs["allreduce_chip"], self.shared, self.reduced)
         run_eager_kernel(self.programs["barrier_chip"], self.signal)
 
-    def close(self) -> None:
-        self.npu.synchronize()
-        for graph in self.graphs.values():
-            graph.reset()
-        self.graphs.clear()
-        self.state.drain()
-        self.state.close()
+    def close(self, reset_graphs: Callable[[], None] | None = None) -> None:
+        def reset_all() -> None:
+            if reset_graphs is not None:
+                reset_graphs()
+            for graph in self.graphs.values():
+                graph.reset()
+            self.graphs.clear()
+
+        close_kernel_runner(self, reset_all)
 
     def reset(self) -> None:
         """Begin an independent sequence while retaining weights and compiled programs."""
@@ -154,7 +176,8 @@ class Runner:
         self.hidden.zero_()
         self.position = 0
 
-    def forward(self, token_ids: list[int]) -> torch.Tensor:
+    def prepare_step(self, token_ids: list[int]) -> tuple[int, bool]:
+        """Update persistent inputs before eager execution or graph replay."""
         n_tok = len(token_ids)
         prefill = self.position == 0
         if not 1 <= n_tok <= k.TOK or (not prefill and n_tok != 1):
@@ -173,21 +196,38 @@ class Runner:
         )
         self.attention[prefill][2].copy_(torch.where(allowed, 0.0, -1e9))
         self.npu.synchronize()
+        return n_tok, prefill
+
+    def submit_forward(self, n_tok: int, prefill: bool) -> torch.Tensor:
+        """Submit only device work; callers own capture and completion."""
+        self._compute(n_tok, prefill)
+        return self.logits
+
+    def forward(self, token_ids: list[int]) -> torch.Tensor:
+        n_tok, prefill = self.prepare_step(token_ids)
         if self.capture:
             key = (self.position, n_tok)
             if key not in self.graphs:
-                graph = self.npu.NPUGraph()
-                self.graphs[key] = graph
-                with self.npu.graph(graph, stream=self.stream):
-                    self._compute(n_tok, prefill)
-                # Recording can finish at different times on different ranks.
-                # Do not let an early replay wait in a device collective while
-                # its peer is still recording hundreds of model nodes.
-                dist.barrier()
+                try:
+                    with collective_graph_capture(self.gloo_group):
+                        graph = self.npu.NPUGraph()
+                        self.graphs[key] = graph
+                        with self.npu.graph(graph, stream=self.stream):
+                            self._compute(n_tok, prefill)
+                except BaseException:
+                    try:
+                        self.close()
+                    except Exception:
+                        logger.exception("Cleanup also failed after NPU graph capture failed")
+                    raise
             with self.npu.stream(self.stream):
                 self.graphs[key].replay()
         else:
             self._compute(n_tok, prefill)
+        return self.finish_step(n_tok)
+
+    def finish_step(self, n_tok: int) -> torch.Tensor:
+        """Read the completed output and advance the logical KV position."""
         self.npu.synchronize()
         # Live graphs retain all tickets; replay creates no new submissions.
         # Reclaim them once in close(), after resetting every graph.

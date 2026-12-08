@@ -1340,6 +1340,7 @@ class JITFunction:
                         lookup_only=_lookup_only,
                         sdk_roots=sdk_roots,
                         source_before=persistent_digest,
+                        distributed_config=compile_kwargs.get("distributed_config"),
                     ),
                 )
             elif key in self._cache:
@@ -1910,6 +1911,18 @@ class JITFunction:
             ],
         ] = {entry_key: (tensor_meta, scalar_dtypes)}
 
+        # Compute branch reachability at most once per caller variant, and
+        # only when a callee variant has multiple candidate call sites.
+        live_calls: dict[_call_binding.VariantKey, set[ast.Call]] = {}
+
+        def is_live(site: tuple[_call_binding.VariantKey, str, ast.Call]) -> bool:
+            caller_key, _, call = site
+            if caller_key not in live_calls:
+                live_calls[caller_key] = _tensor_meta.live_call_nodes(
+                    plan.jit_func[caller_key]._func, resolved[caller_key][0], plan.binding[caller_key]
+                )
+            return call in live_calls[caller_key]
+
         contexts: list[SpecializeContext] = []
         for key in reversed(plan.order):
             dep = plan.jit_func[key]
@@ -1936,9 +1949,13 @@ class JITFunction:
             # metadata is the state live at *that* call rather than at the
             # first call sharing the name. Call sites that collapse onto one
             # variant still have to agree on shapes/dtypes, as before.
-            origin = plan.origin.get(key)
-            if origin is not None:
-                caller_key, dep_call_name, call_node = origin
+            origins = plan.origin.get(key)
+            if origins:
+                caller_key, dep_call_name, call_node = (
+                    origins[0]
+                    if len(origins) == 1
+                    else next((site for site in origins if is_live(site)), origins[0])
+                )
             else:
                 # No call node to pin to (see the fallback in
                 # ``expand_constexpr_variants``); resolve as before variants

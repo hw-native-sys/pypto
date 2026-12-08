@@ -216,14 +216,14 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.79
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.80
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 
 ```bash
-python examples/runtime/vf_emitc_vpto.py \
+python examples/a5/07_vf_emitc_vpto.py \
   --device "$DEVICE_ID" --timeout 600 --output build/vf-add-example
-python examples/runtime/vf_adapter_ub_overlap.py \
+python examples/a5/08_vf_adapter_ub_overlap.py \
   --device "$DEVICE_ID" --timeout 900 --output build/vf-overlap-example
 ```
 

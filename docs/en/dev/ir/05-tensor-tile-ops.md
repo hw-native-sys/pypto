@@ -129,12 +129,12 @@ re-export them through the existing public modules.
 | -------- | ---------- | ----------- |
 | **Memory** | `tile.get_block_idx` | Get hardware block index (→ ScalarType(DataType::UINT64)) |
 | - | `tile.load` | TensorType → TileType (DDR to unified buffer) |
-| - | `tile.store` | TileType → TensorType (unified buffer to DDR) |
+| - | `tile.store` | TileType → TensorType (Vec/Acc to DDR, also Mat to DDR on Ascend 910). Mat DMA copies equal-width elements through matching ND/DN or NZ layouts; flat transfers use complete 32-byte blocks. |
 | - | `tile.move` | Move a tile between memory spaces (`target_memory`) — see [Result view of tile.move](#result-view-of-tilemove) |
 | **Element-wise** | `tile.add/sub/mul/div` | Tile-Tile operations |
 | - | `tile.adds/subs/muls/divs` | Tile-Scalar operations. A **constant** scalar operand adopts the tile's element dtype (a bare int literal is otherwise parsed as `index`, which no `pto.t*s` op accepts) — except a float literal on an integer tile, which keeps FP32 so promotion is preserved. An explicit `pl.const(v, dtype)` is a deliberate annotation and is left as-is, as is any non-constant expression; a non-constant `index` scalar (loop var, `pl.dim`) is rejected — convert it with `pl.cast`. Same rule for `tensor.*s`. |
 | **Unary** | `tile.sqrt` | Element-wise square root |
-| **Quantization** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 quantization returning `{quant, FP8E8M0 scale}`. `dtype` is FP8E4M3FN (FP16/BF16/FP32 source) or FP4E2M1X2 (FP16/BF16 source only). Axis1 maps `[M,K]` to FP4 `[M,K/2]`; axis0 maps `[N,K]` to `[K,N/2]`. Scales remain `[M,K/32]` / `[K/32,N]`. Requires a full valid region, `K % 64 == 0`, axis1 `M % 16 == 0`, axis0 `N % 32 == 0`; FP4 axis0 requires `N % 64 == 0` for the ISA carrier stride. `quant_scale_alg="ocp"` is the default; NV FP16/BF16 supports axis0 only. Packed FP4 uses the PYPTO or DSA_RP memory planner. [Pass 13](../passes/15-lower_composite_ops.md) emits TQUANT plus exponent X-to-ZZ TMOV. FP4 tile results need supported Mat→Left/Right placement before `matmul_mx`; `tensor.matmul_mx` also accepts native packed FP4 with logical M/K/N aligned to 32/64/64 (see [FP4](../fp4.md)). `pl.tile.quant_mx_raw` exposes native TQUANT and UINT8 exponents without these blocked-scale alignments: axis1 allows arbitrary positive M and K%32 (native FP4 K%64); static partial valid regions are supported (axis1 requires tight physical columns). |
+| **Quantization** | `tile.tquant_mx` / `pl.quant_mx` | Ascend950 block-32 quantization returning `{quant, FP8E8M0 scale}`. `dtype` is FP8E4M3FN (FP16/BF16/FP32 source) or FP4E2M1X2 (FP16/BF16 source only). Axis1 maps `[M,K]` to FP4 `[M,K/2]`; axis0 maps `[N,K]` to `[K,N/2]`. Scales remain `[M,K/32]` / `[K/32,N]`. Requires a full valid region, `K % 64 == 0`, axis1 `M % 16 == 0`, axis0 `N % 32 == 0`; FP4 axis0 requires `N % 64 == 0` for the ISA carrier stride. `quant_scale_alg="ocp"` is the default; NV FP16/BF16 supports axis0 only. Packed FP4 uses the PYPTO or DSA_RP memory planner. [Pass 13](../passes/15-lower_composite_ops.md) emits TQUANT plus exponent X-to-ZZ TMOV. FP4 tile results need supported Mat→Left/Right placement before `matmul_mx`; `tensor.matmul_mx` also accepts native packed FP4 with logical M/K/N aligned to 32/64/64 (see [FP4](../fp4.md)). `pl.tile.quant_mx_raw` exposes native TQUANT and UINT8 exponents without these blocked-scale alignments: axis1 allows arbitrary positive M and K%32 (native FP4 K%64); static partial valid regions are supported (axis1 requires tight physical columns). Its workspaces are checked by physical capacity, not just valid extent. |
 | **Transform** | `tile.slice` | Extract a sub-tile with static shape, optional dynamic valid_shape, and optional `drop_dims` (numpy-style rank reduction over static unit axes; result clamped to a 2D minimum) |
 | - | `tile.extract` | Extract a sub-tile from `src` at `(index_row, index_col)` with TEXTRACT (Mat→Left/Right, Acc→Mat). The result's layout comes from `target_memory`'s implicit view, except `Left`/`Right`, which take the TEXTRACT-side L0 formats (these differ from `tile.move`'s TMOV-side ones). Acc→Mat FIXPIPE windows accept `dtype`, an optional `pre_quant` (literal multiplier, FP32 runtime multiplier, or packed INT64/UINT64 runtime control word) and `pre_relu`. The source window starts at a multiple of 16 columns (64-byte L0C alignment). ReLU runs before scaling. INT32→FP16 with a scale writes an on-chip dequantized window. On A5, pass a packed `Mem.Scaling` tile through `pre_quant` for per-column scaling. Word `k` scales column `k` of the original accumulator, including when `src` is a slice. The absolute starting column must be a constant multiple of 16. |
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` lowers to this IR op. A5 standard TEXTRACT into an existing dense, full-valid Left/Right destination; returns the same storage. Unlike allocating `tile.extract`, the destination can be a dynamic L0 slot view. Does not support pitched half copies. |
@@ -161,15 +161,62 @@ rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
 
-### Per-column FIXPIPE writeback {#per-column-fixpipe-writeback}
+### Accumulator and DMA writeback {#per-column-fixpipe-writeback}
 
-`pl.tile.store(acc, offsets, output_tensor, pre_quant=scale)` fuses an Acc-to-GM ND
-store with per-column quantization. `pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
+For convolution GM output, declare the physical layout on the destination tensor.
+Ascend950 accepts `pl.NHWC`, `pl.NCHW`, and `pl.NCDHW`. Ascend910 accepts
+`pl.NC1HWC0` with a complete inner channel block. For example, given a
+`[32, 32]` INT32 Acc and `out: pl.Out[pl.Tensor[[1, 64, 2, 32], pl.FP16, pl.NCHW]]`,
+`pl.tile.store(acc, [0, 16, 0, 8], out, shapes=[1, 32, 2, 16], pre_quant=0.5)`
+writes channels 16–47 and columns 8–23. Offsets and sizes follow the declared
+axis order. Omitting `shapes` selects the full destination shape. With a per-column
+scale tile, convolution stores require the default `atomic`, `cache` and `st_phase` settings.
+The A2/A3 ISA also supports
+`NDC1HWC0`; lowering and verifying its implicit C0 dimension is tracked in [PTOAS #1807](https://github.com/hw-native-sys/PTOAS/issues/1807) for v0.79.
+
+`pl.store(tile, offsets, out, ...)` and `pl.tile.store(tile, offsets, out, ...)` both emit
+`pto.tstore` and return `out`. The source memory and the destination dtype select the transfer.
+
+| Source and control | Ascend 910 (A2/A3) | Ascend 950 (A5) |
+| ------------------ | ------------------ | --------------- |
+| Vec DMA | Equal-width transfers, including whole NZ boxes | Also supports native 8-bit floating-point types in NZ |
+| Mat DMA | ND, DN and NZ. Flat DMA uses whole 32-byte blocks and a unit-stride inner axis | PTOAS accepts Vec and Acc sources |
+| Acc, unscaled | FP32 → FP32, FP16 or BF16. INT32 → INT32 | Same |
+| Acc, scalar or per-column scale | FP32 → INT8 or UINT8. INT32 → INT8, UINT8 or FP16 | FP32 → INT8, UINT8, FP16, BF16, FP32, FP8E4M3FN or HF8. INT32 → INT8, UINT8, FP16 or BF16 |
+| Packed per-column controls in `Mem.Scaling` | 2 KiB (256 words) | 4 KiB (512 words) |
+| Store cache hints | Default | `NORMAL_FIRST_VICTIM`, `NORMAL_LAST_VICTIM`, `NORMAL_PERSISTENT`, `NOT_ALLOC_CLEAN` |
+
+Use a Python number or an FP32 scalar for a common multiplier, or a typed INT64/UINT64 scalar
+for a packed hardware word. For independent columns, load one packed INT64/UINT64 row into
+Mat and move it to `pl.Mem.Scaling`. Pad the physical width to a multiple of 16 and supply
+at least one valid word per valid Acc column. Use the PYPTO or DSA_RP planner for FBUF allocation.
+
+For an ND matrix in a higher-rank output, pass the partition shape with one element on each
+leading axis, for example `[1, rows, cols]` at `[batch, row, col]`. An Acc-to-NZ write starts on a destination C0 boundary. One C0 block can update an
+in-bounds row window. A write spanning multiple C0 blocks covers all rows of one panel.
+The valid Acc column count may be a runtime expression when the compiler can prove its alignment
+and that the source and destination windows fit. A zero-width ordinary store leaves GM untouched.
+
+Use `pre_relu=True` for ReLU before scaling. `st_phase=pl.STPhase.Partial` checks a final
+producer's unit flag and `pl.STPhase.Final` clears it. On A2/A3 and A5, PTO-ISA also supports
+both phases with per-column controls. PyPTO emits the phase on the per-column `pto.tstore`;
+PTOAS 0.80 assembles the default phase and rejects the phased form.
+See [PTOAS #1808](https://github.com/hw-native-sys/PTOAS/issues/1808).
+
+Atomic addition uses the converted GM dtype. Its supported destinations are
+FP32, FP16, BF16, INT32, INT16 and INT8, subject to the transfer's own dtype rules.
+
+A5 uses the sign, exponent and upper ten fraction bits of the FP32 coefficient for conversion
+to FP16, BF16, INT8, UINT8 or FP32. FP32 accumulator values can overflow a floating-point
+destination to infinity. INT32 accumulator values saturate to the finite FP16 or BF16 range.
+Integer destinations round to nearest even and saturate before an optional atomic addition.
+
+`pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)`
 writes a converted NZ Mat tile for reuse by Cube. Use
 `pl.tile.assemble(mat, acc, [row, col], pre_quant=scale)` to insert the converted
 window in an existing noncompact NZ Mat tile. Use fully valid Acc rows. The valid width and column offset must both
 be aligned to 32 destination bytes, including a runtime column offset. The first scale
-word applies to the first source column. All three operations accept
+word applies to the first source column. Both Mat operations accept
 `pre_relu=True` to apply ReLU to the accumulator before conversion.
 
 On Ascend910, packed INT32-to-INT16 writeback uses bits 35:32 of each INT64/UINT64 control word.
@@ -177,22 +224,17 @@ The arithmetic right shift is that field plus one. A Python number or FP32 scala
 On Ascend950, `tile.move` also accepts `slayout=pl.TileLayout.none_box` with a row-major (ND)
 or column-major (DN) `blayout`; the destination pitch must be a multiple of 32 bytes.
 A whole Acc-to-Mat move can consume a final accumulator with `st_phase=pl.STPhase.Partial`
-to leave its unit flag set, or `pl.STPhase.Final` to clear it. TINSERT and TEXTRACT take no store phase.
+to leave its unit flag set, or `pl.STPhase.Final` to clear it. PTO-ISA exposes phased Acc-to-Mat TINSERT and TEXTRACT.
+PTOAS 0.79 discards their phase; PyPTO therefore exposes it only on the whole-tile move.
+On A5, PyPTO emits FP32-to-HiF8 TEXTRACT for an Acc window written to Mat with `tile.extract`,
+or to a single Vec lane with `tpush_to_aiv(..., split=0, src_offset=...)`. Both take a scalar
+or per-column Scaling tile through `pre_quant`. PTOAS 0.79 rejects these conversions during assembly.
+See [PTOAS #1809](https://github.com/hw-native-sys/PTOAS/issues/1809) and [#1810](https://github.com/hw-native-sys/PTOAS/issues/1810).
 
 On Ascend910 and Ascend950, pass a scalar such as `pre_quant=0.25` to apply the same scale across the accumulator when moving INT32 Acc to FP16 Mat.
 Ascend910 supports INT32 to FP16, INT8 or UINT8, and FP32 to INT8. Ascend950 supports INT32 or FP32 to FP16, BF16, INT8 or UINT8, and FP32 to HF8 or FP8E4M3FN.
 Pass an FP32 scalar to set the scale at runtime, or an INT64/UINT64 scalar to supply its packed FIXPIPE control word.
 After changing the Acc valid shape with `pl.tile.set_validshape`, pass the returned handle to the scaled move. The Mat result inherits that valid region.
-
-Load a row of packed INT64 or UINT64 channel parameter words into Mat and move
-it to `pl.Mem.Scaling` to obtain `scale`. The packed tile width must be a multiple
-of 16 with at least one valid word per valid Acc column. The FIXPIPE buffer (2 KiB on Ascend910 and 4 KiB on Ascend950)
-is separate from the MX scale buffers and uses the PyPTO memory planner.
-
-A numeric `pre_quant` on `tile.store` or `tile.assemble` selects one scale for all columns.
-The per-column store uses an ordinary overwrite with default store phase and cache policy.
-INT32 Acc converts to FP16, BF16, INT8 or UINT8. FP32 Acc additionally supports
-FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
 ### Row-wise integer dequantization (Ascend910 and Ascend950)
 
@@ -202,7 +244,8 @@ FP8E4M3FN and HF8, and can write FP32 when storing to GM.
 
 `pl.tile.dequant(src, scale, offset)` emits `pto.tdequant`. Each valid
 element is `(float(src[i,j]) - offset[i,0]) * scale[i,0]`. Scale and
-offset each have one valid column and as many valid rows as the source.
+offset use the first column of each valid row, including for wider row-major or column-major
+parameter tiles such as `[rows, 8]`. Their valid row counts match the source.
 They must share their physical shape and layout because the PTO ISA
 intrinsic uses one template type for both.
 Coefficient views, including reshapes and subviews with explicitly narrowed valid
@@ -211,9 +254,9 @@ counts before lowering. The copies read only the valid coefficient values using
 the original view's pitch.
 
 The A5 instruction reads full 64-element source vectors, including the
-last partial vector. On both backends, the frontend requires a 32-byte-aligned physical row
-wide enough to cover the valid columns rounded up to 64 elements. With a
-runtime valid width, the physical width must be a multiple of 64 elements.
+last partial vector. Both backends require a 32-byte-aligned physical row.
+Ascend910 masks the tail using the valid width. On Ascend950 the final vector read must fit the source allocation.
+Either pad the row width or reserve unused rows after the final valid row.
 For a `[16, 96]` tensor, `pl.tile.load(src, [0, 0], [16, 128], valid_shape=[16, 96])`
 allocates the required tile width and reads the 96 valid columns.
 

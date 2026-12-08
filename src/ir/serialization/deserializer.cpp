@@ -384,27 +384,17 @@ class IRDeserializer::Impl : public detail::DeserializerContext {
       } else if (key == "layout") {
         std::string layout_str;
         p->val.convert(layout_str);
-        if (layout_str == "ND") {
-          tensor_view.layout = TensorLayout::ND;
-        } else if (layout_str == "DN") {
-          tensor_view.layout = TensorLayout::DN;
-        } else if (layout_str == "NZ") {
-          tensor_view.layout = TensorLayout::NZ;
-        } else if (layout_str == "MX_A_ZZ") {
-          tensor_view.layout = TensorLayout::MX_A_ZZ;
-        } else if (layout_str == "MX_B_NN") {
-          tensor_view.layout = TensorLayout::MX_B_NN;
-        } else if (layout_str == "MX_A_ND") {
-          tensor_view.layout = TensorLayout::MX_A_ND;
-        } else {
-          CHECK(false) << "Unknown TensorLayout: " << layout_str;
-        }
+        tensor_view.layout = StringToTensorLayout(layout_str);
       } else if (key == "pad") {
         std::string pad_str;
         p->val.convert(pad_str);
         auto pad = TryStringToPadValue(pad_str);
         CHECK(pad.has_value()) << "Unknown PadValue: " << pad_str;
         tensor_view.pad = *pad;
+      } else if (key == "c0") {
+        int64_t c0;
+        p->val.convert(c0);
+        tensor_view.c0 = c0;
       }
       // Older serialized IR may omit "valid_shape" or "pad"; defaults stay
       // fully valid and PadValue::null, respectively.

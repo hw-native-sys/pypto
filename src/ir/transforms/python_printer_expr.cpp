@@ -463,7 +463,8 @@ void IRPythonPrinter::VisitExpr_(const CallPtr& op) {
   // while the recorded call retains an allocation-free value type. Preserve
   // the recorded type using the existing lossless dump form.
   const bool storage_call = std::exchange(force_recorded_call_, false) ||
-                            IsOp(op, "pld.system.register_ccu") || HasStorageType(op->GetType()) ||
+                            IsOp(op, "pld.system.register_ccu") || IsOp(op, "tile.bind_reserved_mat") ||
+                            HasStorageType(op->GetType()) ||
                             std::any_of(op->args_.begin(), op->args_.end(),
                                         [&](const ExprPtr& arg) { return HasStorageType(arg->GetType()); });
   // Simplify can fold a dynamic flag operand to ConstInt without changing the
@@ -984,6 +985,9 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     if (direct_tpush && i >= 1 && !(has_fixpipe_operand && i + 1 == op->args_.size())) {
       constexpr const char* kDirectPushKeywords[] = {"dst", "offset", "src_offset"};
       stream_ << kDirectPushKeywords[i - 1] << "=";
+    }
+    if (i == 1 && IsOp(op, "reg.convert")) {
+      stream_ << "mask=";
     }
 
     // Special handling for tile.alloc/tensor.alloc first argument (memory_space)

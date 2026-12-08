@@ -55,6 +55,10 @@ GM cache maintenance is unnecessary. Explicit and release markers remain untagge
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
 
+## Gather PUT source publication
+
+Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass keeps one pending-write state per straight-line block rather than one per source buffer. Scoping the release to the buffer a PUT reads would require the written buffer and the source to be provably disjoint, and PyPTO has no runtime `noalias` contract: distinct SSA variables, MemRefs, or tensor parameters may all name one allocation, so a store to any of them may be the write this PUT has to publish. A write whose target cannot be named at all — an opaque or unregistered callee, or a Submit — is covered by the same state. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
+
 ## What the pass inserts
 
 The structural part of the pass places the following publication and signal markers.

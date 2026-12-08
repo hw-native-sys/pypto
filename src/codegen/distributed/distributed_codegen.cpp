@@ -320,6 +320,7 @@ std::vector<ir::FunctionPtr> DistributedCodegen::SortFunctionsByRoleAndLevel() c
 
 void DistributedCodegen::EmitImports() {
   emitter_.EmitLine("import torch");
+  emitter_.EmitLine("from pypto.runtime.distributed_args import read_host_scalar");
   // ``DataType`` is used when a comm-domain Buffer constructs its address-free
   // wire Tensor view.
   // ``CommBufferSpec`` is the spec list passed to ``orch.allocate_domain``
@@ -1375,6 +1376,26 @@ void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   // dist.* intrinsic ops
   if (op->op_->name_.rfind("dist.", 0) == 0) {
     EmitDistIntrinsic(op);
+    return;
+  }
+
+  // HOST control flow may inspect caller-owned CPU input metadata before dispatch.
+  // Reading a worker result here would require an explicit completion fence.
+  if (ir::IsOp(op, "tensor.read")) {
+    const auto& params = current_func_->params_;
+    const auto it = std::find(params.begin(), params.end(), op->args_.at(0));
+    CHECK_SPAN(it != params.end() &&
+                   current_func_->param_directions_.at(it - params.begin()) == ir::ParamDirection::In,
+               op->span_)
+        << "HOST tensor.read requires a read-only entry tensor";
+    const auto indices = ir::As<ir::MakeTuple>(op->args_.at(1));
+    INTERNAL_CHECK_SPAN(indices, op->span_) << "tensor.read expects a tuple of indices";
+    std::string index_args;
+    for (const auto& index : indices->elements_) {
+      index_args += ", " + GetExprAsCode(index);
+    }
+    current_expr_value_ =
+        "read_host_scalar(tensors[" + QuotePythonString((*it)->name_hint_) + "]" + index_args + ")";
     return;
   }
 

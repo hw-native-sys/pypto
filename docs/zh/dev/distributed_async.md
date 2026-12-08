@@ -24,12 +24,16 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
   所以 `[16, 64]` 中的 `[1, 32]` 和 `[2, 4, 64]` 中的 `[1, 2, 64]` 连续，
   而对应的 `[2, 32]` 和 `[2, 1, 64]` 不连续。
 
-## A5 TMR 上的显式 session Scatter GET
+## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
 `pld.tile.get_async(dst, peer, src, session)` 提交一个连续区间，支持 1 字节到 256 MiB（含边界）。helper 在 task 的 GM 临时缓冲中填入一个 ScatterSegment 和一个 ScatterSource，再调用 Simpler 组合接口完成提交和登记。每个物理 AIV 独占一条描述符缓存行。session 属于发起请求的 AIV，从源窗口所属通信域获取 URMA workspace。事件配对要求见[分布式算子文档](distributed_ops.md)。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
+
+`pld.tile.put_async(dst, peer, src, session)` 是其镜像，复用同一个发射器、同一条描述符缓存行以及相同的事件配对规则。两个适配器均通过引用使用发起请求的 AIV 的原生 session，并根据 PTO-ISA 分配的队列组选择描述符槽位。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
+
+每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。对于动态 extent 和 view offset，调用方必须确保运行时字节数不超过此上限，且两个端点的访问范围均有效；适配器不会执行运行时容量或边界检查。
 
 ## 支持的 tensor 异步传输
 

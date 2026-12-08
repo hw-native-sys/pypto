@@ -30,18 +30,14 @@ way:
    that case is what measured the order in the first place -- the first version
    of this file asserted the opposite and the device said no.
 
-3. **The quantizing writeback clamps to the destination range** rather than
-   overflowing to infinity, which is where it parts company with an ordinary
-   ``pl.cast`` to FP16. The clamp is last, after the multiply.
+3. **The conversion and atomic addition use the GM destination dtype.**
+   The INT32-to-FP16 conversion saturates at the finite FP16 limits. A5
+   FP32-to-FP32 can overflow to infinity. The A5 atomic cases cover both
+   scalar and per-column controls and start with nonzero GM contents.
 
-Coverage includes the scaled Acc->Mat (``pto.tinsert``) score-reduction chain
-enabled by PTOAS 0.65, where an INT32 accumulator becomes an FP16 L1 tile and
-feeds a second Cube matmul. This is the form previously blocked by PTOAS#1570.
-
-Golden: torch. The Acc-to-GM cases remain **A2/A3 only** because the wider A5
-table has no device evidence. The new Acc-to-Mat case is deliberately narrower:
-it covers only the PTOAS 0.65-validated ``INT32 -> FP16`` pair and runs on both
-A2/A3 and A5.
+The Acc-to-Mat score-reduction chain writes an INT32 accumulator to an FP16
+L1 tile using ``pto.tinsert`` and consumes it with a second Cube matmul.
+Each case declares the hardware or simulator profiles it covers.
 """
 
 import pypto.language as pl
@@ -469,7 +465,7 @@ def vector_scale_writebacks(
         acc = pl.tile.matmul(pl.tile.move(lhs_mat, pl.Mem.Left), pl.tile.move(rhs_mat, pl.Mem.Right))
         fp_mat = pl.tile.load(channel_words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
         scale = pl.tile.move(fp_mat, pl.Mem.Scaling)
-        pl.tile.store(acc, [0, 0], gm_out, pre_quant=scale)
+        pl.tile.store(acc, [0, 0], gm_out, pre_quant=scale, cache=pl.CachePolicy.NORMAL_PERSISTENT)
         local = pl.tile.move(acc, pl.Mem.Mat, dtype=pl.FP16, pre_quant=scale)
         eye = pl.tile.load(identity, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
         copied = pl.tile.matmul(pl.tile.move(local, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
@@ -483,6 +479,17 @@ def vector_scale_writebacks(
         readback = pl.tile.matmul(pl.tile.move(panel, pl.Mem.Left), pl.tile.move(eye, pl.Mem.Right))
         pl.tile.store(readback, [0, 0], inserted)
     return gm_out, mat_out, inserted
+
+
+@pl.jit
+def vector_scale_gm(lhs: pl.Tensor, rhs: pl.Tensor, words: pl.Tensor, out: pl.Out[pl.Tensor]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        a = pl.tile.load(lhs, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        b = pl.tile.load(rhs, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(pl.tile.move(a, pl.Mem.Left), pl.tile.move(b, pl.Mem.Right))
+        packed = pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
+        pl.tile.store(acc, [0, 0], out, pre_quant=pl.tile.move(packed, pl.Mem.Scaling))
+    return out
 
 
 @pl.jit
@@ -542,6 +549,40 @@ def _vector_scale_case():
         atol=0,
         rtol=0,
     )
+
+
+def _vector_scale_gm_case(inputs, output):
+    # Alternating signs and a distinct factor per column detect a missing or replicated control word.
+    factors = torch.arange(1, 33, dtype=torch.float32).reshape(1, 32) / 32
+    factors[:, 1::2] *= -1
+    words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    if output == torch.int8:
+        words |= 1 << 46
+    expected = (64 * factors).expand(32, -1)
+    if output == torch.uint8:
+        expected = expected.clamp_min(0)
+    return st.case(
+        vector_scale_gm,
+        torch.ones(32, 64, dtype=inputs),
+        torch.ones(64, 32, dtype=inputs),
+        words,
+        torch.zeros(32, 32, dtype=output),
+        golden=lambda _: {"out": expected.to(output)},
+        atol=0,
+        rtol=0,
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
+@st.cases(
+    _vector_scale_gm_case(torch.int8, torch.float16),
+    _vector_scale_gm_case(torch.int8, torch.int8),
+    _vector_scale_gm_case(torch.int8, torch.uint8),
+    _vector_scale_gm_case(torch.float16, torch.int8),
+    _vector_scale_gm_case(torch.float16, torch.uint8),
+)
+def test_vector_scale_gm(case_run):
+    case_run.assert_passed()
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -859,6 +900,150 @@ def _wide_insert_golden(inputs):
     ),
 )
 def test_assemble_last_uint16_nz_byte_block(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def runtime_scale_to_gm(a: pl.Tensor, b: pl.Tensor, control: pl.Tensor, out: pl.Out[pl.Tensor]):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        scale = pl.tensor.read(control, [0])
+        pl.tile.store(acc, [0, 0], out, pre_quant=scale)
+    return out
+
+
+def _runtime_store_case(*, fp32: bool, packed: bool):
+    generator = torch.Generator().manual_seed(47)
+    dtype = torch.bfloat16 if fp32 else torch.int8
+    a = torch.randint(-4, 5, (32, 64), dtype=torch.int8, generator=generator).to(dtype)
+    b = torch.randint(-4, 5, (64, 32), dtype=torch.int8, generator=generator).to(dtype)
+    scale = torch.tensor([-0.75], dtype=torch.float32)
+    control = scale.view(torch.int32).to(torch.int64) & 0xFFFFFFFF if packed else scale
+    out = torch.zeros(32, 32, dtype=torch.float32 if fp32 else torch.float16)
+    expected = ((a.float() @ b.float()) * scale).to(out.dtype)
+    return st.case(runtime_scale_to_gm, a, b, control, out, golden=lambda _: expected, rtol=0, atol=0)
+
+
+@pytest.mark.platforms("a5", reason="FP32-to-FP32 pre-quantization uses the A5 GM mode")
+@st.cases(_runtime_store_case(fp32=True, packed=False), _runtime_store_case(fp32=True, packed=True))
+def test_runtime_fp32_store(case_run):
+    case_run.assert_passed()
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim", "a5")
+@st.cases(_runtime_store_case(fp32=False, packed=False), _runtime_store_case(fp32=False, packed=True))
+def test_runtime_int32_store(case_run):
+    case_run.assert_passed()
+
+
+def _batched_scaled_store_case(accumulate, packed):
+    @pl.jit
+    def batched_store(lhs: pl.Tensor, rhs: pl.Tensor, control: pl.Tensor, out: pl.InOut[pl.Tensor]):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            scale = pl.tensor.read(control, [0])
+            a = pl.tile.load(lhs, [0, 0, 0], [2, 16, 32], target_memory=pl.Mem.Mat)
+            b = pl.tile.load(rhs, [0, 0, 0], [2, 32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.batch_matmul(a, b)
+            if accumulate:
+                acc = pl.tile.batch_matmul_acc(acc, a, b)
+            out = pl.tile.store(acc, [1, 0, 0], out, pre_quant=scale)
+        return out
+
+    rng = torch.Generator().manual_seed(17)
+    a = torch.randint(-3, 4, (2, 16, 32), generator=rng).half()
+    b = torch.randint(-3, 4, (2, 32, 32), generator=rng).half()
+    control = torch.tensor([0.25])
+    word = control.view(torch.int32).long() if packed else control
+    out = torch.full((3, 16, 32), -17, dtype=torch.float16)
+    expected = out.clone()
+    expected[1:] = torch.bmm(a.float(), b.float()) * (2 if accumulate else 1) * control
+    return st.case(
+        batched_store,
+        a,
+        b,
+        word,
+        out,
+        name=f"batched_fixpipe_store_accumulate_{accumulate}_packed_{packed}",
+        golden=lambda _: expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(*(_batched_scaled_store_case(acc, packed) for acc in (False, True) for packed in (False, True)))
+def test_batched_scaled_store(case_run):
+    case_run.assert_passed()
+
+
+@pl.jit
+def quantized_atomic_stores(
+    a: pl.Tensor,
+    b: pl.Tensor,
+    scale: pl.Tensor,
+    words: pl.Tensor,
+    scalar_out: pl.InOut[pl.Tensor],
+    channel_out: pl.InOut[pl.Tensor],
+):
+    with pl.at(level=pl.Level.CORE_GROUP):
+        x = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        y = pl.tile.load(b, [0, 0], [64, 32], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(x, y)
+        q = pl.tensor.read(scale, [0])
+        fp = pl.tile.move(pl.tile.load(words, [0, 0], [1, 32], target_memory=pl.Mem.Mat), pl.Mem.Scaling)
+        pl.tile.store(acc, [0, 0], scalar_out, pre_quant=q, atomic=pl.AtomicType.Add)
+        pl.tile.store(acc, [0, 0], channel_out, pre_quant=fp, atomic=pl.AtomicType.Add)
+    return scalar_out, channel_out
+
+
+def _quantized_atomic_store_case(src_dtype, dst_dtype):
+    generator = torch.Generator().manual_seed(17)
+    a = torch.randint(-4, 5, (32, 64), generator=generator, dtype=torch.int8).to(src_dtype)
+    b = torch.randint(-4, 5, (64, 32), generator=generator, dtype=torch.int8).to(src_dtype)
+    scalar = torch.tensor([0.25])
+    channels = ((torch.arange(32) % 4 + 1).float() / 8).reshape(1, 32)
+    if dst_dtype == torch.float32:
+        scalar.fill_(torch.finfo(dst_dtype).max)
+        channels[:, 1::2] = scalar
+    words = channels.view(torch.int32).long()
+    previous = torch.full((32, 32), 7, dtype=dst_dtype)
+    if dst_dtype == torch.int8:
+        words |= 1 << 46
+        previous = torch.tensor([127, -128], dtype=dst_dtype).repeat(32, 16)
+    acc = a.float() @ b.float()
+
+    def converted_sum(factor):
+        factor = (factor.view(torch.int32) & -8192).view(torch.float32)
+        value = acc * factor
+        if dst_dtype == torch.int8:
+            value = value.round().clamp(-128, 127)
+        return previous + value.to(dst_dtype)
+
+    expected = {"scalar_out": converted_sum(scalar), "channel_out": converted_sum(channels)}
+    return st.case(
+        quantized_atomic_stores,
+        a,
+        b,
+        scalar,
+        words,
+        previous.clone(),
+        previous.clone(),
+        golden=lambda _: expected,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    _quantized_atomic_store_case(torch.int8, torch.bfloat16),
+    _quantized_atomic_store_case(torch.bfloat16, torch.bfloat16),
+    _quantized_atomic_store_case(torch.int8, torch.int8),
+    _quantized_atomic_store_case(torch.bfloat16, torch.float32),
+)
+def test_quantized_atomic_stores(case_run):
     case_run.assert_passed()
 
 
@@ -1211,6 +1396,99 @@ def _unboxed_mat_case(dn):
 @pytest.mark.platforms("a5")
 @st.cases(_unboxed_mat_case(False), _unboxed_mat_case(True))
 def test_unboxed_mat_writebacks(case_run):
+    case_run.assert_passed()
+
+
+def _conv_store_case(layout, gm, offsets, window):
+    @pl.jit
+    def conv_store(
+        a: pl.Tensor[[32, 32], pl.INT8],
+        b: pl.Tensor[[32, 32], pl.INT8],
+        out: pl.InOut[pl.Tensor[gm, pl.FP16, layout]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            out = pl.tile.store(acc, offsets, out, shapes=window, pre_quant=0.5)
+        return out
+
+    gen = torch.Generator().manual_seed(49)
+    a = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    b = torch.randint(-4, 5, (32, 32), dtype=torch.int8, generator=gen)
+    output = torch.full(gm, 101, dtype=torch.float16)
+    expected = output.clone()
+    hwc = ((a.float() @ b.float()) * 0.5).reshape(2, 16, 32)
+    if layout == pl.NHWC:
+        panel = hwc
+    elif layout == pl.NC1HWC0:
+        panel = hwc.reshape(2, 16, 2, 16).permute(2, 0, 1, 3)
+    else:
+        panel = hwc.permute(2, 0, 1)
+    region = tuple(slice(start, start + size) for start, size in zip(offsets, window, strict=True))
+    expected[region] = panel.reshape(window)
+    return st.case(
+        conv_store, a, b, output, name=f"conv_store_{layout.name}", golden=lambda _: expected, rtol=0, atol=0
+    )
+
+
+def _batched_conv_store_case(layout):
+    blocked = layout == pl.NC1HWC0
+    channels = 16 if blocked else 1
+    shape = [2, 1, 1, 16, 16] if blocked else [2, 1, 1, 16]
+    starts = [0] * len(shape)
+
+    @pl.jit
+    def store_batches(
+        a: pl.Tensor[[32, 32], pl.INT8],
+        b: pl.Tensor[[32, 32], pl.INT8],
+        out: pl.Out[pl.Tensor[shape, pl.FP16, layout]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            lhs = pl.tile.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            acc = pl.tile.matmul(lhs, rhs)
+            valid = pl.tile.set_validshape(acc, 32, channels)
+            out = pl.tile.store(valid, starts, out, pre_quant=0.5)
+        return out
+
+    gen = torch.Generator().manual_seed(11)
+    a = torch.randint(-3, 4, (32, 32), dtype=torch.int8, generator=gen)
+    b = torch.randint(-3, 4, (32, 32), dtype=torch.int8, generator=gen)
+    golden = ((a.float() @ b.float())[:, :channels] * 0.5).half().reshape(shape)
+    return st.case(
+        store_batches,
+        a,
+        b,
+        torch.empty(shape, dtype=torch.float16),
+        golden=lambda _: golden,
+        name=f"batched_store_{layout.name}",
+        rtol=0,
+        atol=0,
+    )
+
+
+@st.cases(
+    pytest.param(_batched_conv_store_case(pl.NCHW), marks=pytest.mark.platforms("a5")),
+    pytest.param(_batched_conv_store_case(pl.NC1HWC0), marks=pytest.mark.platforms("a2a3", "a2a3sim")),
+    pytest.param(
+        _conv_store_case(pl.NHWC, [1, 2, 16, 64], [0, 0, 0, 16], [1, 2, 16, 32]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NCHW, [1, 64, 2, 32], [0, 16, 0, 8], [1, 32, 2, 16]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NCDHW, [1, 64, 2, 2, 32], [0, 16, 1, 0, 8], [1, 32, 1, 2, 16]),
+        marks=pytest.mark.platforms("a5"),
+    ),
+    pytest.param(
+        _conv_store_case(pl.NC1HWC0, [1, 4, 2, 16, 16], [0, 1, 0, 0, 0], [1, 2, 2, 16, 16]),
+        marks=pytest.mark.platforms("a2a3", "a2a3sim"),
+    ),
+)
+def test_quantized_conv_store(case_run):
     case_run.assert_passed()
 
 

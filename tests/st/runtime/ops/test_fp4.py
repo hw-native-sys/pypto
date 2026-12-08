@@ -610,7 +610,7 @@ def test_packed_fp4_dense_dn_tensor_runtime(case_run):
     case_run.assert_passed()
 
 
-def _make_direct_fp4_to_fp8_decode(layout):
+def _make_direct_fp4_to_fp8_decode(layout, compact=None):
     output_layout = pl.NZ if layout == pl.NZ else pl.ND
 
     @pl.jit(auto_scope=False)
@@ -621,7 +621,7 @@ def _make_direct_fp4_to_fp8_decode(layout):
         with pl.spmd(1):
             row = pl.tile.get_block_idx() * 32
             packed = pl.tile.load(src, [row, 0], [32, 128])
-            decoded = pl.cast(packed, pl.FP8E4M3FN, layout=layout)
+            decoded = pl.cast(packed, pl.FP8E4M3FN, layout=layout, compact=compact)
             pl.tile.store(decoded, [row, 0], out)
         return out
 
@@ -674,16 +674,19 @@ def _direct_fp4_to_fp8_golden(layout):
         )
         for name, layout in (("nd", None), ("nz", pl.NZ))
     ],
-    st.case(
-        _make_direct_fp4_to_fp8_decode(pl.NZ),
-        tensors=[
-            TensorSpec("src", [32, 128], DataType.UINT8, init_value=_row_distinct_packed_byte_patterns),
-            TensorSpec("out", [32, 256], DataType.FP8E4M3FN, is_output=True, init_value=0),
-        ],
-        name="fp4_e2m1_to_fp8_row_distinct_nz_panels",
-        golden=_direct_fp4_to_fp8_golden(pl.NZ),
-        compare=_compare_packed_bytes,
-    ),
+    *[
+        st.case(
+            _make_direct_fp4_to_fp8_decode(pl.NZ, compact),
+            tensors=[
+                TensorSpec("src", [32, 128], DataType.UINT8, init_value=_row_distinct_packed_byte_patterns),
+                TensorSpec("out", [32, 256], DataType.FP8E4M3FN, is_output=True, init_value=0),
+            ],
+            name=f"fp4_e2m1_to_fp8_row_distinct_{name}",
+            golden=_direct_fp4_to_fp8_golden(pl.NZ),
+            compare=_compare_packed_bytes,
+        )
+        for name, compact in (("nz_panels", None), ("row_plus_one_nz_panels", pl.CompactMode.row_plus_one))
+    ],
 )
 def test_direct_fp4_to_fp8_all_patterns(case_run):
     case_run.assert_passed()

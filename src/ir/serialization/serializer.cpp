@@ -427,6 +427,7 @@ class IRSerializer::Impl {
         break;
     }
     tv_map["pad"] = msgpack::object(pad_str, zone);
+    if (tensor_view->c0) tv_map["c0"] = msgpack::object(*tensor_view->c0, zone);
 
     return msgpack::object(tv_map, zone);
   }

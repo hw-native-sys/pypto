@@ -7,7 +7,7 @@
 cube 与 vector 在同一个作用域内工作，传输由编译器管理。
 
 > **前置**：[分块 matmul](02-matmul.md)。
-> **配套文件**：`examples/advanced/03_mixed_kernel.py`。
+> **配套文件**：`examples/kernels/09_mixed_kernel.py`。
 
 ## 你要做的东西
 
@@ -142,21 +142,6 @@ tile that crosses the cube/vector boundary
 | **显式分片没有带来加速** | 一侧占主导，对半分无从重叠 | 检查这份工作是否真的是 cube 接 vector |
 | **生产者跑一阵后卡住** | 弹出的槽从未 `tfree` | 让每次 pop 都配一次 `tfree` |
 | **Implicit AIV splitting is no longer supported** | 混合 kernel 的旧式函数级 AUTO split 已不受支持 | 使用 `pl.split_aiv`、显式 shard/gather，并编写每 lane 的形状和偏移 |
-
-## 真实模型里的同一形状
-
-`examples/models/qwen3_jit/` 是一条按模块拆成一文件一模块的 `@pl.jit` decode 路径，其中
-`kernels/projection.py` 就是本页这个模式在模型规模上的样子 —— 一个 matmul 和消费它的 vector
-工作，放在同一个作用域里。
-
-| 文件 | 模块 |
-| ---- | ---- |
-| `qwen3_decode.py` | 组合其余部分的 decode 入口 |
-| `config.py` | 各 kernel 特化所依据的形状与 dtype |
-| `kernels/projection.py` | cube + vector 混合的 projection |
-| `kernels/attention.py` | Attention |
-| `kernels/mlp.py` | MLP |
-| `kernels/rmsnorm.py` | RMSNorm |
 
 ## 下一步
 

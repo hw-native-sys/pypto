@@ -3410,7 +3410,7 @@ def test_tile_put_async_returns_dst_alias_and_event():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
 
     call = dist_tile_ops.put_async(dst, 1, src, session, span=span)
     assert isinstance(call.type, ir.TupleType)
@@ -3422,7 +3422,7 @@ def test_tile_put_async_requires_session_handle():
     """The session operand must be a handle even when the peer is a valid rank."""
     span = ir.Span.unknown()
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
     peer = ir.ConstInt(1, DataType.INT32, span)
     with pytest.raises(ValueError, match="AsyncSession"):
         ir.create_op_call("pld.tile.put_async", [dst, peer, src, peer], {}, span)
@@ -3464,11 +3464,21 @@ def test_tile_put_async_requires_distributed_destination():
         )
 
 
+def test_tile_put_async_accepts_ordinary_gm_source():
+    span = ir.Span.unknown()
+    dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
+    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
+    call = dist_tile_ops.put_async(dst, 1, src, _make_session(span), span=span)
+    assert call.args[2] is src
+    assert isinstance(call.type, ir.TupleType)
+    assert call.type.types[0] == dst.type
+
+
 def test_tile_put_async_rejects_dtype_mismatch():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP32, span)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP32, span)
     with pytest.raises(ValueError, match="same element type"):
         ir.create_op_call(
             "pld.tile.put_async", [dst, ir.ConstInt(1, DataType.INT32, span), src, session], {}, span
@@ -3479,7 +3489,7 @@ def test_wait_event_returns_bool():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
     result = dist_tile_ops.put_async(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
@@ -3493,7 +3503,7 @@ def test_wait_event_rejects_swapped_operands():
     span = ir.Span.unknown()
     session = _make_session(span)
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
     result = dist_tile_ops.put_async(dst, 1, src, session, span=span)
     event = ir.TupleGetItemExpr(result, 1, span)
 
@@ -3515,7 +3525,7 @@ def test_v2_session_surface_roundtrips_through_printer():
         def main(
             self,
             dst: pld.DistributedTensor[[16, 64], pl.FP16],
-            src: pl.Tensor[[16, 64], pl.FP16],
+            src: pld.DistributedTensor[[16, 64], pl.FP16],
         ):
             ctx = pld.system.get_comm_ctx(dst)
             session = pld.system.make_session(ctx)
@@ -3546,8 +3556,8 @@ def test_v2_dsl_wrappers_return_handle_types():
     assert isinstance(session, AsyncSession)
 
     dst = _make_distributed_tensor_var("dst", [16, 64], DataType.FP16, span)
-    src = _make_tensor_var("src", [16, 64], DataType.FP16, span)
-    out, event = dsl_dist_tile.put_async(DistributedTensor(expr=dst), 1, Tensor(expr=src), session)
+    src = _make_distributed_tensor_var("src", [16, 64], DataType.FP16, span)
+    out, event = dsl_dist_tile.put_async(DistributedTensor(expr=dst), 1, DistributedTensor(expr=src), session)
     assert isinstance(event, AsyncEvent)
 
     assert isinstance(out, DistributedTensor)

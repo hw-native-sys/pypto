@@ -10,73 +10,20 @@
  */
 
 /**
- * @file block_nz_tensor_views_pass.cpp
- * @brief BlockNzTensorViews pass — turn a logical NZ tensor into its blocked form.
+ * Canonicalize logical NZ tensors to [B, C/C0, R/16, 16, C0], fold leading
+ * axes, and remap load/store windows. The 2-D tile stays unchanged. Run after
+ * FlattenTileNdTo2D and before MaterializeTensorStrides, which uses normal
+ * row-major strides on the blocked shape.
  *
- * ``pl.Tensor[[E, N, K], pl.INT8, pl.NZ]`` asserts that the bytes in GM are
- * already in PTO-native NZ fractal order while keeping the *logical* shape and
- * slicing at the DSL level. pto-isa describes such a buffer with a blocked
- * **rank-5** GlobalTensor (``pto/common/pto_tile.hpp``):
- *
- *     shape   = [E, K/c0, N/16, 16, c0]
- *     strides = [K*N,     N*c0, 16*c0, c0, 1]      (c0 = 256 / dtype bits)
- *
- * The rank is fixed, not ``logical rank + 2``: the leading batch slot exists
- * whether or not the logical tensor has a leading axis. A logical rank-2
- * ``[N, K]`` weight therefore blocks to ``[1, K/c0, N/16, 16, c0]``, with the
- * batch materialised as 1 — blocking it to rank 4 instead produces a view PTOAS
- * refuses ("user-specified layout=nz requires a rank-5 view"). For logical
- * rank 4+, the contiguous leading axes are folded into the batch slot while
- * the trailing matrix retains its own fractal geometry.
- *
- * This pass rewrites the IR into exactly that form:
- *
- *   Phase 1 — every TensorType tagged ``TensorLayout::NZ`` gets its shape
- *             replaced by ``BlockNzShape``. The stride slot is left empty for
- *             ``MaterializeTensorStrides`` (pass 33) to fill; because a blocked
- *             NZ shape's row-major strides *are* pto-isa's NZ strides, that
- *             pass needs no NZ-specific rule.
- *
- *   Phase 2 — every ``tile.load`` reading such a tensor gets its offsets /
- *             shapes / valid_shape rewritten into blocked coordinates, while
- *             its result ``TileType`` is preserved verbatim: the GM partition
- *             becomes rank-5 but the destination tile stays the logical
- *             2-D ``[N_TILE, K_TILE]``. Supported FP32 Acc ``tile.store`` calls
- *             similarly receive blocked offsets and an explicit rank-5 GM
- *             partition while retaining the two-dimensional source tile.
- *
- * After this pass no logical-shaped NZ TensorType survives, so nothing
- * downstream — including codegen, which derives every rank from
- * ``TensorType::shape_`` — needs to know NZ is special. That is the reason the
- * blocking lives here rather than in the backend: ``EmitMakeTensorViews``,
- * ``GetTensorViewTypeString`` and the ``tile.load`` ``partition_view`` emitter
- * each read the rank independently and must agree.
- *
- * Ordering constraints (see docs/en/dev/passes/16-block_nz_tensor_views.md):
- *   * after ConvertTensorToTileOps / LowerCompositeOps — the ``tile.load`` ops
- *     Phase 2 rewrites must already exist;
- *   * after FlattenTileNdTo2D — declared as a ``TileOps2D`` requirement. The
- *     destination tile must already be the logical 2-D operand: blocking a
- *     still-ND-rank tile leaves a ``tile.load`` whose type annotation and
- *     argument ranks cannot both be printed, which the printer round-trip
- *     rejects. FlattenTileNdTo2D skips its ND2NZ source-window collapse for an
- *     NZ source, so the logical window is still intact when this pass runs.
- *
- * Loads support matmul operands only (``target_memory=Mat``),
- * whole-byte dtypes, static shapes, fractal-aligned shapes and slice offsets. A
- * slice offset may be symbolic when its alignment is *provable* — see
- * the shared ``ScalarOffsetFactStore`` and ``BlockNzOffsets`` in
- * ``tensor_view_semantics.h``. Everything outside that is rejected with a
- * diagnostic naming the authoring fix — an NZ tensor must never be silently
- * mis-addressed. A2/A3 supports plain FP32 Acc -> FP32 NZ stores over complete
- * parent rows and one batch panel. A5 supports complete-box FP8 Vec NZ stores.
- * See ``BlockTileStoreArgs`` for both contracts.
+ * Mat loads require fractal-aligned offsets. Acc stores may write a partial
+ * row window only within one C0 block; Vec/Mat DMA stores write whole boxes.
+ * Store windows must fit their parent even when offsets or extents are dynamic.
+ * See docs/en/dev/passes/17-block_nz_tensor_views.md.
  */
 
 #include <any>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,13 +32,11 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -107,6 +52,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
@@ -171,7 +117,8 @@ TypePtr BlockNzType(const TypePtr& type, const Span& span) {
     // locally provable, so repeat the test where the optional is dereferenced.
     const auto& maybe_view = tensor_type->tensor_view_;
     if (!maybe_view.has_value()) return type;
-    auto blocked_shape = tensor_view_semantics::BlockNzShape(tensor_type->shape_, tensor_type->dtype_, span);
+    auto blocked_shape =
+        tensor_view_semantics::BlockNzShape(tensor_type->shape_, tensor_type->dtype_, span, maybe_view->c0);
     // valid_shape is a per-dim companion of the logical shape; a partial NZ
     // region has no blocked representation in milestone 1.
     const TensorView& view = *maybe_view;
@@ -306,12 +253,13 @@ void CheckNzGmGapFitsBurstStride(const std::vector<ExprPtr>& blocked_shape, cons
 /// form. ``facts`` is read only on the offsets path — a shape is a static
 /// extent, never a symbolic expression.
 ExprPtr BlockTupleArg(const ExprPtr& arg, const std::vector<ExprPtr>& parent_shape, DataType dtype,
-                      const Span& span, bool is_offsets, const tensor_view_semantics::NzOffsetFacts& facts) {
+                      const Span& span, bool is_offsets, const tensor_view_semantics::NzOffsetFacts& facts,
+                      std::optional<int64_t> c0) {
   auto tuple = As<MakeTuple>(arg);
   INTERNAL_CHECK_SPAN(tuple, span) << "Internal error: an NZ coordinate argument must be a MakeTuple";
-  auto blocked =
-      is_offsets ? tensor_view_semantics::BlockNzOffsets(tuple->elements_, parent_shape, dtype, span, facts)
-                 : tensor_view_semantics::BlockNzShape(tuple->elements_, dtype, span);
+  auto blocked = is_offsets ? tensor_view_semantics::BlockNzOffsets(tuple->elements_, parent_shape, dtype,
+                                                                    span, facts, c0)
+                            : tensor_view_semantics::BlockNzShape(tuple->elements_, dtype, span, c0);
   return std::make_shared<MakeTuple>(std::move(blocked), tuple->span_);
 }
 
@@ -433,64 +381,35 @@ class BlockNzMutator : public IRMutator {
   }
 
  private:
-  /// Lower a proven Acc or supported Vec -> NZ store. Reuse the existing fourth operand
+  /// Lower an Acc or boxed DMA store to NZ. Reuse the existing fourth operand
   /// for the physical partition; deriving it in the emitter from the 2-D tile
   /// would lose the NZ column-block / row-fractal axes.
   std::vector<ExprPtr> BlockTileStoreArgs(const CallPtr& op, std::vector<ExprPtr> args,
                                           const std::vector<ExprPtr>& logical_shape) {
-    INTERNAL_CHECK_SPAN(args.size() == 3 || args.size() == 4, op->span_)
-        << "Internal error: tile.store expects (tile, offsets, tensor[, shapes])";
+    INTERNAL_CHECK_SPAN(args.size() >= 3 && args.size() <= 5, op->span_)
+        << "Internal error: tile.store expects tile, offsets, tensor, optional partition and FIXPIPE "
+           "controls";
     const auto* ctx = PassContext::Current();
-    const auto* backend =
+    const auto* target =
         ctx ? ctx->TryGetBackend()
             : (backend::BackendConfig::IsConfigured() ? backend::BackendConfig::GetBackend() : nullptr);
     auto tile = As<TileType>(op->args_[0]->GetType());
     auto tensor = AsTensorTypeLike(op->args_[2]->GetType());
     INTERNAL_CHECK_SPAN(tile && tensor, op->span_)
         << "Internal error: NZ tile.store requires a tile source and tensor destination";
+    const auto c0 = tensor->tensor_view_ ? tensor->tensor_view_->c0 : std::nullopt;
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
     const auto& valid = view.valid_shape;
-    const bool vector_store = tile->GetMemorySpace() == MemorySpace::Vec;
-    if (vector_store) {
-      CHECK_SPAN(backend, op->span_) << "Vec NZ tile.store requires the A5 FP8 NZ store capability";
-      ValidateVecFp8NzStore(op, tile, tensor, *backend);
+    const bool dma_store =
+        tile->GetMemorySpace() == MemorySpace::Vec || tile->GetMemorySpace() == MemorySpace::Mat;
+    if (dma_store) {
+      ValidateDmaNzStore(op, tile, tensor, target, facts_);
     } else {
-      CHECK_SPAN(tile->dtype_ == DataType::FP32 && tensor->dtype_ == DataType::FP32 &&
-                     tile->GetMemorySpace() == MemorySpace::Acc,
-                 op->span_)
-          << "NZ tile.store supports only an FP32 Acc tile into an FP32 NZ tensor. "
-          << "Use an FP32 matmul accumulator, or store to pl.ND.";
-      CHECK_SPAN(
-          backend && backend->RequireExtension<backend::AscendL0Spec>().acc_to_nz_gm_store_max_cols > 0,
-          op->span_)
-          << "NZ tile.store is supported only on A2/A3. Store to pl.ND on this backend.";
-      CHECK_SPAN(tile->shape_.size() == 2 && valid.size() == 2, op->span_)
-          << "NZ tile.store requires a two-dimensional Acc tile.";
-      CHECK_SPAN(view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                     view.fractal == tile_view_semantics::kAccFractal,
-                 op->span_)
-          << "NZ tile.store requires the ordinary NZ-boxed Acc layout.";
-      // Validate authoring semantics here, before choosing physical Acc tiles.
-      // N and L0C capacity may exceed one instruction until automatic tiling;
-      // M stays whole and must already fit TStoreAccNz2nz's 16-bit row field.
-      constexpr auto max_rows = std::numeric_limits<uint16_t>::max();
-      for (size_t axis = 0; axis < 2; ++axis) {
-        auto physical = As<ConstInt>(tile->shape_[axis]);
-        auto extent = As<ConstInt>(valid[axis]);
-        CHECK_SPAN(physical && extent && physical->value_ == extent->value_ && extent->value_ > 0 &&
-                       extent->value_ % 16 == 0 && (axis != 0 || extent->value_ <= max_rows),
-                   op->span_)
-            << "NZ tile.store requires a static, fully valid Acc tile with rows and columns divisible by 16, "
-            << "and rows <= " << max_rows << ". Partial or dynamic Acc tiles are not supported.";
-      }
-      CHECK_SPAN(op->GetKwarg<int>("atomic", 0) == static_cast<int>(AtomicType::kNone) &&
-                     !GetOptionalDoubleKwarg(op->kwargs_, "pre_quant").has_value() &&
-                     !op->GetKwarg<bool>("pre_relu", false),
-                 op->span_)
-          << "NZ tile.store does not support atomic, pre_quant, or pre_relu. Use a plain FP32 writeback.";
+      ValidateAccNzStoreMode(op, tile, tensor, target);
+      ValidateAccNzStoreShape(*tile, view, tensor->dtype_, facts_, op, c0);
       CHECK_SPAN(IsValidSTPhase(op->GetKwarg<int>("st_phase", static_cast<int>(STPhase::kUnspecified))),
                  op->span_)
-          << "NZ tile.store st_phase must be STPhase.Unspecified or STPhase.Final.";
+          << "NZ tile.store st_phase must be STPhase.Unspecified, STPhase.Partial, or STPhase.Final.";
     }
     auto offsets = As<MakeTuple>(args[1]);
     INTERNAL_CHECK_SPAN(offsets, op->span_) << "Internal error: tile.store offsets must be a MakeTuple";
@@ -504,55 +423,50 @@ class BlockNzMutator : public IRMutator {
     std::vector<ExprPtr> window(rank, std::make_shared<ConstInt>(1, DataType::INDEX, op->span_));
     window[rank - 2] = valid[0];
     window[rank - 1] = valid[1];
-    if (args.size() == 4) {
-      auto explicit_window = As<MakeTuple>(args[3]);
-      INTERNAL_CHECK_SPAN(explicit_window, op->span_)
-          << "Internal error: tile.store partition sizes must be a MakeTuple";
+    const auto explicit_window = args.size() > 3 ? As<MakeTuple>(args[3]) : nullptr;
+    if (explicit_window) {
       CHECK_SPAN(explicit_window->elements_.size() == rank, op->span_)
           << "NZ tile.store partition sizes must have the destination tensor's logical rank.";
       for (size_t axis = 0; axis < rank; ++axis) {
-        auto given = As<ConstInt>(explicit_window->elements_[axis]);
-        auto expected = As<ConstInt>(window[axis]);
-        CHECK_SPAN(given && expected && given->value_ == expected->value_, op->span_)
-            << "NZ tile.store must transfer exactly one full Acc tile in a single batch panel.";
+        CHECK_SPAN(AreExprsEqual(explicit_window->elements_[axis], window[axis]), op->span_)
+            << "NZ tile.store must transfer exactly one full Acc tile or one valid DMA window "
+               "in a single batch panel.";
       }
     }
-    // The load helper already proves the trailing alignment and sign. Leading
-    // axes need a sign proof too for writes: partition_view clamps a negative
-    // offset to zero, which would otherwise overwrite an unintended panel.
+    // Validate each batch axis before folding so an out-of-range inner batch
+    // cannot alias a different outer panel.
     for (size_t axis = 0; axis + 2 < rank; ++axis) {
       int budget = tensor_view_semantics::kNzDivideStepBudget;
       CHECK_SPAN(tensor_view_semantics::IsProvableNonNegative(offsets->elements_[axis], facts_, &budget),
                  op->span_)
           << "NZ tile.store requires provably non-negative leading batch offsets.";
+      CHECK_SPAN(scalar_offset_facts::IsProvableWindowWithin(offsets->elements_[axis], window[axis],
+                                                             logical_shape[axis], facts_),
+                 op->span_)
+          << "NZ tile.store requires each leading batch offset to fit the GM destination";
     }
-    args[1] = BlockTupleArg(args[1], logical_shape, tensor->dtype_, op->span_, /*is_offsets=*/true, facts_);
+    args[1] =
+        BlockTupleArg(args[1], logical_shape, tensor->dtype_, op->span_, /*is_offsets=*/true, facts_, c0);
     auto sizes = std::make_shared<MakeTuple>(
-        tensor_view_semantics::BlockNzShape(window, tensor->dtype_, op->span_), op->span_);
-    if (args.size() == 4) {
+        tensor_view_semantics::NzStorePartitionShape(valid, tensor->dtype_, op->span_, c0), op->span_);
+    if (explicit_window) {
       args[3] = sizes;
     } else {
-      args.push_back(sizes);
+      args.insert(args.begin() + 3, sizes);
     }
-    // Check the already-proved/folded coordinates. Inspecting the authored
-    // expression instead could reject an SSA offset proven to equal zero.
-    // The ISA uses the partition height as its NZ column-block pitch, so each
-    // store must keep the complete parent row extent at row origin zero.
     auto blocked_offsets = As<MakeTuple>(args[1]);
-    INTERNAL_CHECK_SPAN(
-        blocked_offsets && blocked_offsets->elements_.size() == tensor_view_semantics::kNzBlockedRank,
-        op->span_)
-        << "Internal error: blocked NZ store offsets must have rank 5";
-    if (!vector_store) {
-      auto row_offset = As<ConstInt>(blocked_offsets->elements_[2]);
-      auto parent_rows = As<ConstInt>(logical_shape[rank - 2]);
-      auto rows = As<ConstInt>(valid[0]);
-      CHECK_SPAN(
-          parent_rows && rows && parent_rows->value_ == rows->value_ && row_offset && row_offset->value_ == 0,
-          op->span_)
-          << "NZ tile.store must cover all rows of its destination at row offset 0: PTO-ISA's Acc NZ store "
-          << "uses the partition height as its column-block stride. Stack independent panels on a leading "
-          << "batch axis, or store to pl.ND.";
+    INTERNAL_CHECK_SPAN(blocked_offsets, op->span_) << "Internal error: expected blocked NZ store offsets";
+    auto blocked_parent = tensor_view_semantics::BlockNzShape(logical_shape, tensor->dtype_, op->span_, c0);
+    tensor_view_semantics::ValidateNzStoreWindow(blocked_offsets->elements_, sizes->elements_, blocked_parent,
+                                                 facts_, op->span_);
+    if (!dma_store) {
+      auto parent_rows = As<ConstInt>(blocked_parent[2]);
+      CHECK_SPAN(parent_rows && IsValidAccNzRowWindow(sizes->elements_[2], parent_rows->value_,
+                                                      sizes->elements_[1], facts_),
+                 op->span_)
+          << "NZ tile.store requires an in-bounds row window. For multiple column blocks, the store must "
+             "cover all rows of its destination at row offset 0 because FIXPIPE uses the partition height "
+             "as its column-block stride.";
     }
     return args;
   }
@@ -582,6 +496,7 @@ class BlockNzMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(tensor_type, op->span_)
         << "Internal error: the NZ tensor.slice source must be a tensor";
     const DataType dtype = tensor_type->dtype_;
+    const auto c0 = tensor_type->tensor_view_ ? tensor_type->tensor_view_->c0 : std::nullopt;
 
     auto shapes = As<MakeTuple>(args[1]);
     auto offsets = As<MakeTuple>(args[2]);
@@ -676,12 +591,12 @@ class BlockNzMutator : public IRMutator {
     // tail arguments go away with it.
     std::vector<ExprPtr> blocked_args = {args[0],
                                          BlockTupleArg(args[1], logical_shape, dtype, op->span_,
-                                                       /*is_offsets=*/false, facts_),
+                                                       /*is_offsets=*/false, facts_, c0),
                                          BlockTupleArg(args[2], logical_shape, dtype, op->span_,
-                                                       /*is_offsets=*/true, facts_)};
+                                                       /*is_offsets=*/true, facts_, c0)};
     if (valid_shape) {
       blocked_args.push_back(
-          BlockTupleArg(args[3], logical_shape, dtype, op->span_, /*is_offsets=*/false, facts_));
+          BlockTupleArg(args[3], logical_shape, dtype, op->span_, /*is_offsets=*/false, facts_, c0));
     }
     return blocked_args;
   }
@@ -695,6 +610,9 @@ class BlockNzMutator : public IRMutator {
     auto tensor = AsVarLike(args[0]);
     auto tensor_type = AsTensorTypeLike(tensor->GetType());
     const DataType dtype = tensor_type->dtype_;
+    const auto c0 = tensor_type->tensor_view_ ? tensor_type->tensor_view_->c0 : std::nullopt;
+    CHECK_SPAN(c0 != 16, op->span_)
+        << "Explicit NZ C0=16 requires the FIXPIPE layout; ordinary Mat NZ loads use 32-byte C0 lines";
 
     // pto-isa only offers NZ->NZ into a Mat tile for the matmul operand path
     // (docs/isa/TLOAD.md); an NZ source loaded into a Vec tile is a different
@@ -712,8 +630,8 @@ class BlockNzMutator : public IRMutator {
         << (target.has_value() ? MemorySpaceToString(*target) : std::string("no target_memory"))
         << ". An NZ tensor is a cube weight: load it into Mat, or annotate the tensor as pl.ND.";
 
-    args[1] = BlockTupleArg(args[1], logical_shape, dtype, op->span_, /*is_offsets=*/true, facts_);
-    args[2] = BlockTupleArg(args[2], logical_shape, dtype, op->span_, /*is_offsets=*/false, facts_);
+    args[1] = BlockTupleArg(args[1], logical_shape, dtype, op->span_, /*is_offsets=*/true, facts_, c0);
+    args[2] = BlockTupleArg(args[2], logical_shape, dtype, op->span_, /*is_offsets=*/false, facts_, c0);
     if (args.size() >= 4) {
       // A valid_shape may narrow the rows at run time -- a ragged last tile --
       // so it blocks through the path that proves a dynamic row extent rather
@@ -721,7 +639,8 @@ class BlockNzMutator : public IRMutator {
       auto valid = As<MakeTuple>(args[3]);
       INTERNAL_CHECK_SPAN(valid, op->span_) << "Internal error: tile.load valid_shape must be a MakeTuple";
       args[3] = std::make_shared<MakeTuple>(
-          tensor_view_semantics::BlockNzValidShape(valid->elements_, dtype, op->span_, facts_), valid->span_);
+          tensor_view_semantics::BlockNzValidShape(valid->elements_, dtype, op->span_, facts_, c0),
+          valid->span_);
     }
     // Codegen builds the ``pto.partition_view`` — and so pto-isa's ``gShape`` —
     // from valid_shape when the load carries one, falling back to shapes

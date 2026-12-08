@@ -15,28 +15,41 @@ import torch
 from harness import st
 
 
-def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows):
-    physical_width = (width + 63) // 64 * 64
+def _dequant_program(
+    src_dtype, width, offset_rows, coeff_cols, valid_rows, wide_layout=None, spare_rows=False
+):
+    physical_width = width if spare_rows else (width + 63) // 64 * 64
     offset_cols = 16 if offset_rows == 1 else coeff_cols
+
+    scale_shape = [coeff_cols, 16] if wide_layout == "dn" else [16, coeff_cols]
+    offset_shape = [offset_cols, offset_rows] if wide_layout == "dn" else [offset_rows, offset_cols]
 
     @pl.jit.incore
     def kernel(
         src: pl.Tensor[[valid_rows, width], src_dtype],
-        scale: pl.Tensor[[16, coeff_cols], pl.FP32],
-        offset: pl.Tensor[[offset_rows, offset_cols], pl.FP32],
+        scale: pl.Tensor[scale_shape, pl.FP32],
+        offset: pl.Tensor[offset_shape, pl.FP32],
         out: pl.Out[pl.Tensor[[valid_rows, width], pl.FP32]],
     ) -> pl.Tensor[[valid_rows, width], pl.FP32]:
         values = pl.tile.load(src, [0, 0], [16, physical_width], valid_shape=[valid_rows, width])
         if coeff_cols == 1:
             scales = pl.tile.load(scale, [0, 0], [16, 1], valid_shape=[valid_rows, 1])
             offsets = pl.tile.load(offset, [0, 0], [offset_rows, offset_cols])
-            if offset_rows == 1:
+            if spare_rows:
+                offsets = pl.tile.set_validshape(offsets, valid_rows, 1)
+            elif offset_rows == 1:
                 offsets = pl.tile.reshape(offsets, [16, 1])
             elif offset_rows != 16:
                 if valid_rows == 16:
                     offsets = pl.tile.slice(offsets, [16, 1], [0, 0])
                 else:
                     offsets = pl.tile.slice(offsets, [16, 1], [0, 0], valid_shape=[valid_rows, 1])
+        elif wide_layout == "dn":
+            scales = pl.tile.transpose_view(pl.tile.load(scale, [0, 0], scale_shape))
+            offsets = pl.tile.transpose_view(pl.tile.load(offset, [0, 0], offset_shape))
+        elif wide_layout == "nd":
+            scales = pl.tile.load(scale, [0, 0], [16, coeff_cols])
+            offsets = pl.tile.load(offset, [0, 0], [offset_rows, coeff_cols])
         elif valid_rows == 16:
             scales = pl.tile.load(scale, [0, 0], [16, coeff_cols], valid_shape=[16, 1])
             offsets = pl.tile.load(offset, [0, 0], [offset_rows, coeff_cols], valid_shape=[16, 1])
@@ -52,8 +65,8 @@ def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows):
     @pl.jit
     def program(
         src: pl.Tensor[[valid_rows, width], src_dtype],
-        scale: pl.Tensor[[16, coeff_cols], pl.FP32],
-        offset: pl.Tensor[[offset_rows, offset_cols], pl.FP32],
+        scale: pl.Tensor[scale_shape, pl.FP32],
+        offset: pl.Tensor[offset_shape, pl.FP32],
         out: pl.Out[pl.Tensor[[valid_rows, width], pl.FP32]],
     ) -> pl.Tensor[[valid_rows, width], pl.FP32]:
         return kernel(src, scale, offset, out)
@@ -64,10 +77,14 @@ def _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows):
 def _dequant_cases():
     for src_dtype, torch_dtype, width, offset_rows, coeff_cols, valid_rows, suffix in (
         (pl.INT8, torch.int8, 32, 16, 1, 16, "columns"),
+        (pl.INT8, torch.int8, 32, 16, 1, 15, "spare_rows"),
+        (pl.INT16, torch.int16, 16, 16, 1, 13, "spare_rows"),
         (pl.INT16, torch.int16, 96, 16, 1, 16, "columns"),
         (pl.INT8, torch.int8, 64, 32, 1, 16, "column_view"),
         (pl.INT8, torch.int8, 64, 32, 1, 10, "explicit_valid_view"),
         (pl.INT8, torch.int8, 64, 16, 8, 16, "row_major_view"),
+        (pl.INT16, torch.int16, 16, 16, 8, 16, "wide_coefficients_nd"),
+        (pl.INT16, torch.int16, 16, 16, 8, 16, "wide_coefficients_dn"),
         (pl.INT8, torch.int8, 64, 16, 8, 9, "unaligned_odd_row_view"),
         (pl.INT8, torch.int8, 64, 1, 1, 16, "reshape_view"),
     ):
@@ -81,22 +98,35 @@ def _dequant_cases():
         codes = torch.tensor([bounds.min, -83, -1, 0, 1, 77, bounds.max], dtype=torch_dtype)
         source = codes[torch.arange(valid_rows * width) % codes.numel()].reshape(valid_rows, width)
         start = 1 if coeff_cols > 1 and valid_rows != 16 else 0
+        wide_layout = {"wide_coefficients_nd": "nd", "wide_coefficients_dn": "dn"}.get(suffix)
         yield st.case(
-            _dequant_program(src_dtype, width, offset_rows, coeff_cols, valid_rows),
+            _dequant_program(
+                src_dtype,
+                width,
+                offset_rows,
+                coeff_cols,
+                valid_rows,
+                wide_layout,
+                spare_rows=suffix == "spare_rows",
+            ),
             source,
-            scale,
-            offset,
+            scale.T.contiguous() if wide_layout == "dn" else scale,
+            offset.T.contiguous() if wide_layout == "dn" else offset,
             torch.empty((valid_rows, width), dtype=torch.float32),
             name=f"{src_dtype}_{width}_{suffix}",
-            golden=lambda t, start=start, valid_rows=valid_rows, offset_rows=offset_rows: (
+            golden=lambda t,
+            start=start,
+            valid_rows=valid_rows,
+            offset_rows=offset_rows,
+            dn=wide_layout == "dn": (
                 t["src"].float()
                 - (
                     t["offset"].reshape(16, 1)
                     if offset_rows == 1
-                    else t["offset"][start : start + valid_rows, start : start + 1]
+                    else (t["offset"].T if dn else t["offset"])[start : start + valid_rows, start : start + 1]
                 )
             )
-            * t["scale"][start : start + valid_rows, start : start + 1],
+            * (t["scale"].T if dn else t["scale"])[start : start + valid_rows, start : start + 1],
             rtol=0,
             atol=0,
         )

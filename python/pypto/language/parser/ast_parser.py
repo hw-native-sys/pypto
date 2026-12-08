@@ -909,6 +909,7 @@ class ASTParser:
                         ann_view.layout,
                         ann_view.valid_shape or view.valid_shape,
                         ann_view.pad if ann_view.pad != ir.PadValue.null else view.pad,
+                        ann_view.c0 if ann_view.c0 is not None else view.c0,
                     )
                 if isinstance(inferred, ir.DistributedTensorType):
                     assert isinstance(resolved, ir.DistributedTensorType)

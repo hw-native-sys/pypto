@@ -139,7 +139,7 @@ for ks in pl.parallel(SPLITS):
     ...   # 每个 split 归约自己那段 K；之后再合并各部分和
 ```
 
-`examples/advanced/01_split_k.py` 是完整版本，[matmul 教程](../tutorials/02-matmul.md) 讲了它什么时候划算。
+`examples/kernels/07_split_k.py` 是完整版本，[matmul 教程](../tutorials/02-matmul.md) 讲了它什么时候划算。
 
 **代价：** split-K 的累加顺序不同，用了原子加之后这个顺序甚至逐次运行都不固定。要预期末位差异；在把它当 bug 之前，先核对累加顺序。
 
@@ -179,7 +179,7 @@ python -m pypto.tools.clean_sim_trace "$TRACE"/OPPROF_* -o trace-out
 [perf_hint PH001] TileInnermostDimGranularity: tile.load has innermost dim = 64B
 (tile fp32[16], target_memory=Mat); moves 1024B as 16 x 64B rows; recommended >= 512B
 for backend a2a3 (L2 cache line = 512B). Consider increasing tile shape on the
-innermost axis. at examples/intermediate/05_assemble.py:70:5
+innermost axis. at examples/kernels/05_assemble.py:70:5
 ```
 
 有两点让这条提示可用而不是噪声：

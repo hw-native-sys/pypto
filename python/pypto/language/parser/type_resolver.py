@@ -211,6 +211,10 @@ class TypeResolver:
         "MX_A_ZZ": ir.TensorLayout.MX_A_ZZ,
         "MX_B_NN": ir.TensorLayout.MX_B_NN,
         "MX_A_ND": ir.TensorLayout.MX_A_ND,
+        "NCHW": ir.TensorLayout.NCHW,
+        "NHWC": ir.TensorLayout.NHWC,
+        "NCDHW": ir.TensorLayout.NCDHW,
+        "NC1HWC0": ir.TensorLayout.NC1HWC0,
     }
 
     _MEMORY_SPACE_MAP: dict[str, "ir.MemorySpace"] = {
@@ -2069,11 +2073,16 @@ class TypeResolver:
                 tv.layout = self.resolve_layout(kw.value)
             elif kw.arg == "pad":
                 tv.pad = self._resolve_padvalue(kw.value)
+            elif kw.arg == "c0":
+                val = self._try_resolve_int(kw.value)
+                if val is None:
+                    raise ParserTypeError("TensorView c0 must be an integer", span=self._get_span(kw.value))
+                tv.c0 = val
             else:
                 raise ParserTypeError(
                     f"Unknown TensorView keyword argument: {kw.arg!r}",
                     span=self._get_span(kw),
-                    hint="Supported: valid_shape, stride, layout, pad",
+                    hint="Supported: valid_shape, stride, layout, pad, c0",
                 )
         return tv
 

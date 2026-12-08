@@ -23,7 +23,7 @@ import torch
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
 
-_spmd_module = importlib.import_module("examples.models.09_paged_attention_spmd")
+_spmd_module = importlib.import_module("examples.models.paged_attention.spmd")
 build_paged_attention_spmd_program = _spmd_module.build_paged_attention_spmd_program
 build_tensor_specs = _spmd_module.build_tensor_specs
 golden = _spmd_module.golden
@@ -165,7 +165,7 @@ class TestPagedAttentionSpmdKernels:
 
     test_paged_attention_spmd_ptoas:
         Exercises the full SPMD paged attention pipeline implemented in
-        ``examples.models.09_paged_attention_spmd``.
+        ``examples.models.paged_attention.spmd``.
     """
 
     @pytest.mark.parametrize(

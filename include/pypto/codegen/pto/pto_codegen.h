@@ -40,6 +40,11 @@
 
 namespace pypto {
 
+namespace ir::scalar_offset_facts {
+class ScalarOffsetFactStore;
+struct ScalarOffsetFacts;
+}  // namespace ir::scalar_offset_facts
+
 namespace codegen {
 
 struct TensorParameterView;
@@ -120,6 +125,11 @@ class PTOCodegen : public CodegenBase {
   explicit PTOCodegen(const backend::Backend* backend);
 
   ~PTOCodegen() override = default;
+
+  /// Build the current program's SSA alignment/range facts only if an emitter needs them.
+  [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
+  // The complete lowered program supplies caller/launch facts for units emitted separately.
+  void SetScalarOffsetProgram(const ir::ProgramPtr& program);
 
   /// Target whose registered rules and extensions govern this emission.
   [[nodiscard]] const backend::Backend& GetBackend() const { return *backend_; }
@@ -361,13 +371,7 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] ir::VarPtr GetCurrentResultVar() const;
 
-  /// Bind an extracted MX scale buffer before TEXTRACT writes its contents.
-  /// The InsertMxScaleAddr pass supplies the paired data operand at its consumer.
-  void EmitMxScaleExtractBinding(const std::string& scale, const std::string& scale_type,
-                                 const ir::Span& span);
-
-  /// True when the identical scale/data binding was emitted before extraction.
-  [[nodiscard]] bool HasEarlyMxScaleExtractBinding(const ir::ExprPtr& scale, const ir::ExprPtr& data) const;
+  static std::string GetTensorViewLayoutAttr(ir::TensorLayout layout);
 
   /**
    * @brief Get tensor_view type string for a TensorType (e.g., "!pto.tensor_view<?x?xf32>")
@@ -571,6 +575,10 @@ class PTOCodegen : public CodegenBase {
   /// of such a handle. Subviews and control-flow arguments are not eligible.
   void RegisterMutableTileName(const std::string& ssa_name);
   bool IsMutableTileName(const std::string& ssa_name) const;
+  /// Whether a window is empty on every path. A descriptor update through an
+  /// alias can make the IR type inconclusive, including across loop backedges.
+  std::optional<bool> GetStaticTileWindowEmptiness(const std::string& descriptor, DataType dtype,
+                                                   const std::vector<ir::ExprPtr>& valid_shape) const;
   /// NZ Vec inserts only require a column block. Scaled Acc inserts also write
   /// the physical rows and must stay inside the verified insertion/scale window.
   struct NZInsertShape {
@@ -580,12 +588,13 @@ class PTOCodegen : public CodegenBase {
     int64_t verified_width;
     bool requires_full_width;
   };
-  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span);
+  void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
+                                      int64_t column_block = 16);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
-  /// The native scaled move reads the live Acc descriptor. Its result's valid
-  /// shape must agree with every descriptor update that can reach the move.
+  /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
+  /// shape must agree with the source handle at the writeback.
   void RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span);
   /// Record a FIFO-backed descriptor accepted as a local source by PTOAS >= 0.74.
   /// This does not grant user-facing mutation of arbitrary derived views.
@@ -734,6 +743,8 @@ class PTOCodegen : public CodegenBase {
 
   void EmitUrmaMakeSession(const ir::CallPtr& op);
   void EmitUrmaScatterGet(const ir::CallPtr& op);
+  void EmitUrmaGatherPut(const ir::CallPtr& op);
+  void EmitUrmaTileTransfer(const ir::CallPtr& op, bool is_put);
 
   /**
    * @brief SSA name of the synthetic SPMD block_idx param.
@@ -959,6 +970,8 @@ class PTOCodegen : public CodegenBase {
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
   // Retained for the generation call: owns original Vars used as alias keys.
   ir::ProgramPtr vf_program_;
+  ir::ProgramPtr scalar_offset_program_;
+  std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
   // Bound regions own cloned Vars referenced by emission state. Both these
   // regions and tuple alias mappings are cleared on the next GenerateImpl;
   // per-function identities remain distinct within a multi-entry generation.
@@ -1031,7 +1044,7 @@ class PTOCodegen : public CodegenBase {
   void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
   [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
                                                                     size_t position) const;
-  void ValidateFixpipeMoveShapes() const;
+  void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
 
   // Experimental direct emission for explicitly constructed Buffer IR. This
@@ -1129,6 +1142,8 @@ class PTOCodegen : public CodegenBase {
    */
   AllocTileFields ComputeAllocTileFields(const std::shared_ptr<const ir::TileType>& tile_type,
                                          bool use_physical_valid_shape = false);
+  std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
+  std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 
   /**
    * @brief The tile_buf handle already bound to the buffer `tile_type` denotes.
@@ -1286,10 +1301,18 @@ class PTOCodegen : public CodegenBase {
     std::map<std::string, std::string> tile_view_names;
     /// Handles whose runtime valid extents can be updated by pto.set_validshape.
     std::set<std::string> mutable_tile_names;
+    /// Seen mutations use emitted descriptor identity, including through aliases.
+    std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
+    /// A later textual update can reach an insertion through a loop backedge.
+    std::map<uint8_t, std::optional<bool>> loop_update_emptiness;
+    bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
-    std::map<std::string, ir::Span> nz_insert_sources;
-    std::set<std::string> unaligned_valid_column_updates;
+    struct NZInsertAlignment {
+      int64_t column_block;
+      ir::Span span;
+    };
+    std::map<std::string, NZInsertAlignment> nz_insert_sources;
     // Node zero is function entry. Writes name the emitted descriptor. Empty
     // names are joins with predecessors from both branches or a loop backedge.
     struct ShapeNode {
@@ -1297,7 +1320,7 @@ class PTOCodegen : public CodegenBase {
       std::vector<ir::ExprPtr> shape;
       std::vector<size_t> predecessors;
     };
-    struct ScaledMoveShape {
+    struct WritebackShape {
       std::string descriptor;
       std::vector<ir::ExprPtr> expected;
       ir::Span span;
@@ -1310,7 +1333,7 @@ class PTOCodegen : public CodegenBase {
     };
     std::vector<ShapeNode> shape_nodes{ShapeNode{}};
     size_t shape_position = 0;
-    std::vector<ScaledMoveShape> scaled_move_shapes;
+    std::vector<WritebackShape> writeback_shapes;
     std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
@@ -1386,10 +1409,9 @@ class PTOCodegen : public CodegenBase {
     ir::VarPtr current_result_var;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
-    std::map<const ir::Var*, ir::VarPtr> mx_scale_extract_data;
+    std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
     /// Paired L0 data derived from a boxed slice, requiring descriptor-based binding.
     std::set<const ir::Var*> mx_scale_subview_data;
-    std::set<const ir::Var*> early_bound_mx_scale_extracts;
 
     std::string gm_slot_buffer_ssa;
     DataType gm_slot_buffer_dtype = DataType::FP32;
@@ -1431,8 +1453,8 @@ class PTOCodegen : public CodegenBase {
     /// the tuple Var. Built once on function entry so a multi-output emitter
     /// resolves its destinations by lookup rather than by rescanning the body.
     std::map<const ir::Var*, std::vector<ir::VarPtr>> tuple_element_index;
-    /// Scatter GET result tuple to its borrowed destination tensor (element zero).
-    std::map<const ir::Var*, ir::VarPtr> urma_get_destinations;
+    /// Tile async transfer result tuple to its borrowed destination tensor (element zero).
+    std::map<const ir::Var*, ir::VarPtr> urma_transfer_destinations;
 
     std::string current_expr_value;
     std::vector<std::string> yield_buffer;
@@ -1466,11 +1488,13 @@ class PTOCodegen : public CodegenBase {
       truncating_floor_div_mod.clear();
       tile_view_names.clear();
       mutable_tile_names.clear();
+      descriptor_update_emptiness.clear();
+      loop_update_emptiness.clear();
+      inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
-      unaligned_valid_column_updates.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
-      scaled_move_shapes.clear();
+      writeback_shapes.clear();
       scaled_insert_shapes.clear();
       tpop_tile_names.clear();
       c2v_views.clear();
@@ -1502,14 +1526,13 @@ class PTOCodegen : public CodegenBase {
       slot_index_ssa.clear();
 
       tuple_element_index.clear();
-      urma_get_destinations.clear();
+      urma_transfer_destinations.clear();
       current_function.reset();
       current_result_var.reset();
       current_result_buf.clear();
       current_result_tile_type = nullptr;
-      mx_scale_extract_data.clear();
+      mx_scale_payloads.clear();
       mx_scale_subview_data.clear();
-      early_bound_mx_scale_extracts.clear();
 
       gm_slot_buffer_ssa.clear();
       gm_slot_buffer_dtype = DataType::FP32;

@@ -7,16 +7,13 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""
-PyPTO Examples — a two-axis layout: difficulty tiers for the teaching kernels,
-category folders for everything else.
+"""PyPTO examples by topic, in recommended reading order.
 
-  beginner/     — language basics, one concept per file (start here)
-  intermediate/ — real-kernel patterns
-  advanced/     — performance and low-level techniques
-  models/       — multi-kernel programs with orchestration (FFN, attention, ...)
-  runtime/      — host/runtime patterns (dispatch, distributed callbacks, KV cache)
-  utils/        — parsing, cross-function calls, error handling
-
-See each folder's __init__.py for detailed reading order within.
+basics/        — language fundamentals and cross-function calls
+kernels/       — kernel patterns, tiling, and mixed cube/vector execution
+orchestration/ — task dependencies, graphs, and phase fences
+runtime/       — host dispatch, shared KV cache, and distributed callbacks
+distributed/   — simulator tutorials and Gloo/SHMEM collectives
+a5/            — A5 register, SIMT, VF, and external DSL examples
+models/        — FFN, attention, LLaMA, and vLLM Ascend integrations
 """

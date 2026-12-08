@@ -25,7 +25,7 @@ source of truth and ensure examples are guarded by tests.
 
 import pytest
 import torch
-from examples.models.vector_dag import example_orch
+from examples.orchestration.vector_dag import example_orch
 from pypto.ir import FunctionType
 
 

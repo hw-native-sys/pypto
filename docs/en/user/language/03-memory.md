@@ -311,8 +311,8 @@ covers how to drive them.
 
 | Example | Shows |
 | ------- | ----- |
-| `examples/intermediate/05_assemble.py` | Writing a tile into a target at an offset, without a GM round-trip |
-| `examples/intermediate/01_fused_linear.py` | An intermediate kept on chip across a cube and a vector op |
+| `examples/kernels/05_assemble.py` | Writing a tile into a target at an offset, without a GM round-trip |
+| `examples/kernels/01_fused_linear.py` | An intermediate kept on chip across a cube and a vector op |
 | `examples/runtime/multi_program_kv_cache.py` | A device-resident buffer shared across programs |
 
 ## See Also

@@ -483,6 +483,38 @@ def test_matmul_final_value_cannot_be_drained_twice():
     assert "does not have a live matching" in diagnostics[0].message
 
 
+@pytest.mark.parametrize(
+    "phases, diagnostic",
+    [
+        (("Partial", "Partial", "Final"), None),
+        (("Partial",), "must be consumed exactly once"),
+        (("Final", "Partial"), "does not have a live matching"),
+    ],
+)
+def test_check_only_stores_keep_the_same_final_producer_live(phases, diagnostic):
+    stores = "\n".join(
+        f"        out = pl.store(result, [{i * 16}, 0], out, st_phase=pl.STPhase.{phase})"
+        for i, phase in enumerate(phases)
+    )
+    prog = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16, 32], pl.FP16], b: pl.Tensor[[32, 16], pl.FP16],
+               out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]):
+        lhs = pl.load(a, [0, 0], [16, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.load(b, [0, 0], [32, 16], target_memory=pl.Mem.Mat)
+        result = pl.tile.matmul(lhs, rhs, acc_phase=pl.AccPhase.Final)
+{stores}
+""")
+    diagnostics = _verify(prog)
+    if diagnostic is None:
+        assert diagnostics == []
+    else:
+        assert len(diagnostics) == 1
+        assert diagnostic in diagnostics[0].message
+
+
 def test_matmul_pair_cannot_cross_a_conditional_store():
     @pl.program
     class Prog:
@@ -915,7 +947,12 @@ class ExplicitAccWindows:
 
 @pytest.mark.parametrize(
     "producer_phase, store_phase",
-    [("Unspecified", "Unspecified"), ("Unspecified", "Final"), ("Final", "Final")],
+    [
+        ("Unspecified", "Unspecified"),
+        ("Unspecified", "Partial"),
+        ("Unspecified", "Final"),
+        ("Final", "Final"),
+    ],
 )
 def test_nested_producer_and_orphan_store_checks(producer_phase, store_phase):
     # The first Final may be nested in a store argument. Without any Final
@@ -932,7 +969,7 @@ class NestedFirstProducer:
                        [0, 0], out, st_phase=pl.STPhase.{store_phase})
 """)
     diagnostics = _verify(program)
-    if producer_phase == "Unspecified" and store_phase == "Final":
+    if producer_phase == "Unspecified" and store_phase != "Unspecified":
         assert len(diagnostics) == 1
         assert "must consume the exact SSA value" in diagnostics[0].message
     else:

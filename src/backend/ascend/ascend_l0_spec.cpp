@@ -109,9 +109,10 @@ const AscendL0Spec& GetAscend950L0Spec() {
       /*int8_transposed_rhs_n_alignment=*/16,
       /*min_l0_tile_dim=*/16,
       /*requires_low_precision_mat_scratch=*/false,
-      /*acc_to_nz_gm_store_max_cols=*/0,
+      /*acc_to_nz_gm_store_max_cols=*/(1 << 12) - 1,
       /*supports_bf16_mat_to_bias=*/true,
       /*cost_model=*/Make950CostModel(),
+      /*supports_bf16_tstore_atomic=*/true,
   };
   return spec;
 }

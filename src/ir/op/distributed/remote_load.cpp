@@ -208,6 +208,13 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
         CHECK_SPAN(false, args[0]->span_) << "Distributed remote_load does not support the NZ layout yet; "
                                           << "annotate the distributed tensor as pl.ND or pl.DN";
         break;
+      case TensorLayout::NCHW:
+      case TensorLayout::NHWC:
+      case TensorLayout::NCDHW:
+      case TensorLayout::NC1HWC0:
+        CHECK_SPAN(false, args[0]->span_)
+            << "Distributed remote_load does not support convolution GM layouts";
+        break;
       case TensorLayout::MX_A_ZZ:
       case TensorLayout::MX_B_NN:
       case TensorLayout::MX_A_ND:

@@ -372,7 +372,7 @@ lhs/rhs 广播后的 batch 形状完全一致；matmul 的 (M, N) 必须与 acc 
 
 ### 逐行整数量化
 
-`pl.quant(src, scale, offset=None)` 和 `pl.dequant(src, scale, offset)` 均接受 Tensor 或 Tile，系数为形状 `[rows, 1]` 的 FP32 列。Tensor 系数的物理行数须为编译时已知的正整数，有效行数可以动态指定。在 Ascend950 上，量化将 `src * scale` 舍入并饱和至 INT8；提供偏移时将 `src * scale + offset` 舍入并饱和至 UINT8，中点舍入到偶数。在 Ascend910 和 Ascend950 上，反量化接受有符号 INT8 或 INT16，计算 `(float(src) - offset) * scale`。Tensor 形式降为现有 Tile 算子并保留源有效区域。物理 Tile 宽度须覆盖按 64 列发起的整向量读取。
+`pl.quant(src, scale, offset=None)` 和 `pl.dequant(src, scale, offset)` 均接受 Tensor 或 Tile，Tensor 系数为形状 `[rows, 1]` 的 FP32 列。Tile 反量化还支持更宽的无分形系数 tile，并读取第 0 列。Tensor 系数的物理行数须为编译时已知的正整数，有效行数可以动态指定。在 Ascend950 上，量化将 `src * scale` 舍入并饱和至 INT8；提供偏移时将 `src * scale + offset` 舍入并饱和至 UINT8，中点舍入到偶数。在 Ascend910 和 Ascend950 上，反量化接受有符号 INT8 或 INT16，计算 `(float(src) - offset) * scale`。Tensor 形式降为现有 Tile 算子并保留源有效区域。Ascend950 上的物理 Tile 宽度须覆盖按 64 列发起的整向量读取。
 
 ### MX block-scale matmul（Ascend950）
 
@@ -437,7 +437,7 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 | payload | scale 为 FP8E8M0；两侧操作数可各选 FP8E4M3FN 或 FP8E5M2，也可各选一种打包 FP4 格式（E2M1/E1M2）。FP4/FP8 混合需先显式转换。K 和 scale 组数使用逻辑数值维度，scale fractal 为 32。 |
 | layout | `mx_a_zz` → row-major ZZ；`mx_b_nn` → col-major NN；`TLoadMxCube*`（AZZ2ZZ 等） |
 | `TMov` `CommonCheckMX` | 允许 `uint8_t` Mat → `float8_e8m0` ScaleLeft/Right；canonical：ui8 Mat reshape 再 ui8→f8 Scale |
-| bind-then-fill | **先**绑定对应 Left/Right 地址再填 sidecar；运行时 `GetScaleAddr` 或直接抽取时的 A5 静态配对均可；写 provisional alloc 地址在 rebound 后无效 |
+| bind-then-fill | **先**绑定对应 Left/Right 地址再填 sidecar；level3 的 scale 分配地址为同侧 payload 字节地址右移 4 位 |
 | 对齐 | 逻辑物理维度 `M%16==0`、`K%64==0`、`N%32==0`（FP4 为 `N%64==0`），另须满足分块载体 tile 对齐；数值检查仅作用于常量维。 |
 
 #### MX / Ascend950：PTOAS 约束
@@ -448,9 +448,9 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 | dtype 必须 `!pto.f8E8M0` | `ui8`+`scaling` 会错成 Fixpipe `TileType::Scaling`；进 Scale 前需提升为 FP8E8M0 |
 | 禁止 Mat↔Scaling `treshape` | 不同 loc；reshape 留在 Mat（ui8），再 `tmov` 进 scaling |
 | shape-matched Mat→Scale `tmov` | flat `[1,G]` 须先 `treshape` 到 `[M,K/32]`（或 B 侧 shape） |
-| 顺序 | PyPTO 按源序发 Mat→scaling `tmov`；PTOAS `PTOA5NormalizeTMovPass` 把 `tget_scale_addr` 重排到它前面（ISA bind-before-fill）；FP8E8M0 scale 的直接 `textract` 在 codegen 中先绑定或静态配对地址 |
+| 顺序 | 含 MX Cube 的程序需要使用 PYPTO 或 DSA_RP 内存规划器。Mat→scale 的 `tmov` 和直接 `textract` 均写入已配对的 scale 地址 |
 | `#pto.layout` / mx load | `mx_a_zz` / `mx_b_nn` / …；codegen 发射逻辑 rank-2 `make_tensor_view`（PTOAS v0.60 InferPTOLayout / EmitC 映射物理 pack） |
-| 本阶段覆盖 | `pto.tmatmul.mx` / `.acc` / `.bias` + `pto.tget_scale_addr`；`pto.tquant.mx` 见 [LowerCompositeOps](../passes/15-lower_composite_ops.md) |
+| 本阶段覆盖 | `pto.tmatmul.mx` / `.acc` / `.bias`；`pto.tquant.mx` 见 [LowerCompositeOps](../passes/15-lower_composite_ops.md) |
 
 ### 仅 Tile 的 GEMV 家族（A2/A3）
 
@@ -501,12 +501,12 @@ store 会检查未更新分块，而 MAD 并未设置这些分块的 unit flag�
 区域相匹配的累加器窗口，或保持部分更新，直到整个有效区域完成最终累加。
 
 在使用 unit flag 的路径上，最后一个累加生产者必须与
-`pl.store(..., st_phase=pl.STPhase.Final)`（A5 还支持 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`）配对。final 生产者负责置位，final
+带 `st_phase=pl.STPhase.Final` 的 GM store 或整块 Acc 到 Mat 的 move（A5 还支持 `pl.tpush_to_aiv(..., split=1, dst=..., st_phase=pl.STPhase.Final)`）配对。final 生产者负责置位，final
 store 负责检查并清位；普通 store 则有意保留默认的
 `pl.STPhase.Unspecified` 行为。可在最终写回之前用对端 TMOV 只检查 flag。
 编译时验证生产与消费两端的配对：绑定 final 生产者的结果，并在同一个直线控制流区域内存储这个
 精确值。缺失或错配的配对会在代码生成前被拒绝，因为它原本会导致设备静默挂死。
-在配对 store 清除 flag 之前，final 结果可经普通 SSA 别名转发，也可被只检查 flag 的对端写回读取。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
+在配对 store 清除 flag 之前，final 结果可经普通 SSA 别名转发，也可被带 `st_phase=pl.STPhase.Partial` 的 GM、Mat 或受支持的对端写回读取。每次 Partial 写回可写入其他输出区域并保持 flag 置位。这也避免 view 或 copy 隐藏不安全的累加器复用。同一个分支或循环体内
 完整配对是受支持的；尚未排空的 final 结果跨分支、循环或 scope 边界则会被拒绝。
 [`AutoTileMatmulL0`](../passes/20-auto_tile_matmul_l0.md) 保留该契约：中间 K 分块
 使用 `Partial`，只有最后一个分块使用 `Final`。显式阶段不会删除其他自动插入的同步。
@@ -794,7 +794,7 @@ class CrossCoreExample:
 | `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 的 session，可跨 peer 和传输方向复用 |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | 本地目标张量的别名与完成事件组成的二元组 |
 | `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储 |
+| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
 | `pld.system.wait_event(event[, session])` | 发起传输的核等待完成后获得的 BOOL 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将事件登记到发起传输的 task，由该 task 负责完成的语句 |
 

@@ -27,6 +27,7 @@
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/any_cast.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
@@ -64,7 +65,9 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/type_inference.h"
 #include "src/ir/transforms/expand_mixed_kernel/group_abi.h"
+#include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
 namespace pypto {
 namespace ir {
@@ -105,9 +108,10 @@ class SplitRegionFinder : public IRVisitor {
 
 // Native Vec-to-Mat transfers run on AIV. Automatic expansion binds Mat
 // handles on AIC, loses Vec operands of insert/extract, and stages moves via a
-// generic NZ-to-NZ copy that uses incorrect FP4 byte strides. BF16 NZ inserts
+// generic NZ-to-NZ copy that uses incorrect FP4 byte strides. Native NZ inserts
 // also need both handles on AIV; classifying them from the Mat target would
-// place MTE3 work on AIC. Explicit AIV kernels retain both handles.
+// place MTE3 work on AIC. A recognized resident Mat update binds its peer
+// handle during expansion. Explicit AIV kernels already have both handles.
 class NativeVecToMatTransferValidator : public IRVisitor {
  protected:
   void VisitExpr_(const CallPtr& call) override {
@@ -116,24 +120,21 @@ class NativeVecToMatTransferValidator : public IRVisitor {
         ((IsOp(call, "tile.move") || IsOp(call, "tile.extract")) && !call->args_.empty())) {
       auto target = As<TileType>(insert ? call->args_[0]->GetType() : call->GetType());
       auto source = As<TileType>(call->args_[insert ? 1 : 0]->GetType());
-      bool bf16_insert = false;
-      if (source && insert && source->dtype_ == DataType::BF16 &&
-          PassContext::CurrentBackend()
-              ->RequireExtension<backend::AscendCrossCoreSpec>()
-              .rejects_mixed_bf16_nz_vec_to_mat_assemble) {
-        const auto view = tile_view_semantics::GetEffectiveTileView(*source);
-        bf16_insert = view.blayout == TileLayout::col_major && view.slayout == TileLayout::row_major &&
-                      view.fractal == 512 &&
-                      (view.compact == CompactMode::null || view.compact == CompactMode::row_plus_one);
+      if (source && target && source->GetMemorySpace() == MemorySpace::Vec &&
+          target->GetMemorySpace() == MemorySpace::Mat) {
+        const auto* spec = insert && backend::BackendConfig::IsConfigured()
+                               ? PassContext::CurrentBackend()->GetExtension<backend::AscendCrossCoreSpec>()
+                               : nullptr;
+        const bool nz_insert =
+            spec &&
+            spec->RequiresAIVNZMatInsert(source->dtype_, tile_view_semantics::GetEffectiveTileView(*source));
+        CHECK_SPAN(!source->dtype_.IsPackedFp4() && (!nz_insert || call->HasAttr(resident_mat::kReservation)),
+                   call->span_)
+            << (nz_insert ? "A5 " + DataTypeToString(source->dtype_) + " NZ" : "Packed FP4")
+            << " Vec-to-Mat transfer in a generic InCore function is unsupported "
+               "by mixed-core expansion; use an explicit FunctionType.AIV function to keep both tile "
+               "handles on the vector core";
       }
-      CHECK_SPAN(!target || !source || (!source->dtype_.IsPackedFp4() && !bf16_insert) ||
-                     source->GetMemorySpace() != MemorySpace::Vec ||
-                     target->GetMemorySpace() != MemorySpace::Mat,
-                 call->span_)
-          << (bf16_insert ? "A5 BF16 NZ" : "Packed FP4")
-          << " Vec-to-Mat transfer in a generic InCore function is unsupported "
-             "by mixed-core expansion; use an explicit FunctionType.AIV function to keep both tile "
-             "handles on the vector core";
     }
     IRVisitor::VisitExpr_(call);
   }
@@ -1376,8 +1377,10 @@ bool DisjointStoreRegions(const CallPtr& first, const CallPtr& second) {
   auto bounds = [](const CallPtr& store, size_t axis) -> std::optional<std::pair<int64_t, int64_t>> {
     const auto offsets = As<MakeTuple>(store->args_[1]);
     const auto tile = As<TileType>(store->args_[0]->GetType());
-    if (store->args_.size() != 3 || !offsets || offsets->elements_.size() != 2 || !tile ||
-        tile->shape_.size() != 2) {
+    // A trailing FIXPIPE control changes the stored values, not the written region.
+    const bool has_control = GetFixpipeScaleOperand(store) || GetFixpipeScalarOperand(store);
+    if (store->args_.size() != 3 + static_cast<size_t>(has_control) || !offsets ||
+        offsets->elements_.size() != 2 || !tile || tile->shape_.size() != 2) {
       return std::nullopt;
     }
     const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
@@ -3281,6 +3284,7 @@ Pass ExpandMixedKernel() {
 
       NativeVecToMatTransferValidator native_transfer_validator;
       native_transfer_validator.VisitStmt(func->body_);
+      func = resident_mat::Lower(func);
 
       SplitRegionConsumer consumer;
       SplitRegionFinder finder;

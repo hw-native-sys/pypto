@@ -42,6 +42,11 @@ print(pypto.cache_stats())
 `.program`；从缓存恢复的对象 `.program is None`，包括其他进程赢得构建竞争的情况。
 需要 `compile()` 返回 IR 时关闭持久缓存；此时单独选择兼容的私有对象。
 
+对于 L3 分布式程序，持久缓存键排除 `DistributedConfig` 中仅用于运行时的字段
+`device_ids`、`num_sub_workers` 和 `aicpu_thread_num`。恢复时绑定调用方的配置，
+省略时使用默认值。配置不同的请求在进程内缓存中保留独立的对象。磁盘缓存键仍包含
+由 `PassContext` 选择的编译期 Simpler 运行时 ABI。
+
 可写缓存中的构建跨协作进程去重。私有回退只合并同一进程内重叠请求；无效或不可写缓存、
 只读未命中不提供跨进程私有构建去重。编译错误向调用方传播，允许重试。不支持的 extern
 打包或构建期间变化的应用源码保留为私有结果。
@@ -154,7 +159,7 @@ with_ir = decode.compile(config=RunConfig(cache_config=pypto.CacheConfig(enabled
 | PyPTO | Python 包源码与打包的代码生成模板内容、实际导入扩展的完整 GNU ELF Build-ID、运行中 Python 解释器的版本及 ABI、解析后的可执行文件路径与原生 Build-ID（或内容摘要）。 |
 | Runtime | 干净的源码 checkout 版本或安装构建版本、实际原生扩展 Build-ID、Python 源码及可用的 runtime/PTO-ISA 构建元数据；源码 checkout 有未提交更改时绕过持久缓存。 |
 | PTO-ISA | runtime 的 `pto_isa.pin` 选定的版本；仅编译未命中时获取并校验 checkout。 |
-| PTOAS | 标准 wheel 启动器使用选中的 Python 解释器版本、ABI 缓存标记和原生 Build-ID（或内容摘要），以及该解释器实际选中的 PTOAS wheel 的 `METADATA`/`WHEEL`/`RECORD`、NumPy wheel 记录、原生编译器 Build-ID、启动 `.pth` 文件与探测实际观察到的非标准库启动模块；`ptoas`、`ptodsl`、`TileOps` 和 `SoftOps` 的包来源及搜索路径必须位于该 wheel 内，外部重定向会绕过持久缓存。仅支持 PTOAS→NumPy、NumPy→无依赖，其他声明的依赖会绕过持久缓存。缺少启动或 wheel 证据、不支持的启动器也会绕过持久缓存。独立 ELF 使用 Build-ID。 |
+| PTOAS | 标准 wheel 启动器使用选中的 Python 解释器版本、ABI 缓存标记和原生 Build-ID（或内容摘要），以及该解释器实际选中的 PTOAS wheel 的 `METADATA`/`WHEEL`/`RECORD`、NumPy wheel 记录、原生编译器 Build-ID、启动 `.pth` 文件与探测实际观察到的非标准库启动模块；`ptoas`、`ptodsl`、`TileOps` 和 `SoftOps` 的包来源及搜索路径必须位于该 wheel 内，外部重定向会绕过持久缓存。仅支持 PTOAS→NumPy、NumPy→无依赖，其他声明的依赖会绕过持久缓存。缺少启动或 wheel 证据仍会绕过持久缓存。非 wheel 包装启动器（如 `ptoas.sh` 或其他可执行 shell wrapper）使用启动器的调用路径、解析后路径、文件内容摘要以及经 `check_ptoas_version()` 校验的完整 `ptoas --version` 输出；不可执行、`--version` 执行失败或版本不受支持的启动器会绕过持久缓存，若原地替换底层二进制而未改变 `--version` 输出或启动器脚本，需更新 `PYPTO_CACHE_EPOCH` 或清空缓存。独立 ELF 使用 Build-ID。 |
 | 设备及编排工具链 | 选中的编译器路径/版本、调用入口及实际执行的 GCC 驱动的 Build-ID、GCC 辅助程序 Build-ID、CANN 安装构建版本及链接器 Build-ID；无法识别编译器 wrapper、实际执行的 GCC 驱动或 CCEC 编译器或设备链接器为非 ELF 启动脚本，或缺少 CANN 构建版本时绕过持久缓存。CCEC 编译器和设备链接器必须是可执行的 ELF 文件；没有 Build-ID 的 ELF 文件使用内容摘要。 |
 
 原生文件缺少可用 Build-ID 时回退到内容哈希。Build-ID 从小型 ELF note 读取，不读取

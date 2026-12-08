@@ -100,6 +100,15 @@ def test_load_rejects_removed_dist():
         call("load", [src, integer(0)], lanes=64, dist="UNPK4_B8")
 
 
+@pytest.mark.parametrize("shape", [[64], [1, 64]])
+def test_hf8_conversion_does_not_enable_hf8_load(shape):
+    source = ir.Var("src", ir.TileType(shape, DataType.HF8, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="Unsupported load/store dtype"):
+        call("load", [source, integer(0)], lanes=64)
+    converted = call("convert", [vec(dtype=DataType.HF8), mask()], dtype=DataType.FP32)
+    assert reg_type(converted).dtype == DataType.FP32
+
+
 @pytest.mark.parametrize("rows,cols", [(16, 512), (32, 128)])
 def test_row_plus_one_store_physical_bounds(rows, cols):
     view = ir.TileView(
@@ -131,7 +140,7 @@ def test_row_plus_one_store_physical_bounds(rows, cols):
 
 
 @pytest.mark.parametrize("start_offset", [None, 0])
-def test_row_plus_one_bf16_panel_geometry(start_offset):
+def test_row_plus_one_panel_geometry(start_offset):
     view = ir.TileView(
         start_offset=start_offset,
         blayout=ir.TileLayout.col_major,
@@ -139,9 +148,12 @@ def test_row_plus_one_bf16_panel_geometry(start_offset):
         fractal=512,
         compact=ir.CompactMode.row_plus_one,
     )
-    # A BF16 panel has 16 columns; an FP8 panel still has 32 columns.
+    # Each NZ panel row occupies 32 bytes.
+    assert ir.TileType([16, 8], DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec)
     assert ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
     for shape, dtype in (
+        ([16, 7], DataType.FP32),
+        ([15, 8], DataType.FP32),
         ([16, 15], DataType.BF16),
         ([15, 16], DataType.BF16),
         ([16, 16], DataType.FP8E4M3FN),
@@ -152,8 +164,23 @@ def test_row_plus_one_bf16_panel_geometry(start_offset):
         ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Mat)
 
 
+@pytest.mark.parametrize("dtype", [DataType.FP32, DataType.BF16, DataType.FP8E4M3FN])
+@pytest.mark.parametrize("stride", [[128, 1], [256, 1]])
+def test_row_plus_one_rejects_explicit_stride(dtype, stride):
+    view = ir.TileView(
+        stride=stride,
+        blayout=ir.TileLayout.col_major,
+        slayout=ir.TileLayout.row_major,
+        fractal=512,
+        compact=ir.CompactMode.row_plus_one,
+    )
+    with pytest.raises(ValueError, match="RowPlusOne.*stride"):
+        ir.TileType([16, 128], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
+
+
 @pytest.mark.parametrize("start_offset", [1, 16, -1, "dynamic"])
-def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
+@pytest.mark.parametrize("dtype", [DataType.BF16, DataType.FP32])
+def test_row_plus_one_rejects_nonzero_view_origin(start_offset, dtype):
     if start_offset == "dynamic":
         start_offset = ir.Var("origin", ir.ScalarType(DataType.INDEX), SPAN)
     view = ir.TileView(
@@ -163,10 +190,9 @@ def test_bf16_row_plus_one_rejects_nonzero_view_origin(start_offset):
         fractal=512,
         compact=ir.CompactMode.row_plus_one,
     )
-    # Register stores use physical offsets relative to the full padded tile.
-    # Nonzero origins would shift the row and potentially cross into padding.
+    # A nonzero origin would shift the logical rows relative to panel padding.
     with pytest.raises(ValueError, match="RowPlusOne.*start_offset"):
-        ir.TileType([16, 16], DataType.BF16, tile_view=view, memory_space=ir.MemorySpace.Vec)
+        ir.TileType([16, 16], dtype, tile_view=view, memory_space=ir.MemorySpace.Vec)
 
 
 def test_broadcast_one_lane_register_reduction():
@@ -349,7 +375,7 @@ def test_dtype_matrix(name, dtype):
             DataType.UINT32,
         }
         or (name == "mul" and dtype in (DataType.INT8, DataType.UINT8))
-        or (name == "div" and dtype not in (DataType.FP16, DataType.FP32))
+        or (name == "div" and dtype in (DataType.BF16, DataType.INT8, DataType.UINT8))
         or (name == "compare" and dtype not in _COMPARE_DTYPES)
     )
 
@@ -401,6 +427,30 @@ def test_mask_kind_lane_rejections(name, args):
 )
 def test_convert_whitelist(src, dst, attrs):
     assert reg_type(call("convert", [vec(dtype=src)], dtype=dst, **attrs)).dtype == dst
+
+
+@pytest.mark.parametrize(
+    "dst,rounding",
+    [(DataType.FP16, "R"), (DataType.BF16, "R"), (DataType.INT16, "Z"), (DataType.INT32, "Z")],
+)
+def test_convert_with_source_mask(dst, rounding):
+    result = call("convert", [vec(128), mask(128)], dtype=dst, rounding=rounding, saturate=True)
+    assert reg_type(result).dtype == dst
+    assert reg_type(result).lanes == 128
+
+
+@pytest.mark.parametrize(
+    "source,predicate,dst,diagnostic",
+    [
+        (vec(), vec(), DataType.INT32, "Expected MaskReg"),
+        (vec(), mask(32), DataType.INT32, "Mask lane mismatch"),
+        (vec(), mask(), DataType.UINT32, "Unsupported convert dtype pair"),
+        (vec(dtype=DataType.FP4E2M1X2), mask(32), DataType.BF16, "Mask lane mismatch"),
+    ],
+)
+def test_convert_rejects_invalid_masks(source, predicate, dst, diagnostic):
+    with pytest.raises(ValueError, match=diagnostic):
+        call("convert", [source, predicate], dtype=dst)
 
 
 @pytest.mark.parametrize(
@@ -483,6 +533,23 @@ def test_effect_snapshot_view_root_mask_and_unknown_interval():
     effect = ir.get_reg_memory_effect(call("load", [target, dynamic], lanes=64))
     assert effect["access"] == ir.ArgEffect.Read
     assert effect["begin"] is None and effect["end"] is None
+
+
+@pytest.mark.parametrize("capacity,lanes", [(119, 64), (128, 63)])
+def test_block_strided_load_requires_capacity_for_whole_blocks(capacity, lanes):
+    src = ir.Var("src", ir.TileType([capacity], DataType.FP32, memory_space=ir.MemorySpace.Vec), SPAN)
+    with pytest.raises(ValueError, match="capacity bounds|whole 32-byte blocks"):
+        call("load", [src, integer(0)], lanes=lanes, block_stride=2)
+
+
+def test_block_strided_load_checks_only_accessed_valid_shape():
+    view = ir.TileView([8, 8], [16, 1], integer(0))
+    src = ir.Var(
+        "src", ir.TileType([8, 16], DataType.FP32, tile_view=view, memory_space=ir.MemorySpace.Vec), SPAN
+    )
+    assert reg_type(call("load", [src, integer(0)], lanes=64, block_stride=2)).lanes == 64
+    with pytest.raises(ValueError, match="valid_shape"):
+        call("load", [src, integer(1)], lanes=64, block_stride=2)
 
 
 def test_schema_fixture_declares_scope_and_future_emitter():

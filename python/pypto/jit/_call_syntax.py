@@ -55,6 +55,10 @@ def dependency_call(node: ast.AST) -> ast.Call | None:
     if isinstance(node.func, ast.Name):
         return node
     target = submit_target(node)
+    # Generated-callee spelling is also accepted in JIT bodies. Resolve it
+    # through the same name binding so a live submit supplies its own metadata.
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+        target = ast.copy_location(ast.Name(id=target.attr, ctx=ast.Load()), target)
     if not isinstance(target, ast.Name):
         return None
     return ast.copy_location(

@@ -169,7 +169,7 @@ for ks in pl.parallel(SPLITS):
     ...   # each split reduces its slice of K; the partials are combined after
 ```
 
-`examples/advanced/01_split_k.py` is the worked version, and
+`examples/kernels/07_split_k.py` is the worked version, and
 [the matmul tutorial](../tutorials/02-matmul.md) covers when it pays.
 
 **Cost:** split-K accumulates in a different order, and with atomics the order is not even
@@ -226,7 +226,7 @@ on a2a3 that is the **512 B L2 cache line**:
 [perf_hint PH001] TileInnermostDimGranularity: tile.load has innermost dim = 64B
 (tile fp32[16], target_memory=Mat); moves 1024B as 16 x 64B rows; recommended >= 512B
 for backend a2a3 (L2 cache line = 512B). Consider increasing tile shape on the
-innermost axis. at examples/intermediate/05_assemble.py:70:5
+innermost axis. at examples/kernels/05_assemble.py:70:5
 ```
 
 Two things make this hint usable rather than noise:

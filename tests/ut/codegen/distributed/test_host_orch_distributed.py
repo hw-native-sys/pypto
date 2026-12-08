@@ -100,6 +100,39 @@ def _lower_host_collectives(program):
 # ---------------------------------------------------------------------------
 
 
+def test_host_orch_reads_cpu_input_metadata():
+    import torch  # noqa: PLC0415
+    from pypto.runtime.distributed_args import read_host_scalar  # noqa: PLC0415
+
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, lengths: pl.Tensor[[2, 3], pl.INT32]):
+            count = pl.read(lengths, [1, 2])
+            for token in pl.range(count):
+                _step = token + 1
+
+    code = _lower(Prog, convert_to_ssa=True)
+    assert 'read_host_scalar(tensors["lengths__ssa_v0"], 1, 2)' in code
+    compile(code, "<host_orch>", "exec")
+    assert read_host_scalar(torch.arange(6).reshape(2, 3), 1, 2) == 5
+    with pytest.raises(TypeError, match="CPU tensor"):
+        read_host_scalar(torch.empty(3, device="meta"), 0)
+
+
+def test_host_orch_rejects_scalar_read_from_writable_tensor():
+    @pl.program
+    class Prog:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, signal: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+            count = pl.read(signal, [1])
+            for token in pl.range(count):
+                _step = token + 1
+
+    with pytest.raises(ValueError, match="read-only entry tensor"):
+        _lower(Prog, convert_to_ssa=True)
+
+
 def test_host_orch_tensor_assemble_emits_tensor_dict_slice_write():
     @pl.program
     class Prog:
@@ -2601,9 +2634,10 @@ def _primitive_engine_program(
     mte_source = memory_source if same_domain else ("device" if memory_source == "host" else "host")
     async_get = async_op == "get"
     scatter_get = async_op == "scatter_get"
+    gather_put = async_op == "gather_put"
     session_only = async_op == "make_session"
-    single_rank = rank_count == 1
-    async_peer = 0 if single_rank else 1
+    use_rank_peer = local_peer and rank_count != 1
+    async_peer = 0 if rank_count == 1 else 1
     mte_get = mte_op == "get"
     mte_put = mte_op == "put"
     mte_load = mte_op == "remote_load"
@@ -2621,15 +2655,17 @@ def _primitive_engine_program(
             # single-rank peer zero must still reject mixed primitives.
             ctx = pld.get_comm_ctx(async_window)
             rank = pld.rank(ctx)
-            if single_rank:
-                peer = pl.const(0, pl.INT32)
-            elif local_peer:
+            if use_rank_peer:
                 peer = rank
             else:
-                peer = pl.const(1, pl.INT32)
+                peer = pl.const(async_peer, pl.INT32)
             if enable_engines:
                 if session_only:
                     _session = pld.system.make_session(ctx)
+                elif gather_put:
+                    session = pld.system.make_session(ctx)
+                    _, event = pld.tile.put_async(async_window, async_peer, mte_window, session)
+                    pld.system.defer_wait_event(event, session)
                 elif scatter_get:
                     session = pld.system.make_session(ctx)
                     mte_window, event = pld.tile.get_async(mte_window, async_peer, async_window, session)
@@ -2727,7 +2763,7 @@ def test_primitive_remote_engines_different_domains(mte_op, async_op):
     assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
 
 
-@pytest.mark.parametrize("async_op", ["get", "put", "scatter_get"])
+@pytest.mark.parametrize("async_op", ["get", "put", "scatter_get", "gather_put"])
 @pytest.mark.parametrize("same_domain", [False, True])
 def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
     # The async local operand is also the MTE remote operand. Only the async
@@ -2736,8 +2772,13 @@ def test_async_local_window_does_not_require_remote_urma(async_op, same_domain):
         "get", async_op, local_peer=False, same_domain=same_domain, window_local=True
     )
     code = _lower(program)
-    assert code.count("with (_domain_provider or orch.allocate_domain)(") == 2
-    assert code.count('workspace_engines=("urma",)') == 1
+    domains = re.findall(
+        r"with \(_domain_provider or orch\.allocate_domain\)\((.*?)\) as __comm_d\d+:", code, re.S
+    )
+    assert len(domains) == 2
+    (urma,) = [domain for domain in domains if 'workspace_engines=("urma",)' in domain]
+    assert 'name="async_buf__ssa_v0"' in urma
+    assert 'name="mte_buf__ssa_v0"' not in urma
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)

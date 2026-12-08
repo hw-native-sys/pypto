@@ -66,7 +66,7 @@ def test_urma_scatter_adapter_requires_urma_spec(scatter_get_program):
     backend.set_backend_type(backend.BackendType.Ascend910)
     func = scatter_get_program.get_function("kernel")
     assert func is not None
-    with pytest.raises(ValueError, match="URMA scatter adapter requires an Ascend URMA specification"):
+    with pytest.raises(ValueError, match="URMA tile transfer adapter requires an Ascend URMA specification"):
         _generate_urma_transfer_adapter(func)
 
 

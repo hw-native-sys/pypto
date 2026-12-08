@@ -109,16 +109,7 @@ namespace {
 // The effect a leaf statement has on the inserted markers.
 enum class Effect { kWrite, kWait, kNone };
 
-// The call carried by a leaf statement, if any.
-CallPtr LeafCall(const StmtPtr& stmt) {
-  ExprPtr value;
-  if (auto eval = As<EvalStmt>(stmt)) {
-    value = eval->expr_;
-  } else if (auto assign = As<AssignStmt>(stmt)) {
-    value = assign->value_;
-  }
-  return value ? As<Call>(value) : nullptr;
-}
+using transform_utils::GetCallFromStmt;
 
 // A PUT writes the peer's GM. Only GET completion can publish a new local
 // payload. Keep the acquire if the event's producer cannot be established.
@@ -137,6 +128,7 @@ class KernelCacheAccess : public IRVisitor {
   KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions)
       : program_(program), definitions_(definitions) {}
   bool may_access = false;
+  bool has_gather_put = false;
   bool has_event_acquire = false;
   bool cached_payload = false;
 
@@ -191,6 +183,7 @@ class KernelCacheAccess : public IRVisitor {
       may_access |= opaque;
       cached_payload |= opaque;
     } else {
+      has_gather_put |= IsOp(call, "pld.tile.put_async");
       has_event_acquire |= EventNeedsLocalAcquire(call, definitions_);
       const auto& category = entry->GetOpCategory();
       const bool scalar = IsOp(call, "tensor.read") || IsOp(call, "tensor.write");
@@ -279,18 +272,18 @@ VarPtr AsInvalidatableTarget(const ExprPtr& target) {
 // The invalidatable target of `stmt` if it is a publishing write, else null.
 ExprPtr WriteTargetToInvalidate(const StmtPtr& stmt) {
   if (!IsPublishingStmt(stmt)) return nullptr;
-  auto target = PublishingWriteTarget(LeafCall(stmt));
+  auto target = PublishingWriteTarget(GetCallFromStmt(stmt));
   return AsInvalidatableTarget(target) ? target : nullptr;
 }
 
 bool IsLeafOp(const StmtPtr& stmt, const char* op_name) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   return call && IsOp(call, op_name);
 }
 
 // True if `stmt` is a region `system.cacheinvalid` whose target Var is `target`.
 bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   if (!call || !IsOp(call, "system.cacheinvalid") || call->args_.empty()) return false;
   auto have = AsVarLike(call->args_[0]);
   auto want = AsVarLike(target);
@@ -299,7 +292,7 @@ bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
 
 // True if `stmt` is a whole-GM `system.cacheinvalid` (the no-argument form).
 bool IsCacheInvalidAll(const StmtPtr& stmt) {
-  auto call = LeafCall(stmt);
+  auto call = GetCallFromStmt(stmt);
   return call && IsOp(call, "system.cacheinvalid") && call->args_.empty();
 }
 
@@ -342,7 +335,7 @@ bool AppendAcquire(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& follow
                    const Span& span, bool require_invalidate) {
   const bool existing = next < following.size() && IsCacheInvalidAll(following[next]);
   const bool replace =
-      existing && require_invalidate && LeafCall(following[next])->GetKwarg<bool>("comm_acquire");
+      existing && require_invalidate && GetCallFromStmt(following[next])->GetKwarg<bool>("comm_acquire");
   if (existing && !replace) {
     out.push_back(following[next]);
   } else {
@@ -494,7 +487,7 @@ class GetPayloadAcquires : public IRMutator {
   }
 
   Flow AnalyzeImpl(const StmtPtr& stmt, bool pending, bool cached_loop_test) {
-    if (IsCacheInvalidAll(stmt) && !LeafCall(stmt)->GetKwarg<bool>("comm_acquire")) return {false};
+    if (IsCacheInvalidAll(stmt) && !GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire")) return {false};
     if (auto seq = As<SeqStmts>(stmt)) {
       Flow flow{pending};
       for (const auto& child : seq->stmts_) {
@@ -618,7 +611,7 @@ class InsertCommMarkers : public IRMutator {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
         }
-      } else if (IsRemoteWrite(LeafCall(child))) {
+      } else if (IsRemoteWrite(GetCallFromStmt(child))) {
         if (!(i + 1 < stmts.size() && IsLeafOp(stmts[i + 1], "system.fence"))) {
           out.push_back(MakeNoArgOp("system.fence", child->span_));
           changed = true;
@@ -640,7 +633,7 @@ class InsertCommMarkers : public IRMutator {
       // one after the run (no memory access between the waits in either case).
       // Keep an acquire before any GM read in the next wait's operand expressions.
       const bool next_wait = eff == Effect::kWait && i + 1 < stmts.size() &&
-                             ClassifyWaitLeaf(LeafCall(stmts[i + 1])) == WaitPurity::kPureWithAcquire;
+                             ClassifyWaitLeaf(GetCallFromStmt(stmts[i + 1])) == WaitPurity::kPureWithAcquire;
       if (!saved_pwl && (pure_wait_loop || (eff == Effect::kWait && !next_wait))) {
         size_t next = i + 1;
         changed |= AppendAcquire(out, stmts, next, child->span_, require_invalidate_);
@@ -695,7 +688,7 @@ class InsertCommMarkers : public IRMutator {
     if (auto target = WriteTargetToInvalidate(body)) {
       out.push_back(MakeCacheInvalid(target, body->span_));
       out.push_back(MakeNoArgOp("system.fence", body->span_));
-    } else if (IsRemoteWrite(LeafCall(body))) {
+    } else if (IsRemoteWrite(GetCallFromStmt(body))) {
       out.push_back(MakeNoArgOp("system.fence", body->span_));
     } else if (eff == Effect::kWrite) {
       // Opaque write (Submit / unregistered op): conservative whole-GM ci + fence.
@@ -782,7 +775,7 @@ class InsertCommMarkers : public IRMutator {
     }
     if (auto loop = As<ForStmt>(stmt)) return ClassifyWaitLoop(loop);
     if (auto loop = As<WhileStmt>(stmt)) return ClassifyWaitLoop(loop);
-    return ClassifyWaitLeaf(LeafCall(stmt));
+    return ClassifyWaitLeaf(GetCallFromStmt(stmt));
   }
 
   template <typename LoopPtr>
@@ -816,7 +809,7 @@ class InsertCommMarkers : public IRMutator {
     // VF declarations borrow local Tiles and cannot capture GM tensors. Their
     // memory effects are synchronized by the annotated Tile adapter in PTOAS,
     // so the opaque-call GM publication fallback would add a spurious fence.
-    auto call = LeafCall(stmt);
+    auto call = GetCallFromStmt(stmt);
     if (IsAcquireWait(call)) return Effect::kWait;
     if (ResolveVFCall(call, program_)) return Effect::kNone;
     return IsPublishingStmt(stmt) ? Effect::kWrite : Effect::kNone;
@@ -833,6 +826,164 @@ class InsertCommMarkers : public IRMutator {
 
   /// Purity memo keyed by original node pointer (see `ClassifyWaitPurity`).
   std::unordered_map<const Stmt*, WaitPurity> purity_cache_;
+};
+
+// Order writes to local GM before a Gather PUT reads its payload.
+//
+// A PUT needs a release for any write that may land in its source. Scoping
+// that to the source buffer alone would need the two buffers to be provably
+// disjoint, and PyPTO has no runtime `noalias` contract: two external tensor
+// parameters may name one allocation, so a write to either may be the write
+// this PUT has to publish. The pass therefore keeps one release state per
+// straight-line block rather than per buffer -- releasing only the written
+// name would leave the peer reading a stale or half-written payload.
+//
+// Reusing the release until the next write still covers what the scoped form
+// was for: a read-only source takes no release, the first PUT after a write
+// takes one, and a repeated PUT with no intervening write reuses it.
+//
+// A GM fence drains every preceding MTE3 store, so it discharges those for
+// all roots at once; opaque or Scalar writes stay pending until whole-cache
+// maintenance and a fence.
+class InsertGatherPayloadFences : public IRMutator {
+ public:
+  StmtPtr Run(const StmtPtr& body) { return RewriteBlock(body, PendingWrite::kNone); }
+
+ protected:
+  StmtPtr VisitStmt_(const SeqStmtsPtr& op) override { return RewriteBlock(op, PendingWrite::kUnknown); }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return RewriteLeaf(op); }
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return RewriteLeaf(op); }
+
+ private:
+  enum class PendingWrite { kNone, kMte3, kUnknown };
+
+  // Incoming tensors may alias even when their SSA variables or MemRefs
+  // differ: PyPTO has no runtime `noalias` contract, so two external tensor
+  // parameters may name one allocation (see
+  // docs/en/dev/passes/22-infer_tile_memory_space.md). Within a straight-line
+  // block all potentially aliasing GM stores therefore share one release
+  // state, keyed by nothing finer than "a write is pending".
+  struct ReleaseState {
+    PendingWrite pending;
+    bool previous_whole_cache_clean = false;
+  };
+
+  // Only the plain Vec-to-GM tile store follows the MTE3 path for which we
+  // can omit Scalar data-cache maintenance. Treat other writes conservatively.
+  static bool IsMte3Store(const CallPtr& call) {
+    if (!IsOp(call, "tile.store") || call->args_.empty()) return false;
+    const auto tile = As<TileType>(call->args_[0]->GetType());
+    if (!tile || tile->memory_space_ != MemorySpace::Vec) return false;
+    auto destination = op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
+    const auto* entry = LookupOpEntry(call->op_);
+    return destination && entry && entry->GetArgEffect(*destination, call->kwargs_) == ArgEffect::Write;
+  }
+
+  static bool MayWriteGm(const CallPtr& call) {
+    // tile.load has an implicit read effect. These operations do not write
+    // local user payloads; Gather writes a peer's window and descriptor scratch.
+    // An async GET lands its payload in GM through the NIC, not through the
+    // issuing core's D-cache or MTE3, and `wait_event` only observes that
+    // arrival. Neither leaves a local write that a later PUT must release
+    // before URMA reads the same buffer. Making a GET payload visible to a
+    // *cached read* is the acquire's job (GetPayloadAcquires), not this
+    // release's -- treating them as writers here inserts a spurious
+    // whole-cache invalidate that also masks that later acquire.
+    if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
+        IsOp(call, "pld.system.make_session") || IsOp(call, "pld.system.defer_wait_event") ||
+        IsOp(call, "pld.system.wait_event") || IsOp(call, "pld.tile.get_async") ||
+        IsOp(call, "pld.tensor.get_async") || IsOp(call, "system.cacheinvalid") ||
+        IsOp(call, "pld.tile.put_async") || IsOp(call, "tensor.read")) {
+      return false;
+    }
+    // `tensor.read` declares no argument effects, so the undeclared-Tensor-arg
+    // fallback below would read as a write to the tensor it loads from. A
+    // Scalar read leaves no pending write; excluding it here is narrower than
+    // declaring a Read effect on the operator, which other passes share.
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry) return true;
+    const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+    if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return false;
+    // Buffer IR uses a different effect interface. At this point a missing or
+    // incomplete functional effect must not hide a possible GM write.
+    if (evidence == ExecutionMemoryAccessEvidence::Unknown || entry->GetIRStage() != OpIRStage::Functional) {
+      return true;
+    }
+    // A functional op returning a Tensor can materialize a new GM result.
+    if (AsTensorTypeLike(call->GetType())) return true;
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      const auto& type = call->args_[i]->GetType();
+      if (const auto tile = As<TileType>(type);
+          tile && tile->memory_space_ && *tile->memory_space_ != MemorySpace::DDR) {
+        continue;
+      }
+      if ((AsTensorTypeLike(type) && !entry->HasDeclaredArgEffect(i)) ||
+          ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static void AppendLeaf(const StmtPtr& stmt, ReleaseState& state, std::vector<StmtPtr>& output) {
+    auto call = GetCallFromStmt(stmt);
+    if (call && IsOp(call, "pld.tile.put_async")) {
+      if (state.pending == PendingWrite::kUnknown && !state.previous_whole_cache_clean) {
+        output.push_back(MakeCacheInvalidAll(stmt->span_));
+      }
+      if (state.pending != PendingWrite::kNone) {
+        output.push_back(MakeNoArgOp("system.fence", stmt->span_));
+        state.pending = PendingWrite::kNone;
+      }
+    } else if (call && IsOp(call, "system.fence")) {
+      if (state.previous_whole_cache_clean || state.pending == PendingWrite::kMte3) {
+        state.pending = PendingWrite::kNone;
+      }
+    } else if (call && IsMte3Store(call)) {
+      if (state.pending == PendingWrite::kNone) state.pending = PendingWrite::kMte3;
+    } else if ((call && MayWriteGm(call)) || (!call && IsPublishingStmt(stmt))) {
+      state.pending = PendingWrite::kUnknown;
+    }
+    state.previous_whole_cache_clean =
+        IsCacheInvalidAll(stmt) && !call->GetKwarg<bool>("comm_acquire", false);
+    output.push_back(stmt);
+  }
+
+  StmtPtr RewriteLeaf(const StmtPtr& stmt, PendingWrite incoming = PendingWrite::kUnknown) {
+    ReleaseState state{incoming};
+    std::vector<StmtPtr> output;
+    AppendLeaf(stmt, state, output);
+    return output.size() == 1 ? stmt : SeqStmts::Flatten(std::move(output), stmt->span_);
+  }
+
+  StmtPtr RewriteBlock(const StmtPtr& body, PendingWrite incoming) {
+    const auto seq = As<SeqStmts>(body);
+    if (!seq) {
+      if (!As<AssignStmt>(body) && !As<EvalStmt>(body)) return VisitStmt(body);
+      return RewriteLeaf(body, incoming);
+    }
+
+    ReleaseState state{incoming};
+    std::vector<StmtPtr> output;
+    output.reserve(seq->stmts_.size());
+    bool changed = false;
+    for (const auto& stmt : seq->stmts_) {
+      if (As<AssignStmt>(stmt) || As<EvalStmt>(stmt)) {
+        const auto size = output.size();
+        AppendLeaf(stmt, state, output);
+        changed |= output.size() != size + 1;
+      } else {
+        // A structured statement may contain writes or execute zero times.
+        // Start nested blocks and the continuation conservatively instead of
+        // assuming that a release on one path dominates a different path.
+        auto rewritten = VisitStmt(stmt);
+        changed |= rewritten != stmt;
+        output.push_back(std::move(rewritten));
+        state = {PendingWrite::kUnknown};
+      }
+    }
+    return changed ? SeqStmts::Flatten(std::move(output), body->span_) : body;
+  }
 };
 
 }  // namespace
@@ -854,6 +1005,9 @@ Pass InsertCommFence() {
       const bool entry_acquire = hbg_entry && cache.may_access;
       InsertCommMarkers mutator(program, definitions, entry_acquire || cache.has_event_acquire);
       auto body = mutator.MarkTopLevel(func->body_, entry_acquire);
+      if (cache.has_gather_put) {
+        body = InsertGatherPayloadFences().Run(body);
+      }
       if (cache.has_event_acquire) {
         body = GetPayloadAcquires(program, definitions).Run(body);
       }

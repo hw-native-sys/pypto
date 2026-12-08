@@ -9,6 +9,7 @@
 
 """Focused codegen tests for manual_scope phase-fence dependency compression."""
 
+import importlib
 import re
 import sys
 from pathlib import Path
@@ -28,7 +29,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from examples.utils.phase_fence_dep_compression import build_chained_snapshot_phase_fence  # noqa: E402
+_example = importlib.import_module("examples.orchestration.04_phase_fence_dep_compression")
+build_chained_snapshot_phase_fence = _example.build_chained_snapshot_phase_fence
 
 
 def _generate_orch_code(program) -> str:
