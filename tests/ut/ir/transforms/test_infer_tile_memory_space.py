@@ -55,7 +55,7 @@ class Program:
     def kernel(self, a: pl.Tensor[[32, 32], pl.FP16], flag: pl.Scalar[pl.INT64],
                out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]) -> pl.Tensor[[32, 32], pl.FP32]:
         mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
-        if flag == 0:
+        if flag < 2:
             if flag == 1:
                 vec = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
                 padded = pl.tile.fillpad_expand(vec, [32, 32])
@@ -76,9 +76,12 @@ class Program:
         return
     inferred = passes.infer_tile_memory_space()(program)
     kernel = next(iter(inferred.functions.values()))
+    assert isinstance(kernel.body, ir.SeqStmts)
     outer = next(stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.IfStmt))
+    assert isinstance(outer.then_body.stmts, ir.SeqStmts)
     inner = next(stmt for stmt in outer.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
     for branch in (inner, outer):
+        assert branch.else_body is not None
         for value in (
             branch.return_vars[0],
             branch.then_body.yield_values[0],

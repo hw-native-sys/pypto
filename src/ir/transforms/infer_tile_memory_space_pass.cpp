@@ -524,7 +524,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     return ControlFlowSpace(AsVarLike(yield->yield_values_[i]));
   }
 
-  std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
+  [[nodiscard]] std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
     if (!var) return std::nullopt;
     CHECK_SPAN(!divergent_results_.count(var), var->span_)
         << "Control-flow tile " << var->name_hint_ << " has unresolved branch memory spaces";
