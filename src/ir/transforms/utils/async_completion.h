@@ -14,6 +14,7 @@
 
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "pypto/ir/expr.h"
@@ -64,6 +65,8 @@ class AsyncHandleDefinitions {
   std::unordered_map<const Var*, Definition> definitions_;
 };
 
+// Use the verifier's SSA provenance walk so aliases and nested regions select the same producer in lowering.
+std::unordered_set<const Var*> CollectDeferredTileTransfers(const StmtPtr& body);
 }  // namespace pypto::ir
 
 #endif  // SRC_IR_TRANSFORMS_UTILS_ASYNC_COMPLETION_H_

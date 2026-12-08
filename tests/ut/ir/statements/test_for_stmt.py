@@ -49,10 +49,10 @@ class TestForStmt:
         assign1 = ir.AssignStmt(loop_var, start, span)
         assign2 = ir.AssignStmt(loop_var, stop, span)
         body_seq = ir.SeqStmts([assign1, assign2], span)
-        for_stmt = ir.ForStmt(
-            loop_var, start, stop, step, [], ir.ControlFlowBody(body_seq, [], span), [], span
-        )
+        body = ir.ControlFlowBody(body_seq, [], span)
+        for_stmt = ir.ForStmt(loop_var, start, stop, step, [], body, [], span, attrs={"batch_size": 8})
 
+        assert for_stmt.attrs == {"batch_size": 8}
         assert for_stmt.loop_var is not None
         assert for_stmt.start is not None
         assert for_stmt.stop is not None

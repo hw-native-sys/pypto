@@ -394,6 +394,7 @@ MIGRATION_FAMILIES = (
             "pld.tile.get_async",
             "pld.tile.put_async",
             "pld.system.defer_wait_event",
+            "pld.system.wait_event",
             "pld.tensor.get_async",
             "pld.tensor.put_async",
             "pld.tile.remote_load",

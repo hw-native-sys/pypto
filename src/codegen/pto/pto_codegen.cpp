@@ -70,6 +70,7 @@
 #include "pypto/ir/transforms/utils/lifetime_analysis.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
@@ -1045,7 +1046,6 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   if (!scalar_offset_program_) scalar_offset_facts_.reset();
   bound_vf_regions_.clear();
-  vf_return_aliases_.clear();
   entry_helpers_.clear();
   entry_helper_uses_.clear();
   simt_functions_.clear();
@@ -1299,9 +1299,13 @@ std::string PTOCodegen::RegisterUrmaTransferAdapter(bool is_put, DataType dtype)
       << "URMA async transfer does not support element type '" << element << "'";
   const std::string symbol = std::string("pypto_urma_") + (is_put ? "put" : "get") + "_async_" + element;
   const std::string ptr = "!pto.ptr<" + element + ">";
-  urma_adapter_signatures_[symbol] =
-      "(!pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64, i64, i64, i64, i64)";
+  RegisterUrmaAdapter(
+      symbol, "(!pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64, i64, i64, i64, i64)");
   return symbol;
+}
+
+void PTOCodegen::RegisterUrmaAdapter(const std::string& symbol, const std::string& signature) {
+  urma_adapter_signatures_[symbol] = signature;
 }
 
 void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
@@ -3412,24 +3416,31 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     return;
   }
   if (TryEmitVFCall(call, op->var_)) return;
-  if (auto rhs = AsVarLike(op->value_); rhs && As<ir::TupleType>(op->var_->GetType())) {
-    if (auto it = fs_.urma_transfer_destinations.find(rhs.get());
-        it != fs_.urma_transfer_destinations.end()) {
-      fs_.urma_transfer_destinations[op->var_.get()] = it->second;
-      return;
-    }
-    if (auto it = vf_return_aliases_.find(rhs.get()); it != vf_return_aliases_.end()) {
-      vf_return_aliases_[op->var_.get()] = it->second;
+  auto rhs_var = AsVarLike(op->value_);
+  if (rhs_var && As<ir::TupleType>(op->var_->GetType())) {
+    auto it = fs_.tuple_result_aliases.find(rhs_var.get());
+    if (it != fs_.tuple_result_aliases.end()) {
+      fs_.tuple_result_aliases[op->var_.get()] = it->second;
+      // A tuple can also carry a native SSA result alongside its borrowed fields.
+      auto ssa = fs_.var_to_mlir.find(rhs_var.get());
+      if (ssa != fs_.var_to_mlir.end()) BindVarToMlir(op->var_, ssa->second);
       return;
     }
   }
   if (auto item = ir::As<ir::TupleGetItemExpr>(op->value_)) {
-    if (auto tuple = ir::AsVarLike(item->tuple_); tuple && vf_return_aliases_.count(tuple.get())) {
-      const auto& values = vf_return_aliases_.at(tuple.get());
-      INTERNAL_CHECK_SPAN(item->index_ >= 0 && static_cast<size_t>(item->index_) < values.size(), op->span_)
-          << "Internal error: VF return projection out of bounds";
-      BindVarToMlir(op->var_, GetExprAsCode(values[item->index_]));
-      return;
+    auto it = fs_.tuple_result_aliases.find(AsVarLike(item->tuple_).get());
+    if (it != fs_.tuple_result_aliases.end()) {
+      const auto& fields = it->second;
+      INTERNAL_CHECK_SPAN(item->index_ >= 0 && static_cast<size_t>(item->index_) < fields.size(), op->span_)
+          << "Internal error: tuple result projection out of bounds";
+      if (const auto& operand = fields[item->index_]) {
+        if (!ir::AsTensorTypeLike(op->var_->GetType())) {
+          BindVarToMlir(op->var_, GetExprAsCode(operand));
+          return;
+        }
+        // Reuse the tensor alias path below for the view, GM pointer and communication context.
+        rhs_var = AsVarLike(operand);
+      }
     }
   }
   if (TryEmitRegCall(call, op->var_)) return;
@@ -3471,6 +3482,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
 
   if (call) {
     if (backend_ != nullptr && backend_->GetOpInfo(call->op_->name_) != nullptr) {
+      auto aliases = ir::TupleResultAliasOperands(call);
+      if (!aliases.empty()) fs_.tuple_result_aliases[op->var_.get()] = std::move(aliases);
       std::string result_buf =
           op->var_->name_hint_;  // Seed for readable MLIR names when no tile buffer exists.
       std::shared_ptr<const TileType> result_tile_type;
@@ -3593,12 +3606,6 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   // (VisitStmt_(IfStmtPtr)) does for merged tensors.
   // Non-fatal: if the RHS has no registered view, fall through to the generic
   // handling rather than throwing eagerly on a view that may never be consumed.
-  auto rhs_var = AsVarLike(op->value_);
-  if (auto item = As<ir::TupleGetItemExpr>(op->value_); item && item->index_ == 0) {
-    auto tuple = AsVarLike(item->tuple_);
-    auto it = fs_.urma_transfer_destinations.find(tuple.get());
-    if (it != fs_.urma_transfer_destinations.end()) rhs_var = it->second;
-  }
   if (rhs_var) {
     if (As<TileType>(op->var_->GetType()) && As<TileType>(rhs_var->GetType())) {
       // Keep this provenance even for emit_tile_addr_ codegen. RegScope may
@@ -3656,7 +3663,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   // resolve ``ctx`` via the standard ``GetExprAsCode(call->args_[0])`` path.
   const auto& var_type = op->var_->GetType();
   if ((As<ScalarType>(var_type) || As<ir::RegType>(var_type) || As<CommCtxType>(var_type) ||
-       As<ir::AsyncSessionType>(var_type)) &&
+       As<ir::AsyncSessionType>(var_type) || As<ir::AsyncEventType>(var_type)) &&
       !fs_.current_expr_value.empty()) {
     BindVarToMlir(op->var_, fs_.current_expr_value);
   }
@@ -3697,6 +3704,14 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
 // ========================================================================
 
 std::string PTOCodegen::GetCurrentResultTarget() const { return fs_.current_result_buf; }
+
+ir::VarPtr PTOCodegen::FindFunctionParam(const std::string& name) const {
+  if (!fs_.current_function) return nullptr;
+  for (const auto& param : fs_.current_function->params_) {
+    if (param->name_hint_ == name) return param;
+  }
+  return nullptr;
+}
 
 ir::VarPtr PTOCodegen::GetCurrentResultVar() const { return fs_.current_result_var; }
 

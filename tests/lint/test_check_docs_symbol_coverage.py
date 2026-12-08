@@ -140,7 +140,7 @@ def test_deferred_symbols_are_namespace_qualified() -> None:
     sit ready to suppress a real gap if the alias were added later.
     """
     assert coverage.is_deferred("pld.tensor.put_async")
-    assert coverage.is_deferred("pld.tile.get_async")
+    assert not coverage.is_deferred("pld.tile.get_async")
     assert not coverage.is_deferred("pld.put_async")
     assert not coverage.is_deferred("pl.put_async")
     assert not coverage.is_deferred("pld.tensor.put")

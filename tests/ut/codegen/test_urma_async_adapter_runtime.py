@@ -115,11 +115,15 @@ namespace pto2::urma_backend {
 template <typename T> T* peer_mr_ptr(uint8_t*, uint32_t, uint64_t);
 }
 namespace pto::comm {
+enum class AsyncSubmitMode : uint8_t { IMMEDIATE };
+namespace urma { enum class UrmaCqePolicy : uint8_t { OneCqe }; }
 struct ScatterSegment { uint8_t* addr; uint32_t length; };
 struct ScatterSource { uint8_t* addr; uint32_t segCount, peer; };
 struct AsyncSession {
   bool valid;
-  struct { struct { uint32_t qpCount; } urma; } cfg;
+  struct { struct { uint32_t qpCount; urma::UrmaCqePolicy cqePolicy; } urma; } cfg;
+  AsyncSubmitMode submitMode;
+  uint32_t batchSize;
   uint32_t qpIdxBase;
   uint8_t* contextGm;
 };

@@ -305,6 +305,37 @@ def test_verifier_pairs_tile_transfer_in_its_branch_and_iteration(
             _verify_async_handles(program)
 
 
+@pytest.mark.parametrize(
+    "policy,completion,error",
+    [
+        ("NoCqe", None, None),  # Final and its wait are the caller's responsibility.
+        ("NoCqe", "wait_event", "NoCqe"),
+        ("NoCqe", "defer_wait_event", "NoCqe"),
+        ("OneCqe", "defer_wait_event", "requires wait_event"),
+        ("Final", None, "exactly one"),
+        ("Final", "wait_event", None),
+    ],
+)
+def test_controlled_tile_get_completion(ascend_backend, policy, completion, error):
+    done = f"pld.system.{completion}(event)" if completion else ""
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
+        session = pld.system.make_session(pld.system.get_comm_ctx(src))
+        _, event = pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.{policy},
+                                      submit_mode=pld.AsyncSubmitMode.DeferAndSubmit, batch_size=2147483647)
+        {done}
+""")
+    ir.assert_structural_equal(program, pl.parse_program(str(program)))
+    if error:
+        with pytest.raises(Error, match=error):
+            _verify_async_handles(program)
+    else:
+        _verify_async_handles(program)
+
+
 @pytest.mark.parametrize("direction", ["get", "put"])
 def test_verifier_rejects_completion_on_a_different_session(ascend_backend, direction):
     """RFC #3304's fourth V2 acceptance case, for the one combination the suite misses.

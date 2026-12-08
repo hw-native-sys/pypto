@@ -38,7 +38,15 @@ plus 2-segment unified-dispatch short form, just like ``pl``):
   ``pld.CommEngine.URMA`` / ``pld.CommEngine.CCU`` without reaching into ``pypto.pypto_core.ir``.
 """
 
-from pypto.pypto_core.ir import AtomicType, CommEngine, NotifyOp, ReduceOp, WaitCmp
+from pypto.pypto_core.ir import (
+    AsyncSubmitMode,
+    AtomicType,
+    CommEngine,
+    NotifyOp,
+    ReduceOp,
+    UrmaCqePolicy,
+    WaitCmp,
+)
 
 from .op import (
     alloc_window_buffer,
@@ -57,7 +65,9 @@ from .op import (
 from .typing import CommCtx, DistributedTensor
 
 __all__ = [
+    "AsyncSubmitMode",
     "AtomicType",
+    "UrmaCqePolicy",
     "CommCtx",
     "CommEngine",
     "DistributedTensor",
