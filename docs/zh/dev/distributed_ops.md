@@ -670,7 +670,7 @@ target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngi
 每个 rank 提供一行 `[1, SIZE]`。调用返回绑定到窗口的 `DistributedTensor` 目标张量，其中按 rank 顺序存放全部 `NR` 行。输入和目标使用独立缓冲区可避免跨 rank 数据竞争。
 
 | 引擎与执行层级 | 输入 | 必传 INT32 信号窗口 | 搬运方式 |
-| ---- | ---- | ---- | ---- |
+| -------------- | ---- | ------------------- | -------- |
 | `Default`，HOST | DistributedTensor 暂存窗口 | `[NR]` 或 `[NR, 1]` | 内建算子将本地行推送到各对端 |
 | `Default`，InCore | 本地 Tensor | `[NR, 1]` | `pld.tile.put` 写入各对端的第 `my_rank` 行，随后执行屏障并清理信号 |
 | `CCU_SCHED`，CHIP | BF16 DistributedTensor 窗口 | `[NR, 1]` | CCU 直接写入对端 HBM |

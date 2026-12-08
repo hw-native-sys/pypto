@@ -129,7 +129,7 @@ def test_mixed_ccu_modes_split_domains_with_the_same_workers(tmp_path):
     assert sorted(modes.values()) == ["ms", "sched"]
 
     registers = {
-        (node.func.value.id, tuple(kw.value.value for kw in node.keywords))
+        (node.func.value.id, tuple(ast.literal_eval(kw.value) for kw in node.keywords))
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)

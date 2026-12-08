@@ -2510,7 +2510,7 @@ class DistributedWorker(Worker):
             (buffer.name, buffer.dtype, int(buffer.count), int(buffer.nbytes))
             for buffer in kwargs.get("buffers", ())
         )
-        engines = kwargs.get("workspace_engines", ())
+        engines = cast("Mapping[str, object] | Sequence[str]", kwargs.get("workspace_engines", ()))
         engine_spec = (
             tuple(sorted(engines.items())) if isinstance(engines, Mapping) else tuple(sorted(engines))
         )

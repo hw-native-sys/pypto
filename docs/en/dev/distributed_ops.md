@@ -788,7 +788,7 @@ target_ms = pld.tensor.allgather(x_ms, target_ms, signal_ms, engine=pld.CommEngi
 Each rank contributes one row `[1, SIZE]`. The call returns the window-bound `DistributedTensor` target containing all `NR` rows in rank order. Use distinct input and target buffers to avoid a cross-rank data race.
 
 | Engine and execution scope | Input | Required INT32 signal | Transfer |
-| ---- | ---- | ---- | ---- |
+| -------------------------- | ----- | --------------------- | -------- |
 | `Default`, HOST | DistributedTensor staging window | `[NR]` or `[NR, 1]` | Builtin pushes the local row to each peer |
 | `Default`, InCore | Local Tensor | `[NR, 1]` | `pld.tile.put` writes row `my_rank` on each peer, followed by a barrier and self-clearing epilogue |
 | `CCU_SCHED`, CHIP | BF16 DistributedTensor window | `[NR, 1]` | CCU writes directly to peer HBM |
