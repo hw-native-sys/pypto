@@ -2796,7 +2796,7 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
         "send_request_entry(async, UrmaTput("
     )
     assert "PyptoGatherDescriptors" in adapter
-    assert "UrmaTput(&desc.destination, 1, &desc.source, 1)" in adapter
+    assert "UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer))" in adapter
     assert "comm->winSize" not in adapter
     assert "nbytes <= 0" not in adapter
     assert "static_cast<uint64_t>(peer) >= comm->rankNum" in adapter

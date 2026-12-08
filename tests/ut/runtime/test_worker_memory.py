@@ -62,6 +62,7 @@ def fake_simpler_worker():
         patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
     ):
         instance = MagicMock()
+        instance.device_memory.return_value = instance
         cls.return_value = instance
         yield instance
 
@@ -271,6 +272,7 @@ class TestAllocTensor:
 
     def test_close_reinit_rejects_old_raw_backend(self):
         old_impl = MagicMock(name="old_impl")
+        old_impl.device_memory.return_value = old_impl
         new_impl = MagicMock(name="new_impl")
         old_impl.malloc.return_value = FakeBuffer(0x9500)
         with (
