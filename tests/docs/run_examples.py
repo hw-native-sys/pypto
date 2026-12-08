@@ -62,6 +62,7 @@ _A5_COMPILE_ONLY_SCRIPTS = (
     "04_simt_strided_copy.py",
     "05_simt_atomic_histogram.py",
     "06_simt_scalar_conversion.py",
+    "10_register_softmax.py",
 )
 
 #: Distributed invocations beyond the default-mode P=2 pass above. Every mode
