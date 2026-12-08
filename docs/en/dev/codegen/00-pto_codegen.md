@@ -374,16 +374,6 @@ PTOAS supports locally allocated, TPOP-derived, and contiguous subview-derived d
 
 ### Cross-Core Operations → PTO Instructions
 
-On A2/A3, returning FIFO credit with `TFREE` can precede completion of a
-vector read. For cube-to-vector receives, codegen uses the local slot depth
-and declared reserve to identify distinct pop sites that can overwrite the
-same slot. It emits a `PIPE_ALL` barrier before such an overwrite when PTOAS
-cannot see the dependency through a single recurring pop site. A single
-auto-placed reserve retains its known depth. Within a straight-line sequence,
-a drain after a slot's release completes its prior reads. Static event flags
-transfer scheduling to the author. Dynamic-only flags keep FIFO protection
-enabled. A no-split zero-row receive advances the ring without writing a payload.
-
 | PyPTO Operation | Generated PTO-ISA | Description |
 | --------------- | ----------------- | ----------- |
 | `tile.tpush_to_aiv(tile, split=N[, id=I])` | `pto.tpush_to_aiv ins(%tile : type) {[id = I, ]split = N}` | Cube → Vector push |

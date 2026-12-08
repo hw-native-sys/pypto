@@ -1327,11 +1327,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
-  const auto* cross_core = backend_->GetExtension<backend::AscendCrossCoreSpec>();
-  if (IsAIVFunction() && cross_core && cross_core->supports_local_pipe_depth) {
-    fs_.c2v_slot_reuse_fences = ir::cross_core_pipe::FindC2VSlotReuseFences(func->body_, emit_tile_addr_);
-  }
-
   // Resolve MX consumer pairs before emitting the scale writes.
   {
     class MxScaleBindingCollector : public ir::IRVisitor {
@@ -3371,10 +3366,6 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // VisitExpr_(CallPtr)). The statement span is what passes reliably preserve —
   // they frequently rebuild the Call underneath it with a coarser span.
   SpanScope stmt_loc(this, &stmt->span_);
-  if (fs_.c2v_slot_reuse_fences.count(stmt.get())) {
-    // TFREE returns FIFO credit while the vector pipe can still read the old payload.
-    Emit("pto.barrier <PIPE_ALL>");
-  }
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
     const size_t entry = fs_.shape_position;

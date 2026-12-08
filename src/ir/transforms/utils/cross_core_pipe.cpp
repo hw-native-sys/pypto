@@ -15,14 +15,10 @@
 #include <any>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
-#include <map>
 #include <memory>
 #include <optional>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,7 +38,6 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/core_side_ops.h"
-#include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -55,222 +50,6 @@ namespace cross_core_pipe {
 namespace {
 
 const auto& FlattenBody = transform_utils::FlattenToStmts;
-
-struct C2VReceiveSite {
-  const Stmt* stmt;
-  int pipe_id;
-  const Stmt* loop;
-  bool unconditional;
-  bool may_write;
-  std::optional<uint64_t> tile_bytes;
-  size_t position;
-  size_t region_start;
-  size_t release = 0;
-};
-
-class C2VReceiveSites : public IRVisitor {
- public:
-  void VisitStmt(const StmtPtr& stmt) override {
-    ++position_;
-    // A proof about a completed reader cannot cross a branch or a loop edge.
-    const bool boundary = !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<SeqStmts>(stmt);
-    if (boundary) region_start_ = position_;
-    const auto call = transform_utils::GetCallFromStmt(stmt);
-    if (IsOp(call, "system.aiv_initialize_pipe")) {
-      if (const auto ring = GetReceiveRing(call)) {
-        auto [entry, unique] = rings.emplace(ring->pipe_id, *ring);
-        if (!unique) entry->second = {};
-      }
-    } else if (IsOp(call, "tile.tpop_from_aic")) {
-      RecordPop(stmt, call);
-    } else if (IsOp(call, "system.reserve_buffer")) {
-      if (const auto assign = As<AssignStmt>(stmt)) {
-        reserve_declarations.emplace(assign->var_.get(), call);
-      }
-    } else if (IsOp(call, "system.tfree_to_aic") && !call->args_.empty()) {
-      auto it = pop_sites_.find(AsVarLike(call->args_[0]).get());
-      if (it != pop_sites_.end()) sites[it->second].release = position_;
-    } else if ((IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) && call->args_.empty()) {
-      has_static_flags = true;
-    } else if (loop_ && (As<BreakStmt>(stmt) || As<ContinueStmt>(stmt) || As<ReturnStmt>(stmt))) {
-      early_exit_loops.insert(loop_);
-    }
-    IRVisitor::VisitStmt(stmt);
-    if (boundary) region_start_ = ++position_;
-  }
-
-  // Only statement cuts affect transport. Skip the scalar expression DAG.
-  void VisitExpr(const ExprPtr&) override {}
-
-  std::vector<C2VReceiveSite> sites;
-  std::map<int, ReceiveRing> rings;
-  // A native initializer can also take a raw scalar address. Only direct
-  // reserve_buffer results carry a trusted allocation identity and extent.
-  std::map<const Var*, CallPtr> reserve_declarations;
-  std::unordered_set<const Stmt*> early_exit_loops;
-  bool has_static_flags = false;
-
- protected:
-  void VisitStmt_(const ForStmtPtr& loop) override { VisitLoop(loop, loop->body_); }
-  void VisitStmt_(const WhileStmtPtr& loop) override { VisitLoop(loop, loop->body_); }
-  void VisitStmt_(const IfStmtPtr& branch) override {
-    const bool unconditional = unconditional_;
-    unconditional_ = false;
-    VisitControlFlowBody(branch->then_body_);
-    region_start_ = ++position_;
-    VisitControlFlowBody(branch->else_body_);
-    unconditional_ = unconditional;
-  }
-
- private:
-  void VisitLoop(const StmtPtr& loop, const ControlFlowBodyPtr& body) {
-    const auto enclosing = loop_;
-    const bool unconditional = unconditional_;
-    if (!enclosing) {
-      loop_ = loop.get();
-    }
-    unconditional_ = !enclosing;
-    VisitControlFlowBody(body);
-    loop_ = enclosing;
-    unconditional_ = unconditional;
-  }
-
-  void RecordPop(const StmtPtr& stmt, const CallPtr& call) {
-    const auto assign = As<AssignStmt>(stmt);
-    const auto tile = assign ? As<TileType>(assign->var_->GetType()) : nullptr;
-    if (!tile || tile->memory_space_ != MemorySpace::Vec) {
-      return;
-    }
-    const auto view = tile_view_semantics::GetEffectiveTileView(*tile);
-    const bool empty = call->GetKwarg<int>("split", kSplitNone) == kSplitNone && !view.valid_shape.empty() &&
-                       TryGetNonNegativeConstInt(view.valid_shape.front()) == 0;
-    pop_sites_[assign->var_.get()] = sites.size();
-    sites.push_back({stmt.get(), call->GetKwarg<int>("id", 0), loop_, unconditional_, !empty,
-                     utils::StaticPhysicalAllocationBytes(tile, MemorySpace::Vec, nullptr), position_,
-                     region_start_});
-  }
-
-  std::unordered_map<const Var*, size_t> pop_sites_;
-  size_t position_ = 0;
-  size_t region_start_ = 0;
-  const Stmt* loop_ = nullptr;
-  bool unconditional_ = false;
-};
-
-bool MayAliasOtherRings(const C2VReceiveSites& receives, bool emit_tile_addr) {
-  std::map<int64_t, int64_t> address_ranges;
-  std::unordered_set<const Var*> seen_reserves;
-  bool has_unplaced = false;
-  for (const auto& site : receives.sites) {
-    const auto entry = receives.rings.find(site.pipe_id);
-    if (entry == receives.rings.end()) {
-      return true;
-    }
-    const auto& ring = entry->second;
-    const auto reserve = receives.reserve_declarations.find(ring.address);
-    if (reserve == receives.reserve_declarations.end()) {
-      return true;
-    }
-    const auto size = static_cast<int64_t>(reserve->second->GetKwarg<int>("size", 0));
-    const auto base = static_cast<int64_t>(reserve->second->GetKwarg<int>("base", kAutoBufferBase));
-    if (ring.slot_bytes <= 0 || size < ring.StorageBytes()) {
-      return true;
-    }
-    if (site.may_write && (!site.tile_bytes || *site.tile_bytes > static_cast<uint64_t>(ring.slot_bytes))) {
-      return true;
-    }
-    if (!seen_reserves.insert(ring.address).second) continue;
-    if (!emit_tile_addr || base < 0) {
-      has_unplaced = true;
-    } else if (!address_ranges.emplace(base, base + size).second) {
-      return true;
-    }
-  }
-  // An unplaced reserve still has its declared depth. Its base matters only
-  // when proving that multiple independently declared reserves are disjoint.
-  if (seen_reserves.size() > 1 && has_unplaced) return true;
-  int64_t end = 0;
-  for (const auto& [base, next_end] : address_ranges) {
-    if (base < end) {
-      return true;
-    }
-    end = next_end;
-  }
-  return false;
-}
-
-struct LocalSlotHistory {
-  int distinct_sites = 0;
-  std::optional<int> first_pipe;
-  bool shared_counters = false;
-  int safe_depth = 1;
-  int preceding = 0;
-  const Stmt* uniform_loop = nullptr;
-  size_t period = 0;
-  std::deque<const C2VReceiveSite*> recent_pops;
-
-  void Include(const C2VReceiveSite& site, const ReceiveRing& ring) {
-    if (!first_pipe) first_pipe = site.pipe_id;
-    shared_counters |= *first_pipe != site.pipe_id;
-    if (!site.may_write) {
-      return;
-    }
-    if (distinct_sites == 0) {
-      safe_depth = ring.local_slots;
-      uniform_loop = site.loop;
-    }
-    if (!site.unconditional || site.loop != uniform_loop) {
-      uniform_loop = nullptr;
-    }
-    // Different pipe counters sharing a reserve can start at the same byte.
-    if (shared_counters) {
-      safe_depth = 1;
-    }
-    distinct_sites = std::min(2, distinct_sites + 1);
-  }
-
-  void ObservePeriod(const C2VReceiveSite& site) {
-    if (uniform_loop && site.loop == uniform_loop) {
-      if (site.unconditional) {
-        ++period;
-      } else {
-        uniform_loop = nullptr;
-      }
-    }
-  }
-
-  [[nodiscard]] bool NeedsFence(const C2VReceiveSite& site,
-                                const std::unordered_set<const Stmt*>& early_exits) const {
-    // In an exact repeated sequence, a slot revisited after local_slots
-    // receives belongs to the original static site iff that distance is an
-    // integer multiple of the sequence's period.
-    const bool stock_covers_period = !shared_counters && uniform_loop && period != 0 &&
-                                     !early_exits.count(uniform_loop) &&
-                                     static_cast<size_t>(safe_depth) % period == 0;
-    return site.may_write && distinct_sites > 1 && !stock_covers_period &&
-           (site.loop || preceding >= safe_depth);
-  }
-
-  // Within one straight-line region, the occupant is the pop exactly one
-  // local depth back. Its last reader is retired if its release preceded
-  // a full drain. A still-live borrow may acquire another reader after it.
-  [[nodiscard]] bool PreviousReaderDrained(const C2VReceiveSite& site, size_t last_drain) const {
-    if (recent_pops.size() < static_cast<size_t>(safe_depth)) return false;
-    const auto& occupant = *recent_pops.front();
-    return occupant.position >= site.region_start && occupant.release > occupant.position &&
-           occupant.release < last_drain;
-  }
-
-  void Advance(const C2VReceiveSite& site) {
-    if (recent_pops.size() == static_cast<size_t>(safe_depth)) recent_pops.pop_front();
-    recent_pops.push_back(&site);
-    if (site.loop) {
-      preceding = safe_depth;
-    } else if (preceding < safe_depth) {
-      ++preceding;
-    }
-  }
-};
 
 class PipeInitializerCollector : public IRVisitor {
  public:
@@ -660,50 +439,6 @@ std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
   const int id = initializer->GetKwarg<int>("id", 0);
   if (id < 0 || depth <= 0 || depth > slots || bytes <= 0) return std::nullopt;
   return ReceiveRing{AsVarLike(initializer->args_[vector ? 0 : 1]).get(), id, depth, bytes};
-}
-
-std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const StmtPtr& body, bool emit_tile_addr) {
-  C2VReceiveSites ir;
-  ir.VisitStmt(body);
-  // Static flags take over scheduling for the entire function in PTOAS.
-  // Dynamic event operands leave automatic scheduling enabled.
-  if (ir.has_static_flags) {
-    return {};
-  }
-  const ReceiveRing unknown;
-  const auto ring_for = [&](int id) -> const ReceiveRing& {
-    const auto it = ir.rings.find(id);
-    return it == ir.rings.end() ? unknown : it->second;
-  };
-  const bool may_alias_all = MayAliasOtherRings(ir, emit_tile_addr);
-  const auto reserve_for = [&](const C2VReceiveSite& site) {
-    return may_alias_all ? nullptr : ring_for(site.pipe_id).address;
-  };
-  std::map<const Var*, LocalSlotHistory> histories;
-  for (const auto& site : ir.sites) {
-    histories[reserve_for(site)].Include(site, may_alias_all ? unknown : ring_for(site.pipe_id));
-  }
-  for (const auto& site : ir.sites) {
-    histories.at(reserve_for(site)).ObservePeriod(site);
-  }
-
-  // TFREE does not complete a tile read on A2/A3. The local index is the
-  // number of pops modulo depth regardless of the number of outstanding
-  // borrow markers. Count all branches as a conservative upper bound, and
-  // assume a loop can wrap. Stock PTOAS sees the dependence at a recurrent
-  // single static site because its tile descriptor is the same every time.
-  std::unordered_set<const Stmt*> fences;
-  size_t last_drain = 0;
-  for (const auto& site : ir.sites) {
-    auto& history = histories.at(reserve_for(site));
-    if (history.NeedsFence(site, ir.early_exit_loops) &&
-        (may_alias_all || history.shared_counters || !history.PreviousReaderDrained(site, last_drain))) {
-      fences.insert(site.stmt);
-      last_drain = site.position;
-    }
-    history.Advance(site);
-  }
-  return fences;
 }
 
 AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const std::string& aic_name,

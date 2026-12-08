@@ -17,7 +17,6 @@
 #include <optional>
 #include <set>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -45,9 +44,6 @@ struct ReceiveRing {
 };
 
 std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer);
-
-/// A2/A3 local FIFO overwrites whose prior readers require a native drain.
-std::unordered_set<const Stmt*> FindC2VSlotReuseFences(const StmtPtr& body, bool emit_tile_addr);
 
 struct PipeDirectionMetadata {
   bool has_ops = false;

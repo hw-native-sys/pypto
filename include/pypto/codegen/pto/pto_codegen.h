@@ -1335,7 +1335,6 @@ class PTOCodegen : public CodegenBase {
     std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
     std::set<std::string> tpop_tile_names;
-    std::unordered_set<const ir::Stmt*> c2v_slot_reuse_fences;
     struct C2VView {
       std::string received;
       int pipe;
@@ -1497,7 +1496,6 @@ class PTOCodegen : public CodegenBase {
       writeback_shapes.clear();
       scaled_insert_shapes.clear();
       tpop_tile_names.clear();
-      c2v_slot_reuse_fences.clear();
       c2v_views.clear();
       vec_reservations.clear();
       c2v_buffers.clear();
