@@ -62,22 +62,66 @@ bool CanPreserveScalarFacts(const ExprPtr& source, DataType target_dtype) {
 class ScalarOffsetFactStore::Collector : public IRVisitor {
  public:
   Collector(ScalarOffsetFactStore& store, const ProgramPtr& program) : store_(store), program_(program) {
-    // A mixed kernel's component functions share the dispatch's block index.
-    // Cache callees and visit each (function, launch-width expression) once.
+    using Seed = std::pair<ConstIntPtr, FunctionPtr>;
+    std::vector<Seed> literals;
     std::unordered_map<const Function*, std::vector<FunctionPtr>> callees;
-    std::unordered_map<const Function*, std::unordered_set<const Expr*>> seen;
-    ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
-      auto pending = site.kernels;
+    auto propagate = [&](const FunctionPtr& root, auto accept) {
+      std::vector<FunctionPtr> pending{root};
       while (!pending.empty()) {
         auto fn = std::move(pending.back());
         pending.pop_back();
-        if (!fn || !seen[fn.get()].insert(site.core_num.get()).second) continue;
-        launch_counts_[fn.get()].push_back(site.core_num);
+        if (!fn || !accept(fn.get())) continue;
         auto [it, inserted] = callees.try_emplace(fn.get());
         if (inserted) it->second = DirectCallees(fn, program);
         pending.insert(pending.end(), it->second.begin(), it->second.end());
       }
+    };
+
+    // Each distinct symbolic endpoint costs at least one proof step. Once a
+    // function exceeds the budget, its descendants already have enough
+    // endpoints to exhaust any proof too. Keep one extra as the witness.
+    std::unordered_map<const Function*, std::unordered_set<const Expr*>> symbolic;
+    ForEachSpmdLaunch(program, [&](const SpmdLaunchSite& site) {
+      auto literal = As<ConstInt>(site.core_num);
+      for (const auto& kernel : site.kernels) {
+        if (literal && arith::detail::ConstIntFitsDtype(literal->value_, literal->dtype())) {
+          literals.emplace_back(literal, kernel);
+          continue;
+        }
+        propagate(kernel, [&](const Function* fn) {
+          auto& seen = symbolic[fn];
+          if (seen.size() > kScalarOffsetProofStepBudget || !seen.insert(site.core_num.get()).second) {
+            return false;
+          }
+          launch_counts_[fn].push_back(site.core_num);
+          return true;
+        });
+      }
     });
+
+    // The extrema suffice for both numeric upper bounds and agreement with
+    // a symbolic endpoint. Process seeds in priority order so each sweep
+    // settles every reachable function and scans its outgoing edges once.
+    std::sort(literals.begin(), literals.end(),
+              [](const Seed& a, const Seed& b) { return a.first->value_ < b.first->value_; });
+    auto record_extreme = [&](auto first, auto last) {
+      std::unordered_set<const Function*> settled;
+      for (; first != last; ++first) {
+        const auto& width = first->first;
+        propagate(first->second, [&](const Function* fn) {
+          if (!settled.insert(fn).second) return false;
+          auto& counts = launch_counts_[fn];
+          auto previous = counts.empty() ? nullptr : As<ConstInt>(counts.back());
+          if (!previous || previous->value_ != width->value_ ||
+              !arith::detail::ConstIntFitsDtype(previous->value_, previous->dtype())) {
+            counts.push_back(width);
+          }
+          return true;
+        });
+      }
+    };
+    record_extreme(literals.begin(), literals.end());
+    record_extreme(literals.rbegin(), literals.rend());
   }
 
  private:

@@ -3344,6 +3344,58 @@ def test_nz_spmd_batch_store_compiles_with_launch_bound(tmp_path, in_bounds):
             ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
 
 
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("last_width", [2, 5])
+def test_shared_nz_kernel_uses_all_launch_widths(last_width):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def writer(
+            self, tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc], out: pl.Tensor[[4, 16, 16], pl.FP32, pl.NZ]
+        ) -> pl.Tensor[[4, 16, 16], pl.FP32, pl.NZ]:
+            panel = pl.tile.get_block_idx()
+            return pl.tile.store(tile, [panel, 0, 0], out)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def writer(
+            self,
+            tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Acc],
+            out: pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ],
+        ) -> pl.Tensor[[4, 2, 1, 16, 8], pl.FP32, pl.NZ]:
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            panel = pl.tile.get_block_idx()
+            return pl.tile.store(tile, [panel, 0, 0, 0, 0], out, [1, 2, 1, 16, 8])
+
+    writer = Before.get_function("writer")
+    span = ir.Span.unknown()
+    args = [ir.Var(param.name_hint, param.type, span) for param in writer.params]
+    result_type = ir.TupleType([args[1].type, ir.ScalarType(DataType.TASK_ID)])
+    launches = []
+    # Separate literal objects model independent dispatches to the same kernel.
+    for i, width in enumerate([1, 2] * 150 + [last_width]):
+        submit = ir.Submit(
+            ir.GlobalVar("writer"),
+            args,
+            [],
+            {},
+            {},
+            result_type,
+            span,
+            core_num=ir.ConstInt(width, DataType.INDEX, span),
+        )
+        launches.append(ir.AssignStmt(ir.Var(f"submit_{i}", result_type, span), submit, span))
+    caller = ir.Function("caller", args, [], ir.SeqStmts(launches, span), span)
+    program = ir.Program([caller, writer], "SharedLaunches", span)
+    if last_width > 4:
+        with pytest.raises(ValueError, match="fit the GM destination"):
+            passes.block_nz_tensor_views()(program)
+    else:
+        after = passes.block_nz_tensor_views()(program)
+        ir.assert_structural_equal(after.get_function("writer"), Expected.get_function("writer"))
+
+
 @pytest.mark.parametrize("in_bounds", [True, False])
 @pytest.mark.usefixtures("ascend_backend")
 def test_dynamic_batch_nz_store_uses_runtime_extent(in_bounds):
@@ -3402,12 +3454,29 @@ def test_int32_nz_dma_keeps_32_byte_c0(c0):
             stored = pl.tile.store(tile, [0, 16], out)
             return stored
 
-    if c0 == 8:
-        after = passes.block_nz_tensor_views()(Before)
-        assert _values(_elements(_store_call(after).args[3])) == [1, 2, 2, 16, 8]
-    else:
+    if c0 == 16:
         with pytest.raises(ValueError, match="standard DMA NZ tiles"):
             passes.block_nz_tensor_views()(Before)
+        return
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            tile: pl.Tile[
+                [32, 16],
+                pl.INT32,
+                pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+            ],
+            out: pl.Tensor[[1, 8, 2, 16, 8], pl.INT32, pl.TensorView(layout=pl.NZ, c0=c0)],
+        ):
+            pl.func_attr({"nz_tensor_views_blocked": True})
+            stored = pl.tile.store(tile, [0, 2, 0, 0, 0], out, [1, 2, 2, 16, 8])
+            return stored
+
+    ir.assert_structural_equal(passes.block_nz_tensor_views()(Before), Expected)
 
 
 @pytest.mark.usefixtures("ascend_backend")
