@@ -189,10 +189,26 @@ the source pitch includes padding while the Mat pitch does not.
 | [16, 512] | 17,408 | 17 |
 | [32, 128] | 8,448 | 33 |
 
-Dynamic offsets and valid extents pass through when static checks cannot prove a
-violation. The caller owns their runtime bounds and initialization. A store does
-not enlarge `valid_shape`, allocate storage or create a snapshot: its result
-aliases the destination and has exactly the destination Tile type.
+When an `if` selects between different Tile regions, initialization analysis
+intersects the covered byte ranges of the reachable yields, measured from each
+Tile's start. The resulting ranges follow the selected Tile and its views.
+Writes through the selected value leave the source allocations' facts separate.
+
+A dynamic load offset or valid extent leaves runtime bounds and initialization
+to the caller. A dynamic store offset affects subsequent reads on the paths
+that execute the store and within its destination view. When a loop can rebind
+a carried Tile across iterations, the caller owns initialization of accesses
+through that carry and loop result. For a runtime mask at a known offset, the analysis
+allows reads within the possible store footprint. The caller must ensure the
+mask covers every required lane at runtime.
+
+Tile producers such as `tile.full` and `tile.load` establish initialization for their valid results.
+For a dense, same-dtype `tile.move` with fully valid source and destination
+views, the analysis carries the source's coverage to the destination.
+Other move layouts rely on the caller's initialization contract.
+
+A store does not enlarge `valid_shape`, allocate storage or create a snapshot.
+Its result aliases the destination and has exactly the destination Tile type.
 
 ## Stable compaction and dense stores
 
