@@ -2797,8 +2797,9 @@ def test_urma_gather_put_emits_its_adapter_and_wrapper():
     )
     assert "PyptoGatherDescriptors" in adapter
     assert "UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer))" in adapter
-    assert "comm->winSize" not in adapter
-    assert "nbytes <= 0" not in adapter
+    narrowing = adapter.index("desc.source.length = static_cast<uint32_t>(nbytes)")
+    assert adapter.index("nbytes <= 0 || nbytes > (256LL << 20)") < narrowing
+    assert adapter.index("static_cast<uint64_t>(nbytes) > comm->winSize - offset") < narrowing
     assert "static_cast<uint64_t>(peer) >= comm->rankNum" in adapter
     # No pipe_barrier(PIPE_ALL) before the descriptor publish; see
     # pypto_urma_gather_put's own comment and test_put_barrier_stress.
