@@ -331,8 +331,8 @@ column offset must each be a compile-time multiple of one 32-byte block
 can cover at most 4095 column blocks. The same width limits apply to any
 `set_validshape` update that can leave the source nonempty, including updates
 through aliases and across loop backedges. An update with a known zero extent
-can use any valid width, including a runtime value. For an FP32 partial update inside a CORE_GROUP, the compiler can reserve the
-parent Mat once and synchronize its AIV writers with the cube consumer.
+can use any valid width, including a runtime value. For a BF16 or FP32 partial update inside
+a CORE_GROUP, the compiler can reserve the parent Mat once and synchronize its AIV writers with the cube consumer.
 [ExpandMixedKernel](../passes/26-expand_mixed_kernel.md#overview) describes the supported data flow.
 
 **FIXPIPE epilogue on the Acc writeback.**  A *converting* `Acc → Mat` assemble

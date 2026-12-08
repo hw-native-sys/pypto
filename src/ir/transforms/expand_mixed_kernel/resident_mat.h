@@ -14,15 +14,19 @@
 
 #include "pypto/ir/function.h"
 
+namespace pypto::backend {
+struct AscendCrossCoreSpec;
+}
+
 namespace pypto::ir::resident_mat {
 
 inline constexpr auto kReservation = "__resident_mat_reservation";
 inline constexpr auto kVectorPeer = "__resident_mat_vector_peer";
 inline constexpr auto kCubeOwner = "__resident_mat_cube_owner";
 
+const backend::AscendCrossCoreSpec* GetPlacementSpec(const FunctionPtr& func);
 // Place the input in Mat before L0 tiling sees its matmul. The split pass
 // subsequently projects each marked update onto both members of the group.
-bool CanPlace(const FunctionPtr& func);
 FunctionPtr Place(const FunctionPtr& func);
 FunctionPtr Lower(const FunctionPtr& func);
 

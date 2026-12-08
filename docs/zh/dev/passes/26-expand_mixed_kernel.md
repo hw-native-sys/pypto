@@ -25,7 +25,7 @@ mixed 函数级 AUTO 拆半已移除，包括跳过 `LowerAutoVectorSplit` 直�
 
 该 Pass 执行后，程序中不再存在 `FunctionType::InCore` 函数。
 
-在 Ascend950 上，如果 AIC 会消费更新后的 FP32 矩阵，在
+在 Ascend950 上，如果 AIC 会消费更新后的 BF16 或 FP32 矩阵，在
 `pl.split_aiv(2, mode=pl.SplitMode.NONE)` 区域之前加载的矩阵可以在局部
 `pl.assemble` 更新期间驻留 L1。AIC 为 Mat 预留空间并加载初值。两个 AIV
 导入同一块预留空间，在需要时将源数据转换为 NZ，再用 `TINSERT` 写入指定窗口。
@@ -50,8 +50,9 @@ with pl.at(level=pl.Level.CORE_GROUP):
     out[:, :] = pl.matmul(mat, weight, out_dtype=pl.FP32)
 ```
 
-目标是 ND 张量中完整有效的二维 FP32 切片，两轴均按 NZ 分块对齐。非空插入的行偏移
-可以由 AIV 编号计算，列偏移和有效列数须在编译期确定，且均为 8 个 FP32 元素的倍数。每次更新
+目标是 ND 张量中完整有效的二维切片，两轴均按 NZ 分块对齐。写入数据与目标类型相同。
+非空插入的行偏移可以由 AIV 编号计算，列偏移和有效列数须在编译期确定，
+且均为 16 个 BF16 或 8 个 FP32 元素的倍数。每次更新
 独占目标，直接写在 split 循环体中，让两个 AIV 都能到达同步点。该核组需要
 两个空闲的块内事件 ID。包含跨核 FIFO 或运行时选择事件 ID 的核组需要单独规划
 同步。PyPTO 和 DSA-RP 支持共享地址绑定。显式 AIV 函数也支持 BF16 和 FP32

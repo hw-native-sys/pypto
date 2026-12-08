@@ -20,18 +20,20 @@ from pypto.backend.driver import PartialCodegenError
 from pypto.pypto_core import passes
 
 
-def _tile_update(target_memory=None):
+def _tile_update(target_memory=None, mat_dtype=pl.FP32):
+    patch_dtype = pl.FP32 if mat_dtype == pl.BF16 else pl.BF16
+
     @pl.jit
     def _update(
-        base: pl.Tensor[[32, 32], pl.FP32],
-        patch: pl.Tensor[[16, 32], pl.BF16],
-        weight: pl.Tensor[[32, 32], pl.FP32],
+        base: pl.Tensor[[32, 32], mat_dtype],
+        patch: pl.Tensor[[16, 32], patch_dtype],
+        weight: pl.Tensor[[32, 32], mat_dtype],
         out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
     ):
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="resident"):
             mat = pl.load(base, [0, 0], [32, 32], target_memory=target_memory)
             for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
-                src = pl.cast(pl.load(patch, [0, 0], [16, 32]), pl.FP32)
+                src = pl.cast(pl.load(patch, [0, 0], [16, 32]), mat_dtype)
                 mat = pl.assemble(mat, src, [16, 0])
             rhs = pl.load(weight, [0, 0], [32, 32])
             out = pl.store(pl.matmul(mat, rhs), [0, 0], out)
@@ -52,12 +54,14 @@ def _compile(tmp_path, planner, program):
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
-def test_partial_insert_shares_cube_reservation(tmp_path, planner):
-    _compile(tmp_path, planner, _tile_update())
+@pytest.mark.parametrize("mat_dtype", [pl.BF16, pl.FP32])
+def test_partial_insert_shares_cube_reservation(tmp_path, planner, mat_dtype):
+    _compile(tmp_path, planner, _tile_update(mat_dtype=mat_dtype))
     files = list(tmp_path.rglob("*.pto"))
     text = "\n".join(path.read_text() for path in files)
     cube, vec = text.split("func.func @resident_aiv", 1)
-    reservation = re.search(r'pto.reserve_buffer \{name = "([^"]+)", size = 4096', cube)
+    size = 32 * 32 * mat_dtype.get_byte()
+    reservation = re.search(rf'pto.reserve_buffer \{{name = "([^"]+)", size = {size}\b', cube)
     assert reservation and f'name = "{reservation[1]}", peer_func = @resident_aic' in vec
     for peer, operation in ((cube, "reserve_buffer"), (vec, "import_reserved_buffer")):
         addr = re.search(rf"(%\w+) = pto\.{operation}\b", peer)
@@ -88,9 +92,10 @@ def test_partial_insert_shares_cube_reservation(tmp_path, planner):
     assert "pto.tmatmul" in cube
 
 
-def test_resident_update_reports_address_planner_requirement(tmp_path):
+@pytest.mark.parametrize("mat_dtype", [pl.BF16, pl.FP32])
+def test_resident_update_reports_address_planner_requirement(tmp_path, mat_dtype):
     with pytest.raises(PartialCodegenError, match="resident L1 update requires the PyPTO or DSA_RP"):
-        _compile(tmp_path, passes.MemoryPlanner.PTOAS, _tile_update())
+        _compile(tmp_path, passes.MemoryPlanner.PTOAS, _tile_update(mat_dtype=mat_dtype))
 
 
 def test_explicit_vec_target_keeps_its_placement(tmp_path):

@@ -36,10 +36,12 @@ struct AscendCrossCoreSpec {
   bool c2v_consumer_ring_uses_transport_slots = false;
   /// Keep split AIV loads and tpop destinations from aliasing in-place.
   bool requires_split_load_tpop_workaround = false;
-  /// Native NZ Vec-to-Mat inserts require both handles on an explicit AIV.
+  /// Native BF16 NZ inserts require both handles on the AIV that issues TINSERT.
   bool rejects_mixed_bf16_nz_vec_to_mat_assemble = false;
   /// FP32 NZ TINSERT accepts an AIV writer and a group-local L1 destination.
   bool supports_fp32_nz_vec_to_mat_insert = false;
+  /// Placement queries the dtype before the source has its final tile layout.
+  [[nodiscard]] bool SupportsAIVNZMatInsert(DataType dtype) const;
   [[nodiscard]] bool RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const;
 };
 

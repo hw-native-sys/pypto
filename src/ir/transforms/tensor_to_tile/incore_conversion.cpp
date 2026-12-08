@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -559,8 +560,8 @@ void MergeConsumerReq(ConsumerSpaceReq* existing, const ConsumerSpaceReq& incomi
  */
 class ConsumerSpaceCollector : public IRVisitor {
  public:
-  ConsumerSpaceCollector(const OpConversionRegistry& registry, bool allow_resident_mat)
-      : registry_(registry), allow_resident_mat_(allow_resident_mat) {}
+  ConsumerSpaceCollector(const OpConversionRegistry& registry, const backend::AscendCrossCoreSpec* mat_spec)
+      : registry_(registry), mat_spec_(mat_spec) {}
 
   [[nodiscard]] std::optional<ConsumerSpaceReq> GetConsumerReq(const Var* var) const {
     auto it = consumer_reqs_.find(var);
@@ -633,7 +634,7 @@ class ConsumerSpaceCollector : public IRVisitor {
 
   void VisitStmt_(const SplitAivScopeStmtPtr& op) override {
     const auto previous = in_resident_region_;
-    in_resident_region_ = allow_resident_mat_ && op->split_ == SplitMode::None;
+    in_resident_region_ = op->split_ == SplitMode::None;
     IRVisitor::VisitStmt_(op);
     in_resident_region_ = previous;
   }
@@ -705,8 +706,8 @@ class ConsumerSpaceCollector : public IRVisitor {
         auto& op_reg = OpRegistry::GetInstance();
         // The cube consumes the updated target. Propagate that demand to
         // the original slice, while the patch keeps the vector consumer's layout.
-        const bool resident_update = in_resident_region_ && output_type &&
-                                     output_type->dtype_ == DataType::FP32 &&
+        const bool resident_update = in_resident_region_ && mat_spec_ && output_type &&
+                                     mat_spec_->SupportsAIVNZMatInsert(output_type->dtype_) &&
                                      output_type->shape_.size() == 2 && IsOp(call, "tensor.assemble");
         if (resident_update) resident_updates_.insert(op->var_.get());
         if (resident_update || (op_reg.IsRegistered(call->op_->name_) &&
@@ -760,7 +761,7 @@ class ConsumerSpaceCollector : public IRVisitor {
 
  private:
   const OpConversionRegistry& registry_;
-  bool allow_resident_mat_;
+  const backend::AscendCrossCoreSpec* mat_spec_;
   bool in_resident_region_ = false;
   std::unordered_set<const Var*> resident_updates_;
   std::unordered_map<const Var*, ConsumerSpaceReq> consumer_reqs_;
@@ -2095,7 +2096,7 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   // needs Mat-space loads).  Driven by InputSpaceReq metadata in OpConversionRegistry.
   // Then propagate demands backward through pass-through ops (tensor.fillpad etc.) so a
   // chain like `slice → fillpad → matmul` routes the slice's load directly into Mat.
-  ConsumerSpaceCollector consumer_collector(conv_registry, resident_mat::CanPlace(func));
+  ConsumerSpaceCollector consumer_collector(conv_registry, resident_mat::GetPlacementSpec(func));
   consumer_collector.VisitStmt(canonical_body);
 
   // Resolve the scope-declared GM cache policies onto this function's params.

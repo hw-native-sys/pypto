@@ -73,6 +73,8 @@ bool IsResidentLoad(const CallPtr& call, const TileTypePtr& tile) {
 // when a cube operation actually consumes the value leaving the AIV region.
 class FindUpdates : public IRVisitor {
  public:
+  explicit FindUpdates(const backend::AscendCrossCoreSpec& spec) : spec_(spec) {}
+
   Bindings roots;
   std::unordered_map<const Var*, size_t> cube_reads;
   std::unordered_map<const Var*, size_t> uses;
@@ -137,7 +139,7 @@ class FindUpdates : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     auto call = As<Call>(op->value_);
     auto tile = As<TileType>(op->var_->GetType());
-    if (call && tile && tile->dtype_ == DataType::FP32 && tile->shape_.size() == 2 &&
+    if (call && tile && spec_.SupportsAIVNZMatInsert(tile->dtype_) && tile->shape_.size() == 2 &&
         !call->HasAttr(kReservation)) {
       if (!region_ && IsResidentLoad(call, tile)) {
         roots.emplace(op->var_.get(), op->var_.get());
@@ -168,6 +170,7 @@ class FindUpdates : public IRVisitor {
   }
 
  private:
+  const backend::AscendCrossCoreSpec& spec_;
   std::unordered_set<const Var*> updated_;
   std::unordered_set<const AssignStmt*> direct_updates_;
   const SplitAivScopeStmt* region_ = nullptr;
@@ -423,18 +426,18 @@ class LowerUpdates : public IRMutator {
 
 }  // namespace
 
-bool CanPlace(const FunctionPtr& func) {
+const backend::AscendCrossCoreSpec* GetPlacementSpec(const FunctionPtr& func) {
   if (!func || func->func_type_ != FunctionType::InCore || !func->HasAttr(kAttrSplitAiv) ||
       !backend::BackendConfig::IsConfigured()) {
-    return false;
+    return nullptr;
   }
-  auto spec = PassContext::CurrentBackend()->GetExtension<backend::AscendCrossCoreSpec>();
-  return spec && spec->supports_fp32_nz_vec_to_mat_insert;
+  return PassContext::CurrentBackend()->GetExtension<backend::AscendCrossCoreSpec>();
 }
 
 FunctionPtr Place(const FunctionPtr& func) {
-  if (!CanPlace(func)) return func;
-  FindUpdates scan;
+  const auto* spec = GetPlacementSpec(func);
+  if (!spec) return func;
+  FindUpdates scan(*spec);
   scan.VisitStmt(func->body_);
   // A cube read of the body's yielded value finishes before the next
   // iteration releases its AIV writers. The loop result must itself have

@@ -55,11 +55,14 @@ const AscendCrossCoreSpec& GetAscend950CrossCoreSpec() {
   return spec;
 }
 
+bool AscendCrossCoreSpec::SupportsAIVNZMatInsert(DataType dtype) const {
+  return (dtype == DataType::BF16 && rejects_mixed_bf16_nz_vec_to_mat_assemble) ||
+         (dtype == DataType::FP32 && supports_fp32_nz_vec_to_mat_insert);
+}
+
 bool AscendCrossCoreSpec::RequiresAIVNZMatInsert(DataType dtype, const ir::TileView& view) const {
-  const bool enabled = (dtype == DataType::BF16 && rejects_mixed_bf16_nz_vec_to_mat_assemble) ||
-                       (dtype == DataType::FP32 && supports_fp32_nz_vec_to_mat_insert);
-  return enabled && view.blayout == ir::TileLayout::col_major && view.slayout == ir::TileLayout::row_major &&
-         view.fractal == 512 &&
+  return SupportsAIVNZMatInsert(dtype) && view.blayout == ir::TileLayout::col_major &&
+         view.slayout == ir::TileLayout::row_major && view.fractal == 512 &&
          (view.compact == ir::CompactMode::null || view.compact == ir::CompactMode::row_plus_one);
 }
 
