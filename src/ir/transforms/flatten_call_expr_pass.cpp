@@ -27,6 +27,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/scalar_device_access.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -338,7 +339,7 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const WhileStmtPtr& op) {
   // move loop-carried IterArgs out of scope. Preserve the whole expression,
   // including nested lane operations and scalar expressions around them.
   auto new_condition = op->condition_;
-  if (!preserve_while_conditions_) {
+  if (!preserve_while_conditions_ && !transform_utils::ContainsScalarDeviceLoad(new_condition)) {
     new_condition = VisitExpr(new_condition);
     if (As<Call>(new_condition)) new_condition = ExtractCallToTemp(new_condition);
   }

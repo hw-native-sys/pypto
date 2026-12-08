@@ -1061,14 +1061,12 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
-    @pl.program
-    class CopyFlags:
-        @pl.function(type=core)
-        def copy(self, flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
-            while pl.scalar.ld_dev(flags, 0) == 0:
-                pl.scalar.st_dev(out, 1, 42)
+    @pl.function(type=core)
+    def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
+        while pl.scalar.ld_dev(flags, 0) == 0:
+            pl.scalar.st_dev(out, 1, 42)
 
-    mlir = _generate_default_mlir(CopyFlags)
+    mlir = _generate_default_mlir(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown()))
     loop = mlir.index("scf.while")
     load = mlir.index('emitc.call_opaque "ld_dev"')
     condition = mlir.index("scf.condition", load)

@@ -1064,7 +1064,10 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
 
   std::ostringstream oss;
   if (ir::IsOp(op, "scalar.ld_dev")) {
+    // Cast and comparison visitors can evaluate a load without an assignment LHS.
+    if (result.empty()) result = codegen.NewTemp();
     EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, src, off, "", result);
+    codegen.SetCurrentExprValue(result);
     return "";
   }
   oss << result << " = pto.load " << src << "[" << off << "]";

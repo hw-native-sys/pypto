@@ -570,7 +570,7 @@ REGISTER_OP("tensor.read")
     });
 
 REGISTER_OP("scalar.ld_dev")
-    .set_op_category("TensorOp")
+    .set_op_category("ScalarOp")
     .set_description("Read a scalar value from a tensor at given indices")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
@@ -946,7 +946,7 @@ REGISTER_OP("tensor.write")
     });
 
 REGISTER_OP("scalar.st_dev")
-    .set_op_category("TensorOp")
+    .set_op_category("ScalarOp")
     .set_description("Write a scalar value into a tensor at given indices")
     .add_argument("tensor", "Destination tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
