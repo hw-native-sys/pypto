@@ -749,6 +749,8 @@ def _construct_worker(
 
     worker_config: dict[str, Any] = {
         "level": 3,
+        # PyPTO registers callables before forking local chip workers.
+        "l2_transport": "mailbox",
         "device_ids": dc.device_ids,
         "num_sub_workers": num_sub,
         "platform": platform,
