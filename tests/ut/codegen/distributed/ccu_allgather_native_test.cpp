@@ -233,6 +233,9 @@ inline CcuResult EventWait(const Event& event, uint16_t mask) {
   } else {
     const auto lane = event.handle - 100 + model::event_offset;
     assert(lane < pypto_ccu::kLanes && model::phase == 3);
+    // Stage sets bit 1 while next_slot is zero. Clear staging_pending on this
+    // wait so Publish can reuse bit 1: SCHED keeps next_slot at zero for its
+    // local copy, while MS advances next_slot as it publishes each destination.
     if (mask == 1 && model::next_slot == 0 && model::staging_pending[lane]) {
       assert(model::transfer_bits[lane] == 1);
       model::transfer_bits[lane] = 0;
