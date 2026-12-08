@@ -12,7 +12,7 @@
 from collections.abc import Sequence
 
 from pypto.ir.utils import _get_span_or_capture, _to_make_tuple
-from pypto.pypto_core import ir
+from pypto.pypto_core import DataType, ir
 
 from ..typing import IntLike, Scalar, Tensor
 from ._utils import _normalize_intlike
@@ -32,6 +32,8 @@ def ld_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
 def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike) -> ir.Expr:
     """Write one integer to GM, bypassing the scalar L1 data cache."""
     span = _get_span_or_capture()
+    if isinstance(value, ir.ConstInt) and value.dtype == DataType.INDEX:
+        value = value.value
     if isinstance(value, int):
         tensor_type = tensor.unwrap().type
         if not isinstance(tensor_type, ir.TensorType):
