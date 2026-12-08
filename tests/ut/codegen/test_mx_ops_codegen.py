@@ -583,10 +583,11 @@ def test_mx_scale_extract_tracks_control_flow_scale_lifetimes(planner, control, 
         else "sa0 = pl.tile.extract(sbm, 0, 0, [4, 256], target_memory=pl.Mem.RightScale)"
     )
     if control == "if":
-        flow = """if flag > 0:
-            selected = pl.move(sam, pl.Mem.LeftScale)
+        selected_type = 'pl.Tile[[64, 4], pl.FP8E8M0, pl.MemRef("selected"), pl.Mem.LeftScale]'
+        flow = f"""if flag > 0:
+            selected: {selected_type} = pl.move(sam, pl.Mem.LeftScale)
         else:
-            selected = pl.move(sam1, pl.Mem.LeftScale)"""
+            selected: {selected_type} = pl.move(sam1, pl.Mem.LeftScale)"""
     elif control in {"for", "for-iter"}:
         flow = """seed = pl.move(sam, pl.Mem.LeftScale)
         for i, (carried,) in pl.range(flag, init_values=(seed,)):
@@ -951,13 +952,11 @@ class TestMxMatmulCodegen:
                 return out
 
         if planner == passes.MemoryPlanner.PTOAS:
-            with pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"):
-                ir.compile(
-                    Program,
-                    backend_type=BackendType.Ascend950,
-                    memory_planner=planner,
-                    output_dir=str(tmp_path),
-                )
+            with (
+                passes.PassContext([], memory_planner=planner),
+                pytest.raises(ValueError, match="MemoryPlanner.PTOAS does not support MX Cube"),
+            ):
+                ir.compile(Program, backend_type=BackendType.Ascend950, output_dir=str(tmp_path))
             return
         mlir = _emit_incore_mlir(Program, planner=planner)
         lhs_token = "f4E2M1x2" if lhs_dtype == pl.FP4E2M1X2 else "f4E1M2x2"
