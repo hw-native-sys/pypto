@@ -12,7 +12,6 @@ import ast
 import importlib.util
 import json
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -140,7 +139,7 @@ def test_inline_findings(publisher, review_file, api, located_review, side, line
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     posted = api["posted"][0]
     assert posted["commit_id"] == HEAD and posted["event"] == "COMMENT"
-    expected = f"{publisher.GEMINI_MARKER}\n**Gemini Review**\n\n### {finding['title']}\n\n{finding['body']}"
+    expected = f"{publisher.GEMINI_MARKER}\n**Neon Review**\n\n### {finding['title']}\n\n{finding['body']}"
     assert posted["comments"] == [{**location, "body": expected}]
     assert finding["body"] not in posted["body"]
 
@@ -356,8 +355,8 @@ def test_single_validated_gemini_pass_approves_the_reviewed_commit(publisher, re
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", enabled=True)
     (review,) = api["posted"]
     assert review["event"] == "APPROVE" and review["commit_id"] == HEAD
-    # Older workflow revisions must also be able to revoke this approval.
-    assert review["body"].startswith("<!-- pypto-codex-review -->\n## AI Review")
+    assert review["body"].startswith("<!-- pypto-gemini-review -->\n## Neon Review")
+    assert "codex" not in review["body"].lower()
     assert "Review verdict: `pass`" in review["body"]
 
 
@@ -378,7 +377,7 @@ def test_bodyless_prior_bot_approval_does_not_block_review(publisher, review_fil
             "id": 2,
             "user": {"login": "github-actions[bot]"},
             "state": "APPROVED",
-            "body": publisher.APPROVAL_MARKER,
+            "body": publisher.GEMINI_MARKER,
         },
     ]
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
@@ -518,7 +517,7 @@ def test_gemini_escapes_feedback_on_reviewed_commit(publisher, api, review_file)
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     (review,) = api["posted"]
     assert review["event"] == "COMMENT" and review["commit_id"] == HEAD
-    assert "## Gemini Review" in review["body"]
+    assert "## Neon Review" in review["body"]
     assert "a &lt; b\n&lt;/pre&gt;&lt;img" in review["body"]
     assert not api["dismissed"]
 
@@ -530,7 +529,7 @@ def test_gemini_reuses_only_its_own_inline_thread(publisher, api, located_review
         "id": 123,
         "path": location["path"],
         "user": {"login": "github-actions[bot]"},
-        "body": publisher.APPROVAL_MARKER,
+        "body": "<!-- pypto-codex-review -->",
     }
     api["comments"] = [thread]
     target = ("owner/repo", "12", HEAD, BASE, "main")
@@ -808,9 +807,9 @@ def test_invalid_replacement_revokes_only_our_approval(publisher, review_file, a
             "id": 1,
             "user": {"login": "github-actions[bot]"},
             "state": "APPROVED",
-            "body": publisher.APPROVAL_MARKER,
+            "body": publisher.GEMINI_MARKER,
         },
-        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
+        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.GEMINI_MARKER},
         {"id": 3, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": "Other workflow"},
     ]
     if missing:
@@ -842,21 +841,26 @@ def test_retarget_revokes_only_workflow_approvals(publisher, api):
             "id": 1,
             "user": {"login": "github-actions[bot]"},
             "state": "APPROVED",
-            "body": publisher.APPROVAL_MARKER,
+            "body": publisher.GEMINI_MARKER,
         },
-        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
-        {"id": 3, "user": {"login": "other[bot]"}, "state": "APPROVED", "body": publisher.APPROVAL_MARKER},
+        {"id": 2, "user": {"login": "maintainer"}, "state": "APPROVED", "body": publisher.GEMINI_MARKER},
+        {"id": 3, "user": {"login": "other[bot]"}, "state": "APPROVED", "body": publisher.GEMINI_MARKER},
         {"id": 4, "user": {"login": "github-actions[bot]"}, "state": "APPROVED", "body": "Other workflow"},
         {
             "id": 5,
             "user": {"login": "github-actions[bot]"},
             "state": "DISMISSED",
-            "body": publisher.APPROVAL_MARKER,
+            "body": publisher.GEMINI_MARKER,
+        },
+        {
+            "id": 6,
+            "user": {"login": "github-actions[bot]"},
+            "state": "APPROVED",
+            "body": "<!-- pypto-codex-review -->",
         },
     ]
     publisher.revoke_approvals("owner/repo", "12")
-    assert len(api["dismissed"]) == 1
-    assert "/reviews/1/dismissals" in api["dismissed"][0][2]
+    assert [call[2].split("/")[-2] for call in api["dismissed"]] == ["1", "6"]
     assert not api["posted"]
     assert api["reads"] == 0
 
@@ -870,7 +874,7 @@ def test_revocation_errors_fail_closed(publisher, review_file, api, monkeypatch,
             "id": 1,
             "user": {"login": "github-actions[bot]"},
             "state": "APPROVED",
-            "body": publisher.APPROVAL_MARKER,
+            "body": publisher.GEMINI_MARKER,
         }
     ]
     request = publisher.github_api
@@ -907,7 +911,7 @@ def load_workflow(name: str) -> dict:
 
 @pytest.fixture
 def workflow():
-    return load_workflow("ai-review")
+    return load_workflow("neon-review")
 
 
 def workflow_expression(expression, context, *, cancelled=False, success=True):
@@ -967,6 +971,9 @@ def workflow_expression(expression, context, *, cancelled=False, success=True):
 
 def test_ordinary_prs_create_only_review_checks(workflow):
     """GitHub filters the event before creating a run or registering any of its checks."""
+    workflows = Path(__file__).resolve().parents[3] / ".github/workflows"
+    assert not list(workflows.glob("codex-review*.yml"))
+    assert not list(workflows.glob("ai-review*.yml"))
     assert workflow["on"] == {
         "pull_request_target": {
             "branches": ["main"],
@@ -976,10 +983,10 @@ def test_ordinary_prs_create_only_review_checks(workflow):
         "workflow_call": None,
     }
     jobs = workflow["jobs"]
-    assert workflow["name"] == "AI Review"
+    assert workflow["name"] == "Neon Review"
     assert {job.get("name", key) for key, job in jobs.items()} == {
         "prepare",
-        "gemini-review",
+        "neon-review",
         "publish",
     }
     assert "needs" not in jobs["prepare"]
@@ -988,11 +995,11 @@ def test_ordinary_prs_create_only_review_checks(workflow):
 
 
 def test_retarget_entry_requires_revocation_before_calling_review():
-    retarget_workflow = load_workflow("ai-review-retarget")
+    retarget_workflow = load_workflow("neon-review-retarget")
     assert retarget_workflow["on"] == {"pull_request_target": {"types": ["edited"]}}
     call = retarget_workflow["jobs"]["review"]
     assert call["needs"] == "invalidate"
-    assert call["uses"] == "./.github/workflows/ai-review.yml"
+    assert call["uses"] == "./.github/workflows/neon-review.yml"
     assert "secrets" not in call
 
 
@@ -1014,10 +1021,10 @@ def test_workflow_retarget_gates(
     workflow, action, retarget, actor, draft, enabled, invalidation, invalidates, reviews, base_ref
 ):
     """Retargets invalidate first and unrelated edits never enqueue review jobs."""
-    retarget_workflow = load_workflow("ai-review-retarget")
+    retarget_workflow = load_workflow("neon-review-retarget")
     invalidate = retarget_workflow["jobs"]["invalidate"]
     call = retarget_workflow["jobs"]["review"]
-    caller = "ai-review-retarget" if action == "edited" else "ai-review"
+    caller = "neon-review-retarget" if action == "edited" else "neon-review"
     context = {
         "github": {
             "event_name": "pull_request_target",
@@ -1031,7 +1038,7 @@ def test_workflow_retarget_gates(
                 "pull_request": {"draft": draft, "number": 12, "base": {"ref": base_ref}},
             },
         },
-        "vars": {"AI_REVIEW_ENABLED": enabled},
+        "vars": {"NEON_REVIEW_ENABLED": enabled},
     }
     assert bool(action == "edited" and workflow_expression(invalidate["if"], context)) == invalidates
     prepare = workflow["jobs"]["prepare"]["if"]
@@ -1082,9 +1089,7 @@ def test_publish_or_withdraw_gemini_review(
     assert result["name"] == "gemini-review-${{ github.run_id }}-${{ github.run_attempt }}"
     assert result["path"] == "${{ runner.temp }}/gemini-review-artifact"
     assert steps["decision"]["run"].endswith('"$RUNNER_TEMP/gemini-review-artifact/response.txt"')
-    assert steps["decision"]["env"]["AUTO_APPROVE"] == (
-        "${{ vars.AI_REVIEW_AUTO_APPROVE || vars.CODEX_REVIEW_AUTO_APPROVE }}"
-    )
+    assert steps["decision"]["env"]["AUTO_APPROVE"] == ("${{ vars.NEON_REVIEW_AUTO_APPROVE }}")
     assert "--withdraw-current" in job["steps"][-1]["run"]
     prepare_outputs["ready"] = ""
     assert not workflow_expression(job["if"], context)
@@ -1093,7 +1098,7 @@ def test_publish_or_withdraw_gemini_review(
 def test_invalidation_is_independent_of_review_cancellation(workflow):
     """New review events cannot cancel a running approval revocation job."""
     assert "concurrency" not in workflow
-    retarget = load_workflow("ai-review-retarget")
+    retarget = load_workflow("neon-review-retarget")
     assert "concurrency" not in retarget and "concurrency" not in retarget["jobs"]["review"]
     revoke = retarget["jobs"]["invalidate"]["concurrency"]
     review = workflow["jobs"]["gemini"]["concurrency"]
@@ -1131,9 +1136,9 @@ def test_review_workflow_has_no_merge_permission(workflow):
     assert jobs["publish"]["permissions"]["pull-requests"] == "write"
     for config in (
         workflow,
-        load_workflow("ai-review-retarget"),
-        load_workflow("ai-review-cleanup"),
-        load_workflow("ai-review-auth-maintenance"),
+        load_workflow("neon-review-retarget"),
+        load_workflow("neon-review-cleanup"),
+        load_workflow("neon-review-auth-maintenance"),
     ):
         assert config["permissions"] == {}
         assert all(job["permissions"].get("contents") != "write" for job in config["jobs"].values())
@@ -1241,7 +1246,7 @@ def test_thread_reference_requires_matching_file(
     assert ("#discussion_r123" in posted["body"]) == links
     assert bool(posted.get("comments")) == (location and not links)
     if not location:
-        assert "## Gemini Review" in posted["body"]
+        assert "## Neon Review" in posted["body"]
 
 
 @pytest.mark.parametrize("reference", [True, 0, -1, "123"])
@@ -1264,17 +1269,19 @@ def test_review_requires_authorized_context(workflow, ready, result):
 
 def test_comment_command_requires_a_trusted_caller(workflow):
     context = {
-        "vars": {"CODEX_REVIEW_ENABLED": "true"},
+        "vars": {"NEON_REVIEW_ENABLED": "true"},
         "github": {
             "event_name": "issue_comment",
             "repository": "owner/repo",
             "ref": "refs/heads/main",
-            "workflow_ref": "owner/repo/.github/workflows/ai-review.yml@refs/heads/main",
+            "workflow_ref": "owner/repo/.github/workflows/neon-review.yml@refs/heads/main",
             "event": {"issue": {"pull_request": {"url": "/pulls/1"}}, "sender": {"type": "User"}},
         },
     }
     prepare = workflow["jobs"]["prepare"]["if"]
     assert workflow_expression(prepare, context)
+    retired_vars = {"AI_REVIEW_ENABLED": "true", "CODEX_REVIEW_ENABLED": "true"}
+    assert not workflow_expression(prepare, {**context, "vars": retired_vars})
     context["github"]["workflow_ref"] = "owner/repo/.github/workflows/other.yml@refs/heads/main"
     assert not workflow_expression(prepare, context)
 
@@ -1285,7 +1292,7 @@ def test_comment_trigger_and_session_isolation(workflow):
     for job in (
         jobs["prepare"],
         jobs["publish"],
-        load_workflow("ai-review-retarget")["jobs"]["invalidate"],
+        load_workflow("neon-review-retarget")["jobs"]["invalidate"],
     ):
         checkout = next(step for step in job["steps"] if "checkout@" in step.get("uses", ""))
         assert checkout["with"]["ref"] == "${{ github.workflow_sha }}"
@@ -1300,71 +1307,35 @@ def test_comment_trigger_and_session_isolation(workflow):
 
 def test_close_cleanup_is_independent_of_review_eligibility():
     """Every close reaches trusted cleanup even with reviews disabled or the PR in draft."""
-    workflow = load_workflow("ai-review-cleanup")
+    workflow = load_workflow("neon-review-cleanup")
     assert workflow["on"] == {"pull_request_target": {"types": ["closed"]}}
-    jobs = workflow["jobs"]
-    assert set(jobs) == {"gemini-cleanup-sessions", "legacy-cleanup-sessions"}
-    for job in jobs.values():
-        assert {"needs", "if", "concurrency"}.isdisjoint(job)
-        assert job["timeout-minutes"] == 30
-        assert job["permissions"]["actions"] == "read"
-        checkout, verify = job["steps"][:2]
-        assert checkout["uses"].startswith("actions/checkout@")
-        assert {"ref", "repository"}.isdisjoint(checkout["with"])
-        assert not checkout["with"].get("allow-unsafe-pr-checkout")
-        assert checkout["with"]["persist-credentials"] is False
-        assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
-        assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
-        assert all("if" not in step and not step.get("continue-on-error") for step in job["steps"])
-    gemini = jobs["gemini-cleanup-sessions"]["steps"][-1]
-    legacy = jobs["legacy-cleanup-sessions"]["steps"][-1]
-    assert "run_gemini_review.py cleanup" in gemini["run"]
-    assert legacy["env"] == gemini["env"]
-    assert 'if [ -f "$lock" ]; then' in legacy["run"]
-
-
-@pytest.mark.parametrize("resource_exit,volume_exit", [(0, 0), (17, 0), (0, 23), (17, 23)])
-def test_legacy_cleanup_runs_both_operations_under_lock(tmp_path, monkeypatch, resource_exit, volume_exit):
-    job = load_workflow("ai-review-cleanup")["jobs"]["legacy-cleanup-sessions"]
-    run = job["steps"][-1]["run"].replace("/home/ci-runner/.codex-ci/auth.lock", "auth.lock")
-    (tmp_path / "auth.lock").touch()
-    monkeypatch.setenv("RESOURCE_EXIT", str(resource_exit))
-    monkeypatch.setenv("VOLUME_EXIT", str(volume_exit))
-    stub = """
-python() {
-    if flock --nonblock auth.lock true; then
-        echo "cleanup ran without the legacy lock" >&2
-        return 99
-    fi
-    echo "$*"
-    case "$1" in
-        .github/scripts/cleanup_ai_review_resources.py) return "$RESOURCE_EXIT" ;;
-        .github/scripts/manage_ai_review_session.py) return "$VOLUME_EXIT" ;;
-        *) return 99 ;;
-    esac
-}
-"""
-    result = subprocess.run(
-        ["bash", "-c", stub + run], cwd=tmp_path, capture_output=True, text=True, timeout=5, check=False
-    )
-    assert result.stdout.splitlines() == [
-        ".github/scripts/cleanup_ai_review_resources.py",
-        ".github/scripts/manage_ai_review_session.py cleanup",
-    ], result.stderr
-    assert result.returncode == (volume_exit or resource_exit)
+    assert set(workflow["jobs"]) == {"gemini-cleanup-sessions"}
+    job = workflow["jobs"]["gemini-cleanup-sessions"]
+    assert {"needs", "if", "concurrency"}.isdisjoint(job)
+    assert job["timeout-minutes"] == 30
+    assert job["permissions"]["actions"] == "read"
+    checkout, verify, cleanup = job["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert {"ref", "repository"}.isdisjoint(checkout["with"])
+    assert not checkout["with"].get("allow-unsafe-pr-checkout")
+    assert checkout["with"]["persist-credentials"] is False
+    assert verify["env"]["TRUSTED_WORKFLOW_SHA"] == "${{ github.workflow_sha }}"
+    assert verify["run"] == 'test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"'
+    assert all("if" not in step and not step.get("continue-on-error") for step in job["steps"])
+    assert cleanup["run"] == "python .github/scripts/run_gemini_review.py cleanup"
 
 
 def test_auth_maintenance_only_runs_on_schedule_or_dispatch():
-    workflow = load_workflow("ai-review-auth-maintenance")
+    workflow = load_workflow("neon-review-auth-maintenance")
     assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
     assert set(workflow["jobs"]) == {"gemini-auth-maintenance"}
     job = workflow["jobs"]["gemini-auth-maintenance"]
     assert job["steps"][-1]["run"] == (
         "python .github/scripts/run_gemini_review.py auth-maintenance --model gemini-4-neon-high"
     )
-    assert workflow_expression(job["if"], {"vars": {"CODEX_REVIEW_ENABLED": "true"}})
+    assert workflow_expression(job["if"], {"vars": {"NEON_REVIEW_ENABLED": "true"}})
     assert not workflow_expression(
-        job["if"], {"vars": {"AI_REVIEW_ENABLED": "false", "CODEX_REVIEW_ENABLED": "true"}}
+        job["if"], {"vars": {"AI_REVIEW_ENABLED": "true", "CODEX_REVIEW_ENABLED": "true"}}
     )
 
 

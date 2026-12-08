@@ -473,9 +473,9 @@ def review(workdir: Path, model: str, effort: str, *, session_lock_fd: int | Non
     repo, number, repo_id = (os.environ[k] for k in ("GH_REPO", "PR_NUMBER", "REPOSITORY_ID"))
     base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
     with host_phase("resource reconciliation"):
-        reconcile(repo, repo_id, provider="gemini")
+        reconcile(repo, repo_id)
     with host_phase("PR session preparation"):
-        if manage_session(repo, number, repo_id, "review", head, provider="gemini") == "skipped":
+        if manage_session(repo, number, repo_id, "review", head) == "skipped":
             return False
     volume = f"pypto-gemini-sessions-{repo_id}-{number}"
     with host_phase("checkpoint read"):
@@ -541,16 +541,11 @@ def main() -> None:
             session_lock_fd = locks.enter_context(review_lock(state, volume))
         log_phase(f"{args.command} acquired transaction lock after {time.monotonic() - waiting:.1f}s")
         if args.command == "cleanup":
-            reconcile(os.environ["GH_REPO"], os.environ["REPOSITORY_ID"], provider="gemini")
-            print(
-                manage_session(
-                    os.environ["GH_REPO"],
-                    os.environ["PR_NUMBER"],
-                    os.environ["REPOSITORY_ID"],
-                    "cleanup",
-                    provider="gemini",
-                )
-            )
+            repo, repo_id = os.environ["GH_REPO"], os.environ["REPOSITORY_ID"]
+            try:
+                reconcile(repo, repo_id)
+            finally:
+                print(manage_session(repo, os.environ["PR_NUMBER"], repo_id, "cleanup"))
         elif args.command == "auth-maintenance":
             with TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP"), prefix="gemini-auth-") as empty:
                 launch(["auth-maintenance", "--model", args.model], cwd=empty)

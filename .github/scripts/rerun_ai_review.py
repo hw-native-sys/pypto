@@ -73,7 +73,7 @@ def snapshot_matches(repo: str, run: dict, pr: dict) -> bool:
         page += 1
     candidates = []
     for artifact in artifacts:
-        # Reruns execute the original workflow revision. Older artifact names identify runs that start Codex.
+        # Both the workflow identity and its routing artifact must match before replay.
         match = re.fullmatch(rf"gemini-review-(target|context)-{run['id']}-([0-9]+)", artifact["name"])
         if match and not artifact["expired"]:
             candidates.append((int(match[2]), match[1] == "target", artifact))
@@ -179,7 +179,7 @@ def matching_run(repo: str, run: dict, pr: dict) -> bool:
     """Only rerun a Gemini-only workflow for the same PR revision."""
     if not (
         run["event"] == "pull_request_target"
-        and is_review_workflow(run["path"], include_legacy=False)
+        and is_review_workflow(run["path"])
         and run["repository"]["full_name"] == repo
     ):
         return False
@@ -210,7 +210,8 @@ def route_review(repo: str, pr: dict) -> bool:
             return True
         token = os.environ.get("AI_REVIEW_RERUN_TOKEN")
         if not token:
-            raise ValueError("Set AI_REVIEW_RERUN_TOKEN with repository Actions: write to rerun PR checks")
+            report("No rerun token configured; starting a standalone Neon review of the current PR head.")
+            return False
         # The rerun endpoint returns an empty 201 response, not JSON. Use a
         # dedicated token so workflow-trigger suppression cannot swallow the run.
         subprocess.run(

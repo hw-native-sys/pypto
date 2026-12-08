@@ -1,0 +1,36 @@
+name: Neon Review Cleanup
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  gemini-cleanup-sessions:
+    runs-on: [self-hosted, Linux, ARM64, cpu-codex]
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      # On a fork merge, the trusted event commit can also be the PR's merge_commit_sha.
+      # Use checkout's default event revision and verify it before running cleanup.
+      - name: Check out trusted cleanup scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify cleanup scripts match the workflow revision
+        env:
+          TRUSTED_WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: test "$(git rev-parse HEAD)" = "$TRUSTED_WORKFLOW_SHA"
+      - name: Remove the closed PR's Gemini session
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPOSITORY_ID: ${{ github.repository_id }}
+        run: python .github/scripts/run_gemini_review.py cleanup

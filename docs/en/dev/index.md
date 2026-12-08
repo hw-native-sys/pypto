@@ -294,7 +294,7 @@ The external `pr-rerun` service remains unchanged: it can still rerun eligible
 ordinary PR CI, but does not discover/authorize these dispatched full runs.
 
 `main` pushes and manual full runs without PR inputs execute `CI Full`.
-Daily CI and AI Review keep their existing policies. Manual PR inputs are
+Daily CI and Neon Review keep their existing policies. Manual PR inputs are
 intended for the comment handler; leave all four empty to run CI against main.
 Publishers accept full runs created in either `ci-full.yml` or the former
 combined `ci.yml`, verifying each path against its workflow ID. Older run IDs
@@ -338,14 +338,14 @@ This implementation targets the current PR merge flow, not merge queues;
 
 ## Automated PR Review
 
-The `AI Review` GitHub Actions workflow reviews only non-draft pull requests targeting `main` when
+The `Neon Review` GitHub Actions workflow reviews only non-draft pull requests targeting `main` when
 they are opened, reopened, updated, or marked ready for review. It uses the
 trusted workflow from the default branch, checks out the pull request head as
 untrusted input, and posts the result from a separate GitHub-hosted job.
-These PR events create three checks. After `prepare` authorizes the PR, `gemini-review` sends the
+These PR events create three checks. After `prepare` authorizes the PR, `neon-review` sends the
 source, the diff for this review round and PR discussion to Gemini Neon. The `publish` job posts
-one review on the examined commit. A passing result on an eligible PR produces an **AI Review**
-approval from `github-actions[bot]`. Other valid results appear under **Gemini Review**.
+one **Neon Review** on the examined commit. For an eligible PR, a complete passing review can
+produce an approval from `github-actions[bot]`.
 
 Findings with verified diff locations appear as inline review comments, which
 can be replied to and resolved independently. Findings outside the diff, without
@@ -403,12 +403,10 @@ commands from other users do not start a review. After quoted text, leave a
 blank line before the command: continuation lines remain inactive until that
 boundary, even when they omit the `>` marker. Inline replies are included
 as context but do not trigger the workflow: post the command in Conversation.
-Actions also accepts the existing `@pypto-codex review` command.
 
 The comment run first looks for a verifiable `pull_request_target` run from
-`AI Review` or `AI Review Retarget` for this PR's current head and base branch. It reuses a queued/running run,
-or reruns **all jobs** of a completed run (including successful runs when a new
-assessment is requested). This updates the existing PR Actions checks and
+`Neon Review` or `Neon Review Retarget` for this PR's current head and base branch. It reuses a queued/running run,
+or, when a rerun token is configured, reruns **all jobs** of a completed run. This updates the existing PR Actions checks and
 rebuilds both context and result artifacts under the same attempt number.
 The comment run itself remains a separate, short routing run; its Actions
 summary links to the selected PR run. Requests for the same PR are serialized,
@@ -416,11 +414,9 @@ with up to 100 pending preparation jobs retained; further arrivals are canceled
 when that queue is full.
 
 Set the repository secret `AI_REVIEW_RERUN_TOKEN` to a fine-grained PAT with
-**Actions: write** for this repository. Existing installations can keep using
-`CODEX_REVIEW_RERUN_TOKEN` as a fallback. The token is
-used only by the trusted preparation step for comment commands, never passed
-to the PR checkout or review container. Missing credentials or API failures
-fail visibly instead of silently leaving PR checks unchanged. Read-only lookup
+**Actions: write** for this repository to refresh the original PR checks. Only the trusted
+comment step receives it. Without this token, the command starts a standalone Neon review
+and leaves the original checks in place. GitHub API failures are reported. Read-only lookup
 uses `GITHUB_TOKEN` with **Actions: read** and **Checks: read**.
 
 Routing starts from the PR number and fully paginates the current commit's
@@ -436,8 +432,7 @@ expires after one day. An unexpired discussion snapshot can also verify a run. I
 command falls back to standalone review and explicitly reports that existing
 PR Actions checks will not be replaced. Reruns use the original workflow revision.
 Only `gemini-review-target-*` and `gemini-review-context-*` identify runs from the Gemini-only
-workflow. On a PR with only historical Codex or joint-review runs, the command starts a standalone
-Neon review.
+workflow. A command on a PR with only retired workflow runs starts a standalone Neon review.
 
 Gemini keeps its conversation and checkpoint in two Docker volumes keyed by base repository ID
 and PR number. It passes the saved `conversation_id` to `agy --conversation`. The trusted host
@@ -446,12 +441,10 @@ supplies an incremental diff only if that head is an ancestor and the merge base
 A rewritten history, a missing or pre-Neon checkpoint, or an incomplete previous round requires a
 fresh full-PR review. The full Git history and current discussion remain available in every round.
 
-When a PR closes, `AI Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
+When a PR closes, `Neon Review Cleanup` removes `pypto-gemini-sessions-<repository-id>-<pr-number>`
 and its `-index` volume, including for drafts, merged PRs and when reviews are disabled.
-Gemini cleanup and legacy Codex cleanup run as independent jobs, each with a 30-minute timeout.
-On runners with the legacy lock, the Codex job holds it while reclaiming containers and private
-networks from completed attempts, then cleaning up the PR's old volumes. It attempts volume
-cleanup even if the first operation fails and reports failure if either operation fails.
+The 30-minute job reclaims Gemini containers and networks, then attempts to release the PR's
+volumes under the same lock even if resource reconciliation fails. Either failure fails the job.
 Gemini review and cleanup hold an exclusive lock per repository ID and PR number
 through the checkpoint update or volume removal. Different PRs can run concurrently.
 
@@ -477,8 +470,14 @@ startup before any stale-resource deletion. A runner outage can prevent the
 on that host. It does not recover temporary credential files left by a host outage.
 
 Administrators enable or disable reviews with the repository Actions variable
-`AI_REVIEW_ENABLED`. Set it to `true` to enable reviews or `false` to disable them.
-If unset, the workflow reads `CODEX_REVIEW_ENABLED`. Close-event session cleanup runs in either case.
+`NEON_REVIEW_ENABLED`. Set it to `true` to enable reviews or `false` to disable them.
+Close-event session cleanup runs in either case.
+
+Set the Neon review and approval variables before merging the cutover. When the replacement
+workflows reach `main`, new PR events and `/ai-review` use Neon. Disable the retired workflows'
+enable and approval variables at cutover if historical runs are still available for manual replay.
+The separate GitHub App handles automatic Codex reviews and `@codex review`. Disable Code Review
+for the repository in [Codex settings](https://chatgpt.com/codex/cloud/settings/code-review).
 
 The Gemini job uses the existing self-hosted runner labelled `Linux`, `ARM64` and `cpu-codex`.
 The trusted driver uses GitHub CLI (`gh`) for host-side state checks and the installed launcher at
@@ -569,17 +568,14 @@ Gemini gets three result-upload attempts, each limited to two minutes. After fai
 uploads fail, the Gemini check fails and the publisher withdraws any earlier automatic approval
 on the current revision.
 
-`AI Review Auth Maintenance` runs weekly or via **Run workflow**. The Gemini launcher's
+`Neon Review Auth Maintenance` runs weekly or via **Run workflow**. The Gemini launcher's
 `auth-maintenance` command runs a trusted prompt with no PR mounts and persists any required
 Google token refresh under its OAuth lock. Review containers use temporary credential snapshots.
 
 ### Automatic approval
 
-Set the repository Actions variable `AI_REVIEW_AUTO_APPROVE=true` and allow GitHub Actions
-to create and approve pull requests. Set it to `false` for feedback only. During migration,
-clear `CODEX_REVIEW_AUTO_APPROVE` so manual reruns of historical Codex-only workflows
-cannot issue approvals. The new workflow falls back to that variable only when the new
-variable is unset. Required CI checks still apply.
+Set the repository Actions variable `NEON_REVIEW_AUTO_APPROVE=true` and allow GitHub Actions
+to create and approve pull requests. Set it to `false` for feedback only. Required CI checks still apply.
 PRs authored by `github-actions[bot]` receive comments instead of approvals,
 because GitHub does not allow authors to approve their own PRs.
 
@@ -608,9 +604,9 @@ if an update raced with publication or verification failed. A replacement review
 withdraws this workflow's earlier approval even if Gemini fails or the artifact is missing.
 The workflow preserves human approvals.
 
-`AI Review Retarget` handles PR edits. When the base branch changes,
+`Neon Review Retarget` handles PR edits. When the base branch changes,
 its GitHub-hosted job runs only trusted workflow-revision code and
-revokes its Gemini, joint and historical Codex approvals, even when reviews are disabled, the
+revokes active approvals issued by this workflow or its predecessor, even when reviews are disabled, the
 PR is a draft, or a bot retargets it. A fresh eligible review starts only after
 invalidation succeeds. Title/body-only edits do not start review or cancel an
 existing review. Invalidation has a separate concurrency group that does not

@@ -21,9 +21,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 from urllib.parse import quote
 
-# Historical workflows also look for this marker when dismissing an approval.
-APPROVAL_MARKER = "<!-- pypto-codex-review -->"
 GEMINI_MARKER = "<!-- pypto-gemini-review -->"
+# Read the retired marker only to withdraw approvals issued before the cutover.
+PRIOR_APPROVAL_MARKERS = (GEMINI_MARKER, "<!-- pypto-codex-review -->")
 TRIGGER_SCOPES = ("mainline_dsl", "common_edge", "changed_public_api", "raw_ir_or_synthetic")
 MAX_BYTES = 60000
 DIFF_READ_ERRORS = (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError)
@@ -50,14 +50,17 @@ class ReviewFormatError(ValueError):
         super().__init__(f"field={field} reason={reason} expected={expected} actual={actual}")
 
 
-def is_review_workflow(path: object, *, include_legacy: bool = True) -> bool:
-    """Match the exact caller workflow path reported by Actions, optionally suffixed with @ref."""
+def is_review_workflow(path: object, *, include_previous_names: bool = False) -> bool:
+    """Recognize Neon entry points. Old names are valid only for reclaiming Gemini resources."""
     if not isinstance(path, str):
         return False
     workflow = path.partition("@")[0]
-    if workflow == ".github/workflows/codex-review.yml":
-        return include_legacy
-    return workflow in (".github/workflows/ai-review.yml", ".github/workflows/ai-review-retarget.yml")
+    if workflow in (".github/workflows/neon-review.yml", ".github/workflows/neon-review-retarget.yml"):
+        return True
+    return include_previous_names and workflow in (
+        ".github/workflows/ai-review.yml",
+        ".github/workflows/ai-review-retarget.yml",
+    )
 
 
 def github_api(endpoint: str, payload: dict | None = None, *, paginate: bool = False) -> Any:
@@ -305,7 +308,7 @@ def render_findings(
             continue
         if location:
             path, line, side = location["path"], location["line"], location["side"]
-            body = f"{GEMINI_MARKER}\n**Gemini Review**\n\n{text}"
+            body = f"{GEMINI_MARKER}\n**Neon Review**\n\n{text}"
             key = (path, line, side, body)
             if (side, line) in anchors.get(path, set()):
                 if key in seen:
@@ -417,7 +420,7 @@ def revoke_approvals(repo: str, number: str) -> None:
         if (
             previous["user"]["login"] == "github-actions[bot]"
             and previous["state"] == "APPROVED"
-            and (previous["body"] or "").startswith(APPROVAL_MARKER)
+            and (previous["body"] or "").startswith(PRIOR_APPROVAL_MARKERS)
         ):
             command = [
                 "gh",
@@ -487,9 +490,8 @@ def publish(
             reason = "Cannot verify that the reviewed PR diff is current"
             approve = False
             findings_body, comments = render_findings(repo, endpoint, head, None, review["findings"])
-    marker, heading = (APPROVAL_MARKER, "AI Review") if approve else (GEMINI_MARKER, "Gemini Review")
     body = (
-        f"{marker}\n## {heading}\n\nReviewed `{head}` against base `{base}`. "
+        f"{GEMINI_MARKER}\n## Neon Review\n\nReviewed `{head}` against base `{base}`. "
         f"Review verdict: `{review['verdict']}`.\n\n"
         f"<pre>{html.escape(review['summary'], quote=False)}</pre>{findings_body}"
     )

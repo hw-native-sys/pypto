@@ -1,4 +1,4 @@
-name: AI Review Auth Maintenance
+name: Neon Review Auth Maintenance
 
 on:
   schedule:
@@ -9,7 +9,7 @@ permissions: {}
 
 jobs:
   gemini-auth-maintenance:
-    if: (vars.AI_REVIEW_ENABLED || vars.CODEX_REVIEW_ENABLED) == 'true'
+    if: vars.NEON_REVIEW_ENABLED == 'true'
     runs-on: [self-hosted, Linux, ARM64, cpu-codex]
     timeout-minutes: 10
     permissions:

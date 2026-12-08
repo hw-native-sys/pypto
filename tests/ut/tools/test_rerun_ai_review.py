@@ -53,7 +53,7 @@ def run(pr):
     return {
         "id": 123,
         "event": "pull_request_target",
-        "path": ".github/workflows/ai-review.yml",
+        "path": ".github/workflows/neon-review.yml",
         "head_sha": pr["head"]["sha"],
         "head_branch": "feature",
         "head_repository": {"id": 12},
@@ -138,7 +138,9 @@ def test_wrong_run_never_reads_artifact(router, run, pr, monkeypatch, field, val
     "path,reruns",
     [
         ("codex-review.yml@" + "b" * 40, False),
-        ("ai-review-retarget.yml@refs/heads/main", True),
+        ("ai-review.yml", False),
+        ("ai-review-retarget.yml@refs/heads/main", False),
+        ("neon-review-retarget.yml@refs/heads/main", True),
     ],
 )
 def test_routes_only_to_current_review_workflows(router, run, pr, api, monkeypatch, path, reruns):
@@ -149,10 +151,11 @@ def test_routes_only_to_current_review_workflows(router, run, pr, api, monkeypat
     assert requested == (["repos/owner/repo/actions/runs/123/rerun"] if reruns else [])
 
 
-def test_missing_credential_is_an_error_not_silent_fallback(router, pr, api, monkeypatch):
+def test_missing_rerun_token_starts_standalone_neon_review(router, pr, api, monkeypatch, capsys):
     monkeypatch.delenv("AI_REVIEW_RERUN_TOKEN")
-    with pytest.raises(ValueError, match="AI_REVIEW_RERUN_TOKEN"):
-        router.route_review("owner/repo", pr)
+    monkeypatch.setattr(router.subprocess, "run", lambda *a, **kw: pytest.fail("Unexpected rerun"))
+    assert not router.route_review("owner/repo", pr)
+    assert "starting a standalone Neon review" in capsys.readouterr().out
 
 
 def test_rerun_api_failure_propagates(router, pr, api, monkeypatch):
@@ -473,7 +476,7 @@ def test_oversized_snapshot_is_rejected_before_download(router, run, pr, monkeyp
 
 def test_workflow_limits_token_to_trusted_step():
     root = Path(__file__).resolve().parents[3]
-    workflow = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())
+    workflow = yaml.safe_load((root / ".github/workflows/neon-review.yml").read_text())
     jobs = workflow["jobs"]
     prepare = jobs["prepare"]
     assert prepare["permissions"]["actions"] == "read"
@@ -482,8 +485,7 @@ def test_workflow_limits_token_to_trusted_step():
     assert prepare["concurrency"]["queue"] == "max"
     context = next(step for step in prepare["steps"] if step.get("id") == "context")
     assert context["env"]["AI_REVIEW_RERUN_TOKEN"] == (
-        "${{ github.event_name == 'issue_comment' && "
-        "(secrets.AI_REVIEW_RERUN_TOKEN || secrets.CODEX_REVIEW_RERUN_TOKEN) || '' }}"
+        "${{ github.event_name == 'issue_comment' && secrets.AI_REVIEW_RERUN_TOKEN || '' }}"
     )
     assert all("REVIEW_RERUN_TOKEN" not in json.dumps(job) for name, job in jobs.items() if name != "prepare")
     identity = next(step for step in prepare["steps"] if step["name"] == "Upload review routing identity")

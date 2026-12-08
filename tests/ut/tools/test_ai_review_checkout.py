@@ -64,7 +64,7 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
     root = Path(__file__).resolve().parents[3]
     monkeypatch.syspath_prepend(str(root / ".github/scripts"))
     driver = importlib.import_module("run_gemini_review")
-    job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    job = yaml.safe_load((root / ".github/workflows/neon-review.yml").read_text())["jobs"]["gemini"]
     assert job["timeout-minutes"] == job["steps"][0]["env"]["JOB_TIMEOUT_MINUTES"] == 50
     steps = {step.get("id"): step for step in job["steps"]}
     assert "GIT_CONFIG_GLOBAL" not in job["env"]
@@ -138,15 +138,8 @@ def test_gemini_workflow_resumes_only_a_validated_pr_session(tmp_path, review_hi
             saved[name] = session
         return saved.get(name)
 
-    def authorize(repo, number, repo_id, mode, sha, *, provider):
-        assert (repo, number, repo_id, mode, sha, provider) == (
-            "owner/repo",
-            "12",
-            "42",
-            "review",
-            head,
-            "gemini",
-        )
+    def authorize(repo, number, repo_id, mode, sha):
+        assert (repo, number, repo_id, mode, sha) == ("owner/repo", "12", "42", "review", head)
         return "ready"
 
     monkeypatch.setattr(driver, "reconcile", lambda *args, **kwargs: None)
@@ -554,7 +547,7 @@ def test_gemini_retries_only_a_budgeted_transient_failure(
 )
 def test_gemini_source_fetch_retries_transport_errors_only(tmp_path, message, delays):
     root = Path(__file__).resolve().parents[3]
-    job = yaml.safe_load((root / ".github/workflows/ai-review.yml").read_text())["jobs"]["gemini"]
+    job = yaml.safe_load((root / ".github/workflows/neon-review.yml").read_text())["jobs"]["gemini"]
     step = next(step for step in job["steps"] if step.get("id") == "workspace")
     shim = """
 git() {
@@ -581,9 +574,51 @@ sleep() { echo "$1" >> "$RUNNER_TEMP/delays"; }
     assert (waits.read_text().splitlines() if waits.exists() else []) == delays
 
 
+@pytest.mark.parametrize(
+    "resources_fail,volumes_fail", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_neon_close_attempts_volume_cleanup_under_the_pr_lock(
+    tmp_path, monkeypatch, resources_fail, volumes_fail
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / ".github/scripts"))
+    driver = importlib.import_module("run_gemini_review")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(driver.os, "umask", lambda _: 0o077)
+    monkeypatch.setattr(sys, "argv", ["run_gemini_review.py", "cleanup"])
+    for key, value in {"GH_REPO": "owner/repo", "REPOSITORY_ID": "42", "PR_NUMBER": "12"}.items():
+        monkeypatch.setenv(key, value)
+    calls = []
+    lock_path = tmp_path / ".local/state/pypto-gemini-review/pr-locks/42-12.lock"
+
+    def record(operation, fail):
+        with lock_path.open() as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        calls.append(operation)
+        if fail:
+            raise RuntimeError(operation)
+
+    def reconcile(repo, repo_id):
+        assert (repo, repo_id) == ("owner/repo", "42")
+        record("resources", resources_fail)
+
+    def manage(repo, number, repo_id, mode):
+        assert (repo, number, repo_id, mode) == ("owner/repo", "12", "42", "cleanup")
+        record("volumes", volumes_fail)
+        return "removed"
+
+    monkeypatch.setattr(driver, "reconcile", reconcile)
+    monkeypatch.setattr(driver, "manage_session", manage)
+    if resources_fail or volumes_fail:
+        with pytest.raises(RuntimeError, match="volumes" if volumes_fail else "resources"):
+            driver.main()
+    else:
+        driver.main()
+    assert calls == ["resources", "volumes"]
+
+
 def test_gemini_auth_maintenance_runs_without_pr_data(tmp_path):
     root = Path(__file__).resolve().parents[3]
-    workflow = yaml.safe_load((root / ".github/workflows/ai-review-auth-maintenance.yml").read_text())
+    workflow = yaml.safe_load((root / ".github/workflows/neon-review-auth-maintenance.yml").read_text())
     step = workflow["jobs"]["gemini-auth-maintenance"]["steps"][-1]
     launcher = tmp_path / ".local/share/pypto-gemini-review/run"
     launcher.parent.mkdir(parents=True)

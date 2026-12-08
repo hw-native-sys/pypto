@@ -1,4 +1,4 @@
-name: AI Review
+name: Neon Review
 
 # This file must already exist on the default branch of the base repository.
 # The trusted runner prepares the PR source for a read-only mount in the review container.
@@ -17,9 +17,9 @@ jobs:
   prepare:
     # Only these trusted entry points own review runs and their runner resources.
     if: >-
-      (github.workflow_ref == format('{0}/.github/workflows/ai-review.yml@{1}', github.repository, github.ref) ||
-       github.workflow_ref == format('{0}/.github/workflows/ai-review-retarget.yml@{1}', github.repository, github.ref)) &&
-      (vars.AI_REVIEW_ENABLED || vars.CODEX_REVIEW_ENABLED) == 'true' &&
+      (github.workflow_ref == format('{0}/.github/workflows/neon-review.yml@{1}', github.repository, github.ref) ||
+       github.workflow_ref == format('{0}/.github/workflows/neon-review-retarget.yml@{1}', github.repository, github.ref)) &&
+      vars.NEON_REVIEW_ENABLED == 'true' &&
       ((github.event_name == 'pull_request_target' &&
         github.event.pull_request.base.ref == 'main' &&
         github.event.pull_request.draft == false &&
@@ -29,8 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      # Share the queue with reruns that use a pre-migration workflow revision.
-      group: codex-prepare-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
+      group: neon-prepare-${{ github.event.pull_request.number || github.event.issue.number || github.run_id }}
       queue: max
       cancel-in-progress: false
     permissions:
@@ -56,11 +55,8 @@ jobs:
         id: context
         env:
           GH_TOKEN: ${{ github.token }}
-          AI_REVIEW_RERUN_TOKEN: >-
-            ${{ github.event_name == 'issue_comment' &&
-            (secrets.AI_REVIEW_RERUN_TOKEN || secrets.CODEX_REVIEW_RERUN_TOKEN) || '' }}
+          AI_REVIEW_RERUN_TOKEN: ${{ github.event_name == 'issue_comment' && secrets.AI_REVIEW_RERUN_TOKEN || '' }}
         run: python .github/scripts/prepare_ai_review.py "$RUNNER_TEMP/discussion.json"
-      # The command router uses this prefix to skip older runs that would restart Codex.
       - name: Upload review routing identity
         if: steps.context.outputs.ready == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -79,7 +75,7 @@ jobs:
           retention-days: 1
 
   gemini:
-    name: gemini-review
+    name: neon-review
     needs: prepare
     if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.prepare.outputs.ready == 'true' }}
     runs-on: [self-hosted, Linux, ARM64, cpu-codex]
@@ -232,8 +228,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      # Historical and current publishers must serialize approval replacement for the same PR.
-      group: codex-publish-${{ needs.prepare.outputs.number }}
+      group: neon-publish-${{ needs.prepare.outputs.number }}
       cancel-in-progress: false
     permissions:
       actions: read
@@ -270,7 +265,7 @@ jobs:
         if: ${{ !cancelled() && steps.gemini_result.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
-          AUTO_APPROVE: ${{ vars.AI_REVIEW_AUTO_APPROVE || vars.CODEX_REVIEW_AUTO_APPROVE }}
+          AUTO_APPROVE: ${{ vars.NEON_REVIEW_AUTO_APPROVE }}
         run: python .github/scripts/publish_ai_review.py "$RUNNER_TEMP/gemini-review-artifact/response.txt"
 
       - name: Withdraw prior approval when the decision could not complete

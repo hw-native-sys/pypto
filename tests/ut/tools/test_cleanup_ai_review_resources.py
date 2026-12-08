@@ -19,7 +19,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
-LABEL = "org.pypto.codex-review."
+LABEL = "org.pypto.gemini-review."
 
 
 @pytest.fixture
@@ -57,7 +57,7 @@ def host(cleaner, monkeypatch):
                 return "\n".join(state[kind])
             key, expected = args[args.index("--filter") + 1].removeprefix("label=").split("=")
             prefix = key.removesuffix("repository")
-            assert args[-1] == cleaner.RESOURCE_FORMAT.replace(LABEL, prefix)
+            assert prefix == LABEL and args[-1] == cleaner.RESOURCE_FORMAT
             return "\n".join(
                 json.dumps([identity, labels.get(prefix + "run", ""), labels.get(prefix + "attempt", "")])
                 for identity, labels in state[kind].items()
@@ -82,14 +82,14 @@ def add_attempt(host, run="100", attempt="1", *, status="completed", repository=
         "id": int(run),
         "run_attempt": int(attempt),
         "repository": {"id": int(repository), "full_name": "owner/repo"},
-        "path": ".github/workflows/ai-review.yml",
+        "path": ".github/workflows/neon-review.yml",
         "status": status,
         "conclusion": "cancelled",
     }
 
 
 def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, monkeypatch):
-    add_attempt(host)
+    add_attempt(host, repository="43")
     labels = {
         "org.pypto.gemini-review.repository": "42",
         "org.pypto.gemini-review.run": "100",
@@ -120,7 +120,7 @@ def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, mon
 
     monkeypatch.setattr(cleaner, "command", racing_docker)
     monkeypatch.setattr(time, "sleep", lambda _: None)
-    cleaner.reconcile("owner/repo", "42", provider="gemini", current_attempt=("100", "1"))
+    cleaner.reconcile("owner/repo", "42", current_attempt=("100", "1"))
     assert attempts == {"sidecar": 2, "private": 2}
     assert host["removed"] == [("container", "gemini"), ("network", "private")]
     assert set(host["container"]) == {"container-100-1"}
@@ -131,9 +131,9 @@ def test_gemini_cancellation_finishes_during_launcher_cleanup(cleaner, host, mon
 @pytest.mark.parametrize(
     "conclusion,workflow",
     [
-        ("cancelled", "codex-review.yml"),
+        ("cancelled", "neon-review.yml"),
         ("failure", "ai-review.yml"),
-        ("success", "ai-review-retarget.yml"),
+        ("success", "neon-review-retarget.yml"),
         ("timed_out", "ai-review-retarget.yml@refs/heads/main"),
     ],
 )
@@ -180,7 +180,8 @@ def test_unverifiable_owner_aborts_before_any_removal(cleaner, host, error):
         {"run_attempt": 2},
         {"repository": {"id": 43, "full_name": "owner/repo"}},
         {"repository": {"id": 42, "full_name": "other/repo"}},
-        {"path": ".github/workflows/codex-review-cleanup.yml"},
+        {"path": ".github/workflows/codex-review.yml"},
+        {"path": ".github/workflows/neon-review-cleanup.yml"},
         {"path": None},
     ],
 )
@@ -194,7 +195,12 @@ def test_wrong_github_identity_never_authorizes_removal(cleaner, host, change):
 
 def test_foreign_legacy_and_shared_resources_are_untouched(cleaner, host):
     add_attempt(host, repository="43")
-    host["network"].update({"egress": {}, "codex-review-100-1-12345": {LABEL + "run": "100"}})
+    retired = {
+        "org.pypto.codex-review.repository": "42",
+        "org.pypto.codex-review.run": "100",
+        "org.pypto.codex-review.attempt": "1",
+    }
+    host["network"].update({"egress": {}, "codex-network": retired})
     host["container"].update({"relay": {}, "codex-proxy-100-1-12345": {}})
     cleaner.reconcile("owner/repo", "42")
     assert not host["removed"]
@@ -239,7 +245,7 @@ def test_failed_removal_rechecks_existence(cleaner, monkeypatch, kind, still_exi
 
 
 def test_workflow_uses_trusted_cleaner_after_gemini_runs():
-    workflow = yaml.safe_load((ROOT / ".github/workflows/ai-review.yml").read_text())
+    workflow = yaml.safe_load((ROOT / ".github/workflows/neon-review.yml").read_text())
     job = workflow["jobs"]["gemini"]
     trusted = next(step for step in job["steps"] if step.get("id") == "trusted")
     assert trusted["with"]["ref"] == "${{ github.workflow_sha }}"

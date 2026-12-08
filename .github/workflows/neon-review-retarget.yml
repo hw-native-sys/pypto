@@ -1,4 +1,4 @@
-name: AI Review Retarget
+name: Neon Review Retarget
 
 on:
   pull_request_target:
@@ -13,7 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: codex-invalidate-${{ github.event.pull_request.number }}
+      group: neon-invalidate-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -37,7 +37,7 @@ jobs:
     name: Review new target
     needs: invalidate
     if: >-
-      (vars.AI_REVIEW_ENABLED || vars.CODEX_REVIEW_ENABLED) == 'true' &&
+      vars.NEON_REVIEW_ENABLED == 'true' &&
       github.event.pull_request.base.ref == 'main' &&
       github.event.pull_request.draft == false
     # The called workflow narrows this token for each job.
@@ -47,4 +47,4 @@ jobs:
       contents: read
       issues: read
       pull-requests: write
-    uses: ./.github/workflows/ai-review.yml
+    uses: ./.github/workflows/neon-review.yml
