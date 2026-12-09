@@ -221,6 +221,7 @@ class TestL3StackedDeviceTensor:
         # PyPTO's transport selection must still fail the assertions below.
         if "device_ips" not in signature(Worker).parameters:
             pytest.skip("requires a Simpler runtime with default L3 Direct MPI")
+        pytest.importorskip("mpi4py")
         if not hasattr(_task_interface, "_MpiDirectProgress"):
             pytest.skip("requires a Simpler binding built with MPI development libraries")
         a = torch.ones((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()

@@ -1873,7 +1873,8 @@ class TestOneShotRegression:
 
 class TestWorkerConstruction:
     @pytest.mark.parametrize("native_mpi", [False, True])
-    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi):
+    @pytest.mark.parametrize("has_mpi4py", [False, True])
+    def test_selects_transport_for_installed_binding(self, monkeypatch, native_mpi, has_mpi4py):
         class LocalWorker:
             def __init__(self, *, device_ips=None, **options):
                 self.options = options
@@ -1881,9 +1882,14 @@ class TestWorkerConstruction:
         binding = SimpleNamespace(_MpiDirectProgress=object()) if native_mpi else SimpleNamespace()
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=LocalWorker))
         monkeypatch.setitem(sys.modules, "_task_interface", binding)
+        monkeypatch.setattr(
+            "pypto.runtime.distributed_runner.importlib.util.find_spec",
+            lambda name: object() if has_mpi4py else None,
+        )
         worker = _construct_worker(DistributedConfig(device_ids=[0]), "a2a3", "tensormap_and_ringbuffer", 0)
-        assert worker.options.get("l2_transport") == (None if native_mpi else "mailbox")
-        assert getattr(worker, "_pypto_uses_direct_mpi", False) is native_mpi
+        use_mpi = native_mpi and has_mpi4py
+        assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
+        assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
     def test_forwards_enable_sdma_to_simpler_worker(self, monkeypatch):
         worker_cls = MagicMock(name="simpler.Worker")

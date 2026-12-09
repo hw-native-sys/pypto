@@ -763,7 +763,9 @@ def _construct_worker(
     # The native binding exports its progress engine only when compiled with MPI.
     has_transport_selector = "device_ips" in inspect.signature(Worker).parameters
     if has_transport_selector and use_direct_mpi:
-        use_direct_mpi = hasattr(importlib.import_module("_task_interface"), "_MpiDirectProgress")
+        use_direct_mpi = importlib.util.find_spec("mpi4py") is not None and hasattr(
+            importlib.import_module("_task_interface"), "_MpiDirectProgress"
+        )
     if has_transport_selector and not use_direct_mpi:
         worker_config["l2_transport"] = "mailbox"
     worker = Worker(**worker_config)
