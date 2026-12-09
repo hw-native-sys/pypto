@@ -78,7 +78,7 @@ typed scalar 接口传入，由 Simpler 完成 ABI 编码。
 `ScalarArgument` 仅保留校验后的值和 dtype，不执行编码。
 
 Runtime 能力检查在显式 Torch kernel 初始化时执行。生命周期层支持 Worker 初始化和
-callable 注册及 eager 提交；公开算子注册和 DFX 窗口留待后续迁移。
+callable 注册及 eager 提交；公开算子注册留待后续迁移。
 
 KERNEL orchestration callable 的 signature 在 tensor direction 后追加 SCALAR 项，
 使 Simpler 能校验两个参数池的数量。PROGRAM 与 per-core 依赖 signature 仍保持仅含
@@ -105,10 +105,19 @@ session 是生命周期适配层，不是独立执行引擎。Simpler 负责 cal
 共享 `CallConfig.validate()` 在 preflight 中检查 native ring-size 约束。
 配置错误、能力缺失和 runtime 身份不匹配也在 preflight 阶段拒绝；内部异常保持原类型。
 
-配置包含 AICPU 线程数、swimlane/dep-gen、输出目录、ring task-window/heap/dep-pool
-及可选 `workspace_budget_bytes`。ring 标量广播到四个 scope-depth ring。诊断配置
-要求输出目录，本阶段只保留配置，公开 DFX 窗口后续实现。workspace budget 遵循公开
-Worker 的最小 1024 字节要求，不包含借用的 Tensor 存储。
+配置包含 AICPU 线程数、ring task-window/heap/dep-pool 以及可选的 `workspace_budget_bytes`。
+ring 标量广播到四个 scope-depth ring。workspace budget 遵循公开 Worker 的最小 1024 字节要求，
+不包含借用的 Tensor 存储。
+
+`pypto.torch.init()` 支持为 eager Kernel 执行配置五项诊断。`enable_chip_swimlane` 指定计时级别，
+`enable_dump_args` 指定参数 dump 模式（0/off、1/partial、2/hybrid、3/full），
+`enable_pmu` 指定 PMU 事件类型（0 表示关闭）。`enable_dep_gen` 采集任务依赖，
+`enable_scope_stats` 采集各 scope 的 ring 统计信息。开启任意一项都必须指定 `output_dir`。
+启用诊断后，每次 eager 调用在 `output_dir` 下独占一个 `run_XXXXXX` 子目录，从 `run_000001` 开始编号。
+进程退出时 Worker 关闭，保留的采集器将结果写入磁盘。
+
+框架图捕获要求在 `pypto.torch.init()` 时关闭诊断，因为 Simpler 的
+`register_model_destroy_notice` 在录图期间不准备诊断资源。
 
 `runtime/` 子模块记录当前 checkout 使用的 Simpler 版本。实际 native binding 的身份由
 `check_runtime_pin` 检查，包括身份缺失和显式跳过规则。能力检查要求公开 borrowed init、
@@ -215,9 +224,9 @@ UT 使用真实初始化状态转换、JIT passes/codegen、公共产物发布/�
 
 ## 原生 Torch graph capture
 
-每个 specialization 都必须先执行 eager 调用并同步，再进入 capture。`compile()` 和
+初始化时须关闭诊断。每个 specialization 都必须先执行 eager 调用并同步，再进入 capture。`compile()` 和
 `warmup()` 使用 PROGRAM contract，不能代替 Kernel 注册。capture 只查找已有 KERNEL
-specialization 和 callable，不编译、不加载新 binary、不初始化 Worker。初始化时须关闭诊断。
+specialization 和 callable，不编译、不加载新 binary、不初始化 Worker。
 如果之前的 eager 调用仍在排队或执行，Worker 会在入队前拒绝本次录图调用。
 结束录图并同步 NPU 后，可以重新录制。
 

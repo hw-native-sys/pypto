@@ -34,7 +34,7 @@ at 4.
 | 4 | IR semantics | `pypto.debug.torch_codegen` |
 | 4 | Per-pass check | `CompiledProgram.validate_ir` |
 | 4 | IR structure | `ir.compile(dump_passes=PassDumpLevel.EXPLICIT)` |
-| 5 | Runtime data | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args=1\|2)` |
+| 5 | Runtime data | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args="partial")` |
 
 ## Step 1: is the golden right?
 
@@ -195,10 +195,10 @@ pl.dump_tag(t)       # mark the tensors you care about
 cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 ```
 
-Level `1` dumps only tagged tensors; level `2` dumps every task's inputs and outputs. Read
-them with `python -m simpler_setup.tools.dump_viewer`.
+Level `1` dumps only tagged tensors. Level `2` adds metadata for every task argument.
+Level `3` dumps every task's inputs and outputs. Read them with `python -m simpler_setup.tools.dump_viewer`.
 
-> **Fatal pitfall:** a full dump (`enable_dump_args=2`) on a large workload can saturate the
+> **Fatal pitfall:** a full dump (`enable_dump_args=3`) on a large workload can saturate the
 > host-side collector (~42 MB/s drain) and get the AICPU killed by a STARS op-execute
 > timeout. Prefer level `1` plus `pl.dump_tag` on the specific tensors you are chasing.
 

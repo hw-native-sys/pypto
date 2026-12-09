@@ -63,10 +63,12 @@ from pypto import LogLevel  # noqa: E402
 from pypto.pypto_core import _clear_thread_log_level, _set_thread_log_level  # noqa: E402
 from pypto.pypto_core.passes import MemoryPlanner  # noqa: E402
 from pypto.runtime.runner import (  # noqa: E402
+    _DUMP_ARGS_CLI_HELP,
     _SWIMLANE_CLI_HELP,
     _SWIMLANE_FULL_LEVEL,
     _SWIMLANE_MAX_LEVEL,
     RunConfig,
+    _parse_dump_args_cli,
 )
 
 # Temp directories created for pre-compilation (when --save-kernels is not set).
@@ -343,12 +345,11 @@ def pytest_addoption(parser):
     parser.addoption(
         "--dump-args",
         nargs="?",
-        type=int,
+        type=_parse_dump_args_cli,
         const=1,
         default=0,
-        help="Per-task argument dump level into <work_dir>/dfx_outputs/args_dump/. "
-        "Bare flag = 1 (partial: only pl.dump_tag / dumps= marked tensors); "
-        "'--dump-args 2' = full (every task); absent = 0 (off).",
+        metavar="LEVEL",
+        help=_DUMP_ARGS_CLI_HELP,
     )
     parser.addoption(
         "--enable-dep-gen",

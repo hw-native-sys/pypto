@@ -283,7 +283,7 @@ def dump_tag(tensor: Tensor) -> Tensor:
     declaration should stick across every subsequent consumer.
 
     Use this to keep tensor dump viable on large workloads (e.g.
-    paged-attention 64bat/8192ctx) where full dump (``enable_dump_args=2``)
+    paged-attention 64bat/8192ctx) where full dump (``enable_dump_args=3``)
     saturates the host-side dump collector (~42 MB/s drain rate) by dumping
     every binding, eventually triggering a STARS op-timeout kill on the AICPU
     side. Run partial dump (``enable_dump_args=1``) and tag only the tensors
@@ -297,10 +297,9 @@ def dump_tag(tensor: Tensor) -> Tensor:
       tagged value. Tracked by **Var identity**, never by name: reassigning
       ``q`` (e.g. ``q = self.foo(q)``) produces a new value that the prior
       tag does **not** cover — re-tag it if needed.
-    * Only effective under partial dump (``RunConfig.enable_dump_args == 1``)
-      — selective dump filters within the partial pipeline. A no-op when dump
-      is off (``0``); under full dump (``2``) every binding is captured, so the
-      tag has nothing to narrow.
+    * Partial dump (1/partial) captures tagged tensors. Hybrid dump (2/hybrid)
+      also records metadata for every task argument. Full dump (3/full) captures all
+      task inputs and outputs.
     * Consumed at parse time — recorded into the consuming dispatch's
       ``dump_vars`` and emits no IR statement of its own.
 

@@ -169,14 +169,13 @@ def submit(*args: Any, **kwargs: Any) -> Any:
 
     The optional ``dumps=[...]`` kwarg is the submit-side selective tensor
     dump surface (symmetric with ``deps=``): it lists tensor arguments of
-    this submit to mark for dump (simpler#844), so an enabled dump pipeline
-    filters down to just those bindings. Each entry must be a tensor passed
+    this submit to mark for dump (simpler#844), so the runtime can collect
+    those bindings in partial and hybrid modes. Each entry must be a tensor passed
     positionally to the submitted kernel. ``dumps=`` is the explicit dump
     surface on a submit; the declarative ``pl.dump_tag(t)`` statement feeds the
-    same ``dump_vars`` set. These marks only take effect under partial dump
-    (``RunConfig.enable_dump_args == 1``); they are a no-op when dump is off
-    (``0``) and irrelevant under full dump (``2``), which captures every
-    binding regardless.
+    same ``dump_vars`` set. Partial dump (1/partial) collects marked bindings.
+    Hybrid dump (2/hybrid) also records metadata for every task argument. Full dump
+    (3/full) collects all task inputs and outputs.
 
     The optional ``allow_early_resolve=True`` kwarg (default ``False``) opts
     this task in as a speculative early-dispatch producer (simpler#1065): the

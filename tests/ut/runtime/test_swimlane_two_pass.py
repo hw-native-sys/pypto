@@ -112,13 +112,14 @@ def test_onboard_swimlane_with_explicit_dep_gen_still_one_capture():
     assert seen[0].enable_chip_swimlane == 4 and seen[0].enable_dep_gen is False
 
 
-def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass():
+@pytest.mark.parametrize("level", [1, 2, 3])
+def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass(level):
     # PMU / args-dump / scope-stats are timing-sensitive: they ride the clean
     # in-process timing pass (the subprocess capture is dep_gen-only).
     dfx = DfxOptions(
         enable_chip_swimlane=True,
         enable_pmu=2,
-        enable_dump_args=1,
+        enable_dump_args=level,
         enable_scope_stats=True,
     )
     seen, captures = _drive(dfx, "a2a3")
@@ -126,7 +127,7 @@ def test_onboard_swimlane_timing_dfx_ride_the_in_process_pass():
     assert len(seen) == 1
     timing = seen[0]
     assert timing.enable_pmu == 2
-    assert timing.enable_dump_args == 1
+    assert timing.enable_dump_args == level
     assert timing.enable_scope_stats is True
 
 

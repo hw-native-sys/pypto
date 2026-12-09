@@ -100,7 +100,7 @@ cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 Read them with `python -m simpler_setup.tools.dump_viewer`, and walk forward from the inputs
 until a tensor first disagrees with the host reference.
 
-> **Fatal pitfall:** `enable_dump_args=2` dumps every task's inputs and outputs. On a large
+> **Fatal pitfall:** `enable_dump_args=3` dumps every task's inputs and outputs. On a large
 > workload that saturates the host-side collector (~42 MB/s drain) and gets the AICPU killed
 > by a STARS op-execute timeout. Use level `1` plus `pl.dump_tag` on the tensors you are
 > chasing.

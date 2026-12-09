@@ -15,7 +15,7 @@ flag。字段名与 Simpler 保持一致；旧拼写 `enable_l2_swimlane` /
 | `RunConfig` 字段 | pytest flag | `CallConfig` 成员 | `dfx_outputs/` 下产物 | 后处理工具 |
 | ---------------- | ----------- | ----------------- | --------------------- | ---------- |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane`（= `4`）/ `--chip-swimlane-level N` | `enable_chip_swimlane`（`0` 关 .. `4` 全量） | `chip_swimlane_records.json` | `swimlane_converter` → `merged_swimlane_*.json` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]`（裸 flag = `1`） | `enable_dump_args`（`0` 关，`1` 部分，`2` 全量） | `args_dump/{args_dump.json,bin}` | `dump_viewer`（手动） |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]`（裸 flag = `1`） | `enable_dump_args`（`0/off`、`1/partial`、`2/hybrid`、`3/full`） | `args_dump/{args_dump.json,args.bin}` | `dump_viewer`（手动） |
 | `enable_pmu: int` | `--enable-pmu [N]`（裸 flag = `2`） | `enable_pmu`（`0` 关，`>0` 事件类型） | `pmu.csv` | — |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `enable_dep_gen` | `deps.json` | `deps_viewer`（手动） |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `enable_scope_stats` | `scope_stats/scope_stats.jsonl` | `scope_stats_plot`（手动） |
@@ -175,9 +175,32 @@ pytest tests/st/runtime/ \
 
 ## 选择性张量 Dump
 
-`enable_dump_args` 是一个**级别**（`0`=off、`1`=partial、`2`=full；
-`True`→`1`、`False`→`0`）。级别 `2` 会把每个 task 的每个绑定都写入
-`args_dump/`。在大规模工作负载下，host 端 dump 收集器（约 42 MB/s 排空
+Python 和命令行均支持四个 dump 级别。`0`/`off` 关闭采集，`1`/`partial` 只采集已标记的张量，
+`2`/`hybrid` 记录所有任务参数的元数据，仅写入已标记张量的数据，`3`/`full` 将每个任务的全部输入和输出写入 `args_dump/`。
+模式名称不区分大小写。Python 也接受 `False`（0）和 `True`（1）。
+
+如果此前用 `enable_dump_args=2` 或 `--dump-args 2` 进行全量 dump，请改用 `3` 或 `"full"`。
+级别 `2`（`"hybrid"`）现在会记录所有任务参数的元数据，只写入已标记张量的数据。
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+在大规模工作负载下，全量 dump 时 host 端收集器（约 42 MB/s 排空
 速率）会被打满，进而 AICPU 会被 STARS 算子执行超时机制杀掉 —— 1 GB 量级的
 KV-cache 等大绑定填充队列的速度远快于排空速度。可以用 **partial**（级别 `1`）
 并标记只关注的张量把 dump 范围收窄。提供两种入口，底层都由 runtime 的
@@ -213,9 +236,7 @@ with pl.manual_scope():
 用 `pl.dump_tag` 标记它的输入，或用 `pl.submit(..., dumps=[...])` 提交它。
 两种入口都写入消费 Call / `Submit` 的同一个 `dump_vars` attr，以 **Var 身份**
 跟踪 —— 而非名字。它像 `Submit::deps_` 一样随 SSA、内联、codegen 流动，
-因此没有模糊名字匹配、没有误报。这些标记仅在部分 dump（`enable_dump_args == 1`）
-下生效；dump 关闭（`0`）时不起作用，全量 dump（`2`）下也无意义——后者会捕获每个
-绑定。
+因此没有模糊名字匹配、没有误报。部分和混合模式均使用标记选择张量。混合模式还记录未标记的输入和输出的元数据，仅保存已标记张量的数据。
 
 `pl.dump_tag` 同样可以写在 Inline helper（`@pl.jit.inline` /
 `FunctionType.Inline`）内，对两种 kernel 调用风格都生效：

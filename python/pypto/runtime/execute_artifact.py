@@ -51,11 +51,13 @@ from pypto._artifact_contract import ArtifactExecutionMode
 from pypto._target import _parse_platform
 from pypto.ir._artifact_metadata import _COMPILED_META_FILENAME, ArtifactMetadata
 from pypto.runtime.runner import (
+    _DUMP_ARGS_CLI_HELP,
     _SWIMLANE_CLI_HELP,
     _SWIMLANE_FULL_LEVEL,
     _SWIMLANE_MAX_LEVEL,
     DfxOptions,
     _execute_golden_case,
+    _parse_dump_args_cli,
 )
 
 __all__ = ["ArtifactSetupError", "execute_artifact_dir", "execute_batch_manifest", "main"]
@@ -401,10 +403,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dump-args",
-        type=int,
+        nargs="?",
+        type=_parse_dump_args_cli,
+        const=1,
         default=0,
         metavar="LEVEL",
-        help="Per-task argument dump level (0=off, 1=partial, 2=full)",
+        help=_DUMP_ARGS_CLI_HELP,
     )
     parser.add_argument(
         "--enable-pmu", type=int, default=0, metavar="EVENT", help="AICore PMU event type (0=off)"

@@ -156,7 +156,7 @@ def test_replay_forwards_dfx_flags(tmp_path: Path) -> None:
     dfx = ec.call_args.kwargs["dfx"]
     assert dfx.enable_chip_swimlane == 4  # True normalizes to the full level
     assert dfx.enable_pmu == 2
-    assert dfx.enable_dump_args is True
+    assert dfx.enable_dump_args == 1
     assert dfx.enable_dep_gen is True
     assert dfx.enable_scope_stats is True
 
@@ -410,12 +410,25 @@ def test_cli_invokes_replay_with_dfx_flags(tmp_path: Path) -> None:
         patch.object(replay_module, "replay", side_effect=fake_replay),
         patch.object(replay_module, "_load_named_inputs_from_golden", return_value=[("a", torch.zeros(1))]),
     ):
-        rc = _main([str(work_dir), "--pmu", "2", "--swimlane", "--scope-stats", "--device-id", "5"])
+        rc = _main(
+            [
+                str(work_dir),
+                "--pmu",
+                "2",
+                "--swimlane",
+                "--dump-args",
+                "full",
+                "--scope-stats",
+                "--device-id",
+                "5",
+            ]
+        )
     assert rc == 0
     assert captured["work_dir"] == work_dir
     assert captured["recompile"] is True
     assert captured["validate"] is False
     cfg = captured["config"]
+    assert cfg.enable_dump_args == 3
     assert cfg.enable_pmu == 2
     assert cfg.enable_chip_swimlane == 4  # bare --swimlane = full level
     assert cfg.enable_scope_stats is True

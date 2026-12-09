@@ -105,7 +105,7 @@ CLI flags (forwarded to ``pypto.runtime.debug.replay._main``)
   --swimlane               chip swimlane capture at the full level (4)
   --swimlane-level N       chip swimlane level: 1=AICore timing, 2=+dispatch/finish,
                            3=+sched phases, 4=+orch phases
-  --dump-args [LEVEL]      dump per-task arguments to disk (bare=1 partial, 2 full)
+  --dump-args [LEVEL]      dump per-task arguments to disk (0/off, 1/partial (bare), 2/hybrid, 3/full)
   --dep-gen                enable dep_gen profiling
   --no-recompile           skip forced cpp-edit invalidation; compatibility checks may rebuild
   --no-rebuild-from-pto    skip ptoas/*.pto -> kernels/*.cpp rebuild

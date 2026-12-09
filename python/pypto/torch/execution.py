@@ -21,7 +21,10 @@ def init(  # noqa: PLR0913
     runtime: str = "tensormap_and_ringbuffer",
     aicpu_thread_num: int = 0,
     enable_chip_swimlane: int | bool = 0,
+    enable_dump_args: int | bool | str = 0,
+    enable_pmu: int = 0,
     enable_dep_gen: bool = False,
+    enable_scope_stats: bool = False,
     output_dir: str | Path | None = None,
     ring_task_window: int | Sequence[int] | None = None,
     ring_heap: int | Sequence[int] | None = None,
@@ -35,11 +38,19 @@ def init(  # noqa: PLR0913
     program execution are mutually exclusive, including after a failed native
     initialization or shutdown. Compilation alone does not claim either mode.
 
-    Ring sizing accepts a positive scalar or four per-depth values. Diagnostics
-    require ``output_dir``. The optional workspace budget is in bytes and is
-    passed to the public Worker. Initialize outside graph capture. Direct JIT calls
-    use this initialized Worker and the current Torch stream; compile() retains
-    explicit program semantics.
+    Eager Kernel execution supports chip timing (``enable_chip_swimlane``),
+    argument dumps (``enable_dump_args`` with modes 0/off, 1/partial, 2/hybrid,
+    and 3/full), PMU events (``enable_pmu``), task dependencies (``enable_dep_gen``),
+    and scope statistics (``enable_scope_stats``). Enabling any family requires
+    ``output_dir``. Each eager invocation with diagnostics gets a numbered
+    ``run_XXXXXX`` directory under ``output_dir``.
+    Retained diagnostics flush when the Worker closes during process shutdown.
+    Framework graph capture requires diagnostics disabled at ``pypto.torch.init()``.
+
+    Ring sizing accepts a positive scalar or four per-depth values. The optional
+    workspace budget is passed to the Worker in bytes. Initialize outside graph
+    capture. Direct JIT calls use this Worker and the current Torch stream.
+    ``compile()`` retains explicit program semantics.
     """
     from pypto.runtime.kernel import session  # noqa: PLC0415
     from pypto.runtime.kernel.context import get_process_kernel_state  # noqa: PLC0415
@@ -56,7 +67,10 @@ def init(  # noqa: PLR0913
         0 if device is None else device,
         aicpu_thread_num=aicpu_thread_num,
         enable_chip_swimlane=enable_chip_swimlane,
+        enable_dump_args=enable_dump_args,
+        enable_pmu=enable_pmu,
         enable_dep_gen=enable_dep_gen,
+        enable_scope_stats=enable_scope_stats,
         output_dir=output_dir,
         ring_task_window=ring_task_window,
         ring_heap=ring_heap,

@@ -57,7 +57,7 @@ def public_runtime(monkeypatch):
             raise AssertionError("lifecycle does not submit")
 
         def flush_diagnostics(self):
-            raise AssertionError("DFX windows are a later step")
+            raise AssertionError("L2 flushes retained diagnostics on close")
 
         def release_buffer(self, buffer):
             buffer.close()
@@ -129,6 +129,9 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
         (1024, 2048, 4096, 8192),
         16,
         4096,
+        enable_dump_args="full",
+        enable_pmu=2,
+        enable_scope_stats=True,
     )
     state = _ProcessKernelState()
     adapter = session._BorrowedWorkerSession(cfg, state)
@@ -149,6 +152,20 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     call_config = adapter.worker.config
     assert call_config.aicpu_thread_num == 4 and call_config.enable_chip_swimlane == 4
     assert call_config.enable_dep_gen and call_config.output_prefix == str(tmp_path)
+    assert (
+        call_config.enable_dump_args == 3 and call_config.enable_pmu == 2 and call_config.enable_scope_stats
+    )
+    assert cfg.enabled_dfx_families() == (
+        "enable_chip_swimlane",
+        "enable_dump_args",
+        "enable_pmu",
+        "enable_dep_gen",
+        "enable_scope_stats",
+    )
+    override = tmp_path / "override"
+    assert session.make_call_config(cfg, api.CallConfig, output_prefix=override).output_prefix == str(
+        override
+    )
     assert call_config.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
     assert call_config.runtime_env.ring_task_window == [8] * 4
     assert call_config.runtime_env.ring_dep_pool == [16] * 4
@@ -159,6 +176,33 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     assert len({e[1] for e in operations}) == 1 and operations[0][1] != caller
     assert operations[0][2] == state.generation and state.generation > 0
     assert [e[2] for e in api.events if e[0] == "bind"] == [987] * 3
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"enable_chip_swimlane": 1},
+        {"enable_dep_gen": True},
+        {"enable_dump_args": "hybrid"},
+        {"enable_pmu": 2},
+        {"enable_scope_stats": True},
+    ],
+)
+def test_retained_collector_destinations(public_runtime, tmp_path, options):
+    config = KernelConfig("a2a3", "tensormap_and_ringbuffer", 0, output_dir=tmp_path, **options)
+    adapter = session._BorrowedWorkerSession(config, _ProcessKernelState())
+    try:
+        adapter.init(config)
+        assert adapter.worker.options["collect_across_runs"] is bool(options)
+        for name in ("run_000001", "run_000002", "run_000003"):
+            dest = adapter.next_dfx_output_dir(config)
+            if options:
+                assert dest is not None and dest == tmp_path / name and dest.is_dir()
+            else:
+                assert dest is None and not any(tmp_path.iterdir())
+    finally:
+        adapter.close()
 
 
 def test_context_mismatch_and_register_error_keep_original_semantics(public_runtime, monkeypatch):

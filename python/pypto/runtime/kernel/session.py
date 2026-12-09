@@ -16,6 +16,7 @@ Simpler owns execution, callable slots and native run resources.
 
 import importlib
 import inspect
+import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -46,25 +47,57 @@ class KernelConfig:
     ring_dep_pool: int | Sequence[int] | None = None
 
     workspace_budget_bytes: int | None = None
+    enable_dump_args: int | bool | str = 0
+    enable_pmu: int = 0
+    enable_scope_stats: bool = False
 
-    def __post_init__(self) -> None:
-        from pypto.runtime.runner import _normalize_swimlane_level  # noqa: PLC0415
-
-        if self.platform != "a2a3" or self.runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
-            raise ValueError(
-                f"Kernel initialization supports a2a3 TMR/HBG, got {self.platform}/{self.runtime}"
+    def enabled_dfx_families(self) -> tuple[str, ...]:
+        return tuple(
+            name
+            for name in (
+                "enable_chip_swimlane",
+                "enable_dump_args",
+                "enable_pmu",
+                "enable_dep_gen",
+                "enable_scope_stats",
             )
+            if getattr(self, name)
+        )
+
+    def any_dfx_enabled(self) -> bool:
+        return bool(self.enabled_dfx_families())
+
+    def _normalize_dfx(self) -> None:
+        from pypto.runtime.runner import (  # noqa: PLC0415
+            _normalize_dump_args_level,
+            _normalize_swimlane_level,
+        )
+
         object.__setattr__(
             self,
             "enable_chip_swimlane",
             _normalize_swimlane_level(self.enable_chip_swimlane, "enable_chip_swimlane"),
         )
+        object.__setattr__(self, "enable_dump_args", _normalize_dump_args_level(self.enable_dump_args))
+        if not isinstance(self.enable_pmu, int) or isinstance(self.enable_pmu, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+            raise TypeError(f"enable_pmu must be an integer event type, got {self.enable_pmu!r}")
+        if self.enable_pmu < 0:
+            raise ValueError(f"enable_pmu must be nonnegative, got {self.enable_pmu!r}")
+        if type(self.enable_scope_stats) is not bool:
+            raise TypeError(f"enable_scope_stats must be bool, got {self.enable_scope_stats!r}")
         if type(self.enable_dep_gen) is not bool:
             raise TypeError(f"enable_dep_gen must be bool, got {self.enable_dep_gen!r}")
+
+    def __post_init__(self) -> None:
+        if self.platform != "a2a3" or self.runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+            raise ValueError(
+                f"Kernel initialization supports a2a3 TMR/HBG, got {self.platform}/{self.runtime}"
+            )
+        self._normalize_dfx()
         if self.output_dir is not None:
             object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser().resolve())
-        if (self.enable_chip_swimlane or self.enable_dep_gen) and self.output_dir is None:
-            raise ValueError("Kernel DFX requires output_dir when swimlane or dep_gen is enabled")
+        if self.any_dfx_enabled() and self.output_dir is None:
+            raise ValueError("Kernel DFX requires output_dir when any diagnostic family is enabled")
         if type(self.device_id) is not int or self.device_id < 0:
             raise ValueError(f"Expected a nonnegative kernel device id, got {self.device_id!r}")
         if type(self.aicpu_thread_num) is not int or self.aicpu_thread_num not in (0, 2, 3, 4, 5):
@@ -141,18 +174,23 @@ def require_runtime() -> Any:
     return SimpleNamespace(Worker=worker, CallConfig=interface.CallConfig)
 
 
-def make_call_config(config: KernelConfig, factory: Any) -> Any:
+def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str | Path | None = None) -> Any:
     """Validate the shared runtime config before native initialization claims a mode."""
     cfg = factory()
     cfg.aicpu_thread_num = config.aicpu_thread_num
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
+    cfg.enable_dump_args = config.enable_dump_args
+    cfg.enable_pmu = config.enable_pmu
     cfg.enable_dep_gen = config.enable_dep_gen
+    cfg.enable_scope_stats = config.enable_scope_stats
     for field in ("ring_task_window", "ring_heap", "ring_dep_pool"):
         value = getattr(config, field)
         if value is not None:
             setattr(cfg.runtime_env, field, list(value))
-    if config.output_dir is not None:
-        cfg.output_prefix = str(config.output_dir)
+    if output_prefix is None:
+        output_prefix = config.output_dir
+    if output_prefix is not None:
+        cfg.output_prefix = str(output_prefix)
     cfg.validate()
     return cfg
 
@@ -175,7 +213,17 @@ class _BorrowedWorkerSession:
         self._generation = state.generation
         self.capture_anchors: dict[int, CaptureResources] = {}
         self.worker: Any = None
+        self._dfx_run_seq = itertools.count(1)
         self._owner = _OwnerThread()
+
+    def next_dfx_output_dir(self, config: KernelConfig) -> Path | None:
+        """Allocate a retained collector destination while the submission lock is held."""
+        if not config.any_dfx_enabled():
+            return None
+        assert isinstance(config.output_dir, Path)  # Resolved by KernelConfig.
+        run_dir = config.output_dir / f"run_{next(self._dfx_run_seq):06d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir
 
     def check_context(self) -> None:
         if self._native.borrow_context(self._device_id) != self._context:
@@ -209,7 +257,7 @@ class _BorrowedWorkerSession:
             runtime=config.runtime,
             device_id=config.device_id,
             enable_sdma=False,
-            collect_across_runs=bool(config.enable_chip_swimlane or config.enable_dep_gen),
+            collect_across_runs=config.any_dfx_enabled(),
             **options,
         )
         self.worker.init(prewarm_config=cfg, borrowed_context_generation=self._generation)

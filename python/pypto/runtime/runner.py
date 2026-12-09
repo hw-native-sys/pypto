@@ -32,6 +32,7 @@ Compilation is :func:`pypto.ir.compile`'s job; nothing here compiles for you.
     compiled(a, b, c, config=config)
 """
 
+import argparse
 import functools
 import importlib.util
 import inspect
@@ -135,6 +136,40 @@ _SWIMLANE_ALIAS_DEPRECATION = (
     "runtime artifact is chip_swimlane_records.json. The alias will be removed in "
     "a future release."
 )
+
+
+_DUMP_ARGS_MODES = {"off": 0, "partial": 1, "hybrid": 2, "full": 3}
+_DUMP_ARGS_MAX_LEVEL = 3
+_DUMP_ARGS_CLI_HELP = (
+    "Per-task argument dump level. 0/off disables dumping (default), "
+    "1/partial dumps tagged arguments (bare flag), 2/hybrid adds metadata for every task argument, "
+    "and 3/full dumps all task inputs and outputs."
+)
+
+
+def _normalize_dump_args_level(value: int | bool | str, *, source: str = "enable_dump_args") -> int:
+    """Return the Simpler dump level for a Python configuration value."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        if 0 <= value <= _DUMP_ARGS_MAX_LEVEL:
+            return int(value)
+    elif isinstance(value, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Validate untyped callers.
+        level = _DUMP_ARGS_MODES.get(value.strip().lower())
+        if level is not None:
+            return level
+    else:
+        raise TypeError(f"{source} must be an int, bool, or str, got {type(value).__name__}")
+    raise ValueError(f"{source} must be 0/1/2/3 or off/partial/hybrid/full, got {value!r}")
+
+
+def _parse_dump_args_cli(value: str) -> int:  # pyright: ignore[reportUnusedFunction]
+    """Accept numeric levels as strings at CLI entry points."""
+    token = value.strip()
+    try:
+        return _normalize_dump_args_level(int(token) if token in ("0", "1", "2", "3") else token)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _normalize_swimlane_level(value: int | bool, source: str) -> int:
@@ -268,10 +303,11 @@ class RunConfig:
             ``python -m simpler_setup.tools.dump_viewer``. Mirrors
             ``--dump-args``:
 
-            * ``0`` / ``False`` — off (no dump).
-            * ``1`` / ``True`` — **partial**: only the tensors marked via the
+            * ``0`` / ``"off"`` / ``False`` disables dumping.
+            * ``1`` / ``"partial"`` / ``True`` dumps only the tensors marked via the
               DSL marker ``pl.dump_tag(t)`` (or ``pl.submit(..., dumps=[...])``).
-            * ``2`` — **full**: every task's tensor inputs and outputs.
+            * ``2`` / ``"hybrid"`` records metadata for every task argument and dumps tagged tensor payloads.
+            * ``3`` / ``"full"`` dumps every task's tensor inputs and outputs.
 
             Full dump on a large workload can saturate the host-side dump
             collector (~42 MB/s drain rate) and get the AICPU killed by a STARS
@@ -384,7 +420,7 @@ class RunConfig:
     # spelling ``enable_l2_swimlane`` is still accepted; see the deprecation
     # shim installed just below the class.
     enable_chip_swimlane: int | bool = 0
-    enable_dump_args: int = 0  # 0=off, 1=partial (dump_tag-marked), 2=full
+    enable_dump_args: int | bool | str = 0  # 0/off, 1/partial, 2/hybrid, 3/full
     enable_pmu: int = 0
     enable_dep_gen: bool = False
     enable_scope_stats: bool = False
@@ -438,7 +474,7 @@ class RunConfig:
             save_kernels_dir: str | None = ...,
             codegen_only: bool = ...,
             enable_chip_swimlane: int | bool = ...,
-            enable_dump_args: int = ...,
+            enable_dump_args: int | bool | str = ...,
             enable_pmu: int = ...,
             enable_dep_gen: bool = ...,
             enable_scope_stats: bool = ...,
@@ -487,6 +523,8 @@ class RunConfig:
         self.enable_chip_swimlane = _normalize_swimlane_level(
             self.enable_chip_swimlane, "enable_chip_swimlane"
         )
+
+        self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -840,7 +878,7 @@ class DfxOptions:
 
     # Collection level (0=off .. 4=full); ``__post_init__`` normalizes a bool.
     enable_chip_swimlane: int | bool = 0
-    enable_dump_args: int = 0  # 0=off, 1=partial, 2=full
+    enable_dump_args: int | bool | str = 0  # 0/off, 1/partial, 2/hybrid, 3/full
     enable_pmu: int = 0
     enable_dep_gen: bool = False
     enable_scope_stats: bool = False
@@ -855,10 +893,12 @@ class DfxOptions:
             _normalize_swimlane_level(self.enable_chip_swimlane, "enable_chip_swimlane"),
         )
 
+        object.__setattr__(self, "enable_dump_args", _normalize_dump_args_level(self.enable_dump_args))
+
     def any(self) -> bool:
         return (
             self.enable_chip_swimlane > 0
-            or self.enable_dump_args > 0
+            or bool(self.enable_dump_args)
             or self.enable_pmu > 0
             or self.enable_dep_gen
             or self.enable_scope_stats
@@ -1570,7 +1610,7 @@ def _collect_dfx_artifacts(
             f"  # --engine choices: dot | sfdp | fdp | neato | circo | twopi"
         )
 
-    if dfx.enable_dump_args > 0 and (dfx_dir / "args_dump" / "args_dump.json").exists():
+    if dfx.enable_dump_args and (dfx_dir / "args_dump" / "args_dump.json").exists():
         # ``dump_viewer`` is interactive; leave the artefact in place and
         # point the user at the inspection command.
         print(

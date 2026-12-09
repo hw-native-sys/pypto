@@ -70,7 +70,7 @@ cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 
 用 `python -m simpler_setup.tools.dump_viewer` 查看，从输入开始往前走，直到某个张量第一次与主机参考不符。
 
-> **致命陷阱：** `enable_dump_args=2` 会 dump 每个任务的全部输入输出。在大负载上这会打满主机侧收集器（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。请用等级 `1` 加上对目标张量的 `pl.dump_tag`。
+> **致命陷阱：** `enable_dump_args=3` 会 dump 每个任务的全部输入输出。在大负载上这会打满主机侧收集器（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。请用等级 `1` 加上对目标张量的 `pl.dump_tag`。
 
 ## 五例的共同点
 

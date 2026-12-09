@@ -112,7 +112,8 @@ worker 的 setup 是按 worker 而非按 program 计的。若干 program 注册�
 同一族里还有两个开关，面向正确性而非速度：
 
 - **`enable_dump_args=1`** 只 dump 你用 `pl.dump_tag(t)`（或 `pl.submit(..., dumps=[...])`）标记的张量，落到 `<work_dir>/dfx_outputs/args_dump/`。用 `python -m simpler_setup.tools.dump_viewer` 查看。
-- **`enable_dump_args=2`** dump 每个任务的全部输入输出。
+- **`enable_dump_args=2`** 还会记录所有任务参数的元数据。
+- **`enable_dump_args=3`** dump 每个任务的全部输入输出。
 
 > **致命陷阱：** 在大负载上做全量 dump 会把主机侧收集器打满（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。优先用等级 1 加上对具体张量的 `pl.dump_tag(t)`。
 

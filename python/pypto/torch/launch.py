@@ -10,7 +10,10 @@
 """Submit eager kernels at the Torch host-queue boundary using public Worker APIs."""
 
 import importlib
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pypto.runtime.kernel.session import KernelConfig
 
 
 def _load_native() -> Any:
@@ -29,11 +32,11 @@ def _load_native() -> Any:
     return native
 
 
-def _check_capture(stream_id: int, device: int, config: Any) -> int:
+def _check_capture(stream_id: int, device: int, config: "KernelConfig") -> int:
     native = _load_native()
     if not native.check_call(stream_id, device):
         return 0
-    if config.enable_chip_swimlane or config.enable_dep_gen:
+    if config.any_dfx_enabled():
         raise ValueError("Kernel graph capture requires diagnostics disabled at pypto.torch.init")
     if not all(callable(getattr(native, name, None)) for name in ("capture_model", "recording_on_stream")):
         raise NotImplementedError("Kernel capture requires capture stream queries; rebuild the Torch adapter")
@@ -105,7 +108,8 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
             anchor = session.capture_anchors.get(capturing)
             if anchor is not None and anchor.stream != caller_stream and not anchor.native._model_destroyed():
                 raise ValueError("Record PyPTO calls for one graph on a single NPU stream")
-        call_config = make_call_config(config, session._api.CallConfig)
+        output_prefix = session.next_dfx_output_dir(config)
+        call_config = make_call_config(config, session._api.CallConfig, output_prefix=output_prefix)
         tensors = [arg.tensor for arg in frame.tensors]
         arguments = BorrowedArguments(frame, session.sources, session.device_location)
 

@@ -58,11 +58,13 @@ from pypto.runtime._binary_cache import binary_context_lock, invalidate_binary_c
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from pypto.runtime.device_tensor import DeviceTensor
 from pypto.runtime.runner import (
+    _DUMP_ARGS_CLI_HELP,
     _SWIMLANE_CLI_HELP,
     _SWIMLANE_FULL_LEVEL,
     _SWIMLANE_MAX_LEVEL,
     RunConfig,
     _execute_compiled,
+    _parse_dump_args_cli,
 )
 
 __all__ = ["replay", "invalidate_binary_cache"]
@@ -361,12 +363,11 @@ def _main(
     parser.add_argument(
         "--dump-args",
         nargs="?",
-        type=int,
+        type=_parse_dump_args_cli,
         const=1,
         default=0,
         metavar="LEVEL",
-        help="Per-task argument dump level: bare flag = 1 (partial, dump_tag-marked), "
-        "2 = full (every task), absent = 0 (off)",
+        help=_DUMP_ARGS_CLI_HELP,
     )
     parser.add_argument("--dep-gen", action="store_true", help="Enable dep_gen profiling")
     parser.add_argument("--scope-stats", action="store_true", help="Enable scope_stats profiling")

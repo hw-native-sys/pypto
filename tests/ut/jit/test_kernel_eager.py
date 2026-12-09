@@ -475,9 +475,19 @@ def test_automatic_capture_cleanup_failure_retains_owners_and_refuses_new_enqueu
     assert ticket.retired and env.state.state is KernelState.CLOSED
 
 
-def test_capture_rejects_diagnostics_before_compilation(eager_env, copy_kernel, tmp_path):
+@pytest.mark.parametrize(
+    "family,value",
+    [
+        ("enable_chip_swimlane", 1),
+        ("enable_dump_args", 1),
+        ("enable_pmu", 1),
+        ("enable_dep_gen", True),
+        ("enable_scope_stats", True),
+    ],
+)
+def test_capture_rejects_diagnostics_before_compilation(eager_env, copy_kernel, tmp_path, family, value):
     env = eager_env
-    env.init(enable_chip_swimlane=1, output_dir=tmp_path)
+    env.init(output_dir=tmp_path, **{family: value})
     env.capture = 42
     with pytest.raises(ValueError, match="diagnostics disabled"):
         copy_kernel(env.tensor(), 1, env.tensor())

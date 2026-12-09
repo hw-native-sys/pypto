@@ -108,7 +108,7 @@ per-core dependency signatures retain their tensor-only convention.
 
 Runtime capability checks run at explicit Torch kernel initialization. The lifecycle
 layer supports Worker initialization, callable registration and eager submission.
-Public operator registration and DFX windows remain separate migration steps.
+Public operator registration is a separate migration step.
 
 ## Process initialization and lifecycle
 
@@ -134,12 +134,23 @@ constraints during preflight. Invalid configuration, missing capabilities and st
 runtime identity also fail during preflight. Internal/runtime exceptions retain
 their original types.
 
-The configuration includes AICPU threads, swimlane/dep-gen settings, output
-directory, ring task-window/heap/dependency-pool sizing and an optional
-`workspace_budget_bytes`. Ring scalars broadcast to four scope-depth rings.
-Diagnostics require an output directory; this step reserves the configuration,
-while public DFX windows are a later step. The workspace budget follows the
-public Worker's minimum of 1024 bytes and excludes borrowed tensor storage.
+The configuration includes AICPU threads, ring task-window/heap/dependency-pool sizing
+and an optional `workspace_budget_bytes`. Ring scalars broadcast to four scope-depth
+rings. The workspace budget follows the public Worker's minimum of 1024 bytes and
+excludes borrowed tensor storage.
+
+`pypto.torch.init()` supports five diagnostic families for eager Kernel execution.
+`enable_chip_swimlane` selects a timing level, `enable_dump_args` selects an argument dump mode
+(0/off, 1/partial, 2/hybrid, 3/full), and `enable_pmu` selects a PMU event type
+(0 disables it). `enable_dep_gen` collects task dependencies and
+`enable_scope_stats` collects per-scope ring statistics. Enabling any family
+requires `output_dir`. Each eager invocation with diagnostics uses a separate
+`run_XXXXXX` subdirectory under `output_dir`, starting at `run_000001`.
+Retained collectors write their artifacts when the Worker closes at process shutdown.
+
+Framework graph capture requires diagnostics disabled at `pypto.torch.init()`
+because Simpler's `register_model_destroy_notice` does not prepare diagnostic
+resources during recording.
 
 The `runtime/` submodule records the Simpler revision for this checkout. The `check_runtime_pin`
 policy remains authoritative for the installed native binding, including its
@@ -276,10 +287,11 @@ queue-drain regressions; skipped cases do not establish device correctness.
 
 ## Native Torch graph capture
 
-Call each specialization eagerly and synchronize before capture. `compile()` and
-`warmup()` request the PROGRAM contract and do not prepare a Kernel registration.
+Initialize with diagnostics disabled. Call each specialization eagerly and
+synchronize before capture. `compile()` and `warmup()` request the PROGRAM contract
+and do not prepare a Kernel registration.
 Capture uses the existing KERNEL specialization and callable; it never compiles,
-loads a new binary or initializes a Worker. Initialize with diagnostics disabled.
+loads a new binary or initializes a Worker.
 If earlier eager work is still queued or running, the Worker refuses the captured
 call before enqueue. End capture, synchronize the NPU, and retry recording.
 
