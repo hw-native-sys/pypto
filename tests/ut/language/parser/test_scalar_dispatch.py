@@ -15,8 +15,32 @@ when called with scalar arguments.
 
 import pypto.language as pl
 import pytest
-from pypto.language.diagnostics import InvalidOperationError
+from pypto.language.parser.diagnostics import InvalidOperationError
 from pypto.pypto_core import ir
+
+
+def test_typed_bool_constant_builds_const_bool():
+    """Both the facade and parsed pl.const preserve boolean constants."""
+
+    value = pl.const(True, pl.BOOL)
+    assert isinstance(value.unwrap(), ir.ConstBool)
+
+    with pytest.raises(TypeError, match="boolean constants require"):
+        pl.const(False, pl.INT64)
+
+    program = pl.parse_program(
+        """
+@pl.program
+class Program:
+    @pl.function
+    def main(self) -> pl.Scalar[pl.BOOL]:
+        return pl.const(True, pl.BOOL)
+"""
+    )
+    func = list(program.functions.values())[0]
+    assert isinstance(func.body, ir.ReturnStmt)
+    assert isinstance(func.body.value[0], ir.ConstBool)
+    assert func.body.value[0].value is True
 
 
 class TestScalarMin:

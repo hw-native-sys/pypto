@@ -17,9 +17,21 @@ namespace.
 
 from collections.abc import Sequence
 
+from pypto.ir.utils import _get_span_or_capture, _normalize_scalar_operand
+from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import CachePolicy, Expr
 
 from ..typing import IntLike, Scalar
+from ..typing._host import coerce_host_scalar
+
+
+def _write_value(dest: Expr, value: Scalar | Expr | int | float, op_name: str) -> Expr:
+    """Give a bare numeric literal the destination element type at a scalar write."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _normalize_scalar_operand(
+            dest, value, _get_span_or_capture(), fallback_int_dtype=DataType.INDEX
+        )
+    return value.unwrap() if isinstance(value, Scalar) else coerce_host_scalar(value, op_name, "value")
 
 
 def _normalize_intlike(seq: Sequence[IntLike]) -> list[int | Expr]:
@@ -38,4 +50,4 @@ def _tile_read_cache_policy(cache: CachePolicy | None, op_name: str) -> int | No
     return int(cache)
 
 
-__all__ = ["_normalize_intlike", "_tile_read_cache_policy"]
+__all__ = ["_normalize_intlike", "_tile_read_cache_policy", "_write_value"]

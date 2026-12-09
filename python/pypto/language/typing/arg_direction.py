@@ -142,21 +142,20 @@ def freevar_localns(func: types.FunctionType) -> dict[str, object] | None:
     return localns
 
 
-def param_directions(
+def resolve_annotations(
     func: types.FunctionType, localns: dict[str, object] | None = None
-) -> dict[str, _ir.ParamDirection]:
-    """Recover ``Out``/``InOut`` directions from resolved annotations.
+) -> dict[str, object]:
+    """Resolve facade annotations without requiring them to be Python types.
 
-    Direction wrappers attach their marker to the returned facade or dynamic
-    facade subclass. Postponed annotations are evaluated in the function's
-    globals, with closure values and caller-provided names available as
-    locals. An unresolvable annotation raises during evaluation.
+    Both parameter directions and detached-call signatures consume these
+    values. Keep closure lookup, name unmangling and Python 3.10 evaluation
+    identical at both entry points.
     """
     merged = freevar_localns(func) or {}
     if localns:
         merged.update(localns)
     hints = unmangle_hints(func, inspect.get_annotations(func))
-    result: dict[str, _ir.ParamDirection] = {}
+    result: dict[str, object] = {}
     for name, hint in hints.items():
         # Python 3.10's get_type_hints rejects facade instances. Resolve
         # strings directly, including explicit quotes in postponed annotations.
@@ -164,6 +163,20 @@ def param_directions(
         while isinstance(hint, str) and hint not in seen:
             seen.add(hint)
             hint = eval(hint, func.__globals__, merged)
+        result[name] = hint
+    return result
+
+
+def param_directions(
+    func: types.FunctionType, localns: dict[str, object] | None = None
+) -> dict[str, _ir.ParamDirection]:
+    """Recover ``Out``/``InOut`` directions from resolved annotations.
+
+    Direction wrappers attach their marker to the returned facade or dynamic
+    facade subclass. An unresolvable annotation raises during evaluation.
+    """
+    result: dict[str, _ir.ParamDirection] = {}
+    for name, hint in resolve_annotations(func, localns).items():
         direction = getattr(hint, "_param_direction", None)
         if direction == "Out":
             result[name] = _ir.ParamDirection.Out
@@ -183,5 +196,6 @@ __all__ = [
     "output",
     "output_existing",
     "param_directions",
+    "resolve_annotations",
     "scalar",
 ]

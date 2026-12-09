@@ -73,6 +73,27 @@ text. It evaluates postponed facade annotations on Python 3.10 and later.
 annotation resolver, preserving existing tensor recognition and specialization.
 These conversion helpers do not themselves implement a tracing frontend.
 
+The internal `Marker` callable constructs detached callee calls from declared
+parameter and return types. It shares `resolve_annotations` with
+`param_directions`, including postponed facade annotations and caller namespaces.
+Host scalar arguments use the shared literal conversion; multi-result calls
+use staged tuple projections that bind their producer once. Constructing a
+marker or calling it does not install a tracing frame.
+
+Operation wrappers share facade conversion and build detached IR results for
+both frontends. Multi-result operations use the same staged tuple contract;
+the AST invoker unwraps their producer before binding result projections.
+Call-site `attrs` are retained on the emitted call. While a tracing frame is
+active, operation `TypeError` and `ValueError` failures become DSL diagnostics;
+internal failures retain their original classification. Frame-dependent
+operations, such as split-region transfers, read the enclosing frame's state.
+
+For annotationless callees, the shared return-type helpers recover consistent
+return paths and only derive a signature when its types can be expressed using
+the parameter symbols. Call typing can recover the first value-bearing return
+without changing the callee's declaration. `static_assert` and `static_print`
+remain parser diagnostics and are no-ops when called as ordinary Python.
+
 Executed tensor and tile subscripts build scalar reads at full scalar rank,
 or slice views otherwise. Tile views intersect valid extents and retain the
 two-dimensional minimum. Slice steps and dynamic tile lower bounds are rejected.
