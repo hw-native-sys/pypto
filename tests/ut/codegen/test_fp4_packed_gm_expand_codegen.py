@@ -805,13 +805,18 @@ def test_dense_dn_fp4_cast_requires_addressed_planner(source, target):
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize("dtype", [pl.fp4e2m1x2, pl.fp4e1m2x2])
-@pytest.mark.parametrize("direction", ["decode", "encode", "cross"])
-def test_dense_dn_tensor_cast_preserves_layout_through_default_pipeline(dtype, direction, planner):
+@pytest.mark.parametrize(
+    ("direction", "packed_rows"),
+    [("decode", 16), ("decode", 32), ("decode", 48), ("encode", 32), ("cross", 32)],
+)
+def test_dense_dn_tensor_cast_preserves_layout_through_default_pipeline(
+    dtype, direction, packed_rows, planner
+):
     source = pl.BF16 if direction == "encode" else dtype
     other = pl.fp4e1m2x2 if dtype == pl.fp4e2m1x2 else pl.fp4e2m1x2
     target = pl.BF16 if direction == "decode" else other if direction == "cross" else dtype
-    source_rows = 64 if source == pl.BF16 else 32
-    target_rows = 64 if target == pl.BF16 else 32
+    source_rows = 2 * packed_rows if source == pl.BF16 else packed_rows
+    target_rows = 2 * packed_rows if target == pl.BF16 else packed_rows
 
     @pl.program
     class TensorCastDn:
@@ -840,7 +845,7 @@ def test_dense_dn_tensor_cast_preserves_layout_through_default_pipeline(dtype, d
     assert len(casts) == (2 if direction == "cross" else 1), mlir
     for cast in casts:
         assert cast.count("blayout=col_major") == 2, cast
-        assert "dtype=bf16, rows=64, cols=32, v_row=64, v_col=32" in cast, cast
+        assert f"dtype=bf16, rows={2 * packed_rows}, cols=32, v_row={2 * packed_rows}, v_col=32" in cast, cast
         assert "v_row=?" not in cast and "v_col=?" not in cast, cast
     # Encoding loads the contiguous ND storage and flips only its metadata.
     # Neither path is allowed to materialize a numerical transpose or move.

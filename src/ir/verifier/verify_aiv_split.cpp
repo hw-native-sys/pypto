@@ -32,7 +32,6 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
 #include "pypto/ir/transforms/utils/split_axis_utils.h"
-#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
@@ -580,14 +579,9 @@ class SplitAivStructuralVerifier : public IRVisitor {
   // the loop header, which is where both ends of the carry are visible: the
   // iter_arg's init (the value iteration 0 reads) and the matching yield (the
   // value every later iteration reads).
-  void VisitStmt_(const ForStmtPtr& op) override {
-    CheckNoBoundaryCarry(transform_utils::LoopView(op));
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    CheckNoBoundaryCarry(transform_utils::LoopView(op));
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    CheckNoBoundaryCarry(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
   void VisitExpr_(const CallPtr& op) override {
@@ -843,10 +837,10 @@ class SplitAivStructuralVerifier : public IRVisitor {
   ///
   /// Both ends are looked up in the same def map the crossing checks use, so the
   /// whole check is O(iter_args) hash lookups per loop, i.e. O(N) over the body.
-  void CheckNoBoundaryCarry(const transform_utils::LoopView& loop) {
-    const auto& iter_args = loop.iter_args_;
+  void CheckNoBoundaryCarry(const LoopStmtPtr& loop) {
+    const auto& iter_args = loop->iter_args_;
     if (!facts_.has_region || iter_args.empty()) return;
-    const auto& yields = loop.body_->yield_values_;
+    const auto& yields = loop->body_->yield_values_;
     for (size_t i = 0; i < iter_args.size(); ++i) {
       const auto& iter_arg = iter_args[i];
       if (!iter_arg) continue;

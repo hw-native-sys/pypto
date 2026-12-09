@@ -50,7 +50,6 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/acc_init_builder.h"
-#include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
@@ -239,38 +238,28 @@ class ScopeIndex : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    for (const auto& rv : op->return_vars_) Define(rv.get());
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    EnterLoop(op, [&] {
-      Define(op->loop_var_.get());
-      VisitControlFlowBody(op->body_);
-    });
-  }
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    for (const auto& rv : loop->return_vars_) Define(rv.get());
+    auto for_stmt = As<ForStmt>(loop);
+    if (for_stmt) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    }
+    for (const auto& iter_arg : loop->iter_args_) VisitExpr(iter_arg->initValue_);
 
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    for (const auto& rv : op->return_vars_) Define(rv.get());
-    EnterLoop(op, [&] {
-      VisitExpr(op->condition_);
-      VisitControlFlowBody(op->body_);
-    });
+    // Loop variables and carries are defined inside this range, so an
+    // extent naming one cannot be hoisted before the loop.
+    const size_t enter = ++clock_;
+    for (const auto& iter_arg : loop->iter_args_) Define(iter_arg.get());
+    if (for_stmt) Define(for_stmt->loop_var_.get());
+    if (auto while_stmt = As<WhileStmt>(loop)) VisitExpr(while_stmt->condition_);
+    VisitControlFlowBody(loop->body_);
+    loop_span_[loop.get()] = {enter, ++clock_};
   }
 
  private:
   void Define(const Var* var) { def_clock_.emplace(var, ++clock_); }
-
-  /// Record the clock range @p loop spans. The loop variable and the carries are
-  /// defined *inside* it, so an extent naming one of them is correctly refused.
-  template <typename LoopPtr, typename Fn>
-  void EnterLoop(const LoopPtr& loop, Fn&& visit_children) {
-    for (const auto& iter_arg : loop->iter_args_) VisitExpr(iter_arg->initValue_);
-    const size_t enter = ++clock_;
-    for (const auto& iter_arg : loop->iter_args_) Define(static_cast<const Var*>(iter_arg.get()));
-    visit_children();
-    loop_span_[loop.get()] = {enter, ++clock_};
-  }
 
   size_t clock_ = 0;
   std::map<const Var*, size_t> def_clock_;
@@ -296,14 +285,10 @@ class CarryAnalyzer : public IRVisitor {
   [[nodiscard]] CarryDecisions Take() { return std::move(decisions_); }
 
  protected:
-  void VisitStmt_(const ForStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    Decide(op, tensor_mode_ ? nullptr : FindPredicatedInitUpdate(op));
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    Decide(op);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    IRVisitor::VisitLoopStmt_(loop);
+    auto for_stmt = As<ForStmt>(loop);
+    Decide(loop, for_stmt && !tensor_mode_ ? FindPredicatedInitUpdate(for_stmt) : nullptr);
   }
 
  private:
@@ -338,8 +323,7 @@ class CarryAnalyzer : public IRVisitor {
     return AreExprVectorsEqual(carry_type->shape_, product_type->shape_) ? product_type : nullptr;
   }
 
-  template <typename LoopPtr>
-  void Decide(const LoopPtr& loop, const AssignStmtPtr& predicated_update = nullptr) {
+  void Decide(const LoopStmtPtr& loop, const AssignStmtPtr& predicated_update) {
     const auto& iter_args = loop->iter_args_;
     if (iter_args.empty()) return;
     const auto yields = loop->body_->yield_values_;
@@ -407,8 +391,8 @@ class CarryAnalyzer : public IRVisitor {
   /// with a symbol it cannot bind to a dimension, a scalar parameter, or a loop variable.
   /// The narrowing is declined instead of moving the computation, which would need the
   /// extent to be loop-invariant and is a larger change than this repair.
-  template <typename LoopPtr>
-  [[nodiscard]] bool ExtentsAreVisibleBefore(const std::vector<ExprPtr>& extents, const LoopPtr& loop) const {
+  [[nodiscard]] bool ExtentsAreVisibleBefore(const std::vector<ExprPtr>& extents,
+                                             const LoopStmtPtr& loop) const {
     for (const auto& extent : extents) {
       if (!extent) continue;
       ExtentVarCollector used;
@@ -597,33 +581,6 @@ class CarryRewriter : public IRMutator {
     return std::make_shared<SeqStmts>(out, op->span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op); }
-
- private:
-  /// Whether visiting rewrote any operand of this call -- i.e. whether the value is
-  /// downstream of a var this pass re-typed.
-  static bool OperandsMoved(const ExprPtr& before, const ExprPtr& after) {
-    auto old_call = As<Call>(before);
-    auto new_call = As<Call>(after);
-    if (!old_call || !new_call) return false;
-    if (old_call->args_.size() != new_call->args_.size()) return true;
-    for (size_t i = 0; i < old_call->args_.size(); ++i) {
-      if (old_call->args_[i].get() != new_call->args_[i].get()) return true;
-    }
-    return false;
-  }
-
-  static StmtPtr RebuildLoopLike(const ForStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
-    return loop_repair::RebuildForStmt(loop, iter_args, body, return_vars);
-  }
-  static StmtPtr RebuildLoopLike(const WhileStmtPtr& loop, const std::vector<IterArgPtr>& iter_args,
-                                 const ControlFlowBodyPtr& body, const std::vector<VarPtr>& return_vars) {
-    return loop_repair::RebuildWhileStmt(loop, iter_args, body, return_vars);
-  }
-
   /// Settle a loop's carries, then visit its body exactly once.
   ///
   /// Two things can move a carry: this loop has a decision of its own, or its init value
@@ -631,8 +588,7 @@ class CarryRewriter : public IRMutator {
   /// visited, so the body's deducers see the final carry type on their first and only
   /// pass. Substituting the init alone would leave the ``IterArg`` -- and everything the
   /// body deduced from it -- at the old type.
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> prologue;
     std::vector<IterArgPtr> new_iter_args = op->iter_args_;
     bool carries_moved = false;
@@ -663,10 +619,25 @@ class CarryRewriter : public IRMutator {
       return op;
     }
 
-    auto new_loop = RebuildLoopLike(op, new_iter_args, new_body, new_return_vars);
+    auto new_loop =
+        op->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars));
     if (prologue.empty()) return new_loop;
     prologue.push_back(new_loop);
     return std::make_shared<SeqStmts>(prologue, new_loop->span_);
+  }
+
+ private:
+  /// Whether visiting rewrote any operand of this call -- i.e. whether the value is
+  /// downstream of a var this pass re-typed.
+  static bool OperandsMoved(const ExprPtr& before, const ExprPtr& after) {
+    auto old_call = As<Call>(before);
+    auto new_call = As<Call>(after);
+    if (!old_call || !new_call) return false;
+    if (old_call->args_.size() != new_call->args_.size()) return true;
+    for (size_t i = 0; i < old_call->args_.size(); ++i) {
+      if (old_call->args_[i].get() != new_call->args_[i].get()) return true;
+    }
+    return false;
   }
 
   /// Re-type a loop's ``return_vars`` from its (re-typed) yields, and record each

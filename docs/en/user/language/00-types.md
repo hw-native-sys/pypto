@@ -336,6 +336,13 @@ path's constraints retain the BF16/FP32 chain. See [FP4](../../dev/fp4.md).
 E2M1 MXFP4, with `group_axis` matching PTOAS `grpAxis`. FP8 results can feed `matmul_mx` in one mixed InCore task
 through V2C, including the generated Vec-to-Mat-to-scale-memory path.
 
+`pl.MX_B_DN` describes a packed column-major FP8E8M0 GM window of shape
+`[K/32, N]` on A5. Both dimensions must be static and positive. `K/32` must
+be even, and `N` must be a multiple of 16. Keep the backing tensor in ND and
+apply `pl.tensor.view(..., layout=pl.MX_B_DN)` at the load site. `pl.load`
+loads an NN Mat tile, and `pl.tile.transpose_view` exposes the same L1 bytes
+as a ZZ tile for extraction into LeftScale.
+
 With the default FP8 dtype, tensor quantization returns `[M,K]` data and
 `MX_A_ZZ[M,K/32]` scales on axis1, or `[K,N]` data and `MX_B_NN[K/32,N]`
 scales for axis0 input `[N,K]`. Selecting `dtype=pl.fp4e2m1x2` halves the
@@ -345,9 +352,9 @@ OCP is the default; NV FP16/BF16 is limited to axis0. E1M2 quantization is
 unsupported. PYPTO/DSA_RP static allocation is required for packed output.
 `pl.tile.quant_mx_raw` exposes raw UINT8 exponents and explicit workspaces.
 Tensor `pl.matmul_mx` accepts all four FP8E4M3FN/FP8E5M2 pairs or two packed FP4 operands
-with FP8E8M0 scales and returns a 2-D FP32 tensor. For packed FP4, valid K
-must be positive, agree across both operands, and span the same number of
-32-element scale groups as physical K. `MX_A_ZZ` and `MX_B_NN` require fully
+with FP8E8M0 scales and returns a 2-D FP32 tensor. Valid K must be a positive
+multiple of 64 and agree with physical K for both FP8 and FP4 under the
+current scale-binding contract. `MX_A_ZZ` and `MX_B_NN` require fully
 valid M and N respectively. `MX_A_ND` can match a partial M. Tensor MX
 accumulation, bias, transpose flags, batches, and dynamic shapes remain
 unsupported.

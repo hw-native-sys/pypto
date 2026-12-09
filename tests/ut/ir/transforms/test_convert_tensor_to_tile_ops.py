@@ -249,6 +249,44 @@ def _assert_convert_equal(before: ir.Program, expected: ir.Program) -> None:
     _assert_convert_output_equal(passes.convert_tensor_to_tile_ops()(before), expected)
 
 
+def test_fp4_decode_add_uses_logical_width_without_mx_staging():
+    specs = [("src", [64, 16], DataType.FP4E2M1X2), ("bias", [64, 32], DataType.BF16)]
+    shape = [64, 32]
+
+    def tensor_body(ib, inputs):
+        decoded = ib.let("decoded", tensor_ops.cast(inputs[0], DataType.BF16))
+        return ib.let("result", tensor_ops.add(decoded, inputs[1]))
+
+    def tile_body(ib, inputs):
+        decoded = ib.let("decoded", tile_ops.cast(inputs[0], DataType.BF16))
+        return ib.let("result", tile_ops.add(decoded, inputs[1]))
+
+    before = _make_before(in_specs=specs, out_shape=shape, out_dtype=DataType.BF16, body=tensor_body)
+    expected = _make_expected(
+        in_specs=specs, out_shape=shape, out_dtype=DataType.BF16, body=tile_body, load_shapes=[[64, 16], None]
+    )
+    _assert_convert_equal(before, expected)
+
+
+def test_fp8_identity_reshape_preserves_narrowed_valid_rows():
+    shape = [64, 32]
+    valid = [32, 32]
+    dtype = DataType.FP8E4M3FN
+    specs = [("src", shape, DataType.FP16)]
+
+    def tensor_body(ib, inputs):
+        value = ib.let("value", tensor_ops.cast(inputs[0], dtype))
+        return ib.let("result", tensor_ops.reshape(value, [64, 32], valid_shape=[32, 32]))
+
+    def tile_body(ib, inputs):
+        value = ib.let("value", tile_ops.cast(inputs[0], dtype))
+        return ib.let("result", tile_ops.slice(value, shape, [0, 0], valid))
+
+    before = _make_before(in_specs=specs, out_shape=shape, out_dtype=dtype, body=tensor_body)
+    expected = _make_expected(in_specs=specs, out_shape=shape, out_dtype=dtype, body=tile_body)
+    _assert_convert_equal(before, expected)
+
+
 class _FirstCallFinder(ir.IRVisitor):
     """Record the first ``Call`` whose callee ``Op`` has the given name.
 
@@ -2439,7 +2477,8 @@ class TestConvertTensorToTileOps:
         After = passes.convert_tensor_to_tile_ops()(Before)
         _assert_convert_output_equal(After, Expected)
 
-    def test_set_validshape_operand_loads_straight_to_mat(self):
+    @pytest.mark.parametrize("dtype", [pl.BF16, pl.FP8E4M3FN])
+    def test_set_validshape_operand_loads_straight_to_mat(self, dtype):
         """A matmul operand wrapped in tensor.set_validshape still loads straight to Mat (#2227).
 
         ``tensor.set_validshape`` is pure metadata over the input's storage, so the
@@ -2455,12 +2494,12 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                a_src: pl.Tensor[[16, 64], pl.BF16],
-                b: pl.Tensor[[64, 64], pl.BF16],
+                a_src: pl.Tensor[[16, 64], dtype],
+                b: pl.Tensor[[64, 64], dtype],
                 ret0_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
-                a: pl.Tensor[[16, 64], pl.BF16] = pl.slice(a_src, [16, 64], [0, 0])
-                av: pl.Tensor[[16, 64], pl.BF16] = pl.set_validshape(a, 8, 64)
+                a: pl.Tensor[[16, 64], dtype] = pl.slice(a_src, [16, 64], [0, 0])
+                av: pl.Tensor[[16, 64], dtype] = pl.set_validshape(a, 8, 64)
                 y: pl.Tensor[[16, 64], pl.FP32] = pl.matmul(av, b, out_dtype=pl.FP32)
                 stored_output = pl.assemble(ret0_out, y, [0, 0])
                 return stored_output
@@ -2468,8 +2507,8 @@ class TestConvertTensorToTileOps:
             @pl.function
             def main(
                 self,
-                a_src: pl.Tensor[[16, 64], pl.BF16],
-                b: pl.Tensor[[64, 64], pl.BF16],
+                a_src: pl.Tensor[[16, 64], dtype],
+                b: pl.Tensor[[64, 64], dtype],
             ):
                 ret0_out = pl.create_tensor([16, 64], dtype=pl.FP32)
                 _y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b, ret0_out)
@@ -2479,17 +2518,17 @@ class TestConvertTensorToTileOps:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                a_src: pl.Tensor[[16, 64], pl.BF16],
-                b: pl.Tensor[[64, 64], pl.BF16],
+                a_src: pl.Tensor[[16, 64], dtype],
+                b: pl.Tensor[[64, 64], dtype],
                 ret0_out: pl.Out[pl.Tensor[[16, 64], pl.FP32]],
             ) -> pl.Tensor[[16, 64], pl.FP32]:
                 # Consumer-driven: the Mat demand reaches the slice THROUGH
                 # set_validshape, so no Vec load + tile.move(Mat) bridge appears.
-                a_mat: pl.Tile[[16, 64], pl.BF16, pl.MemorySpace.Mat] = pl.load(
+                a_mat: pl.Tile[[16, 64], dtype, pl.MemorySpace.Mat] = pl.load(
                     a_src, [0, 0], [16, 64], [16, 64], target_memory=pl.MemorySpace.Mat
                 )
                 av_mat = pl.tile.set_validshape(a_mat, 8, 64)
-                b_mat: pl.Tile[[64, 64], pl.BF16, pl.MemorySpace.Mat] = pl.load(
+                b_mat: pl.Tile[[64, 64], dtype, pl.MemorySpace.Mat] = pl.load(
                     b, [0, 0], [64, 64], [64, 64], target_memory=pl.MemorySpace.Mat
                 )
                 y_tile: pl.Tile[[16, 64], pl.FP32, pl.MemorySpace.Acc] = pl.tile.matmul(av_mat, b_mat)
@@ -2499,8 +2538,8 @@ class TestConvertTensorToTileOps:
             @pl.function
             def main(
                 self,
-                a_src: pl.Tensor[[16, 64], pl.BF16],
-                b: pl.Tensor[[64, 64], pl.BF16],
+                a_src: pl.Tensor[[16, 64], dtype],
+                b: pl.Tensor[[64, 64], dtype],
             ):
                 ret0_out: pl.Tensor[[16, 64], pl.FP32] = pl.create_tensor([16, 64], dtype=pl.FP32)
                 _y: pl.Tensor[[16, 64], pl.FP32] = self.main_incore_0(a_src, b, ret0_out)

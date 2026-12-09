@@ -392,8 +392,8 @@ TypePtr DeduceTensorMatMulMxType(const std::vector<ExprPtr>& args,
       << kOpName << " requires static positive M, K, and N";
   CHECK_SPAN(k_lhs->value_ == k_rhs->value_, span)
       << kOpName << " requires matching K dimensions, but got " << k_lhs->value_ << " and " << k_rhs->value_;
-  CHECK_SPAN(m->value_ % 16 == 0 && n->value_ % 32 == 0 && k_lhs->value_ % 64 == 0, span)
-      << kOpName << " requires M divisible by 16, N divisible by 32, and K divisible by 64";
+  CHECK_SPAN(m->value_ % 16 == 0 && n->value_ % 16 == 0 && k_lhs->value_ % 64 == 0, span)
+      << kOpName << " requires M divisible by 16, N divisible by 16, and K divisible by 64";
   // A 16-row Left box holds 32 logical FP4 rows because the bridge packs two rows per carrier row.
   CHECK_SPAN(!packed || m->value_ % 32 == 0, span)
       << kOpName << " requires FP4 logical M divisible by 32 for boxed carrier rows";
@@ -428,22 +428,29 @@ TypePtr DeduceTensorMatMulMxType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(ProveValidExtentEqual(lhs_valid[1], rhs_valid[0]) != ProofResult::kFalse, span)
       << kOpName << " requires matching logical valid K, but got lhs K=" << PythonPrint(lhs_valid[1])
       << " and rhs K=" << PythonPrint(rhs_valid[0]);
+  constexpr int64_t kMaxValidExtent = 4095;
+  const auto check_valid_k = [&](const ExprPtr& extent, const char* side) {
+    const auto valid = GetConstantDimension(extent);
+    if (!valid) return;
+    const int64_t physical = k_lhs->value_;
+    CHECK_SPAN(*valid > 0, span) << kOpName << " requires positive logical valid K, but got " << side
+                                 << " K=" << *valid;
+    CHECK_SPAN(*valid <= kMaxValidExtent && *valid % 64 == 0, span)
+        << kOpName << " requires logical valid K divisible by 64 and at most " << kMaxValidExtent
+        << ", but got " << side << " K=" << *valid;
+    CHECK_SPAN(*valid == physical, span)
+        << kOpName << " requires " << side
+        << " logical valid K to use the same scale-group count as physical K, but got physical K=" << physical
+        << " and valid K=" << *valid;
+  };
+  check_valid_k(lhs_valid[1], "lhs");
+  check_valid_k(rhs_valid[0], "rhs");
+  for (const auto& dim : {lhs_valid[0], rhs_valid[1]}) {
+    const auto valid = GetConstantDimension(dim);
+    CHECK_SPAN(!valid || (*valid > 0 && *valid <= kMaxValidExtent), span)
+        << kOpName << " requires logical valid M and N between 1 and " << kMaxValidExtent;
+  }
   if (packed) {
-    // A fixed-size scale tile must satisfy both the physical-K matmul and valid-K binding.
-    const auto check_valid_k = [&](const ExprPtr& extent, const char* side) {
-      const auto valid = GetConstantDimension(extent);
-      if (!valid) return;
-      const int64_t physical = k_lhs->value_;
-      CHECK_SPAN(*valid > 0, span) << kOpName << " requires positive logical valid K, but got " << side
-                                   << " K=" << *valid;
-      CHECK_SPAN(*valid > physical - 32 && *valid <= physical, span)
-          << kOpName << " requires " << side
-          << " logical valid K to use the same scale-group count as physical K, but got physical K="
-          << physical << " and valid K=" << *valid;
-    };
-    check_valid_k(lhs_valid[1], "lhs");
-    check_valid_k(rhs_valid[0], "rhs");
-
     const auto check_scale_valid = [&](const TensorTypePtr& scale, const ExprPtr& rows, const ExprPtr& cols,
                                        const char* name, bool allow_partial) {
       CHECK_SPAN(allow_partial || scale->tensor_view_->valid_shape.empty(), span)

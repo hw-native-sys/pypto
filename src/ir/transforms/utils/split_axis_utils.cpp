@@ -47,7 +47,6 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
-#include "pypto/ir/transforms/utils/loop_state_repair.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -1871,7 +1870,7 @@ static StmtPtr ProcessStmt(const StmtPtr& stmt, SplitMode mode, int split_dim,
       }
       new_body = new_body->WithYieldValues(std::move(values));
     }
-    return loop_repair::RebuildForStmt(for_stmt, new_iter_args, new_body, new_return_vars);
+    return for_stmt->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars));
   }
 
   if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
@@ -2930,24 +2929,14 @@ std::vector<StmtPtr> LocalizeStmts(const std::vector<StmtPtr>& stmts, int split_
     // A shard, a consumer or a store nested in a loop or a branch is ordinary
     // authoring (a per-lane tail stored under `if`, a shard inside `pl.range`),
     // and a flat walk would leave it on the deducer's lane-agnostic ceil(V/2).
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto new_body = LocalizeNestedBody(for_stmt->body_, split_dim, span, state);
-      RejectLocalizedCarry(for_stmt->iter_args_, "pl.range", for_stmt->span_, state);
-      result.push_back(new_body == for_stmt->body_
-                           ? stmt
-                           : loop_repair::RebuildForStmt(for_stmt, for_stmt->iter_args_, new_body,
-                                                         for_stmt->return_vars_));
-      continue;
-    }
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto new_body = LocalizeNestedBody(while_stmt->body_, split_dim, span, state);
-      RejectLocalizedCarry(while_stmt->iter_args_, "pl.while_", while_stmt->span_, state);
-      if (new_body == while_stmt->body_) {
+    if (auto loop = As<LoopStmt>(stmt)) {
+      auto new_body = LocalizeNestedBody(loop->body_, split_dim, span, state);
+      RejectLocalizedCarry(loop->iter_args_, IsA<ForStmt>(loop) ? "pl.range" : "pl.while_", loop->span_,
+                           state);
+      if (new_body == loop->body_) {
         result.push_back(stmt);
       } else {
-        auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = new_body;
-        result.push_back(new_while);
+        result.push_back(loop->WithBody(std::move(new_body)));
       }
       continue;
     }

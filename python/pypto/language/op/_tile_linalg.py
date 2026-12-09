@@ -365,8 +365,9 @@ def matmul_mx(
 ) -> Tile:
     """MX block-scale matrix multiplication.
 
-    Scales use logical ``[M, K/32]`` / ``[K/32, N]`` shapes. Each FP8 data
-    tile can use FP8E4M3FN or FP8E5M2 independently. A packed FP4 pair can
+    Scales use logical ``[M, K/32]`` / ``[K/32, N]`` shapes. Valid K must
+    match physical K and be a positive multiple of 64; valid M/N need not be aligned.
+    Each FP8 data tile can use FP8E4M3FN or FP8E5M2 independently. A packed FP4 pair can
     use either E2M1x2 or E1M2x2 on each side. FP4 carrier extents expand along the contiguous axis; scales
     and the FP32 accumulator use logical value dimensions. Mixed FP4/FP8
     operands require an explicit FP4-to-FP8 cast. Native FP4 requires the
@@ -470,16 +471,16 @@ def gemv_mx(
 
     FP8E4M3FN and FP8E5M2 are supported independently on an FP8 pair.
     Packed FP4E2M1X2 and FP4E1M2X2 pairs require full valid K and N.
-    The two FP8E8M0 scale tiles cover the valid K dimension in groups of 32.
+    Valid K must be a positive multiple of 64; scales cover it in groups of 32.
 
     Args:
         lhs: Left row vector with physical and valid M equal to 1.
             A packed FP4 L0A row vector stores two K values per byte.
             Pad a Mat-to-Left row vector load to a multiple of 512 bytes and
             use ``valid_shape`` for the active K extent.
-        lhs_scale: Left scale tile with shape ``[1, ceil(valid_K / 32)]``.
+        lhs_scale: Left scale tile with shape ``[1, valid_K / 32]``.
         rhs: Right matrix with logical shape ``[K, N]``.
-        rhs_scale: Right scale tile with shape ``[ceil(valid_K / 32), N]``
+        rhs_scale: Right scale tile with shape ``[valid_K / 32, N]``
             and the same valid N as the right matrix.
         acc_phase: Producer-side unit-flag phase. Consume ``pl.AccPhase.Final``
             with a matching ``pl.STPhase.Final`` store in the same straight-line region.

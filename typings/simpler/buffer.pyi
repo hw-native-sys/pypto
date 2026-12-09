@@ -35,6 +35,10 @@ from _task_interface import (
     TensorTransfer as TensorTransfer,
 )
 
+class FixedMemoryAddress:
+    @property
+    def base(self) -> int: ...
+
 class BufferLocation:
     @property
     def device_id(self) -> int: ...
@@ -107,6 +111,7 @@ __all__ = [
     "BackendKind",
     "Buffer",
     "BufferLocation",
+    "FixedMemoryAddress",
     "Tensor",
     "TensorTransfer",
     "create_host_shared_buffer",

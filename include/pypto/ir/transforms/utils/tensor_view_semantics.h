@@ -510,7 +510,8 @@ inline bool IsLogicalMxShape(const std::vector<ExprPtr>& shape, TensorLayout lay
 /// Accept the default logical form or legacy blocked ZZ/NN views. MX_A_ND
 /// always retains its rank-2 row-major ABI, including in the legacy pass.
 inline bool IsCanonicalMxShape(const std::vector<ExprPtr>& shape, TensorLayout layout) {
-  return IsLogicalMxShape(shape, layout) || (layout != TensorLayout::MX_A_ND && IsBlockedMxShape(shape));
+  return IsLogicalMxShape(shape, layout) ||
+         ((layout == TensorLayout::MX_A_ZZ || layout == TensorLayout::MX_B_NN) && IsBlockedMxShape(shape));
 }
 
 /// Build packed canonical strides for the given (shape, layout).
@@ -537,12 +538,12 @@ inline std::vector<ExprPtr> BuildLogicalStridesFromLayout(const std::vector<Expr
   if (ndim == 0) return {};
 
   // NZ / MX join the row-major family once their shapes are blocked.
-  if (layout == TensorLayout::ND || layout == TensorLayout::NZ || IsMxTensorLayout(layout) ||
-      IsConvTensorLayout(layout)) {
+  if (layout == TensorLayout::ND || layout == TensorLayout::NZ ||
+      (IsMxTensorLayout(layout) && layout != TensorLayout::MX_B_DN) || IsConvTensorLayout(layout)) {
     return BuildRowMajorStrides(shape);
   }
 
-  if (layout == TensorLayout::DN) {
+  if (layout == TensorLayout::DN || layout == TensorLayout::MX_B_DN) {
     CHECK(ndim >= 2) << "BuildLogicalStridesFromLayout: DN layout requires rank >= 2, got " << ndim;
     std::vector<ExprPtr> strides(ndim);
     auto one = std::make_shared<ConstInt>(1, DataType::INDEX, Span::unknown());
@@ -665,6 +666,14 @@ inline CanonicalCheckResult CheckCanonicalView(const std::vector<ExprPtr>& shape
   }
 
   size_t n = shape.size();
+
+  // PTOAS requires compact column-major GM windows for BDN2NN.
+  if (layout == TensorLayout::MX_B_DN) {
+    if (n != 2 || !detail::IsConstOne(stride[0]) || !detail::StaticEqual(stride[1], shape[0])) {
+      return {false, "MX_B_DN requires rank-2 packed column-major strides"};
+    }
+    return {true, ""};
+  }
 
   if (layout == TensorLayout::ND || layout == TensorLayout::DN) {
     if (layout == TensorLayout::DN && n < 2) return {false, "DN layout requires rank >= 2"};

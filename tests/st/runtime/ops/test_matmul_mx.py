@@ -427,6 +427,84 @@ def test_tensor_matmul_mx_matches_the_tile_path(case_run):
     case_run.assert_passed()
 
 
+def _narrow_fp8_entry(n):
+    @pl.jit.incore
+    def tile_reference(
+        a: pl.Tensor[[M, K], pl.FP8E4M3FN],
+        a_scale: pl.Tensor[[M, K // 32], pl.FP8E8M0, pl.MX_A_ZZ],
+        b_t: pl.Tensor[[n, K], pl.FP8E5M2],
+        b_scale: pl.Tensor[[K // 32, n], pl.FP8E8M0, pl.MX_B_NN],
+        out_tile: pl.Out[pl.Tensor[[M, n], pl.FP32]],
+    ) -> pl.Tensor[[M, n], pl.FP32]:
+        lhs = pl.load(a, [0, 0], [M, K])
+        lhs_scale = pl.load(a_scale, [0, 0], [M, K // 32])
+        rhs = pl.tile.transpose_view(pl.load(b_t, [0, 0], [n, K], target_memory=pl.Mem.Mat))
+        rhs_scale = pl.load(b_scale, [0, 0], [K // 32, n])
+        return pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out_tile)
+
+    @pl.jit
+    def entry(
+        a: pl.Tensor[[M, K], pl.FP8E4M3FN],
+        a_scale: pl.Tensor[[M, K // 32], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[[K, n], pl.FP8E5M2],
+        b_t: pl.Tensor[[n, K], pl.FP8E5M2],
+        b_scale: pl.Tensor[[K // 32, n], pl.FP8E8M0, pl.MX_B_NN],
+        out_tensor: pl.Out[pl.Tensor[[M, n], pl.FP32]],
+        out_tile: pl.Out[pl.Tensor[[M, n], pl.FP32]],
+    ):
+        with pl.at(level=pl.Level.CORE_GROUP):
+            out_tensor = pl.assemble(out_tensor, pl.matmul_mx(a, a_scale, b, b_scale), [0, 0])
+        out_tile = tile_reference(a, a_scale, b_t, b_scale, out_tile)
+        return out_tensor, out_tile
+
+    return entry
+
+
+def _narrow_fp8_specs(n):
+    @lru_cache(maxsize=1)
+    def inputs():
+        generator = torch.Generator().manual_seed(29)
+        a = MatmulMxTestCase._make_fp8_data((M, K), generator, DataType.FP8E4M3FN)
+        b = MatmulMxTestCase._make_fp8_data((K, n), generator, DataType.FP8E5M2)
+        sa = _pack_a_scale(torch.randint(126, 130, (M, K // 32), generator=generator).to(torch.uint8))
+        sb = _pack_b_scale(torch.randint(126, 130, (K // 32, n), generator=generator).to(torch.uint8))
+        return a, sa.view(torch.float8_e8m0fnu), b, b.T.contiguous(), sb.view(torch.float8_e8m0fnu)
+
+    return [
+        TensorSpec(name, shape, dtype, init_value=lambda idx=idx: inputs()[idx])
+        for idx, (name, shape, dtype) in enumerate(
+            [
+                ("a", [M, K], DataType.FP8E4M3FN),
+                ("a_scale", [M, K // 32], DataType.FP8E8M0),
+                ("b", [K, n], DataType.FP8E5M2),
+                ("b_t", [n, K], DataType.FP8E5M2),
+                ("b_scale", [K // 32, n], DataType.FP8E8M0),
+            ]
+        )
+    ] + [
+        TensorSpec(name, [M, n], DataType.FP32, is_output=True, init_value=float("nan"))
+        for name in ("out_tensor", "out_tile")
+    ]
+
+
+@pytest.mark.platforms("a5")
+@st.cases(
+    *[
+        st.case(
+            _narrow_fp8_entry(n),
+            name=f"narrow_fp8_matmul_mx_n{n}",
+            tensors=_narrow_fp8_specs(n),
+            golden=_tensor_case_golden,
+            compare=_assert_bitwise_equal,
+            platform="a5",
+        )
+        for n in (16, 48)
+    ]
+)
+def test_narrow_fp8_matmul_mx(case_run):
+    case_run.assert_passed()
+
+
 def _native_fp4_entry(lhs_dtype, rhs_dtype):
     @pl.jit(auto_scope=False)
     def entry(

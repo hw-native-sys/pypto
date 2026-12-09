@@ -751,23 +751,9 @@ StmtPtr IRMutator::VisitStmt_(const IfStmtPtr& op) {
   auto new_else_body = VisitControlFlowBody(op->else_body_);
   bool else_changed = new_else_body != op->else_body_;
 
-  std::vector<VarPtr> new_return_vars;
-  bool return_vars_changed = false;
-  new_return_vars.reserve(op->return_vars_.size());
-  for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "IfStmt has null return_vars at index " << i;
-    auto new_var_expr = VisitVarDefinition(op->return_vars_[i]);
-    INTERNAL_CHECK_SPAN(new_var_expr, op->span_) << "IfStmt return_vars at index " << i << " mutated to null";
-    auto new_var = As<Var>(new_var_expr);
-    INTERNAL_CHECK_SPAN(new_var, op->span_)
-        << "IfStmt return_vars at index " << i << " is not a Var after mutation";
-    new_return_vars.push_back(new_var);
-    if (new_var.get() != op->return_vars_[i].get()) {
-      return_vars_changed = true;
-    }
-  }
-
-  if (new_condition.get() != op->condition_.get() || then_changed || else_changed || return_vars_changed) {
+  auto new_return_vars = MutateReturnVars(op);
+  if (new_condition != op->condition_ || then_changed || else_changed ||
+      new_return_vars != op->return_vars_) {
     auto result = MutableCopy(op);
     result->condition_ = std::move(new_condition);
     result->then_body_ = std::move(new_then_body);
@@ -812,163 +798,117 @@ StmtPtr IRMutator::VisitStmt_(const ReturnStmtPtr& op) {
   return op;
 }
 
-StmtPtr IRMutator::VisitStmt_(const ForStmtPtr& op) {
-  INTERNAL_CHECK_SPAN(op->loop_var_, op->span_) << "ForStmt has null loop_var";
-  INTERNAL_CHECK_SPAN(op->start_, op->span_) << "ForStmt has null start";
-  INTERNAL_CHECK_SPAN(op->stop_, op->span_) << "ForStmt has null stop";
-  INTERNAL_CHECK_SPAN(op->step_, op->span_) << "ForStmt has null step";
-  auto new_loop_var_expr = VisitVarDefinition(op->loop_var_);
-  INTERNAL_CHECK_SPAN(new_loop_var_expr, op->span_) << "ForStmt loop_var mutated to null";
-  auto new_loop_var = As<Var>(new_loop_var_expr);
-  INTERNAL_CHECK_SPAN(new_loop_var, op->span_) << "ForStmt loop_var is not a Var after mutation";
-
-  auto new_start = ExprFunctor<ExprPtr>::VisitExpr(op->start_);
-  INTERNAL_CHECK_SPAN(new_start, op->span_) << "ForStmt start mutated to null";
-
-  auto new_stop = ExprFunctor<ExprPtr>::VisitExpr(op->stop_);
-  INTERNAL_CHECK_SPAN(new_stop, op->span_) << "ForStmt stop mutated to null";
-
-  auto new_step = ExprFunctor<ExprPtr>::VisitExpr(op->step_);
-  INTERNAL_CHECK_SPAN(new_step, op->span_) << "ForStmt step mutated to null";
-
+std::vector<IterArgPtr> IRMutator::MutateIterArgs(const LoopStmtPtr& op) {
   std::vector<IterArgPtr> new_iter_args;
-  bool iter_args_changed = false;
   new_iter_args.reserve(op->iter_args_.size());
   for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_) << "ForStmt has null iter_args at index " << i;
+    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_)
+        << op->TypeName() << " has null iter_args at index " << i;
     auto new_iter_arg_expr = VisitVarDefinition(op->iter_args_[i]);
     INTERNAL_CHECK_SPAN(new_iter_arg_expr, op->span_)
-        << "ForStmt iter_args at index " << i << " mutated to null";
-    auto new_iter_arg = As<IterArg>(std::static_pointer_cast<const IRNode>(new_iter_arg_expr));
+        << op->TypeName() << " iter_args at index " << i << " mutated to null";
+    auto new_iter_arg = As<IterArg>(new_iter_arg_expr);
     INTERNAL_CHECK_SPAN(new_iter_arg, op->span_)
-        << "ForStmt iter_args at index " << i << " is not an IterArg after mutation";
-    new_iter_args.push_back(new_iter_arg);
-    if (new_iter_arg.get() != op->iter_args_[i].get()) {
-      iter_args_changed = true;
-    }
+        << op->TypeName() << " iter_args at index " << i << " is not an IterArg after mutation";
+    new_iter_args.push_back(std::move(new_iter_arg));
   }
-
-  // Register old→new IterArg mappings so body references are substituted
-  for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    if (new_iter_args[i].get() != op->iter_args_[i].get()) {
-      var_remap_[op->iter_args_[i].get()] = new_iter_args[i];
-    }
-  }
-
-  INTERNAL_CHECK_SPAN(op->body_, op->span_) << "ForStmt has null body";
-  auto new_body = VisitControlFlowBody(op->body_);
-  INTERNAL_CHECK_SPAN(new_body, op->span_) << "ForStmt body mutated to null";
-  bool body_changed = (new_body.get() != op->body_.get());
-
-  // Clean up IterArg remappings.
-  // Safe to clean before visiting return_vars: return_vars are separate Var objects,
-  // not references to IterArgs, so they don't need the remapping.
-  for (const auto& old_iter_arg : op->iter_args_) {
-    var_remap_.erase(old_iter_arg.get());
-  }
-
-  std::vector<VarPtr> new_return_vars;
-  bool return_vars_changed = false;
-  new_return_vars.reserve(op->return_vars_.size());
-  for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "ForStmt has null return_vars at index " << i;
-    auto new_var_expr = VisitVarDefinition(op->return_vars_[i]);
-    INTERNAL_CHECK_SPAN(new_var_expr, op->span_)
-        << "ForStmt return_vars at index " << i << " mutated to null";
-    auto new_var = As<Var>(new_var_expr);
-    INTERNAL_CHECK_SPAN(new_var, op->span_)
-        << "ForStmt return_vars at index " << i << " is not a Var after mutation";
-    new_return_vars.push_back(new_var);
-    if (new_var.get() != op->return_vars_[i].get()) {
-      return_vars_changed = true;
-    }
-  }
-
-  if (new_loop_var.get() != op->loop_var_.get() || new_start.get() != op->start_.get() ||
-      new_stop.get() != op->stop_.get() || new_step.get() != op->step_.get() || iter_args_changed ||
-      body_changed || return_vars_changed) {
-    auto result = MutableCopy(op);
-    result->loop_var_ = std::move(new_loop_var);
-    result->start_ = std::move(new_start);
-    result->stop_ = std::move(new_stop);
-    result->step_ = std::move(new_step);
-    result->iter_args_ = std::move(new_iter_args);
-    result->body_ = std::move(new_body);
-    result->return_vars_ = std::move(new_return_vars);
-    return result;
-  }
-  return op;
+  return new_iter_args;
 }
 
-StmtPtr IRMutator::VisitStmt_(const WhileStmtPtr& op) {
-  // Visit iter_args first (definitions), before condition and body (uses).
-  std::vector<IterArgPtr> new_iter_args;
-  bool iter_args_changed = false;
-  new_iter_args.reserve(op->iter_args_.size());
-  for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_) << "WhileStmt has null iter_args at index " << i;
-    auto new_iter_arg_expr = VisitVarDefinition(op->iter_args_[i]);
-    INTERNAL_CHECK_SPAN(new_iter_arg_expr, op->span_)
-        << "WhileStmt iter_args at index " << i << " mutated to null";
-    auto new_iter_arg = As<IterArg>(std::static_pointer_cast<const IRNode>(new_iter_arg_expr));
-    INTERNAL_CHECK_SPAN(new_iter_arg, op->span_)
-        << "WhileStmt iter_args at index " << i << " is not an IterArg after mutation";
-    new_iter_args.push_back(new_iter_arg);
-    if (new_iter_arg.get() != op->iter_args_[i].get()) {
-      iter_args_changed = true;
-    }
+std::vector<VarPtr> IRMutator::MutateReturnVars(const ControlFlowStmtPtr& op) {
+  std::vector<VarPtr> new_return_vars;
+  new_return_vars.reserve(op->return_vars_.size());
+  for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_)
+        << op->TypeName() << " has null return_vars at index " << i;
+    auto new_var_expr = VisitVarDefinition(op->return_vars_[i]);
+    INTERNAL_CHECK_SPAN(new_var_expr, op->span_)
+        << op->TypeName() << " return_vars at index " << i << " mutated to null";
+    auto new_var = As<Var>(new_var_expr);
+    INTERNAL_CHECK_SPAN(new_var, op->span_)
+        << op->TypeName() << " return_vars at index " << i << " is not a Var after mutation";
+    new_return_vars.push_back(std::move(new_var));
+  }
+  return new_return_vars;
+}
+
+StmtPtr IRMutator::VisitStmt_(const ForStmtPtr& op) { return VisitLoopStmt_(op); }
+
+StmtPtr IRMutator::VisitStmt_(const WhileStmtPtr& op) { return VisitLoopStmt_(op); }
+
+StmtPtr IRMutator::VisitLoopStmt_(const LoopStmtPtr& op) {
+  auto for_stmt = As<ForStmt>(op);
+  auto while_stmt = As<WhileStmt>(op);
+  VarPtr new_loop_var;
+  ExprPtr new_start, new_stop, new_step, new_condition;
+  if (for_stmt) {
+    INTERNAL_CHECK_SPAN(for_stmt->loop_var_, for_stmt->span_) << "ForStmt has null loop_var";
+    INTERNAL_CHECK_SPAN(for_stmt->start_, for_stmt->span_) << "ForStmt has null start";
+    INTERNAL_CHECK_SPAN(for_stmt->stop_, for_stmt->span_) << "ForStmt has null stop";
+    INTERNAL_CHECK_SPAN(for_stmt->step_, for_stmt->span_) << "ForStmt has null step";
+    auto new_loop_var_expr = VisitVarDefinition(for_stmt->loop_var_);
+    INTERNAL_CHECK_SPAN(new_loop_var_expr, for_stmt->span_) << "ForStmt loop_var mutated to null";
+    new_loop_var = As<Var>(new_loop_var_expr);
+    INTERNAL_CHECK_SPAN(new_loop_var, for_stmt->span_) << "ForStmt loop_var is not a Var after mutation";
+
+    new_start = ExprFunctor<ExprPtr>::VisitExpr(for_stmt->start_);
+    INTERNAL_CHECK_SPAN(new_start, for_stmt->span_) << "ForStmt start mutated to null";
+
+    new_stop = ExprFunctor<ExprPtr>::VisitExpr(for_stmt->stop_);
+    INTERNAL_CHECK_SPAN(new_stop, for_stmt->span_) << "ForStmt stop mutated to null";
+
+    new_step = ExprFunctor<ExprPtr>::VisitExpr(for_stmt->step_);
+    INTERNAL_CHECK_SPAN(new_step, for_stmt->span_) << "ForStmt step mutated to null";
   }
 
-  // Register old→new IterArg mappings so condition and body references are substituted
+  auto new_iter_args = MutateIterArgs(op);
+  // Carry definitions must be remapped before visiting the while condition and loop body.
   for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    if (new_iter_args[i].get() != op->iter_args_[i].get()) {
+    if (new_iter_args[i] != op->iter_args_[i]) {
       var_remap_[op->iter_args_[i].get()] = new_iter_args[i];
     }
   }
+  if (while_stmt) {
+    INTERNAL_CHECK_SPAN(while_stmt->condition_, op->span_) << "WhileStmt has null condition";
+    new_condition = ExprFunctor<ExprPtr>::VisitExpr(while_stmt->condition_);
+    INTERNAL_CHECK_SPAN(new_condition, op->span_) << "WhileStmt condition mutated to null";
+  }
 
-  INTERNAL_CHECK_SPAN(op->condition_, op->span_) << "WhileStmt has null condition";
-  auto new_condition = ExprFunctor<ExprPtr>::VisitExpr(op->condition_);
-  INTERNAL_CHECK_SPAN(new_condition, op->span_) << "WhileStmt condition mutated to null";
-  bool condition_changed = (new_condition.get() != op->condition_.get());
-
-  INTERNAL_CHECK_SPAN(op->body_, op->span_) << "WhileStmt has null body";
+  INTERNAL_CHECK_SPAN(op->body_, op->span_) << op->TypeName() << " has null body";
   auto new_body = VisitControlFlowBody(op->body_);
-  INTERNAL_CHECK_SPAN(new_body, op->span_) << "WhileStmt body mutated to null";
-  bool body_changed = (new_body.get() != op->body_.get());
+  INTERNAL_CHECK_SPAN(new_body, op->span_) << op->TypeName() << " body mutated to null";
 
-  // Clean up IterArg remappings.
-  // Safe to clean before visiting return_vars: return_vars are separate Var objects,
-  // not references to IterArgs, so they don't need the remapping.
+  // Return variables are separate definitions outside the carries' scope.
   for (const auto& old_iter_arg : op->iter_args_) {
     var_remap_.erase(old_iter_arg.get());
   }
+  auto new_return_vars = MutateReturnVars(op);
 
-  std::vector<VarPtr> new_return_vars;
-  bool return_vars_changed = false;
-  new_return_vars.reserve(op->return_vars_.size());
-  for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "WhileStmt has null return_vars at index " << i;
-    auto new_var_expr = VisitVarDefinition(op->return_vars_[i]);
-    INTERNAL_CHECK_SPAN(new_var_expr, op->span_)
-        << "WhileStmt return_vars at index " << i << " mutated to null";
-    auto new_var = As<Var>(new_var_expr);
-    INTERNAL_CHECK_SPAN(new_var, op->span_)
-        << "WhileStmt return_vars at index " << i << " is not a Var after mutation";
-    new_return_vars.push_back(new_var);
-    if (new_var.get() != op->return_vars_[i].get()) {
-      return_vars_changed = true;
+  const bool state_changed =
+      new_iter_args != op->iter_args_ || new_body != op->body_ || new_return_vars != op->return_vars_;
+  std::shared_ptr<LoopStmt> result;
+  if (for_stmt) {
+    if (!state_changed && new_loop_var == for_stmt->loop_var_ && new_start == for_stmt->start_ &&
+        new_stop == for_stmt->stop_ && new_step == for_stmt->step_) {
+      return op;
     }
+    auto copy = MutableCopy(for_stmt);
+    copy->loop_var_ = std::move(new_loop_var);
+    copy->start_ = std::move(new_start);
+    copy->stop_ = std::move(new_stop);
+    copy->step_ = std::move(new_step);
+    result = std::move(copy);
+  } else {
+    INTERNAL_CHECK_SPAN(while_stmt, op->span_) << "Unexpected loop kind";
+    if (!state_changed && new_condition == while_stmt->condition_) return op;
+    auto copy = MutableCopy(while_stmt);
+    copy->condition_ = std::move(new_condition);
+    result = std::move(copy);
   }
-
-  if (condition_changed || iter_args_changed || body_changed || return_vars_changed) {
-    auto result = MutableCopy(op);
-    result->condition_ = std::move(new_condition);
-    result->iter_args_ = std::move(new_iter_args);
-    result->body_ = std::move(new_body);
-    result->return_vars_ = std::move(new_return_vars);
-    return result;
-  }
-  return op;
+  result->iter_args_ = std::move(new_iter_args);
+  result->body_ = std::move(new_body);
+  result->return_vars_ = std::move(new_return_vars);
+  return result;
 }
 
 std::pair<std::vector<std::pair<std::string, std::any>>, bool> IRMutator::MutateScopeAttrs(

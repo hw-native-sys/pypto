@@ -230,7 +230,8 @@ enum class TensorLayout {
   NCHW,
   NHWC,
   NCDHW,
-  NC1HWC0
+  NC1HWC0,
+  MX_B_DN  ///< Column-major GM source for A5 BDN2NN scale loads
 };
 
 inline bool IsConvTensorLayout(TensorLayout layout) {
@@ -241,7 +242,7 @@ inline bool IsConvTensorLayout(TensorLayout layout) {
 /** True when layout selects the MX scale GM load path (TLoadMxCube*). */
 inline bool IsMxTensorLayout(TensorLayout layout) {
   return layout == TensorLayout::MX_A_ZZ || layout == TensorLayout::MX_B_NN ||
-         layout == TensorLayout::MX_A_ND;
+         layout == TensorLayout::MX_A_ND || layout == TensorLayout::MX_B_DN;
 }
 
 /**

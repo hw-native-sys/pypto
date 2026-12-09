@@ -214,12 +214,16 @@ class TestL3StackedDeviceTensor:
         platform = test_config.platform
         if platform not in ("a2a3", "a2a3sim") or len(device_ids) < N_RANKS:
             pytest.skip("requires two A3 devices or simulator ranks")
+        import _task_interface  # noqa: PLC0415 - optional Simpler native binding
         from simpler.worker import Worker  # noqa: PLC0415 - required only on the selected platforms
 
         # Check the runtime's API before starting a worker. A regression in
         # PyPTO's transport selection must still fail the assertions below.
         if "device_ips" not in signature(Worker).parameters:
             pytest.skip("requires a Simpler runtime with default L3 Direct MPI")
+        pytest.importorskip("mpi4py")
+        if not hasattr(_task_interface, "_MpiDirectProgress"):
+            pytest.skip("requires a Simpler binding built with MPI development libraries")
         a = torch.ones((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
         b = 2 * torch.ones_like(a)
         actual = torch.empty_like(a).share_memory_()

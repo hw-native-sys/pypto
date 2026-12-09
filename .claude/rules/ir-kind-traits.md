@@ -11,7 +11,7 @@ PyPTO's IR uses a single `ObjectKind` enum for runtime-type dispatch. `KindTrait
 | `KindTrait<T>` shape | Applies to | `As<T>()` matches |
 | -------------------- | ---------- | ----------------- |
 | single `kind` member | every concrete node — `Var`, `IterArg`, `MemRef`, `WindowBuffer`, `TensorType`, … | that one kind — exact match, **never** subclasses |
-| `kinds[]` array | the seven base types `Expr`, `Stmt`, `Type`, `BinaryExpr`, `UnaryExpr`, `ScopeStmt`, `ShapedType` (the last is also concrete, and lists its own kind) | any kind listed in the array |
+| `kinds[]` array | the base types `Expr`, `Stmt`, `Type`, `BinaryExpr`, `UnaryExpr`, `ControlFlowStmt`, `LoopStmt`, `ScopeStmt`, `ShapedType` (the last is also concrete, and lists its own kind) | any kind listed in the array |
 
 The first row is where the bugs are — C++ inheritance doesn't help there. `IterArg` subclasses `Var` and `DistributedTensorType` subclasses `TensorType`, but each has its own `ObjectKind`, so `As<Var>(iter_arg)` and `As<TensorType>(window_type)` both return **null**.
 

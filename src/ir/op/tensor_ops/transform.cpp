@@ -606,7 +606,8 @@ TypePtr DeduceTensorViewType(const std::vector<ExprPtr>& args,
        (src_layout == TensorLayout::MX_B_NN && new_layout == TensorLayout::ND) ||
        (src_layout == TensorLayout::ND && new_layout == TensorLayout::MX_B_NN) ||
        (src_layout == TensorLayout::MX_A_ND && new_layout == TensorLayout::ND) ||
-       (src_layout == TensorLayout::ND && new_layout == TensorLayout::MX_A_ND));
+       (src_layout == TensorLayout::ND && new_layout == TensorLayout::MX_A_ND) ||
+       (src_layout == TensorLayout::ND && new_layout == TensorLayout::MX_B_DN));
   CHECK_SPAN((!IsMxTensorLayout(src_layout) && !IsMxTensorLayout(new_layout)) || is_mx_scale_backing_nd_view,
              args[0]->span_)
       << "tensor.view does not support MX layouts except shaped ND/MX_A_ZZ/MX_B_NN backing views "

@@ -168,14 +168,9 @@ class DceVarDefUseCollector : public var_collectors::VarDefUseCollector {
     // not themselves count as uses, but expressions embedded in their types do.
     if (auto assign = As<AssignStmt>(stmt)) {
       VisitTypeExprs(assign->var_->GetType());
-    } else if (auto loop = As<ForStmt>(stmt)) {
-      VisitBinderTypes(loop->iter_args_);
-      VisitBinderTypes(loop->return_vars_);
-    } else if (auto loop = As<WhileStmt>(stmt)) {
-      VisitBinderTypes(loop->iter_args_);
-      VisitBinderTypes(loop->return_vars_);
-    } else if (auto branch = As<IfStmt>(stmt)) {
-      VisitBinderTypes(branch->return_vars_);
+    } else if (auto control = As<ControlFlowStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(control)) VisitBinderTypes(loop->iter_args_);
+      VisitBinderTypes(control->return_vars_);
     }
     var_collectors::VarDefUseCollector::VisitStmt(stmt);
   }
@@ -221,12 +216,6 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
     collector.VisitExpr(expr);
     live.insert(collector.var_uses.begin(), collector.var_uses.end());
   };
-  auto collect_iter_arg_refs = [&](const auto& loop_stmt) {
-    for (const auto& iter_arg : loop_stmt->iter_args_) {
-      collect_expr_refs(iter_arg->initValue_);
-    }
-  };
-
   for (const auto& stmt : stmts) {
     // Live-root: non-candidate leaf statements contribute their refs. For
     // AssignStmt/EvalStmt/ReturnStmt we use the full subtree
@@ -235,9 +224,6 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
     bool is_leaf = As<SimtLaunchStmt>(stmt) || std::dynamic_pointer_cast<const AssignStmt>(stmt) ||
                    std::dynamic_pointer_cast<const EvalStmt>(stmt) ||
                    std::dynamic_pointer_cast<const ReturnStmt>(stmt);
-    transform_utils::ForEachControlFlowBody(stmt, [&](const ControlFlowBodyPtr& body) {
-      for (const auto& value : body->yield_values_) collect_expr_refs(value);
-    });
     if (is_leaf && !is_removable(stmt)) {
       DceVarDefUseCollector collector;
       collector.VisitStmt(stmt);
@@ -248,22 +234,25 @@ void FindLiveRootsRecursiveImpl(const std::vector<StmtPtr>& stmts, const Removab
     // Control-flow headers: add direct-field refs (bounds, conditions,
     // iter-arg initializers) but defer body traversal to the recursive
     // call so nested candidate assignments remain eligible for removal.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      collect_expr_refs(for_stmt->start_);
-      collect_expr_refs(for_stmt->stop_);
-      collect_expr_refs(for_stmt->step_);
-      collect_iter_arg_refs(for_stmt);
-      FindLiveRootsRecursiveImpl(for_stmt->body_->stmts_->stmts_, is_removable, live);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      collect_expr_refs(if_stmt->condition_);
-      FindLiveRootsRecursiveImpl(if_stmt->then_body_->stmts_->stmts_, is_removable, live);
-      if (if_stmt->HasElse()) {
-        FindLiveRootsRecursiveImpl(if_stmt->else_body_->stmts_->stmts_, is_removable, live);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        for (const auto& value : body->yield_values_) collect_expr_refs(value);
+      });
+      if (auto for_stmt = As<ForStmt>(control)) {
+        collect_expr_refs(for_stmt->start_);
+        collect_expr_refs(for_stmt->stop_);
+        collect_expr_refs(for_stmt->step_);
+      } else if (auto while_stmt = As<WhileStmt>(control)) {
+        collect_expr_refs(while_stmt->condition_);
+      } else if (auto branch = As<IfStmt>(control)) {
+        collect_expr_refs(branch->condition_);
       }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      collect_expr_refs(while_stmt->condition_);
-      collect_iter_arg_refs(while_stmt);
-      FindLiveRootsRecursiveImpl(while_stmt->body_->stmts_->stmts_, is_removable, live);
+      if (auto loop = As<LoopStmt>(control)) {
+        for (const auto& iter_arg : loop->iter_args_) collect_expr_refs(iter_arg->initValue_);
+      }
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        FindLiveRootsRecursiveImpl(body->stmts_->stmts_, is_removable, live);
+      });
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       // ScopeStmt's own attrs_ can reference Vars defined in the enclosing
       // scope:
@@ -315,16 +304,15 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
       if (is_removable(stmt) && !live.count(assign->var_.get())) continue;
       result.push_back(stmt);
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto original = for_stmt->body_->stmts_->stmts_;
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      const auto& original = loop->body_->stmts_->stmts_;
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
       if (SameFlattenedBody(filtered, original)) {
         result.push_back(stmt);
-        continue;
+      } else {
+        auto body = loop->body_->WithStmts(std::move(filtered));
+        result.push_back(loop->WithBody(std::move(body)));
       }
-      auto new_for = MutableCopy(for_stmt);
-      new_for->body_ = for_stmt->body_->WithStmts(filtered);
-      result.push_back(new_for);
     } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
       auto then_orig = if_stmt->then_body_->stmts_->stmts_;
       auto filtered_then = FilterDeadCodeImpl(then_orig, is_removable, live);
@@ -345,16 +333,6 @@ std::vector<StmtPtr> FilterDeadCodeImpl(const std::vector<StmtPtr>& stmts,
       new_if->then_body_ = if_stmt->then_body_->WithStmts(filtered_then);
       new_if->else_body_ = filtered_else;
       result.push_back(new_if);
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto original = while_stmt->body_->stmts_->stmts_;
-      auto filtered = FilterDeadCodeImpl(original, is_removable, live);
-      if (SameFlattenedBody(filtered, original)) {
-        result.push_back(stmt);
-        continue;
-      }
-      auto new_while = MutableCopy(while_stmt);
-      new_while->body_ = while_stmt->body_->WithStmts(filtered);
-      result.push_back(new_while);
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto original = FlattenBody(scope_stmt->body_);
       auto filtered = FilterDeadCodeImpl(original, is_removable, live);
@@ -627,8 +605,7 @@ bool IsTaskIdCarrier(const TypePtr& type) {
   return false;
 }
 
-/// Prune dead carried slots from one loop node. `LoopT` is `ForStmt` or
-/// `WhileStmt`; both expose `iter_args_`, `body_` and `return_vars_`.
+/// Prune dead carried slots from one loop node.
 ///
 /// A carried slot has two consumers — the `IterArg` read inside the body and
 /// the `return_var` read after the loop — so it survives if *either* is used.
@@ -637,9 +614,8 @@ bool IsTaskIdCarrier(const TypePtr& type) {
 /// incoming value, every trip overwrites it, and nothing downstream reads the
 /// result. That spurious carry is what makes an earlier device scope look like
 /// it must return the scalar (see `PlanScalarOutputHoist`).
-template <typename LoopT>
-StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
-                              const std::unordered_set<const Var*>& live_uses, bool* changed) {
+StmtPtr RewriteLoopCarrySlots(const LoopStmtPtr& loop, const std::unordered_set<const Var*>& live_uses,
+                              bool* changed) {
   auto original = loop->body_->stmts_->stmts_;
   auto rewritten = RewriteDeadYieldSlotsOnce(original, live_uses, changed);
 
@@ -667,17 +643,12 @@ StmtPtr RewriteLoopCarrySlots(const std::shared_ptr<const LoopT>& loop,
 
   if (!dropped_any && SameFlattenedBody(rewritten, original)) return loop;
 
-  if (dropped_any) {
-    *changed = true;
-  }
-  auto new_loop = MutableCopy(loop);
-  new_loop->body_ = loop->body_->WithStmts(std::move(rewritten));
-  if (dropped_any) {
-    new_loop->body_ = transform_utils::SelectYieldSlots(new_loop->body_, kept_indices);
-    new_loop->iter_args_ = std::move(new_iter_args);
-    new_loop->return_vars_ = std::move(new_return_vars);
-  }
-  return new_loop;
+  auto new_body = loop->body_->WithStmts(std::move(rewritten));
+  if (!dropped_any) return loop->WithBody(std::move(new_body));
+  *changed = true;
+  return loop->WithLoopState(std::move(new_iter_args),
+                             transform_utils::SelectYieldSlots(new_body, kept_indices),
+                             std::move(new_return_vars));
 }
 
 std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts,
@@ -736,10 +707,8 @@ std::vector<StmtPtr> RewriteDeadYieldSlotsOnce(const std::vector<StmtPtr>& stmts
         new_if->return_vars_ = std::move(new_return_vars);
       }
       result.push_back(new_if);
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      result.push_back(RewriteLoopCarrySlots(for_stmt, live_uses, changed));
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      result.push_back(RewriteLoopCarrySlots(while_stmt, live_uses, changed));
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      result.push_back(RewriteLoopCarrySlots(loop, live_uses, changed));
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto original = FlattenBody(scope_stmt->body_);
       auto rewritten = RewriteDeadYieldSlotsOnce(original, live_uses, changed);

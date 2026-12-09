@@ -26,16 +26,16 @@ adapter 符号与 C++ 元素类型复用公共 dtype 转换。
 
 ## A5 TMR 上的显式 session Scatter GET 与 Gather PUT
 
-`pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。每个 AIV 在 task 的 GM 临时缓冲中独占一条描述符缓存行。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
+`pld.tile.get_async(dst, peer, src, session)` 每次提交 1 字节至 256 MiB 的连续区间。ISA session 属于发起操作的 AIV 和源窗口所在通信域。当前固定版本的 ISA 通过本地和远端地址直接提交连续 GET。对于 `wait_event(event)`，lowering 会补上提交该 event 的 session，使原生 wait 同时接收 event 和 session 两个显式操作数。
 
 原生提交支持 `cqe_policy`（`pld.UrmaCqePolicy.OneCqe`、`NoCqe`、`Final`）、`submit_mode`（`pld.AsyncSubmitMode.Immediate`、`Defer`、`DeferAndSubmit`）和可选的整数 `batch_size`，取值范围为 `[0, INT32_MAX]`，延迟提交时须为正数。省略这些参数时默认使用 OneCqe、Immediate 和后端阈值 UINT32_MAX。Defer 对每条受影响队列按本次调用的阈值检查累计操作数。wait 不发布暂存的提交。NoCqe 的 event 留空，由调用者负责发布并在读取结果前等待覆盖这些操作的 Final。使用 `defer_wait_event` 时需省略以上三个控制参数。
 
 `src` 的完整字节区间须落在 session 所属通信域为 `peer` 注册的内存区内。
 本地 `dst` 可以是普通设备 GM 或其他通信域的窗口。
 
-`pld.tile.put_async(dst, peer, src, session)` 通过 Simpler Gather PUT 提交，使用 `defer_wait_event` 登记完成，并与 Scatter GET 共用描述符缓存行。两个适配器均通过引用使用发起请求的 AIV 的原生 session，并根据 PTO-ISA 分配的队列组选择描述符槽位。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
+`pld.tile.put_async(dst, peer, src, session)` 通过 Simpler Gather PUT 提交，使用 `defer_wait_event` 登记完成。它根据 PTO-ISA 分配给当前 AIV 的队列组，将源描述符写入 task 的 GM 临时缓冲中对应的缓存行。两个适配器均通过引用使用该 AIV 的原生 session。session 从 `dst` 所属通信域获取 URMA workspace，远端偏移量也取自 `dst`。`dst` 的完整区间须落在该域为 `peer` 注册的 MR 内。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。对于这两种源类型，编译器在提交前对可能与源别名的写入进行排序。尚未同步的 MTE3 Tile 写入需要 GM 栅栏。无法确定写入效果时，编译器保留整缓存维护和 GM 栅栏。描述符发布使用独立的同步。
 
-每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。对于动态 extent 和 view offset，调用方必须确保运行时字节数不超过此上限，且两个端点的访问范围均有效；适配器不会执行运行时容量或边界检查。
+每个 Gather PUT 请求最多传输 256 MiB。超过此上限的固定 extent 会在编译期报错。提交前，适配器检查计算所得的字节数是否在 1 字节至 256 MiB 的范围内，以及整个目标区间是否落在通信窗口内。无效请求会向所属任务报告错误。调用方须确保源区间位于本地分配范围内，目标区间位于该窗口内对应的张量视图范围内。
 
 ## 支持的 tensor 异步传输
 

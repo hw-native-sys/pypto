@@ -202,6 +202,10 @@ struct InputSpaceReq {
   /// its columns, while a transposed one is loaded naturally with K on columns,
   /// so its N is the *row* axis.
   bool cube_n_axis = false;
+  /// Companion operand whose physical N this operand must share. MX RHS
+  /// scales use the data tile's actual padded extent, regardless of how
+  /// that data tile was produced. Applicable to the unpacked FP8 RHS.
+  std::optional<size_t> n_extent_from_arg = std::nullopt;
 };
 
 /**

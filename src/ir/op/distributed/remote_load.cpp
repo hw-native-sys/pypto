@@ -218,6 +218,7 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
       case TensorLayout::MX_A_ZZ:
       case TensorLayout::MX_B_NN:
       case TensorLayout::MX_A_ND:
+      case TensorLayout::MX_B_DN:
         INTERNAL_CHECK(false) << "MX layouts were rejected before remote-load layout deduction";
     }
   }

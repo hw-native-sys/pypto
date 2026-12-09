@@ -63,7 +63,7 @@ XOR, `part_*`, broadcasting, different valid regions, and direct distributed
 window operands are not covered by this rule because their current lowering or
 combination contracts require separate handling.
 
-`pl.reinterpret_view(data, dtype, *, shape=None)` dispatches to the equivalent `pl.tensor` or `pl.tile` operator and returns the same kind. It is a zero-copy view over exactly the same bytes. General reinterpretation supports signed/unsigned 8/16/32/64-bit integers, FP16, BF16, and FP32; MX lowering additionally permits only the byte-identical INT8↔FP8E4M3FN and UINT8↔FP8E8M0 pairs; packed FP4 additionally permits either FP4 format↔UINT8/INT8. With no `shape`, ND/row-major scales the last axis and DN/col-major scales the penultimate axis by the source/target byte-width ratio. An explicit shape must be byte-equivalent and fully static unless it is provably identical to the auto-inferred shape; a partial `valid_shape` only permits that auto-equivalent shape. Zero/null padding metadata is preserved, while dtype-dependent max/min padding is cleared. The initial executable path supports packed ND in-core tensors and packed flat (`none_box`) row/col-major tiles; DN tensor inference is available but Tensor-to-Tile lowering rejects it, and orchestration tensors support only same-shape packed-FP4↔UINT8/INT8 aliases.
+`pl.reinterpret_view(data, dtype, *, shape=None)` dispatches to the equivalent `pl.tensor` or `pl.tile` operator and returns the same kind. It is a zero-copy view over exactly the same bytes. General reinterpretation supports signed/unsigned 8/16/32/64-bit integers, FP16, BF16, and FP32; MX lowering additionally permits only the byte-identical INT8↔FP8E4M3FN/FP8E5M2 and UINT8↔FP8E8M0 pairs; packed FP4 additionally permits either FP4 format↔UINT8/INT8. With no `shape`, ND/row-major scales the last axis and DN/col-major scales the penultimate axis by the source/target byte-width ratio. An explicit shape must be byte-equivalent and fully static unless it is provably identical to the auto-inferred shape; a partial `valid_shape` only permits that auto-equivalent shape. Zero/null padding metadata is preserved, while dtype-dependent max/min padding is cleared. The initial executable path supports packed ND in-core tensors and packed flat (`none_box`) row/col-major tiles; DN tensor inference is available but Tensor-to-Tile lowering rejects it, and orchestration tensors support only same-shape packed-FP4↔UINT8/INT8 aliases.
 
 Flat tiles may carry explicit strides when they exactly match the canonical
 row/col-major strides of the full physical shape. This includes FP8 cast results
@@ -140,7 +140,7 @@ re-export them through the existing public modules.
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` lowers to this IR op. A5 standard TEXTRACT into an existing dense, full-valid Left/Right destination; returns the same storage. Unlike allocating `tile.extract`, the destination can be a dynamic L0 slot view. Does not support pitched half copies. |
 | - | `tile.reshape` | Reshape tile to new dimensions (element count must match). Carries the source's `valid_shape` through without widening it — see [Reshape and the valid region](#reshape-and-the-valid-region) |
 | - | `tile.reinterpret_view` | Zero-copy view with a different dtype and the same exact bytes; optional shape uses layout-aware inference (packed flat tiles only) |
-| - | `tile.transpose` | Swap two axes of a tile |
+| - | `tile.transpose` | Swap two axes of a tile and the corresponding valid extents |
 | - | `tile.set_validshape` | Update valid-shape metadata without data movement |
 | - | `tile.ci` | Generate contiguous integer sequence (start + k / start - k); dtype ∈ {INT16, INT32}; innermost dim != 1 |
 | - | `tile.tri` | Generate a lower/upper triangular 0/1 mask with an INT32 diagonal offset; supports an optional partial `valid_shape`; maps to `pto.ttri`. |
@@ -516,6 +516,27 @@ snapshot from this actual table. A listed name denotes the restricted recipe
 above, not every form of that logical operator. Tests exercise public lowering,
 binary round trips, BufferIR verification, explicit destination identities, and
 native compilation; they do not substitute for numerical device acceptance.
+
+## Ascend950 MX storage requirements {#ascend950-mx-storage}
+
+The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html) defines the hardware contract in logical element counts, not packed FP4 carrier bytes.
+
+- Instruction M/N are valid extents; only their storage dimensions are rounded up to multiples of 16. The instruction K must be aligned to 64. For a K tail, zero-pad A and B, use the padded K as the valid K, and provide scales for all K/32 groups.
+- The instruction fields accept 0 through 4095; zero is a hardware NOP. PyPTO requires nonempty valid extents (1–4095, with K a multiple of 64). Symbolic valid extents must obey the same contract.
+- L0A/L0B data fractals are 16×32 / 32×16 for FP8, and 16×64 / 64×16 for FP4. FP32 Acc uses 16×16, and E8M0 scales use 16×2 / 2×16. FP4's stricter PyPTO staging constraints are not hardware M/N alignment requirements.
+- A/B addresses require 1024-byte alignment for FP8 or 512 for FP4; Acc requires 1024 and Bias 64. Each scale address is the paired data byte address divided by 16. L0A/L0B each have 64 KiB, their scale buffers each 4 KiB, L0C 256 KiB, and Bias 4 KiB. These storage requirements apply to allocation and placement, not shape deduction.
+
+For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
+
+Tensor lowering derives FP8 RHS storage from producer and consumer layouts. A flat FP8 Vec tile
+requires a 32-byte pitch, so casts and transposes allocate legal inputs and outputs before the MX
+bridge. Dense GM reshapes load the reshaped view directly; row-major on-chip reshapes with complete
+byte pairs repack the bytes into the new padded pitch. Identity reshapes retain the underlying
+storage. A GM handle keeps its original descriptor; vector and cube consumers of a shared value
+use separate loads or legal views, rather than inheriting one another's storage pitch. Transposition
+also swaps the valid extents, and pointwise operations harmonize their padded operands without
+widening the logical result. B and its scale share physical N, while valid N remains the original
+logical extent.
 
 ## Loading MX scales into an existing tile
 

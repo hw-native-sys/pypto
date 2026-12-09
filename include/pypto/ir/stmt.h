@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <any>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -532,13 +533,57 @@ class ControlFlowBody : public IRNode {
   }
 };
 
+/// C++ base for statements that bind results from one or more control-flow bodies.
+class ControlFlowStmt : public Stmt {
+ public:
+  ControlFlowStmt(std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
+      : Stmt(std::move(span), std::move(leading_comments)), return_vars_(std::move(return_vars)) {}
+
+  [[nodiscard]] std::string TypeName() const override { return "ControlFlowStmt"; }
+
+  /// Visit bodies in source order, skipping an omitted else branch.
+  virtual void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const = 0;
+
+  /// Copy the statement with mapped bodies, preserving the concrete kind and its other fields.
+  [[nodiscard]] virtual StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const = 0;
+
+  std::vector<VarPtr> return_vars_;
+};
+
+using ControlFlowStmtPtr = std::shared_ptr<const ControlFlowStmt>;
+
+/// C++ base for loops with one body and corresponding carry, yield and result slots.
+class LoopStmt : public ControlFlowStmt {
+ public:
+  LoopStmt(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body, std::vector<VarPtr> return_vars,
+           Span span, std::vector<std::string> leading_comments = {});
+
+  [[nodiscard]] std::string TypeName() const override { return "LoopStmt"; }
+
+  void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const override { fn(body_); }
+  [[nodiscard]] StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const override {
+    return WithBody(fn(body_));
+  }
+
+  [[nodiscard]] virtual StmtPtr WithBody(ControlFlowBodyPtr new_body) const = 0;
+  [[nodiscard]] virtual StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                              std::vector<VarPtr> return_vars) const = 0;
+
+  std::vector<IterArgPtr> iter_args_;
+  ControlFlowBodyPtr body_;
+};
+
+using LoopStmtPtr = std::shared_ptr<const LoopStmt>;
+
 /**
  * @brief Conditional statement
  *
  * Represents an if-else statement: if condition then then_body else else_body
  * where condition is an expression and then_body/else_body is statement.
  */
-class IfStmt : public Stmt {
+class IfStmt : public ControlFlowStmt {
  public:
   /**
    * @brief Create a conditional statement with then and else branches
@@ -551,11 +596,10 @@ class IfStmt : public Stmt {
    */
   IfStmt(ExprPtr condition, ControlFlowBodyPtr then_body, ControlFlowBodyPtr else_body,
          std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)),
+      : ControlFlowStmt(std::move(return_vars), std::move(span), std::move(leading_comments)),
         condition_(std::move(condition)),
         then_body_(std::move(then_body)),
-        else_body_(std::move(else_body)),
-        return_vars_(std::move(return_vars)) {
+        else_body_(std::move(else_body)) {
     CHECK_SPAN(then_body_ && else_body_, span_) << "IfStmt requires both branch bodies";
     CHECK_SPAN(then_body_->yield_values_.size() == return_vars_.size() &&
                    else_body_->yield_values_.size() == return_vars_.size(),
@@ -582,10 +626,13 @@ class IfStmt : public Stmt {
 
  public:
   [[nodiscard]] bool HasElse() const { return !else_body_->IsEmpty(); }
-  ExprPtr condition_;                // Condition expression
-  ControlFlowBodyPtr then_body_;     // Then branch statement
-  ControlFlowBodyPtr else_body_;     // Empty for an omitted else
-  std::vector<VarPtr> return_vars_;  // Return variables (can be empty)
+  void ForEachBody(const std::function<void(const ControlFlowBodyPtr&)>& fn) const override;
+  [[nodiscard]] StmtPtr MapBodies(
+      const std::function<ControlFlowBodyPtr(const ControlFlowBodyPtr&)>& fn) const override;
+
+  ExprPtr condition_;             // Condition expression
+  ControlFlowBodyPtr then_body_;  // Then branch statement
+  ControlFlowBodyPtr else_body_;  // Empty for an omitted else
 };
 
 using IfStmtPtr = std::shared_ptr<const IfStmt>;
@@ -656,7 +703,7 @@ using ReturnStmtPtr = std::shared_ptr<const ReturnStmt>;
  * - Number of yielded values must equal number of iter_args
  * - IterArgs cannot be directly accessed outside the loop; use return_vars instead
  */
-class ForStmt : public Stmt {
+class ForStmt : public LoopStmt {
  public:
   /**
    * @brief Create a for loop statement
@@ -677,21 +724,15 @@ class ForStmt : public Stmt {
           ForKind kind = ForKind::Sequential, std::vector<std::pair<std::string, std::any>> attrs = {},
           std::vector<std::string> leading_comments = {},
           HardwareLoopPolicy hardware_loop_policy = HardwareLoopPolicy::Auto)
-      : Stmt(std::move(span), std::move(leading_comments)),
+      : LoopStmt(std::move(iter_args), std::move(body), std::move(return_vars), std::move(span),
+                 std::move(leading_comments)),
         loop_var_(std::move(loop_var)),
         start_(std::move(start)),
         stop_(std::move(stop)),
         step_(std::move(step)),
-        iter_args_(std::move(iter_args)),
-        body_(std::move(body)),
-        return_vars_(std::move(return_vars)),
         kind_(kind),
         attrs_(std::move(attrs)),
         hardware_loop_policy_(hardware_loop_policy) {
-    CHECK_SPAN(body_, span_) << "ForStmt requires a loop body";
-    CHECK_SPAN(iter_args_.size() == return_vars_.size() && body_->yield_values_.size() == return_vars_.size(),
-               span_)
-        << "ForStmt iter_args, return variables and yield values must have equal lengths";
     CHECK_SPAN(hardware_loop_policy == HardwareLoopPolicy::Auto ||
                    hardware_loop_policy == HardwareLoopPolicy::Require,
                span_)
@@ -705,6 +746,10 @@ class ForStmt : public Stmt {
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::ForStmt; }
   [[nodiscard]] std::string TypeName() const override { return "ForStmt"; }
+
+  [[nodiscard]] StmtPtr WithBody(ControlFlowBodyPtr new_body) const override;
+  [[nodiscard]] StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                      std::vector<VarPtr> return_vars) const override;
 
   /**
    * @brief Get field descriptors for reflection-based visitation
@@ -727,14 +772,11 @@ class ForStmt : public Stmt {
   }
 
  public:
-  VarPtr loop_var_;                    // Loop variable (e.g., i in "for i in range(...)")
-  ExprPtr start_;                      // Start value expression
-  ExprPtr stop_;                       // Stop value expression
-  ExprPtr step_;                       // Step value expression
-  std::vector<IterArgPtr> iter_args_;  // Loop-carried values (scoped to loop body)
-  ControlFlowBodyPtr body_;            // Loop body statement (must yield if iter_args non-empty)
-  std::vector<VarPtr> return_vars_;    // Variables capturing final iteration values (accessible after loop)
-  ForKind kind_;                       // Loop kind (Sequential, Parallel, or Unroll)
+  VarPtr loop_var_;                                      // Loop variable (e.g., i in "for i in range(...)")
+  ExprPtr start_;                                        // Start value expression
+  ExprPtr stop_;                                         // Stop value expression
+  ExprPtr step_;                                         // Step value expression
+  ForKind kind_;                                         // Loop kind (Sequential, Parallel, or Unroll)
   std::vector<std::pair<std::string, std::any>> attrs_;  // Loop-level attributes (key-value metadata)
 
   HardwareLoopPolicy hardware_loop_policy_;  ///< Persistent hardware-loop intent, separate from ForKind.
@@ -795,7 +837,7 @@ using ForStmtPtr = std::shared_ptr<const ForStmt>;
  * - Number of iter_args must equal number of return_vars
  * - Number of yielded values must equal number of iter_args
  */
-class WhileStmt : public Stmt {
+class WhileStmt : public LoopStmt {
  public:
   /**
    * @brief Create a while loop statement
@@ -808,20 +850,18 @@ class WhileStmt : public Stmt {
    */
   WhileStmt(ExprPtr condition, std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
             std::vector<VarPtr> return_vars, Span span, std::vector<std::string> leading_comments = {})
-      : Stmt(std::move(span), std::move(leading_comments)),
-        condition_(std::move(condition)),
-        iter_args_(std::move(iter_args)),
-        body_(std::move(body)),
-        return_vars_(std::move(return_vars)) {
-    CHECK_SPAN(body_, span_) << "WhileStmt requires a loop body";
-    CHECK_SPAN(iter_args_.size() == return_vars_.size() && body_->yield_values_.size() == return_vars_.size(),
-               span_)
-        << "WhileStmt iter_args, return variables and yield values must have equal lengths";
+      : LoopStmt(std::move(iter_args), std::move(body), std::move(return_vars), std::move(span),
+                 std::move(leading_comments)),
+        condition_(std::move(condition)) {
     detail::CheckValueOperand(condition_, span_, "WhileStmt condition");
   }
 
   [[nodiscard]] ObjectKind GetKind() const override { return ObjectKind::WhileStmt; }
   [[nodiscard]] std::string TypeName() const override { return "WhileStmt"; }
+
+  [[nodiscard]] StmtPtr WithBody(ControlFlowBodyPtr new_body) const override;
+  [[nodiscard]] StmtPtr WithLoopState(std::vector<IterArgPtr> iter_args, ControlFlowBodyPtr body,
+                                      std::vector<VarPtr> return_vars) const override;
 
   /**
    * @brief Get field descriptors for reflection-based visitation
@@ -838,10 +878,7 @@ class WhileStmt : public Stmt {
   }
 
  public:
-  ExprPtr condition_;                  // Condition expression (evaluated each iteration)
-  std::vector<IterArgPtr> iter_args_;  // Loop-carried values (scoped to loop body)
-  ControlFlowBodyPtr body_;            // Loop body statement (must yield if iter_args non-empty)
-  std::vector<VarPtr> return_vars_;    // Variables capturing final iteration values (accessible after loop)
+  ExprPtr condition_;  // Condition expression (evaluated each iteration)
 };
 
 using WhileStmtPtr = std::shared_ptr<const WhileStmt>;

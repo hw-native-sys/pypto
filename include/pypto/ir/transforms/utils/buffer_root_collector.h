@@ -93,8 +93,7 @@ class BufferRootCollector : public IRVisitor {
 
  protected:
   void VisitStmt_(const IfStmtPtr& if_stmt) override;
-  void VisitStmt_(const ForStmtPtr& for_stmt) override;
-  void VisitStmt_(const WhileStmtPtr& while_stmt) override;
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override;
   void VisitStmt_(const AssignStmtPtr& assign) override;
   void VisitStmt_(const SimtLaunchStmtPtr& launch) override;
 

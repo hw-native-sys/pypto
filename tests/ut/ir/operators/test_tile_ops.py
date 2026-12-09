@@ -4132,6 +4132,14 @@ class TestTileSliceReshapeOps:
         assert result_type.dtype == DataType.FP16
         assert len(result_type.shape) == 2
 
+    def test_tile_transpose_swaps_valid_shape(self):
+        source = _partial_tile([64, 32], [48, 16])
+        call = tile.transpose(source, 0, 1)
+        result_type = call.type
+        assert isinstance(result_type, ir.TileType)
+        assert _shape_ints(result_type.shape) == [32, 64]
+        assert _valid_of(result_type) == [16, 48]
+
     def test_tile_transpose_negative_axis(self):
         """Test tile.transpose with negative axis indices."""
         span = ir.Span.unknown()
@@ -4513,6 +4521,9 @@ class TestTileReinterpretViewIR:
         ("source_dtype", "target_dtype"),
         [
             (DataType.INT8, DataType.FP8E4M3FN),
+            (DataType.FP8E4M3FN, DataType.INT8),
+            (DataType.INT8, DataType.FP8E5M2),
+            (DataType.FP8E5M2, DataType.INT8),
             (DataType.UINT8, DataType.FP8E8M0),
         ],
     )
@@ -4564,7 +4575,7 @@ class TestTileReinterpretViewIR:
         assert call.type.get_effective_tile_view().blayout == layout
         assert call.type.get_effective_tile_view().slayout == layout
 
-    @pytest.mark.parametrize("target_dtype", [DataType.FP8E8M0, DataType.FP8E5M2, DataType.HF8])
+    @pytest.mark.parametrize("target_dtype", [DataType.FP8E8M0, DataType.HF8])
     def test_unsupported_byte_sized_float_target_is_rejected(self, target_dtype):
         with pytest.raises(ValueError, match="only supports FP8 reinterpretation"):
             tile.reinterpret_view(self._var([16, 64], DataType.INT8), target_dtype)

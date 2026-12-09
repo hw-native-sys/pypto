@@ -849,9 +849,8 @@ def matmul_mx(lhs: Tensor, lhs_scale: Tensor, rhs: Tensor, rhs_scale: Tensor) ->
     E1M2x2, or one of each). FP4 ND carriers have shapes ``[M, K/2]``
     and ``[K, N/2]``; DN carriers have ``[M/2, K]`` and ``[K/2, N]``.
     Each operand may independently use ND or DN. Scale shapes always count
-    logical values: ``[M, K/32]`` and ``[K/32, N]``. Both operands must have
-    matching logical valid K extents. For packed FP4, valid K must be
-    positive and use the same number of 32-element scale groups as physical K.
+    logical values: ``[M, K/32]`` and ``[K/32, N]``. Valid K must be a
+    positive multiple of 64 and match physical K for both operands.
     Packed A and B scale layouts require fully valid M and N respectively.
     Row-major MX_A_ND scales may match a partial logical M. To form complete
     pairs during the Mat load, the valid extent on axis 0 (ND) or axis 1 (DN)
@@ -872,7 +871,7 @@ def matmul_mx(lhs: Tensor, lhs_scale: Tensor, rhs: Tensor, rhs_scale: Tensor) ->
     Raises:
         ValueError: If the operands are not supported static 2D MX tensors, the
             M/N/K dimensions are inconsistent, M is not divisible by 16 (32 for FP4), N is
-            not divisible by 32 (64 for FP4), K is not divisible by 64, or the scale tensors
+            not divisible by 16 (64 for FP4), K is not divisible by 64, or the scale tensors
             have the wrong dtype, shape, or MX layout.
     """
     return Tensor(expr=_ir_ops.matmul_mx(lhs.unwrap(), lhs_scale.unwrap(), rhs.unwrap(), rhs_scale.unwrap()))

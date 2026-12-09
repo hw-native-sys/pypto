@@ -507,7 +507,8 @@ TypePtr DeduceTileTransposeType(const std::vector<ExprPtr>& args,
   std::swap(new_shape[axis1], new_shape[axis2]);
 
   TileView tile_view;
-  tile_view.valid_shape = new_shape;
+  tile_view.valid_shape = GetValidShape(input_type);
+  std::swap(tile_view.valid_shape[axis1], tile_view.valid_shape[axis2]);
   return std::make_shared<TileType>(new_shape, input_type->dtype_, std::nullopt, tile_view);
 }
 

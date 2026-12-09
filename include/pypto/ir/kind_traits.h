@@ -166,6 +166,18 @@ struct KindTrait<Stmt> {
   static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
 };
 
+template <>
+struct KindTrait<ControlFlowStmt> {
+  static constexpr ObjectKind kinds[] = {ObjectKind::IfStmt, ObjectKind::ForStmt, ObjectKind::WhileStmt};
+  static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
+};
+
+template <>
+struct KindTrait<LoopStmt> {
+  static constexpr ObjectKind kinds[] = {ObjectKind::ForStmt, ObjectKind::WhileStmt};
+  static constexpr size_t count = sizeof(kinds) / sizeof(ObjectKind);
+};
+
 // ScopeStmt base class - matches any scope kind (9 derived classes)
 template <>
 struct KindTrait<ScopeStmt> {
@@ -279,6 +291,10 @@ static_assert(detail::KindsAreSubset<Expr, BinaryExpr>(),
               "KindTrait<Expr> must list every kind in KindTrait<BinaryExpr>");
 static_assert(detail::KindsAreSubset<Expr, UnaryExpr>(),
               "KindTrait<Expr> must list every kind in KindTrait<UnaryExpr>");
+static_assert(detail::KindsAreSubset<Stmt, ControlFlowStmt>(),
+              "KindTrait<Stmt> must list every kind in KindTrait<ControlFlowStmt>");
+static_assert(detail::KindsAreSubset<ControlFlowStmt, LoopStmt>(),
+              "KindTrait<ControlFlowStmt> must list every kind in KindTrait<LoopStmt>");
 static_assert(detail::KindsAreSubset<Stmt, ScopeStmt>(),
               "KindTrait<Stmt> must list every kind in KindTrait<ScopeStmt>");
 static_assert(detail::KindsAreSubset<Type, ShapedType>(),
