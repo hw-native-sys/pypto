@@ -1664,8 +1664,14 @@ class TensorToTileMutator : public TypePropagatingMutator {
     if (logical && source && declared && IsMxFp8DataType(source->dtype_) && logical->shape_.size() == 2 &&
         declared->shape_.size() == 2 && IsOp(original, "tensor.reshape")) {
       if (AreExprVectorsEqual(declared->shape_, logical->shape_)) {
-        // An identity reshape retains the actual pitch and logical rectangle.
-        return ConversionResult{args[0]};
+        const auto valid = GetValidShape(logical);
+        if (AreExprVectorsEqual(GetValidShape(source), valid)) return ConversionResult{args[0]};
+        // Retain the source pitch while giving the result its own valid rectangle.
+        const auto& span = call->span_;
+        return ConversionResult{op_registry_.Create("tile.slice",
+                                                    {args[0], MakeShapeTuple(source->shape_, span),
+                                                     MakeZeroOffsets(2, span), MakeShapeTuple(valid, span)},
+                                                    span)};
       }
       if (IsFp8PitchChangingReshape(original) || !AreExprVectorsEqual(source->shape_, declared->shape_)) {
         return RepackFp8Reshape(original, call, logical, args[0], stmts);

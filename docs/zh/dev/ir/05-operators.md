@@ -440,13 +440,9 @@ FP32 源 tile。有效行数至少为 2，有效列数须为 32 的倍数。UINT
 
 FP8 B 侧转置搬运的粒度受 [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) 约束，比 MX 指令本身更严格。Tensor 路径保留所需的 32 列物理 padding；Tile 路径在兼容搬运布局下可使用 16 列存储。
 
-Tensor 降级依据生产和消费指令的布局确定 FP8 RHS 的存储形状。平坦 FP8 Vec tile
-的物理行跨度必须是 32 字节的倍数，因此 cast 和 transpose 在 MX 桥接前会为输入和
-输出使用合法的分配形状。连续 GM 数据的 reshape 直接按新视图加载；片上 row-major
-且具有完整字节对的 reshape 重新排列原始字节到补齐后的行跨度。同逻辑形状的 reshape
-保留底层存储。GM 句柄保持原始描述符，共享值的向量与矩阵消费者采用独立的加载或合法
-视图，互不继承存储行跨度。Transpose 同时交换有效范围，逐元素操作统一输入的补齐
-形状而不扩大逻辑结果。B 与 scale 共享物理 N，有效 N 保持原逻辑范围。
+Tensor 降级依据生产者与消费者布局确定 FP8 RHS 存储。平坦 FP8 Vec tile 的物理行跨度须为 32 字节的倍数，cast 和 transpose 会在 MX 桥接前分配满足要求的输入和输出。
+连续 GM 数据的 reshape 直接加载新视图；片上 row-major 数据按完整字节对重排到补齐后的行跨度。同逻辑形状的 reshape 保留底层存储和结果的有效范围。
+GM 句柄保留原始描述符；共享值的向量和矩阵消费者各自加载或使用相应视图。Transpose 交换有效范围，逐元素操作统一输入的补齐形状。B 与 scale 共享物理 N，有效 N 保持原逻辑范围。
 
 #### MX / Ascend950：pto-isa 约束
 

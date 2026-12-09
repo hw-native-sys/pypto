@@ -249,6 +249,25 @@ def _assert_convert_equal(before: ir.Program, expected: ir.Program) -> None:
     _assert_convert_output_equal(passes.convert_tensor_to_tile_ops()(before), expected)
 
 
+def test_fp8_identity_reshape_preserves_narrowed_valid_rows():
+    shape = [64, 32]
+    valid = [32, 32]
+    dtype = DataType.FP8E4M3FN
+    specs = [("src", shape, DataType.FP16)]
+
+    def tensor_body(ib, inputs):
+        value = ib.let("value", tensor_ops.cast(inputs[0], dtype))
+        return ib.let("result", tensor_ops.reshape(value, shape, valid_shape=valid))
+
+    def tile_body(ib, inputs):
+        value = ib.let("value", tile_ops.cast(inputs[0], dtype))
+        return ib.let("result", tile_ops.slice(value, shape, [0, 0], valid))
+
+    before = _make_before(in_specs=specs, out_shape=shape, out_dtype=dtype, body=tensor_body)
+    expected = _make_expected(in_specs=specs, out_shape=shape, out_dtype=dtype, body=tile_body)
+    _assert_convert_equal(before, expected)
+
+
 class _FirstCallFinder(ir.IRVisitor):
     """Record the first ``Call`` whose callee ``Op`` has the given name.
 
