@@ -922,24 +922,24 @@ StmtPtr ScopeOutliner::VisitStmt_(const SeqStmtsPtr& op) {
   // real binding is synthesised by ``OutlineScope`` below (as a
   // TupleGetItem on the outlined Call's tail). When we see such a
   // placeholder, drop it so the synthesised binding is the sole definition.
-  auto is_task_id_placeholder = [](const StmtPtr& s, const Var* target) -> bool {
-    if (!s || !target) return false;
-    auto assign = std::dynamic_pointer_cast<const AssignStmt>(s);
-    if (!assign || assign->var_.get() != target) return false;
-    auto call = std::dynamic_pointer_cast<const Call>(assign->value_);
-    if (!call || !call->op_) return false;
-    return IsOp(call, "system.task_invalid");
-  };
-
-  // Indices of any preceding-scope placeholders we plan to drop.
+  // Scalar hoisting can insert assignments between the placeholder and the
+  // scope. Match the binding by Var identity; an intervening use makes the
+  // placeholder observable and therefore prevents its removal.
+  std::unordered_map<const Var*, size_t> placeholders;
   std::unordered_set<size_t> dropped_indices;
-  for (size_t i = 1; i < op->stmts_.size(); ++i) {
-    auto scope = std::dynamic_pointer_cast<const ScopeStmt>(op->stmts_[i]);
-    if (!scope || scope->GetScopeKind() != target_scope_kind_) continue;
-    auto tid_var = scope->GetAttr<VarPtr>(kAttrTaskIdVar);
-    if (!tid_var) continue;
-    if (is_task_id_placeholder(op->stmts_[i - 1], tid_var.get())) {
-      dropped_indices.insert(i - 1);
+  for (size_t i = 0; i < op->stmts_.size(); ++i) {
+    auto scope = As<ScopeStmt>(op->stmts_[i]);
+    if (scope && scope->GetScopeKind() == target_scope_kind_) {
+      auto tid_var = scope->GetAttr<VarPtr>(kAttrTaskIdVar);
+      auto found = placeholders.find(tid_var.get());
+      if (found != placeholders.end()) dropped_indices.insert(found->second);
+    }
+    var_collectors::VarDefUseCollector refs;
+    refs.VisitStmt(op->stmts_[i]);
+    for (const auto* var : refs.GetAllVarRefs()) placeholders.erase(var);
+    auto assign = As<AssignStmt>(op->stmts_[i]);
+    if (assign && IsOp(As<Call>(assign->value_), "system.task_invalid")) {
+      placeholders[assign->var_.get()] = i;
     }
   }
 

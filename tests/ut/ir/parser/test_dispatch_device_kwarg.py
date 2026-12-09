@@ -79,7 +79,7 @@ def test_forward_dispatch_accepts_printed_placement_attrs():
 
 
 def test_forward_placement_rejects_non_orchestrator():
-    with pytest.raises(ParserTypeError, match="Placement requires an Orchestrator callee"):
+    with pytest.raises(ParserTypeError, match="Placement.* an Orchestrator callee"):
 
         @pl.program
         class P:

@@ -173,34 +173,50 @@ quantization remains unsupported. Tensor `pl.matmul_mx` accepts packed E2M1 and 
 Ascend910/A2A3 execution remains unsupported for both formats. See
 [FP4](../../dev/fp4.md) for layout, alias, and memory-planner constraints.
 
-### Annotating a scalar binding
+### Declared scalar dtypes convert
 
-Scalar arithmetic normalizes its operands to `pl.INDEX`, so the result is
-`INDEX`-typed even when the inputs were not:
+Annotated scalar bindings, function arguments and numeric return values use the
+same conversion rule. Matching dtypes pass through. A pair consisting of
+`pl.INDEX` and a fixed-width integer (`INT8`/`INT16`/`INT32`/`INT64`,
+`UINT8`/`UINT16`/`UINT32`/`UINT64`) converts to the declared dtype in either
+direction. Other mismatched scalar dtypes require an explicit `pl.cast`.
 
-```python
-v = pl.cast(i, pl.INT32) + 1                        # pl.Scalar[pl.INDEX]
-```
-
-An annotation decides the dtype the name is bound at, and the value is converted
-to match it — so the two sides of the assignment always agree:
-
-```python
-v: pl.Scalar[pl.INT32] = pl.cast(i, pl.INT32) + 1   # binds INT32; the cast is inserted for you
-v: pl.Scalar[pl.INDEX] = pl.cast(i, pl.INT32) + 1   # binds INDEX; nothing to convert
-```
-
-Annotate the dtype you want the value *stored* at: a narrower annotation converts
-the value, it does not reinterpret it.
-
-INDEX-returning calls follow the same rule, including `pl.tile.get_block_idx()`:
+Scalar integer arithmetic produces `INDEX` expressions. An annotation can
+convert the result to the desired width.
 
 ```python
-v: pl.Scalar[pl.INT32] = pl.tile.get_block_idx()    # converts the INDEX result to INT32
+v = pl.cast(i, pl.INT32) + 1                     # pl.Scalar[pl.INDEX]
+v: pl.Scalar[pl.INT32] = pl.cast(i, pl.INT32) + 1 # inserts INDEX -> INT32
+v: pl.Scalar[pl.INDEX] = pl.const(3, pl.INT32)    # converts INT32 -> INDEX
 ```
 
-This compatibility applies only to integer/INDEX pairs. An FP32 annotation on an
-INDEX expression is rejected; use an explicit `pl.cast` for a float conversion.
+A function parameter declares the dtype received by the function body. For
+example, calling this helper with an `INDEX` expression inserts a conversion to
+`INT32` before the call.
+
+```python
+@pl.jit.inline
+def layer_index(value: pl.Scalar[pl.INT32]) -> pl.Scalar[pl.INT32]:
+    return value
+```
+
+Scalar `Out` arguments write the caller's variable and must already match the
+declared dtype to preserve that binding.
+
+Numeric return declarations apply the same rule to the returned expression.
+For example, a helper declaring `-> pl.Scalar[pl.INT32]` and returning an
+`INDEX` expression inserts the conversion on the return path. Integer narrowing
+keeps the low bits, so converting `INDEX(256)` to `UINT8` yields zero.
+
+Functions in a `@pl.program` may appear in either order. The parser collects
+their signatures first and parses callees before callers to infer omitted return
+annotations. A recursive result used as a scalar needs an explicit return type.
+
+Different fixed-width integers, such as `INT32` and `INT64`, require explicit
+conversion even when widening. The same requirement applies to mismatches
+involving floating-point values, `BOOL` and task handles. These scalar rules
+also apply to scalar elements inside tuples. Tensor and tile conversion uses
+their explicit operations.
 
 ### Container types
 
