@@ -400,7 +400,11 @@ struct RegMemoryEffect {
   ExprPtr mask;
 };
 
-/// Validate a Reg load/store/gather/scatter and describe its memory effect.
+/// Tile destination of a register memory write, when present.
+std::optional<size_t> RegStoreTargetIndex(const CallPtr& call);
+bool IsRegMemoryAccess(const CallPtr& call);
+
+/// Validate a register memory operation and describe its memory effect.
 RegMemoryEffect GetRegMemoryEffect(const CallPtr& call);
 
 // Keep sparse initialization proofs bounded when a stride covers many blocks.

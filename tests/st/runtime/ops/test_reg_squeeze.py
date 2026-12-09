@@ -42,6 +42,8 @@ def _stream_entry(bits, trips=7, destination_2d=False):
             )
             guarded = pl.tile.full([capacity], dtype=carrier, value=123)
             destination = pl.reinterpret_view(pl.reshape(guarded, destination_shape), dtype)
+            status1 = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+            status2 = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
             with pl.reg_scope():
                 initial_ureg = pl.reg.squeeze_store_init(destination, offset=7)
                 for chunk, (curr_ureg,) in pl.range(0, trips, init_values=(initial_ureg,)):
@@ -52,6 +54,7 @@ def _stream_entry(bits, trips=7, destination_2d=False):
                     next_ureg = pl.reg.squeeze_store_step(curr_ureg, destination, value, keep)
                     curr_ureg = pl.yield_(next_ureg)
                 destination = pl.reg.squeeze_store_flush(curr_ureg, destination)
+                status1 = pl.reg.squeeze_store_status(destination, status1)
                 # A second independent stream checks state reset and original
                 # destination preservation after POST_UPDATE of the first cursor.
                 last = pl.reg.load(source, offset=(chunks - 1) * lanes, lanes=lanes)
@@ -59,6 +62,10 @@ def _stream_entry(bits, trips=7, destination_2d=False):
                 three = pl.reg.active_mask(3, lanes=lanes)
                 second_ureg = pl.reg.squeeze_store_step(second_ureg, destination, last, three)
                 destination = pl.reg.squeeze_store_flush(second_ureg, destination)
+                status2 = pl.reg.squeeze_store_status(destination, status2)
+            # Check scalar-side visibility and distinguish byte counts from the initial offsets.
+            pl.tile.write(guarded, [0], pl.cast(pl.tile.read(status1, [0]), carrier))
+            pl.tile.write(guarded, [1], pl.cast(pl.tile.read(status2, [0]), carrier))
             _out = pl.store(pl.reshape(guarded, [1, capacity]), [0, 0], out)
         return out
 
@@ -230,6 +237,8 @@ def _golden(tensors, stream, trips=7):
         selected = src[:trips][flags[:trips] != 0]
         expected[0, 7 : 7 + selected.numel()] = selected
         expected[0, -32:-29] = src[-1, :3]
+        expected[0, 0] = selected.numel() * src.element_size()
+        expected[0, 1] = 3 * src.element_size()
     else:
         for row in range(7):
             selected = src[row][flags[row] != 0]

@@ -691,7 +691,7 @@ def test_non_a5_codegen_rejects_registers():
         generate(program)
 
 
-def compile_review_pto(source, tmp_path, level="level2"):
+def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=()):
     """Compile generated PTO through PTOAS."""
     compiler = find_ptoas_binary()
     if compiler is None:
@@ -700,7 +700,16 @@ def compile_review_pto(source, tmp_path, level="level2"):
     output = tmp_path / "review.vpto"
     path.write_text(source)
     result = subprocess.run(
-        [compiler, str(path), "--pto-arch=a5", f"--pto-level={level}", "--emit-vpto", "-o", str(output)],
+        [
+            compiler,
+            str(path),
+            "--pto-arch=a5",
+            f"--pto-level={level}",
+            *extra_flags,
+            "--emit-vpto",
+            "-o",
+            str(output),
+        ],
         capture_output=True,
         text=True,
         timeout=120,
@@ -1716,13 +1725,15 @@ def test_squeeze_store_offset_adds_view_origin_once(dtype, lanes, tmp_path):
 @pl.function(type=pl.FunctionType.AIV)
 def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
                 dst: pl.Tile[[2, {lanes}], pl.{dtype}, pl.Mem.Vec,
-                    pl.TileView(stride=[{lanes}, 1], start_offset=32)]):
+                    pl.TileView(stride=[{lanes}, 1], start_offset=32)],
+                status: pl.Tile[[8], pl.UINT32, pl.Mem.Vec, pl.TileView(start_offset=3)]):
     with pl.reg_scope():
         initial = pl.reg.squeeze_store_init(dst, offset=7)
         value = pl.reg.load(src, lanes={lanes})
         keep = pl.reg.active_mask(3, lanes={lanes})
         updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
+        stored = pl.reg.squeeze_store_status(written, status)
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
@@ -1732,6 +1743,20 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
     assert source.count("%squeeze_view_offset = arith.addi") == 1
     assert "arith.constant 32 : index" in source
     assert "arith.constant 7 : index" in source
+    three = next(
+        line.split(" = ")[0].strip() for line in source.splitlines() if "arith.constant 3 : index" in line
+    )
+    origin = next(
+        line.split(" = ")[0].strip()
+        for line in source.splitlines()
+        if "arith.addi" in line and f", {three} : index" in line
+    )
+    status_ptr = next(
+        line.split(" = ")[0].strip()
+        for line in source.splitlines()
+        if "pto.addptr" in line and f", {origin} :" in line
+    )
+    assert f'pto.sprsts "AR", {status_ptr}[' in source
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
     flush = next(line for line in source.splitlines() if "pto.vstar " in line)
     assert "%squeeze_base" in store and "%squeeze_base" in flush
@@ -1754,15 +1779,20 @@ def test_squeeze_stream_state_serialization_and_simplify_preserve_effects(trips)
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [("UINT16", 128), ("UINT32", 64)])
-def test_squeeze_store_reopen_preserves_outlined_caller_storage(dtype, lanes, tmp_path):
+@pytest.mark.parametrize("auto_sync", [True, False])
+def test_squeeze_store_reopen_preserves_outlined_caller_storage(dtype, lanes, auto_sync, tmp_path):
     # Early outlining leaves formal Tiles unbound. The first flush alias must
     # recover caller storage before a second independent sequence uses it.
+    scope = "pl.reg_scope()" if auto_sync else "pl.reg_scope(auto_sync=False)"
+    before = "" if auto_sync else 'pl.reg.mem_bar("VST_VLD")'
+    after = "" if auto_sync else 'pl.reg.mem_bar("VST_LD")'
     function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def reopen_stream():
     src = pl.tile.full([{2 * lanes}], pl.{dtype}, 17)
     dst = pl.tile.full([{4 * lanes}], pl.{dtype}, 123)
-    with pl.reg_scope():
+    status = pl.tile.full([8], pl.UINT32, 42)
+    with {scope}:
         initial = pl.reg.squeeze_store_init(dst, offset=7)
         for i, (current,) in pl.range(0, 2, init_values=(initial,)):
             value = pl.reg.load(src, offset=i * {lanes}, lanes={lanes})
@@ -1770,21 +1800,44 @@ def reopen_stream():
             updated = pl.reg.squeeze_store_step(current, dst, value, keep)
             current = pl.yield_(updated)
         written = pl.reg.squeeze_store_flush(current, dst)
+        {before}
+        first_status = pl.reg.squeeze_store_status(written, status)
+        {after}
         last = pl.reg.load(src, offset={lanes}, lanes={lanes})
         second = pl.reg.squeeze_store_init(written, offset={3 * lanes})
         keep_last = pl.reg.active_mask(3, lanes={lanes})
         second = pl.reg.squeeze_store_step(second, written, last, keep_last)
-        _final = pl.reg.squeeze_store_flush(second, written)
+        final = pl.reg.squeeze_store_flush(second, written)
+        {before}
+        _second_status = pl.reg.squeeze_store_status(final, first_status)
+        {after}
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
         program = passes.convert_to_ssa()(ir.Program([function], "ReopenStream", SPAN))
         program = passes.outline_reg_scopes()(program)
         program = passes.init_mem_ref()(program)
-    source = generate(program)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    assert len(bundle.helpers) == 1
+    source = bundle.helpers[0].source
+    policy = str(auto_sync).lower()
+    assert f"// pypto.reg_auto_sync: {policy}" in source
     assert source.count("pto.init_align") == source.count("pto.vstar") == 2
     assert source.count("pto.vstur") == 2
-    compile_review_pto(source, tmp_path)
+    parts = source.split("pto.vstar ")[1:]
+    assert len(parts) == 2
+    for tail in parts:
+        assert tail.count('pto.sprsts "AR"') == 1
+        if auto_sync:
+            assert "pto.mem_bar" not in tail
+        else:
+            assert tail.count("pto.mem_bar") == 2
+            assert (
+                tail.index('pto.mem_bar "VST_VLD"')
+                < tail.index('pto.sprsts "AR"')
+                < tail.index('pto.mem_bar "VST_LD"')
+            )
+    compile_review_pto(source, tmp_path, extra_flags=(f"--enable-vecscope-mem-bar={policy}",))
 
 
 def test_explicit_squeeze_state_supports_named_loop_carry():

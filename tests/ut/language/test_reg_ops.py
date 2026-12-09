@@ -664,6 +664,34 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
 """)
 
 
+@pytest.mark.parametrize("stale", ["original", "other", "reopened", "prior_scope", "conditional"])
+def test_squeeze_status_requires_own_completed_stream(stale):
+    if stale == "prior_scope":
+        extra = "    with pl.reg_scope():\n"
+    elif stale == "conditional":
+        extra = """        if choose:
+            reopened = pl.reg.squeeze_store_init(dst)
+            second = pl.reg.squeeze_store_flush(reopened, dst)
+"""
+    elif stale == "reopened":
+        extra = """        reopened = pl.reg.squeeze_store_init(dst)
+        second = pl.reg.squeeze_store_flush(reopened, dst)
+"""
+    else:
+        extra = ""
+    operand = {"original": "dst", "other": "status"}.get(stale, "flushed")
+    with pytest.raises((ParserError, ValueError), match="latest squeeze_store_flush"):
+        pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec],
+           status: pl.Tile[[8], pl.UINT32, pl.MemorySpace.Vec], choose: pl.Scalar[pl.BOOL]):
+    with pl.reg_scope():
+        ureg = pl.reg.squeeze_store_init(dst)
+        flushed = pl.reg.squeeze_store_flush(ureg, dst)
+{extra}        stored = pl.reg.squeeze_store_status({operand}, status)
+""")
+
+
 def test_squeeze_store_allows_more_than_four_sequential_chains():
     # The implementation restricts overlapping live chains, not the total
     # number of init/flush pairs in a register scope.

@@ -350,9 +350,7 @@ class RegisterRoots : public RegMemoryVisitor {
       if (!region) region = BindVFRegion(helper, call);
       return VisitStmt(region);
     }
-    if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
-        IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-        IsOp(call, "reg.squeeze_store_flush")) {
+    if (IsRegMemoryAccess(call)) {
       const auto& effect = accesses.try_emplace(call.get(), GetRegMemoryEffect(call)).first->second;
       if (effect.root) {
         roots.insert(effect.root.get());
@@ -655,6 +653,9 @@ class InitializationChecker : public RegMemoryVisitor {
     const auto begin = *effect.begin * bytes;
     const int64_t stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
     if (read) return CheckRead(root, begin, *effect.end * bytes, stride, call->span_);
+    // An unmasked contiguous write initializes exactly its effect, including
+    // the single word written by SPRSTS, which has no source vector.
+    if (!effect.mask && stride == 1) return Write(root, begin, *effect.end * bytes);
     const auto active = effect.mask ? masks_[AsVarLike(effect.mask).get()]
                                     : As<RegType>(call->args_[2]->GetType())->GetShape();
     if (stride == 1) return Write(root, begin, begin + active * bytes);

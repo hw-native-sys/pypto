@@ -785,6 +785,27 @@ def test_squeeze_store_ureg_effect_contract(dtype, lanes):
     assert ir.get_reg_op_spec("reg.squeeze_store_flush")["output_reuses_input_arg"] == 1
 
 
+def test_squeeze_status_writes_one_word_at_view_origin():
+    payload = ir.Var("payload", ir.TileType([64], DataType.UINT16, memory_space=ir.MemorySpace.Vec), SPAN)
+    status_type = ir.TileType(
+        [8], DataType.UINT32, memory_space=ir.MemorySpace.Vec, tile_view=ir.TileView(start_offset=integer(3))
+    )
+    status = ir.Var("status", status_type, SPAN)
+    op = call("squeeze_store_status", [payload, status])
+    ir.assert_structural_equal(op.type, status_type)
+    effect = ir.get_reg_memory_effect(op)
+    assert effect["target"] is status
+    assert (effect["access"], effect["begin"], effect["end"], effect["mask"]) == (
+        ir.ArgEffect.Write,
+        3,
+        4,
+        None,
+    )
+    assert ir.get_reg_op_spec("reg.squeeze_store_status")["output_reuses_input_arg"] == 1
+    with pytest.raises(ValueError, match="UINT32 status"):
+        call("squeeze_store_status", [payload, payload])
+
+
 def test_ureg_cannot_be_used_as_a_vector_or_mask():
     state = ir.Var("state", ir.RegType.ureg(), SPAN)
     with pytest.raises(ValueError, match="Expected VecReg"):

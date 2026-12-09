@@ -801,3 +801,23 @@ def squeeze_store_flush(final_ureg: ir.Expr, dst: Tile | ir.Expr) -> Tile:
     the destination unchanged; flush does not initialize the unwritten tail.
     """
     return Tile(expr=_call("squeeze_store_flush", [final_ureg, _expr(dst)]))
+
+
+def squeeze_store_status(flushed: Tile | ir.Expr, dst: Tile | ir.Expr) -> Tile:
+    """Store the completed squeeze stream's byte count in the first UINT32 of dst.
+
+    Pass the Tile returned by squeeze_store_flush on the same straight-line path
+    in this register scope, before opening another stream. The count excludes the
+    stream's initial offset. An empty stream writes zero. The register scope's
+    auto_sync policy governs synchronization. In a manually synchronized scope,
+    use explicit reg.mem_bar statements to order dependent accesses.
+
+    Args:
+        flushed: Result of the latest squeeze_store_flush.
+        dst: Contiguous UINT32 Vec Tile or view with space for one word.
+
+    Returns:
+        Alias of dst with its first word updated. Divide by the stream element
+        size (2 or 4 bytes) to obtain the selected element count.
+    """
+    return Tile(expr=_call("squeeze_store_status", [_expr(flushed), _expr(dst)]))
