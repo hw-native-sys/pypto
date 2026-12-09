@@ -265,7 +265,7 @@ namespace pto::comm {
 enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
 namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
 struct AsyncSession;
-struct AsyncEvent { bool Wait(const AsyncSession&); };
+struct AsyncEvent { bool Wait(const AsyncSession&) const { return true; } };
 struct AsyncSession {
   bool valid = true;
   struct { struct { uint32_t qpCount = 1; urma::UrmaCqePolicy cqePolicy{}; } urma; } cfg;
