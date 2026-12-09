@@ -1731,13 +1731,21 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
         program = passes.init_mem_ref()(ir.Program([function], "StreamViewOrigin", SPAN))
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
-    origins = re.findall(r"(%squeeze_view_offset\w*) = arith.addi", source)
-    assert len(origins) == 2
+    assert source.count("%squeeze_view_offset = arith.addi") == 1
     assert "arith.constant 32 : index" in source
     assert "arith.constant 7 : index" in source
-    assert "arith.constant 3 : index" in source
+    three = next(
+        line.split(" = ")[0].strip() for line in source.splitlines() if "arith.constant 3 : index" in line
+    )
+    origin = next(
+        line.split(" = ")[0].strip()
+        for line in source.splitlines()
+        if "arith.addi" in line and f", {three} : index" in line
+    )
     status_ptr = next(
-        line.split(" = ")[0].strip() for line in source.splitlines() if f", {origins[1]} :" in line
+        line.split(" = ")[0].strip()
+        for line in source.splitlines()
+        if "pto.addptr" in line and f", {origin} :" in line
     )
     assert f'pto.sprsts "AR", {status_ptr}[' in source
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
@@ -1792,7 +1800,9 @@ def reopen_stream():
         program = passes.convert_to_ssa()(ir.Program([function], "ReopenStream", SPAN))
         program = passes.outline_reg_scopes()(program)
         program = passes.init_mem_ref()(program)
-    source = generate(program)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    assert len(bundle.helpers) == 1
+    source = bundle.helpers[0].source
     assert source.count("pto.init_align") == source.count("pto.vstar") == 2
     assert source.count("pto.vstur") == 2
     parts = source.split("pto.vstar ")[1:]

@@ -1201,8 +1201,9 @@ REGISTER_OP("reg.squeeze_store_status")
 std::optional<size_t> RegStoreTargetIndex(const CallPtr& call) {
   if (IsOp(call, "reg.store") || IsOp(call, "reg.scatter")) return 0;
   if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush") ||
-      IsOp(call, "reg.squeeze_store_status"))
+      IsOp(call, "reg.squeeze_store_status")) {
     return 1;
+  }
   return std::nullopt;
 }
 
