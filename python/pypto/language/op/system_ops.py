@@ -263,10 +263,8 @@ def wait_intra_block(
     return _ir_ops.wait_intra_block(event_expr, pipe=pipe, core_type=core_type, span=span)
 
 
-def set_ffts(workspace: object, *, span: Span | None = None) -> Call:
+def set_ffts(workspace: Tensor, *, span: Span | None = None) -> Call:
     """Declare the A3 FFTS setup operand for explicit cross-core synchronization."""
-    if not isinstance(workspace, Tensor):
-        raise TypeError(f"set_ffts workspace must be a Tensor, got {type(workspace).__name__}")
     return _ir_ops.set_ffts(workspace.unwrap(), span=span)
 
 
