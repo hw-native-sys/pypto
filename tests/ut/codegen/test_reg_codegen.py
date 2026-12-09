@@ -11,6 +11,7 @@
 
 import hashlib
 import json
+import re
 import subprocess
 from types import SimpleNamespace
 from typing import cast
@@ -1951,6 +1952,83 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
         llvm = llvm_path.read_text()
         assert f"@{helper.symbol}(" in llvm
         assert "llvm.hivm." in llvm
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_register_load_after_conditional_tile_load(planner, tmp_path):
+    @pl.program
+    class ConditionalLoad:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self,
+            x: pl.Tensor[[32, 256], pl.BF16],
+            flag: pl.Scalar[pl.INDEX],
+            dst: pl.Out[pl.Tensor[[32, 256], pl.BF16]],
+        ):
+            selected = pl.tile.full([32, 256], dtype=pl.BF16, value=0.0)
+            if flag != 0:
+                selected = pl.tile.load(x, [0, 0], [32, 256], valid_shape=[32, 256], target_memory=pl.Mem.Vec)
+            flat = pl.reshape(selected, [8192])
+            with pl.reg_scope():
+                value = pl.reg.load(flat, 0, lanes=128)
+                updated = pl.reg.store(flat, value=value)
+            output = pl.reshape(updated, [32, 256])
+            pl.tile.store(output, [0, 0], dst)
+
+    with passes.PassContext([], memory_planner=planner):
+        optimized = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(ConditionalLoad)
+    addressed = planner == passes.MemoryPlanner.PYPTO
+    source = codegen.PTOCodegen().generate(optimized, emit_tile_addr=addressed, emit_source_loc=False)
+    assert "scf.if" in source and "pto.vmi.vload" in source and "pto.vmi.vstore" in source
+    compile_review_pto(source, tmp_path, level="level3" if addressed else "level2")
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("local_producer", [False, True])
+def test_parallel_if_tile_yields_stage_swap(tmp_path, local_producer):
+    ib = IRBuilder()
+    with ib.function("parallel_swap", span=SPAN, type=ir.FunctionType.AIV) as f:
+        flag = f.param("flag", ir.ScalarType(DataType.BOOL), SPAN)
+        a = ib.let("a", tile.create([64], DataType.FP32, ir.MemorySpace.Vec))
+        with ib.reg_scope(SPAN):
+            fill = ib.emit_reg(
+                "fill",
+                "reg.broadcast",
+                [ir.ConstFloat(1, DataType.FP32, SPAN)],
+                {"lanes": 64, "dtype": DataType.FP32},
+            )
+            ib.emit_reg_store("filled", a, fill, span=SPAN)
+        b = ib.let("b", tile.create([64], DataType.FP32, ir.MemorySpace.Vec))
+        with ib.if_stmt(flag, SPAN) as branch:
+            branch.return_var("first", a.type, SPAN)
+            branch.return_var("second", b.type, SPAN)
+            with ib.reg_scope(SPAN):
+                value = ib.emit_reg("value", "reg.load", [a, integer(0)], {"lanes": 64})
+                ib.emit_reg_store("updated", b, value, span=SPAN)
+            ib.set_yield([a, b], SPAN)
+            branch.else_(SPAN)
+            incoming = ib.let("twice", tile.add(a, a)) if local_producer else b
+            ib.set_yield([incoming, a], SPAN)
+        with ib.reg_scope(SPAN):
+            ib.emit_reg("read", "reg.load", [branch.output(1), integer(0)], {"lanes": 64})
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PTOAS):
+        program = passes.init_mem_ref()(ir.Program([f.get_result()], "ParallelSwap", SPAN))
+    source = generate(program)
+    before, after = source.split("} else {")
+    assert "pto.tmov" not in before
+    moves = re.findall(r"pto\.tmov ins\((%\w+) : [^\n]+?\) outs\((%\w+) :", after)
+    assert len(moves) == 3, source
+    (original, scratch), (other, first), (saved, second) = moves
+    assert len({original, other, scratch}) == 3
+    assert (first, saved) == (original, scratch)
+    if local_producer:
+        add = next(line for line in after.splitlines() if "pto.tadd " in line)
+        assert f"outs({other} :" in add and second != other
+    else:
+        assert second == other
+    assert f"{scratch} = pto.alloc_tile" in before.split("scf.if")[0]
+    compile_review_pto(source, tmp_path, level="level2")
 
 
 if __name__ == "__main__":

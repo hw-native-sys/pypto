@@ -10,8 +10,10 @@
  */
 
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -439,6 +441,20 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     std::vector<std::string> inplace_return_ssa(op->return_vars_.size());
     std::vector<std::string> inplace_return_comm_ctx(op->return_vars_.size());
 
+    struct PendingTileCopy {
+      std::string src, dst, src_type, dst_type;
+      ir::TileTypePtr tile;
+      const ir::Var* dst_base;
+    };
+    auto base_of = [](const ir::TileTypePtr& tile) {
+      return tile && tile->memref_ ? (*tile->memref_)->base_.get() : nullptr;
+    };
+    auto emit_move = [&](const std::string& src, const std::string& src_type, const std::string& dst,
+                         const std::string& dst_type) {
+      Emit("pto.tmov ins(" + src + (src_type.empty() ? "" : " : " + src_type) + ") outs(" + dst +
+           (dst_type.empty() ? "" : " : " + dst_type) + ")");
+    };
+
     auto emit_branch = [&](const ControlFlowBodyPtr& body, const char* branch_name) {
       const auto& yield = body;
       // Fix #1956: under memory_planner=PTOAS, MemoryReuse (which would alias the
@@ -450,6 +466,20 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       // Under PYPTO (emit_tile_addr_) the IR-level aliasing already holds, so
       // leave the bindings untouched.
       if (!emit_tile_addr_ && yield) {
+        // An outer operand may still need the old contents of a shared phi
+        // handle (including through a view) when parallel yields are copied.
+        std::set<std::string> yielded_handles;
+        std::map<const ir::Var*, size_t> yielded_bases;
+        for (size_t j = 0; j < yield->yield_values_.size(); ++j) {
+          auto var = ir::AsVarLike(yield->yield_values_[j]);
+          if (!var || !As<TileType>(var->GetType())) continue;
+          auto bound = fs_.var_to_mlir.find(GetVarKey(var));
+          if (bound != fs_.var_to_mlir.end()) yielded_handles.insert(bound->second);
+          if (auto base = base_of(As<TileType>(var->GetType()))) {
+            auto [it, first] = yielded_bases.emplace(base, j);
+            if (!first) it->second = yield->yield_values_.size();
+          }
+        }
         for (size_t i = 0; i < op->return_vars_.size(); ++i) {
           if (i >= yield->yield_values_.size()) continue;
           if (returns_via_scf[i]) continue;
@@ -462,7 +492,11 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // the branch is read elsewhere and must keep its own handle.
           if (!IsDefinedInBranch(src.get(), body->stmts_)) continue;
           auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
-          if (phi_it != fs_.var_to_mlir.end()) BindVarToMlir(src, phi_it->second);
+          auto alias = yielded_bases.find(base_of(As<TileType>(op->return_vars_[i]->GetType())));
+          if (phi_it != fs_.var_to_mlir.end() && !yielded_handles.count(phi_it->second) &&
+              (alias == yielded_bases.end() || alias->second == i)) {
+            BindVarToMlir(src, phi_it->second);
+          }
         }
       }
       fs_.yield_buffer.clear();
@@ -472,6 +506,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           << "IfStmt " << branch_name << "-branch yield count (" << branch_yields.size()
           << ") must match return_vars (" << op->return_vars_.size() << ")";
 
+      std::vector<PendingTileCopy> pending;
       std::vector<std::string> ssa_yields;
       ssa_yields.reserve(scf_return_types.size());
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
@@ -582,27 +617,42 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // with. They can differ: a `pto.treshape` view carries static valid
             // dims (the op takes no valid operands) while an `alloc_tile` handle
             // is always dynamic-valid.
-            auto type_of = [&](const std::string& ssa) -> std::string {
-              auto it = fs_.ssa_to_tile_buf_type.find(ssa);
-              return it != fs_.ssa_to_tile_buf_type.end() ? it->second : std::string{};
-            };
-            std::string src_ty = type_of(branch_yields[i]);
-            std::string dst_ty = type_of(phi);
+            auto src_ty = GetSSATileBufType(branch_yields[i]);
+            auto dst_ty = GetSSATileBufType(phi);
             if (src_ty.empty()) src_ty = dst_ty;
             if (dst_ty.empty()) dst_ty = src_ty;
-            std::ostringstream mov;
-            mov << "pto.tmov ins(" << branch_yields[i];
-            if (!src_ty.empty()) mov << " : " << src_ty;
-            mov << ") outs(" << phi;
-            if (!dst_ty.empty()) mov << " : " << dst_ty;
-            mov << ")";
-            Emit(mov.str());
+            pending.push_back({branch_yields[i], phi, std::move(src_ty), std::move(dst_ty), yielded_tile,
+                               base_of(As<TileType>(op->return_vars_[i]->GetType()))});
           }
         }
         // Allocated Tile yields under PYPTO: MemoryReuse ensures they share the
         // return_var's canonical MemRef (same physical address), so no codegen-level
         // tmov is needed — the IR-level tile.move (from YieldFixupMutator) handles it.
       }
+
+      // Snapshot each endangered operand before the first destination write.
+      // The common disjoint case uses the original handles and no scratch.
+      std::set<std::string> written;
+      std::set<const ir::Var*> written_bases;
+      for (auto& copy : pending) {
+        if (written.count(copy.src) || written_bases.count(base_of(copy.tile))) {
+          auto physical = ComputeAllocTileFields(copy.tile, true);
+          auto tmp = AllocNewTileBuf(physical.type_str, "yield_tmp", "", physical.valid_row_ssa,
+                                     physical.valid_col_ssa);
+          auto logical = ComputeAllocTileFields(copy.tile);
+          if (logical.valid_row_ssa != physical.valid_row_ssa ||
+              logical.valid_col_ssa != physical.valid_col_ssa) {
+            Emit("pto.set_validshape " + tmp + ", " + logical.valid_row_ssa + ", " + logical.valid_col_ssa +
+                 " : " + physical.type_str);
+          }
+          emit_move(copy.src, copy.src_type, tmp, physical.type_str);
+          copy.src = std::move(tmp);
+          copy.src_type = std::move(physical.type_str);
+        }
+        written.insert(copy.dst);
+        if (copy.dst_base) written_bases.insert(copy.dst_base);
+      }
+      for (const auto& copy : pending) emit_move(copy.src, copy.src_type, copy.dst, copy.dst_type);
 
       if (!scf_return_types.empty()) {
         Emit("scf.yield " + JoinCommaSep(ssa_yields) + " : " + JoinCommaSep(scf_return_types));
