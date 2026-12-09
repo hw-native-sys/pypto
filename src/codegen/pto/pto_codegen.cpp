@@ -2864,7 +2864,7 @@ void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& 
   // PTOAS lowers pto.assert to PTO-ISA DEBUG_CHECK, which depends on a
   // device printf implementation. The CPU simulator and device compiler
   // provide different trap intrinsics and both must enforce this guard.
-  EmitStructural("scf.if " + predicate + " {");
+  EmitStructural("emitc.if " + predicate + " {");
   EmitStructural("} else {");
   IncreaseIndent();
   Emit("emitc.verbatim \"// " + reason +
