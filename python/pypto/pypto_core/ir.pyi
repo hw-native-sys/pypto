@@ -4722,6 +4722,31 @@ def returned_param_indices(func: Function, program: Program) -> list[int | None]
     """Trace each return to its external parameter."""
     ...
 
+def delivered_param_indices(func: Function, program: Program) -> list[int | None]:
+    """Read-only parameter provenance for values delivered to a caller.
+
+    A single declared TupleType expands to its top-level elements. Otherwise,
+    entries follow declared return positions, or the existing inferred map when
+    no return types are declared. Nested tuple elements stay whole.
+    Each index names a complete parameter with matching type and view; None is
+    unknown identity, not proof of fresh storage. Unknown values keep their slots.
+    Direct and assigned tensor calls use the same strict analysis. This map must not
+    drive expression substitution because removing a call can erase effects.
+
+    Args:
+        func: Function whose delivered values are analyzed.
+        program: Unchanged program used to resolve callees.
+
+    Returns:
+        Parameter index or None for each delivered value, in delivery order.
+
+    Raises:
+        ValueError: A reached host helper has non-terminal or competing returns,
+            or an external return contract is malformed. Device return paths
+            instead require unanimous parameter identity at each position.
+    """
+    ...
+
 def get_reg_memory_effect(call: Call) -> dict[str, Any]:
     """Get memory effects; strided begin/end bound gaps, indexed endpoints are unknown."""
     ...
