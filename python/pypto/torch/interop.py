@@ -194,9 +194,11 @@ def _describe_tensor(
     # Its validated contiguous views are ND; querying an NPU descriptor is invalid.
     tensor_format = 2 if raw_nd else int(npu.get_npu_format(tensor))
     native_nz = tensor_format == 29 and info.layout == "NZ" and platform == "a2a3"
-    if tensor_format not in (0, 2) and not native_nz:
+    # torch_npu uses dense NCDHW storage for five-dimensional cache pools.
+    if tensor_format not in (0, 2, 30) and not native_nz:
         raise ValueError(
-            f"Parameter {info.name!r} requires base format NCHW (0) or ND (2), got {tensor_format}"
+            f"Parameter {info.name!r} requires base format NCHW (0), ND (2), or NCDHW (30), "
+            f"got {tensor_format}"
         )
     if info.layout == "NZ" and not native_nz:
         raise ValueError(

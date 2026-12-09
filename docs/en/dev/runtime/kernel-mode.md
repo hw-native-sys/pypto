@@ -396,7 +396,7 @@ borrowed storage while a frame is in use.
 - Check dtype and rank against `ParamInfo`. Static carrier dimensions must
   match; `-1` dimensions use the current extent. Packed FP4 uses the carrier
   shape already provided by `ParamInfo`, without expanding it again.
-- Require a contiguous strided view in base NCHW (0) or ND (2) format. Preserve
+- Require a contiguous strided view in base NCHW (0), ND (2), or NCDHW (30) format. Preserve
   nonzero storage offsets and logical data pointers. Other formats, transposed
   views, unresolved conjugate/negative views and invalid storage bounds fail
   explicitly, without copying or format conversion.

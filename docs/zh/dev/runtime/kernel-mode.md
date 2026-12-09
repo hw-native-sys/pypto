@@ -315,7 +315,7 @@ frame 使用期间，调用方不能 resize 或使借用的 storage 失效。
   BOOL Scalar 仍受支持。
 - 对照 `ParamInfo` 校验 dtype 和 rank。静态 carrier 维度必须匹配；`-1` 维度使用
   本次大小。打包 FP4 直接使用 `ParamInfo` 已提供的 carrier shape，不再次展开。
-- 要求 base NCHW (0) 或 ND (2) 格式的连续 strided view，保留非零 storage offset
+- 要求 base NCHW (0)、ND (2) 或 NCDHW (30) 格式的连续 strided view，保留非零 storage offset
   和逻辑地址。其他格式、转置 view、未解析的 conjugate/negative view 及无效 storage
   边界明确报错，不进行复制或格式转换。
 - 显式 `layout="NZ"` 且 `platform="a2a3"` 时允许只读 FP16/BF16/INT8 的原生
