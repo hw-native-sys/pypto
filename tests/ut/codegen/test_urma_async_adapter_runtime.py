@@ -128,7 +128,8 @@ namespace pto::comm {
 enum class DmaEngine { URMA };
 enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
 namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
-struct AsyncEvent { bool postFailed; static AsyncEvent Failed(DmaEngine); };
+struct AsyncSession;
+struct AsyncEvent { bool postFailed; static AsyncEvent Failed(DmaEngine); bool Wait(const AsyncSession&); };
 struct AsyncSession {
   bool valid;
   struct { struct { uint32_t qpCount; urma::UrmaCqePolicy cqePolicy; } urma; } cfg;
@@ -263,6 +264,8 @@ namespace simpler::urma { bool valid_domain_workspace(const Workspace&) { return
 namespace pto::comm {
 enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
 namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
+struct AsyncSession;
+struct AsyncEvent { bool Wait(const AsyncSession&); };
 struct AsyncSession {
   bool valid = true;
   struct { struct { uint32_t qpCount = 1; urma::UrmaCqePolicy cqePolicy{}; } urma; } cfg;

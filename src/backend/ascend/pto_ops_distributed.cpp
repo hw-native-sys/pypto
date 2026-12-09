@@ -1433,6 +1433,17 @@ static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::Codegen
   return "";
 }
 
+constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
+
+static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string& session) {
+  // PTOAS lowers a native session in an external function signature by value.
+  // Bind a C++ reference so the adapter shares the builder's mutable session.
+  const auto session_ref = cg.NewTemp();
+  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + session +
+          " : !pto.async_session<urma> to " + kSessionRef);
+  return session_ref;
+}
+
 static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
   const bool is_put = ir::IsOp(op, "pld.tile.put_async");
@@ -1491,7 +1502,6 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const bool native = mode == "wait";
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
   const auto name = (native ? "pypto_urma_native_get_" : adapter) + suffix;
-  constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
                          ptr + ", " + ptr + ", i64, i64" + (native ? ", ui32, ui32, ui32)" : ")");
 
@@ -1504,11 +1514,7 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
       extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
       << "URMA descriptor scratch must cover every physical sender";
   const auto session = cg.GetExprAsCode(op->args_[3]);
-  // PTOAS lowers a native session in an external function signature by value.
-  // Bind a C++ reference so the adapter shares the builder's mutable session.
-  const auto session_ref = cg.NewTemp();
-  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + session +
-          " : !pto.async_session<urma> to " + kSessionRef);
+  const auto session_ref = EmitUrmaSessionRef(cg, session);
   // The remote window supplies the peer mapping in both directions.
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
@@ -1545,8 +1551,10 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const auto event = cg.GetExprAsCode(op->args_[0]);
   const auto session = cg.GetExprAsCode(op->args_[1]);
   const auto done = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
-  cg.Emit(done + " = pto.comm.wait_async_event(" + event + ", " + session +
-          " : !pto.async_event<urma>, !pto.async_session<urma>) -> i1");
+  const auto session_ref = EmitUrmaSessionRef(cg, session);
+  const std::string signature = std::string("(!pto.async_event<urma>, ") + kSessionRef + ") -> i1";
+  cg.RegisterUrmaAdapter("pypto_urma_wait_event", signature);
+  cg.Emit(done + " = func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature);
   cg.SetCurrentExprValue(done);
   return "";
 }

@@ -461,6 +461,10 @@ static __aicore__ void pypto_urma_set_deferred_defaults(pto::comm::AsyncSession&
   session.batchSize = UINT32_MAX;
 }
 
+static __aicore__ bool pypto_urma_wait_event(pto::comm::AsyncEvent event, pto::comm::AsyncSession& session) {
+  return event.Wait(session);
+}
+
 static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) {
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   auto& workspace = comm_workspace<CommWorkspaceKind::URMA>(*comm);

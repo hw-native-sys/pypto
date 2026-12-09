@@ -2675,10 +2675,14 @@ def test_controlled_scatter_routes_each_submission_and_wait():
     mlir = _generate_mlir_a5(_controlled_scatter_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 2
-    assert mlir.count("pto.comm.wait_async_event") == 1
+    assert mlir.count("func.call @pypto_urma_wait_event") == 1
     assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
+    values = {name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : i32", mlir)}
     constants = {
-        name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : ui32", mlir)
+        name: values[source]
+        for name, source in re.findall(
+            r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : i32 to ui32", mlir
+        )
     }
     controls = re.findall(r"func.call @pypto_urma_native_get_f32\([^)]*, (%\w+), (%\w+), (%\w+)\)", mlir)
     assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
@@ -2715,11 +2719,14 @@ def test_default_scatter_wait_uses_submitting_session():
             r"(%\w+) = func.call @pypto_urma_native_get_f32\(%\w+, %\w+, (%\w+),", mlir
         )
     ]
-    waits = re.findall(r"pto.comm.wait_async_event\((%\w+), (%\w+) :", mlir)
+    waits = [
+        (event, refs[ref])
+        for event, ref in re.findall(r"func.call @pypto_urma_wait_event\((%\w+), (%\w+)\)", mlir)
+    ]
     assert len(submits) == 2 and submits[0][1] != submits[1][1]
     assert waits == submits[::-1]
     assert mlir.count("pto.cmo.cacheinvalid all") == 1
-    after_wait = mlir.rsplit("pto.comm.wait_async_event", 1)[1]
+    after_wait = mlir.rsplit("func.call @pypto_urma_wait_event", 1)[1]
     before_read = after_wait[: after_wait.index("pto.load ")]
     assert "pto.cmo.cacheinvalid all" in before_read
     assert "pto.fence.barrier_all" not in before_read
@@ -2736,7 +2743,7 @@ def test_scatter_no_cqe_without_final_still_submits():
 
     mlir = _generate_mlir_a5(P)
     assert mlir.count("func.call @pypto_urma_native_get_f32") == 1
-    assert "pto.comm.wait_async_event" not in mlir
+    assert "func.call @pypto_urma_wait_event" not in mlir
 
 
 def test_controlled_scatter_compiles_with_a5_runtime(tmp_path):
