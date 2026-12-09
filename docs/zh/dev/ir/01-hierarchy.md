@@ -190,6 +190,11 @@ for_stmt = ir.ForStmt(i, start, stop, step, [sum_iter], body, [sum_final], span)
 
 所有 `Stmt` 子类都从 `Stmt` 基类继承一个 `leading_comments_: vector<string>` 元数据字段。详见下文 [语句的前导注释](#语句的前导注释)。
 
+C++ 基类 `ControlFlowStmt` 保存 `IfStmt`、`ForStmt` 和 `WhileStmt` 的结果变量。
+它的循环体与分支访问方法先访问 then 分支，再访问 else 分支，并跳过省略的 else 分支。
+`LoopStmt` 保存 `ForStmt` 和 `WhileStmt` 共有的循环携带值和循环体。
+各具体语句定义自己的反射字段顺序，并保留原有的 Python 类。
+
 | 节点类型 | 字段 | 说明 |
 | -------- | ---- | ---- |
 | **AssignStmt** | `var_` (DefField), `value_` (UsualField) | 变量赋值 |

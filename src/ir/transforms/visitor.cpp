@@ -229,38 +229,34 @@ void IRVisitor::VisitStmt_(const ReturnStmtPtr& op) {
   }
 }
 
-void IRVisitor::VisitStmt_(const ForStmtPtr& op) {
-  INTERNAL_CHECK_SPAN(op->loop_var_, op->span_) << "ForStmt has null loop_var";
-  INTERNAL_CHECK_SPAN(op->start_, op->span_) << "ForStmt has null start";
-  INTERNAL_CHECK_SPAN(op->stop_, op->span_) << "ForStmt has null stop";
-  INTERNAL_CHECK_SPAN(op->step_, op->span_) << "ForStmt has null step";
-  VisitExpr(op->loop_var_);
-  VisitExpr(op->start_);
-  VisitExpr(op->stop_);
-  VisitExpr(op->step_);
-  for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_) << "ForStmt has null iter_args at index " << i;
-    VisitExpr(op->iter_args_[i]);
-  }
-  INTERNAL_CHECK_SPAN(op->body_, op->span_) << "ForStmt has null body";
-  VisitControlFlowBody(op->body_);
-  for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "ForStmt has null return_vars at index " << i;
-    VisitExpr(op->return_vars_[i]);
-  }
-}
+void IRVisitor::VisitStmt_(const ForStmtPtr& op) { VisitLoopStmt_(op); }
 
-void IRVisitor::VisitStmt_(const WhileStmtPtr& op) {
-  INTERNAL_CHECK_SPAN(op->condition_, op->span_) << "WhileStmt has null condition";
-  VisitExpr(op->condition_);
+void IRVisitor::VisitStmt_(const WhileStmtPtr& op) { VisitLoopStmt_(op); }
+
+void IRVisitor::VisitLoopStmt_(const LoopStmtPtr& op) {
+  if (auto for_stmt = As<ForStmt>(op)) {
+    INTERNAL_CHECK_SPAN(for_stmt->loop_var_, for_stmt->span_) << "ForStmt has null loop_var";
+    INTERNAL_CHECK_SPAN(for_stmt->start_, for_stmt->span_) << "ForStmt has null start";
+    INTERNAL_CHECK_SPAN(for_stmt->stop_, for_stmt->span_) << "ForStmt has null stop";
+    INTERNAL_CHECK_SPAN(for_stmt->step_, for_stmt->span_) << "ForStmt has null step";
+    VisitExpr(for_stmt->loop_var_);
+    VisitExpr(for_stmt->start_);
+    VisitExpr(for_stmt->stop_);
+    VisitExpr(for_stmt->step_);
+  } else if (auto while_stmt = As<WhileStmt>(op)) {
+    INTERNAL_CHECK_SPAN(while_stmt->condition_, while_stmt->span_) << "WhileStmt has null condition";
+    VisitExpr(while_stmt->condition_);
+  }
   for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_) << "WhileStmt has null iter_args at index " << i;
+    INTERNAL_CHECK_SPAN(op->iter_args_[i], op->span_)
+        << op->TypeName() << " has null iter_args at index " << i;
     VisitExpr(op->iter_args_[i]);
   }
-  INTERNAL_CHECK_SPAN(op->body_, op->span_) << "WhileStmt has null body";
+  INTERNAL_CHECK_SPAN(op->body_, op->span_) << op->TypeName() << " has null body";
   VisitControlFlowBody(op->body_);
   for (size_t i = 0; i < op->return_vars_.size(); ++i) {
-    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_) << "WhileStmt has null return_vars at index " << i;
+    INTERNAL_CHECK_SPAN(op->return_vars_[i], op->span_)
+        << op->TypeName() << " has null return_vars at index " << i;
     VisitExpr(op->return_vars_[i]);
   }
 }

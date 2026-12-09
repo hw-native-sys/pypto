@@ -103,6 +103,7 @@ class IRVisitor : public IRFunctor<void> {
   void VisitStmt_(const ReturnStmtPtr& op) override;
   void VisitStmt_(const ForStmtPtr& op) override;
   void VisitStmt_(const WhileStmtPtr& op) override;
+  virtual void VisitLoopStmt_(const LoopStmtPtr& op);
   void VisitStmt_(const InCoreScopeStmtPtr& op) override;
   void VisitStmt_(const ClusterScopeStmtPtr& op) override;
   void VisitStmt_(const HierarchyScopeStmtPtr& op) override;

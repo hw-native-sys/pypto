@@ -41,50 +41,12 @@ StmtPtr MakeBody(const std::vector<StmtPtr>& stmts, const Span& span) {
   return SeqStmts::Flatten(std::vector<StmtPtr>(stmts), span);
 }
 
-StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const ControlFlowBodyPtr& new_body) {
-  auto new_for = MutableCopy(f);
-  new_for->body_ = new_body;
-  return new_for;
-}
-
-StmtPtr RebuildForStmt(const std::shared_ptr<const ForStmt>& f, const std::vector<IterArgPtr>& iter_args,
-                       const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars) {
-  auto new_for = MutableCopy(f);
-  new_for->iter_args_ = iter_args;
-  new_for->body_ = new_body;
-  new_for->return_vars_ = return_vars;
-  return new_for;
-}
-
-StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const ControlFlowBodyPtr& new_body) {
-  auto new_while = MutableCopy(w);
-  new_while->body_ = new_body;
-  return new_while;
-}
-
-StmtPtr RebuildWhileStmt(const std::shared_ptr<const WhileStmt>& w, const std::vector<IterArgPtr>& iter_args,
-                         const ControlFlowBodyPtr& new_body, const std::vector<VarPtr>& return_vars) {
-  auto new_while = MutableCopy(w);
-  new_while->iter_args_ = iter_args;
-  new_while->body_ = new_body;
-  new_while->return_vars_ = return_vars;
-  return new_while;
-}
-
 StmtPtr RebuildIfStmt(const std::shared_ptr<const IfStmt>& s, const std::vector<StmtPtr>& new_then,
                       const std::optional<std::vector<StmtPtr>>& new_else_stmts) {
   auto new_if = MutableCopy(s);
   new_if->then_body_ = s->then_body_->WithStmts(new_then);
   new_if->else_body_ = new_else_stmts ? s->else_body_->WithStmts(*new_else_stmts) : s->else_body_;
   return new_if;
-}
-
-StmtPtr RebuildLoop(const std::shared_ptr<const ForStmt>& for_stmt,
-                    const std::shared_ptr<const WhileStmt>& while_stmt,
-                    const std::vector<IterArgPtr>& iter_args, const ControlFlowBodyPtr& new_body,
-                    const std::vector<VarPtr>& return_vars) {
-  if (for_stmt) return RebuildForStmt(for_stmt, iter_args, new_body, return_vars);
-  return RebuildWhileStmt(while_stmt, iter_args, new_body, return_vars);
 }
 
 // ============================================================================
@@ -319,39 +281,33 @@ std::vector<StmtPtr> StripDeadIterArgs(const std::vector<StmtPtr>& stmts,
   std::vector<StmtPtr> result;
 
   for (size_t idx = 0; idx < stmts.size(); ++idx) {
-    auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmts[idx]);
-    auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmts[idx]);
-
-    if (!for_stmt && !while_stmt) {
-      if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmts[idx])) {
-        auto new_then =
-            StripDeadIterArgs(if_stmt->then_body_->stmts_->stmts_, if_stmt->then_body_->yield_values_);
-        auto new_else = ProcessElseBranch(if_stmt, [&](const std::vector<StmtPtr>& es) {
-          return StripDeadIterArgs(es, if_stmt->else_body_->yield_values_);
-        });
-        result.push_back(RebuildIfStmt(if_stmt, new_then, new_else));
+    auto loop = As<LoopStmt>(stmts[idx]);
+    if (!loop) {
+      if (auto branch = As<IfStmt>(stmts[idx])) {
+        result.push_back(branch->MapBodies([](const ControlFlowBodyPtr& body) {
+          return body->WithStmts(StripDeadIterArgs(body->stmts_->stmts_, body->yield_values_));
+        }));
       } else {
         result.push_back(stmts[idx]);
       }
       continue;
     }
 
-    const auto& iter_args = for_stmt ? for_stmt->iter_args_ : while_stmt->iter_args_;
-    const auto& return_vars = for_stmt ? for_stmt->return_vars_ : while_stmt->return_vars_;
-    const auto& body = for_stmt ? for_stmt->body_ : while_stmt->body_;
-    const auto& span = for_stmt ? for_stmt->span_ : while_stmt->span_;
+    const auto& iter_args = loop->iter_args_;
+    const auto& return_vars = loop->return_vars_;
+    const auto& body = loop->body_;
 
     auto processed_body = StripDeadIterArgs(body->stmts_->stmts_, body->yield_values_);
 
     if (iter_args.empty()) {
-      result.push_back(
-          RebuildLoop(for_stmt, while_stmt, iter_args, body->WithStmts(processed_body), return_vars));
+      result.push_back(loop->WithBody(body->WithStmts(std::move(processed_body))));
       continue;
     }
 
     std::unordered_set<const Var*> body_refs;
     CollectBodyRefsSkippingYield(processed_body, body_refs);
     var_collectors::VarDefUseCollector condition_refs;
+    auto while_stmt = As<WhileStmt>(loop);
     if (while_stmt) condition_refs.VisitExpr(while_stmt->condition_);
 
     // Seed liveness from real body statements, the while condition, and post-loop uses.
@@ -386,9 +342,10 @@ std::vector<StmtPtr> StripDeadIterArgs(const std::vector<StmtPtr>& stmts,
     if (kept_indices.size() < iter_args.size()) {
       new_body = transform_utils::SelectYieldSlots(new_body, kept_indices);
       CheckNoDroppedIterArgSurvives(new_body->yield_values_, while_stmt ? while_stmt->condition_ : nullptr,
-                                    iter_args, live, span);
+                                    iter_args, live, loop->span_);
     }
-    result.push_back(RebuildLoop(for_stmt, while_stmt, new_iter_args, new_body, new_return_vars));
+    result.push_back(
+        loop->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars)));
   }
 
   return result;
@@ -399,15 +356,9 @@ void BuildDefMap(const std::vector<StmtPtr>& stmts, std::unordered_map<const Var
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
       def_map[assign->var_.get()] = stmt;
     }
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      BuildDefMap(for_stmt->body_->stmts_->stmts_, def_map);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      BuildDefMap(if_stmt->then_body_->stmts_->stmts_, def_map);
-      if (if_stmt->HasElse()) {
-        BuildDefMap(if_stmt->else_body_->stmts_->stmts_, def_map);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      BuildDefMap(while_stmt->body_->stmts_->stmts_, def_map);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody(
+          [&](const ControlFlowBodyPtr& body) { BuildDefMap(body->stmts_->stmts_, def_map); });
     }
   }
 }
@@ -441,12 +392,8 @@ class ScopedDefs {
 void BindStatementResults(const StmtPtr& stmt, ScopedDefs& scope) {
   if (auto assign = As<AssignStmt>(stmt)) {
     scope.Add(assign->var_.get());
-  } else if (auto for_stmt = As<ForStmt>(stmt)) {
-    for (const auto& var : for_stmt->return_vars_) scope.Add(var.get());
-  } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-    for (const auto& var : while_stmt->return_vars_) scope.Add(var.get());
-  } else if (auto if_stmt = As<IfStmt>(stmt)) {
-    for (const auto& var : if_stmt->return_vars_) scope.Add(var.get());
+  } else if (auto control = As<ControlFlowStmt>(stmt)) {
+    for (const auto& var : control->return_vars_) scope.Add(var.get());
   }
 }
 
@@ -459,10 +406,8 @@ std::vector<StmtPtr> FixupIterArgInitValuesScoped(
   };
   std::vector<StmtPtr> result;
   for (const auto& stmt : stmts) {
-    auto for_stmt = As<ForStmt>(stmt);
-    auto while_stmt = As<WhileStmt>(stmt);
-    if (for_stmt || while_stmt) {
-      const auto& iter_args = for_stmt ? for_stmt->iter_args_ : while_stmt->iter_args_;
+    if (auto loop = As<LoopStmt>(stmt)) {
+      const auto& iter_args = loop->iter_args_;
       std::unordered_set<const Var*> pulled;
       std::vector<StmtPtr> missing_defs;
       for (const auto& iter_arg : iter_args) {
@@ -481,19 +426,12 @@ std::vector<StmtPtr> FixupIterArgInitValuesScoped(
       // Initializers see the enclosing scope; only the body sees the header's
       // loop variable and carries. Neither may escape into a sibling block.
       ScopedDefs header(scope);
-      if (for_stmt) header.Add(for_stmt->loop_var_.get());
+      if (auto for_stmt = As<ForStmt>(loop)) header.Add(for_stmt->loop_var_.get());
       for (const auto& iter_arg : iter_args) header.Add(iter_arg.get());
-      if (for_stmt) {
-        result.push_back(
-            RebuildForStmt(for_stmt, for_stmt->body_->WithStmts(recurse(for_stmt->body_->stmts_->stmts_))));
-      } else {
-        result.push_back(RebuildWhileStmt(
-            while_stmt, while_stmt->body_->WithStmts(recurse(while_stmt->body_->stmts_->stmts_))));
-      }
-    } else if (auto if_stmt = As<IfStmt>(stmt)) {
-      auto new_then = recurse(if_stmt->then_body_->stmts_->stmts_);
-      auto new_else = ProcessElseBranch(if_stmt, recurse);
-      result.push_back(RebuildIfStmt(if_stmt, new_then, new_else));
+      result.push_back(loop->WithBody(loop->body_->WithStmts(recurse(loop->body_->stmts_->stmts_))));
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      result.push_back(branch->MapBodies(
+          [&](const ControlFlowBodyPtr& body) { return body->WithStmts(recurse(body->stmts_->stmts_)); }));
     } else {
       result.push_back(stmt);
     }
@@ -512,58 +450,33 @@ std::vector<StmtPtr> FixupDanglingYieldValuesScoped(const std::vector<StmtPtr>& 
 
   std::vector<StmtPtr> result;
   for (const auto& stmt : stmts) {
-    auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt);
-    auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      const auto& iter_args = loop->iter_args_;
+      const auto& body = loop->body_;
 
-    if ((for_stmt && !for_stmt->iter_args_.empty()) || (while_stmt && !while_stmt->iter_args_.empty())) {
-      const auto& iter_args = for_stmt ? for_stmt->iter_args_ : while_stmt->iter_args_;
-      const auto& body = for_stmt ? for_stmt->body_ : while_stmt->body_;
-
-      // The recursion sees only what the header binds on top of the enclosing
-      // scope. It walks the body in order and picks up each definition as it
-      // passes, so pre-loading the body's definitions would let a statement see
-      // ones that follow it and mask a genuinely dangling forward reference.
+      // Seed only the header bindings. Recursion sees each local definition as
+      // it passes, so forward references are still diagnosed as dangling.
       ScopedDefs header(scope);
-      if (for_stmt) header.Add(for_stmt->loop_var_.get());
+      if (auto for_stmt = As<ForStmt>(loop)) header.Add(for_stmt->loop_var_.get());
       for (const auto& iter_arg : iter_args) header.Add(iter_arg.get());
 
-      auto body_stmts = FixupDanglingYieldValuesScoped(body->stmts_->stmts_, scope);
-
-      // The loop's own yield closes the body, so every body definition does
-      // precede it — add them for that one check.
-      var_collectors::VarDefUseCollector body_def_collector;
-      body_def_collector.VisitControlFlowBody(body);
-      ScopedDefs body_defs(scope);
-      for (const Var* def : body_def_collector.var_defs) body_defs.Add(def);
-      auto fixed = FixDanglingYieldsInScope(body->WithStmts(std::move(body_stmts)),
-                                            SlotCarriers(iter_args.begin(), iter_args.end()), *scope);
-      result.push_back(for_stmt ? RebuildForStmt(for_stmt, fixed) : RebuildWhileStmt(while_stmt, fixed));
-    } else if (for_stmt || while_stmt) {
-      // A carry-less loop has no yield of its own to repair, but the loops
-      // nested inside it do. Descending here keeps this walk as deep as
-      // StripDeadIterArgs's: without it a FIFO loop written inside a plain
-      // `for task in pl.range(...)` gets no repair at all (issue #2716).
-      const auto& body = for_stmt ? for_stmt->body_ : while_stmt->body_;
-      const auto& span = for_stmt ? for_stmt->span_ : while_stmt->span_;
-
-      // Only the loop variable: this arm is reached exactly when the loop binds
-      // no iter_args.
-      ScopedDefs header(scope);
-      if (for_stmt) header.Add(for_stmt->loop_var_.get());
-
-      auto body_stmts = FixupDanglingYieldValuesScoped(body->stmts_->stmts_, scope);
-      if (for_stmt) {
-        result.push_back(RebuildForStmt(for_stmt, for_stmt->body_->WithStmts(body_stmts)));
-      } else {
-        result.push_back(RebuildWhileStmt(while_stmt, while_stmt->body_->WithStmts(body_stmts)));
+      // Descend even for carry-less loops, which can contain nested FIFO loops.
+      auto new_body = body->WithStmts(FixupDanglingYieldValuesScoped(body->stmts_->stmts_, scope));
+      if (!iter_args.empty()) {
+        // The loop's own yield follows every body definition.
+        var_collectors::VarDefUseCollector body_def_collector;
+        body_def_collector.VisitControlFlowBody(body);
+        ScopedDefs body_defs(scope);
+        for (const Var* def : body_def_collector.var_defs) body_defs.Add(def);
+        new_body =
+            FixDanglingYieldsInScope(new_body, SlotCarriers(iter_args.begin(), iter_args.end()), *scope);
       }
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
+      result.push_back(loop->WithBody(std::move(new_body)));
+    } else if (auto branch = As<IfStmt>(stmt)) {
       // A branch binds no new name of its own, so both see this scope unchanged.
-      auto new_then = FixupDanglingYieldValuesScoped(if_stmt->then_body_->stmts_->stmts_, scope);
-      auto new_else = ProcessElseBranch(if_stmt, [scope](const std::vector<StmtPtr>& es) {
-        return FixupDanglingYieldValuesScoped(es, scope);
-      });
-      result.push_back(RebuildIfStmt(if_stmt, new_then, new_else));
+      result.push_back(branch->MapBodies([&](const ControlFlowBodyPtr& body) {
+        return body->WithStmts(FixupDanglingYieldValuesScoped(body->stmts_->stmts_, scope));
+      }));
     } else {
       result.push_back(stmt);
     }
@@ -637,12 +550,8 @@ void CollectAllDefsInStmts(const std::vector<StmtPtr>& stmts, std::unordered_set
       CollectAllDefsInStmts(seq->stmts_, out);
     } else if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(s)) {
       out.insert(assign->var_.get());
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(s)) {
-      for (const auto& rv : for_stmt->return_vars_) out.insert(rv.get());
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(s)) {
-      for (const auto& rv : while_stmt->return_vars_) out.insert(rv.get());
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(s)) {
-      for (const auto& rv : if_stmt->return_vars_) out.insert(rv.get());
+    } else if (auto control = As<ControlFlowStmt>(s)) {
+      for (const auto& rv : control->return_vars_) out.insert(rv.get());
     }
   }
 }
@@ -723,22 +632,13 @@ std::vector<StmtPtr> StripDanglingIfReturnVars(const std::vector<StmtPtr>& stmts
         new_if->return_vars_ = new_return_vars;
         new_stmt = new_if;
       }
-    } else if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      // Seed the body's visible-defs set from `outer_defined` (vars defined
-      // before the loop) plus the loop's own scope-defined vars (loop_var,
-      // iter_args). CollectAllDefsInStmts on body statements wouldn't pick
-      // these up on its own, so nested IfStmt yield checks need them passed
-      // in via the extra_defined channel.
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      // Nested IfStmt yield checks need the loop header's visible definitions.
       auto body_extra = outer_defined;
-      body_extra.insert(for_stmt->loop_var_.get());
-      for (const auto& ia : for_stmt->iter_args_) body_extra.insert(ia.get());
-      auto new_body = StripDanglingIfReturnVars(for_stmt->body_->stmts_->stmts_, body_extra);
-      new_stmt = RebuildForStmt(for_stmt, for_stmt->body_->WithStmts(new_body));
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto body_extra = outer_defined;
-      for (const auto& ia : while_stmt->iter_args_) body_extra.insert(ia.get());
-      auto new_body = StripDanglingIfReturnVars(while_stmt->body_->stmts_->stmts_, body_extra);
-      new_stmt = RebuildWhileStmt(while_stmt, while_stmt->body_->WithStmts(new_body));
+      if (auto for_stmt = As<ForStmt>(loop)) body_extra.insert(for_stmt->loop_var_.get());
+      for (const auto& ia : loop->iter_args_) body_extra.insert(ia.get());
+      auto new_body = StripDanglingIfReturnVars(loop->body_->stmts_->stmts_, body_extra);
+      new_stmt = loop->WithBody(loop->body_->WithStmts(std::move(new_body)));
     }
 
     result.push_back(new_stmt);

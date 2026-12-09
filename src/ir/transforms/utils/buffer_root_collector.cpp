@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -81,21 +82,13 @@ void BufferRootCollector::VisitStmt_(const IfStmtPtr& if_stmt) {
   }
 }
 
-void BufferRootCollector::VisitStmt_(const ForStmtPtr& for_stmt) {
-  const auto trip_count = transform_utils::EvalConstTripCount(for_stmt);
-  InitializeLoopCarryRoots(for_stmt->iter_args_, for_stmt->body_, trip_count.value_or(2) > 1);
-  IRVisitor::VisitStmt_(for_stmt);
-  RecordLoopReturnRoots(for_stmt->body_, for_stmt->return_vars_, for_stmt->iter_args_,
-                        trip_count.value_or(0) > 0);
-}
-
-void BufferRootCollector::VisitStmt_(const WhileStmtPtr& while_stmt) {
-  InitializeLoopCarryRoots(while_stmt->iter_args_, while_stmt->body_, /*may_repeat=*/true);
-  IRVisitor::VisitStmt_(while_stmt);
-  // A while condition may be false before the first iteration, so both the
-  // initial and yielded roots remain possible.
-  RecordLoopReturnRoots(while_stmt->body_, while_stmt->return_vars_, while_stmt->iter_args_,
-                        /*guaranteed_to_run=*/false);
+void BufferRootCollector::VisitLoopStmt_(const LoopStmtPtr& loop) {
+  auto for_stmt = As<ForStmt>(loop);
+  // A while loop can run zero or multiple times, like a for with unknown bounds.
+  const auto trip_count = for_stmt ? transform_utils::EvalConstTripCount(for_stmt) : std::nullopt;
+  InitializeLoopCarryRoots(loop->iter_args_, loop->body_, trip_count.value_or(2) > 1);
+  IRVisitor::VisitLoopStmt_(loop);
+  RecordLoopReturnRoots(loop->body_, loop->return_vars_, loop->iter_args_, trip_count.value_or(0) > 0);
 }
 
 void BufferRootCollector::InitializeLoopCarryRoots(const std::vector<IterArgPtr>& iter_args,

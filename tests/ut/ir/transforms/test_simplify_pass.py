@@ -5048,6 +5048,39 @@ class Expected:
         After = passes.simplify()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_prunes_unused_slots_from_nested_for_and_while(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.Orchestration, auto_scope=False)
+            def main(self, flag: pl.Scalar[pl.BOOL], x: pl.Tensor[[16], pl.FP32]):
+                for acc, dead in pl.while_(init_values=(x, x)):
+                    pl.cond(flag)
+                    for i, (inner, spare) in pl.range(4, init_values=(acc, x)):
+                        updated = pl.tensor.add(inner, 1.0)
+                        current, _unused_inner = pl.yield_(updated, x)
+                    result, _unused_outer = pl.yield_(current, x)
+                return result
+
+        after = passes.simplify()(Before)
+        function = next(iter(after.functions.values()))
+        outer, result = ir.flatten_to_stmts(function.body)
+        assert isinstance(outer, ir.WhileStmt)
+        assert isinstance(result, ir.ReturnStmt)
+        (inner,) = outer.body.stmts.stmts
+        assert isinstance(inner, ir.ForStmt)
+        # Pruning each dead slot must keep the surviving chain from the outer
+        # carry through the inner loop's result to the function return.
+        (outer_carry,) = outer.iter_args
+        (inner_carry,) = inner.iter_args
+        (inner_result,) = inner.return_vars
+        (outer_result,) = outer.return_vars
+        assert inner_carry.initValue is outer_carry
+        assert len(inner.body.yield_values) == 1
+        (inner_yield,) = outer.body.yield_values
+        (returned_value,) = result.value
+        assert inner_yield is inner_result
+        assert returned_value is outer_result
+
     def test_single_trip_loop_preserves_scope(self):
         @pl.program
         class Before:
