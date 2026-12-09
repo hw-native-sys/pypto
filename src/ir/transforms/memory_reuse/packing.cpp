@@ -788,20 +788,15 @@ ReuseMap IdentifyReuseOpportunities(
       const uint64_t reserved_start = rit != reserved_end_by_space.end() ? rit->second : 0;
       auto footprint = [&](const std::vector<PackedBuffer>& bufs) {
         SpaceFootprint fp(space, *alloc_policy, reserved_start);
-        auto key = [&](const PackedBuffer* buf) {
+        auto key = [&](const PackedBuffer& buf) {
           uint64_t alignment = 1;
-          for (const auto& member : buf->members) {
+          for (const auto& member : buf.members) {
             alignment = std::max(alignment, mx_alignment(member.interval_index));
           }
-          return std::make_pair(alignment, buf->capacity);
+          return std::make_pair(alignment, buf.capacity);
         };
-        std::vector<const PackedBuffer*> ordered;
-        ordered.reserve(bufs.size());
-        for (const auto& buf : bufs) ordered.push_back(&buf);
-        SpaceFootprint::OrderBuffers(ordered, key);
-        for (const auto* buf : ordered) {
-          const auto [alignment, size] = key(buf);
-          (void)fp.OpenBuffer(size, alignment);
+        for (const auto& placement : SpaceFootprint::OrderBuffers(bufs, key)) {
+          (void)fp.OpenBuffer(placement.size, placement.alignment);
         }
         return fp.HighWater();
       };

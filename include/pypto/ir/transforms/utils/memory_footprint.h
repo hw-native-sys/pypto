@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <utility>
 #include <vector>
 
 #include "pypto/ir/memory_allocator_policy.h"
@@ -39,32 +38,39 @@ class SpaceFootprint {
   SpaceFootprint(MemorySpace space, const MemoryAllocatorPolicy& policy, uint64_t reserved_start = 0)
       : space_(space), policy_(&policy), current_addr_(reserved_start) {}
 
+  struct BufferPlacement {
+    size_t index;
+    uint64_t alignment;
+    uint64_t size;
+  };
+
   /// When a space contains over-aligned buffers, visit them first. Within
   /// each alignment, place whole blocks before partial blocks to avoid
   /// padding the final buffer. Size breaks further ties. The same key order
   /// yields the same high-water mark even if buffer names differ.
   /// Preserve the original deterministic order in spaces with no such buffers.
   template <typename Buffer, typename Key>
-  static void OrderBuffers(std::vector<Buffer>& buffers, Key key) {
-    const bool over_aligned =
-        std::any_of(buffers.begin(), buffers.end(), [&](const Buffer& b) { return key(b).first > 1; });
-    if (over_aligned) {
-      // Preserve the caller's deterministic order for equal placement keys.
-      std::vector<std::pair<Buffer, size_t>> ordered;
-      ordered.reserve(buffers.size());
-      for (size_t i = 0; i < buffers.size(); ++i) ordered.emplace_back(buffers[i], i);
-      std::sort(ordered.begin(), ordered.end(), [&](const auto& lhs, const auto& rhs) {
-        const auto [lhs_alignment, lhs_size] = key(lhs.first);
-        const auto [rhs_alignment, rhs_size] = key(rhs.first);
-        if (lhs_alignment != rhs_alignment) return lhs_alignment > rhs_alignment;
-        const auto lhs_tail = lhs_size % lhs_alignment;
-        const auto rhs_tail = rhs_size % rhs_alignment;
-        if (lhs_tail != rhs_tail) return lhs_tail < rhs_tail;
-        if (lhs_size != rhs_size) return lhs_size > rhs_size;
-        return lhs.second < rhs.second;
-      });
-      for (size_t i = 0; i < buffers.size(); ++i) buffers[i] = ordered[i].first;
+  static std::vector<BufferPlacement> OrderBuffers(const std::vector<Buffer>& buffers, Key key) {
+    std::vector<BufferPlacement> ordered;
+    ordered.reserve(buffers.size());
+    bool over_aligned = false;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      // Computing the key can scan every member of a shared physical buffer.
+      const auto [alignment, size] = key(buffers[i]);
+      ordered.push_back({i, alignment, size});
+      over_aligned |= alignment > 1;
     }
+    if (over_aligned) {
+      std::sort(ordered.begin(), ordered.end(), [](const BufferPlacement& lhs, const BufferPlacement& rhs) {
+        if (lhs.alignment != rhs.alignment) return lhs.alignment > rhs.alignment;
+        const auto lhs_tail = lhs.size % lhs.alignment;
+        const auto rhs_tail = rhs.size % rhs.alignment;
+        if (lhs_tail != rhs_tail) return lhs_tail < rhs_tail;
+        if (lhs.size != rhs.size) return lhs.size > rhs.size;
+        return lhs.index < rhs.index;
+      });
+    }
+    return ordered;
   }
 
   /// Reserve one physical buffer of `slot_size` bytes. Returns its base address and advances the

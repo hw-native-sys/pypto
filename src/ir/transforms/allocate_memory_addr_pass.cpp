@@ -456,12 +456,10 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     auto allocation_key = [&](const Var* key) {
       return std::make_pair(mx_bases.count(key) ? uint64_t{1024} : uint64_t{1}, buffer_capacity(key));
     };
-    SpaceFootprint::OrderBuffers(base_order, allocation_key);
-    for (const Var* base_key : base_order) {
-      const auto& group = base_groups.at(base_key);
-      const auto [alignment, buffer_size] = allocation_key(base_key);
+    for (const auto& placement : SpaceFootprint::OrderBuffers(base_order, allocation_key)) {
+      const auto& group = base_groups.at(base_order[placement.index]);
       // Reserve this base-group's physical buffer; base_addr is where its members land.
-      const uint64_t base_addr = footprint.OpenBuffer(buffer_size, alignment);
+      const uint64_t base_addr = footprint.OpenBuffer(placement.size, placement.alignment);
 
       // Bump the whole group to `current_addr`, then preserve each member's
       // own offset within the slot: new byte_offset = base_addr + old offset.
