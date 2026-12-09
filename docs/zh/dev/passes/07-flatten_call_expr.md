@@ -26,6 +26,7 @@ SIMT 函数保留完整的 `while` 条件表达式，包括其中的嵌套调用
 非 SIMT 函数的 `while` 条件包含 `pl.scalar.ld_dev` 时，首次检查在进入循环前执行，
 之后每轮在循环体末尾用本轮产出的值重新检查。循环携带检查结果。
 两处检查都使用普通赋值，计算标志地址的嵌套调用也按相同方式展平。
+带有 break 的循环由控制流变换保护条件检查，退出时不会再次读取标志。
 
 **需要**：TypeChecked、SSAForm 属性 (Property)（通常由前序 Pass 产生；如需在执行前校验 required/produced，请在 `PassContext` 中启用 `VerificationInstrument`）。
 

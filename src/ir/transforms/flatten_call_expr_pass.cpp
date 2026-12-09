@@ -561,6 +561,13 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const CallPtr& op) {
     new_args.push_back(std::move(value));
   }
 
+  // View result shapes and strides also refer to condition operands. Rebuild
+  // the descriptor from the initial or yielded coordinates before binding it.
+  if (changed && !condition_inputs_.empty() && IsOp(op, "tensor.view")) {
+    return transform_utils::RebuildRegisteredCall(op, new_args,
+                                                  [this](const ExprPtr& expr) { return VisitExpr(expr); });
+  }
+
   std::vector<std::pair<std::string, std::any>> new_attrs;
   const bool attrs_changed = FlattenCalendarHashAttr(op->attrs_, &new_attrs);
   if (changed || attrs_changed) {

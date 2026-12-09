@@ -417,6 +417,9 @@ writes one element and returns a tensor alias of the destination. Both operation
 support signed and unsigned 8-, 16-, 32- and 64-bit integers. Use a single index
 for a rank-one tensor or one coordinate per dimension.
 
+In a mixed kernel, publish inside an explicit `pl.split_aiv` region, or place the store
+in an AIC or AIV function. Copying a flag store to both cores could publish early.
+
 Each access bypasses the issuing core's scalar L1 data cache. The caller must order
 payload writes before publishing a ready flag and payload reads after observing it.
 The example uses scalar device accesses for both the payload and the flag. Start with

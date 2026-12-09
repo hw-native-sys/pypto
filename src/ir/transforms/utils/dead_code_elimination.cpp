@@ -77,9 +77,9 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
     const auto& registry = OpRegistry::GetInstance();
     auto validated = [&registry](const char* op_name) { return registry.GetOp(op_name)->name_; };
     return std::unordered_set<std::string>{
-        validated("reg.mem_bar"), validated("tile.tpush_to_aiv"), validated("tile.tpush_to_aic"),
-        validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"), validated("tile.store"),
-        validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
+        validated("scalar.st_dev"), validated("reg.mem_bar"), validated("tile.tpush_to_aiv"),
+        validated("tile.tpush_to_aic"), validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"),
+        validated("tile.store"), validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
         validated("tile.mark_remote_written"), validated("system.tfree_to_aic"),
         validated("system.tfree_to_aiv"), validated("system.reserve_buffer"),
         validated("system.import_peer_buffer"),

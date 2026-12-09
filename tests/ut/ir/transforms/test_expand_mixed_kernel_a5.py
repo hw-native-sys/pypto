@@ -56,6 +56,30 @@ def _expand_raw(program):
     return passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(program)))
 
 
+def test_unused_scalar_store_alias_survives_mixed_kernel_split():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            pl.func_attr({"split_aiv": True})
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            vec = pl.move(acc, target_memory=pl.Mem.Vec)
+            for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                value = pl.tile.read(vec, [0, 0])
+                _published = pl.scalar.st_dev(flag, 0, pl.cast(value, pl.INT32))
+
+    after = _expand_raw(Before)
+    aiv = after["main_aiv"]
+    assert aiv is not None
+    assert aiv.as_python().count("pl.scalar.st_dev(") == 1
+    aic = after["main_aic"]
+    assert aic is not None
+    assert "pl.scalar.st_dev(" not in aic.as_python()
+
+
 @pytest.mark.parametrize("column", [32, 16])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("distributed", [False, True])

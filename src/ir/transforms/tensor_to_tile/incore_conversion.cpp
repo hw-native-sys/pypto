@@ -969,14 +969,18 @@ class TensorConversionAnalysis : public IRVisitor {
 
   [[nodiscard]] bool IsTile(const Var* var) const { return tiles_.count(var) != 0; }
   [[nodiscard]] bool IsTile(const VarPtr& var) const { return IsTile(var.get()); }
-  [[nodiscard]] bool HasOpaqueCalls() const { return has_opaque_calls_; }
+  [[nodiscard]] bool BlocksEntryPreloads() const { return blocks_entry_preloads_; }
   [[nodiscard]] bool MayWriteSource(const VarPtr& var) const {
     return written_sources_.count(var.get()) != 0;
   }
 
  protected:
   void VisitExpr_(const CallPtr& op) override {
-    if (std::dynamic_pointer_cast<const GlobalVar>(op->op_)) has_opaque_calls_ = true;
+    // A peer can publish a payload while this kernel polls a GM flag.
+    // Keep payload loads at their consumer across polling and memory fences.
+    if (As<GlobalVar>(op->op_) || IsOp(op, "scalar.ld_dev") || IsOp(op, "system.fence")) {
+      blocks_entry_preloads_ = true;
+    }
     if (const auto* entry = LookupOpEntry(op->op_)) {
       for (size_t i = 0; i < op->args_.size(); ++i) {
         if (!ArgEffectWrites(entry->GetArgEffect(i, op->kwargs_))) continue;
@@ -989,7 +993,7 @@ class TensorConversionAnalysis : public IRVisitor {
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
-    has_opaque_calls_ = true;
+    blocks_entry_preloads_ = true;
     IRVisitor::VisitExpr_(op);
   }
 
@@ -1108,7 +1112,7 @@ class TensorConversionAnalysis : public IRVisitor {
   std::unordered_map<const Var*, std::vector<const Var*>> sources_;
   std::unordered_set<const Var*> written_sources_;
   std::vector<const Var*> write_worklist_;
-  bool has_opaque_calls_ = false;
+  bool blocks_entry_preloads_ = false;
 };
 
 // ============================================================================
@@ -2670,7 +2674,7 @@ IncoreTransformResult TransformIncoreFunction(const FunctionPtr& func) {
   const auto& params_used_by_converted_ops = collector.GetUsed();
   for (const auto& var : func->params_) {
     if (!AsTensorTypeLike(var->GetType()) || tile_values.MayWriteSource(var) ||
-        tile_values.HasOpaqueCalls()) {
+        tile_values.BlocksEntryPreloads()) {
       continue;
     }
     if (params_used_by_converted_ops.count(var.get())) {
