@@ -808,8 +808,9 @@ def squeeze_store_status(flushed: Tile | ir.Expr, dst: Tile | ir.Expr) -> Tile:
 
     Pass the Tile returned by squeeze_store_flush on the same straight-line path
     in this register scope, before opening another stream. The count excludes the
-    stream's initial offset. An empty stream writes zero. The operation orders
-    the final flush and the status store for a subsequent scalar Tile read.
+    stream's initial offset. An empty stream writes zero. The register scope's
+    auto_sync policy governs synchronization. In a manually synchronized scope,
+    use explicit reg.mem_bar statements to order dependent accesses.
 
     Args:
         flushed: Result of the latest squeeze_store_flush.

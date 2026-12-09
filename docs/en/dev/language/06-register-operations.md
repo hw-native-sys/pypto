@@ -238,10 +238,24 @@ nbytes = pl.tile.read(status, [0])
 To read the hardware append count, pass the result of the latest flush and a
 contiguous UINT32 Vec Tile to `pl.reg.squeeze_store_status`. The count is in
 **bytes appended** and excludes the initial offset. An empty stream writes zero.
-The operation writes just the first word at the status view origin and orders
-the flush and status store for a subsequent scalar read, including with
-`auto_sync=False`. Call `squeeze_store_status` in the same straight-line block
-as the flush, before initializing the next stream. The scalar read can occur later.
+The operation writes just the first word at the status view origin. Call
+`squeeze_store_status` in the same straight-line block as the flush, before
+initializing the next stream. The scalar read can occur later.
+
+With the default `auto_sync=True`, PTOAS determines which barriers to insert.
+In a manually synchronized scope, the kernel author can express the native
+flush, status store and scalar load ordering explicitly.
+
+```python
+with pl.reg_scope(auto_sync=False):
+    state = pl.reg.squeeze_store_init(dst)
+    # Append the selected lanes here.
+    written = pl.reg.squeeze_store_flush(state, dst)
+    pl.reg.mem_bar("VST_VLD")
+    status = pl.reg.squeeze_store_status(written, status)
+    pl.reg.mem_bar("VST_LD")
+nbytes = pl.tile.read(status, [0])
+```
 
 The destination is a Tile, not a pointer. Only `init` accepts `offset`: it is
 evaluated once and counts elements from the Tile's contiguous view origin,

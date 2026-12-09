@@ -289,10 +289,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   if (IsOp(call, "reg.squeeze_store_status")) {
     const auto base = pointer(args[1], GetOrEmitConstant(int64_t{0}, DataType::INDEX));
     const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
-    // Match the native final-flush/readback sequence even in a manually synchronized VF.
-    Emit("pto.mem_bar \"VST_VLD\"");
     Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
-    Emit("pto.mem_bar \"VST_LD\"");
     BindVarToMlir(result, value(args[1]));
     return true;
   }
