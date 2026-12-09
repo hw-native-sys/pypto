@@ -1474,19 +1474,13 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   for (const auto& dim : dynamic_dims) {
     auto extent = cg.EmitCastToI64(dim, cg.GetExprAsCode(dim));
     auto product = cg.NewTemp();
-    if (is_put) {
-      // Gather PUT validates fixed extents at compile time and forwards dynamic
-      // sizes to Simpler, which owns the runtime request-capacity contract.
-      cg.Emit(product + " = arith.muli " + bytes + ", " + extent + " : i64");
-    } else {
-      // Scatter GET retains its saturating length so its adapter can report an
-      // oversized dynamic request without allowing the byte count to wrap.
-      auto limit = cg.GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
-      auto factor = cg.NewTemp(), partial = cg.NewTemp();
-      cg.Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
-      cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
-      cg.Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
-    }
+    // Bound both factors before multiplication so an oversized dynamic request
+    // still reaches the adapter as out of range, even for multi-dimensional shapes.
+    auto limit = cg.GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
+    auto factor = cg.NewTemp(), partial = cg.NewTemp();
+    cg.Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
+    cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+    cg.Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
     bytes = product;
   }
 

@@ -3174,7 +3174,7 @@ def test_urma_gather_put_single_segment_byte_limit(elements):
             _generate_mlir_a5(P)
 
 
-def test_urma_gather_put_dynamic_size_is_forwarded_without_saturation():
+def test_urma_gather_put_dynamic_size_cannot_wrap_before_validation():
     n = pl.dynamic("GATHER_PUT_DYNAMIC_SIZE")
 
     @pl.program
@@ -3191,7 +3191,8 @@ def test_urma_gather_put_dynamic_size_is_forwarded_without_saturation():
 
     mlir = _generate_mlir_a5(P)
     assert "arith.muli" in mlir
-    assert "arith.minui" not in mlir
+    assert f"arith.constant {(256 << 20) + 1} : i64" in mlir
+    assert mlir.count("arith.minui") == 2
 
 
 def test_urma_gather_put_wait_event_has_no_backend_lowering():
