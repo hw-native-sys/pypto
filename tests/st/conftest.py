@@ -40,6 +40,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pytest  # noqa: E402
+from harness import device_workers  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
     get_simpler_python_path,
@@ -154,6 +155,13 @@ def pytest_addoption(parser):
         ),
     )
     parser.addoption(
+        "--device-workers",
+        type=int,
+        metavar="N",
+        help="Reserve N cards together via task-submit and run one pytest-xdist worker per card. "
+        "An existing TASK_DEVICE allocation of exactly N cards can also be used.",
+    )
+    parser.addoption(
         "--device-group-size",
         action="store",
         default=0,
@@ -236,7 +244,8 @@ def pytest_addoption(parser):
         action="store",
         default=600,
         type=int,
-        help="Per-case execution cap passed to 'task-submit --max-time' (seconds, default: 600).",
+        help="Execution cap in seconds per case in batch mode, or per allocation with --device-workers "
+        "(default: 600).",
     )
     parser.addoption(
         "--task-queue-timeout",
@@ -737,6 +746,14 @@ STANDARD_SHAPES = [
 def tensor_shape(request):
     """Parameterized fixture for tensor shapes."""
     return list(request.param)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_cmdline_main(config: pytest.Config) -> int | None:
+    """Dispatch a grouped hardware run before pytest opens a local test session."""
+    if config.getoption("--device-workers") is not None:
+        return device_workers.run(config, _PROJECT_ROOT)
+    return None
 
 
 # Skip markers

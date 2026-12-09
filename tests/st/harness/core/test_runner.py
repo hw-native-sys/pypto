@@ -64,6 +64,7 @@ from pypto.runtime.runner import (
 )
 from pypto.runtime.tensor_spec import TensorSpec as RuntimeTensorSpec
 
+from harness.core.environment import activated_shell_command
 from harness.core.harness import PTOTestCase, platform_to_backend
 from harness.core.kernel_source import program_build_lock as _get_program_lock
 
@@ -717,10 +718,7 @@ def _shell_quote_run(project_root: Path, inner: "list[str]") -> str:
     file. A present-but-broken ``activate.sh`` still surfaces its error.
     """
     quoted = " ".join("$TASK_DEVICE" if tok == "$TASK_DEVICE" else shlex.quote(tok) for tok in inner)
-    return (
-        f"cd {shlex.quote(str(project_root))} "
-        f"&& {{ [ ! -f activate.sh ] || source activate.sh; }} && {quoted}"
-    )
+    return activated_shell_command(project_root, quoted)
 
 
 def _build_execute_artifact_cmd(mode_args: "list[str]", dfx: "DfxOptions") -> list[str]:

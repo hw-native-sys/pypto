@@ -20,7 +20,9 @@ that dir to ``sys.path`` so this device-free unit test can import it directly.
 
 import importlib
 import json
+import os
 import queue
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -425,6 +427,78 @@ def test_fused_compile_records_sdma_capability(tmp_path, stub_device_runner):
         artifact = test_runner._fused_compile_task(tc, tmp_path, "a2a3", False, False)
 
     assert artifact.enable_sdma is True
+
+
+@pytest.mark.parametrize("raw", ["", "1", "1,01", "4,4", "0,2,7", "-1,2", "a,1", "1,", "0-1"])
+def test_device_workers_reject_invalid_allocation(raw):
+    workers = importlib.import_module("harness.device_workers")
+    with pytest.raises(pytest.UsageError, match="2 distinct device IDs"):
+        workers.allocated_devices(raw, 2)
+
+
+@pytest.mark.parametrize(
+    ("ids", "expected_status", "reuse"), [("7,2", 0, False), ("5", 1, False), ("2,7", 0, True)]
+)
+def test_device_workers_submit_once_and_bind_real_xdist_workers(
+    tmp_path, monkeypatch, ids, expected_status, reuse
+):
+    """Run the ST plugin and xdist against a fake queue; never open a device."""
+    count = len(ids.split(","))
+    submit_log = tmp_path / "submissions"
+    submit = tmp_path / "task-submit"
+    submit.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -eu\n"
+        '[[ "$1 $2 $3 $4 $5 $6 $7 $8 $9" = '
+        '"--device auto --device-num $COUNT --timeout 25 --max-time 10 --run" ]]\n'
+        'echo submit >> "$SUBMIT_LOG"\n'
+        'export TASK_DEVICE="$IDS"\n'
+        'exec bash -c "${10}"\n'
+    )
+    submit.chmod(0o755)
+    case = tmp_path / "test worker binding.py"
+    case.write_text(
+        "import os\nfrom pathlib import Path\nimport pytest\n"
+        '@pytest.mark.parametrize("item", range(8))\n'
+        "def test_binding(item, device_ids, test_config, worker_id):\n"
+        "    device = int(os.environ['TASK_DEVICE'])\n"
+        "    assert device_ids == [device] and test_config.device_id == device\n"
+        "    Path(worker_id).write_text(str(device))\n"
+        "    assert os.environ['FAIL_ONE'] != '1' or item != 0\n"
+    )
+    # A CPU queue job can expose an empty TASK_DEVICE before requesting cards.
+    monkeypatch.setenv("TASK_DEVICE", ids if reuse else "")
+    monkeypatch.setenv("COUNT", str(count))
+    monkeypatch.setenv("IDS", ids)
+    monkeypatch.setenv("FAIL_ONE", str(expected_status))
+    monkeypatch.setenv("SUBMIT_LOG", str(submit_log))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONPATH", str(_ST_DIR.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            f"--device-workers={count}",
+            "--task-queue-timeout=25",
+            "--task-max-time=10",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    if reuse:
+        assert not submit_log.exists()
+    else:
+        assert submit_log.read_text().splitlines() == ["submit"]
+    assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
 
 
 @pytest.mark.parametrize("compile_error", [None, "bad kernel"])

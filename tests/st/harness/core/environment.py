@@ -12,9 +12,16 @@
 Simpler is bundled as a git submodule at the repository root (``runtime/``).
 """
 
+import shlex
 from pathlib import Path
 
 _SIMPLER_ROOT = Path(__file__).resolve().parents[4] / "runtime"
+
+
+def activated_shell_command(project_root: Path, command: str) -> str:
+    """Enter the checkout and restore its CI environment for a task-submit child."""
+    activate = "{ [ ! -f activate.sh ] || source activate.sh; }"
+    return f"cd {shlex.quote(str(project_root))} && {activate} && {command}"
 
 
 def get_simpler_root() -> Path:

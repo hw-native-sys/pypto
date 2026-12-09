@@ -10,6 +10,7 @@
 """Regression checks for worker startup and retained subprocess diagnostics."""
 
 import ctypes
+import os
 import runpy
 import subprocess
 import sys
@@ -156,27 +157,34 @@ def test_acl_device_probe_selects_and_cleans_up(monkeypatch, failure):
             assert ("aclrtResetDevice", (4,)) in calls
 
 
+@pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize("name", ["Ascend950PR_9599", "Ascend910"])
-def test_vf_preflight_retains_device_type_check(monkeypatch, tmp_path, name):
+def test_vf_preflight_retains_device_type_check(monkeypatch, tmp_path, name, grouped, request):
     root = Path(__file__).resolve().parents[4]
     fixture = runpy.run_path(str(root / "tests/st/runtime/vpto/conftest.py"))["vpto_onboard_session"]
     monkeypatch.setenv("PYPTO_RUN_VPTO_ONBOARD", "1")
     monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "4")
     monkeypatch.setenv("PYPTO_VPTO_RUNTIME_OUTPUT", str(tmp_path))
 
+    fixture_request = SimpleNamespace(
+        config=SimpleNamespace(getoption=lambda _: 2 if grouped else None), addfinalizer=request.addfinalizer
+    )
+    card = "7" if grouped else "4"
+    output = tmp_path / "card-7" if grouped else tmp_path
+
     def run(command, **kwargs):
         assert Path(command[1]).name == "device_probe.py"
-        assert command[2] == "4"
+        assert command[2] == os.environ["PYPTO_VPTO_DEVICE_ID"] == card
         assert kwargs["timeout"] == 60
         return SimpleNamespace(returncode=0, stdout=f"VPTO_DEVICE_NAME={name}\n", stderr="")
 
     monkeypatch.setattr(subprocess, "run", run)
     if name.startswith("Ascend950"):
-        assert fixture.__wrapped__() == tmp_path
+        assert fixture.__wrapped__(fixture_request, [7]) == output
     else:
         with pytest.raises(AssertionError, match="requires an A5"):
-            fixture.__wrapped__()
-    assert name in (tmp_path / "device.txt").read_text()
+            fixture.__wrapped__(fixture_request, [7])
+    assert name in (output / "device.txt").read_text()
 
 
 @pytest.mark.parametrize("available", [False, True])
