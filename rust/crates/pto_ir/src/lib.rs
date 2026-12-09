@@ -297,7 +297,12 @@ fn partition_dtype(ty: &Ty) -> Option<&str> {
         Ty::Raw(s) => {
             let at = s.find("partition_tensor_view<")? + "partition_tensor_view<".len();
             let end = s[at..].find('>')? + at;
-            s[at..end].split('x').nth(2)
+            // `splitn`, NOT `split`. The third field is the DTYPE, and PTO spells the
+            // packed four-bit types `!pto.f4E2M1x2` / `!pto.f4E1M2x2`
+            // (`DataTypeToMLIR`, `src/codegen/pto/pto_type_utils.cpp`). Splitting on
+            // every `x` cut that to `!pto.f4E2M1`, so a matching packed-FP4 store was
+            // refused as a dtype mismatch even though both sides spelled the same type.
+            s[at..end].splitn(3, 'x').nth(2)
         }
     }
 }
@@ -865,6 +870,21 @@ impl Reduce {
         if scols < 1 {
             return Err(format!("`{mnemonic}` reduces a zero-width row"));
         }
+        // THE VALID ROW COUNT IS PART OF THE CONTRACT TOO.
+        //
+        // `DeduceTileRowReductionType` calls `CheckReductionInputNonEmpty`
+        // (`src/ir/op/type_inference.cpp`), which requires a non-empty VALID region on
+        // EVERY axis, not just the reduced one. Only the zero-column case was checked
+        // here, so a source with allocation rows=8 but `v_row=0` passed: the row counts
+        // matched (both zero), the output was 0x1, and the emitted reduction consumed an
+        // empty region, which the backend kernels assert on.
+        if srows < 1 {
+            return Err(format!(
+                "`{mnemonic}` reduces {srows} valid rows: the input's valid region is empty on \
+                 an axis the reduction keeps, and the backend requires a non-empty valid extent \
+                 on every axis"
+            ));
+        }
 
         // THE SCRATCH IS AN OPERAND, NOT A COMMENT.
         //
@@ -944,6 +964,23 @@ impl Reduce {
                 return Err(format!(
                     "`{mnemonic}` reads {want} and spells its {role} {got}: a row reduction \
                      preserves the element type"
+                ));
+            }
+        }
+
+        // `trowmin` CARRIES A DTYPE RESTRICTION THE OTHER ROW REDUCTIONS DO NOT.
+        //
+        // `tile.row_min` additionally checks `IsPtoRowMinDtype`
+        // (`src/ir/op/tile_ops/reduction.cpp`), which admits only INT16, INT32, FP16 and
+        // FP32. `tile.row_sum`, `tile.row_max` and `tile.row_prod` have no such check, so
+        // the restriction belongs to this mnemonic alone -- agreement across the three
+        // operands is not enough, and bf16 used to build and render here.
+        if mnemonic.ends_with("trowmin") {
+            const TROWMIN_DTYPES: [&str; 4] = ["i16", "i32", "f16", "f32"];
+            if !TROWMIN_DTYPES.contains(&want) {
+                return Err(format!(
+                    "`{mnemonic}` takes a dtype in {TROWMIN_DTYPES:?}; the row reduction \
+                     preserves {want}, which the TROWMIN instruction does not accept"
                 ));
             }
         }
@@ -1082,6 +1119,62 @@ mod reduce_tests {
         let err = Reduce::new("pto.trowsum", v("%a", 1, 64), no_dtype, v("%d", 1, 1))
             .expect_err("an unchecked dtype is not a pass");
         assert!(err.contains("cannot read the scratch dtype"), "{err}");
+    }
+
+    /// `CheckReductionInputNonEmpty` rejects an empty VALID region on EVERY axis. A
+    /// source allocated 8 rows with `v_row=0` kept the row counts equal (both zero) and
+    /// the columns non-zero, so the previous checks passed an empty reduction.
+    #[test]
+    fn a_zero_valid_row_count_is_refused() {
+        let src = Value::new(
+            "%a",
+            Ty::Raw("!pto.tile_buf<loc=vec, dtype=f32, rows=8, cols=32, v_row=0, v_col=32>".into()),
+        );
+        let dst = Value::new(
+            "%d",
+            Ty::Raw("!pto.tile_buf<loc=vec, dtype=f32, rows=8, cols=1, v_row=0, v_col=1>".into()),
+        );
+        let err = Reduce::new("pto.trowmax", src, v("%t", 8, 32), dst)
+            .expect_err("an empty valid row window has nothing to reduce");
+        assert!(err.contains("valid rows"), "{err}");
+    }
+
+    /// `tile.row_min` alone checks `IsPtoRowMinDtype` ({INT16, INT32, FP16, FP32}).
+    /// Agreeing dtypes are not enough: bf16 used to build and render a TROWMIN.
+    #[test]
+    fn trowmin_refuses_a_dtype_outside_its_four() {
+        let bf16 =
+            |name: &str, rows: u32, cols: u32| Value::new(name, Ty::tile(rows, cols, "bf16"));
+        let err = Reduce::new(
+            "pto.trowmin",
+            bf16("%a", 8, 32),
+            bf16("%t", 8, 32),
+            bf16("%d", 8, 1),
+        )
+        .expect_err("the TROWMIN instruction has no bf16 form");
+        assert!(err.contains("takes a dtype in"), "{err}");
+
+        Reduce::new(
+            "pto.trowmin",
+            Value::new("%a", Ty::tile(8, 32, "i16")),
+            Value::new("%t", Ty::tile(8, 32, "i16")),
+            Value::new("%d", Ty::tile(8, 1, "i16")),
+        )
+        .expect("i16 is in the TROWMIN set");
+    }
+
+    /// The restriction belongs to `trowmin` alone: `trowmax` takes the same bf16 operands.
+    #[test]
+    fn the_trowmin_dtype_restriction_does_not_leak_into_other_row_reductions() {
+        let bf16 =
+            |name: &str, rows: u32, cols: u32| Value::new(name, Ty::tile(rows, cols, "bf16"));
+        Reduce::new(
+            "pto.trowmax",
+            bf16("%a", 8, 32),
+            bf16("%t", 8, 32),
+            bf16("%d", 8, 1),
+        )
+        .expect("only trowmin carries the dtype restriction");
     }
 }
 
@@ -1499,6 +1592,27 @@ mod store_destination_tests {
             .expect_err("a plain tstore from a vector tile carries no conversion");
             assert!(err.contains("matching element types"), "{d}: {err}");
         }
+    }
+
+    /// A DTYPE CAN CONTAIN AN `x`. PTO spells the packed four-bit types
+    /// `!pto.f4E2M1x2` / `!pto.f4E1M2x2`, and the view parser used to split the third
+    /// field on every `x`, reading `!pto.f4E2M1` on the destination side while the tile
+    /// spelled the whole name. A matching packed-FP4 store was then refused as a
+    /// mismatch: a false negative introduced by the very check that closes the real one.
+    #[test]
+    fn a_packed_fp4_dtype_is_read_whole_on_both_sides() {
+        Store::new(
+            Value::new("%src", Ty::tile(1, 64, "!pto.f4E2M1x2")),
+            Value::new("%dst", view(1, 64, "!pto.f4E2M1x2")),
+        )
+        .expect("the two sides spell the same packed element type");
+
+        let err = Store::new(
+            Value::new("%src", Ty::tile(1, 64, "!pto.f4E2M1x2")),
+            Value::new("%dst", view(1, 64, "!pto.f4E1M2x2")),
+        )
+        .expect_err("the two packed spellings are different element types");
+        assert!(err.contains("matching element types"), "{err}");
     }
 
     /// A multi-buffer is a CONTAINER. The parsers used to read straight through it to
