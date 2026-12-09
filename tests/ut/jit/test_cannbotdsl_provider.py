@@ -251,7 +251,14 @@ def test_export_cache_statistics(compiler, event):
     assert after.preparation_bypasses - before.preparation_bypasses == (event in ("bypasses", "legacy"))
 
 
-def test_live_export_cache_reuses_verified_trace():
+def test_live_export_cache_reuses_verified_trace(monkeypatch):
+    for name in (
+        "CANNBOTDSL_EXPORT_CACHE_DISABLE",
+        "CANNBOTDSL_CACHE_MEM_DISABLE",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_ENTRIES",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_BYTES",
+    ):
+        monkeypatch.delenv(name, raising=False)
     cb = pytest.importorskip("cannbotdsl")
     if not callable(getattr(cb, "device_export_cache_info", None)):
         pytest.skip("requires cannbot-dsl 0.8.5 export statistics")

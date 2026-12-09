@@ -14,9 +14,11 @@ import multiprocessing
 import os
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
-from threading import Barrier
+from pathlib import Path
+from threading import Barrier, Event
+from typing import TypedDict
 
 import pytest
 from pypto import CacheConfig, cache_stats
@@ -32,7 +34,7 @@ from .test_external_registry import FakeProvider, Kernel
 
 export_compiler = cb_tests.compiler
 
-_ENV = ToolchainIdentity(*("1" * 64 for _ in range(5)))
+_ENV = ToolchainIdentity("1" * 64, "1" * 64, "1" * 64, "1" * 64, "1" * 64)
 _REQUEST = KernelRequest(
     (ParameterSpec("x", TensorSpec((32,), DataType.FP32)),), CompileTarget("a5", "ccec", "1")
 )
@@ -44,11 +46,25 @@ def _capture(provider, payload=b"native", request=_REQUEST):
     return registry.bind(Kernel(payload), provider=provider.name).capture(request)
 
 
-def _options(root):
-    return dict(cache_config=CacheConfig(True, root / "cache"), toolchain=_ENV, private_root=root / "private")
+class _PrepareOptions(TypedDict):
+    cache_config: CacheConfig
+    toolchain: ToolchainIdentity | None
+    private_root: Path
+    bridge_identity: tuple[str, ...] | None
+    force_rebuild: bool
 
 
-def _snapshot(root):
+def _options(root: Path) -> _PrepareOptions:
+    return {
+        "cache_config": CacheConfig(True, root / "cache"),
+        "toolchain": _ENV,
+        "private_root": root / "private",
+        "bridge_identity": None,
+        "force_rebuild": False,
+    }
+
+
+def _snapshot(root: Path) -> dict[Path, int]:
     return {p.relative_to(root): p.lstat().st_mtime_ns for p in (root, *root.rglob("*"))}
 
 
@@ -59,6 +75,7 @@ def test_cold_warm_and_readonly_owned_bytes(tmp_path):
     before = cache_stats()
     cold = captured.prepare(**options)
     root = options["cache_config"].root
+    assert root is not None
     state = _snapshot(root)
     options["cache_config"] = replace(options["cache_config"], readonly=True)
     warm = captured.prepare(**options)
@@ -90,8 +107,8 @@ def test_named_values_are_canonical_but_returned_request_is_exact(tmp_path):
 def test_automatic_toolchain_and_private_placement(tmp_path, monkeypatch):
     provider = FakeProvider()
     captured = _capture(provider)
-    options = _options(tmp_path)
-    root = options["cache_config"].root
+    root = tmp_path / "cache"
+    config = CacheConfig(True, root)
     calls = []
 
     def toolchain(platform, runtime):
@@ -99,16 +116,14 @@ def test_automatic_toolchain_and_private_placement(tmp_path, monkeypatch):
         return _ENV
 
     monkeypatch.setattr("pypto.jit.external.cache.capture_toolchain", toolchain)
-    options.pop("toolchain")
-    options.pop("private_root")
-    options.update(platform="a5", runtime_name="host_build_graph")
     # Both TMPDIR and the default private output root may point into a sealed cache.
     monkeypatch.setenv("TMPDIR", str(root))
     monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(root / "output"))
-    captured.prepare(**options)
+    captured.prepare(cache_config=config, platform="a5", runtime_name="host_build_graph")
     state = _snapshot(root)
-    options["cache_config"] = replace(options["cache_config"], readonly=True)
-    captured.prepare(**options)
+    captured.prepare(
+        cache_config=replace(config, readonly=True), platform="a5", runtime_name="host_build_graph"
+    )
     assert _snapshot(root) == state and not (root / "output").exists()
     assert calls == [("a5", "host_build_graph")] * 2
     assert provider.compilations == 1
@@ -119,6 +134,7 @@ def test_lock_failure_retains_owned_private_bytes(tmp_path):
     captured = _capture(provider)
     options = _options(tmp_path)
     root = options["cache_config"].root
+    assert root is not None
     root.mkdir()
     (root / "locks").write_text("not a directory")
     before = cache_stats()
@@ -126,6 +142,77 @@ def test_lock_failure_retains_owned_private_bytes(tmp_path):
     assert cache_stats().storage_errors == before.storage_errors + 1
     assert not list(root.rglob("prepared_kernel.json"))
     assert not list(options["private_root"].iterdir())
+
+
+def test_oversized_metadata_retains_owned_private_bytes(tmp_path, monkeypatch):
+    provider = FakeProvider()
+    captured = _capture(provider)
+    options = _options(tmp_path)
+    monkeypatch.setattr("pypto.jit._artifact_manifest._MAX_MANIFEST_BYTES", 1)
+
+    before = cache_stats()
+    result = captured.prepare(**options)
+    after = cache_stats()
+    assert after.storage_errors == before.storage_errors + 1
+    assert after.preparation_bypasses == before.preparation_bypasses + 1
+    assert provider.compilations == 1
+    assert not list(tmp_path.rglob("prepared_kernel.json"))
+    assert not list(options["private_root"].iterdir())
+    assert result.request is captured.request
+    assert result.artifact.files[0].content == b"native"
+
+
+@pytest.mark.parametrize("inside_cache", [False, True])
+def test_readonly_miss_and_hit_with_invalid_private_root(tmp_path, inside_cache):
+    options = _options(tmp_path)
+    root = options["cache_config"].root
+    assert root is not None
+    published = _capture(FakeProvider()).prepare(**options)
+    if inside_cache:
+        options["private_root"] = root / "private"
+    else:
+        options["private_root"] = tmp_path / "blocked"
+        options["private_root"].write_text("not a directory")
+    options["cache_config"] = replace(options["cache_config"], readonly=True)
+    state = _snapshot(root)
+
+    provider = FakeProvider()
+    captured = _capture(provider, b"private")
+    before = cache_stats()
+    result = captured.prepare(**options)
+    after = cache_stats()
+    assert after.storage_errors == before.storage_errors + 1
+    assert after.preparation_bypasses == before.preparation_bypasses + 1
+    assert result.request is captured.request
+    assert result.artifact.files[0].content == b"private"
+
+    assert _capture(provider).prepare(**options) == published
+    assert cache_stats().preparation_hits == after.preparation_hits + 1
+    assert cache_stats().storage_errors == after.storage_errors
+    assert provider.compilations == 1
+    assert _snapshot(root) == state
+
+
+def test_private_manifest_failure_retains_completed_build(tmp_path, monkeypatch):
+    provider = FakeProvider()
+    captured = _capture(provider)
+    options = _options(tmp_path)
+
+    def fail(*args):
+        raise ValueError("invalid private manifest")
+
+    monkeypatch.setattr("pypto.jit.artifact_cache.make_manifest", fail)
+    before = cache_stats()
+    result = captured.prepare(**options)
+    after = cache_stats()
+    assert after.storage_errors == before.storage_errors + 1
+    assert after.preparation_bypasses == before.preparation_bypasses + 1
+    assert after.last_bypass_reason == "invalid private manifest"
+    assert provider.compilations == 1
+    assert not list(tmp_path.rglob("prepared_kernel.json"))
+    assert not list(options["private_root"].iterdir())
+    assert result.request is captured.request
+    assert result.artifact.files[0].content == b"native"
 
 
 @pytest.mark.parametrize(
@@ -155,12 +242,17 @@ def test_key_covers_inputs(tmp_path, change):
     captured.prepare(**options)
     if change == "payload":
         captured = _capture(provider, b"changed")
-    elif change in ("constants", "options"):
-        captured = _capture(provider, request=replace(_REQUEST, **{change: (("x", 1),)}))
+    elif change == "constants":
+        captured = _capture(provider, request=replace(_REQUEST, constants=(("x", 1),)))
+    elif change == "options":
+        captured = _capture(provider, request=replace(_REQUEST, options=(("x", 1),)))
     elif change in ("shape", "dtype"):
         parameter = _REQUEST.parameters[0]
-        spec = replace(
-            parameter.type, **({"shape": (64,)} if change == "shape" else {"dtype": DataType.INT32})
+        assert isinstance(parameter.type, TensorSpec)
+        spec = (
+            replace(parameter.type, shape=(64,))
+            if change == "shape"
+            else replace(parameter.type, dtype=DataType.INT32)
         )
         captured = _capture(provider, request=replace(_REQUEST, parameters=(replace(parameter, type=spec),)))
     elif change == "target":
@@ -168,7 +260,12 @@ def test_key_covers_inputs(tmp_path, change):
             provider, request=replace(_REQUEST, target=replace(_REQUEST.target, compiler_version="2"))
         )
     elif change in ("provider_version", "adapter_version"):
-        identity = replace(captured.inputs.identity, **{change: "2"})
+        identity = captured.inputs.identity
+        identity = (
+            replace(identity, provider_version="2")
+            if change == "provider_version"
+            else replace(identity, adapter_version="2")
+        )
         captured = replace(captured, inputs=replace(captured.inputs, identity=identity))
     elif change == "bridge":
         options["bridge_identity"] = ("tmr", "2")
@@ -197,7 +294,7 @@ def test_direct_bypass(tmp_path, case):
     if case == "missing":
         options["cache_config"] = replace(options["cache_config"], extra_source_paths=(tmp_path / "absent",))
     if case == "no_toolchain":
-        del options["toolchain"]
+        options["toolchain"] = None
     before = cache_stats()
     captured.prepare(**options)
     after = cache_stats()
@@ -227,7 +324,10 @@ def test_mutation_keeps_private_result(tmp_path, monkeypatch):
     assert not list(options["private_root"].iterdir())
 
 
-@pytest.mark.parametrize("failure", [OSError("compiler failed"), KeyboardInterrupt("cancelled")])
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("compiler failed"), ValueError("invalid compiler input"), KeyboardInterrupt("cancelled")],
+)
 def test_provider_errors_propagate_once(tmp_path, failure, monkeypatch):
     provider = FakeProvider()
     calls = []
@@ -242,6 +342,34 @@ def test_provider_errors_propagate_once(tmp_path, failure, monkeypatch):
     assert calls == [1]
     assert not list(tmp_path.rglob("prepared_kernel.json"))
     assert not list(tmp_path.rglob("pypto-build-*"))
+
+
+def test_waiting_callers_receive_provider_error_without_retry(tmp_path, monkeypatch):
+    provider = FakeProvider()
+    captured = _capture(provider)
+    waiting = Event()
+    failure = OSError("compiler failed")
+    calls = []
+
+    class WaitingFuture(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(timeout)
+
+    def fail(*args):
+        calls.append(1)
+        assert waiting.wait(timeout=10)
+        raise failure
+
+    monkeypatch.setattr("pypto.jit.artifact_cache.Future", WaitingFuture)
+    monkeypatch.setattr(provider, "prepare", fail)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        requests = [pool.submit(captured.prepare, **_options(tmp_path)) for _ in range(2)]
+        for request in requests:
+            with pytest.raises(OSError, match="compiler failed") as caught:
+                request.result(timeout=10)
+            assert caught.value is failure
+    assert calls == [1]
 
 
 def test_threads_wait_for_single_provider_invocation(tmp_path, monkeypatch):
@@ -369,6 +497,7 @@ def test_restored_checker_still_validates_each_binding(tmp_path, export_compiler
     captured.prepare(**options)
     hit = captured.prepare(**options)
     root = options["cache_config"].root
+    assert root is not None
     offline = root.rename(tmp_path / "offline")
     shutil.rmtree(options["private_root"])
     cb_tests._run_binding_checker(
@@ -384,3 +513,7 @@ def test_restored_checker_still_validates_each_binding(tmp_path, export_compiler
     offline.rename(root)
     assert captured.prepare(**options) == hit
     assert provider.compilations == 1
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

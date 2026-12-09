@@ -419,10 +419,11 @@ def _compile_fixture_binaries(directory, platform, *, save_prebuilt):
 def cache_target(tmp_path, monkeypatch):
     # Generated kernel_config.py only needs the runtime's argument-direction enum.
     interface = ModuleType("simpler.task_interface")
-    interface.ArgDirection = Enum("ArgDirection", "IN OUT INOUT SCALAR")
+    setattr(interface, "ArgDirection", Enum("ArgDirection", "IN OUT INOUT SCALAR"))
     monkeypatch.setitem(sys.modules, "simpler.task_interface", interface)
     monkeypatch.setattr(
-        "pypto.jit._persistent.capture_toolchain", lambda *_: ToolchainIdentity(*("1" * 64 for _ in range(5)))
+        "pypto.jit._persistent.capture_toolchain",
+        lambda *_: ToolchainIdentity("1" * 64, "1" * 64, "1" * 64, "1" * 64, "1" * 64),
     )
     monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
     backend.reset_for_testing()
@@ -430,7 +431,14 @@ def cache_target(tmp_path, monkeypatch):
     return tmp_path / "cache"
 
 
-def test_live_jit_restores_generated_export(cache_target):
+def test_live_jit_restores_generated_export(cache_target, monkeypatch):
+    for name in (
+        "CANNBOTDSL_EXPORT_CACHE_DISABLE",
+        "CANNBOTDSL_CACHE_MEM_DISABLE",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_ENTRIES",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_BYTES",
+    ):
+        monkeypatch.delenv(name, raising=False)
     cb = pytest.importorskip("cannbotdsl")
     if not callable(getattr(cb, "device_export_cache_info", None)):
         pytest.skip("requires cannbot-dsl 0.8.5 export statistics")
@@ -518,17 +526,22 @@ def test_two_phase_jit_reuses_verified_export(
     changed = entry.compile(config=config)
     assert changed is not first and changed.program is not None
     assert cache_stats().generation_builds == before.generation_builds + 2
-    for diagnostic in (
-        {"dump_passes": True},
-        {"save_kernels": True, "save_kernels_dir": str(tmp_path / "saved")},
-    ):
-        count = len(compiler.calls)
-        cfg = RunConfig(
+    for cfg in (
+        RunConfig(
             backend_type=backend.BackendType.Ascend950,
             execution_mode=ExecutionMode.ONBOARD,
             cache_config=config.cache_config,
-            **diagnostic,
-        )
+            dump_passes=True,
+        ),
+        RunConfig(
+            backend_type=backend.BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            cache_config=config.cache_config,
+            save_kernels=True,
+            save_kernels_dir=str(tmp_path / "saved"),
+        ),
+    ):
+        count = len(compiler.calls)
         assert entry.compile(config=cfg) is not changed
         assert len(compiler.calls) == count + 1
     assert cache_stats().forced_rebuilds == before.forced_rebuilds + 2

@@ -162,6 +162,12 @@ class _PrivatePreparation(Exception):
         self.prepared = prepared
 
 
+class _ProviderPreparationError(Exception):
+    def __init__(self, error: OSError | ValueError):
+        super().__init__(str(error))
+        self.error = error
+
+
 def prepare_cached(
     captured: "CapturedKernel",
     *,
@@ -219,49 +225,74 @@ def prepare_cached(
 
     # Resolve private storage lazily. Even when TMPDIR and the output root
     # point inside a sealed cache, a warm reader needs no writable directory.
-    store = ArtifactStore(config.root, readonly=config.readonly, private_root=private_root)
+    store = ArtifactStore(config.root, readonly=config.readonly)
     initial = store.lookup(key, _SPEC)
     if initial.handle is not None:
         return restore(initial.handle)
     _event(initial.status)
-    if store.private_root is None:
-        store.private_root = _default_private_root(store.root)
     # Only the leader creates a directory. All consumers receive owned immutable bytes,
     # so it can release this directory even after a failed or private transaction.
     build_directory = None
+    started = False
+    built: PreparedKernel | None = None
 
     def builder(directory: Path) -> PreparedKernel:
-        nonlocal build_directory
+        nonlocal build_directory, started, built
         build_directory = directory
-        prepared = prepare()
+        started = True
+        try:
+            prepared = prepare()
+        except (OSError, ValueError) as exc:
+            # Waiting callers also receive this error, with their own builder unstarted.
+            raise _ProviderPreparationError(exc) from exc
         if fingerprint_extra_sources(config.extra_source_paths, config.extra_fingerprint) != extra:
             raise _PrivatePreparation(prepared, "Application sources changed during preparation")
         try:
             _save(directory, prepared)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             record_stats(storage_errors=1)
             raise _PrivatePreparation(prepared, str(exc)) from exc
+        built = prepared
         return prepared
 
+    def build_or_restore() -> PreparedKernel:
+        try:
+            store.private_root = (
+                private_root.resolve() if private_root is not None else _default_private_root(store.root)
+            )
+            # The store rechecks under the writer lock before invoking the provider.
+            result = store.get_or_build(key, _SPEC, builder)
+        except _PrivatePreparation as exc:
+            record_bypass(str(exc))
+            record_stats(preparation_bypasses=1)
+            return replace(exc.prepared, request=captured.request)
+        except (OSError, ValueError) as exc:
+            if not started:
+                record_stats(storage_errors=1)
+                return bypass(str(exc))
+            if built is not None:
+                record_bypass(str(exc))
+                record_stats(storage_errors=1, preparation_bypasses=1)
+                return replace(built, request=captured.request)
+            raise
+        finally:
+            if build_directory is not None:
+                shutil.rmtree(build_directory, ignore_errors=True)
+        if result.failure is BuildFailure.INVALID and initial.status is not LookupStatus.INVALID:
+            record_stats(invalid_entries=1)
+        elif result.failure in (BuildFailure.LOCK, BuildFailure.PUBLICATION) or (
+            result.failure is BuildFailure.STORAGE and initial.status is not LookupStatus.STORAGE_ERROR
+        ):
+            record_stats(storage_errors=1)
+        if result.value is not None:
+            # Coalesced private results may belong to another caller whose named
+            # constants/options have the same canonical values in a different order.
+            return replace(result.value, request=captured.request)
+        assert result.handle is not None
+        return restore(result.handle)
+
     try:
-        # The store rechecks under the writer lock before invoking the provider.
-        result = store.get_or_build(key, _SPEC, builder)
-    except _PrivatePreparation as exc:
-        record_bypass(str(exc))
-        record_stats(preparation_bypasses=1)
-        return replace(exc.prepared, request=captured.request)
-    finally:
-        if build_directory is not None:
-            shutil.rmtree(build_directory, ignore_errors=True)
-    if result.failure is BuildFailure.INVALID and initial.status is not LookupStatus.INVALID:
-        record_stats(invalid_entries=1)
-    elif result.failure in (BuildFailure.LOCK, BuildFailure.PUBLICATION) or (
-        result.failure is BuildFailure.STORAGE and initial.status is not LookupStatus.STORAGE_ERROR
-    ):
-        record_stats(storage_errors=1)
-    if result.value is not None:
-        # Coalesced private results may belong to another caller whose named
-        # constants/options have the same canonical values in a different order.
-        return replace(result.value, request=captured.request)
-    assert result.handle is not None
-    return restore(result.handle)
+        return build_or_restore()
+    except _ProviderPreparationError as exc:
+        error = exc.error
+    raise error

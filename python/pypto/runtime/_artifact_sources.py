@@ -73,6 +73,9 @@ def _external_path(path: Path) -> Path:
     return path.resolve(strict=True)
 
 
+# CANN and Simpler supply these headers through compiler-injected include paths,
+# and the toolchain identity covers their dependencies. Resolved local headers
+# are still copied, so keep this allowlist limited to toolchain-owned headers.
 _A5_SDK_INCLUDES = frozenset(
     {
         "c_api/asc_simd.h",

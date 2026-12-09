@@ -190,7 +190,7 @@ text-only ELF 准入后记录 `a5-text-only`；读取 READY 时与打包的 kern
 
 A5 系统测试在三种拓扑的真实 matmul/vec kernel 前后加入普通 JIT 计算，并编译、加载和重复
 执行。每次更换输入、用 NaN 填充输出；MIX 消费者同时使用两个原生结果。
-完整输入捕获、持久复用及性能验收仍为后续工作。
+完整输入捕获及性能验收仍为后续工作。
 
 ### A5 AIC/AIV/MIX runtime 路径
 
