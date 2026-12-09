@@ -166,6 +166,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -1501,8 +1502,7 @@ class CanonicalizeMutator : public IRMutator {
       const auto it = packed_windows_.find(source.get());
       if (it != packed_windows_.end()) {
         if (call->GetKwarg<TensorLayout>("layout", TensorLayout::ND) == TensorLayout::NZ) return base;
-        if (call->GetKwarg<DataType>("target_type") == DataType::BF16 &&
-            NeedsAlignedVecMaterialization(it->second)) {
+        if (GetCastTargetType(call) == DataType::BF16 && NeedsAlignedVecMaterialization(it->second)) {
           return MaterializePackedCast(assign, call, source, it->second);
         }
       }

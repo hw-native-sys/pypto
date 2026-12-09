@@ -121,6 +121,8 @@ NZ physical rows must be divisible by 16; use `valid_shape` for row tails.
 The layout option is Tile-only. E1M2 and FP8E5M2 do not have this direct path.
 This path requires PTOAS v0.80 or newer and the matching pinned A5 ISA.
 
+A Tile parameter or a cross-core TPOP result retains its runtime UB address during direct decoding. For ND output, a cast whose result narrows the valid rectangle uses the BF16/FP32 conversion chain and retains the requested destination validity.
+
 For a direct NZ cast, the source `tile.slice` retains its parent row pitch and runtime row offset.
 Its UB address must be provably 32-byte aligned: use static packed column
 offsets divisible by 32. Runtime row offsets remain aligned when the parent
