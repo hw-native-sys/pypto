@@ -17,7 +17,12 @@ from types import ModuleType
 from typing import Any, cast
 
 from pypto.jit._artifact_manifest import BuildKind, encode_manifest
-from pypto.jit._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
+from pypto.jit._toolchain import (
+    SdkRoot,
+    classify_include_dir,
+    identified_sdk_roots,
+    implicit_extern_include_dirs,
+)
 
 from . import _vpto
 from ._extern_includes import UnsupportedArtifactInput, literal_includes
@@ -133,12 +138,21 @@ def _external_files(
 
 
 def _package_external(
-    root: Path, kernel: dict[str, Any], index: int, sdk_roots: Mapping[str, SdkRoot] | None = None
+    root: Path,
+    kernel: dict[str, Any],
+    index: int,
+    sdk_roots: Mapping[str, SdkRoot] | None = None,
+    *,
+    platform: str | None = None,
+    runtime_name: str | None = None,
+    implicit_include_dirs: Sequence[tuple[Path, Path]] | None = None,
 ) -> None:
     source = Path(kernel["source"]).absolute()
     includes = tuple(Path(p).absolute() for p in (kernel.get("extra_include_dirs") or ()))
-    if includes and sdk_roots is None:
+    if sdk_roots is None:
         sdk_roots = identified_sdk_roots()
+    if implicit_include_dirs is None:
+        implicit_include_dirs = implicit_extern_include_dirs(platform, runtime_name, sdk_roots=sdk_roots)
     entries: dict[Path, str | dict[str, str]] = {}
     search_dirs: dict[Path, tuple[Path, Path | None]] = {}
     for path in includes:
@@ -158,9 +172,11 @@ def _package_external(
     allowed: frozenset[str] = (
         _A5_SDK_INCLUDES if kernel.get("binary_policy") == "a5-text-only" else frozenset()
     )
-    files = _external_files(
-        source, tuple(search_dirs[path] for path in includes), allowed_sdk_includes=allowed
+    ordered_search_dirs: tuple[tuple[Path, Path | None], ...] = (
+        *implicit_include_dirs,
+        *(search_dirs[path] for path in includes),
     )
+    files = _external_files(source, ordered_search_dirs, allowed_sdk_includes=allowed)
     common = Path(os.path.commonpath([p.parent for p in files] + list(canonical_dirs.values())))
     destination = root / "extern" / str(index)
     for path, data in files.items():
@@ -200,7 +216,13 @@ def _sdk_include_refs(entries: list[dict[str, Any]]) -> dict[tuple[int, int], tu
 
 
 def package_generated_sources(
-    directory: Path, kind: BuildKind, *, sdk_roots: Mapping[str, SdkRoot] | None = None
+    directory: Path,
+    kind: BuildKind,
+    *,
+    sdk_roots: Mapping[str, SdkRoot] | None = None,
+    platform: str | None = None,
+    runtime_name: str | None = None,
+    implicit_include_dirs: Sequence[tuple[Path, Path]] | None = None,
 ) -> None:
     """Make a private generated tree self-contained before GENERATED publication.
 
@@ -213,14 +235,25 @@ def package_generated_sources(
     directory = directory.resolve()
     if (directory / "artifact_manifest.json").exists():
         raise ValueError("Cannot package sources inside a published artifact")
+    resolved_implicit = implicit_include_dirs
     for chip in chip_directories(directory, kind).values():
         config = read_kernel_config(chip / "kernel_config.py")
         kernels = [dict(k) for k in config.KERNELS]
         for index, kernel in enumerate(kernels):
             if kernel.get("external", False):
-                if sdk_roots is None and kernel.get("extra_include_dirs"):
+                if sdk_roots is None:
                     sdk_roots = identified_sdk_roots()
-                _package_external(chip, kernel, index, sdk_roots)
+                if resolved_implicit is None:
+                    resolved_implicit = implicit_extern_include_dirs(
+                        platform, runtime_name, sdk_roots=sdk_roots
+                    )
+                _package_external(
+                    chip,
+                    kernel,
+                    index,
+                    sdk_roots,
+                    implicit_include_dirs=resolved_implicit,
+                )
             else:
                 kernel["source"] = _local_source(chip, kernel["source"])
             kernel["signature"] = _encode_signature(kernel.get("signature", []))

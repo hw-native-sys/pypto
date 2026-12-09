@@ -62,7 +62,10 @@ AST 源码和全局变量来源、标量语义、依赖布局及产物存储仍�
 并将本地头文件复制到生成的产物中。对于已识别的 CANN 安装目录或固定版本的 PTO-ISA
 检出目录，产物记录 SDK 名称和相对于其根目录的规范路径。SDK 头文件保留在安装目录中。
 缓存键包含 CANN 安装版本或 PTO-ISA 修订号，因此指向同一目录的符号链接共用缓存条目，
-版本变化时则使用新条目。
+版本变化时则使用新条目。对于从编译器隐式附加的 Simpler 运行时或 PTO-ISA 头文件目录
+解析到的引号 `#include`（如 `"tensor.h"`、`"intrinsic.h"`），打包阶段按与
+`KernelCompiler.compile_incore` 一致的搜索顺序识别为运行时/SDK 头文件，校验其不逃逸
+安装根目录，并由 runtime / PTO-ISA 工具链身份覆盖，不复制到产物中。
 
 `ASCEND_HOME_PATH` 可以指向 CANN 安装根目录或其架构子目录。使用
 `pypto.runtime.pto_isa_include_dir()` 选择固定版本的 ISA 头文件。查找 READY 条目时，

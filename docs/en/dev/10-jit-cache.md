@@ -82,7 +82,12 @@ artifact. For directories under an identified CANN installation or the pinned
 PTO-ISA checkout, it stores the SDK name and a canonical path relative to its
 root. SDK headers stay in the installation. The cache key includes the CANN
 install version or PTO-ISA revision, so equivalent symlinks share an entry and
-a version change selects a new one.
+a version change selects a new one. Quoted includes resolved from compiler-supplied
+implicit Simpler runtime or PTO-ISA include directories (such as `"tensor.h"` or
+`"intrinsic.h"`) are likewise recognized as runtime/SDK headers in the same search
+order as `KernelCompiler.compile_incore`, verified to stay inside their
+installation root, and covered by the runtime/PTO-ISA toolchain identity without
+being copied into the artifact.
 
 Set `ASCEND_HOME_PATH` to the CANN installation root or its architecture
 directory. Use `pypto.runtime.pto_isa_include_dir()` to select the pinned ISA

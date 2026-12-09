@@ -16,6 +16,7 @@ are handled separately. Discovery is cached by effective tool selection.
 
 import ast
 import importlib
+import importlib.util
 import json
 import os
 import re
@@ -30,7 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
 from pypto._identity import (
@@ -884,6 +885,142 @@ def classify_include_dir(path: Path, sdk_roots: Mapping[str, SdkRoot]) -> tuple[
         if resolved.is_relative_to(sdk.root) and resolved.is_dir():
             return tag, resolved.relative_to(sdk.root).as_posix(), sdk.version
     return None
+
+
+def _simpler_roots_from_package() -> tuple[Path | None, Path | None]:
+    """Locate the installed simpler_setup package and runtime root without heavy imports."""
+    module = sys.modules.get("simpler_setup")
+    origin = getattr(module, "__file__", None) if module is not None else None
+    if origin is None and "simpler_setup" not in sys.modules:
+        try:
+            spec = importlib.util.find_spec("simpler_setup")
+        except (ImportError, ValueError):
+            spec = None
+        origin = spec.origin if spec is not None else None
+    if not origin:
+        return None, None
+    try:
+        setup_root = Path(origin).resolve(strict=True).parent
+    except (OSError, RuntimeError):
+        return None, None
+    assets = setup_root / "_assets"
+    runtime_candidate = assets if (assets / "src").is_dir() else setup_root.parent
+    try:
+        runtime_root = runtime_candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return setup_root, None
+    return setup_root, runtime_root
+
+
+def _add_contained_include_dir(
+    result: list[tuple[Path, Path]], seen: set[Path], candidate: Path, roots: tuple[Path, ...]
+) -> None:
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return
+    if not resolved.is_dir() or resolved in seen:
+        return
+    for root in roots:
+        if resolved.is_relative_to(root):
+            seen.add(resolved)
+            result.append((resolved, root))
+            return
+
+
+def _compiler_implicit_include_dirs(
+    result: list[tuple[Path, Path]],
+    seen: set[Path],
+    compiler: Any,
+    runtime_name: str | None,
+    setup_root: Path | None,
+) -> None:
+    project_root = getattr(compiler, "project_root", None)
+    if project_root is None:
+        return
+    try:
+        runtime_root = Path(project_root).resolve(strict=True)
+    except (OSError, RuntimeError):
+        runtime_root = None
+    roots = tuple(r for r in (runtime_root, setup_root) if r is not None)
+    if not roots:
+        return
+    raw_dirs: list[str] = []
+    get_incore = getattr(compiler, "get_incore_include_dirs", None)
+    if callable(get_incore):
+        raw_dirs.extend(cast("Iterable[str]", get_incore()))
+    get_kernel = getattr(compiler, "get_kernel_include_dirs", None)
+    if runtime_name is not None and callable(get_kernel):
+        raw_dirs.extend(cast("Iterable[str]", get_kernel(runtime_name)))
+    for directory in raw_dirs:
+        _add_contained_include_dir(result, seen, Path(directory), roots)
+
+
+def _package_implicit_include_dirs(
+    result: list[tuple[Path, Path]],
+    seen: set[Path],
+    setup_root: Path | None,
+    package_runtime_root: Path | None,
+) -> None:
+    if setup_root is not None:
+        _add_contained_include_dir(result, seen, setup_root / "incore", (setup_root,))
+    if package_runtime_root is None:
+        return
+    src_root = package_runtime_root / "src"
+    for sub in (
+        src_root / "common" / "platform" / "include",
+        src_root / "common",
+        src_root / "common" / "task_interface",
+    ):
+        _add_contained_include_dir(result, seen, sub, (package_runtime_root,))
+    if not src_root.is_dir():
+        return
+    for arch_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and p.name != "common"):
+        rt_parent = arch_dir / "runtime"
+        if not rt_parent.is_dir():
+            continue
+        _add_contained_include_dir(result, seen, rt_parent, (package_runtime_root,))
+        for rt_dir in sorted(p for p in rt_parent.iterdir() if p.is_dir()):
+            for sub_name in ("runtime", "common", "aicore"):
+                _add_contained_include_dir(result, seen, rt_dir / sub_name, (package_runtime_root,))
+
+
+def implicit_extern_include_dirs(
+    platform: str | None = None,
+    runtime_name: str | None = None,
+    *,
+    sdk_roots: Mapping[str, SdkRoot] | None = None,
+    compiler: Any = None,
+) -> tuple[tuple[Path, Path], ...]:
+    """Return compiler-supplied SDK/runtime include dirs and their containment roots.
+
+    Matches the implicit ``-I`` search order that ``KernelCompiler.compile_incore``
+    prepends before ``extra_include_dirs``: PTO-ISA headers first when identified,
+    followed by Simpler's incore and runtime kernel include directories. All
+    returned directories belong to toolchain components already covered by
+    ``ToolchainIdentity``.
+    """
+    result: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
+
+    if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
+        for sub in (isa.root / "include", isa.root / "include" / "pto"):
+            _add_contained_include_dir(result, seen, sub, (isa.root,))
+
+    setup_root, package_runtime_root = _simpler_roots_from_package()
+    if compiler is None and platform is not None:
+        try:
+            compiler = _selected_compiler(platform)
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+            compiler = None
+
+    if compiler is not None:
+        _compiler_implicit_include_dirs(result, seen, compiler, runtime_name, setup_root)
+    elif platform is None:
+        # Standalone packaging calls without target metadata fall back to the
+        # installed Simpler runtime's standard incore/runtime header layout.
+        _package_implicit_include_dirs(result, seen, setup_root, package_runtime_root)
+    return tuple(result)
 
 
 def _outside(paths: set[Path], install_root: Path) -> set[Path]:
