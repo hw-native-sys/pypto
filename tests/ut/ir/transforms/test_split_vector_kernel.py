@@ -1192,7 +1192,7 @@ def test_native_c2v_data_return_has_actionable_diagnostic():
             return received
 
     with pytest.raises(ValueError, match="returns to alias parameters.*explicit split_aiv"):
-        _run_split_vector_kernel(Before)
+        passes.split_vector_kernel()(passes.convert_to_ssa()(Before))
 
 
 def test_native_c2v_preserves_authored_dual_dispatch():
