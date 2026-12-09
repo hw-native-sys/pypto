@@ -66,7 +66,10 @@ def allocate_simpler_buffer(
     """Allocate a byte buffer on the selected chip across Simpler runtime revisions."""
     options = {"exportable": True} if exportable else {}
     if _has_simpler_device_memory(worker):
-        return worker.device_memory(worker_id=worker_id).malloc(nbytes, **options)
+        memory = worker.device_memory(worker_id=worker_id)
+        if not hasattr(memory, "malloc"):
+            raise NotImplementedError("chip uses fixed memory windows; dynamic allocation is unavailable")
+        return memory.malloc(nbytes, **options)
     if worker_id is None:
         return worker.malloc(nbytes, **options)
     from simpler.task_interface import DataType  # noqa: PLC0415 -- optional native runtime

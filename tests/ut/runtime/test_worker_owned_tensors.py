@@ -40,7 +40,6 @@ def fake_simpler_worker():
         patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
     ):
         instance = MagicMock()
-        instance.device_memory.return_value = instance
         # Deterministic malloc: incrementing pointer.
         ptr_state = {"next": 0x1000}
 

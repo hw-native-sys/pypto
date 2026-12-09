@@ -1490,10 +1490,10 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   CHECK_SPAN(!is_put || mode == "defer", op->span_) << "Gather PUT requires defer_wait_event on A5";
   const bool native = mode == "wait";
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
-  const auto name = (native ? "pypto_urma_prepare_scatter_" : adapter) + suffix;
+  const auto name = (native ? "pypto_urma_native_get_" : adapter) + suffix;
   constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64)";
+                         ptr + ", " + ptr + ", i64, i64" + (native ? ", ui32, ui32, ui32)" : ")");
 
   const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
   INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
@@ -1513,40 +1513,28 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
-  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
-                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
-                    cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
-  const std::string call = "func.call @" + name + "(" + args + ") : " + signature;
+  auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
+              cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+              cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);
-    cg.Emit(call + " -> ()");
+    cg.Emit("func.call @" + name + "(" + args + ") : " + signature + " -> ()");
     return "";
   }
 
-  const std::string desc_type = "!pto.ptr<i8, gm>";
-  const auto segments = cg.NewTemp(), sources = cg.NewTemp();
-  cg.RegisterUrmaAdapter(name, signature + " -> " + desc_type);
-  cg.Emit(segments + " = " + call + " -> " + desc_type);
-  const auto source_sig = "(" + desc_type + ") -> " + desc_type;
-  cg.RegisterUrmaAdapter("pypto_urma_scatter_source", source_sig);
-  cg.Emit(sources + " = func.call @pypto_urma_scatter_source(" + segments + ") : " + source_sig);
-  const auto one = cg.GetOrEmitConstant(int64_t{1}, DataType::UINT32);
-  constexpr const char* policies[] = {"one_cqe", "no_cqe", "final"};
-  constexpr const char* modes[] = {"immediate", "defer", "defer_and_submit"};
-  std::string attrs =
-      std::string("cqe_policy = #pto.urma_cqe_policy<") + policies[op->GetKwarg<int>("cqe_policy", 0)] +
-      ">, submit_mode = #pto.async_submit_mode<" + modes[op->GetKwarg<int>("submit_mode", 0)] + ">";
-  if (op->HasKwarg("batch_size")) {
-    attrs += ", batch_size = " + std::to_string(op->GetKwarg<int>("batch_size")) + " : ui32";
-  }
-  // Element zero borrows dst. The only native SSA value of the GET tuple is its event.
+  const auto policy =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const auto mode_arg =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+  const auto batch =
+      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                      : static_cast<int64_t>(UINT32_MAX),
+                           DataType::UINT32);
+  args += ", " + policy + ", " + mode_arg + ", " + batch;
+  const std::string native_signature = signature + " -> !pto.async_event<urma>";
+  cg.RegisterUrmaAdapter(name, native_signature);
   const auto event = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
-  const auto ok = cg.NewTemp();
-  const auto count = ", " + one + " : " + desc_type + ", ui32)";
-  cg.Emit(event + ", " + ok + " = pto.comm.tget_async_scatter sources(" + sources + count + " segments(" +
-          segments + count + " session(" + session + " : !pto.async_session<urma>) {" + attrs +
-          "} -> !pto.async_event<urma>, i1");
-  EmitUrmaStatusCheck(cg, ok);
+  cg.Emit(event + " = func.call @" + name + "(" + args + ") : " + native_signature);
   return "";
 }
 

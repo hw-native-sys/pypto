@@ -441,6 +441,15 @@ _URMA_TRANSFER_INCLUDE = """\
 #include "platform_comm/comm_context.h"
 """
 
+_URMA_ERROR_HELPER = """\
+static __aicore__ void pypto_urma_fail(AsyncCtx& ctx, int32_t code) {
+  if (ctx.completion_error_code == nullptr || *ctx.completion_error_code == SIMPLER_ERROR_NONE) {
+    pto2::detail::defer_error(ctx, code);
+  }
+  pto2::detail::defer_flush(ctx);
+}
+"""
+
 _URMA_SESSION_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 extern "C" {
@@ -462,8 +471,7 @@ static __aicore__ __gm__ int8_t* pypto_urma_workspace(__gm__ int64_t* comm_raw) 
 static __aicore__ void pypto_urma_check_status(__gm__ int64_t* raw_args, bool ok) {
   if (!ok) {
     AsyncCtx async = get_async_ctx(raw_args);
-    pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    pto2::detail::defer_flush(async);
+    pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
   }
 }
 }
@@ -472,22 +480,20 @@ static __aicore__ void pypto_urma_check_status(__gm__ int64_t* raw_args, bool ok
 
 _URMA_SCATTER_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
-// One cache line per physical sender in the task's GM scratch tensor. ISA
-// stages WQEs from both descriptors before the next submit reuses the slot.
-struct alignas(64) PyptoScatterDescriptors {
-  pto::comm::ScatterSegment destination;
-  pto::comm::ScatterSource source;
-};
+// Preserve the scratch slot geometry used by the shared async session.
+struct alignas(64) PyptoScatterDescriptors {};
 static_assert(sizeof(PyptoScatterDescriptors) == 64);
 
-template <typename T>
-static __aicore__ __gm__ PyptoScatterDescriptors* pypto_urma_prepare_scatter(
+template <bool Native, typename T>
+static __aicore__ pto::comm::AsyncEvent pypto_urma_scatter_get(
     __gm__ int64_t* raw_args, __gm__ int64_t* comm_raw, pto::comm::AsyncSession& session,
-    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer) {
-  if (!session.valid) return nullptr;  // The builder already published the error.
+    __gm__ uint8_t* scratch, __gm__ T* dst, __gm__ T* src, int64_t nbytes, int64_t peer,
+    uint32_t policy, uint32_t mode, uint32_t batch_size) {
+  AsyncCtx async = get_async_ctx(raw_args);
+  // The builder already published the error for an invalid session.
+  if (!session.valid) return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
   auto* comm = reinterpret_cast<__gm__ CommContext*>(comm_raw);
   const auto offset = reinterpret_cast<uint64_t>(src) - comm->windowsIn[comm->rankId];
-  // ISA assigns a disjoint group of jetties to each issuing AIV, including MIX siblings.
   const auto width = session.cfg.urma.qpCount;
   constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoScatterDescriptors);
   if (width == 0 || session.qpIdxBase / width >= slots ||
@@ -495,28 +501,36 @@ static __aicore__ __gm__ PyptoScatterDescriptors* pypto_urma_prepare_scatter(
       static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
       nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
       static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
-    pypto_urma_check_status(raw_args, false);
-    return nullptr;
+    pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    return pto::comm::AsyncEvent::Failed(pto::comm::DmaEngine::URMA);
   }
-  auto& desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(scratch)[session.qpIdxBase / width];
-  desc.destination.addr = reinterpret_cast<__gm__ uint8_t*>(dst);
-  desc.destination.length = static_cast<uint32_t>(nbytes);
-  desc.source.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
-  desc.source.segCount = 1;
-  desc.source.peer = static_cast<uint32_t>(peer);
-#if !defined(__CPU_SIM)
-  pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t*>(&desc), sizeof(desc));
-  dsb(DSB_DDR);
-#endif
-  return &desc;
-}
-
-extern "C" {
-static __aicore__ __gm__ int8_t* pypto_urma_scatter_source(__gm__ int8_t* segments) {
-  auto* desc = reinterpret_cast<__gm__ PyptoScatterDescriptors*>(segments);
-  return desc ? reinterpret_cast<__gm__ int8_t*>(&desc->source) : nullptr;
-}
-
+  (void)scratch;
+  using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
+  using FlatStride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
+  using Flat = pto::GlobalTensor<uint8_t, FlatShape, FlatStride>;
+  const auto shape = FlatShape(1, 1, 1, 1, nbytes);
+  const auto stride = FlatStride(nbytes, nbytes, nbytes, nbytes, 1);
+  Flat destination(reinterpret_cast<__gm__ uint8_t*>(dst), shape, stride);
+  Flat source(simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset), shape, stride);
+  // The one-segment DSL operation maps to this ISA revision's contiguous GET.
+  // Only the deferred path registers completion with the enclosing Simpler task.
+  if constexpr (Native) {
+    using Policy = pto::comm::urma::UrmaCqePolicy;
+    using Mode = pto::comm::AsyncSubmitMode;
+    constexpr Policy policies[] = {Policy::OneCqe, Policy::NoCqe, Policy::Final};
+    constexpr Mode modes[] = {Mode::IMMEDIATE, Mode::DEFER, Mode::DEFER_AND_SUBMIT};
+    session.cfg.urma.cqePolicy = policies[policy];
+    session.submitMode = modes[mode];
+    session.batchSize = batch_size;
+    auto event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(
+        destination, source, session, static_cast<uint32_t>(peer));
+    if (event.postFailed) pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    return event;
+  }
+  pypto_urma_set_deferred_defaults(session);
+  send_request_entry(async, UrmaTget(destination, source, session.contextGm,
+                                    static_cast<uint32_t>(peer)), session);
+  return {};
 }
 #endif
 """
@@ -524,9 +538,8 @@ static __aicore__ __gm__ int8_t* pypto_urma_scatter_source(__gm__ int8_t* segmen
 _URMA_GATHER_ADAPTER = """\
 #if defined(PTO_URMA_SUPPORTED)
 // One cache line per physical sender in the task's GM scratch tensor. The
-// immediate submission consumes both descriptors before this slot is reused.
+// immediate submission consumes the source descriptor before this slot is reused.
 struct alignas(64) PyptoGatherDescriptors {
-  pto::comm::GatherDestination destination;
   pto::comm::GatherSegment source;
 };
 static_assert(sizeof(PyptoGatherDescriptors) == 64);
@@ -546,15 +559,14 @@ static __aicore__ void pypto_urma_gather_put(
   constexpr auto slots = __PYPTO_SCATTER_BYTES__ / sizeof(PyptoGatherDescriptors);
   if (width == 0 || session.qpIdxBase / width >= slots ||
       peer < 0 || static_cast<uint64_t>(peer) >= comm->rankNum ||
-      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId)) {
-    pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    pto2::detail::defer_flush(async);
+      static_cast<uint64_t>(peer) == static_cast<uint64_t>(comm->rankId) ||
+      nbytes <= 0 || nbytes > (256LL << 20) || offset > comm->winSize ||
+      static_cast<uint64_t>(nbytes) > comm->winSize - offset) {
+    pypto_urma_fail(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     return;
   }
   auto& desc = reinterpret_cast<__gm__ PyptoGatherDescriptors*>(scratch)[session.qpIdxBase / width];
-  desc.destination.addr = pto2::urma_backend::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
-  desc.destination.segCount = 1;
-  desc.destination.peer = static_cast<uint32_t>(peer);
+  auto* destination = simpler::urma::peer_mr_ptr<uint8_t>(session.contextGm, peer, offset);
   desc.source.addr = reinterpret_cast<__gm__ const uint8_t*>(src);
   desc.source.length = static_cast<uint32_t>(nbytes);
 #if !defined(__CPU_SIM)
@@ -565,7 +577,7 @@ static __aicore__ void pypto_urma_gather_put(
 #endif
   // Simpler publishes submission and registration failures to this task.
   pypto_urma_set_deferred_defaults(session);
-  send_request_entry(async, UrmaTput(&desc.destination, 1, &desc.source, 1), session);
+  send_request_entry(async, UrmaTput(destination, &desc.source, 1, static_cast<uint32_t>(peer)), session);
 }
 #endif
 """
@@ -589,11 +601,6 @@ _URMA_TRANSFER_ADAPTER_TEMPLATE = """\
 // buffer, so a runtime offset past one tensor but inside the window would
 // otherwise overwrite a neighbour. Static subregions are already bounded by
 // the IR verifier; these extents carry the same bound to runtime.
-static __aicore__ void pypto_urma_fail(AsyncCtx& ctx, int32_t code) {
-  pto2::detail::set_urma_error(ctx, code);
-  pto2::detail::defer_flush(ctx);
-}
-
 template <typename T, bool kPut>
 static __aicore__ void pypto_urma_transfer_impl(
     __gm__ int64_t* raw_args,
@@ -678,7 +685,7 @@ static __aicore__ void pypto_urma_transfer_impl(
     return;
   }
   __gm__ T* local = reinterpret_cast<__gm__ T*>(local_abs);
-  __gm__ T* remote = pto2::urma_backend::peer_mr_ptr<T>(
+  __gm__ T* remote = simpler::urma::peer_mr_ptr<T>(
       workspace, static_cast<uint32_t>(peer), remote_off);
 
   using FlatShape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
@@ -1134,24 +1141,21 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
             )
             continue
         if name == _URMA_SCATTER_OP:
-            symbol = "pypto_urma_prepare_scatter" if native else "pypto_urma_scatter_get"
-            result = "__gm__ int8_t*" if native else "void"
+            symbol = "pypto_urma_native_get" if native else "pypto_urma_scatter_get"
+            result = "pto::comm::AsyncEvent" if native else "void"
+            options = ", uint32_t policy, uint32_t mode, uint32_t batch_size" if native else ""
             submit = (
-                "  return reinterpret_cast<__gm__ int8_t*>(desc);"
+                "return pypto_urma_scatter_get<true>(args, comm, session, scratch, dst, src, "
+                "bytes, peer, policy, mode, batch_size);"
                 if native
-                else "  if (!desc) return;\n"
-                "  AsyncCtx async = get_async_ctx(args);\n"
-                "  pypto_urma_set_deferred_defaults(session);\n"
-                "  send_request_entry(async, UrmaTget(&desc->destination, 1, &desc->source, 1), session);"
+                else "pypto_urma_scatter_get<false>(args, comm, session, scratch, dst, src, "
+                "bytes, peer, 0, 0, UINT32_MAX);"
             )
             scatter_wrappers.append(
                 f'extern "C" {{ static __aicore__ {result} {symbol}_{suffix}(\n'
                 "    __gm__ int64_t* args, __gm__ int64_t* comm, pto::comm::AsyncSession& session,\n"
                 f"    __gm__ uint8_t* scratch, __gm__ {cpp_type}* dst, __gm__ {cpp_type}* src,\n"
-                "    int64_t bytes, int64_t peer) {\n"
-                "  auto* desc = pypto_urma_prepare_scatter(\n"
-                "      args, comm, session, scratch, dst, src, bytes, peer);\n"
-                f"{submit}\n}} }}"
+                f"    int64_t bytes, int64_t peer{options}) {{\n  {submit}\n}} }}"
             )
             continue
         is_put = name == _URMA_PUT_ASYNC_OP
@@ -1181,7 +1185,7 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
         if typed_wrappers:
             adapter = template.replace("__PYPTO_SCATTER_BYTES__", str(_get_urma_descriptor_scratch_bytes()))
             parts.extend([adapter, "#if defined(PTO_URMA_SUPPORTED)", *typed_wrappers, "#endif"])
-    return "\n".join(parts)
+    return "\n".join([_URMA_ERROR_HELPER, *parts]) if parts else ""
 
 
 def _uses_l2_cache_offset(

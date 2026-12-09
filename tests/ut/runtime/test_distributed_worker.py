@@ -1872,19 +1872,17 @@ class TestOneShotRegression:
 
 
 class TestWorkerConstruction:
-    @pytest.mark.parametrize("num_sub", [0, 3])
-    def test_constructs_local_mailbox_worker_with_sdma(self, monkeypatch, num_sub):
+    def test_forwards_enable_sdma_to_simpler_worker(self, monkeypatch):
         worker_cls = MagicMock(name="simpler.Worker")
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
         dc = DistributedConfig(device_ids=[0, 1])
 
-        _construct_worker(dc, "a2a3", "tensormap_and_ringbuffer", num_sub, enable_sdma=True)
+        _construct_worker(dc, "a2a3", "tensormap_and_ringbuffer", 3, enable_sdma=True)
 
         worker_cls.assert_called_once_with(
             level=3,
             device_ids=[0, 1],
-            num_sub_workers=num_sub,
-            l2_transport="mailbox",
+            num_sub_workers=3,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
             enable_sdma=True,

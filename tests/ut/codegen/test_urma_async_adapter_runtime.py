@@ -20,6 +20,7 @@ from pypto.backend import pto_backend
 from pypto.backend.pto_backend import (
     _URMA_ERROR_HELPER,
     _URMA_GATHER_ADAPTER,
+    _URMA_SESSION_ADAPTER,
     _URMA_TRANSFER_ADAPTER_TEMPLATE,
     _URMA_TRANSFER_INCLUDE,
     _generate_urma_transfer_adapter,
@@ -117,11 +118,17 @@ void defer_flush(AsyncCtx&);
 namespace simpler::urma {
 template <typename T> T* peer_mr_ptr(uint8_t*, uint32_t, uint64_t);
 }
+namespace pto {
+constexpr int DYNAMIC = -1;
+template <int... D> struct Shape { template <typename... A> Shape(A...) {} };
+template <int... D> struct Stride { template <typename... A> Stride(A...) {} };
+template <typename T, typename S, typename R> struct GlobalTensor { GlobalTensor(T*, S, R) {} };
+}
 namespace pto::comm {
-enum class AsyncSubmitMode : uint8_t { IMMEDIATE };
-namespace urma { enum class UrmaCqePolicy : uint8_t { OneCqe }; }
-struct ScatterSegment { uint8_t* addr; uint32_t length; };
-struct ScatterSource { uint8_t* addr; uint32_t segCount, peer; };
+enum class DmaEngine { URMA };
+enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
+namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
+struct AsyncEvent { bool postFailed; static AsyncEvent Failed(DmaEngine); };
 struct AsyncSession {
   bool valid;
   struct { struct { uint32_t qpCount; urma::UrmaCqePolicy cqePolicy; } urma; } cfg;
@@ -130,9 +137,11 @@ struct AsyncSession {
   uint32_t qpIdxBase;
   uint8_t* contextGm;
 };
+template <DmaEngine, typename T>
+AsyncEvent TGET_ASYNC(T&, T&, AsyncSession&, uint32_t);
 }
 struct Request {};
-Request UrmaTget(pto::comm::ScatterSegment*, int, pto::comm::ScatterSource*, int);
+template <typename D, typename S> Request UrmaTget(const D&, const S&, uint8_t*, uint32_t);
 void send_request_entry(AsyncCtx&, Request, pto::comm::AsyncSession&);
 """
     source = tmp_path / "urma_scatter_adapter.cpp"
@@ -250,10 +259,15 @@ template <typename T, typename S, typename R> struct GlobalTensor {
   GlobalTensor(T* p, S, R) : ptr(p) {}
 };
 }
+namespace simpler::urma { bool valid_domain_workspace(const Workspace&) { return true; } }
 namespace pto::comm {
+enum class AsyncSubmitMode { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
+namespace urma { enum class UrmaCqePolicy { OneCqe, NoCqe, Final }; }
 struct AsyncSession {
   bool valid = true;
-  struct { struct { uint32_t qpCount = 1; } urma; } cfg;
+  struct { struct { uint32_t qpCount = 1; urma::UrmaCqePolicy cqePolicy{}; } urma; } cfg;
+  AsyncSubmitMode submitMode{};
+  uint32_t batchSize = 0;
   uint32_t qpIdxBase = 0;
   uint8_t* contextGm = nullptr;
 };
@@ -324,6 +338,7 @@ int main() {
         "#include <initializer_list>\n"
         + preamble
         + _URMA_ERROR_HELPER
+        + _URMA_SESSION_ADAPTER
         + _URMA_GATHER_ADAPTER.replace("__PYPTO_SCATTER_BYTES__", "64")
         + _URMA_TRANSFER_ADAPTER_TEMPLATE.replace("__PYPTO_URMA_WRAPPERS__", "")
         + cases

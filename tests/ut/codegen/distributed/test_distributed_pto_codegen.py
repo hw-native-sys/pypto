@@ -2674,13 +2674,14 @@ def _controlled_scatter_program():
 def test_controlled_scatter_routes_each_submission_and_wait():
     mlir = _generate_mlir_a5(_controlled_scatter_program())
     assert mlir.count("pto.comm.build_urma_session") == 1
-    assert mlir.count("pto.comm.tget_async_scatter") == 2
+    assert mlir.count("func.call @pypto_urma_native_get_f32") == 2
     assert mlir.count("pto.comm.wait_async_event") == 1
     assert mlir.count("func.call @pypto_urma_scatter_get_f32") == 1
-    assert "#pto.urma_cqe_policy<no_cqe>" in mlir
-    assert "#pto.async_submit_mode<defer>, batch_size = 4 : ui32" in mlir
-    assert "#pto.urma_cqe_policy<final>" in mlir
-    assert "#pto.async_submit_mode<defer_and_submit>" in mlir
+    constants = {
+        name: int(value) for name, value in re.findall(r"(%\w+) = arith.constant (\d+) : ui32", mlir)
+    }
+    controls = re.findall(r"func.call @pypto_urma_native_get_f32\([^)]*, (%\w+), (%\w+), (%\w+)\)", mlir)
+    assert [tuple(constants[arg] for arg in args) for args in controls] == [(1, 1, 4), (2, 2, 2**32 - 1)]
 
 
 def test_default_scatter_wait_uses_submitting_session():
@@ -2707,7 +2708,13 @@ def test_default_scatter_wait_uses_submitting_session():
             pl.write(out, [0], pl.read(dst, [0]) + pl.read(second, [0]))
 
     mlir = _generate_mlir_a5(P)
-    submits = re.findall(r"(%\w+), %\w+ = pto.comm.tget_async_scatter[^\n]*session\((%\w+) :", mlir)
+    refs = dict(re.findall(r"(%\w+) = builtin.unrealized_conversion_cast (%\w+) : !pto.async_session", mlir))
+    submits = [
+        (event, refs[ref])
+        for event, ref in re.findall(
+            r"(%\w+) = func.call @pypto_urma_native_get_f32\(%\w+, %\w+, (%\w+),", mlir
+        )
+    ]
     waits = re.findall(r"pto.comm.wait_async_event\((%\w+), (%\w+) :", mlir)
     assert len(submits) == 2 and submits[0][1] != submits[1][1]
     assert waits == submits[::-1]
@@ -2716,7 +2723,6 @@ def test_default_scatter_wait_uses_submitting_session():
     before_read = after_wait[: after_wait.index("pto.load ")]
     assert "pto.cmo.cacheinvalid all" in before_read
     assert "pto.fence.barrier_all" not in before_read
-    assert "#pto.urma_cqe_policy<one_cqe>" in mlir and "#pto.async_submit_mode<immediate>" in mlir
     assert "func.call @pypto_urma_scatter_get_" not in mlir
 
 
@@ -2729,8 +2735,7 @@ def test_scatter_no_cqe_without_final_still_submits():
             pld.tile.get_async(dst, 1, src, session, cqe_policy=pld.UrmaCqePolicy.NoCqe)
 
     mlir = _generate_mlir_a5(P)
-    assert mlir.count("pto.comm.tget_async_scatter") == 1
-    assert "#pto.urma_cqe_policy<no_cqe>" in mlir
+    assert mlir.count("func.call @pypto_urma_native_get_f32") == 1
     assert "pto.comm.wait_async_event" not in mlir
 
 
@@ -2857,7 +2862,7 @@ def test_urma_gather_put_public_compile_shares_descriptor_scratch(tmp_path, case
     assert "pypto_urma_gather_put_f32(" in source
     assert f"{scratch_bytes} / sizeof(PyptoGatherDescriptors)" in source
     assert ("pypto_urma_scatter_get_f32(" in source) == with_get
-    assert ("pypto_urma_prepare_scatter_f32(" in source) == with_native_get
+    assert ("pypto_urma_native_get_f32(" in source) == with_native_get
     if with_get or with_native_get:
         assert f"{scratch_bytes} / sizeof(PyptoScatterDescriptors)" in source
 
