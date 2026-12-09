@@ -875,3 +875,51 @@ python tests/st/runtime/kernel/deepseek_fullnet_probe.py check-abi \
 The ABI check establishes shape/binding compatibility only. Device numerical
 validation still uses the prepared inputs, matching artifact pair and native
 baseline described above.
+
+### Native prefill and DSpark decode on eight A3 NPUs
+
+The DSpark example uses vLLM Ascend's DeepSeek V4 Flash W8A8 backbone for prefill
+and its first greedy sample. On the next scheduler step, the worker maps the live
+KV rows and the last hidden states into the DSpark bootstrap, converts the resident
+routed experts on the NPU, then submits fused decode through the Simpler KERNEL
+runtime. Gloo coordinates the handoff and opens the SHMEM windows. The DSpark
+kernels use those windows for inter-rank model data. Native prefill uses Ascend's
+usual device communication.
+
+The example accepts one complete 128-token prompt and 1–64 greedy output tokens
+per engine. It requires TP8/EP8 for native prefill and two TP4 groups for DSpark
+decode. Once the worker releases the native model, another prompt needs a new
+engine. This fixed-shape workload has been exercised with vLLM 0.20.2 and
+vLLM Ascend revision `367b8e62`.
+
+From the PyPTO root, set `MODEL` to the DSpark W8A8 checkpoint, `LIB` to the
+matching pypto-lib checkout and `BUNDLE` to a new directory. Put pypto-serving
+revision `9e16e450` on the Python path for offline weight preparation. Prepare all
+three phases on the CPU host with the A3 build toolchain. The weight packer needs
+several hundred GiB of host memory. Keep the same checkpoint and shard timestamps
+for the device run.
+
+```bash
+for phase in bootstrap decode weights; do
+    python -m examples.models.deepseek_v4_flash.prepare_dspark "$phase" \
+        --pypto-lib "$LIB" --model "$MODEL" --output "$BUNDLE" || exit 1
+done
+```
+
+In the eight-device allocation, enable the native V4 attention patch, FlashComm1
+and hybrid KV cache groups. Generate with a JSON array of 128 vocabulary IDs.
+
+```bash
+export VLLM_ASCEND_APPLY_DSV4_PATCH=1 VLLM_ASCEND_ENABLE_FLASHCOMM1=1 VLLM_ASCEND_ENABLE_FUSED_MC2=0
+export USE_MULTI_BLOCK_POOL=1 USE_MULTI_GROUPS_KV_CACHE=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export NPU_SHMEM_SYMMETRIC_SIZE=2147483648 HCCL_BUFFSIZE=1024
+python -m examples.models.deepseek_v4_flash.run_dspark --model "$MODEL" --bundle "$BUNDLE" \
+    --prompt prompt.json --output dspark.json
+```
+
+To run the native and DSpark paths in separate engines and compare every generated token:
+
+```bash
+PYPTO_DSPARK_MODEL="$MODEL" PYPTO_DSPARK_BUNDLE="$BUNDLE" python -m pytest -q \
+    tests/st/runtime/kernel/test_dspark_vllm_generate.py
+```

@@ -324,7 +324,7 @@ def test_current_device_and_stream_must_match(npu):
         signature.describe_call((_tensor(),))
 
 
-@pytest.mark.parametrize("tensor_format", [1, 3, 29, -1])
+@pytest.mark.parametrize("tensor_format", [1, 3, 29, 32, -1])
 def test_unsupported_storage_formats_fail_before_current_context(npu, tensor_format):
     """Hidden physical layouts are not silently interpreted as dense ND storage."""
     npu.get_npu_format.return_value = tensor_format
@@ -333,11 +333,11 @@ def test_unsupported_storage_formats_fail_before_current_context(npu, tensor_for
     npu.npu.current_device.assert_not_called()
 
 
-@pytest.mark.parametrize("tensor_format", [0, 2])
-def test_supported_base_formats_are_preserved(npu, tensor_format):
+@pytest.mark.parametrize(("tensor_format", "shape"), [(0, (2, 3)), (2, (2, 3)), (30, (3, 2, 32, 1, 4))])
+def test_supported_base_formats_are_preserved(npu, tensor_format, shape):
     """Record the actual supported format without casting the tensor."""
     npu.get_npu_format.return_value = tensor_format
-    frame = interop.CallSignature([_param()]).describe_call((_tensor(),))
+    frame = interop.CallSignature([_param(shape=shape)]).describe_call((_tensor(shape),))
     assert frame.tensors[0].metadata.format == tensor_format
 
 
