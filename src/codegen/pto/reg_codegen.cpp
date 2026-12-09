@@ -74,19 +74,16 @@ class ScopeOperands : public IRVisitor {
     if (As<RegType>(stmt->var_->GetType()) || As<ScalarType>(stmt->var_->GetType())) {
       locals.push_back(stmt->var_);
     }
-    if (auto call = As<Call>(stmt->value_); call && (IsOp(call, "reg.store") || IsOp(call, "reg.scatter"))) {
-      aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[0]));
-    }
-    if (auto call = As<Call>(stmt->value_); call && IsOp(call, "reg.squeeze_store_flush")) {
-      aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[1]));
+    if (auto call = As<Call>(stmt->value_); call && As<TileType>(call->GetType())) {
+      if (auto index = RegStoreTargetIndex(call)) {
+        aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[*index]));
+      }
     }
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
     micro |= IsOp(call, "reg.squeeze_store_init");
-    if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
-        IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-        IsOp(call, "reg.squeeze_store_flush")) {
+    if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
     }
     IRVisitor::VisitExpr_(call);
@@ -270,14 +267,13 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     Emit(mask + " = pto.pset_b" + std::to_string(2048 / lanes) + " \"PAT_ALL\" : " + mask_type);
     return mask;
   };
-  auto pointer = [&](const ExprPtr& target, const ExprPtr& offset) {
+  auto pointer = [&](const ExprPtr& target, std::string index) {
     auto var = AsVarLike(target);
     auto address = reg_addresses_.find(var.get());
     INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
         << "Internal error: missing squeeze-store memory capture";
     auto tile = As<TileType>(target->GetType());
     const auto element = RegisterElement(tile->dtype_);
-    auto index = value(offset);
     if (tile->tile_view_ && tile->tile_view_->start_offset) {
       const auto origin = EmitArithOperand(tile->tile_view_->start_offset, "index");
       const auto adjusted = NewNamedTemp("squeeze_view_offset");
@@ -290,9 +286,19 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     return base;
   };
 
+  if (IsOp(call, "reg.squeeze_store_status")) {
+    const auto base = pointer(args[1], GetOrEmitConstant(int64_t{0}, DataType::INDEX));
+    const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
+    // Match the native final-flush/readback sequence even in a manually synchronized VF.
+    Emit("pto.mem_bar \"VST_VLD\"");
+    Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
+    Emit("pto.mem_bar \"VST_LD\"");
+    BindVarToMlir(result, value(args[1]));
+    return true;
+  }
   if (IsOp(call, "reg.squeeze_store_init")) {
     CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
-    squeeze_cursor_ = pointer(args[0], args[1]);
+    squeeze_cursor_ = pointer(args[0], value(args[1]));
     auto tile = As<TileType>(args[0]->GetType());
     squeeze_pointer_type_ = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
     squeeze_destination_ = args[0];
@@ -327,7 +333,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
     CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
         << "Squeeze-store micro lowering requires contiguous register loads and stores";
-    const auto base = pointer(args[0], args[1]);
+    const auto base = pointer(args[0], value(args[1]));
     auto tile = As<TileType>(args[0]->GetType());
     auto ptr_type = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
     auto zero = GetOrEmitConstant(int64_t{0}, DataType::INDEX);

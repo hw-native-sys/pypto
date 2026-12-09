@@ -490,6 +490,7 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 | `squeeze_store_init(dst, offset=0)` | 以元素 offset 开启写出流，返回初始 AlignReg 状态。offset 相对目标视图，初始化状态时求值一次。目标字节保持原值。 |
 | `squeeze_store_step(curr_ureg, dst, value, mask)` | 消费当前 AlignReg，将选中 lane 按序追加到原目标，返回后继 AlignReg。每次提供与 `value` 同 lane 的掩码。 |
 | `squeeze_store_flush(final_ureg, dst)` | 消费最后一个 AlignReg，将余下数据写入原目标，返回目标 Tile 别名。每条流恰好调用一次，零次 step 也要调用。 |
+| `squeeze_store_status(flushed, dst)` | 把该流追加的字节数写入 UINT32 状态 Tile 的第一个元素，返回状态 Tile 别名。第一个参数取同一顺序代码块内最近一次 flush 的结果。空流写入零。 |
 
 写出流根据已追加的字节数确定下一次写入的位置。AlignReg 暂存不足 32 字节的尾部数据，
 下一次 step 可以拼接本次选中的数据，`flush` 写出最后仍在暂存的字节。

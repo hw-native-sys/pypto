@@ -552,6 +552,7 @@ with pl.reg_scope():
 携带不透明状态，并在循环体中 yield 更新后的状态：
 
 ```python
+status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
 with pl.reg_scope():
     init_ureg = pl.reg.squeeze_store_init(dst, offset=7)
     for i, (curr_ureg,) in pl.range(0, 4, init_values=(init_ureg,)):
@@ -561,7 +562,15 @@ with pl.reg_scope():
         final_ureg = pl.yield_(next_ureg)
     written = pl.reg.squeeze_store_flush(final_ureg, dst)
     # dst[7:43] contains four selected prefixes, without gaps.
+    status = pl.reg.squeeze_store_status(written, status)
+nbytes = pl.tile.read(status, [0])
 ```
+
+使用 `pl.reg.squeeze_store_status` 读取硬件追加计数。第一个参数取最近一次
+flush 的返回值，第二个参数取连续的 UINT32 Vec Tile。计数单位为**本次追加的字节数**，
+不包含初始偏移；空流写入零。该操作仅更新状态视图起点的一个字，保证 flush、
+状态写入及后续标量读取的顺序，在 `auto_sync=False` 下同样有效。请在与 flush 相同的
+顺序代码块中调用 `squeeze_store_status`，再初始化下一条流。标量读取可以稍后执行。
 
 目标参数是 Tile，不是指针。只有 `init` 接收 `offset`，它在初始化时求值一次，
 以元素为单位、相对 Tile 连续视图起点计算，并叠加已有的 View `start_offset`。

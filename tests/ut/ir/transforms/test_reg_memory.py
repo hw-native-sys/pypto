@@ -157,6 +157,29 @@ def test_store_intervals_initialize_only_written_elements(writes, lanes, offset)
     initialize(memory_program(writes=writes, read_lanes=lanes, read_offset=offset))
 
 
+@pytest.mark.parametrize("offset", [0, 1])
+def test_squeeze_status_initializes_only_its_first_word(offset):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def read_status():
+    dst = pl.tile.create([64], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        state = pl.reg.squeeze_store_init(dst)
+        flushed = pl.reg.squeeze_store_flush(state, dst)
+        stored = pl.reg.squeeze_store_status(flushed, status)
+    with pl.reg_scope():
+        word = pl.reg.load(stored, offset={offset}, lanes=1)
+""")
+    assert isinstance(function, ir.Function)
+    program = ir.Program([function], "ReadSqueezeStatus", SPAN)
+    if offset == 0:
+        initialize(program)
+    else:
+        with pytest.raises(ValueError, match="uninitialized"):
+            initialize(program)
+
+
 def test_partial_store_does_not_initialize_remaining_elements():
     with pytest.raises(ValueError, match="uninitialized"):
         initialize(memory_program(writes=(0,), read_lanes=128))

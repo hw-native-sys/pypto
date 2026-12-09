@@ -577,6 +577,7 @@ chunk's source register and selection mask directly to `squeeze_store_step`.
 | `squeeze_store_init(dst, offset=0)` | Open a stream and return its initial AlignReg state. Evaluate the element offset relative to the target view once. Preserve the destination bytes. |
 | `squeeze_store_step(curr_ureg, dst, value, mask)` | Consume the current AlignReg, append selected lanes to the original destination in order, and return the next AlignReg. The mask and value have the same lane count. |
 | `squeeze_store_flush(final_ureg, dst)` | Consume the final AlignReg, write the remainder, and return the destination Tile alias. Each stream must flush exactly once, including when there are zero steps. |
+| `squeeze_store_status(flushed, dst)` | Store the completed stream’s byte count at the start of the UINT32 status Tile and return its alias. Pass the latest flush result in the same straight-line block. An empty stream writes zero. |
 
 The stream tracks the next write position from the number of bytes already
 appended. AlignReg holds the portion of a 32-byte block that is still pending.

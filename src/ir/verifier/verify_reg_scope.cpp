@@ -135,9 +135,10 @@ class RegionChecker : public IRVisitor {
     }
     if (collecting_ && region_ && As<TileType>(op->var_->GetType())) {
       auto call = As<Call>(op->value_);
-      if (!IsOp(call, "reg.store") && !IsOp(call, "reg.scatter") && !IsOp(call, "reg.squeeze_store_flush")) {
+      if (!RegStoreTargetIndex(call)) {
         Error(
-            "RegScope Tile inputs must originate outside the region; only reg.store/reg.scatter return Tile",
+            "RegScope Tile inputs must originate outside the region; only register stores may return a Tile "
+            "alias",
             op->span_);
       }
     }
@@ -415,7 +416,7 @@ class SqueezeStreamChecker : public IRVisitor {
       std::vector<Span> add_spans;
       void VisitExpr_(const CallPtr& call) override {
         found |= IsOp(call, "reg.squeeze_store_init") || IsOp(call, "reg.squeeze_store_step") ||
-                 IsOp(call, "reg.squeeze_store_flush");
+                 IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status");
         if (IsOp(call, "reg.add")) add_spans.push_back(call->span_);
         IRVisitor::VisitExpr_(call);
       }
@@ -432,6 +433,7 @@ class SqueezeStreamChecker : public IRVisitor {
     const auto outer_depth = depth_;
     loops_.clear();
     depth_ = 0;
+    last_flushed_.reset();
     write_inputs_.clear();
     canonical_values_.Clear();
     IRVisitor::VisitStmt_(scope);
@@ -449,7 +451,19 @@ class SqueezeStreamChecker : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& stmt) override {
     if (!inside_region_) return;
     auto call = As<Call>(stmt->value_);
+    if (IsOp(call, "reg.squeeze_store_status")) {
+      if (call->args_.size() != 2) return;  // RegionChecker reports malformed raw calls.
+      if (!last_flushed_ || call->args_[0] != last_flushed_) {
+        Error(
+            "squeeze_store_status requires the latest squeeze_store_flush result on the same straight-line "
+            "path",
+            stmt->span_);
+      }
+      if (!AsVarLike(call->args_[1])) Error("squeeze_store_status requires a bound status Tile", stmt->span_);
+      return;
+    }
     if (IsOp(call, "reg.squeeze_store_init")) {
+      last_flushed_.reset();  // SPRCLR starts a new counter, including for an empty stream.
       // A stream opened inside a loop has no state to check on loop entry.
       // Its writes still require every enclosing loop to be sequential.
       for (const auto* loop : loops_) {
@@ -481,6 +495,7 @@ class SqueezeStreamChecker : public IRVisitor {
         if (depth_ != init_depth_) {
           Error("A squeeze stream must close at its opening loop depth", stmt->span_);
         }
+        last_flushed_ = stmt->var_;
         state_.reset();
         destination_.reset();
       } else {
@@ -532,6 +547,13 @@ class SqueezeStreamChecker : public IRVisitor {
     }
     RecordDependencies(stmt->var_.get(), stmt->value_);
     canonical_values_.Record(stmt->var_, stmt->value_);
+  }
+  void VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    // AR is physical state. A conditional or possibly empty loop cannot export
+    // a completed stream merely because its body was visited last.
+    last_flushed_.reset();
+    IRVisitor::VisitControlFlowBody(body);
+    last_flushed_.reset();
   }
   void VisitStmt_(const ForStmtPtr& loop) override {
     if (!inside_region_) {
@@ -623,6 +645,9 @@ class SqueezeStreamChecker : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (!inside_region_) return;
+    if (IsOp(call, "reg.squeeze_store_status")) {
+      Error("Assign squeeze_store_status to a Tile variable before using it", call->span_);
+    }
     if (dependent_ && (IsOp(call, "reg.load") || IsOp(call, "reg.gather"))) {
       dependencies_[dependent_].insert(loops_.begin(), loops_.end());
     }
@@ -689,6 +714,7 @@ class SqueezeStreamChecker : public IRVisitor {
   std::set<std::pair<ExprPtr, ExprPtr>> write_inputs_;
   StreamValueCanonicalizer canonical_values_;
   bool inside_region_ = false;
+  VarPtr last_flushed_;
   ExprPtr state_;
   ExprPtr destination_;
   int depth_ = 0;

@@ -1175,6 +1175,41 @@ REGISTER_OP("reg.squeeze_store_flush")
       return tile;
     });
 
+REGISTER_OP("reg.squeeze_store_status")
+    .set_op_category("RegOp")
+    .set_description("Store the flushed squeeze stream's byte count in the first UINT32 of a Vec Tile")
+    .set_reg_op("pto.sprsts")
+    .add_argument("flushed", "SSA result of the latest squeeze_store_flush")
+    .add_argument("dst", "UINT32 status destination")
+    .set_input_memory(0, MemorySpace::Vec)
+    .set_input_memory(1, MemorySpace::Vec)
+    .set_output_memory(MemorySpace::Vec)
+    .set_arg_effect(1, ArgEffect::Write)
+    .set_output_reuses_input(1)
+    .f_deduce_type([](const Args& a, const Kwargs&) -> TypePtr {
+      CHECK(a.size() == 2) << "squeeze_store_status expects the flushed Tile and a status Tile";
+      auto flushed = As<TileType>(a[0]->GetType());
+      CHECK(flushed && flushed->GetMemorySpace() == MemorySpace::Vec &&
+            (flushed->dtype_ == DataType::UINT16 || flushed->dtype_ == DataType::UINT32))
+          << "squeeze_store_status requires a flushed UINT16/UINT32 Vec Tile";
+      auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, a[1]->span_);
+      auto dst = Memory({a[1], zero}, 1, /*read=*/false, /*linear_destination=*/true);
+      CHECK(dst->dtype_ == DataType::UINT32) << "squeeze_store_status requires a UINT32 status Tile";
+      return dst;
+    });
+
+std::optional<size_t> RegStoreTargetIndex(const CallPtr& call) {
+  if (IsOp(call, "reg.store") || IsOp(call, "reg.scatter")) return 0;
+  if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush") ||
+      IsOp(call, "reg.squeeze_store_status"))
+    return 1;
+  return std::nullopt;
+}
+
+bool IsRegMemoryAccess(const CallPtr& call) {
+  return IsOp(call, "reg.load") || IsOp(call, "reg.gather") || RegStoreTargetIndex(call).has_value();
+}
+
 RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
   if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush")) {
     (void)OpRegistry::GetInstance().Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
@@ -1186,23 +1221,26 @@ RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
             std::nullopt,     IsOp(call, "reg.squeeze_store_step") ? call->args_[3] : nullptr};
   }
 
-  CHECK(IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
-        IsOp(call, "reg.scatter"))
-      << "Memory effect requires reg.load/store/gather/scatter";
+  CHECK(IsRegMemoryAccess(call)) << "Expected register memory operation";
   // This query is public and can receive a manually created Call. Validate
   // operand arity and types before indexing, even if its result type is forged.
   auto validated =
       OpRegistry::GetInstance().Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   bool load = IsOp(call, "reg.load") || IsOp(call, "reg.gather");
   bool indexed = IsOp(call, "reg.gather") || IsOp(call, "reg.scatter");
-  auto tile = As<TileType>(call->args_[0]->GetType());
-  auto validated_reg = As<RegType>(load ? validated->GetType() : call->args_[2]->GetType());
-  INTERNAL_CHECK_SPAN(validated_reg, call->span_)
-      << "Register memory effect validation produced a non-register result";
-  int64_t extent = validated_reg->GetShape();
+  const bool status = IsOp(call, "reg.squeeze_store_status");
+  const auto& target = call->args_[status ? 1 : 0];
+  auto tile = As<TileType>(target->GetType());
+  // SPRSTS writes one word at the status view origin, without a lane mask.
+  int64_t extent = 1;
+  if (!status) {
+    auto reg = As<RegType>(load ? validated->GetType() : call->args_[2]->GetType());
+    INTERNAL_CHECK_SPAN(reg, call->span_) << "Register memory effect requires a vector value";
+    extent = reg->GetShape();
+  }
   const auto stride = GetKwargOr<int>(call->kwargs_, "block_stride", 1);
   if (stride != 1) {
-    extent = BlockStrideExtent(validated_reg->GetDType(), extent, stride, call->span_);
+    extent = BlockStrideExtent(tile->dtype_, extent, stride, call->span_);
   }
   // Endpoints are half-open ELEMENT coordinates relative to MemRef.base,
   // including both byte_offset / element_bytes and the TileView origin.
@@ -1210,7 +1248,7 @@ RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
   // Optional static initialization analysis converts these coordinates to
   // bytes; codegen emits the pointer-relative offset independently.
   RegMemoryEffect result{
-      call->args_[0],
+      target,
       tile->memref_ ? (*tile->memref_)->base_ : nullptr,
       load ? ArgEffect::Read : ArgEffect::Write,
       std::nullopt,
@@ -1218,7 +1256,8 @@ RegMemoryEffect GetRegMemoryEffect(const CallPtr& call) {
       indexed ? call->args_[load ? 2 : 3] : (call->args_.size() == 4 ? call->args_[3] : nullptr)};
   // An index vector describes an unknown set, never a contiguous lane interval.
   if (indexed) return result;
-  auto offset = As<ConstInt>(call->args_[1]);
+  auto offset =
+      status ? std::make_shared<ConstInt>(0, DataType::INDEX, call->span_) : As<ConstInt>(call->args_[1]);
   ExprPtr base = tile->tile_view_ ? tile->tile_view_->start_offset : nullptr;
   auto base_const = As<ConstInt>(base);
   if (offset && (!base || base_const)) {

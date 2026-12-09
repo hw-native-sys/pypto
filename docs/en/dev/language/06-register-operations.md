@@ -221,6 +221,7 @@ chunks must append into one dense UB sequence. Carry the opaque state through
 the loop with `pl.range(..., init_values=...)` and yield each updated state:
 
 ```python
+status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
 with pl.reg_scope():
     init_ureg = pl.reg.squeeze_store_init(dst, offset=7)
     for i, (curr_ureg,) in pl.range(0, 4, init_values=(init_ureg,)):
@@ -230,7 +231,17 @@ with pl.reg_scope():
         final_ureg = pl.yield_(next_ureg)
     written = pl.reg.squeeze_store_flush(final_ureg, dst)
     # dst[7:43] contains four selected prefixes, without gaps.
+    status = pl.reg.squeeze_store_status(written, status)
+nbytes = pl.tile.read(status, [0])
 ```
+
+To read the hardware append count, pass the result of the latest flush and a
+contiguous UINT32 Vec Tile to `pl.reg.squeeze_store_status`. The count is in
+**bytes appended** and excludes the initial offset. An empty stream writes zero.
+The operation writes just the first word at the status view origin and orders
+the flush and status store for a subsequent scalar read, including with
+`auto_sync=False`. Call `squeeze_store_status` in the same straight-line block
+as the flush, before initializing the next stream. The scalar read can occur later.
 
 The destination is a Tile, not a pointer. Only `init` accepts `offset`: it is
 evaluated once and counts elements from the Tile's contiguous view origin,

@@ -64,20 +64,17 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     var_collectors::VarDefUseCollector::VisitExpr_(var);
   }
   void VisitStmt_(const AssignStmtPtr& stmt) override {
-    if (auto call = As<Call>(stmt->value_); call && (IsOp(call, "reg.store") || IsOp(call, "reg.scatter"))) {
-      aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[0]));
-    }
-    if (auto call = As<Call>(stmt->value_); call && IsOp(call, "reg.squeeze_store_flush")) {
-      aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[1]));
+    if (auto call = As<Call>(stmt->value_); call && As<TileType>(call->GetType())) {
+      if (auto index = RegStoreTargetIndex(call)) {
+        aliases.emplace(stmt->var_.get(), AsVarLike(call->args_[*index]));
+      }
     }
     references.emplace(stmt->var_.get(), stmt->var_);
     var_collectors::VarDefUseCollector::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
     micro |= IsOp(call, "reg.squeeze_store_init");
-    if (IsOp(call, "reg.load") || IsOp(call, "reg.store") || IsOp(call, "reg.gather") ||
-        IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-        IsOp(call, "reg.squeeze_store_flush")) {
+    if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
       // VMI adds the view origin when materializing an address. Its scalar
       // dependencies live in the Tile type, so ordinary operand traversal
@@ -221,11 +218,11 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     CHECK_SPAN(borrowed || allocation, call->span_)
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
     auto effect = ir::GetRegMemoryEffect(call);
-    CHECK_SPAN(
-        (borrowed || effect.root) && (effect.begin || !operands.loops.empty() || IsOp(call, "reg.gather") ||
-                                      IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-                                      IsOp(call, "reg.squeeze_store_flush")),
-        call->span_)
+    CHECK_SPAN((borrowed || effect.root) &&
+                   (effect.begin || !operands.loops.empty() || IsOp(call, "reg.gather") ||
+                    IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
+                    IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status")),
+               call->span_)
         << "Cannot prove register offset bounds or static VF capture address";
     if (borrowed) {
       const auto& view = fifo->second;
@@ -281,8 +278,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     // Tile. Readwrite preserves dependencies on the untouched contents without
     // claiming that masked-off lanes physically read memory. Store-version
     // aliases share this capture and accumulate its conservative effect.
-    if (IsOp(call, "reg.store") || IsOp(call, "reg.scatter") || IsOp(call, "reg.squeeze_store_step") ||
-        IsOp(call, "reg.squeeze_store_flush")) {
+    if (effect.access == ir::ArgEffect::Write) {
       artifact.parameter_effects[it->second] = "readwrite";
     }
   }

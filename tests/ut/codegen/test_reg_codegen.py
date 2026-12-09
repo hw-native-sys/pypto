@@ -1716,22 +1716,30 @@ def test_squeeze_store_offset_adds_view_origin_once(dtype, lanes, tmp_path):
 @pl.function(type=pl.FunctionType.AIV)
 def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
                 dst: pl.Tile[[2, {lanes}], pl.{dtype}, pl.Mem.Vec,
-                    pl.TileView(stride=[{lanes}, 1], start_offset=32)]):
+                    pl.TileView(stride=[{lanes}, 1], start_offset=32)],
+                status: pl.Tile[[8], pl.UINT32, pl.Mem.Vec, pl.TileView(start_offset=3)]):
     with pl.reg_scope():
         initial = pl.reg.squeeze_store_init(dst, offset=7)
         value = pl.reg.load(src, lanes={lanes})
         keep = pl.reg.active_mask(3, lanes={lanes})
         updated = pl.reg.squeeze_store_step(initial, dst, value, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
+        stored = pl.reg.squeeze_store_status(written, status)
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
         program = passes.init_mem_ref()(ir.Program([function], "StreamViewOrigin", SPAN))
         program = passes.allocate_memory_addr()(program)
     source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
-    assert source.count("%squeeze_view_offset = arith.addi") == 1
+    origins = re.findall(r"(%squeeze_view_offset\w*) = arith.addi", source)
+    assert len(origins) == 2
     assert "arith.constant 32 : index" in source
     assert "arith.constant 7 : index" in source
+    assert "arith.constant 3 : index" in source
+    status_ptr = next(
+        line.split(" = ")[0].strip() for line in source.splitlines() if f", {origins[1]} :" in line
+    )
+    assert f'pto.sprsts "AR", {status_ptr}[' in source
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
     flush = next(line for line in source.splitlines() if "pto.vstar " in line)
     assert "%squeeze_base" in store and "%squeeze_base" in flush
@@ -1762,7 +1770,8 @@ def test_squeeze_store_reopen_preserves_outlined_caller_storage(dtype, lanes, tm
 def reopen_stream():
     src = pl.tile.full([{2 * lanes}], pl.{dtype}, 17)
     dst = pl.tile.full([{4 * lanes}], pl.{dtype}, 123)
-    with pl.reg_scope():
+    status = pl.tile.full([8], pl.UINT32, 42)
+    with pl.reg_scope(auto_sync=False):
         initial = pl.reg.squeeze_store_init(dst, offset=7)
         for i, (current,) in pl.range(0, 2, init_values=(initial,)):
             value = pl.reg.load(src, offset=i * {lanes}, lanes={lanes})
@@ -1770,11 +1779,13 @@ def reopen_stream():
             updated = pl.reg.squeeze_store_step(current, dst, value, keep)
             current = pl.yield_(updated)
         written = pl.reg.squeeze_store_flush(current, dst)
+        first_status = pl.reg.squeeze_store_status(written, status)
         last = pl.reg.load(src, offset={lanes}, lanes={lanes})
         second = pl.reg.squeeze_store_init(written, offset={3 * lanes})
         keep_last = pl.reg.active_mask(3, lanes={lanes})
         second = pl.reg.squeeze_store_step(second, written, last, keep_last)
-        _final = pl.reg.squeeze_store_flush(second, written)
+        final = pl.reg.squeeze_store_flush(second, written)
+        _second_status = pl.reg.squeeze_store_status(final, first_status)
 """)
     assert isinstance(function, ir.Function)
     with passes.PassContext([]):
@@ -1784,6 +1795,14 @@ def reopen_stream():
     source = generate(program)
     assert source.count("pto.init_align") == source.count("pto.vstar") == 2
     assert source.count("pto.vstur") == 2
+    parts = source.split("pto.vstar ")[1:]
+    assert len(parts) == 2
+    for tail in parts:
+        assert (
+            tail.index('pto.mem_bar "VST_VLD"')
+            < tail.index('pto.sprsts "AR"')
+            < tail.index('pto.mem_bar "VST_LD"')
+        )
     compile_review_pto(source, tmp_path)
 
 
