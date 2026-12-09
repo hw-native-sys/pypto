@@ -2931,7 +2931,15 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     const auto ptr = NewTemp(), addr = NewTemp();
     Emit(ptr + " = pto.tile_buf_addr " + ssa + " : " + GetSSATileBufType(ssa) + " -> " + ptr_type);
     Emit(addr + " = pto.castptr " + ptr + " : " + ptr_type + " -> i64");
-    require_alignment(addr, alignment);
+    // The simulator backs each L0 region with host storage. Its malloc address
+    // need not have the alignment of byte offset zero in the device region.
+    const auto offset = NewTemp();
+    Emit(R"(emitc.verbatim "#if defined(__CPU_SIM)\0A#define PYPTO_CUBE_BYTE_ADDRESS(a) )"
+         R"(pto::NPUMemoryModel::Instance().GetNPUAddr(reinterpret_cast<char *>(a))\0A#else)"
+         R"(\0A#define PYPTO_CUBE_BYTE_ADDRESS(a) (a)\0A#endif")");
+    Emit(offset + " = emitc.call_opaque \"PYPTO_CUBE_BYTE_ADDRESS\"(" + addr + ") : (i64) -> i64");
+    Emit(R"(emitc.verbatim "#undef PYPTO_CUBE_BYTE_ADDRESS")");
+    require_alignment(offset, alignment);
   };
   for (const size_t i : {lhs, rhs}) {
     const auto& arg = op->args_[i];
