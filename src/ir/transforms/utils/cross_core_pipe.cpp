@@ -424,6 +424,23 @@ CrossCorePipeMetadata CollectDominatingPipeSetupMetadata(const std::vector<StmtP
   return metadata;
 }
 
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
+  const bool vector = IsOp(initializer, "system.aiv_initialize_pipe");
+  if (!vector && !IsOp(initializer, "system.aic_initialize_pipe")) return std::nullopt;
+  const int mask = initializer->GetKwarg<int>("dir_mask", 0);
+  const int direction = vector ? core_affinity::kDirMaskC2V : core_affinity::kDirMaskV2C;
+  const int supported = core_affinity::kDirMaskC2V | core_affinity::kDirMaskV2C;
+  if ((mask & ~supported) != 0 || (mask & direction) == 0 || initializer->args_.size() != 2) {
+    return std::nullopt;
+  }
+  const int slots = initializer->GetKwarg<int>("slot_num", GetPtoasImplicitSlotNum(mask));
+  const int depth = initializer->GetKwarg<int>("local_slot_num", slots);
+  const int bytes = initializer->GetKwarg<int>("slot_size", 0);
+  const int id = initializer->GetKwarg<int>("id", 0);
+  if (id < 0 || depth <= 0 || depth > slots || bytes <= 0) return std::nullopt;
+  return ReceiveRing{AsVarLike(initializer->args_[vector ? 0 : 1]).get(), id, depth, bytes};
+}
+
 AutomaticPipeSetup BuildAutomaticPipeSetup(const std::string& func_name, const std::string& aic_name,
                                            const std::string& aiv_name, const std::vector<StmtPtr>& aic_stmts,
                                            const std::vector<StmtPtr>& aiv_stmts,
