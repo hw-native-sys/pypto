@@ -437,38 +437,10 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
 
 - MX-layout sources reject `tensor.slice`, `tensor.reshape`, `tensor.transpose`, `tensor.reinterpret_view`, ordinary `tensor.view`, `pld.tile.remote_load`, and tensor/tile `gather_row`. The subview path cannot represent a base offset. GM staging supports product-preserving FP8E8M0 shaped aliases between ND backing and `MX_A_ZZ` / `MX_B_NN`.
 - FP4 Tensor/Tile shapes, `valid_shape`, strides, and offsets count byte carriers. Torch E2M1 x2 and explicitly annotated UINT8 retain these units in JIT and compiled calls. Native tile matmul expands the contiguous axis for logical M/K/N inference, and both native paths retain packed operands.
-- `pl.quant_mx` accepts FP16/BF16/FP32 for MXFP8 and FP16/BF16 for E2M1 MXFP4.
-  `dtype=pl.FP8E5M2` uses OCP scaling on A5 for both A- and B-oriented inputs.
-  Fully valid packed scale returns from tensor `pl.quant_mx` preserve the `MX_A_ZZ` or `MX_B_NN` GM layout.
-  Whole-buffer packed scale stores are legalized to a single-row ND backing view without changing bytes.
-  Partial packed scale stores are not supported; an explicit single-row backing view can also be used for a whole scale tile.
-  FP4 results need supported Mat and Left/Right placement for tile matmul. See [FP4](../fp4.md) for alignment, memory planners, and the native FP4 geometry introduced in PTOAS #1700.
-- `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` supports FP32 source tiles with
-  padded columns. The source must have at least two valid rows and a valid column count divisible by 32.
-  The UINT8 exponent tile has valid shape `[valid_rows, valid_cols/32]` and 32-byte row alignment.
-  Both FP32 workspaces hold a compact prefix, using either a grouped descriptor with
-  full, aligned rows or a single aligned row. Omitting the flag preserves the flat exponent shape `[1, valid_rows*valid_cols/32]`.
+- `pl.quant_mx` accepts FP16/BF16/FP32 for MXFP8 and FP16/BF16 for E2M1 MXFP4. `dtype=pl.FP8E5M2` uses OCP scaling on A5 for both A- and B-oriented inputs. Fully valid packed scale returns from tensor `pl.quant_mx` preserve the `MX_A_ZZ` or `MX_B_NN` GM layout. Whole-buffer packed scale stores are legalized to a single-row ND backing view without changing bytes. Partial packed scale stores are not supported; an explicit single-row backing view can also be used for a whole scale tile. FP4 results need supported Mat and Left/Right placement for tile matmul. See [FP4](../fp4.md) for alignment, memory planners, and the native FP4 geometry introduced in PTOAS #1700.
+- `pl.tile.quant_mx_raw(..., group_axis=1, canonical_axis1=True)` supports FP32 source tiles with padded columns. The source must have at least two valid rows and a valid column count divisible by 32. The UINT8 exponent tile has valid shape `[valid_rows, valid_cols/32]` and 32-byte row alignment. Both FP32 workspaces hold a compact prefix, using either a grouped descriptor with full, aligned rows or a single aligned row. Omitting the flag preserves the flat exponent shape `[1, valid_rows*valid_cols/32]`.
 
-#### MX / Ascend950: Ascend C requirements
-
-The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html) defines the hardware contract in logical element counts, not packed FP4 carrier bytes.
-
-- Instruction M/N are valid extents; only their storage dimensions are rounded up to multiples of 16. The instruction K must be aligned to 64. For a K tail, zero-pad A and B, use the padded K as the valid K, and provide scales for all K/32 groups.
-- The instruction fields accept 0 through 4095; zero is a hardware NOP. PyPTO requires nonempty valid extents (1–4095, with K a multiple of 64). Symbolic valid extents must obey the same contract.
-- L0A/L0B data fractals are 16×32 / 32×16 for FP8, and 16×64 / 64×16 for FP4. FP32 Acc uses 16×16, and E8M0 scales use 16×2 / 2×16. FP4's stricter PyPTO staging constraints are not hardware M/N alignment requirements.
-- A/B addresses require 1024-byte alignment for FP8 or 512 for FP4; Acc requires 1024 and Bias 64. Each scale address is the paired data byte address divided by 16. L0A/L0B each have 64 KiB, their scale buffers each 4 KiB, L0C 256 KiB, and Bias 4 KiB. These storage requirements apply to allocation and placement, not shape deduction.
-
-For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
-
-Tensor lowering derives FP8 RHS storage from producer and consumer layouts. A flat FP8 Vec tile
-requires a 32-byte pitch, so casts and transposes allocate legal inputs and outputs before the MX
-bridge. Dense GM reshapes load the reshaped view directly; row-major on-chip reshapes with complete
-byte pairs repack the bytes into the new padded pitch. Identity reshapes retain the underlying
-storage. A GM handle keeps its original descriptor; vector and cube consumers of a shared value
-use separate loads or legal views, rather than inheriting one another's storage pitch. Transposition
-also swaps the valid extents, and pointwise operations harmonize their padded operands without
-widening the logical result. B and its scale share physical N, while valid N remains the original
-logical extent.
+For instruction dimensions, storage alignment and reshape validity, see [Ascend950 MX storage requirements](05-tensor-tile-ops.md#ascend950-mx-storage).
 
 #### MX / Ascend950: pto-isa constraints
 

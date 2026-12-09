@@ -451,6 +451,21 @@ buffer.adds(value_buffer, scalar_f32, result_buffer)  # -> Void
 转换、二进制往返、BufferIR 验证、显式目标身份和原生编译；这些验证不替代设备
 数值验收。
 
+## Ascend950 MX 存储要求 {#ascend950-mx-storage}
+
+依据 [asc_mmad_mx 规格](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html)，硬件维度按逻辑元素数计算，而不是 FP4 打包后的载体字节数。
+
+- 指令 M/N 使用有效维度，仅存储空间的 M/N 向上补齐至 16 的倍数。指令 K 须按 64 对齐。K 存在尾块时，A/B 补齐区域置零，以补齐后的 K 作为有效 K，scale 覆盖全部 K/32 个分组。
+- 指令字段范围为 0 至 4095，零值对应硬件空操作。PyPTO 要求非空有效区域（1–4095，K 为 64 的倍数）；符号有效维度也须满足该契约。
+- FP8 的 L0A/L0B 数据分形分别为 16×32 / 32×16，FP4 为 16×64 / 64×16；FP32 Acc 为 16×16，E8M0 scale 为 16×2 / 2×16。当前 PyPTO FP4 更严格的搬运约束并非硬件的 M/N 对齐要求。
+- FP8 A/B 地址按 1024 字节对齐，FP4 按 512 字节对齐；Acc 按 1024、Bias 按 64 字节对齐。scale 地址为对应数据字节地址除以 16。L0A/L0B 各 64 KiB、各自 scale buffer 各 4 KiB、L0C 256 KiB、Bias 4 KiB。这些是内存分配和放置要求，而非 shape 推导检查。
+
+FP8 B 侧转置搬运的粒度受 [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) 约束，比 MX 指令本身更严格。Tensor 路径保留所需的 32 列物理 padding；Tile 路径在兼容搬运布局下可使用 16 列存储。
+
+Tensor 降级依据生产者与消费者布局确定 FP8 RHS 存储。平坦 FP8 Vec tile 的物理行跨度须为 32 字节的倍数，cast 和 transpose 会在 MX 桥接前分配满足要求的输入和输出。
+连续 GM 数据的 reshape 直接加载新视图；片上 row-major 数据按完整字节对重排到补齐后的行跨度。同逻辑形状的 reshape 保留底层存储和结果的有效范围。
+GM 句柄保留原始描述符；共享值的向量和矩阵消费者各自加载或使用相应视图。Transpose 交换有效范围，逐元素操作统一输入的补齐形状。B 与 scale 共享物理 N，有效 N 保持原逻辑范围。
+
 ## 加载 MX scale 到已有 tile
 
 在 A5 上，`tile.gather_row(dst, src, dst_offset, src_offset, shapes)` 可将稠密

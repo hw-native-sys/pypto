@@ -517,6 +517,27 @@ above, not every form of that logical operator. Tests exercise public lowering,
 binary round trips, BufferIR verification, explicit destination identities, and
 native compilation; they do not substitute for numerical device acceptance.
 
+## Ascend950 MX storage requirements {#ascend950-mx-storage}
+
+The [asc_mmad_mx specification](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html) defines the hardware contract in logical element counts, not packed FP4 carrier bytes.
+
+- Instruction M/N are valid extents; only their storage dimensions are rounded up to multiples of 16. The instruction K must be aligned to 64. For a K tail, zero-pad A and B, use the padded K as the valid K, and provide scales for all K/32 groups.
+- The instruction fields accept 0 through 4095; zero is a hardware NOP. PyPTO requires nonempty valid extents (1–4095, with K a multiple of 64). Symbolic valid extents must obey the same contract.
+- L0A/L0B data fractals are 16×32 / 32×16 for FP8, and 16×64 / 64×16 for FP4. FP32 Acc uses 16×16, and E8M0 scales use 16×2 / 2×16. FP4's stricter PyPTO staging constraints are not hardware M/N alignment requirements.
+- A/B addresses require 1024-byte alignment for FP8 or 512 for FP4; Acc requires 1024 and Bias 64. Each scale address is the paired data byte address divided by 16. L0A/L0B each have 64 KiB, their scale buffers each 4 KiB, L0C 256 KiB, and Bias 4 KiB. These storage requirements apply to allocation and placement, not shape deduction.
+
+For FP8 B-side transposed staging, [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) has stricter transfer granularity than the MX instruction. The Tensor path keeps the necessary 32-column storage padding; the Tile path can use native 16-column storage with a compatible staging layout.
+
+Tensor lowering derives FP8 RHS storage from producer and consumer layouts. A flat FP8 Vec tile
+requires a 32-byte pitch, so casts and transposes allocate legal inputs and outputs before the MX
+bridge. Dense GM reshapes load the reshaped view directly; row-major on-chip reshapes with complete
+byte pairs repack the bytes into the new padded pitch. Identity reshapes retain the underlying
+storage. A GM handle keeps its original descriptor; vector and cube consumers of a shared value
+use separate loads or legal views, rather than inheriting one another's storage pitch. Transposition
+also swaps the valid extents, and pointwise operations harmonize their padded operands without
+widening the logical result. B and its scale share physical N, while valid N remains the original
+logical extent.
+
 ## Loading MX scales into an existing tile
 
 On A5, `tile.gather_row(dst, src, dst_offset, src_offset, shapes)` loads a
