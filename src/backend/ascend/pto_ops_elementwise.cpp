@@ -412,7 +412,7 @@ static TileOperand MxGemvBias(const ExprPtr& arg, TileOperand& result_operand, c
     const auto ok = codegen.NewTemp();
     codegen.Emit(ok + " = arith.cmpi sle, " + dynamic_valid->second + ", " +
                  codegen.GetOrEmitConstant(columns, DataType::INDEX) + " : index");
-    codegen.Emit("pto.assert " + ok + " {message = \"MX GEMV Bias window must cover active N\"} : i1");
+    codegen.EmitCubeGuard(ok, "MX GEMV Bias window must cover active N");
   }
   if (columns != *result_n) {
     result_operand =

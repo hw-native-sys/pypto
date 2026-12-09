@@ -8481,7 +8481,10 @@ class TestA5GemvCodegen:
         # the argument remains the earlier alias.
         assert re.search(rf"arith.cmpi eq, .*%c{active_k}_index", mlir)
         if find_ptoas_binary() is not None:
-            assert "TMATMUL(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert "TMATMUL(" in cpp
+            assert "__builtin_trap();" in cpp and "trap();" in cpp.split("#else", 1)[1]
+            assert "DEBUG_CHECK(" not in cpp
 
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_fp8_gemv_is_rejected_on_a2a3(self, form):

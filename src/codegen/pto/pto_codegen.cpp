@@ -2860,12 +2860,25 @@ bool PTOCodegen::IsLocallyBoundTileName(const std::string& ssa_name) const {
          fs_.locally_bound_subview_names.count(root) > 0;
 }
 
+void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& reason) {
+  // PTOAS lowers pto.assert to PTO-ISA DEBUG_CHECK, which depends on a
+  // device printf implementation. The CPU simulator and device compiler
+  // provide different trap intrinsics and both must enforce this guard.
+  EmitStructural("scf.if " + predicate + " {");
+  EmitStructural("} else {");
+  IncreaseIndent();
+  Emit("emitc.verbatim \"// " + reason +
+       "\\0A#if defined(__CPU_SIM)\\0A__builtin_trap();\\0A#else\\0Atrap();\\0A#endif\"");
+  DecreaseIndent();
+  EmitStructural("}");
+}
+
 void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, bool mx) {
   auto require_alignment = [&](const std::string& addr, int64_t alignment) {
     const auto rem = NewTemp(), ok = NewTemp();
     Emit(rem + " = arith.remui " + addr + ", " + GetOrEmitConstant(alignment, DataType::INT64) + " : i64");
     Emit(ok + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INT64) + " : i64");
-    Emit("pto.assert " + ok + " {message = \"unaligned Cube operand address\"} : i1");
+    EmitCubeGuard(ok, "unaligned Cube operand address");
   };
   auto check_address = [&](const ir::TypePtr& type, const std::string& ssa, int64_t alignment) {
     const auto tile = As<ir::TileType>(type);
@@ -2981,7 +2994,7 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     Emit(hi + " = arith.cmpi sle, " + dim + ", " + GetOrEmitConstant(int64_t{4095}, DataType::INDEX) +
          " : index");
     Emit(ok + " = arith.andi " + lo + ", " + hi + " : i1");
-    Emit("pto.assert " + ok + " {message = \"MAD valid extent outside [1,4095]\"} : i1");
+    EmitCubeGuard(ok, "MAD valid extent outside [1,4095]");
     return {std::nullopt, dim};
   };
   extent(lhs, 0);
@@ -3002,13 +3015,13 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
           width ? GetOrEmitConstant(*width, DataType::INDEX) : live_dimension(bias_index, 1);
       const auto ok = NewTemp();
       Emit(ok + " = arith.cmpi sge, " + bias_width + ", " + as_index(n) + " : index");
-      Emit("pto.assert " + ok + " {message = \"bias row must cover MAD valid N\"} : i1");
+      EmitCubeGuard(ok, "bias row must cover MAD valid N");
     }
   }
   if (!a.value || !b.value) {
     auto equal = NewTemp();
     Emit(equal + " = arith.cmpi eq, " + as_index(a) + ", " + as_index(b) + " : index");
-    Emit("pto.assert " + equal + " {message = \"MAD operands require matching valid K\"} : i1");
+    EmitCubeGuard(equal, "MAD operands require matching valid K");
   } else {
     CHECK_SPAN(*a.value == *b.value, op->span_) << op->op_->name_ << " requires matching valid K";
   }
@@ -3018,7 +3031,7 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
          GetOrEmitConstant(int64_t{64}, DataType::INDEX) + " : index");
     Emit(aligned + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
          " : index");
-    Emit("pto.assert " + aligned + " {message = \"MAD_MX valid K must be divisible by 64\"} : i1");
+    EmitCubeGuard(aligned, "MAD_MX valid K must be divisible by 64");
   }
 }
 
