@@ -103,8 +103,8 @@ def _register_contracts() -> None:
     _register_mx()
 
     _register("pl.quant", "tensor.quant", "tile.quant", requires="ir.row_quant")
-    for name in ("ld_dev", "st_dev"):
-        _register(f"pl.scalar.{name}", f"scalar.{name}", gated=True)
+    _register("pl.scalar.ld_dev", "scalar.ld_dev", gated=True)
+    _register("pl.scalar.st_dev", "scalar.st_dev", gated=True)
     _register("pl.load", "tile.load", params=cache)
     _register("pl.store", "tile.store", params=cache)
     _register("pl.set_cache_policy", params=cache)
