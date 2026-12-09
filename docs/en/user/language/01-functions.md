@@ -192,9 +192,13 @@ import pypto.language.distributed as pld
 def reduce_step(local, peer, out): ...
 
 @pl.jit
-def chip_orch(inp: pl.Tensor, out: pl.Out[pl.Tensor],
-              data: pl.InOut[pld.DistributedTensor], peer: pl.Scalar[pl.INT32]):
-    return reduce_step(inp, peer, out)      # auto-discovered sub-function
+def chip_orch(
+    inp: pl.Tensor,
+    data: pl.InOut[pld.DistributedTensor],
+    out: pl.Out[pl.Tensor],
+    peer: pl.Scalar[pl.INT32],
+):
+    reduce_step(inp, peer, out)      # auto-discovered sub-function
 
 @pl.jit.host
 def host_orch(
@@ -204,7 +208,7 @@ def host_orch(
     data_buf = pld.alloc_window_buffer(256 * pl.FP32.get_byte())
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, 256], dtype=pl.FP32)
-        chip_orch(inputs[r], outputs[r], data, (r + 1) % pld.world_size(), device=r)
+        chip_orch(inputs[r], data, outputs[r], (r + 1) % pld.world_size(), device=r)
     return outputs
 ```
 
@@ -261,9 +265,11 @@ A device kernel (`@pl.jit.incore`) cannot allocate, so it always takes the secon
 the caller, so either form is available to it.
 
 A CHIP entry (`@pl.jit`) with an omitted return annotation and no `return`
-statement implicitly returns its first `pl.Out` parameter, if present. Write
-`-> None`, a bare `return`, or `return None` for a void entry. Host, in-core,
-graph, opaque, and inline functions return zero values when they fall through.
+statement implicitly returns its `pl.Out` parameter when it has exactly one `pl.Out`
+and no `pl.InOut` parameters. CHIP entries with multiple writable parameters return
+zero values when they fall through, as do host, in-core, graph, opaque, and inline
+functions. To make a single-`Out` CHIP entry void, write `-> None`, a bare
+`return`, or `return None`.
 
 A complete one-dimensional view of an NZ tensor also keeps inferable metadata. For
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`, `w_flat = pl.reshape(w, [131072])`

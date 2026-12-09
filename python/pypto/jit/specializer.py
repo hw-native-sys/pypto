@@ -1937,12 +1937,19 @@ def _infer_return_type(  # noqa: PLR0913
 
 
 def _implicit_entry_output_name(
-    func_def: ast.FunctionDef, func_type: str | None, out_params: list[str]
+    func_def: ast.FunctionDef,
+    func_type: str | None,
+    out_params: list[str],
+    inout_params: Sequence[str] = (),
 ) -> str | None:
-    """Name the legacy first-Out result only for a no-return CHIP entry."""
+    """Apply the legacy fallback to a no-return CHIP entry with one Out and zero InOut tensors.
+
+    Entries with multiple writable tensors stay void and satisfy ReturnWritableContract.
+    """
     if (
         func_type not in (None, "orchestration")
-        or not out_params
+        or len(out_params) != 1
+        or inout_params
         or _is_none_return_annotation(func_def.returns)
     ):
         return None
@@ -1957,12 +1964,13 @@ def _materialize_implicit_entry_output(
     ctx: SpecializeContext,
     func_def: ast.FunctionDef,
     out_params: list[str],
+    inout_params: Sequence[str],
     ret_type: str | None,
     distributed_params: set[str],
     body: list[ast.stmt],
 ) -> None:
-    """Make the legacy first-Out entry result explicit without rebinding it."""
-    implicit_out = _implicit_entry_output_name(func_def, ctx.func_type, out_params)
+    """Make the legacy single-Out entry result explicit without rebinding it."""
+    implicit_out = _implicit_entry_output_name(func_def, ctx.func_type, out_params, inout_params)
     if implicit_out is None or implicit_out not in ctx.tensor_meta:
         return
     expected = _build_tensor_annotation(
@@ -2646,11 +2654,13 @@ class Specializer:
             out_params,
             return_distributed,
             return_meta,
-            _implicit_entry_output_name(func_def, ctx.func_type, out_params),
+            _implicit_entry_output_name(func_def, ctx.func_type, out_params, inout_params),
         )
         ret_ann = f" -> {ret_type}" if ret_type else ""
 
-        _materialize_implicit_entry_output(ctx, func_def, out_params, ret_type, distributed_params, flat_body)
+        _materialize_implicit_entry_output(
+            ctx, func_def, out_params, inout_params, ret_type, distributed_params, flat_body
+        )
         flat_body = normalize_calls(flat_body, self._external_calls, all_param_names)
         remap_peer_references(
             flat_body, ctx.peer_func_names, ctx.py_globals, ambiguous_scope=ctx.peer_func_scope_ambiguous

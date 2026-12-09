@@ -146,9 +146,13 @@ import pypto.language.distributed as pld
 def reduce_step(local, peer, out): ...
 
 @pl.jit
-def chip_orch(inp: pl.Tensor, out: pl.Out[pl.Tensor],
-              data: pl.InOut[pld.DistributedTensor], peer: pl.Scalar[pl.INT32]):
-    return reduce_step(inp, peer, out)      # auto-discovered sub-function
+def chip_orch(
+    inp: pl.Tensor,
+    data: pl.InOut[pld.DistributedTensor],
+    out: pl.Out[pl.Tensor],
+    peer: pl.Scalar[pl.INT32],
+):
+    reduce_step(inp, peer, out)      # auto-discovered sub-function
 
 @pl.jit.host
 def host_orch(
@@ -158,7 +162,7 @@ def host_orch(
     data_buf = pld.alloc_window_buffer(256 * pl.FP32.get_byte())
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, 256], dtype=pl.FP32)
-        chip_orch(inputs[r], outputs[r], data, (r + 1) % pld.world_size(), device=r)
+        chip_orch(inputs[r], data, outputs[r], (r + 1) % pld.world_size(), device=r)
     return outputs
 ```
 
@@ -208,9 +212,11 @@ def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
 设备 kernel（`@pl.jit.incore`）不能分配内存，所以它只能用第二种写法 —— `pl.create_tensor`
 属于控制平面。`@pl.jit.inline` helper 会被拼接进调用方，两种写法都可以用。
 
-CHIP 入口（`@pl.jit`）省略返回类型注解且没有 `return` 语句时，会隐式返回第一个
-`pl.Out` 参数（如有）。要让入口不返回值，可以写 `-> None`、单独的 `return`
-或 `return None`。Host、in-core、graph、opaque 和 inline 函数执行到末尾时不返回值。
+CHIP 入口（`@pl.jit`）省略返回类型注解且没有 `return` 语句时，只有恰好一个
+`pl.Out` 参数且没有 `pl.InOut` 参数才会隐式返回该 `pl.Out` 参数。具有多个可写参数的
+CHIP 入口与 Host、in-core、graph、opaque 和 inline 函数一样，执行到末尾时不返回值。
+要让只有一个 `Out` 参数的 CHIP 入口不返回值，可以写 `-> None`、单独的 `return`
+或 `return None`。
 
 NZ 张量的完整一维视图也能保留可推断的元数据。例如，对于
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`，`w_flat = pl.reshape(w, [131072])`

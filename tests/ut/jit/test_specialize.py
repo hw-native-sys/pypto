@@ -515,32 +515,36 @@ class TestParamAccessors:
         assert _abs_kernel.output_param_names == ("out",)
 
 
-def test_implicit_first_out_is_saved_before_rebinding_and_ignores_inout():
+def test_implicit_single_out_is_saved_before_rebinding():
     from pypto.debug import torch_codegen  # noqa: PLC0415
 
     @jit
     def entry(
-        state: pl.InOut[pl.Tensor[[M, N], pl.FP32]],
+        inp: pl.Tensor[[M, N], pl.FP32],
+        other: pl.Tensor[[M, N], pl.FP32],
         out: pl.Out[pl.Tensor[[M, N], pl.FP32]],
-        other: pl.Out[pl.Tensor[[M, N], pl.FP32]],
     ):
-        pypto_implicit_out = state  # noqa: F841
+        pypto_implicit_out = inp  # noqa: F841
         pypto_implicit_out1 = other  # noqa: F841
         out = other  # noqa: F841
 
     values = [torch.full((M, N), value) for value in (1.0, 2.0, 3.0)]
     before = entry.specialize(*values)
+    specialized = before.get_function("entry")
+    assert specialized is not None
+    assert "pypto_implicit_out2 = out" in specialized.as_python(concise=True)
     after = passes.normalize_return_order()(passes.convert_to_ssa()(before))
     function = after.get_function("entry")
     assert function is not None
-    assert ir.returned_param_indices(function, after) == [1]
+    assert ir.returned_param_indices(function, after) == [2]
     namespace = {}
     exec(torch_codegen(after), namespace)  # noqa: S102
-    torch.testing.assert_close(namespace["entry"](*values), values[1])
+    torch.testing.assert_close(namespace["entry"](*values), values[2])
+    assert entry.lower(*values).get_function("entry") is not None
 
 
 @pytest.mark.parametrize("with_docstring", [False, True])
-def test_implicit_first_out_preserves_func_attr_prologue(with_docstring):
+def test_implicit_single_out_preserves_func_attr_prologue(with_docstring):
     @jit
     def entry(out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
         """The implicit result capture must follow the complete attribute prologue."""
@@ -574,6 +578,43 @@ def test_no_return_entry_without_out_does_not_invent_an_inout_result():
     assert function is not None
     assert not function.return_types
     assert ir.returned_param_indices(function, program) == []
+
+
+def test_no_return_entry_with_inout_and_out_is_void():
+    @jit
+    def entry(state: pl.InOut[pl.Tensor[[M, N], pl.FP32]], out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+        _shaped_kernel(state, out)
+
+    @jit.host
+    def host(state: pl.InOut[pl.Tensor[[M, N], pl.FP32]], out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+        entry(state, out, device=0)
+
+    function = entry.specialize().get_function("entry")
+    assert function is not None and function.return_types == []
+    assert "pypto_implicit_out" not in function.as_python()
+    assert entry.lower().get_function("entry") is not None
+
+    meta = _tensor_meta.TensorMeta((M, N), pl.FP32)
+    seed_meta = {"state": meta, "out": meta}
+    assert _tensor_meta.specialized_return_metas(entry, seed_meta, {}, _discover_dep_bindings) == ()
+    dep_io = _tensor_meta.scan_dep_io(host._func, "host", discover_deps=_discover_dep_bindings)
+    assert dep_io["entry"] == (["state", "out"], [])
+
+
+def test_no_return_entry_with_two_outs_is_void():
+    @jit
+    def entry(
+        inp: pl.Tensor[[M, N], pl.FP32],
+        out1: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+        out2: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+    ):
+        _shaped_kernel(inp, out1)
+        _shaped_kernel(inp, out2)
+
+    function = entry.specialize().get_function("entry")
+    assert function is not None and function.return_types == []
+    assert "pypto_implicit_out" not in function.as_python()
+    assert entry.lower().get_function("entry") is not None
 
 
 @pytest.mark.parametrize(

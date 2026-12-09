@@ -153,9 +153,8 @@ def scan_dep_io(
         param_names = dep._param_names()
         output_set = set(out_params) | set(inout_params)
         output_params = [p for p in param_names if p in output_set]
-        # Match the generated no-return entry ABI, rather than treating an
-        # earlier unreturned InOut state as an additional result position.
-        implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params)
+        # Match the generated result for a single-Out CHIP entry that falls through.
+        implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params, inout_params)
         if implicit_out is not None:
             output_params = [implicit_out]
         elif output_params:
@@ -546,10 +545,10 @@ def _summarize_dep_results(
         )
     else:
         site = _return_site(func_def)
-    out_params, _, tensors, _, distributed = _classify_params(func_def)
+    out_params, inout_params, tensors, _, distributed = _classify_params(func_def)
     value = return_value(site)
     if value is None:
-        implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params)
+        implicit_out = _implicit_entry_output_name(func_def, dep._func_type, out_params, inout_params)
         if implicit_out is not None and (meta := seed_meta.get(implicit_out)) is not None:
             return _DepResults((replace(meta, is_distributed=implicit_out in distributed),), frozenset())
         return None if _uses_extern_signature(dep, func_def, site) else _DepResults((), frozenset())
