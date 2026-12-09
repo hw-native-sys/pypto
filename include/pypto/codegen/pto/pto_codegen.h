@@ -1229,6 +1229,8 @@ class PTOCodegen : public CodegenBase {
   /// Per-function mutable state that is reset at the start of each GenerateFunction call.
   struct FunctionState {
     bool buffer_ir = false;
+    bool inside_repeating_shape_loop = false;
+    bool has_unbound_validity_update = false;
     std::shared_ptr<const TileStoragePlan> tile_storage_plan;  ///< Prepared only for Tile IR.
     std::ostringstream constants_section;
     std::ostringstream body_section;
@@ -1283,7 +1285,6 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Seen mutations use emitted descriptor identity, including through aliases.
     std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
-    bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
     struct NZInsertAlignment {
@@ -1312,7 +1313,6 @@ class PTOCodegen : public CodegenBase {
     std::vector<ShapeNode> shape_nodes{ShapeNode{}};
     size_t shape_position = 0;
     std::set<const ir::Var*> cube_validity_mutated_bases;
-    bool has_unbound_validity_update = false;
     std::set<size_t> cube_shape_open_loop_headers;
     std::vector<WritebackShape> writeback_shapes;
     std::vector<ScaledInsertShape> scaled_insert_shapes;

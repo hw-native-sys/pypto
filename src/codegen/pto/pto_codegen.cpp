@@ -2868,7 +2868,7 @@ void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& 
   EmitStructural("} else {");
   IncreaseIndent();
   Emit("emitc.verbatim \"// " + reason +
-       "\\0A#if defined(__CPU_SIM)\\0A__builtin_trap();\\0A#else\\0Atrap();\\0A#endif\"");
+       R"(\0A#if defined(__CPU_SIM)\0A__builtin_trap();\0A#else\0Atrap();\0A#endif")");
   DecreaseIndent();
   EmitStructural("}");
 }
