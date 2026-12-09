@@ -20,3 +20,23 @@ The Python DSL as the compiler sees it.
   region ownership and Builder construction (VF backend emission requires PR3).
 
 - [Internal external-kernel contract](07-external-kernel-contract.md): v1 interfaces and IR semantic prototypes.
+
+## Staged-value contract
+
+`language.facade` defines the closed vocabulary of existing DSL wrappers.
+`language.protocol` defines structural trace hooks and an explicit `TraceContext`
+that delegates emission to the existing IR builder and frame-owned binding state.
+These are internal dependency contracts for the tracing frontend; importing them
+does not enable a tracing entry point or change AST parsing.
+
+Value recognition accepts facade instances and objects with `__trace_iter__` or
+`__trace_enter__` hooks. Annotation recognition accepts facade instances, the
+`ir.RegType` produced by `pl.Reg[...]`, and bare classes for parameterless facade
+kinds; objects recognized only through trace hooks are not annotations.
+This classification does not infer or convert IR types, and recognizing an
+annotation does not make it a runtime operand. The
+current `Tuple` facade remains annotation-only until runtime tuple support lands.
+
+The concrete tracing frame and consumers arrive separately. Its static frame type
+is temporarily opaque (`Any`); the protocol's runtime delegation contract is
+explicit, while conformance checking against a concrete frame remains deferred.

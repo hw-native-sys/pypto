@@ -20,3 +20,19 @@
   VF 后端发射需要 PR3。
 
 - [内部外部 kernel 契约](07-external-kernel-contract.md)：v1 接口与 IR 语义原型。
+
+## 暂存值契约
+
+`language.facade` 定义现有 DSL 包装器的封闭集合。`language.protocol` 定义结构化
+追踪钩子和显式 `TraceContext`，将 IR 发射委托给现有 IR builder，将绑定状态交给
+frame 管理。这些是 tracing 前端的内部依赖契约；导入模块不会启用 tracing 入口，
+也不会改变 AST 解析。
+
+值识别接受 facade 实例以及具有 `__trace_iter__` 或 `__trace_enter__` 钩子的对象。
+注解识别接受 facade 实例、`pl.Reg[...]` 生成的 `ir.RegType` 以及无参数 facade 类型的裸类；
+仅通过追踪钩子识别的对象不是注解。这种分类不会推断或转换 IR 类型，
+识别为注解不代表可以用作运行时操作数。当前 `Tuple` facade 在运行时 tuple 支持
+落地前仍然只用于注解。
+
+具体 tracing frame 及其使用方将分别引入。frame 的静态类型暂时保持不透明
+（`Any`）；协议明确运行时委托契约，对具体 frame 的静态符合性检查留待后续实现。
