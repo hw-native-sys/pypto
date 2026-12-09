@@ -34,6 +34,13 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 | [PTOAS 算子状态矩阵](ptoas-op-status.md) | 编译器当前会发射哪些 PTOAS 公开与兼容算子 |
 | [FP4](fp4.md) | 打包 E2M1x2/E1M2x2 类型、字节载体 ABI 与现有 E2M1 算子支持 |
 
+## A5 真机 CI
+
+`onboard-tests-a5` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
+并行准备能由测试框架发现的 mixed-kernel、GEMV 和 MX 用例，将编译产物、输入和 golden 输出写入
+当前工作树的新目录。执行阶段沿用同一份用例清单和 `--prepared-cases=DIR`，一次申请四张 A5 卡，
+用 `-n 4 --device="$TASK_DEVICE" --device-group-size=1` 给每个 pytest worker 分配一张卡。HF32 用例需要在测试体内修改编译器行为，仍在该处编译。
+
 ## 按需运行 A5 分布式 CI
 
 在以 `main` 为目标的开放 PR 中，等当前提交的自动 lint 通过后，在对话区新发一条 `/ci a5-distributed` 评论，

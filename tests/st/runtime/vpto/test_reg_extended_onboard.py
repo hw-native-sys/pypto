@@ -854,7 +854,10 @@ def test_reg_extended_onboard(vpto_onboard_session: Path | None):
     # The autouse fixture redirects the per-test output environment. This
     # precompiled acceptance consumes the original session artifact directory.
     assert vpto_onboard_session is not None
-    _run(vpto_onboard_session, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
+    # Four-card CI assigns the test after preparation. Its shared manifest is
+    # independent of the xdist worker's private VF output directory.
+    artifacts = Path(os.environ.get("PYPTO_REG_EXTENDED_ARTIFACTS", vpto_onboard_session))
+    _run(artifacts, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
 
 
 def _block_stride_program(lanes):

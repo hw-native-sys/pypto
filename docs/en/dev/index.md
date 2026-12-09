@@ -36,6 +36,16 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [PTOAS Op Status Matrix](ptoas-op-status.md) | Which public and compatibility PTOAS ops the compiler currently emits |
 | [FP4](fp4.md) | Packed E2M1x2/E1M2x2 types, byte-carrier ABI, and existing E2M1 operator support |
 
+## A5 onboard CI
+
+`onboard-tests-a5` prepares the discovered mixed-kernel, GEMV and MX cases using
+`--collect-only --precompile-workers=16 --prepared-cases=DIR` before requesting cards.
+This writes the compiled programs, inputs and golden outputs to a fresh directory in the checkout.
+The device phase uses the same test selection and `--prepared-cases=DIR`. It requests four A5
+cards together and runs pytest with `-n 4 --device="$TASK_DEVICE" --device-group-size=1`,
+which assigns each worker one allocated card.
+The HF32 test patches the compiler inside its test body and compiles there.
+
 ## Run A5 distributed CI on demand
 
 On an open PR targeting `main`, post `/ci a5-distributed` as a new conversation

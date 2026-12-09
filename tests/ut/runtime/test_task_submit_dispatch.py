@@ -427,6 +427,70 @@ def test_fused_compile_records_sdma_capability(tmp_path, stub_device_runner):
     assert artifact.enable_sdma is True
 
 
+@pytest.mark.parametrize("compile_error", [None, "bad kernel"])
+def test_prepare_only_publishes_complete_cases_without_device(tmp_path, monkeypatch, compile_error):
+    case = _planner_case()
+    case.get_platform = lambda: "a5"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a5")
+    artifact = test_runner.CompileArtifact(tmp_path / key, "a5", error=compile_error)
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(test_runner, "_fused_compile_task", return_value=artifact),
+        patch.object(test_runner, "_pool_submitter") as execute,
+    ):
+        try:
+            kwargs = dict(
+                test_cases=[case],
+                cache_dir=tmp_path,
+                session_platform="a5",
+                dump_passes=False,
+                codegen_only=False,
+                pypto_log_level=test_runner.LogLevel.ERROR,
+                compile_workers=1,
+                device_pool=queue.Queue(),
+                execute_mode="prepare-only",
+            )
+            manifest = tmp_path / "prepared.json"
+            if compile_error:
+                with pytest.raises(pytest.UsageError, match=compile_error):
+                    test_runner.start_pipeline(**kwargs)
+                assert not manifest.exists()
+            else:
+                test_runner.start_pipeline(**kwargs)
+                assert json.loads(manifest.read_text()) == [key]
+            execute.assert_not_called()
+        finally:
+            test_runner.shutdown_pipeline()
+
+
+def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
+    case = _planner_case()
+    case.get_platform = lambda: "a5"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a5")
+    work_dir = tmp_path / key
+    work_dir.mkdir()
+    (tmp_path / "prepared.json").write_text(json.dumps([key]))
+    test_runner.configure_prepared_cases(tmp_path, None)
+    runner = test_runner.TestRunner(RunConfig(platform="a5", device_id=7))
+    with (
+        patch.object(execute_artifact, "execute_artifact_dir") as execute,
+        patch.object(test_runner, "validate_persisted_outputs") as validate,
+    ):
+        assert runner.run(case).passed
+        assert execute.call_args.args == (work_dir, "a5", 7)
+        assert execute.call_args.kwargs["validate"] is False
+        validate.assert_called_once_with(work_dir, case.config.rtol, case.config.atol)
+        assert test_runner.artifact_work_dir(case) == work_dir
+        case.get_name = lambda: "missing"
+        missing = runner.run(case)
+        assert not missing.passed and "No prepared artifact" in missing.error
+        assert execute.call_count == 1
+
+
 # ---------------------------------------------------------------------------
 # _run_batch_via_task_submit — one task-submit task per batch, marker parsing
 # ---------------------------------------------------------------------------

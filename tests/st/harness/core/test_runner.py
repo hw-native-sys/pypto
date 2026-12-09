@@ -1369,6 +1369,18 @@ def start_pipeline(  # noqa: PLR0913
         _compile_pools.remove(compile_pool)
         reset_for_testing()
 
+    if execute_mode == "prepare-only":
+        # Collection ends immediately in this mode. Drain every compiler before
+        # pytest_sessionfinish cancels outstanding work. Publish only a complete run.
+        for key in pool_cases:
+            artifact = _compile_futures[key].result()
+            if artifact.error is not None:
+                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
+        manifest = cache_dir / "prepared.json.tmp"
+        manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
+        manifest.replace(cache_dir / "prepared.json")
+        return
+
     # task-submit mode: a background thread waits for all compiles, groups the
     # artifacts into batches and submits one task-submit task per batch.  Runs in
     # the background so pytest's per-item loop starts immediately; TestRunner.run
@@ -1447,6 +1459,8 @@ def artifact_work_dir(test_case: Any) -> "Path | None":
         cache_k = _cache_key(test_case, None, _pipeline_ctx.get("memory_planner"))
     except ValueError:
         return None  # no platform bound yet — nothing was compiled for it
+    if "prepared_cases" in _pipeline_ctx:
+        return _pipeline_ctx["prepared_cases"].get(cache_k)
     fut = _compile_futures.get(cache_k)
     if fut is None or not fut.done():
         return None
@@ -1455,6 +1469,17 @@ def artifact_work_dir(test_case: Any) -> "Path | None":
     except Exception:  # noqa: BLE001 — a crashed compile has no artifact to point at
         return None
     return artifact.work_dir if artifact.error is None else None
+
+
+def configure_prepared_cases(directory: Path, memory_planner: MemoryPlanner | None) -> None:
+    """Load the manifest published by a completed, card-free preparation."""
+    directory = directory.resolve()
+    manifest = directory / "prepared.json"
+    if not manifest.is_file():
+        raise pytest.UsageError(f"Missing {manifest}. Prepare the cases successfully before running them")
+    keys = json.loads(manifest.read_text(encoding="utf-8"))
+    _pipeline_ctx["prepared_cases"] = {key: directory / key for key in keys}
+    _pipeline_ctx["memory_planner"] = memory_planner
 
 
 def configure_inline_task_submit(
@@ -1498,6 +1523,9 @@ def shutdown_pipeline() -> None:
         _execute_pool.shutdown(wait=False, cancel_futures=True)
     _execute_pool = None
     _case_to_batch.clear()
+    _pipeline_ctx.pop("prepared_cases", None)
+    if _pipeline_ctx.get("execute_mode") == "prepare-only":
+        _compile_futures.clear()
     # The memoised futures belong to the pool just shut down; a later session in
     # this process must schedule its own runs rather than await dead ones.
     with _execute_futures_lock:
@@ -1573,6 +1601,8 @@ class TestRunner:
         resolved_platform = _resolve_platform(self.config.platform, test_case)
         _bind_item_platform(test_case, resolved_platform)
         cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner)
+        if "prepared_cases" in _pipeline_ctx:
+            return self._run_prepared(test_case, cache_k, resolved_platform)
         cfut = _compile_futures.get(cache_k)
         if cfut is not None:
             try:
@@ -1665,6 +1695,33 @@ class TestRunner:
             return result
         _last_device["value"] = self.config.device_id
         return self._run_inline(test_case, resolved_platform)
+
+    def _run_prepared(self, case: PTOTestCase, key: str, platform: str) -> RunResult:
+        import fcntl  # noqa: PLC0415
+
+        from pypto.runtime.execute_artifact import execute_artifact_dir  # noqa: PLC0415
+
+        start = time.monotonic()
+        _last_device["value"] = self.config.device_id
+        try:
+            work_dir = _pipeline_ctx["prepared_cases"].get(key)
+            if work_dir is None:
+                raise ValueError(f"No prepared artifact for {key}")
+            # Distinct pytest items can share a case. Its data/actual belongs to
+            # one execution through validation, even across forked xdist workers.
+            with (work_dir / ".execute.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                execute_artifact_dir(
+                    work_dir, platform, self.config.device_id, dfx=self.config.dfx_options(), validate=False
+                )
+                return _validate_after_device_run(case, work_dir, time.monotonic() - start)
+        except Exception as exc:
+            return RunResult(
+                passed=False,
+                test_name=case.get_name(),
+                error=f"Prepared execution of {key} failed: {exc}\n{traceback.format_exc()}",
+                execution_time=time.monotonic() - start,
+            )
 
     def _run_inline(self, test_case: PTOTestCase, resolved_platform: str) -> RunResult:
         """Compile + execute on the calling thread.
