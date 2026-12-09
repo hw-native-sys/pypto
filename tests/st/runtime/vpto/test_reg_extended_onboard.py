@@ -42,6 +42,7 @@ CASES = (
     "float32",
     "integer_u32",
     "integer_i32",
+    "mask_prefix_sum",
     "indexed_f32",
     "indexed_u32",
     "indexed_f16",
@@ -67,7 +68,29 @@ MNEMONICS = {
     "reduce_sum": "vcadd",
     "create_group_mask": "create_group_mask",
     "group_broadcast": "group_broadcast",
+    "mask_prefix_sum": "active_prefix_index",
 }
+
+
+def _mask_prefix_sum_body():
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, 256], pl.INT32],
+        out: pl.InOut[pl.Tensor[[1, 1024], pl.INT32]],
+        n: pl.Scalar[pl.INT32],
+    ) -> pl.Tensor[[1, 1024], pl.INT32]:
+        a = pl.reshape(pl.load(src, [0, 0], [1, 256], target_memory=pl.MemorySpace.Vec), [256])
+        c = pl.reshape(pl.load(out, [0, 0], [1, 1024], target_memory=pl.MemorySpace.Vec), [1024])
+        with pl.reg_scope():
+            x = pl.reg.load(a, lanes=64)
+            seed = pl.reg.full_mask(lanes=64)
+            mask = pl.reg.compares(x, n, seed, predicate="lt")
+            counts = pl.reg.mask_prefix_sum(mask)
+            c = pl.reg.store(c, value=counts)
+        pl.store(pl.reshape(c, [1, 1024]), [0, 0], out)
+        return out
+
+    return body
 
 
 def _histogram_body(bins):
@@ -343,6 +366,7 @@ def _program(case):
     dtype = {
         "integer_u32": pl.UINT32,
         "integer_i32": pl.INT32,
+        "mask_prefix_sum": pl.INT32,
         "indexed_u32": pl.UINT32,
         "indexed_f16": pl.FP16,
         "indexed_base_f32": pl.FP32,
@@ -354,7 +378,9 @@ def _program(case):
     }.get(case, pl.FP32)
     output_dtype = pl.UINT16 if case.startswith("histogram") else dtype
     bins = 128 if case == "histogram128" else 256
-    if case == "float32":
+    if case == "mask_prefix_sum":
+        body = _mask_prefix_sum_body()
+    elif case == "float32":
 
         @pl.jit.incore
         def body(
@@ -502,6 +528,8 @@ def _build(output):
             if case.startswith("block_stride")
             else ("intlv", "dintlv")
             if case.startswith("unmasked_")
+            else ("mask_prefix_sum",)
+            if case == "mask_prefix_sum"
             else ("gather", "scatter")
         )
         for op in ops:
@@ -530,6 +558,10 @@ def _build(output):
 
 
 def _inputs(case, repeat):
+    if case == "mask_prefix_sum":
+        # n=0 and n=64 exercise the empty and full masks. For repeat 0,
+        # n=1 sets only the last bit. Other lengths produce sparse masks.
+        return np.resize(np.roll((np.arange(64, dtype=np.int32) * 17 + 17) % 64, repeat), 256)
     if case == "unmasked_bf16" or case.startswith("block_stride"):
         # Distinct finite BF16 bit patterns test lane ordering without rounding
         # or NaN equality obscuring a misplaced payload. UINT16 transports the
@@ -598,6 +630,10 @@ def _initial(case, data):
 
 def _golden(case, data, n):
     expected = _initial(case, data)
+    if case == "mask_prefix_sum":
+        expected[0] = 0
+        expected[1:64] = np.cumsum(data[:63] < n)
+        return expected
     if case.startswith("block_stride"):
         # Independent ND -> NZ reference: [row, panel, column] is transposed
         # to [panel, row, column]. Row 1 matches the C++ producer's row*16

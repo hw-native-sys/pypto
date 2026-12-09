@@ -322,8 +322,8 @@ Squeeze-store uses physical micro instructions for its alignment state. A
 register scope containing a stream uses physical register codegen throughout.
 It currently supports contiguous full 256-byte loads/stores,
 scalar broadcast, index generation, reinterpretation, comparisons, selection,
-mask generation/logic, and squeeze. Other operations or partial register shapes
-are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
+squeeze, and mask generation, logic and prefix counts. Other operations or
+partial register shapes are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
 stream. Scopes without streams retain ordinary VMI lowering, including
 pure `squeeze`. Future PTOAS stream-aware VMI can preserve this public API.
 
@@ -415,6 +415,12 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
+| `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
+
+`mask_prefix_sum` computes a count for every lane, including false lanes. For a
+mask starting with `[true, false, true, true]`, the result starts with
+`[0, 1, 1, 2]`. The last mask bit does not contribute to any output lane.
+The operation also supports RegScopes that contain a squeeze-store stream.
 
 `predicate` is required. Integer and floating-point inputs accept `"eq"`, `"ne"`,
 `"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype

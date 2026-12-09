@@ -335,6 +335,11 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 | `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
 | `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
+| `mask_prefix_sum(mask)` | 对 64-lane 谓词，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
+
+`mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位
+为 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
+该操作也支持含 squeeze-store 流的 RegScope。
 
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
