@@ -864,12 +864,17 @@ def test_workflow_wiring_covers_every_full_job(control):
     jobs = workflow["jobs"]
     assert set(jobs["full-result"]["needs"]) == set(jobs) - {"full-result"}
     assert set(jobs["full-result"]["needs"]) == control.REQUIRED | control.OPTIONAL | set(control.CONDITIONAL)
+    dependency_checkouts = []
     for name, job in jobs.items():
         if name not in {"changes", "toolchain", "pre-commit", "clang-tidy", "lint-gate", "full-result"}:
             assert "needs.changes.outputs.full == 'true'" in job["if"]
         for step in job.get("steps", []):
             if step.get("uses", "").startswith("actions/checkout@"):
                 options = step["with"]
+                assert options["persist-credentials"] is False
+                if "repository" in options:
+                    dependency_checkouts.append((name, options))
+                    continue
                 expected = (
                     "github.workflow_sha"
                     if "sparse-checkout" in options
@@ -881,9 +886,19 @@ def test_workflow_wiring_covers_every_full_job(control):
                         "github.event.pull_request.base.sha || github.workflow_sha"
                     )
                 assert options["ref"] == "${{ " + expected + " }}"
-                assert options["persist-credentials"] is False
             if step.get("uses") == "./.github/actions/setup-ci-job":
                 assert step["with"]["checkout-ref"] == "${{ needs.changes.outputs.checkout_sha }}"
+    assert dependency_checkouts == [
+        (
+            "system-tests-direct",
+            {
+                "repository": "hicann/shmem",
+                "ref": "306f56b98e36ca9fe5da9efb161ededdf3ebba4a",
+                "path": "shmem-checkout",
+                "persist-credentials": False,
+            },
+        )
+    ]
     for platform, runner_label in (("a2a3", "npu-xp"), ("a5", "npu-a5")):
         guard = jobs[f"serving-guard-{platform}"]
         assert guard["uses"] == "hw-native-sys/pypto-serving/.github/workflows/ci.yml@main"
