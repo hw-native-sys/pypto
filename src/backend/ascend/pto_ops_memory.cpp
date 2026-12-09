@@ -1014,8 +1014,10 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
-// Bridge the element address to the unsigned GM pointer overload of the native
-// intrinsic. emitc.call_opaque keeps the call at its original control-flow site.
+// PTOAS 0.80/0.81 lower pto.ld_dev and pto.st_dev through VPTO. The outer
+// AIC/AIV kernel goes through EmitC (PTOAS#1786), so call the device intrinsic
+// here, where a polling loop can use the load result. Its unsigned GM pointer
+// already includes the element offset, hence the zero intrinsic displacement.
 static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, const std::string& base,
                                    const std::string& offset, const std::string& value,
                                    const std::string& result) {

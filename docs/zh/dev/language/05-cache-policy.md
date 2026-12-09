@@ -367,7 +367,7 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 | Kernel wrapper | `python/pypto/backend/pto_backend.py`（`_uses_l2_cache_offset`、`_generate_kernel_wrapper`） |
 | 运行时读取入口 | `runtime/src/a2a3/runtime/*/common/intrinsic.h`（`get_l2_cache_offset`）、`runtime/docs/l2-cache-bypass.md` |
 
-## 在 A5 上绕过标量 L1 数据缓存
+## 在 A5 上绕过标量 DCache
 
 在 AIC 和 AIV kernel 中，`pl.scalar.ld_dev(tensor, indices)` 从 GM 读取一个元素，
 返回与元素同类型的标量。`pl.scalar.st_dev(tensor, indices, value)` 写入一个元素，
@@ -377,7 +377,7 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 混合 kernel 中，请在显式 `pl.split_aiv` 区域发布标志，或将写操作放入 AIC 或 AIV 函数。
 若把标志写入复制到两种核上，数据可能会提前发布。
 
-每次访问都会绕过发起核的标量 L1 数据缓存。生产者应保证数据写入先于就绪标志的发布，
+每次访问都会绕过发起核的标量数据缓存（DCache）。生产者应保证数据写入先于就绪标志的发布，
 消费者应保证观察到就绪标志后再读取数据。下例对数据和标志均使用标量设备访存。
 启动前将标志置零，并将生产者和消费者调度到不同的核。
 
@@ -398,6 +398,12 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     value = pl.scalar.ld_dev(payload, 0)
     pl.scalar.st_dev(out, 0, value)
 ```
+
+PTOAS 0.80 和 0.81 的 VPTO 后端可以把 AICore 入口函数中的 PTO 方言操作
+`pto.ld_dev` 和 `pto.st_dev` 降到 LLVM。PyPTO 的外层 AIC 或 AIV kernel 走
+EmitC，这两个版本的 EmitC 都无法转换这两个操作。因此 PyPTO 先算出 GM 元素地址，
+再生成设备 C++ 内建调用 `ld_dev(addr, 0)` 和 `st_dev(value, addr, 0)`。
+即使 kernel 调用独立的 VF，外层循环也能直接使用读回的标量。
 
 ## 另请参阅
 

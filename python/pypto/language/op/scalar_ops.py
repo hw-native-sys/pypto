@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Scalar GM accesses that bypass the local data cache."""
+"""A5 scalar GM accesses that bypass the issuing core's DCache."""
 
 from collections.abc import Sequence
 
@@ -23,7 +23,7 @@ def _coordinates(indices: IntLike | Sequence[IntLike], span: ir.Span) -> ir.Make
 
 
 def ld_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
-    """Read one GM integer on A5, bypassing the scalar L1 data cache.
+    """Read one GM integer on A5, bypassing the scalar DCache.
 
     The load provides no acquire ordering for subsequent payload reads.
     """
@@ -33,7 +33,7 @@ def ld_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
 
 
 def st_dev(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike) -> Tensor:
-    """Write one GM integer on A5, bypassing the scalar L1 data cache.
+    """Write one GM integer on A5, bypassing the scalar DCache.
 
     When publishing a ready flag, order earlier payload writes before this store.
     """

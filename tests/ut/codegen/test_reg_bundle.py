@@ -68,6 +68,34 @@ def compile_vf_bundle(bundle, tmp_path):
 
 
 @pytest.mark.ptoas_compile
+def test_scalar_flag_poll_stays_in_caller_with_vf(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(flags: pl.InOut[pl.Tensor[[2], pl.INT32]], out: pl.Out[pl.Tensor[[1, 64], pl.INT32]]):
+        ready = pl.scalar.ld_dev(flags, 0)
+        while ready == 0:
+            ready = pl.scalar.ld_dev(flags, 0)
+        dst: pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec, pl.TileView(valid_shape=[1, 64], stride=[64, 1])] = (
+            pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        )
+        with pl.reg_scope():
+            value = pl.reg.broadcast(ready, dtype=pl.INT32, lanes=64)
+            filled = pl.reg.store(dst, value=value)
+        pl.store(filled, [0, 0], out)
+        pl.system.fence()
+        pl.scalar.st_dev(flags, 1, ready)
+
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(ir.Program([kernel], "Poll", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    compile_vf_bundle(bundle, tmp_path)
+    (helper,) = bundle.helpers
+    caller = (tmp_path / "caller.cpp").read_text()
+    # The outer kernel polls, passes the observed value to the VF, then publishes.
+    first, refresh = [m.start() for m in re.finditer(r"\bld_dev\(", caller)]
+    vf_call = caller.index(f"{helper.adapter_symbol}(", refresh)
+    assert first < refresh < vf_call < caller.index("st_dev(")
+
+
+@pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [(DataType.FP32, 128), (DataType.BF16, 256)])
 def test_bundle_block_strided_register_load(dtype, lanes, tmp_path):
     @pl.function(type=pl.FunctionType.AIV)

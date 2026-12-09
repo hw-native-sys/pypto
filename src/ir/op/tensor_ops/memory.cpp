@@ -571,7 +571,7 @@ REGISTER_OP("tensor.read")
 
 REGISTER_OP("scalar.ld_dev")
     .set_op_category("ScalarOp")
-    .set_description("Read a scalar value from a tensor at given indices")
+    .set_description("Read one GM integer on A5, bypassing the scalar DCache")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
     .set_arg_effect(0, ArgEffect::Read)
@@ -947,11 +947,11 @@ REGISTER_OP("tensor.write")
 
 REGISTER_OP("scalar.st_dev")
     .set_op_category("ScalarOp")
-    .set_description("Write a scalar value into a tensor at given indices")
+    .set_description("Write one GM integer on A5, bypassing the scalar DCache")
     .add_argument("tensor", "Destination tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
     .add_argument("value", "Value to write (ScalarType)")
-    // Leave the write channel unset: st_dev bypasses the scalar D-cache, so
+    // Leave the write channel unset: st_dev bypasses the scalar DCache, so
     // the cached-write/MTE3 conflict check does not apply. Callers must order
     // payload writes before publishing a ready flag.
     .set_no_duplicate()

@@ -409,7 +409,7 @@ an error that names both versions.
 | Kernel wrapper | `python/pypto/backend/pto_backend.py` (`_uses_l2_cache_offset`, `_generate_kernel_wrapper`) |
 | Runtime accessor | `runtime/src/a2a3/runtime/*/common/intrinsic.h` (`get_l2_cache_offset`), `runtime/docs/l2-cache-bypass.md` |
 
-## Bypassing the scalar L1 data cache on A5
+## Bypassing the scalar DCache on A5
 
 Inside AIC and AIV kernels, `pl.scalar.ld_dev(tensor, indices)` reads one GM element
 and returns a scalar of the element type. `pl.scalar.st_dev(tensor, indices, value)`
@@ -420,7 +420,7 @@ for a rank-one tensor or one coordinate per dimension.
 In a mixed kernel, publish inside an explicit `pl.split_aiv` region, or place the store
 in an AIC or AIV function. Copying a flag store to both cores could publish early.
 
-Each access bypasses the issuing core's scalar L1 data cache. The caller must order
+Each access bypasses the issuing core's scalar data cache (DCache). The caller must order
 payload writes before publishing a ready flag and payload reads after observing it.
 The example uses scalar device accesses for both the payload and the flag. Start with
 the flag set to zero and launch the producer and consumer on separate cores.
@@ -442,6 +442,13 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     value = pl.scalar.ld_dev(payload, 0)
     pl.scalar.st_dev(out, 0, value)
 ```
+
+PTOAS 0.80 and 0.81 lower the PTO dialect operations `pto.ld_dev` and
+`pto.st_dev` to LLVM in VPTO AICore entries. PyPTO compiles the outer AIC or
+AIV kernel with EmitC, which cannot lower those operations in either version.
+There PyPTO computes the GM element address and emits the device C++ intrinsics
+`ld_dev(addr, 0)` and `st_dev(value, addr, 0)`. This lets the outer loop use
+the loaded scalar directly, including when the kernel calls a separate VF.
 
 ## See Also
 
