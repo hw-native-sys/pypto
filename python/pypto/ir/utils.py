@@ -726,6 +726,7 @@ __all__ = [
     "_to_int32_scalar",
     "_to_make_tuple",
     "derived_return_types",
+    "first_return_types_from_body",
     "first_return_value_types",
     "has_partial_valid_region",
     "resolve_cast_mode",
@@ -887,6 +888,24 @@ class _FirstReturnTypeCollector(_ir.IRVisitor):
         super().visit_return_stmt(op)
 
 
+def first_return_types_from_body(body: "_ir.Stmt | None") -> list["_ir.Type"]:
+    """Recover concrete types from the first value-bearing return in *body*.
+
+    Parser and tracing callers share this fallback for annotationless callees.
+    Keeping the body traversal here prevents their return-type contracts from
+    drifting while preserving an empty result for void, missing, or unknown
+    returns.
+    """
+    if body is None:
+        return []
+    collector = _FirstReturnTypeCollector()
+    collector.visit_stmt(body)
+    types = collector.types
+    if not types or any(isinstance(t, _ir.UnknownType) for t in types):
+        return []
+    return types
+
+
 def first_return_value_types(fn: "_ir.Function") -> list["_ir.Type"]:
     """Effective return types derived from a function body's first return.
 
@@ -900,11 +919,4 @@ def first_return_value_types(fn: "_ir.Function") -> list["_ir.Type"]:
     recovered type is ``UnknownType`` — nothing to recover, and the call
     stays untyped exactly as before.
     """
-    if fn.body is None:  # type: ignore[reportUnnecessaryComparison]  # defensive; the stub's Stmt is non-optional
-        return []
-    collector = _FirstReturnTypeCollector()
-    collector.visit_stmt(fn.body)
-    types = collector.types
-    if not types or any(isinstance(t, _ir.UnknownType) for t in types):
-        return []
-    return types
+    return first_return_types_from_body(fn.body)

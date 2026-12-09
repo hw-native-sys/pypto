@@ -243,6 +243,11 @@ class Marker:
 
         self.declared_return_types = declared_return_types
         self.return_types = declared_return_types or derived_return_types(function)
+        # ``_from_ir_function`` bypasses ``__init__``. Always provide the
+        # call-typing fallback even when the body has conflicting or unknown
+        # return paths, so an adapted marker emits an UnknownType call instead
+        # of failing with a missing attribute.
+        self.body_derived_return_types = []
         # The call-typing fallback (the parser's ``_effective_return_types``
         # rule): the body's first-return types, unguarded by the signature's
         # expressibility pin — a multi-return callee whose pin declined (a
