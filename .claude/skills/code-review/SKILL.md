@@ -15,9 +15,9 @@ reproductions in the review checkout, using a separate checkout when needed to p
 1. For PR analysis, explanation, or review, resolve the current PR head to its full commit SHA. Read
    the complete diff for that SHA, the linked issues, the PR discussion, and existing reviews,
    including inline comments. For a local review, inspect both staged and unstaged changes.
-2. Analyze the changed files against the checklist below. Trace affected callers, evaluate overall
-   design soundness and possible alternative designs, verify documentation alignment, and check
-   C++, Python bindings, and type stubs where applicable.
+2. Analyze the changed files against the checklist below. Trace affected callers, stress-test
+   design soundness (upstream elimination and steelman alternatives), verify documentation
+   alignment, and check C++, Python bindings, and type stubs where applicable.
 3. Apply the PR evidence requirements before classifying findings or issuing a report. Before
    reporting, recheck the PR head. If it moved, verify the current head and recheck findings against it.
 
@@ -68,9 +68,10 @@ changes, name the caller and the observable effect or invariant that motivates t
 ### 1. Design Soundness
 
 - [ ] Targets the root cause at the right layer/pass rather than patching downstream symptoms
+- [ ] **Upstream elimination checked**: Verify whether an earlier pass, caller, or IR invariant could eliminate the condition instead of handling or compensating for it downstream
 - [ ] Invariants, ownership boundaries, and failure modes are minimal, symmetric, and well-scoped
 - [ ] Reuses existing mechanisms without unnecessary cross-module coupling or brittle assumptions
-- [ ] Alternative designs evaluated (propose ≥1 viable alternative and compare trade-offs in correctness, complexity, and maintainability)
+- [ ] **Steelman alternative evaluated**: Propose ≥1 genuinely competitive alternative (no strawman), state where it beats the PR in correctness, simplicity, or maintainability, and weigh the trade-offs (flag as a finding if the alternative dominates)
 
 ### 2. Code Quality
 
@@ -170,9 +171,10 @@ Use these four sections in order. Follow
    first divergence and connect that decision to the symptom.
 4. **Review conclusion**. List verified findings from highest to lowest severity (location, impact,
    concrete correction, and reference to reproduction above), plus **Unverified** observations with
-   missing evidence. Assess overall design soundness (layer placement, invariants, proportionality)
-   and propose ≥1 plausible alternative design with trade-offs against the chosen approach.
-   Record the reviewed SHA, build and test results, verification limits, and final verdict.
+   missing evidence. Stress-test design soundness rather than rubber-stamping: test whether an
+   upstream pass/invariant could eliminate the issue entirely, and argue a steelman alternative
+   (stating where it outperforms the PR, not a weak strawman) before weighing trade-offs. Record
+   the reviewed SHA, build and test results, verification limits, and final verdict.
 
 ## GitHub Review Comments
 
@@ -187,7 +189,7 @@ Prefix each GitHub review comment that requires author action with the literal U
 
 ## Key Focus Areas
 
-1. **Design Soundness**: Root-cause layer placement, minimal/symmetric invariants, low coupling, and alternative design trade-offs
+1. **Design Soundness**: Upstream elimination, steelman alternative trade-offs, right-layer placement, minimal invariants, low coupling
 2. **Code Quality & Pass Complexity**: Style, `CHECK` vs `INTERNAL_CHECK`, PyPTO exceptions, O(N log N) pass complexity
 3. **Python & Testing Standards**: Modern typing (`list[int]`, `@overload`), f-strings, Google docstrings, pytest + `assert` in `tests/`
 4. **Cross-Layer & Documentation Sync**: C++/bindings/stubs in sync, docs length limits (≤200 `SKILL.md`, ≤1000 docs), EN/ZH alignment
