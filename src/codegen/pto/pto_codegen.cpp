@@ -3655,20 +3655,7 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
     const auto result = GetCurrentResultVar();
     (*op_info->validate_func)(op, result ? result->GetType() : nullptr);
   }
-  // The while before-region preserves every nested scalar call, including
-  // siblings of the polling read. Give assignment-style emitters their own
-  // destination; expression-style emitters may instead return an existing SSA.
-  const bool poll_operand = fs_.emitting_poll_condition && As<ScalarType>(op->GetType());
-  std::string saved_target;
-  if (poll_operand) {
-    saved_target = std::exchange(fs_.current_result_buf, NewTemp());
-    fs_.current_expr_value.clear();
-  }
   std::string mlir_line = op_info->codegen_func(op, *this);
-  if (poll_operand) {
-    if (fs_.current_expr_value.empty()) fs_.current_expr_value = fs_.current_result_buf;
-    fs_.current_result_buf = std::move(saved_target);
-  }
   if (!mlir_line.empty()) {
     Emit(mlir_line);
   }

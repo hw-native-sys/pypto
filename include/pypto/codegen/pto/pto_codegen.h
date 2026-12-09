@@ -1335,7 +1335,6 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> vf_received_tiles;
     bool has_explicit_pipe_flags = false;
     bool has_manual_buffer_tokens = false;
-    bool emitting_poll_condition = false;
     /// Subview roots eligible for descriptor initialization, not general mutation.
     /// Cached at emission time independently of full-span storage alias identity.
     std::set<std::string> locally_bound_subview_names;
@@ -1470,7 +1469,6 @@ class PTOCodegen : public CodegenBase {
       vf_received_tiles.clear();
       has_explicit_pipe_flags = false;
       has_manual_buffer_tokens = false;
-      emitting_poll_condition = false;
       locally_bound_subview_names.clear();
 
       temp_counter = 0;

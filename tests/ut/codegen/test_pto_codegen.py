@@ -1071,11 +1071,31 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
     load = mlir.index('emitc.call_opaque "ld_dev"')
     condition = mlir.index("scf.condition", load)
     store = mlir.index('emitc.call_opaque "st_dev"')
-    assert loop < load < condition < store
+    refresh = mlir.index('emitc.call_opaque "ld_dev"', load + 1)
+    assert load < loop < condition < store < refresh < mlir.index("scf.yield", refresh)
     assert "__gm__ uint32_t" in mlir
     if find_ptoas_binary() is not None:
         cpp = pto_backend._compile_pto_module(mlir, "copy_flags", str(tmp_path))
         assert "ld_dev(" in cpp and "st_dev(" in cpp
+
+
+def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def poll_view(flags: pl.Tensor[[8], pl.INT32]):
+        i = 0
+        while pl.scalar.ld_dev(pl.tensor.view(flags, [1], offsets=[i]), 0) == 0:
+            i = (i + 1) % 8
+
+    mlir = _generate_default_mlir(ir.Program([poll_view], "PollView", ir.Span.unknown()))
+    first, refresh = [m.start() for m in re.finditer('emitc.call_opaque "ld_dev"', mlir)]
+    loop = mlir.index("scf.while")
+    assert first < loop < mlir.index("scf.condition", loop) < refresh < mlir.index("scf.yield", refresh)
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "poll_view", str(tmp_path))
+        assert cpp.count("ld_dev(") == 2
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
