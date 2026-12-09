@@ -16,6 +16,7 @@ from typing import Any, TypeGuard, cast
 from pypto.ir import op as ir_op
 from pypto.language.distributed import op as _dsl_pld
 from pypto.language.op import array_ops as _dsl_array
+from pypto.language.op import mx_ops as _dsl_mx
 from pypto.language.op import prefetch_ops as _dsl_prefetch
 from pypto.language.op import reg_ops as _dsl_reg
 from pypto.language.op import simt_ops as _dsl_simt
@@ -76,6 +77,14 @@ class OpParser:
         self.services = services
         # Buffer metadata registry for reserve_buffer().base attribute access
         self.buffer_meta: dict[str, dict[str, Any]] = {}
+
+    def parse_mx_op(self, name: str, call: ast.Call) -> ir.Expr:
+        """Use the same Tensor/Tile wrappers as the top-level MX aliases."""
+        if name not in _dsl_mx.__all__ or not inspect.isfunction(getattr(_dsl_mx, name)):
+            raise InvalidOperationError(
+                f"Unknown pl.mx operation: {name}", span=self.services.span_tracker.get_span(call)
+            )
+        return self.dispatch_op(_dsl_mx, "pl.mx", name, call)
 
     def parse_reg_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Require a lexical register region before schema-validated dispatch."""
@@ -259,7 +268,11 @@ class OpParser:
         if len(attrs) >= 2 and attrs[0] == "pl" and attrs[1] == "builtin":
             return self.parse_builtin_op(attrs[2:], call)
 
-        scoped_ops = {"reg": self.parse_reg_op, "simt": self.parse_simt_op}
+        scoped_ops = {
+            "reg": self.parse_reg_op,
+            "simt": self.parse_simt_op,
+            "mx": self.parse_mx_op,
+        }
         if len(attrs) == 3 and attrs[0] == "pl" and attrs[1] in scoped_ops:
             return scoped_ops[attrs[1]](attrs[2], call)
 
@@ -297,8 +310,14 @@ class OpParser:
         # The call has no side effects (GetByte is a pure accessor) so folding
         # at parse time is safe and lets it work directly inside traced bodies
         # without a separate import of the _window_byte_constants module.
-        if len(attrs) == 3 and attrs[0] == "pl" and attrs[-1] == "get_byte":
-            return self.parse_dtype_get_byte(attrs[1], call)
+        mx_dtype = (
+            len(attrs) == 4
+            and attrs[:2] == ["pl", "mx"]
+            and attrs[2] in _dsl_mx.__all__
+            and isinstance(getattr(_dsl_mx, attrs[2]), DataType)
+        )
+        if attrs[-1:] == ["get_byte"] and (mx_dtype or (len(attrs) == 3 and attrs[0] == "pl")):
+            return self.parse_dtype_get_byte(attrs[-2], call)
 
         # pl.{operation} (2-segment, unified dispatch or promoted ops)
         if (

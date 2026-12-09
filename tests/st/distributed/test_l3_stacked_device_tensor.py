@@ -26,118 +26,82 @@ conversion and rejects any dispatch-time read from the source storage.
 Two placements are covered:
 
 * :meth:`test_identity` — canonical ``for r in range(world_size): child(x[r],
-  device=r)``; shard ``i`` resides on card ``i`` (default ``worker_ids``).
+  worker=r)``; shard ``i`` resides on card ``i`` (default ``worker_ids``).
 * :meth:`test_permuted` — a non-identity placement: the orchestrator dispatches
-  ``x[0]`` to card 1 and ``x[1]`` to card 0 (literal ConstInt ``device=``), so the
+  ``x[0]`` to card 1 and ``x[1]`` to card 0 (literal ``worker=``), so the
   stack must be uploaded with ``worker_ids=[1, 0]`` to keep each shard on the card
   its consumer runs on.
 """
 
 import sys
+from dataclasses import replace
+from inspect import signature
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
 from pypto.ir import DistributedConfig
-from pypto.runtime import DistributedWorker, StackedDeviceTensor
+from pypto.runtime import DistributedWorker, MpiDeviceTensor, StackedDeviceTensor
 
 N_RANKS = 2
 DIM = 128
 
 
-def _build_identity_program():
-    """Canonical rank-sliced dispatch: ``for r: child(x[r], device=r)``."""
-
-    @pl.program
-    class StackedIdentity:
-        @pl.function(type=pl.FunctionType.InCore)
-        def tile_add(
-            self,
-            a: pl.Tensor[[DIM, DIM], pl.FP32],
-            b: pl.Tensor[[DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
-        ) -> pl.Tensor[[DIM, DIM], pl.FP32]:
-            tile_a = pl.load(a, [0, 0], [DIM, DIM])
-            tile_b = pl.load(b, [0, 0], [DIM, DIM])
-            tile_f = pl.add(tile_a, tile_b)
-            return pl.store(tile_f, [0, 0], f)
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_orch(
-            self,
-            a: pl.Tensor[[DIM, DIM], pl.FP32],
-            b: pl.Tensor[[DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
-        ) -> pl.Tensor[[DIM, DIM], pl.FP32]:
-            return self.tile_add(a, b, f)
-
-        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(
-            self,
-            a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-            b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
-        ):
-            for r in pl.range(pld.world_size()):
-                self.chip_orch(a[r], b[r], f[r], device=r)
-
-    return StackedIdentity
+@pl.jit.incore
+def tile_add(
+    a: pl.Tensor[[DIM, DIM], pl.FP32],
+    b: pl.Tensor[[DIM, DIM], pl.FP32],
+    f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
+) -> pl.Tensor[[DIM, DIM], pl.FP32]:
+    tile_a = pl.load(a, [0, 0], [DIM, DIM])
+    tile_b = pl.load(b, [0, 0], [DIM, DIM])
+    tile_f = pl.add(tile_a, tile_b)
+    return pl.store(tile_f, [0, 0], f)
 
 
-def _build_permuted_program():
-    """Non-identity placement: shard 0 -> card 1, shard 1 -> card 0 (literal device=)."""
-
-    @pl.program
-    class StackedPermuted:
-        @pl.function(type=pl.FunctionType.InCore)
-        def tile_add(
-            self,
-            a: pl.Tensor[[DIM, DIM], pl.FP32],
-            b: pl.Tensor[[DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
-        ) -> pl.Tensor[[DIM, DIM], pl.FP32]:
-            tile_a = pl.load(a, [0, 0], [DIM, DIM])
-            tile_b = pl.load(b, [0, 0], [DIM, DIM])
-            tile_f = pl.add(tile_a, tile_b)
-            return pl.store(tile_f, [0, 0], f)
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_orch(
-            self,
-            a: pl.Tensor[[DIM, DIM], pl.FP32],
-            b: pl.Tensor[[DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
-        ) -> pl.Tensor[[DIM, DIM], pl.FP32]:
-            return self.tile_add(a, b, f)
-
-        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
-        def host_orch(
-            self,
-            a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-            b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
-            f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
-        ):
-            # x[0] consumed on card 1, x[1] on card 0 -> worker_ids=[1, 0].
-            self.chip_orch(a[0], b[0], f[0], device=1)
-            self.chip_orch(a[1], b[1], f[1], device=0)
-
-    return StackedPermuted
+@pl.jit
+def chip_add(
+    a: pl.Tensor[[DIM, DIM], pl.FP32],
+    b: pl.Tensor[[DIM, DIM], pl.FP32],
+    f: pl.Out[pl.Tensor[[DIM, DIM], pl.FP32]],
+) -> pl.Tensor[[DIM, DIM], pl.FP32]:
+    return tile_add(a, b, f)
 
 
-def _run_stacked(test_config, device_ids, program, worker_ids, *, inherited_source=False, monkeypatch=None):
+@pl.jit.host
+def stacked_identity(
+    a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
+) -> None:
+    for r in pl.range(pld.world_size()):
+        chip_add(a[r], b[r], f[r], worker=r)
+
+
+@pl.jit.host
+def stacked_permuted(
+    a: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    b: pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32],
+    f: pl.Out[pl.Tensor[[N_RANKS, DIM, DIM], pl.FP32]],
+) -> None:
+    # Keep each shard on its consumer's rank via worker_ids=[1, 0].
+    chip_add(a[0], b[0], f[0], worker=1)
+    chip_add(a[1], b[1], f[1], worker=0)
+
+
+def _run_stacked(
+    test_config,
+    device_ids,
+    program,
+    worker_ids,
+    *,
+    inherited_source=False,
+    monkeypatch=None,
+    l2_transport=None,
+):
     """Upload a [N_RANKS, DIM, DIM] weight once via alloc_stacked_tensor, dispatch
     twice with different per-call inputs, and assert ``f == a + b`` each time."""
-    compiled = ir.compile(
-        program,
-        platform=test_config.platform,
-        distributed_config=DistributedConfig(
-            device_ids=device_ids[:N_RANKS],
-            num_sub_workers=0,
-        ),
-    )
-
     # Shared-memory IO, allocated before worker creation so the forked chip
     # workers inherit the mappings.
     host_a = torch.zeros((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
@@ -152,10 +116,16 @@ def _run_stacked(test_config, device_ids, program, worker_ids, *, inherited_sour
     # it must be shared memory allocated BEFORE prepare() (see copy_stacked_from).
     host_readback = torch.zeros((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
 
+    compiled = program.compile(
+        host_a,
+        host_b,
+        host_f,
+        config=replace(test_config, distributed_config=DistributedConfig(device_ids=device_ids[:N_RANKS])),
+    )
     worker = (
         DistributedWorker(compiled, inherited_host_tensors=[host_b])
         if inherited_source
-        else compiled.prepare()
+        else compiled.prepare(l2_transport=l2_transport)
     )
     with worker as rt:
         weight = rt.alloc_stacked_tensor(host_b, worker_ids=worker_ids)
@@ -215,10 +185,10 @@ class TestL3StackedDeviceTensor:
     """L3 distributed runtime: per-card resident stacked weight, reused across dispatches."""
 
     def test_identity(self, test_config, device_ids):
-        """Default ``worker_ids=range(B)`` with a ``device=r`` orchestrator."""
+        """Default ``worker_ids=range(B)`` with a ``worker=r`` orchestrator."""
         if len(device_ids) < N_RANKS:
             pytest.skip(f"stacked-device-tensor identity needs {N_RANKS} devices, got {device_ids}")
-        _run_stacked(test_config, device_ids, _build_identity_program(), worker_ids=None)
+        _run_stacked(test_config, device_ids, stacked_identity, worker_ids=None)
 
     def test_identity_inherited_source(self, test_config, device_ids, monkeypatch):
         """Upload from registered ordinary CPU storage, then release its parent reference."""
@@ -227,17 +197,67 @@ class TestL3StackedDeviceTensor:
         _run_stacked(
             test_config,
             device_ids,
-            _build_identity_program(),
+            stacked_identity,
             worker_ids=None,
             inherited_source=True,
             monkeypatch=monkeypatch,
         )
 
     def test_permuted(self, test_config, device_ids):
-        """Non-identity ``worker_ids=[1, 0]`` matching a permuted ``device=`` dispatch."""
+        """Non-identity ``worker_ids=[1, 0]`` matching a permuted ``worker=`` dispatch."""
         if len(device_ids) < N_RANKS:
             pytest.skip(f"stacked-device-tensor permuted needs {N_RANKS} devices, got {device_ids}")
-        _run_stacked(test_config, device_ids, _build_permuted_program(), worker_ids=[1, 0])
+        _run_stacked(test_config, device_ids, stacked_permuted, worker_ids=[1, 0], l2_transport="mailbox")
+
+    def test_mpi_buffer_handles(self, test_config, device_ids):
+        """Round trip two MPI ranks' owned buffers through resident CHIP tasks."""
+        platform = test_config.platform
+        if platform not in ("a2a3", "a2a3sim") or len(device_ids) < N_RANKS:
+            pytest.skip("requires two A3 devices or simulator ranks")
+        from simpler.worker import Worker  # noqa: PLC0415 - required only on the selected platforms
+
+        # Check the runtime's API before starting a worker. A regression in
+        # PyPTO's transport selection must still fail the assertions below.
+        if "device_ips" not in signature(Worker).parameters:
+            pytest.skip("requires a Simpler runtime with default L3 Direct MPI")
+        a = torch.ones((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
+        b = 2 * torch.ones_like(a)
+        actual = torch.empty_like(a).share_memory_()
+        dc = DistributedConfig(device_ids=device_ids[:N_RANKS])
+        compiled = stacked_identity.compile(
+            a,
+            b,
+            actual,
+            config=replace(test_config, distributed_config=dc),
+        )
+        with compiled.prepare() as worker:
+            left = worker.alloc_stacked_tensor(a)
+            right = worker.alloc_stacked_tensor(b)
+            out = StackedDeviceTensor(
+                [worker.alloc_tensor((DIM, DIM), a.dtype, worker_id=rank) for rank in range(N_RANKS)],
+                a.shape,
+                range(N_RANKS),
+            )
+            shard = left.shards[1]
+            assert isinstance(shard, MpiDeviceTensor) and shard.buffer.base == 0
+            assert right.shards[1].buffer is not shard.buffer
+            a[1, 0].fill_(5)
+            worker.copy_to(shard, a[1, 0])
+            worker.run(compiled, left, right, out)
+            worker.copy_stacked_from(out, actual)
+            torch.testing.assert_close(actual, a + b)
+            actual.zero_()
+            worker.run(compiled, a, right, actual)
+            torch.testing.assert_close(actual, a + b)
+
+            with pytest.raises(ValueError, match="different rank"):
+                worker.free_tensor(shard, worker_id=0)
+            worker.free_stacked_tensor(left)
+            worker.free_stacked_tensor(left)
+            with pytest.raises(ValueError, match="not a live allocation"):
+                worker.copy_from(torch.empty_like(a[1]), shard)
+            worker.free_stacked_tensor(right)
+            worker.free_stacked_tensor(out)
 
 
 if __name__ == "__main__":

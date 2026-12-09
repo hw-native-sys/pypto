@@ -3683,7 +3683,7 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
   CHECK(backend_ != nullptr) << "Backend must not be null; use PTOCodegen(backend) or default backend";
   const auto* op_info = backend_->GetOpInfo(op_name);
   if (op_info == nullptr) {
-    ThrowNoCodegenForCall(op_name);
+    ThrowNoCodegenForCall(op_name, backend_->CheckOpSupport(op_name).reason);
   }
   // Refine to the Call's own (column-accurate) span when it is genuinely nested
   // in the enclosing statement; otherwise keep the statement span, which is the

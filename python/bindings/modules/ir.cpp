@@ -1136,6 +1136,7 @@ void BindIR(nb::module_& m) {
       [](const std::string& op_name) { return OpRegistry::GetInstance().IsRegistered(op_name); },
       nb::arg("op_name"), "Check if an operator is registered");
 
+  ir.def("get_public_op_names", [] { return OpRegistry::GetInstance().GetPublicOpNames(); });
   ir.def(
       "get_op", [](const std::string& op_name) { return OpRegistry::GetInstance().GetOp(op_name); },
       nb::arg("op_name"), "Get an operator instance by name");
@@ -2735,6 +2736,13 @@ void BindIR(nb::module_& m) {
 
   ir.def("returned_param_indices", &return_lineage::ReturnedParamIndices, nb::arg("func"), nb::arg("program"),
          "Trace each return to its external parameter.");
+
+  ir.def("delivered_param_indices", &return_lineage::DeliveredParamIndices, nb::arg("func"),
+         nb::arg("program"),
+         "Read-only parameter provenance for delivered values, expanding one declared tuple.\n\n"
+         "None means unknown complete-parameter identity, not necessarily fresh storage.\n"
+         "Host helpers require terminal returns; device return paths require consensus.\n"
+         "This analysis must not be used to remove or replace effectful expressions.");
 
   // Cross-function call return type deduction
   ir.def("make_call_result_type", &MakeCallResultType, nb::arg("return_types"), nb::arg("is_submit") = false,

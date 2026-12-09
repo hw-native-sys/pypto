@@ -18,7 +18,7 @@ from pathlib import Path
 import numpy as np
 import pypto.language as pl
 import pytest
-from pypto import InternalError, ir
+from pypto import Error, InternalError, ir
 from pypto.backend import BackendType, pto_backend, reset_for_testing, set_backend_type
 from pypto.backend._ptoas_fp4 import uses_native_fp4_mx
 from pypto.backend._ptoas_locate import find_ptoas_binary
@@ -856,6 +856,131 @@ class TestMxMatmulCodegen:
         assert [addresses[name] for name in loads] == [addresses[name] for name in extracts]
         assert "pto::Layout::MX_B_DN" in _assemble_mx(mlir, tmp_path)
 
+    @pytest.mark.ptoas_compile
+    def test_nested_mixed_rhs_reaches_codegen(self, tmp_path):
+        program = pl.parse_program("""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        sa: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b_float: pl.Tensor[[64, 32], pl.FP16],
+        b_fp8_0: pl.Tensor[[64, 64], pl.FP8E4M3FN],
+        b_fp8_1: pl.Tensor[[64, 64], pl.FP8E4M3FN],
+        sb: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
+        flag0: pl.Scalar[pl.INT64],
+        flag1: pl.Scalar[pl.INT64],
+        ref0: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ref1: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 32], pl.FP32], pl.Tensor[[16, 32], pl.FP32]]:
+        panel0 = pl.slice(b_fp8_0, [64, 32], [0, 32])
+        panel1 = pl.slice(b_fp8_1, [64, 32], [0, 32])
+        ref0 = pl.assemble(ref0, pl.matmul_mx(a, sa, panel0, sb), [0, 0])
+        ref1 = pl.assemble(ref1, pl.matmul_mx(a, sa, panel1, sb), [0, 0])
+        if flag0 == 0:
+            if flag1 == 0:
+                inner = pl.yield_(pl.cast(b_float, pl.FP8E4M3FN))
+            else:
+                inner = pl.yield_(panel0)
+            rhs = pl.yield_(inner)
+        else:
+            rhs = pl.yield_(panel1)
+        out = pl.assemble(out, pl.matmul_mx(a, sa, rhs, sb), [0, 0])
+        return ref0, ref1, out
+""")
+        set_backend_type(BackendType.Ascend950)
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+        groups, _ = pto_backend._build_group_mapping(optimized)
+        name, members = next(iter(groups.items()))
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            ir.Program(members, name, optimized.span),
+            skip_ptoas=False,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32])
+    @pytest.mark.parametrize("cast_first", [True, False])
+    def test_mixed_rhs_if_yields_owned_right_operand(self, n, cast_first, tmp_path):
+        # Input to memory inference after tensor lowering: the Mat panel can
+        # come directly from GM, while narrowing FP16 runs on the vector lane.
+        cast_arm = f"""
+            narrow = pl.load(b_float, [0, 0], [64, {n}], target_memory=pl.Mem.Vec)
+            boxed = pl.tile.fillpad_expand(narrow, [64, 32])
+            active = pl.tile.set_validshape(boxed, 64, {n})
+            vec = pl.cast(active, pl.FP8E4M3FN)
+            rhs = pl.yield_(vec)"""
+        load_arm = f"""
+            mat = pl.load(b_fp8, [0, 0], [64, 32], [64, {n}], target_memory=pl.Mem.Mat)
+            rhs = pl.yield_(mat)"""
+        first, second = (cast_arm, load_arm) if cast_first else (load_arm, cast_arm)
+        program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+               sa: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+               b_float: pl.Tensor[[64, {n}], pl.FP16], b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
+               sb: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN], flag: pl.Scalar[pl.INT64],
+               out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]]) -> pl.Tensor[[16, {n}], pl.FP32]:
+        if flag == 0:{first}
+        else:{second}
+        lhs = pl.load(a, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+        lhs_scale = pl.load(sa, [0, 0], [16, 2], target_memory=pl.Mem.Mat)
+        rhs_scale = pl.load(sb, [0, 0], [2, 32], [2, {n}], target_memory=pl.Mem.Mat)
+        acc = pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
+        result = pl.store(acc, [0, 0], out)
+        return result
+""")
+        set_backend_type(BackendType.Ascend950)
+        # This is an intermediate Tile IR snapshot. Its two incoming descriptors
+        # intentionally differ until this pass runs, as in the normal pipeline.
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            default = PassManager.get_strategy(OptimizationStrategy.Default)
+            split = default.pass_names.index("InferTileMemorySpace") + 1
+            inferred = program
+            for stage in default.passes[:split]:
+                inferred = stage(inferred)
+        func = next(iter(inferred.functions.values()))
+        assert isinstance(func.body, ir.SeqStmts)
+        branch = next(stmt for stmt in func.body.stmts if isinstance(stmt, ir.IfStmt))
+        for arm in (branch.then_body, branch.else_body):
+            tile = arm.yield_values[0].type
+            assert isinstance(tile, ir.TileType) and tile.memory_space == pl.Mem.Right
+            assert [dim.value for dim in tile.shape if isinstance(dim, ir.ConstInt)] == [64, 32]
+            if n != 32:
+                assert tile.tile_view is not None
+                assert [d.value for d in tile.tile_view.valid_shape if isinstance(d, ir.ConstInt)] == [64, n]
+
+        with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+            remaining = passes.PassPipeline()
+            for stage in default.passes[split:]:
+                remaining.add_pass(stage)
+            optimized = remaining.run(inferred)
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1 and not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=passes.MemoryPlanner.PYPTO,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        assert mlir.count("pto.tpush_to_aic") == mlir.count("pto.tpop_from_aiv") == 1
+        assert mlir.count("pto.tmatmul.mx ") == 1
+        _assemble_mx(mlir, tmp_path)
+
     @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
     @pytest.mark.parametrize("hint", [pl.CachePolicy.NORMAL_FIRST_VICTIM, pl.CachePolicy.NOT_ALLOC_KEEP])
     def test_mx_scale_load_preserves_layout_with_explicit_l2_hint(self, tmp_path, planner, hint):
@@ -1094,7 +1219,7 @@ class TestMxMatmulCodegen:
                 )
                 pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"matmul_mx.*only supported.*Ascend950.*a5.*a2a3"):
+        with pytest.raises(Error, match=r"Backend '910' \(a2a3\): tile\.matmul_mx is not supported"):
             _run_default_pipeline(Program, BackendType.Ascend910)
 
     @pytest.mark.ptoas_compile
@@ -1494,7 +1619,7 @@ class TestMxMatmulCodegen:
             ):
                 pl.store(pl.load(src, [0, 0], [16, 64]), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"(?:4-bit )?dtype .*not supported.*a2a3"):
+        with pytest.raises(Error, match=r"(?:4-bit )?dtype .*not supported.*a2a3"):
             _emit_incore_mlir(Program, BackendType.Ascend910)
 
     @pytest.mark.parametrize("dtype", [pl.INT4, pl.UINT4, pl.HF4])
@@ -1509,7 +1634,7 @@ class TestMxMatmulCodegen:
             ):
                 pl.store(pl.load(src, [0, 0], [16, 64]), [0, 0], out)
 
-        with pytest.raises(ValueError, match=r"4-bit dtype.*not supported.*a5.*packed FP4E2M1X2"):
+        with pytest.raises(Error, match=r"4-bit dtype.*not supported.*a5.*packed FP4E2M1X2"):
             _emit_incore_mlir(Program)
 
     @pytest.mark.parametrize(

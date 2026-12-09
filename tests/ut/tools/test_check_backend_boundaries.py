@@ -144,6 +144,12 @@ def test_rule_b_checks_nested_common_files_and_factory_includes(tmp_path):
     assert any("backend.h: Rule B: Ascend-specific identifier AscendTargetSpec" in line for line in rule_b)
 
 
+@pytest.mark.parametrize("path", ["include/pypto/backend/common/capability.h", "src/ir/verifier/new.cpp"])
+def test_rule_b_rejects_architecture_ids_in_neutral_code(tmp_path, path):
+    _write(tmp_path, path, 'constexpr auto id = "ascend.async";')
+    assert "Rule B: Ascend capability ID ascend.async" in _run(tmp_path).stderr
+
+
 def test_rule_c_counts_forbidden_uses_and_ignores_exclusions(tmp_path):
     _write(
         tmp_path,

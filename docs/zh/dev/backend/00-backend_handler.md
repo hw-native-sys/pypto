@@ -24,8 +24,8 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
 1. 将单个算子的规则与算子一起注册在 `BackendOpInfo` 中。
 2. 为可选特性或特定子系统定义独立的只读扩展。仅在实现该特性的目标上注册可选扩展。
 3. 在 `PopulateLoweringPasses` 中控制整个 lowering pass 是否启用。
-4. `AscendTargetSpec` 仅保存目标的核心属性，分为 `toolchain`、`kernel_abi` 和
-   `memory`。硬件规避措施归所属子系统管理，避免引入通用的 `quirks` 字段。
+4. 在 `AscendTargetSpec` 中维护工具链、内核 ABI、内存几何和目标级参数限制。
+   能力描述符从已有扩展和算子注册项派生，仅在两者均未表达某项事实时添加目标规格字段。
 
 ## Ascend 扩展
 
@@ -58,7 +58,8 @@ Ascend 的具体后端位于 `backend/ascend/910/` 与 `backend/ascend/950/`。
   缺少 gather 扩展时，降级过程逐行处理。
 
 架构无关的 `HardwareLoopCapability` 位于 `backend/common/`。注册后，
-`PassContext::GetHardwareLoopProfile()` 返回该扩展的配置。两个内置目标目前均使用默认的不支持配置。
+`PassContext::GetHardwareLoopProfile()` 返回该扩展的配置。两个内置目标对通用循环均使用默认的不支持配置。
+Ascend950 还通过 `AscendRegSpec` 提供 `ir.hardware_loop` 能力，在 `pl.reg_scope()` 内由 VPTO VF 下降实现 `pl.hardware_loop`。Ascend910 没有这两种扩展。
 
 ## Ascend 内核 ABI
 
@@ -82,9 +83,15 @@ DSA_RP 和 PTOAS 均跳过旧的内存复用 pass。后端基类默认追加零�
 可用 `PassManager.get_strategy(backend=target)` 显式指定后端。
 否则，管理器从活动上下文或全局配置中选择后端。尚未选择目标时，独立构建流水线使用 910 的顺序，并保持全局后端未配置。
 
+## 前端支持契约
+
+每个后端通过 `GetCapabilities()` 发布开放的 `BackendCapability` 描述符。`ir.*` ID 由 IR 方言定义，各架构族拥有自己的命名空间。`HasCapability(id)` 对未知 ID 返回 false。Python 通过 `get_built_in_backends()` 枚举后端并读取同一组描述符。
+
+名称与调用查询先检查代码生成注册项，再查前端支持规则，最后调用架构族的 `CheckLoweredOpSupport`。复合算子在下降前需注册规则。仅按名称查询时，传入的调用为空。使用 `CheckTypeSupport`、`CheckStmtSupport`、`CheckFunctionSupport` 检查类型、作用域和函数签名。`Unsupported` 携带诊断原因；证据依赖后续下降时返回 `Unknown`。
+
 ## 注册算子规则
 
-`Backend::CheckOpSupport(op_name)` 检查算子是否在指定后端注册。
+`Backend::CheckOpSupport(op_name)` 检查指定后端是否支持该算子。
 `Backend::CheckOpSupport(call)` 还会执行已注册的操作数规则。
 `src/backend/ascend/pto_ops_*.cpp` 中的共享实现会在各后端注册算子时绑定 `AscendPtoTarget`。
 例如，两个目标都注册了 `tile.cmps`，其中仅 A5 支持 INT32 的大小比较。

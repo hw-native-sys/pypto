@@ -12,11 +12,12 @@
 #include "pypto/backend/common/backend.h"
 
 #include <nanobind/nanobind.h>
-#include <nanobind/stl/map.h>         // IWYU pragma: keep (nanobind type caster)
-#include <nanobind/stl/optional.h>    // IWYU pragma: keep (nanobind type caster)
-#include <nanobind/stl/shared_ptr.h>  // IWYU pragma: keep (nanobind type caster)
-#include <nanobind/stl/string.h>      // IWYU pragma: keep (nanobind type caster)
-#include <nanobind/stl/vector.h>      // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/map.h>          // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/optional.h>     // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/shared_ptr.h>   // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/string.h>       // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/string_view.h>  // IWYU pragma: keep (nanobind type caster)
+#include <nanobind/stl/vector.h>       // IWYU pragma: keep (nanobind type caster)
 
 #include <cstddef>
 #include <cstdint>
@@ -37,6 +38,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/backend/common/backend_type.h"
 #include "pypto/backend/common/buffer_elementwise_recipes.h"
+#include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/lowering_options.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
@@ -169,12 +171,26 @@ void BindBackend(nb::module_& m) {
       .def_ro("spec", &backend::OpScratchPlan::spec)
       .def_ro("reason", &backend::OpScratchPlan::reason);
 
+  nb::class_<backend::BackendCapability>(backend_mod, "BackendCapability")
+      .def_ro("id", &backend::BackendCapability::id)
+      .def_ro("summary", &backend::BackendCapability::summary)
+      .def_ro("note", &backend::BackendCapability::note)
+      .def("__repr__",
+           [](const backend::BackendCapability& cap) { return "BackendCapability('" + cap.id + "')"; });
+  backend_mod.def("get_built_in_backends", &backend::GetBuiltInBackends, nb::rv_policy::reference,
+                  "Return all registered built-in backend singletons.");
+
   // ========== Backend abstract base class ==========
   nb::class_<Backend>(backend_mod, "Backend", "Abstract backend base class")
       .def("check_op_support", nb::overload_cast<const std::string&>(&Backend::CheckOpSupport, nb::const_),
            nb::arg("op_name"), "Query operator registration on this backend.")
       .def("check_op_support", nb::overload_cast<const ir::CallPtr&>(&Backend::CheckOpSupport, nb::const_),
            nb::arg("call"), "Check operator support for these operands.")
+      .def("get_capabilities", &Backend::GetCapabilities, "Describe this backend's capabilities.")
+      .def("has_capability", &Backend::HasCapability, nb::arg("capability_id"),
+           "Check a namespaced capability ID.")
+      .def("check_type_support", &Backend::CheckTypeSupport, nb::arg("type"),
+           nb::arg("in_device_context") = true)
       .def("get_type_name", &Backend::GetTypeName, "Get backend type name")
       .def("get_arch_family", &Backend::GetArchFamily, "Get the architecture family identifier")
       .def("get_registered_op_names", &Backend::GetRegisteredOpNames,
@@ -249,6 +265,11 @@ void BindBackend(nb::module_& m) {
       .def_prop_ro(
           "honors_high_precision_algorithm",
           [](const AscendTargetSpec& spec) { return spec.toolchain.honors_high_precision_algorithm; })
+      .def_ro("supports_matmul_tf32", &AscendTargetSpec::supports_matmul_tf32)
+      .def_ro("supports_extended_cache_policy", &AscendTargetSpec::supports_extended_cache_policy)
+      .def_ro("supports_atomic_add_bf16", &AscendTargetSpec::supports_atomic_add_bf16)
+      .def_ro("supports_intra_block_pipe_s", &AscendTargetSpec::supports_intra_block_pipe_s)
+      .def_ro("max_intra_block_static_event_id", &AscendTargetSpec::max_intra_block_static_event_id)
       .def_prop_ro("supports_packed_fp4_incore",
                    [](const AscendTargetSpec& spec) { return spec.toolchain.supports_packed_fp4_incore; })
       .def_prop_ro("gm_access_granularity_bytes",

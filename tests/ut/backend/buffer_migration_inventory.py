@@ -35,6 +35,15 @@ class MigrationFamily:
     targets: frozenset[backend.BackendType] = _TARGETS
     restricted: frozenset[str] = frozenset()
 
+    # Some families share portable operations and instructions that only A5 emits.
+    a5_only: frozenset[str] = frozenset()
+
+    def operations_on(self, target: backend.BackendType) -> set[str]:
+        if target not in self.targets:
+            return set()
+        ops = set(self.operations)
+        return ops if target == backend.BackendType.Ascend950 else ops - self.a5_only
+
     def declared_status(self, name: str) -> MigrationStatus:
         """Return audit maturity for a member, without asserting form coverage."""
         if name not in self.operations:
@@ -258,6 +267,7 @@ MIGRATION_FAMILIES = (
             "tile.tpush_to_aiv_direct",
         ),
         restricted=frozenset({"tile.move", "tile.cast", "tile.transpose"}),
+        a5_only=frozenset({"tile.tpush_to_aiv_direct"}),
     ),
     MigrationFamily(
         "G13: Views and valid metadata",
@@ -272,6 +282,7 @@ MIGRATION_FAMILIES = (
             "tile.mark_remote_written",
         ),
         restricted=frozenset({"tile.reshape"}),
+        a5_only=frozenset({"tile.mark_remote_written"}),
     ),
     MigrationFamily(
         "G14: Matrix and GEMV",
@@ -367,6 +378,7 @@ MIGRATION_FAMILIES = (
             "system.set_ffts",
             "system.syncall",
         ),
+        a5_only=frozenset({"system.get_buf", "system.rls_buf"}),
     ),
     MigrationFamily(
         "G20: Cross-core pipe ownership",
@@ -405,6 +417,17 @@ MIGRATION_FAMILIES = (
             "pld.system.get_comm_ctx",
             "pld.system.rank",
             "pld.system.nranks",
+        ),
+        a5_only=frozenset(
+            {
+                "pld.system.make_session",
+                "pld.tile.get_async",
+                "pld.tile.put_async",
+                "pld.system.defer_wait_event",
+                "pld.system.wait_event",
+                "pld.tensor.get_async",
+                "pld.tensor.put_async",
+            }
         ),
     ),
     MigrationFamily(

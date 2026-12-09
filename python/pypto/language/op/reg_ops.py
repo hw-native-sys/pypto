@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Logical register operations, valid within an A5 InCore/AIV reg_scope."""
+"""Logical register operations, valid within an InCore/AIV reg_scope on backends declaring ir.reg_scope."""
 
 from typing import Any
 

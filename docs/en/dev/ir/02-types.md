@@ -131,6 +131,19 @@ DSL parser is not yet supported.
 
 #### Buffer operator contracts
 
+For a no-split peer FIFO, `buffer.peer_reserve` declares the backing bytes and
+`buffer.peer_reserve_addr` supplies the initializer's scalar address.
+`buffer.peer_pop` writes a payload into the reserve and returns a borrowed
+handle. `buffer.peer_push` reads its payload. `buffer.peer_free` releases the
+oldest outstanding pop on its pipe. Subviews and reshapes inherit the borrow's
+lifetime. Each pop uses the reserve bound by its dominating pipe initializer.
+The payload must fit one slot, and the outstanding pop count must fit the local
+depth. Simultaneous borrows on different pipes require disjoint ring storage.
+A borrow can span nested statement sequences in the same straight-line region
+and must be released before leaving that region. The verifier checks reads
+after release on explicit Buffer IR. Default FIFO kernels still use the Tile
+path for native emission.
+
 Registrations default to `OpIRStage::Functional`. Internal buffer operators
 explicitly select `OpIRStage::Buffer` and `set_internal_only()`. Their output
 arity is declared: zero requires `VoidType`, one a native result, and multiple

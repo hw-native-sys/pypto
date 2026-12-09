@@ -34,7 +34,7 @@ std::string DataTypeToMLIR(DataType dtype);
 bool UsesImplicitColumnTensorLayout(const ir::TensorType& tensor);
 
 /// Emit an opt-in per-matmul HF32 attribute, rejecting unsupported targets.
-std::string FormatMatmulTf32Attr(const ir::CallPtr& call, const std::string& target_arch);
+std::string FormatMatmulTf32Attr(const ir::CallPtr& call, bool supports_tf32);
 
 /// Convert MemorySpace to PTO address space string (e.g., Vec -> "vec", DDR -> "gm")
 std::string MemorySpaceToMLIR(ir::MemorySpace space);

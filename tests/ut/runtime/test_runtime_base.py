@@ -14,6 +14,8 @@ the two subclass hooks (``_require_ready`` / ``_prepare_init``) with an in-test
 dict-backed subclass — no ``simpler`` package or device required.
 """
 
+from collections.abc import Sequence
+
 import pytest
 import torch
 from pypto.runtime import ChipWorker, DeviceTensor, Worker
@@ -45,6 +47,19 @@ class FakeHandle(Worker):
         self.freed: list[int] = []
         self.free_calls: list[tuple[int, int]] = []  # (ptr, worker_id)
         self.fail_copy = False
+
+    def alloc_tensor(
+        self,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+        *,
+        init: torch.Tensor | None = None,
+        worker_id: int = 0,
+        exportable: bool = False,
+    ) -> DeviceTensor:
+        tensor = super().alloc_tensor(shape, dtype, init=init, worker_id=worker_id, exportable=exportable)
+        assert isinstance(tensor, DeviceTensor)
+        return tensor
 
     def malloc(self, nbytes: int, *, worker_id: int = 0, exportable: bool = False) -> int:
         ptr = self._next_ptr

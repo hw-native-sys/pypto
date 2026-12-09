@@ -32,6 +32,19 @@ namespace pypto {
 namespace ir {
 namespace cross_core_pipe {
 
+/// The consumer address and physical local slot layout from a pipe initializer.
+struct ReceiveRing {
+  // Non-owning SSA identity of the address operand. A literal has no identity even with known geometry.
+  const Var* address = nullptr;
+  int pipe_id = 0;
+  int local_slots = 1;
+  int slot_bytes = 0;
+
+  [[nodiscard]] int64_t StorageBytes() const { return int64_t{local_slots} * slot_bytes; }
+};
+
+std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer);
+
 struct PipeDirectionMetadata {
   bool has_ops = false;
   bool has_inconsistent_slot_size = false;

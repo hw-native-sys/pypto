@@ -36,7 +36,7 @@ from pypto._target import (
 )
 from pypto.backend import BackendType
 from pypto.pypto_core.ir import ParamDirection, Program, Role, level_to_linqu_level
-from pypto.runtime.device_tensor import DeviceTensor, StackedDeviceTensor
+from pypto.runtime.device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
 
 from ._artifact_metadata import (
     _DISTRIBUTED_META_FILENAME,
@@ -543,7 +543,7 @@ class DistributedCompiledProgram:
         has_return = len(return_types) > 0
         return_style = has_return and len(args) == n_inputs
 
-        if any(isinstance(arg, (DeviceTensor, StackedDeviceTensor)) for arg in args):
+        if any(isinstance(arg, (DeviceTensor, MpiDeviceTensor, StackedDeviceTensor)) for arg in args):
             raise TypeError(
                 "One-shot DistributedCompiledProgram calls cannot accept DeviceTensor or "
                 "StackedDeviceTensor: their Buffer/provenance must belong to the same prepared "
@@ -591,6 +591,7 @@ class DistributedCompiledProgram:
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
         startup_timeout_s: float | None = None,
+        l2_transport: str | None = None,
     ) -> "DistributedWorker":
         """Prepare a reusable L3 execution handle (setup once, dispatch many).
 
@@ -666,6 +667,7 @@ class DistributedCompiledProgram:
             startup_timeout_s: Optional positive finite bound, in seconds, for
                 the forked worker hierarchy to report startup readiness. ``None``
                 keeps Simpler's default timeout.
+            l2_transport: Set to ``"mailbox"`` for applications that require local device pointers.
 
         Returns:
             A :class:`DistributedWorker`; use it as a context manager or call
@@ -683,6 +685,7 @@ class DistributedCompiledProgram:
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,
             startup_timeout_s=startup_timeout_s,
+            l2_transport=l2_transport,
         )
 
     @staticmethod

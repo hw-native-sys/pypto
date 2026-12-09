@@ -34,6 +34,7 @@
  */
 
 #include "pypto/backend/ascend/950/backend_950.h"
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 
 namespace pypto {
@@ -43,6 +44,7 @@ static const bool kOpsRegistered = [] {
   RegisterSelectOps(Backend950::Instance(), AscendPtoTarget::kA5);
   RegisterCastOps(Backend950::Instance(), AscendPtoTarget::kA5);
   RegisterPTOOps(Backend950::Instance(), AscendPtoTarget::kA5);
+  RegisterAscendFrontendOpSupport(Backend950::Instance());
   return true;
 }();
 

@@ -20,7 +20,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
 
 from . import _arguments, _ast_analysis
-from ._call_syntax import GRAPH_DISPATCH_KEYWORDS, PLACEMENT_KEYWORDS, dependency_call
+from ._call_syntax import GRAPH_DISPATCH_KEYWORDS, PLACEMENT_KEYWORDS, dependency_call, unwrap_call_arg_marker
 from .specializer import (
     DynDim,
     free_name_source,
@@ -133,6 +133,7 @@ def arg_ref(arg: ast.expr) -> str | SlicedArg | None:
       are not counted.
     - anything else (literal, attribute, computed expr) → ``None``.
     """
+    arg = unwrap_call_arg_marker(arg)
     if isinstance(arg, ast.Name):
         return arg.id
     if isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name):
@@ -219,6 +220,10 @@ def _fold_call_site_constant(
     """
     from .specializer import constant_source  # noqa: PLC0415
 
+    # The Python marker returns its operand unchanged, so eval would accept a
+    # marked literal even though no_dep only applies to runtime arguments.
+    if unwrap_call_arg_marker(arg) is not arg:
+        return None
     if isinstance(arg, ast.Name):
         forwarded = caller_constexpr.get(arg.id)
         if forwarded is not None:

@@ -71,6 +71,23 @@ def dependency_call(node: ast.AST) -> ast.Call | None:
     )
 
 
+def unwrap_call_arg_marker(node: ast.expr) -> ast.expr:
+    """Peel nested no_dep markers for metadata inference without changing the AST."""
+    while isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords:
+        func = node.func
+        # Keep the accepted spellings aligned with CallParser.match_call_arg_marker.
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "no_dep"
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "pl"
+        ) or (isinstance(func, ast.Name) and func.id == "no_dep"):
+            node = node.args[0]
+        else:
+            break
+    return node
+
+
 def call_operand(call: ast.Call, index: int | None, name: str) -> ast.expr | None:
     """The argument ``call`` binds to parameter ``name``.
 

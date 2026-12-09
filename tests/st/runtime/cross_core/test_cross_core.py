@@ -325,6 +325,63 @@ def c2v_nosplit(
     return c
 
 
+def _c2v_receive_wrap_case(dynamic_wait):
+    @pl.jit.incore(level=pl.Level.AIC)
+    def cube(x: pl.Tensor[[48, 16], pl.FP16]):
+        peer = pl.import_peer_buffer(name="ring", peer_func="vector")
+        pl.aic_initialize_pipe(
+            peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        right = pl.load(x, [0, 0], [16, 16])
+        for i in pl.unroll(3):
+            left = pl.load(x, [16 * i, 0], [16, 16])
+            pl.tpush_to_aiv(pl.matmul(left, right), split=0)
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def vector(out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]):
+        ring = pl.reserve_buffer(name="ring", size=2048, base=4096)
+        pl.aiv_initialize_pipe(
+            ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        if dynamic_wait:
+            event = pl.tile.get_block_idx() % 8
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, event)
+        # Three distinct receive sites wrap the two-slot ring.
+        for i in pl.unroll(3):
+            value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+            doubled = pl.add(value, value)
+            pl.tfree_to_aic(value)
+            out = pl.store(doubled, [16 * i, 0], out)
+        return out
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def paired(x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]):
+        cube(x)
+        return vector(out)
+
+    @pl.jit(auto_scope=False)
+    def main(x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]):
+        with pl.spmd(1):
+            out = paired(x, out)
+        return out
+
+    def golden(tensors):
+        x = tensors["x"].float()
+        return 2 * (x @ x[:16])
+
+    name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
+    return st.case(
+        main, torch.randn(48, 16, dtype=torch.float16), torch.zeros(48, 16), name=name, golden=golden
+    )
+
+
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@st.cases(_c2v_receive_wrap_case(False), _c2v_receive_wrap_case(True))
+def test_c2v_receive_wrap(case_run):
+    case_run.assert_passed()
+
+
 class C2VNoSplitTest(PTOTestCase):
     """Cross-core C2V no-split: c += a @ b (parallel over N in blocks)."""
 

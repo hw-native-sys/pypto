@@ -844,6 +844,59 @@ std::vector<std::optional<size_t>> TraceIndexedExprsToParamIndices(
   return result;
 }
 
+// Gather every return site's positions before tracing with one shared memo.
+// Only strict queries supply logical slot types: each site can then use flat
+// operands or one packed tuple. Rewrite queries retain their original operands
+// and never gain analysis-only projections that could erase call effects.
+std::vector<std::optional<size_t>> TraceReturnSiteParamIndices(
+    const BodyIndexCollector& index, const ParamIndexMap& param_indices, const ProgramPtr& program,
+    const std::vector<TypePtr>* logical_types = nullptr) {
+  const size_t arity = logical_types ? logical_types->size() : index.first_return->value_.size();
+  auto matches_slot = [&](const TypePtr& actual, size_t position) {
+    if (!logical_types) return true;
+    const auto& expected = (*logical_types)[position];
+    const bool nested = IsA<TupleType>(expected);
+    if (IsA<TupleType>(actual) != nested) return false;
+    if (!nested) return true;
+    // A nested tuple is one whole slot. Exact type comparison distinguishes
+    // it from an outer packing tuple, including ambiguous singleton tuples;
+    // incompatible nested types stay unknown rather than guessing a flattening.
+    auto& comparisons = Ctx().type_comparisons;
+    if (!comparisons) comparisons.emplace();
+    return comparisons->Equal(actual, expected);
+  };
+  std::vector<ExprPtr> values;
+  values.reserve(index.returns.size() * arity);
+  for (const auto& ret : index.returns) {
+    bool flat = ret->value_.size() == arity;
+    for (size_t i = 0; flat && i < arity; ++i) flat = matches_slot(ret->value_[i]->GetType(), i);
+    if (flat) {
+      values.insert(values.end(), ret->value_.begin(), ret->value_.end());
+      continue;
+    }
+    const auto tuple_type =
+        logical_types && ret->value_.size() == 1 ? As<TupleType>(ret->value_[0]->GetType()) : nullptr;
+    if (!tuple_type || tuple_type->types_.size() != arity) {
+      return std::vector<std::optional<size_t>>(arity);
+    }
+    for (size_t i = 0; i < arity; ++i) {
+      if (!matches_slot(tuple_type->types_[i], i)) return std::vector<std::optional<size_t>>(arity);
+      values.push_back(std::make_shared<TupleGetItemExpr>(ret->value_[0], static_cast<int>(i), ret->span_));
+    }
+  }
+  // Only unanimous per-position identities survive. An unknown element does
+  // not discard other elements whose identities were independently proved.
+  const auto maps = TraceIndexedExprsToParamIndices(values, index, param_indices, program);
+  std::vector<std::optional<size_t>> result(arity);
+  std::copy_n(maps.begin(), arity, result.begin());
+  for (size_t offset = arity; offset < maps.size(); offset += arity) {
+    for (size_t pos = 0; pos < arity; ++pos) {
+      if (result[pos] != maps[offset + pos]) result[pos] = std::nullopt;
+    }
+  }
+  return result;
+}
+
 // Expand a return that forwards a multi-result call's *whole tuple*:
 //
 //     result = self.inner(...)   # TupleType, N results
@@ -1011,6 +1064,11 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
   }
   if (!index.first_return || index.first_return->value_.empty()) {
     if (IsWrapperType(func->func_type_)) {
+      // The implicit-wrapper map describes whole declared return slots. A
+      // tuple slot's parameter identity does not prove any element is that
+      // complete parameter. Keep element projection unknown until the wrapper
+      // analysis provides an element map; ordinary slot queries stay precise.
+      if (project_tuple) return record({});
       return record(MapWrapperReturnToParams(func, program));
     }
     return record({});
@@ -1031,44 +1089,24 @@ std::vector<std::optional<size_t>> ReturnedParamIndicesImpl(const FunctionPtr& f
   const size_t declared_arity = func->return_types_.size();
   auto param_indices = IndexParams(func->params_);
   const auto tuple_type = rets.size() == 1 ? As<TupleType>(rets.front()->GetType()) : nullptr;
-  // The strict HOST query binds the same elements when a single tuple value
-  // implements a flat return signature. Other consumers keep the existing
-  // flat expansion, which may rewrite returns and must preserve effects.
-  const bool strict_flat_tuple = ctx.require_terminal_returns && declared_arity > 1 && tuple_type &&
-                                 tuple_type->types_.size() == declared_arity;
-  if (project_tuple || strict_flat_tuple) {
-    if (index.returns.size() != 1 || !tuple_type) return record({});
-    std::vector<ExprPtr> projections;
-    projections.reserve(tuple_type->types_.size());
-    for (size_t i = 0; i < tuple_type->types_.size(); ++i) {
-      projections.push_back(
-          std::make_shared<TupleGetItemExpr>(rets[0], static_cast<int>(i), index.first_return->span_));
-    }
-    return record(TraceIndexedExprsToParamIndices(projections, index, param_indices, program));
+  // Strict analysis normalizes each site's representation against logical
+  // output slots, never against whichever shape the first return happens to use.
+  // The specialized C++ tuple query retains its existing inferred-tuple fallback.
+  if (project_tuple) {
+    const auto declared_tuple = HasSingleTupleReturn(func) ? As<TupleType>(func->return_types_[0]) : nullptr;
+    const auto projected_type = declared_tuple ? declared_tuple : tuple_type;
+    if (!projected_type) return record({});
+    return record(TraceReturnSiteParamIndices(index, param_indices, program, &projected_type->types_));
+  }
+  if (ctx.require_terminal_returns && declared_arity > 1) {
+    return record(TraceReturnSiteParamIndices(index, param_indices, program, &func->return_types_));
   }
   if (index.returns.size() > 1) {
-    // Trace all branch returns in one batch, sharing the indexed body and
-    // variable memo. Only unanimous per-position storage identities may be
-    // canonicalized; taking the first core branch would silently guess.
     const size_t arity = rets.size();
     if (declared_arity != 0 && arity != declared_arity) {
       return record(std::vector<std::optional<size_t>>(declared_arity));
     }
-    std::vector<ExprPtr> values;
-    values.reserve(index.returns.size() * arity);
-    for (const auto& ret : index.returns) {
-      if (ret->value_.size() != arity) return record(std::vector<std::optional<size_t>>(arity));
-      values.insert(values.end(), ret->value_.begin(), ret->value_.end());
-    }
-    const auto maps = TraceIndexedExprsToParamIndices(values, index, param_indices, program);
-    std::vector<std::optional<size_t>> result(arity);
-    std::copy_n(maps.begin(), arity, result.begin());
-    for (size_t offset = arity; offset < maps.size(); offset += arity) {
-      for (size_t pos = 0; pos < arity; ++pos) {
-        if (result[pos] != maps[offset + pos]) result[pos] = std::nullopt;
-      }
-    }
-    return record(result);
+    return record(TraceReturnSiteParamIndices(index, param_indices, program));
   }
   if (rets.size() == 1 && declared_arity > 1) {
     if (auto tuple_var = AsVarLike(rets[0])) {
@@ -1112,6 +1150,23 @@ std::vector<std::optional<size_t>> ReturnedTupleElementParamIndices(const Functi
                                                                     const ProgramPtr& program) {
   ScopedTraceCache guard(/*require_terminal_returns=*/true);
   return CachedReturnedParamIndices(func, program, /*project_tuple=*/true);
+}
+
+std::vector<std::optional<size_t>> DeliveredParamIndices(const FunctionPtr& func, const ProgramPtr& program) {
+  if (!func) return {};
+  // Strict queries may inspect inline calls because this API never rewrites
+  // their expressions. Keep that policy separate from normalization queries.
+  ScopedTraceCache guard(/*require_terminal_returns=*/true);
+  const bool project_tuple = HasSingleTupleReturn(func);
+  const size_t arity =
+      project_tuple ? As<TupleType>(func->return_types_.front())->types_.size() : func->return_types_.size();
+  auto result = CachedReturnedParamIndices(func, program, project_tuple);
+  // A missing proof (including no recognizable return) does not remove a value
+  // from the declared caller-visible result. Preserve its unknown position.
+  // Annotationless functions have no declared arity; retain the existing
+  // inferred return map instead of truncating proven values to zero slots.
+  if (!func->return_types_.empty()) result.resize(arity);
+  return result;
 }
 
 // Locate the topmost ReturnStmt. Fast path: a function body is normally a

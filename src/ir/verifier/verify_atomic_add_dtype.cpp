@@ -9,26 +9,30 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <any>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/ascend/ascend_fixpipe_spec.h"
-#include "pypto/backend/ascend/ascend_pto_ops.h"
-#include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_config.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
+#include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -97,25 +101,34 @@ class AtomicAddDtypeVisitor : public IRVisitor {
 
     // Deducers enforce the backend-neutral atomic dtype set.
     if (tensor_type->dtype_ != DataType::BF16) return;
-    if (!RejectsAtomicAdd(call)) return;
-
-    diagnostics_.emplace_back(
-        DiagnosticSeverity::Error, "AtomicAddDtypeValid", /*error_code=*/1,
-        "atomic-add into a bf16 global tensor is not supported on the '" +
-            backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch +
-            "' backend (function '" + func_name_ +
-            "'). This write requires the Ascend910 (A2/A3) profile for bf16 atomic-add. "
-            "Accumulate into an fp32 tensor and cast to bf16 after the reduction "
-            "instead.",
-        call->span_);
+    const auto support = AtomicAddSupport(call, tensor_type);
+    if (support.status == backend::OpSupportStatus::Unsupported) {
+      diagnostics_.emplace_back(
+          DiagnosticSeverity::Error, "AtomicAddDtypeValid", 1,
+          "Function '" + func_name_ + "' on backend '" + backend_->GetTargetName() + "': " + support.reason,
+          call->span_);
+    }
   }
 
-  [[nodiscard]] bool RejectsAtomicAdd(const CallPtr& call) const {
-    const auto target = backend_->RequireExtension<backend::AscendFixpipeSpec>().target;
-    if (IsOp(call, "tile.store") || IsOp(call, "tensor.assemble")) {
-      return !backend::SupportsAscendLocalBf16AtomicAdd(*backend_, target);
-    }
-    return !backend::SupportsAscendRemoteBf16AtomicAdd(target);
+  [[nodiscard]] backend::OpSupportResult AtomicAddSupport(const CallPtr& call,
+                                                          const TensorTypePtr& dest) const {
+    if (!IsOp(call, "tile.store")) return backend_->CheckOpSupport(call);
+    // A local store also checks cache policy, FIXPIPE and NZ layout. Isolate
+    // its atomic dtype rule so unrelated failures keep their own diagnostic.
+    const auto& span = call->span_;
+    const std::vector<int64_t> shape{1, 1};
+    auto src = std::make_shared<Var>(
+        "src", std::make_shared<TileType>(shape, dest->dtype_, std::nullopt, std::nullopt, MemorySpace::Vec),
+        span);
+    auto output =
+        std::make_shared<Var>("dst", std::make_shared<TensorType>(shape, dest->dtype_, std::nullopt), span);
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    auto offsets = std::make_shared<MakeTuple>(std::vector<ExprPtr>{zero, zero}, span);
+    auto write = std::make_shared<Call>(
+        OpRegistry::GetInstance().GetOp("tile.store"), std::vector<ExprPtr>{src, offsets, output},
+        std::vector<std::pair<std::string, std::any>>{{"atomic", static_cast<int>(AtomicType::kAdd)}},
+        output->GetType(), span);
+    return backend_->CheckOpSupport(write);
   }
 
   std::vector<Diagnostic>& diagnostics_;

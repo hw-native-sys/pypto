@@ -31,9 +31,13 @@ namespace pypto::backend {
 
 enum class OpSupportStatus { Supported, Unsupported, Unknown };
 
+// Identifies failures also diagnosed by a dedicated structural verifier.
+enum class OpSupportIssue { General, AtomicAddDtype };
+
 struct OpSupportResult {
   OpSupportStatus status;
   std::string reason;
+  OpSupportIssue issue = OpSupportIssue::General;
 };
 
 using BackendOpSupportFunc = std::function<OpSupportResult(const std::shared_ptr<const ir::Call>&)>;

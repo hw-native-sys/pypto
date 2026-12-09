@@ -362,6 +362,7 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_acc_to_gm_store.cpp
     src/ir/verifier/verify_fixpipe_epilogue.cpp
     src/ir/verifier/verify_atomic_add_dtype.cpp
+    src/ir/verifier/verify_backend_capabilities.cpp
     src/ir/verifier/verify_acc_store_phase.cpp
     src/ir/verifier/verify_no_scalar_kernel_return.cpp
     src/ir/verifier/warning_in_param_written.cpp
@@ -456,6 +457,7 @@ set(PYPTO_SOURCES
     src/backend/ascend/ascend_reg_spec.cpp
     src/backend/ascend/ascend_simt_spec.cpp
     src/backend/ascend/ascend_sync_resources.cpp
+    src/backend/ascend/ascend_capabilities.cpp
     src/backend/ascend/ascend_target_spec.cpp
     src/backend/ascend/ascend_urma_spec.cpp
     src/backend/ascend/isa_macro_resources.cpp

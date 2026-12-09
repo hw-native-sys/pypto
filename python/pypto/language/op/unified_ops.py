@@ -1197,6 +1197,8 @@ def quant_mx(
 ) -> tuple[Tensor, Tensor] | tuple[Tile, Tile]:
     """MXFP8/MXFP4 quantization, dispatched for GM tensors and tiles.
 
+    Available as ``pl.mx.quant_mx`` on backends declaring ``ir.mx_quant``.
+
     Tensor calls materialize data and correctly laid-out scale tensors in GM;
     tile calls retain the existing on-chip behavior. Both forms use
     ``group_axis=1`` for A-oriented input and ``group_axis=0`` for B-oriented

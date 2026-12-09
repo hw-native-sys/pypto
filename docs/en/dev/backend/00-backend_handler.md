@@ -28,9 +28,9 @@ Each registers its singleton getter, serialized type name, and enum name with
 2. Give an optional feature or a domain subsystem its own read-only extension.
    Register optional features only on the targets that implement them.
 3. Gate an entire lowering pass in `PopulateLoweringPasses`.
-4. Reserve `AscendTargetSpec` for core target identity. Its three parts are
-   `toolchain`, `kernel_abi`, and `memory`. Keep domain-specific workarounds with
-   their subsystem so the target spec never needs a general `quirks` field.
+4. Keep toolchain, kernel ABI, memory geometry and target-wide parameter limits in
+   `AscendTargetSpec`. Derive capability descriptors from existing extensions and
+   op registrations. Add a target-spec field only when neither represents the fact.
 
 ## Ascend extensions
 
@@ -70,7 +70,9 @@ A null result means the target does not support that feature.
 
 The architecture-neutral `HardwareLoopCapability` lives in `backend/common/`.
 `PassContext::GetHardwareLoopProfile()` returns its profile when registered.
-Both built-in targets currently use the default unsupported profile.
+Both built-in targets use the default unsupported profile for generic loops. Ascend950 also
+exposes `ir.hardware_loop` through `AscendRegSpec` because VPTO VF lowering implements
+`pl.hardware_loop` inside `pl.reg_scope()`. Ascend910 has neither extension.
 
 ## Ascend kernel ABI
 
@@ -99,9 +101,15 @@ Pass an explicit backend to `PassManager.get_strategy(backend=target)` to select
 Otherwise the manager uses the active context or configured backend. Inspecting a standalone
 pipeline before target selection uses the 910 recipe and leaves global configuration unset.
 
+## Frontend support contract
+
+Each backend publishes open `BackendCapability` descriptors through `GetCapabilities()`. The IR dialect owns `ir.*` IDs. Architecture families own their own namespaces. `HasCapability(id)` returns false for unknown IDs. Python enumerates `get_built_in_backends()` and reads these same descriptors.
+
+Name and call queries resolve codegen registrations first, frontend support rules second, then the family’s `CheckLoweredOpSupport`. Register a rule for a composite operation before it is lowered. A name-only query passes a null call. Use `CheckTypeSupport`, `CheckStmtSupport` and `CheckFunctionSupport` for types, scopes and signatures. `Unsupported` carries a diagnostic reason. Return `Unknown` for evidence that becomes available after lowering.
+
 ## Registered operator rules
 
-`Backend::CheckOpSupport(op_name)` checks registration on the selected backend.
+`Backend::CheckOpSupport(op_name)` checks availability on the selected backend.
 `Backend::CheckOpSupport(call)` also evaluates the registered operand rule, when present.
 The shared registrations in `src/backend/ascend/pto_ops_*.cpp` bind `AscendPtoTarget`
 when each backend registers its operators. For example, both targets register

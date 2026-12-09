@@ -255,8 +255,10 @@ TypePtr DeduceTileSliceType(const std::vector<ExprPtr>& args,
     tile_view.fractal = src_v.fractal;
     tile_view.pad = src_v.pad;
     tile_view.compact = src_v.compact;
-  } else if (tile_type->dtype_.IsPackedFp4()) {
-    // Slicing a packed column still leaves both nibbles on the parent's packing axis.
+  } else if (tile_type->dtype_.IsPackedFp4() || tile_type->memory_space_ == MemorySpace::Left ||
+             tile_type->memory_space_ == MemorySpace::Right) {
+    // A view preserves its L0 operand's physical layout and the packing axis
+    // of a packed column, even when that layout is implicit on the source.
     tile_view_semantics::SetTileLayout(
         tile_view, tile_view_semantics::GetImplicitTileLayout(tile_type->shape_, tile_type->memory_space_));
   } else {

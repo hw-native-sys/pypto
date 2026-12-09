@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <typeindex>
 #include <typeinfo>
 #include <unordered_map>
@@ -25,6 +26,7 @@
 #include <vector>
 
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/capability.h"
 #include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/core/common.h"
@@ -47,6 +49,10 @@ class ResourceCatalog;
 
 namespace ir {
 class PassPipeline;
+class Function;
+using FunctionPtr = std::shared_ptr<const Function>;
+class Stmt;
+using StmtPtr = std::shared_ptr<const Stmt>;
 class Call;
 using CallPtr = std::shared_ptr<const Call>;
 }  // namespace ir
@@ -274,6 +280,19 @@ class Backend {
   [[nodiscard]] const BackendOpInfo* GetOpInfo(const std::string& op_name) const;
 
   /// A name queries registration. A call additionally checks the registered operand rule.
+  [[nodiscard]] virtual std::vector<BackendCapability> GetCapabilities() const { return {}; }
+  [[nodiscard]] bool HasCapability(std::string_view capability_id) const;
+  void RegisterOpSupportRule(const std::string& op_name, BackendOpSupportFunc func);
+  [[nodiscard]] virtual OpSupportResult CheckTypeSupport(const ir::TypePtr&, bool) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+  [[nodiscard]] virtual OpSupportResult CheckStmtSupport(const ir::StmtPtr&, bool) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+  [[nodiscard]] virtual OpSupportResult CheckFunctionSupport(const ir::FunctionPtr&) const {
+    return {OpSupportStatus::Supported, ""};
+  }
+
   [[nodiscard]] OpSupportResult CheckOpSupport(const std::string& op_name) const;
   [[nodiscard]] OpSupportResult CheckOpSupport(const ir::CallPtr& call) const;
   [[nodiscard]] std::optional<OpAliasRule> GetOpAliasRule(const ir::CallPtr& call) const;
@@ -419,6 +438,9 @@ class Backend {
   [[nodiscard]] const SoC& GetSoC() const { return *soc_; }
 
  protected:
+  [[nodiscard]] virtual OpSupportResult CheckLoweredOpSupport(const std::string& op_name,
+                                                              const ir::CallPtr& call) const;
+
   /**
    * @brief Construct backend with SoC
    *
@@ -444,6 +466,8 @@ class Backend {
   std::unordered_map<std::string, BackendOpInfo> backend_op_registry_{};
 
  private:
+  OpSupportResult ResolveOpSupport(const std::string& op_name, const ir::CallPtr& call) const;
+  std::unordered_map<std::string, BackendOpSupportFunc> frontend_op_support_registry_;
   std::unordered_map<std::type_index, const void*> extensions_{};
 };
 

@@ -23,6 +23,7 @@
 #include <queue>
 #include <set>
 #include <string>
+#include <string_view>
 #include <typeindex>
 #include <unordered_map>
 #include <utility>
@@ -454,22 +455,38 @@ void Backend::FinalizeOpRegistration(const std::string& op_name, BackendCodegenF
                     std::move(alias_rule_func)};
 }
 
-OpSupportResult Backend::CheckOpSupport(const std::string& op_name) const {
-  if (!GetOpInfo(op_name)) {
-    return {OpSupportStatus::Unsupported, op_name + " is not supported on backend '" + GetTypeName() + "'"};
+bool Backend::HasCapability(std::string_view capability_id) const {
+  const auto descriptors = GetCapabilities();
+  return std::any_of(descriptors.begin(), descriptors.end(),
+                     [&](const auto& descriptor) { return descriptor.id == capability_id; });
+}
+
+void Backend::RegisterOpSupportRule(const std::string& op_name, BackendOpSupportFunc func) {
+  CHECK(func && frontend_op_support_registry_.emplace(op_name, std::move(func)).second)
+      << "Expected one nonempty frontend support rule for '" << op_name << "'";
+}
+
+OpSupportResult Backend::CheckLoweredOpSupport(const std::string& op_name, const ir::CallPtr&) const {
+  return {OpSupportStatus::Unsupported, op_name + " is not supported on backend '" + GetTypeName() + "'"};
+}
+
+OpSupportResult Backend::ResolveOpSupport(const std::string& op_name, const ir::CallPtr& call) const {
+  if (const auto* info = GetOpInfo(op_name)) {
+    if (call && info->check_support_func) return (*info->check_support_func)(call);
+    return {OpSupportStatus::Supported, ""};
   }
-  return {OpSupportStatus::Supported, ""};
+  const auto it = frontend_op_support_registry_.find(op_name);
+  if (it != frontend_op_support_registry_.end()) return it->second(call);
+  return CheckLoweredOpSupport(op_name, call);
+}
+
+OpSupportResult Backend::CheckOpSupport(const std::string& op_name) const {
+  return ResolveOpSupport(op_name, nullptr);
 }
 
 OpSupportResult Backend::CheckOpSupport(const ir::CallPtr& call) const {
   if (!call || !call->op_) return {OpSupportStatus::Unknown, "call has no operator"};
-  const auto* info = GetOpInfo(call->op_->name_);
-  if (!info) {
-    return {OpSupportStatus::Unsupported,
-            call->op_->name_ + " is not supported on backend '" + GetTypeName() + "'"};
-  }
-  if (info->check_support_func) return (*info->check_support_func)(call);
-  return {OpSupportStatus::Supported, ""};
+  return ResolveOpSupport(call->op_->name_, call);
 }
 
 std::optional<OpAliasRule> Backend::GetOpAliasRule(const ir::CallPtr& call) const {

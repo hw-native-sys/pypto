@@ -23,6 +23,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/transforms/ir_property.h"
+#include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/verifier.h"
 
 namespace pypto {
@@ -83,6 +84,7 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   // (Backend::CheckOpSupport). Decidable on the user's own IR, so
   // it sits in GetStructuralProperties() and fires at pipeline input rather than
   // after a particular pass.
+  Register(IRProperty::BackendCapabilitiesValid, CreateBackendCapabilitiesValidPropertyVerifier);
   Register(IRProperty::AtomicAddDtypeValid, CreateAtomicAddDtypeValidPropertyVerifier);
   // AccStorePhaseValid: the final producer/store unit-flag contract is verified
   // after InlineFunctions, so a final producer returned by an Inline helper is

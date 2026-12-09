@@ -45,7 +45,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
-from .device_tensor import DeviceTensor, alloc_device_tensor, default_init_prep
+from .device_tensor import DeviceTensor, MpiDeviceTensor, alloc_device_tensor, default_init_prep
 
 if TYPE_CHECKING:
     from simpler.buffer_export import BufferExport
@@ -54,6 +54,32 @@ if TYPE_CHECKING:
 
 
 _log = logging.getLogger(__name__)
+
+
+def _has_simpler_device_memory(worker: object) -> bool:
+    return hasattr(type(worker), "device_memory")
+
+
+def allocate_simpler_buffer(
+    worker: Any, nbytes: int, *, worker_id: int | None = None, exportable: bool = False
+) -> Any:
+    """Allocate a byte buffer on the selected chip across Simpler runtime revisions."""
+    options = {"exportable": True} if exportable else {}
+    if _has_simpler_device_memory(worker):
+        return worker.device_memory(worker_id=worker_id).malloc(nbytes, **options)
+    if worker_id is None:
+        return worker.malloc(nbytes, **options)
+    from simpler.task_interface import DataType  # noqa: PLC0415 -- optional native runtime
+
+    return worker.alloc_child_tensor(worker_id, (nbytes,), DataType.UINT8, **options)
+
+
+def release_simpler_buffer(worker: Any, handle: Any, *, worker_id: int | None = None) -> None:
+    """Release the original Buffer through the same chip that allocated it."""
+    if _has_simpler_device_memory(worker):
+        worker.device_memory(worker_id=worker_id).free(handle)
+    else:
+        worker.free(handle)
 
 
 class Worker(ABC):
@@ -261,6 +287,18 @@ class Worker(ABC):
         init: torch.Tensor | None = None,
         worker_id: int = 0,
         exportable: bool = False,
+    ) -> DeviceTensor | MpiDeviceTensor:
+        """Allocate an owned device tensor, optionally initializing it from the host."""
+        return self._alloc_pointer_tensor(shape, dtype, init=init, worker_id=worker_id, exportable=exportable)
+
+    def _alloc_pointer_tensor(
+        self,
+        shape: Sequence[int],
+        dtype: torch.dtype,
+        *,
+        init: torch.Tensor | None,
+        worker_id: int,
+        exportable: bool,
     ) -> DeviceTensor:
         """Allocate a device buffer and (optionally) upload host data.
 

@@ -70,8 +70,7 @@ void BackendRegistry::RegisterSingleton(BackendType type, const std::string& typ
 
 const Backend* BackendRegistry::GetSingleton(BackendType type) const {
   const auto it = singletons_.find(type);
-  CHECK(it != singletons_.end())
-      << "GetBackendInstance: unexpected BackendType (must be Ascend910 or Ascend950)";
+  CHECK(it != singletons_.end()) << "GetBackendInstance: unexpected BackendType " << static_cast<int>(type);
   return it->second.instance;
 }
 

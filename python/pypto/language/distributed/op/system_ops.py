@@ -61,6 +61,9 @@ def make_session(comm_ctx: CommCtx, *, engine: CommEngine = CommEngine.URMA) -> 
 def wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> Scalar:
     """Wait in the issuing kernel for a distributed PUT or GET to complete.
 
+    This IR operation requires a synchronous event-wait lowering. Query
+    ``pl.capabilities.is_supported("pld.system.wait_event", backend)`` before use.
+
     Args:
         event: Completion event returned by the transfer.
         session: Optional originating session for a tile transfer. Omit for tensor GET events.
