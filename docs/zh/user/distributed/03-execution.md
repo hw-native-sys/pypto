@@ -52,7 +52,7 @@ with compiled.prepare() as rt:
 ### 值得了解的 `prepare()` 参数
 
 在支持此默认传输的 Simpler 版本上，独立的 A3 tensor-map L3 默认使用 Direct MPI。
-较早的 Simpler 版本使用 mailbox。使用 Direct MPI 时，
+较早的 Simpler 版本以及编译时未启用 MPI 的 Simpler 绑定均使用 mailbox。使用 Direct MPI 时，
 `rt.alloc_tensor()` 返回 `MpiDeviceTensor`，可传给 `rt.copy_to(device, host)`、
 `rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
 使用连续的 CPU 张量。使用继承的 Host 张量、外部窗口来源或依赖、SubWorker
