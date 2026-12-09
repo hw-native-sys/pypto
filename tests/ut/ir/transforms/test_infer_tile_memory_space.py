@@ -43,6 +43,68 @@ def _reset_backend():
     backend.reset_for_testing()
 
 
+@pytest.mark.parametrize("use", ["matrix", "matrix_and_vec", "alias", "view"])
+def test_nested_matrix_left_yield_requires_unanimous_consumers(use):
+    backend.set_backend_type(BackendType.Ascend950)
+    consumer = {
+        "matrix": "",
+        "matrix_and_vec": "other = pl.add(inner, inner)",
+        "alias": "forwarded = inner",
+        "view": "forwarded = pl.tile.set_validshape(inner, 32, 32)",
+    }[use]
+    yielded = "forwarded" if use in ("alias", "view") else "inner"
+    program = pl.parse_program(f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 32], pl.FP16], flag: pl.Scalar[pl.INT64],
+               out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]) -> pl.Tensor[[32, 32], pl.FP32]:
+        mat = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        if flag < 2:
+            if flag == 1:
+                vec = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded = pl.tile.fillpad_expand(vec, [32, 32])
+                inner = pl.yield_(padded)
+            else:
+                inner = pl.yield_(mat)
+            {consumer}
+            lhs = pl.yield_({yielded})
+        else:
+            if flag == 2:
+                alt = pl.yield_(mat)
+            else:
+                vec2 = pl.load(a, [0, 0], [32, 16], target_memory=pl.Mem.Vec)
+                padded2 = pl.tile.fillpad_expand(vec2, [32, 32])
+                alt = pl.yield_(padded2)
+            lhs = pl.yield_(alt)
+        product = pl.matmul(lhs, mat)
+        result = pl.store(product, [0, 0], out)
+        return result
+""")
+    if use != "matrix":
+        with pytest.raises(ValueError, match="unresolved branch memory spaces"):
+            passes.infer_tile_memory_space()(program)
+        return
+    inferred = passes.infer_tile_memory_space()(program)
+    kernel = next(iter(inferred.functions.values()))
+    assert isinstance(kernel.body, ir.SeqStmts)
+    outer = next(stmt for stmt in kernel.body.stmts if isinstance(stmt, ir.IfStmt))
+    assert isinstance(outer.then_body.stmts, ir.SeqStmts)
+    inner = next(stmt for stmt in outer.then_body.stmts.stmts if isinstance(stmt, ir.IfStmt))
+    for branch in (inner, outer):
+        assert branch.else_body is not None
+        for value in (
+            branch.return_vars[0],
+            branch.then_body.yield_values[0],
+            branch.else_body.yield_values[0],
+        ):
+            assert isinstance(value.type, ir.TileType)
+            assert value.type.memory_space == pl.Mem.Left
+            view = value.type.tile_view
+            assert view is None or view.pad == ir.PadValue.null
+
+
 class TestInferTileMemorySpaceKwargOps:
     """Test memory_space inference for ops that read from target_memory kwarg."""
 

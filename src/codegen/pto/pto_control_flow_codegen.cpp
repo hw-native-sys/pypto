@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -303,11 +304,16 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         const auto else_value = else_yield && i < else_yield->yield_values_.size()
                                     ? ir::AsVarLike(else_yield->yield_values_[i])
                                     : nullptr;
-        if (!tile_type->memref_) {
+        // An L0 operand may be a branch-local producer, a padding-only view,
+        // or another if result. PTOAS must carry the selected descriptor;
+        // copying into a common allocation would require an illegal L0 move.
+        const bool matrix_handle = !emit_tile_addr_ && (tile_type->memory_space_ == ir::MemorySpace::Left ||
+                                                        tile_type->memory_space_ == ir::MemorySpace::Right);
+        if (!tile_type->memref_ || matrix_handle) {
           // If both arms yield the same already-bound descriptor, it dominates
           // the join. Keep its TPOP provenance and runtime valid shape so a
           // subsequent dynamic view can replay directly from that descriptor.
-          if (then_value && else_value) {
+          if (!tile_type->memref_ && then_value && else_value) {
             const auto then_it = fs_.var_to_mlir.find(GetVarKey(then_value));
             const auto else_it = fs_.var_to_mlir.find(GetVarKey(else_value));
             if (then_it != fs_.var_to_mlir.end() && else_it != fs_.var_to_mlir.end() &&
@@ -316,10 +322,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
               continue;
             }
           }
-          // A borrowed FIFO value has no address for a phi allocation. Carry
-          // its tile handle through the branch instead of allocating storage
-          // disconnected from the receive. Normalize the yielded view types
-          // below, since tpop handles and zero-copy views differ in validity.
+          // Carry the chosen handle through scf.if. Normalize the view at each
+          // yield, since allocation and view handles may encode validity differently.
           const auto ret_name = NewNamedTemp(return_var->name_hint_);
           const auto ret_type = GetViewTileBufTypeStringFromTileType(tile_type);
           BindVarToMlir(return_var, ret_name);
@@ -477,7 +481,18 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         if (returns_via_scf[i]) {
           auto value = branch_yields[i];
           if (auto tile_type = As<TileType>(op->return_vars_[i]->GetType())) {
-            value = EnsureTileView(value, GetSSATileBufType(value), tile_type, "if_borrow_view");
+            const auto source_type = GetSSATileBufType(value);
+            const auto result_type = GetSSATileBufType(GetVarName(op->return_vars_[i]));
+            std::optional<std::pair<std::string, std::string>> extents;
+            // A fresh dynamic treshape descriptor inherits the address only.
+            // Restore its valid rectangle before passing it out of this arm.
+            if (tile_type->memref_ && source_type != result_type &&
+                result_type.find("v_row=?") != std::string::npos) {
+              const auto fields = ComputeAllocTileFields(tile_type);
+              extents.emplace(fields.valid_row_ssa, fields.valid_col_ssa);
+            }
+            value = EnsureTileView(value, source_type, tile_type,
+                                   tile_type->memref_ ? "if_matrix_view" : "if_borrow_view", extents);
           }
           if (As<TileType>(op->return_vars_[i]->GetType())) {
             // Both branch values must describe the same dominating receive and

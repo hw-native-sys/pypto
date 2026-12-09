@@ -41,9 +41,12 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
+#include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
+#include "pypto/ir/transforms/utils/tile_conversion_utils.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -84,6 +87,46 @@ bool ShouldOverrideDemand(MemorySpace existing, MemorySpace incoming) {
 class DemandCollector : public IRVisitor {
  public:
   [[nodiscard]] const std::map<VarPtr, MemorySpace>& GetDemands() const { return demands_; }
+
+  // Left and Right are terminal buffers. A phi may be placed there only when
+  // every use accepts the same operand space. Ordinary load-placement
+  // preferences (which pick a winner among competing consumers) are weaker.
+  [[nodiscard]] std::optional<MemorySpace> MatrixOperandJoin(const VarPtr& var) const {
+    auto it = phi_uses_.find(var);
+    if (it == phi_uses_.end() || it->second.total != it->second.matching) return std::nullopt;
+    return it->second.target;
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& var = op->return_vars_[i];
+      if (!As<TileType>(var->GetType())) continue;
+      phi_uses_.try_emplace(var);
+      for (const auto& body : {op->then_body_, op->else_body_}) {
+        if (!body || i >= body->yield_values_.size()) continue;
+        auto source = AsVarLike(body->yield_values_[i]);
+        if (phi_uses_.count(source)) phi_edges_.emplace_back(var, source);
+      }
+    }
+  }
+
+  // Nested results are visited before their enclosing yields. Walk the edges
+  // backwards so a forwarding use counts only after all outer uses agree.
+  void PropagateThroughPhiYields() {
+    for (auto it = phi_edges_.rbegin(); it != phi_edges_.rend(); ++it) {
+      if (auto target = MatrixOperandJoin(it->first)) {
+        RecordMatrixUse(phi_uses_.at(it->second), *target);
+      }
+    }
+  }
+
+  void VisitExpr_(const VarPtr& op) override {
+    if (auto it = phi_uses_.find(op); it != phi_uses_.end()) {
+      ++it->second.total;
+    }
+    IRVisitor::VisitExpr_(op);
+  }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (auto call = As<Call>(op->value_)) {
@@ -129,6 +172,18 @@ class DemandCollector : public IRVisitor {
   }
 
  private:
+  struct PhiUses {
+    std::optional<MemorySpace> target;
+    size_t total = 0;
+    size_t matching = 0;
+  };
+  static void RecordMatrixUse(PhiUses& uses, MemorySpace target) {
+    if (!uses.target) uses.target = target;
+    if (uses.target == target) ++uses.matching;
+  }
+
+  std::vector<std::pair<VarPtr, VarPtr>> phi_edges_;
+  std::map<VarPtr, PhiUses> phi_uses_;
   std::map<VarPtr, MemorySpace> demands_;
   // `dst -> src` demand edges -- ops with OutputMemoryInheritsInput(), plus each
   // loop carry's `iter_arg -> init` -- captured in program order. Walked in
@@ -151,6 +206,10 @@ class DemandCollector : public IRVisitor {
       // the canonical choice first (e.g. tile.store uses {Vec, Acc} — a Vec
       // producer needs no move, and Acc-origin tiles keep their space).
       MemorySpace demand = allowed[0];
+      if (auto phi = phi_uses_.find(var);
+          phi != phi_uses_.end() && (demand == MemorySpace::Left || demand == MemorySpace::Right)) {
+        RecordMatrixUse(phi->second, demand);
+      }
       auto [it, inserted] = demands_.try_emplace(var, demand);
       if (!inserted && ShouldOverrideDemand(it->second, demand)) {
         it->second = demand;
@@ -206,7 +265,7 @@ class DemandCollector : public IRVisitor {
 
 class TileMemorySpaceAnalyzer : public IRVisitor {
  public:
-  TileMemorySpaceAnalyzer(const std::vector<VarPtr>& params, const std::map<VarPtr, MemorySpace>& demands,
+  TileMemorySpaceAnalyzer(const std::vector<VarPtr>& params, const DemandCollector& demands,
                           FunctionType func_type, ProgramPtr program)
       : demands_(demands), program_(std::move(program)) {
     for (const auto& var : params) {
@@ -236,6 +295,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   }
 
   [[nodiscard]] const std::map<VarPtr, MemorySpace>& GetVarMemory() const { return var_memory_; }
+  [[nodiscard]] const std::map<VarPtr, MemorySpace>& GetOperandJoins() const { return operand_joins_; }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     std::vector<ExprPtr> aliases;
@@ -282,6 +342,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       // alias. The Python frontend emits these when eliding no-op
       // tensor.fillpad(pad=zero) calls whose input already has a matching
       // valid_shape — the alias is value-identical to its source.
+      CheckResolved(src_var);
       auto src_it = var_memory_.find(src_var);
       if (src_it != var_memory_.end()) {
         var_memory_[op->var_] = src_it->second;
@@ -343,12 +404,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     for (const auto& iter_arg : iter_args) {
       if (!As<TileType>(iter_arg->GetType())) continue;
       if (auto init_var = AsVarLike(iter_arg->initValue_)) {
-        if (auto it = var_memory_.find(init_var); it != var_memory_.end()) {
-          var_memory_[iter_arg] = it->second;
-        } else if (auto init_tile_type = As<TileType>(init_var->GetType());
-                   init_tile_type && init_tile_type->memory_space_.has_value()) {
-          var_memory_[iter_arg] = *init_tile_type->memory_space_;
-        }
+        if (auto space = ControlFlowSpace(init_var)) var_memory_[iter_arg] = *space;
       }
     }
   }
@@ -370,15 +426,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       auto yield_var = AsVarLike(body->yield_values_[i]);
       if (!yield_var) continue;
 
-      // Fallback to the TileType annotation handles IfStmt return_vars — they
-      // carry a memory_space_ set by earlier passes but never get re-tracked
-      // in var_memory_ since this analyzer only visits AssignStmts.
-      std::optional<MemorySpace> yield_memory;
-      if (auto it = var_memory_.find(yield_var); it != var_memory_.end()) {
-        yield_memory = it->second;
-      } else if (auto yt = As<TileType>(yield_var->GetType()); yt) {
-        yield_memory = yt->memory_space_;
-      }
+      auto yield_memory = ControlFlowSpace(yield_var);
       if (!yield_memory.has_value()) continue;
 
       var_memory_[return_vars[i]] = *yield_memory;
@@ -436,16 +484,28 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       auto rv_tile = As<TileType>(rv->GetType());
       if (!rv_tile) continue;
 
-      // Record only a space the two branches agree on. When both yield a space
-      // and they differ, this phi has no single well-defined space: reconciling
-      // it needs a tile.move in one branch, which is Phase 2/3's job and not
-      // something the analyzer can express. Recording either side would make
-      // Phase 3 retype the phi to it and leave the other branch's yield behind,
-      // so leave the slot unrecorded — exactly the state before this override
-      // existed — and let the type checker report the divergence.
-      std::optional<MemorySpace> then_memory = YieldMemoryAt(then_yield, i);
-      std::optional<MemorySpace> else_memory = YieldMemoryAt(else_yield, i);
-      if (then_memory.has_value() && else_memory.has_value() && *then_memory != *else_memory) continue;
+      auto then_memory = YieldMemoryAt(then_yield, i);
+      auto else_memory = YieldMemoryAt(else_yield, i);
+      if (then_memory && else_memory) {
+        const auto target = demands_.MatrixOperandJoin(rv);
+        if (target) {
+          const auto reaches_operand = [&](MemorySpace source) {
+            return source == *target || source == MemorySpace::Mat || source == MemorySpace::Vec;
+          };
+          // When both arms already produce L0, rebuild the result from their
+          // rewritten views as well: nested joins may have dropped padding.
+          if ((*then_memory != *else_memory || *then_memory == *target) && reaches_operand(*then_memory) &&
+              reaches_operand(*else_memory)) {
+            operand_joins_[rv] = *target;
+            var_memory_[rv] = *target;
+            continue;
+          }
+        }
+        if (*then_memory != *else_memory) {
+          divergent_results_.insert(rv);
+          continue;
+        }
+      }
 
       std::optional<MemorySpace> memory = then_memory.has_value() ? then_memory : else_memory;
       if (!memory.has_value()) memory = rv_tile->memory_space_;
@@ -454,7 +514,9 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   }
 
  private:
-  const std::map<VarPtr, MemorySpace>& demands_;
+  std::set<VarPtr> divergent_results_;
+  std::map<VarPtr, MemorySpace> operand_joins_;
+  const DemandCollector& demands_;
   ProgramPtr program_;
   std::map<const Var*, std::vector<ExprPtr>> vf_returns_;
   std::map<VarPtr, MemorySpace> var_memory_;
@@ -463,8 +525,17 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
   /// value was visited, else its TileType annotation.
   std::optional<MemorySpace> YieldMemoryAt(const ControlFlowBodyPtr& yield, size_t i) {
     if (!yield || i >= yield->yield_values_.size()) return std::nullopt;
-    auto var = AsVarLike(yield->yield_values_[i]);
+    return ControlFlowSpace(AsVarLike(yield->yield_values_[i]));
+  }
+
+  void CheckResolved(const VarPtr& var) const {
+    CHECK_SPAN(!divergent_results_.count(var), var->span_)
+        << "Control-flow tile " << var->name_hint_ << " has unresolved branch memory spaces";
+  }
+
+  [[nodiscard]] std::optional<MemorySpace> ControlFlowSpace(const VarPtr& var) const {
     if (!var) return std::nullopt;
+    CheckResolved(var);
     auto it = var_memory_.find(var);
     if (it != var_memory_.end()) return it->second;
     auto tile = As<TileType>(var->GetType());
@@ -510,8 +581,8 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
       return InheritFromInput(call).value_or(MemorySpace::Vec);
     }
     if (entry.HasRetargetableMemoryKwarg()) {
-      auto demand_it = demands_.find(out_var);
-      if (demand_it != demands_.end()) {
+      auto demand_it = demands_.GetDemands().find(out_var);
+      if (demand_it != demands_.GetDemands().end()) {
         MemorySpace demand = demand_it->second;
         // Retargetable DDR-facing producers (tile.load) can only directly
         // produce {Vec, Mat}; specialized demands (Left/Right/Acc/Bias) from
@@ -567,6 +638,7 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     // co-argument (the Acc source, arg1), forcing the scratch into Acc.
     for (const auto& arg : call->args_) {
       if (auto var = AsVarLike(arg)) {
+        CheckResolved(var);
         auto it = var_memory_.find(var);
         if (it != var_memory_.end()) {
           return it->second;
@@ -661,8 +733,12 @@ class MoveCollector : public IRVisitor {
 class TileMemorySpaceMutator : public IRMutator {
  public:
   TileMemorySpaceMutator(const std::map<VarPtr, MemorySpace>& var_memory,
-                         const std::set<MoveKey, MoveKeyLess>& needed_moves, std::set<VarPtr> params)
-      : var_memory_(var_memory), needed_moves_(needed_moves), params_(std::move(params)) {}
+                         const std::set<MoveKey, MoveKeyLess>& needed_moves,
+                         const std::map<VarPtr, MemorySpace>& operand_joins, std::set<VarPtr> params)
+      : var_memory_(var_memory),
+        needed_moves_(needed_moves),
+        operand_joins_(operand_joins),
+        params_(std::move(params)) {}
 
  protected:
   // When promoting to a new memory_space, refresh the layout pieces (blayout/
@@ -1021,11 +1097,87 @@ class TileMemorySpaceMutator : public IRMutator {
     return SeqStmts::Flatten(std::move(new_stmts), op->span_);
   }
 
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    auto rewritten = As<IfStmt>(IRMutator::VisitStmt_(op));
+    if (operand_joins_.empty() || !rewritten->HasElse() || rewritten->return_vars_.empty()) return rewritten;
+    auto then_values = rewritten->then_body_->yield_values_;
+    auto else_values = rewritten->else_body_->yield_values_;
+    auto vars = rewritten->return_vars_;
+    std::vector<StmtPtr> then_moves, else_moves;
+    for (size_t i = 0; i < vars.size(); ++i) {
+      auto placement = operand_joins_.find(op->return_vars_[i]);
+      if (placement == operand_joins_.end()) continue;
+      auto lhs = As<TileType>(then_values[i]->GetType());
+      auto rhs = As<TileType>(else_values[i]->GetType());
+      const auto target = placement->second;
+
+      const bool different_pad = tile_view_semantics::GetEffectiveTileView(*lhs).pad !=
+                                 tile_view_semantics::GetEffectiveTileView(*rhs).pad;
+      then_values[i] =
+          PlaceYield(then_values[i], target, different_pad, then_moves, rewritten->then_body_->yield_span_);
+      else_values[i] =
+          PlaceYield(else_values[i], target, different_pad, else_moves, rewritten->else_body_->yield_span_);
+      lhs = As<TileType>(then_values[i]->GetType());
+      rhs = As<TileType>(else_values[i]->GetType());
+      CHECK_SPAN(lhs->dtype_ == rhs->dtype_ &&
+                     tile_view_semantics::ShapeExprListsEquivalent(lhs->shape_, rhs->shape_) &&
+                     tile_view_semantics::GetEffectiveTileView(*lhs) ==
+                         tile_view_semantics::GetEffectiveTileView(*rhs),
+                 op->span_)
+          << "IfStmt matrix operand " << vars[i]->name_hint_
+          << " requires matching physical shape, valid region and layout on both branches";
+      auto type = std::make_shared<TileType>(
+          lhs->shape_, lhs->dtype_, As<TileType>(vars[i]->GetType())->memref_, lhs->tile_view_, target);
+      vars[i] = std::make_shared<Var>(vars[i]->name_hint_, std::move(type), vars[i]->span_);
+      var_cache_[op->return_vars_[i]] = vars[i];
+    }
+    if (vars == rewritten->return_vars_) return rewritten;
+    auto result = MutableCopy(rewritten);
+    result->then_body_ = transform_utils::AppendInTrailingScope(
+        rewritten->then_body_->WithYieldValues(std::move(then_values)), then_moves);
+    result->else_body_ = transform_utils::AppendInTrailingScope(
+        rewritten->else_body_->WithYieldValues(std::move(else_values)), else_moves);
+    result->return_vars_ = std::move(vars);
+    return result;
+  }
+
   StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RewriteLoop(op); }
 
   StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RewriteLoop(op); }
 
  private:
+  static ExprPtr PlaceYield(ExprPtr value, MemorySpace target, bool different_pad,
+                            std::vector<StmtPtr>& stmts, const Span& span) {
+    auto tile = As<TileType>(value->GetType());
+    auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+    auto& registry = OpRegistry::GetInstance();
+    auto producer = AsVarLike(value);
+    const std::string name = producer ? producer->name_hint_ : "yielded_tile";
+    if (different_pad && view.pad != PadValue::null) {
+      // Only the valid rectangle is shared by the two alternatives. Drop the
+      // branch-private padding guarantee with a full-window view.
+      auto window = registry.Create("tile.slice",
+                                    {value, tile_conversion_utils::MakeShapeTuple(tile->shape_, span),
+                                     tile_conversion_utils::MakeZeroOffsets(tile->shape_.size(), span),
+                                     tile_conversion_utils::MakeShapeTuple(view.valid_shape, span)},
+                                    {{"pad_value", PadValue::null}}, span);
+      auto deduced = As<TileType>(window->GetType());
+      auto type = std::make_shared<TileType>(deduced->shape_, deduced->dtype_, std::nullopt,
+                                             deduced->tile_view_, tile->memory_space_);
+      auto placed =
+          std::make_shared<Call>(window->op_, window->args_, window->kwargs_, window->attrs_, type, span);
+      auto var = std::make_shared<Var>(auto_name::AddQualifier(name, "window"), type, span);
+      stmts.push_back(std::make_shared<AssignStmt>(var, placed, span));
+      value = std::move(var);
+    }
+    if (tile->memory_space_ == target) return value;
+    auto move = registry.Create("tile.move", {value}, {{"target_memory", target}}, span);
+    auto var = std::make_shared<Var>(auto_name::AddQualifier(name, MemorySpaceToString(target)),
+                                     move->GetType(), span);
+    stmts.push_back(std::make_shared<AssignStmt>(var, move, span));
+    return var;
+  }
+
   // A carry has its own data metadata (in particular valid_shape expressions),
   // but must use the physical layout of its rewritten initializer. Do not reset
   // it to the space's default: explicitly boxed Vec tiles are legal too.
@@ -1072,6 +1224,7 @@ class TileMemorySpaceMutator : public IRMutator {
 
   const std::map<VarPtr, MemorySpace>& var_memory_;
   const std::set<MoveKey, MoveKeyLess>& needed_moves_;
+  const std::map<VarPtr, MemorySpace>& operand_joins_;
   std::set<VarPtr> params_;
   std::map<VarPtr, ExprPtr> var_cache_;
   std::map<MoveKey, ExprPtr, MoveKeyLess> created_moves_;
@@ -1261,10 +1414,11 @@ FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const Program
   DemandCollector demand_collector;
   demand_collector.VisitStmt(func->body_);
   demand_collector.PropagateThroughInheritInputOps();
+  demand_collector.PropagateThroughPhiYields();
 
   // Phase 1: Analyze — infer memory space for each tile variable, using Phase-0
   // demand as fallback for retargetable producers whose target_memory is absent.
-  TileMemorySpaceAnalyzer analyzer(func->params_, demand_collector.GetDemands(), func->func_type_, program);
+  TileMemorySpaceAnalyzer analyzer(func->params_, demand_collector, func->func_type_, program);
   analyzer.VisitStmt(func->body_);
 
   const auto& var_memory = analyzer.GetVarMemory();
@@ -1281,7 +1435,7 @@ FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const Program
   // rewrite target_memory kwargs on retargetable producers to stay consistent.
   // MX scale-address binding (tile.tget_scale_addr) is inserted afterwards by
   // InsertMxScaleAddr, once every operand memory space is concrete.
-  TileMemorySpaceMutator mutator(var_memory, collector.GetNeededMoves(),
+  TileMemorySpaceMutator mutator(var_memory, collector.GetNeededMoves(), analyzer.GetOperandJoins(),
                                  std::set<VarPtr>(func->params_.begin(), func->params_.end()));
   auto new_body = mutator.VisitStmt(func->body_);
 
