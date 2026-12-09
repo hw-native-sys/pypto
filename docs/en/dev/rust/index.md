@@ -113,10 +113,10 @@ Each op constructor states the relation its operands must satisfy and returns
 
 | Constructor | The relation it enforces |
 | ----------- | ------------------------ |
-| `Binary::new` | all three operands compatible |
+| `Binary::new` | all three operands compatible; `tdiv` additionally requires equal physical shapes and one dtype in {i16, i32, f16, f32} |
 | `Unary::new`, `Scalar::new` | source and destination compatible |
-| `Reduce::new` | destination keeps the row count and has one column; scratch is a tile, at least the source in every physical dimension; one element type across all three operands |
-| `Store::new` | the view is exactly the tile, or the tile padded up to a 16-block |
+| `Reduce::new` | destination keeps the row count and has one column; the source's valid region is non-empty on both axes; scratch is a tile, at least the source in every physical dimension; one element type across all three operands, and a `trowmin` source dtype in {i16, i32, f16, f32} |
+| `Store::new` | the view is exactly the tile, or one extent is the tile's rounded up to a 16-block and the other equals it; element types must match, except an accumulator source, whose unscaled fix-pipe writeback allows the same dtype or f32 into f16/bf16 |
 
 ```rust
 use pto_ir::{Reduce, Ty, Value};

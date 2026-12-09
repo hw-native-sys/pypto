@@ -104,10 +104,10 @@ assert_eq!(t.logical_shape(), Some((1, 4096)));
 
 | 构造函数 | 它强制的关系 |
 | -------- | ------------ |
-| `Binary::new` | 三个操作数彼此 compatible |
+| `Binary::new` | 三个操作数彼此 compatible；`tdiv` 还要求物理形状相等，且 dtype 属于 {i16, i32, f16, f32} |
 | `Unary::new`、`Scalar::new` | 源与目的 compatible |
-| `Reduce::new` | 目的保持行数且只有一列；scratch 是 tile，且每个物理维度都不小于源；三个操作数共用一种元素类型 |
-| `Store::new` | view 恰好等于 tile，或等于 tile 向上补齐到 16 块 |
+| `Reduce::new` | 目的保持行数且只有一列；源的 valid 区域在两个轴上都非空；scratch 是 tile，且每个物理维度都不小于源；三个操作数共用一种元素类型，`trowmin` 的源 dtype 还须属于 {i16, i32, f16, f32} |
+| `Store::new` | view 恰好等于 tile，或其中一个 extent 是 tile 向上补齐到 16 块、另一个与 tile 相等；元素类型必须一致，但累加器源例外：无缩放的 fix-pipe 回写允许同 dtype，或 f32 写入 f16/bf16 |
 
 ```rust
 use pto_ir::{Reduce, Ty, Value};
