@@ -74,9 +74,13 @@ class PTOCodegen:
         """Supply caller and launch facts for separately emitted kernel units."""
 
     def generate_bundle(
-        self, program: Program, emit_tile_addr: bool = True, emit_source_loc: bool = True
+        self,
+        program: Program,
+        emit_tile_addr: bool = True,
+        emit_source_loc: bool = True,
+        diagnostic_only: bool = False,
     ) -> PTOCodegenBundle:
-        """Generate an EmitC caller and separate typed-VMI helpers for A5/AIV."""
+        """Generate all PTO modules, keeping VF/SIMT regions together for diagnostic output."""
 
     def generate(
         self,

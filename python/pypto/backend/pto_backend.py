@@ -3096,19 +3096,9 @@ def _generate_pto_bundle(
     if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
-        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc
+        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc, diagnostic_only=skip_ptoas
     )
     if skip_ptoas:
-        # A compilation with multiple backends exports one PTO module per
-        # target. Keep the existing combined VF/SIMT listing for diagnostics.
-        if not bundle.helpers:
-            return bundle.caller_source, (), {}
-        if all(h.kind in ("vf", "simt") for h in bundle.helpers):
-            return (
-                generator.generate(program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc),
-                (),
-                {},
-            )
         return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
     if bundle.helpers:
         entries = [f for f in program.functions.values() if _ir_core.is_incore_type(f.func_type)]

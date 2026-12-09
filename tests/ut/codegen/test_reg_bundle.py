@@ -712,7 +712,8 @@ def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
         assert adapter not in files[leaf]
 
 
-def test_kernel_backend_is_selected_by_function_attribute():
+@pytest.mark.parametrize("diagnostic_only", [False, True])
+def test_kernel_backend_is_selected_by_function_attribute(diagnostic_only):
     @pl.function(type=pl.FunctionType.AIV)
     def native(out: pl.Out[pl.Tensor[[1], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
@@ -723,7 +724,9 @@ def test_kernel_backend_is_selected_by_function_attribute():
         word = pl.scalar.ld_dev(flags, 0)
         pl.scalar.st_dev(flags, 1, word)
 
-    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([native, ordinary], "Entries", SPAN))
+    bundle = codegen.PTOCodegen().generate_bundle(
+        ir.Program([native, ordinary], "Entries", SPAN), diagnostic_only=diagnostic_only
+    )
     assert [h.symbol for h in bundle.helpers if h.kind == "aicore"] == ["native"]
     assert "func.func @ordinary(" in bundle.caller_source
     assert "func.call @__pypto_ld_dev" in bundle.caller_source
@@ -1841,6 +1844,8 @@ def test_manual_scope_bundle_policy_and_barrier(tmp_path):
     assert len(bundle.helpers) == 1
     assert bundle.helpers[0].source.startswith("// pypto.reg_auto_sync: false\n")
     assert bundle.helpers[0].source.count('pto.mem_bar "VST_VLD"') == 1
+    review = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False, diagnostic_only=True)
+    assert [h.source for h in review.helpers] == [bundle.helpers[0].source]
     compile_vf_bundle(bundle, tmp_path)
     llvm = (tmp_path / "helper_0.ll").read_text()
     assert "llvm.hivm.mem.bar" in llvm

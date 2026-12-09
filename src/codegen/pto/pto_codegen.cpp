@@ -803,13 +803,15 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // ========================================================================
 
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
+  bundle_output_ = false;
   separate_vf_ = false;
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
 }
 
 PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit_tile_addr,
-                                            bool emit_source_loc) {
-  separate_vf_ = true;
+                                            bool emit_source_loc, bool diagnostic_only) {
+  bundle_output_ = true;
+  separate_vf_ = !diagnostic_only;
   auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc);
   return {std::move(caller), vf_helpers_, entry_helpers_};
 }
@@ -826,7 +828,7 @@ void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
 }
 
 std::string PTOCodegen::RegisterScalarAccess(const std::string& bits, bool load) {
-  CHECK(separate_vf_) << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
+  CHECK(bundle_output_) << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
   const bool cube = IsAICFunction();
   const std::string core = cube ? "aic" : "aiv";
   const std::string name = std::string("__pypto_") + (load ? "ld_dev_" : "st_dev_") + bits + "_" + core;
@@ -940,12 +942,19 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   class NativeHelperDetector : public ir::IRVisitor {
    public:
     bool found = false;
+    bool manual_sync = false;
 
    protected:
-    void VisitStmt_(const ir::RegScopeStmtPtr&) override { found = true; }
+    void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
+      found = true;
+      manual_sync |= !scope->AutoSync();
+    }
     void VisitStmt_(const ir::SimtLaunchStmtPtr&) override { found = true; }
   } detector;
   detector.VisitProgram(program);
+  // A manual RegScope carries its own PTOAS synchronization option, so even
+  // a diagnostic bundle needs the individual helper modules in this case.
+  separate_vf_ |= bundle_output_ && detector.manual_sync;
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
   if (native_device_entry_) {
     stream_ << ", pto.kernel_kind = #pto.kernel_kind<" << (aic_count ? "cube" : "vector") << ">";
@@ -972,7 +981,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
       CHECK_SPAN(!backend::AnalyzeAscendKernelAbi(func, *backend_).uses_raw_dispatch_args, func->span_)
           << "Deferred completion and URMA runtime adapters require pto_backend='emitc'";
       auto source = GenerateNativeEntry(func, program);
-      if (!separate_vf_) {
+      if (!bundle_output_) {
         CHECK_SPAN(incore_count == 1, func->span_)
             << "Multi-entry codegen with a VPTO kernel requires generate_bundle for separate PTO modules";
         return source;

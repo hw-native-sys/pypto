@@ -184,10 +184,10 @@ class PTOCodegen : public CodegenBase {
   std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
                        bool emit_source_loc = true);
 
-  /// Separate explicit RegScopes into A5/AIV no-Bridge helpers for execution.
-  /// Generate() retains the combined typed-VMI diagnostic representation.
+  /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
+  /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true);
+                                  bool emit_source_loc = true, bool diagnostic_only = false);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -977,6 +977,7 @@ class PTOCodegen : public CodegenBase {
   // A native AICore entry is compiled with VPTO and called by the runtime ABI wrapper.
   bool native_device_entry_ = false;
   std::map<std::string, std::string> scalar_access_declarations_;
+  bool bundle_output_ = false;
   bool separate_vf_ = false;
   bool supported_vf_entries_ = false;
   std::vector<VFHelper> vf_helpers_;
