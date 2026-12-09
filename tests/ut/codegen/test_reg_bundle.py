@@ -541,6 +541,30 @@ def mixed_local_program():
 
 
 @pytest.mark.ptoas_compile
+def test_native_entry_pass_dumps(tmp_path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def publish(flags: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+        pl.scalar.st_dev(flags, 0, 1)
+
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([publish], "Publish", SPAN))
+    unit = pto_backend._CodegenUnit(
+        name="Publish",
+        pto_code=bundle.caller_source,
+        funcs=[publish],
+        is_group=False,
+        stage_record=pto_backend.StageRecord(name="test", start=0),
+        helpers=tuple(bundle.helpers),
+        entry_helpers=bundle.entry_helpers,
+    )
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, dump_ptoas_passes=True)
+    assert result.error is None, result.error
+    assert list((tmp_path / "ptoas_passes" / "Publish" / "publish").rglob("*.mlir"))
+
+
+@pytest.mark.ptoas_compile
 def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is unavailable")

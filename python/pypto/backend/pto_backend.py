@@ -2380,8 +2380,12 @@ def _emit_native_entry(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(files[stem + ".pto"])
     llvm = path.with_suffix(".ll")
-    dump_dir = str(Path(output_dir, "ptoas_passes", unit.name, func.name)) if dump_passes else None
-    flags = _get_ptoas_flags(memory_planner, dump_dir, sync_strategy=sync_strategy)
+    flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy)
+    if dump_passes:
+        dump_dir = Path(output_dir, "ptoas_passes", unit.name, func.name).resolve()
+        dump_dir.mkdir(parents=True, exist_ok=True)
+        # VPTO's threaded pass manager supports per-operation IR tree dumps.
+        flags.extend(["--mlir-print-ir-after-all", f"--mlir-print-ir-tree-dir={dump_dir}"])
     _run_ptoas(str(path), str(llvm), ptoas_flags=[*flags, _vpto.LLVM_IR_FLAG])
     core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
     symbol = f"{func.name}_mix_{core}"
