@@ -244,7 +244,12 @@ OpSupportResult CheckAscendMatmulSupport(const Backend& backend, CubeOpFamily fa
   if (lhs && rhs) {
     const auto* pair = FindCubeOperandPair(family, *lhs, *rhs);
     const auto arch = backend.GetTargetName();
-    if (pair && !pair->SupportsArch(arch)) {
+    if (!pair) {
+      return {OpSupportStatus::Unsupported,
+              call->op_->name_ + " requires a supported Cube operand pair, got " + lhs->ToString() + " x " +
+                  rhs->ToString()};
+    }
+    if (!pair->SupportsArch(arch)) {
       return {OpSupportStatus::Unsupported,
               call->op_->name_ + " operand dtypes " + lhs->ToString() + " x " + rhs->ToString() +
                   " are not supported on the '" + arch + "' backend; it multiplies " +

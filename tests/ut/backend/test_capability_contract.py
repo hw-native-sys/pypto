@@ -204,6 +204,8 @@ def test_target_specific_parameters_and_device_context():
     source = ir.Var("lhs", ir.TensorType([16, 32], pl.FP8E4M3FN), _SPAN)
     assert "operand dtypes" in _check_call("tensor.matmul", a, (source, source))[0].message
     assert not _check_call("tensor.matmul", b, (source, source))
+    invalid = ir.Var("rhs", ir.TensorType([32, 16], pl.INT32), _SPAN)
+    assert "supported Cube operand pair" in _check_call("tensor.matmul", b, (source, invalid))[0].message
     assert "tf32_mode" in _check_call("tensor.matmul", a, tf32_mode="round_even")[0].message
     assert (
         "normal_first_victim"
