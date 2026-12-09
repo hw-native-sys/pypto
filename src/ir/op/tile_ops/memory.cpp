@@ -238,6 +238,10 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
     CHECK(tensor_type->dtype_ == DataType::FP8E8M0 || tensor_type->dtype_ == DataType::UINT8)
         << "The operator " << op_name << " of an MX-layout tensor requires FP8E8M0 or UINT8 dtype, but got "
         << tensor_type->dtype_.ToString();
+    if (tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN) {
+      CHECK_SPAN(tensor_type->dtype_ == DataType::FP8E8M0 && tensor_type->shape_.size() == 2, args[0]->span_)
+          << "MX_B_DN tile.load requires a rank-2 FP8E8M0 source";
+    }
     // MX has two valid representations at this boundary. Before pass 16,
     // DSL/type inference sees the logical rank-2 view. After
     // BlockMxScaleTensorViews, verification and printer round-trips see the
@@ -317,7 +321,8 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   TileView tile_view;
   if (is_mx_load) {
     // A5 TLoadMxCubeCheck: MX_A_* → row-major ZZ (SFractal=32); MX_B_* → col-major NN.
-    const bool is_mx_b = tensor_type->tensor_view_->layout == TensorLayout::MX_B_NN;
+    const bool is_mx_b = tensor_type->tensor_view_->layout == TensorLayout::MX_B_NN ||
+                         tensor_type->tensor_view_->layout == TensorLayout::MX_B_DN;
     if (is_mx_b) {
       tile_view.blayout = TileLayout::col_major;
       tile_view.slayout = TileLayout::col_major;
@@ -698,6 +703,8 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   // stores remain user errors rather than surfacing as pass/codegen invariants.
   if (output_tensor_type->tensor_view_ && IsMxTensorLayout(output_tensor_type->tensor_view_->layout)) {
     const TensorLayout destination_layout = output_tensor_type->tensor_view_->layout;
+    CHECK_SPAN(destination_layout != TensorLayout::MX_B_DN, args[2]->span_)
+        << "MX_B_DN is a GM source layout for tile.load";
     CHECK_SPAN(destination_layout != TensorLayout::MX_A_ND, args[2]->span_)
         << "tile.store does not support an MX_A_ND destination: MX_A_ND describes the GM-to-Mat "
            "scale-load conversion only; store row-major scales through an ND tensor instead";

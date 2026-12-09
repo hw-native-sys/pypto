@@ -449,6 +449,8 @@ Tile and Tensor `matmul_mx` support all four FP8E4M3FN/FP8E5M2 pairs. Both APIs 
   Both FP32 workspaces hold a compact prefix, using either a grouped descriptor with
   full, aligned rows or a single aligned row. Omitting the flag preserves the flat exponent shape `[1, valid_rows*valid_cols/32]`.
 
+On A5, `tensor.view(..., layout=pl.MX_B_DN)` gives packed E8M0 bytes a column-major `[K/32, N]` GM view. `tile.load` emits BDN2NN into NN Mat. `tile.transpose_view` aliases the same L1 bytes as a ZZ tile for `tile.extract` into LeftScale.
+
 #### MX / Ascend950: pto-isa constraints
 
 Cube uses separate `TileType::ScaleLeft` and `TileType::ScaleRight` buffers. The logical scale fractal is 32. Loads use `TLoadMxCube*` (AZZ2ZZ) for row-major `mx_a_zz` or col-major `mx_b_nn`. `TMov` `CommonCheckMX` allows UINT8 Mat to FP8E8M0 scale moves. Fill scales only after the destination has been bound to the corresponding Left/Right address. At level3 the scale allocation uses the corresponding payload byte address shifted right by four.

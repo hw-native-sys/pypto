@@ -259,6 +259,12 @@ NZ 物理行数须为 16 的倍数，有效行尾使用 `valid_shape`。
 E1M2、FP8E5M2 目标及不满足直接路径约束的 E2M1 源描述符仍使用 BF16/FP32 转换链。
 详见 [FP4](../../dev/fp4.md)。`pl.quant_mx` 支持 MXFP8 和原生 E2M1 MXFP4，`group_axis` 对齐 PTOAS `grpAxis`。FP8 结果可在同一个混合 InCore 任务中经 V2C 供 `matmul_mx` 使用，包括生成的 Vec→Mat→scale memory 路径。
 
+`pl.MX_B_DN` 在 A5 上描述形状为 `[K/32, N]` 的连续列主序 FP8E8M0 GM 窗口。
+两个维度均须为静态正数，`K/32` 须为偶数，`N` 须为 16 的倍数。
+底层张量使用 ND 布局，在搬入处用 `pl.tensor.view(..., layout=pl.MX_B_DN)` 建立视图。
+`pl.load` 搬入 NN Mat tile，`pl.tile.transpose_view` 将同一段 L1 字节作为 ZZ tile，
+供后续提取到 LeftScale。
+
 使用默认 FP8 dtype 时，tensor 量化在 axis1 返回 `[M,K]` 数据与 `MX_A_ZZ[M,K/32]`
 缩放因子；axis0 输入 `[N,K]` 时，返回 `[K,N]` 数据与 `MX_B_NN[K/32,N]` 缩放因子。
 选择 `dtype=pl.fp4e2m1x2` 会将数据的最后一个维度减半，缩放因子不变。FP4 要求输入为

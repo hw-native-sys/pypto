@@ -255,6 +255,8 @@ std::string TensorLayoutToString(TensorLayout layout) {
       return "MX_B_NN";
     case TensorLayout::MX_A_ND:
       return "MX_A_ND";
+    case TensorLayout::MX_B_DN:
+      return "MX_B_DN";
     case TensorLayout::NCHW:
       return "NCHW";
     case TensorLayout::NHWC:
@@ -281,6 +283,8 @@ TensorLayout StringToTensorLayout(const std::string& str) {
     return TensorLayout::MX_B_NN;
   } else if (str == "MX_A_ND") {
     return TensorLayout::MX_A_ND;
+  } else if (str == "MX_B_DN") {
+    return TensorLayout::MX_B_DN;
   }
   if (str == "NCHW") return TensorLayout::NCHW;
   if (str == "NHWC") return TensorLayout::NHWC;

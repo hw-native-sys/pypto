@@ -412,6 +412,9 @@ class TensorLayout(enum.Enum):
     NCDHW = ...
     NC1HWC0 = ...
 
+    MX_B_DN = ...
+    """Column-major GM source for A5 BDN2NN scale loads."""
+
 class TileLayout(enum.Enum):
     """Tile layout enumeration (shared by blayout and slayout)."""
 
