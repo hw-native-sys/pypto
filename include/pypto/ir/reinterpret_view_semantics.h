@@ -263,8 +263,11 @@ inline ReinterpretViewPlan Resolve(const std::vector<ExprPtr>& source_shape,
                                    DataType target_dtype, size_t contiguous_axis,
                                    const std::optional<std::vector<ExprPtr>>& requested_shape,
                                    const std::string& op_name, const Span& span) {
-  const bool mx_alias = (source_dtype == DataType::INT8 && target_dtype == DataType::FP8E4M3FN) ||
-                        (source_dtype == DataType::FP8E4M3FN && target_dtype == DataType::INT8) ||
+  const auto is_fp8_payload = [](const DataType& dtype) {
+    return dtype == DataType::FP8E4M3FN || dtype == DataType::FP8E5M2;
+  };
+  const bool mx_alias = (source_dtype == DataType::INT8 && is_fp8_payload(target_dtype)) ||
+                        (is_fp8_payload(source_dtype) && target_dtype == DataType::INT8) ||
                         (source_dtype == DataType::UINT8 && target_dtype == DataType::FP8E8M0) ||
                         (source_dtype == DataType::FP8E8M0 && target_dtype == DataType::UINT8);
   // Both packed FP4 formats use 1-byte carriers; allow UINT8/INT8 byte-identical aliases
@@ -282,14 +285,14 @@ inline ReinterpretViewPlan Resolve(const std::vector<ExprPtr>& source_shape,
       (!IsSupportedDType(source_dtype) && source_dtype.IsFloat() && source_dtype.GetBit() == 8) ||
       (!IsSupportedDType(target_dtype) && target_dtype.IsFloat() && target_dtype.GetBit() == 8);
   CHECK_SPAN(mx_alias || packed_fp4_alias || !uses_unsupported_fp8, span)
-      << op_name << " only supports FP8 reinterpretation for INT8<->FP8E4M3FN and UINT8<->FP8E8M0";
+      << op_name << " only supports FP8 reinterpretation for INT8<->FP8E4M3FN/FP8E5M2 and UINT8<->FP8E8M0";
   CHECK_SPAN(IsSupportedDType(source_dtype) || mx_alias || packed_fp4_alias, span)
       << op_name << " does not support source dtype " << source_dtype.ToString()
-      << "; FP8 aliases are limited to INT8<->FP8E4M3FN and UINT8<->FP8E8M0; FP4E2M1X2 aliases "
+      << "; FP8 aliases are limited to INT8<->FP8E4M3FN/FP8E5M2 and UINT8<->FP8E8M0; FP4E2M1X2 aliases "
          "are limited to UINT8/INT8";
   CHECK_SPAN(IsSupportedDType(target_dtype) || mx_alias || packed_fp4_alias, span)
       << op_name << " does not support target dtype " << target_dtype.ToString()
-      << "; FP8 aliases are limited to INT8<->FP8E4M3FN and UINT8<->FP8E8M0; FP4E2M1X2 aliases "
+      << "; FP8 aliases are limited to INT8<->FP8E4M3FN/FP8E5M2 and UINT8<->FP8E8M0; FP4E2M1X2 aliases "
          "are limited to UINT8/INT8";
   CHECK_SPAN(source_dtype != target_dtype, span)
       << op_name << " requires source and target dtypes to differ; use reshape/view for shape-only changes";

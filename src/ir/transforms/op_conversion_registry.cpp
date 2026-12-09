@@ -1422,6 +1422,7 @@ void OpConversionRegistry::RegisterMatmulOps() {
   // then promotes data to Left/Right and scale tiles to LeftScale/RightScale.
   // Keeping the scale inputs explicit is important: their MX TensorLayout
   // selects TLoadMxCube* rather than an ordinary byte load.
+  // The RHS data and scale must share the same padded physical N (valid N is unchanged).
   RegisterCustom(
       "tensor.matmul_mx",
       [](const std::vector<ExprPtr>& args, const std::vector<std::pair<std::string, std::any>>& kwargs,
@@ -1437,7 +1438,10 @@ void OpConversionRegistry::RegisterMatmulOps() {
        {2,
         {BridgeSpaceOf({"tile.matmul_mx"}, 2), std::nullopt, /*cube_m_axis=*/false,
          /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true}},
-       {3, {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt}}});
+       {3,
+        {BridgeSpaceOf({"tile.matmul_mx"}, 3), std::nullopt, /*cube_m_axis=*/false,
+         /*m_align_from_arg=*/std::nullopt, /*cube_n_axis=*/true,
+         /*n_extent_from_arg=*/2}}});
 
   // tensor.matmul_acc: 2D × 2D × 2D → tile.matmul_acc; any operand ≥3D →
   // tile.batch_matmul_acc. Same a_trans/b_trans handling as tensor.matmul.

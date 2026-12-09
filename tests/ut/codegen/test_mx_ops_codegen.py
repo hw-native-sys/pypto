@@ -826,6 +826,21 @@ class Program:
 
 
 class TestMxMatmulCodegen:
+    @pytest.mark.parametrize("producer", ["pl.transpose(x, 0, 1)", "pl.reshape(x, [64, 16])"])
+    def test_vector_only_fp8_producer_preserves_logical_width_for_bf16_add(self, producer):
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 64], pl.FP8E4M3FN], bias: pl.Tensor[[64, 16], pl.BF16],
+             out: pl.Out[pl.Tensor[[64, 16], pl.BF16]]) -> pl.Tensor[[64, 16], pl.BF16]:
+        value = {producer}
+        return pl.assemble(out, pl.add(pl.cast(value, pl.BF16), bias), [0, 0])
+""")
+        mlir = _emit_incore_mlir(program)
+        add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
+        assert "dtype=bf16, rows=64, cols=16," in add
+
     @pytest.mark.ptoas_compile
     def test_mx_b_dn_gm_windows_lower_to_nn_mat(self, tmp_path):
         @pl.program
@@ -1771,8 +1786,9 @@ class Program:
     @pytest.mark.parametrize(
         "compile_with_ptoas", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)]
     )
+    @pytest.mark.parametrize("n", [16, 32, 48])
     def test_every_fp8_pair_emits_its_own_operand_dtypes(
-        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype
+        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype, n
     ):
         """Each MX FP8 pair reaches PTOAS with per-side dtypes on data, scale-addr and matmul.
 
@@ -1781,6 +1797,9 @@ class Program:
         whose Bias staging PTOAS lowers.
         """
 
+        rhs_layout = pl.DN if n % 32 else pl.ND
+        rhs_s0, rhs_s1 = (1, 64) if rhs_layout == pl.DN else (n, 1)
+
         @pl.program
         class Program:
             @pl.function(type=pl.FunctionType.InCore)
@@ -1788,18 +1807,18 @@ class Program:
                 self,
                 a: pl.Tensor[[16, 64], lhs_dtype],
                 a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
-                b: pl.Tensor[[64, 32], rhs_dtype],
-                b_s: pl.Tensor[[2, 32], pl.FP8E8M0, pl.MX_B_NN],
-                bias: pl.Tensor[[1, 32], pl.FP32],
-                out: pl.Tensor[[16, 32], pl.FP32],
-                out_acc: pl.Tensor[[16, 32], pl.FP32],
-                out_bias: pl.Tensor[[16, 32], pl.FP32],
+                b: pl.Tensor[[64, n], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)],
+                b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                bias: pl.Tensor[[1, n], pl.FP32],
+                out: pl.Tensor[[16, n], pl.FP32],
+                out_acc: pl.Tensor[[16, n], pl.FP32],
+                out_bias: pl.Tensor[[16, n], pl.FP32],
             ):
                 lhs = pl.load(a, [0, 0], [16, 64])
                 lhs_scale = pl.load(a_s, [0, 0], [16, 2])
-                rhs = pl.load(b, [0, 0], [64, 32])
-                rhs_scale = pl.load(b_s, [0, 0], [2, 32])
-                bias_tile = pl.load(bias, [0, 0], [1, 32])
+                rhs = pl.load(b, [0, 0], [64, n])
+                rhs_scale = pl.load(b_s, [0, 0], [2, n])
+                bias_tile = pl.load(bias, [0, 0], [1, n])
                 base = pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale)
                 pl.store(base, [0, 0], out)
                 pl.store(pl.matmul_mx_acc(base, lhs, lhs_scale, rhs, rhs_scale), [0, 0], out_acc)
@@ -1814,7 +1833,7 @@ class Program:
         for pto_op in ("pto.tmatmul.mx ", "pto.tmatmul.mx.acc ", "pto.tmatmul.mx.bias "):
             line = next(line for line in mlir.splitlines() if pto_op in line)
             assert f"loc=left, dtype={lhs_pto}," in line
-            assert f"loc=right, dtype={rhs_pto}," in line
+            assert f"loc=right, dtype={rhs_pto}, rows=64, cols={n}" in line
             assert "loc=acc, dtype=f32," in line
         assert "loc=bias, dtype=f32," in mlir
 
@@ -1829,18 +1848,22 @@ class Program:
     @pytest.mark.parametrize(
         "compile_with_ptoas", [False, pytest.param(True, marks=pytest.mark.ptoas_compile)]
     )
+    @pytest.mark.parametrize(
+        ("n", "rhs_layout"), [(16, pl.ND), (16, pl.DN), (48, pl.ND), (48, pl.DN), (96, pl.ND)]
+    )
     def test_tensor_matmul_mx_emits_per_side_operand_dtypes(
-        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype
+        self, tmp_path, compile_with_ptoas, lhs_dtype, rhs_dtype, n, rhs_layout
     ):
         """The Tensor dispatch reaches PTOAS with each operand's own FP8 format.
 
         Written on the Tensor surface (GM tensors straight into ``pl.matmul_mx``, no
         ``pl.load`` / ``pl.move``): ``ConvertTensorToTileOps`` synthesizes the operand
         loads, so this covers the whole Tensor path rather than the tile op alone.
-        Multi-block on every axis -- M = 2x16, N = 3x32, K = 4x64 = 8 MX groups.
         """
-        m, k, n = 32, 256, 96
+        m, k = 32, 256
         groups = k // 32
+        rhs_s0, rhs_s1 = (1, k) if rhs_layout == pl.DN else (n, 1)
+        physical_n = (n + 31) // 32 * 32
 
         @pl.program
         class Program:
@@ -1849,7 +1872,7 @@ class Program:
                 self,
                 a: pl.Tensor[[m, k], lhs_dtype],
                 a_s: pl.Tensor[[m, groups], pl.FP8E8M0, pl.MX_A_ZZ],
-                b: pl.Tensor[[k, n], rhs_dtype],
+                b: pl.Tensor[[k, n], rhs_dtype, pl.TensorView(stride=[rhs_s0, rhs_s1], layout=rhs_layout)],
                 b_s: pl.Tensor[[groups, n], pl.FP8E8M0, pl.MX_B_NN],
                 out_out: pl.Out[pl.Tensor[[m, n], pl.FP32]],
             ) -> pl.Tensor[[m, n], pl.FP32]:
@@ -1863,20 +1886,496 @@ class Program:
         matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
         # The two emitted data tile_bufs each carry the dtype their Tensor declared.
         assert f"loc=left, dtype={lhs_pto}, rows={m}, cols={k}" in matmul
-        assert f"loc=right, dtype={rhs_pto}, rows={k}, cols={n}" in matmul
+        rhs_desc = f"loc=right, dtype={rhs_pto}, rows={k}, cols={physical_n},"
+        scale_desc = f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={physical_n},"
+        assert rhs_desc in matmul
         assert f"loc=scaling, dtype=!pto.f8E8M0, rows={m}, cols={groups}" in matmul
-        assert f"loc=scaling, dtype=!pto.f8E8M0, rows={groups}, cols={n}" in matmul
+        assert scale_desc in matmul
+        for desc, rows in ((rhs_desc, k), (scale_desc, groups)):
+            alloc = next(line for line in mlir.splitlines() if "pto.alloc_tile" in line and desc in line)
+            assert f"valid_row = %c{rows}_index valid_col = %c{n}_index" in alloc
         assert "loc=acc, dtype=f32," in matmul
         _assert_fixed_mx_scale_addresses(mlir)
         # Scale operands keep their MX GM layouts through the synthesized loads.
         assert "#pto.layout<mx_a_zz>" in mlir
         assert "#pto.layout<mx_b_nn>" in mlir
+        if physical_n != n:
+            assert f"sizes = [%c{groups}_index, %c{n}_index]" in mlir
 
         if compile_with_ptoas:
             cpp = _assemble_mx(mlir, tmp_path)
             assert f"Tile<TileType::Left, {_ISA_FP8_SPELLING[lhs_dtype]}" in cpp
             assert f"Tile<TileType::Right, {_ISA_FP8_SPELLING[rhs_dtype]}" in cpp
             assert cpp.count("TMATMUL_MX(") == 1
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize("rhs_dtype", [pl.FP8E4M3FN, pl.FP8E5M2])
+    def test_tensor_matmul_mx_boxes_cast_rhs(self, n, rhs_dtype, tmp_path):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                b: pl.Tensor[[64, n], pl.FP16],
+                b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+            ) -> pl.Tensor[[16, n], pl.FP32]:
+                return pl.assemble(out, pl.matmul_mx(a, a_s, pl.cast(b, rhs_dtype), b_s), [0, 0])
+
+        physical_n = (n + 31) // 32 * 32
+        pipeline = _run_default_pipeline(Program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype={_PTO_FP8_SPELLING[rhs_dtype]}, rows=64, cols={physical_n}" in matmul
+        assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}" in matmul
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize(
+        "producer",
+        [
+            "fp4_cast",
+            "fp4_other",
+            "fp4_slice",
+            "fp8_cast",
+            "fp8_reverse",
+            "transpose",
+            "transpose_e5",
+            "reshape",
+            "reshape_vec",
+            "reshape_vec_e5",
+            "reshape_padded_vec",
+            "load",
+        ],
+    )
+    def test_tensor_matmul_mx_boxes_rhs_producer_geometry(self, n, producer, tmp_path):
+        # Every producer must emit its own legal descriptors before the MX
+        # bridge reconciles the data and scale panels' physical N.
+        shape, dtype, expression = {
+            "fp4_cast": ([64, n // 2], "FP4E2M1X2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp4_other": ([64, n // 2], "FP4E1M2X2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp4_slice": (
+                [64, 32],
+                "FP4E2M1X2",
+                f"pl.cast(pl.slice(b, [64, {n // 2}], [0, 0]), pl.FP8E4M3FN)",
+            ),
+            "fp8_cast": ([64, n], "FP8E5M2", "pl.cast(b, pl.FP8E4M3FN)"),
+            "fp8_reverse": ([64, n], "FP8E4M3FN", "pl.cast(b, pl.FP8E5M2)"),
+            "transpose": ([n, 64], "FP8E4M3FN", "pl.transpose(b, 0, 1)"),
+            "transpose_e5": ([n, 64], "FP8E5M2", "pl.transpose(b, 0, 1)"),
+            "reshape": ([32, 2 * n], "FP8E4M3FN", f"pl.reshape(b, [64, {n}])"),
+            "reshape_vec": (
+                [32, 2 * n],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E4M3FN), [64, {n}])",
+            ),
+            "reshape_vec_e5": (
+                [32, 2 * n],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E5M2), [64, {n}])",
+            ),
+            "reshape_padded_vec": (
+                [128, n // 2],
+                "FP16",
+                f"pl.reshape(pl.cast(b, pl.FP8E4M3FN), [64, {n}])",
+            ),
+            "load": ([64, n], "FP8E4M3FN", "b"),
+        }[producer]
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[{shape}, pl.{dtype}],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+    ) -> pl.Tensor[[16, {n}], pl.FP32]:
+        rhs = {expression}
+        return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        if groups:
+            assert len(groups) == 1 and not ungrouped
+            group_name, members = next(iter(groups.items()))
+            grouped = ir.Program(members, group_name, optimized.span)
+            mlir, _, _ = pto_backend._generate_pto_bundle(
+                grouped,
+                skip_ptoas=False,
+                memory_planner=pipeline.memory_planner,
+                emit_source_loc=False,
+                is_group=True,
+            )
+        else:
+            mlir = _emit_incore_mlir(program)
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        rhs_spelling = (
+            "f8E5M2" if producer in ("fp8_reverse", "transpose_e5", "reshape_vec_e5") else "f8E4M3FN"
+        )
+        rhs_desc = f"loc=right, dtype={rhs_spelling}, rows=64, cols={physical_n},"
+        scale_desc = f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n},"
+        assert rhs_desc in matmul and scale_desc in matmul
+        for desc, rows in ((rhs_desc, 64), (scale_desc, 2)):
+            alloc = next(line for line in mlir.splitlines() if "pto.alloc_tile" in line and desc in line)
+            assert f"valid_row = %c{rows}_index valid_col = %c{n}_index" in alloc
+        for line in mlir.splitlines():
+            if "pto.alloc_tile" in line and (
+                "loc=vec, dtype=f8E" in line or "loc=vec, dtype=!pto.f4" in line
+            ):
+                match = re.search(r"cols=(\d+),", line)
+                assert match is not None
+                # Vec FP4 extents count byte carriers, so ISA storage alignment
+                # is 32 carriers even when the assembler would accept 16.
+                assert int(match.group(1)) % 32 == 0
+        if producer.startswith("transpose"):
+            trans = next(line for line in mlir.splitlines() if "pto.ttrans " in line)
+            assert f"dtype=i8, rows=64, cols={physical_n}," in trans
+        if producer.startswith("reshape_"):
+            assert "pto.tgather " in mlir
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32, 48])
+    @pytest.mark.parametrize("source", ["gm", "cast", "slice"])
+    @pytest.mark.parametrize("case", ["transpose", "transpose_wide_add", "reshape", "identity", "byte_add"])
+    @pytest.mark.parametrize("mx_first", [True, False])
+    def test_tensor_matmul_mx_shared_rhs_logical_consumers(self, n, source, case, mx_first, tmp_path):
+        # Matrix and vector consumers need separate physical layouts for one
+        # logical value, regardless of whether the value is in GM or on chip.
+        source_dtype = "FP16" if source == "cast" else "FP8E4M3FN"
+        rhs = {"gm": "b", "cast": "pl.cast(b, pl.FP8E4M3FN)", "slice": f"pl.slice(b, [64, {n}], [1, 0])"}[
+            source
+        ]
+        shape, dtype, expression = {
+            "transpose": ([n, 64], "FP8E4M3FN", "pl.transpose(rhs, 0, 1)"),
+            "transpose_wide_add": ([n, 64], "FP16", "pl.add(pl.cast(pl.transpose(rhs, 0, 1), pl.FP16), c)"),
+            "reshape": ([32, 2 * n], "FP8E4M3FN", f"pl.reshape(rhs, [32, {2 * n}])"),
+            "identity": ([64, n], "FP8E4M3FN", f"pl.reshape(rhs, [64, {n}])"),
+            "byte_add": ([64, n], "INT8", "pl.add(pl.reinterpret_view(rhs, pl.INT8), c)"),
+        }[case]
+        c_param = f"c: pl.Tensor[{shape}, pl.{dtype}]," if case.endswith("add") else ""
+        statements = ("mx = pl.matmul_mx(a, a_s, rhs, b_s)", f"other = {expression}")
+        if not mx_first:
+            statements = statements[::-1]
+        body = "\n        ".join(statements)
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[[{65 if source == "slice" else 64}, {n}], pl.{source_dtype}],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        {c_param}
+        mx_out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+        vec_out: pl.Out[pl.Tensor[{shape}, pl.{dtype}]],
+    ) -> tuple[pl.Tensor[[16, {n}], pl.FP32], pl.Tensor[{shape}, pl.{dtype}]]:
+        rhs = {rhs}
+        {body}
+        return pl.assemble(mx_out, mx, [0, 0]), pl.assemble(vec_out, other, [0, 0])
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1 and not ungrouped
+        name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype=f8E4M3FN, rows=64, cols={physical_n}," in matmul
+        assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}," in matmul
+        for line in mlir.splitlines():
+            if "pto.alloc_tile" in line and ("loc=vec, dtype=f8E" in line or "loc=vec, dtype=i8" in line):
+                match = re.search(r"cols=(\d+),", line)
+                assert match is not None and int(match.group(1)) % 32 == 0
+        if case.startswith("transpose"):
+            trans = next(line for line in mlir.splitlines() if "pto.ttrans " in line)
+            assert "dtype=i8" in trans
+        out_spelling = {"FP8E4M3FN": "f8E4M3FN", "FP16": "f16", "INT8": "i8"}[dtype]
+        store = next(line for line in mlir.splitlines() if "pto.tstore " in line and "%vec_out" in line)
+        assert f"!pto.partition_tensor_view<{shape[0]}x{shape[1]}x{out_spelling}>" in store
+        if case == "byte_add":
+            add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
+            assert f"dtype=i8, rows=64, cols={physical_n}," in add
+        if case == "reshape" and source != "gm" and n != 32:
+            assert "pto.tgather " in mlir
+        if case == "reshape" and source == "gm":
+            assert "pto.tgather " not in mlir
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize("case", ["conditional", "for", "while", "shared", "reshape_source"])
+    def test_tensor_matmul_mx_cast_rhs_other_consumers(self, n, case, tmp_path):
+        if case == "conditional":
+
+            @pl.program
+            class Program:
+                @pl.function(type=pl.FunctionType.InCore)
+                def main(
+                    self,
+                    a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                    a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                    b: pl.Tensor[[64, n], pl.FP16],
+                    c: pl.Tensor[[64, n], pl.FP16],
+                    b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                    flag: pl.Scalar[pl.INT64],
+                    out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+                ) -> pl.Tensor[[16, n], pl.FP32]:
+                    if flag == 0:
+                        b0 = pl.cast(b, pl.FP8E4M3FN)
+                        rhs = pl.yield_(b0)
+                    else:
+                        b1 = pl.cast(c, pl.FP8E4M3FN)
+                        rhs = pl.yield_(b1)
+                    return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+        elif case == "for":
+
+            @pl.program
+            class Program:
+                @pl.function(type=pl.FunctionType.InCore)
+                def main(
+                    self,
+                    a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                    a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                    b: pl.Tensor[[64, n], pl.FP16],
+                    c: pl.Tensor[[64, n], pl.FP16],
+                    b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                    flag: pl.Scalar[pl.INT64],
+                    out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+                ) -> pl.Tensor[[16, n], pl.FP32]:
+                    seed = pl.cast(b, pl.FP8E4M3FN)
+                    for i, (carried,) in pl.range(flag, init_values=(seed,)):
+                        next_rhs = pl.cast(c, pl.FP8E4M3FN)
+                        rhs = pl.yield_(next_rhs)
+                    return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+        elif case == "while":
+
+            @pl.program
+            class Program:
+                @pl.function(type=pl.FunctionType.InCore)
+                def main(
+                    self,
+                    a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                    a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                    b: pl.Tensor[[64, n], pl.FP16],
+                    c: pl.Tensor[[64, n], pl.FP16],
+                    b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                    flag: pl.Scalar[pl.INT64],
+                    out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+                ) -> pl.Tensor[[16, n], pl.FP32]:
+                    seed = pl.cast(b, pl.FP8E4M3FN)
+                    for i, carried in pl.while_(init_values=(0, seed)):
+                        pl.cond(i < flag)
+                        next_rhs = pl.cast(c, pl.FP8E4M3FN)
+                        last_i, rhs = pl.yield_(i + 1, next_rhs)
+                    return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+        elif case == "reshape_source":
+
+            @pl.program
+            class Program:
+                @pl.function(type=pl.FunctionType.InCore)
+                def main(
+                    self,
+                    a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                    a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                    b: pl.Tensor[[64, n], pl.FP16],
+                    b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                    mx_out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+                    flat_out: pl.Out[pl.Tensor[[32, 2 * n], pl.FP8E4M3FN]],
+                ) -> tuple[pl.Tensor[[16, n], pl.FP32], pl.Tensor[[32, 2 * n], pl.FP8E4M3FN]]:
+                    rhs = pl.cast(b, pl.FP8E4M3FN)
+                    mx = pl.matmul_mx(a, a_s, rhs, b_s)
+                    flat = pl.cast(pl.reshape(b, [32, 2 * n]), pl.FP8E4M3FN)
+                    return pl.assemble(mx_out, mx, [0, 0]), pl.assemble(flat_out, flat, [0, 0])
+        else:
+
+            @pl.program
+            class Program:
+                @pl.function(type=pl.FunctionType.InCore)
+                def main(
+                    self,
+                    a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+                    a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+                    b: pl.Tensor[[64, n], pl.FP16],
+                    c: pl.Tensor[[64, n], pl.FP16],
+                    b_s: pl.Tensor[[2, n], pl.FP8E8M0, pl.MX_B_NN],
+                    mx_out: pl.Out[pl.Tensor[[16, n], pl.FP32]],
+                    vec_out: pl.Out[pl.Tensor[[64, n], pl.FP16]],
+                ) -> tuple[pl.Tensor[[16, n], pl.FP32], pl.Tensor[[64, n], pl.FP16]]:
+                    rhs = pl.cast(b, pl.FP8E4M3FN)
+                    mx = pl.matmul_mx(a, a_s, rhs, b_s)
+                    vec = pl.add(pl.cast(rhs, pl.FP16), c)
+                    return pl.assemble(mx_out, mx, [0, 0]), pl.assemble(vec_out, vec, [0, 0])
+
+        pipeline = _run_default_pipeline(Program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype={_PTO_FP8_SPELLING[pl.FP8E4M3FN]}, rows=64, cols={physical_n}" in matmul
+        assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}" in matmul
+        if case == "shared":
+            add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
+            assert f"dtype=f16, rows=64, cols={n}," in add
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 48])
+    @pytest.mark.parametrize("use_while", [False, True])
+    @pytest.mark.parametrize("seed_from_gm", [False, True])
+    def test_tensor_matmul_mx_cast_rhs_loop_backedge(self, n, use_while, seed_from_gm, tmp_path):
+        seed = "b_fp8" if seed_from_gm else "pl.cast(b, pl.FP8E4M3FN)"
+        loop = (
+            "for i, carried in pl.while_(init_values=(0, seed)):\n"
+            "            pl.cond(i < flag)\n"
+            "            mx = pl.matmul_mx(a, a_s, carried, b_s)\n"
+            "            out[0:16, 0:n] = mx\n"
+            "            next_rhs = pl.cast(c, pl.FP8E4M3FN)\n"
+            "            last_i, rhs = pl.yield_(i + 1, next_rhs)"
+            if use_while
+            else "for i, (carried,) in pl.range(flag, init_values=(seed,)):\n"
+            "            mx = pl.matmul_mx(a, a_s, carried, b_s)\n"
+            "            out[0:16, 0:n] = mx\n"
+            "            next_rhs = pl.cast(c, pl.FP8E4M3FN)\n"
+            "            rhs = pl.yield_(next_rhs)"
+        )
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b: pl.Tensor[[64, {n}], pl.FP16],
+        b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
+        c: pl.Tensor[[64, {n}], pl.FP16],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        flag: pl.Scalar[pl.INT64],
+        out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+    ):
+        seed = {seed}
+        {loop.replace("0:n", f"0:{n}")}
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmul = next(line for line in mlir.splitlines() if "pto.tmatmul.mx " in line)
+        assert f"loc=right, dtype={_PTO_FP8_SPELLING[pl.FP8E4M3FN]}, rows=64, cols={physical_n}" in matmul
+        _assemble_mx(mlir, tmp_path)
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("n", [16, 32, 48])
+    @pytest.mark.parametrize(("use_slice", "reuse_gm"), [(False, False), (True, False), (False, True)])
+    def test_tensor_matmul_mx_mixed_fp8_rhs_branches(self, n, use_slice, reuse_gm, tmp_path):
+        direct = "out = pl.assemble(out, pl.matmul_mx(a, a_s, b_fp8, b_s), [0, 0])" if reuse_gm else ""
+        gm_value = f"pl.slice(b_fp8, [64, {n}], [0, 0])" if use_slice else "b_fp8"
+        program = pl.parse_program(
+            f"""
+import pypto.language as pl
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self,
+        a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
+        a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
+        b_fp16: pl.Tensor[[64, {n}], pl.FP16],
+        b_fp8: pl.Tensor[[64, {n}], pl.FP8E4M3FN],
+        b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
+        flag: pl.Scalar[pl.INT64],
+        out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
+    ) -> pl.Tensor[[16, {n}], pl.FP32]:
+        {direct}
+        if flag == 0:
+            b = pl.cast(b_fp16, pl.FP8E4M3FN)
+            rhs = pl.yield_(b)
+        else:
+            b = {gm_value}
+            rhs = pl.yield_(b)
+        return pl.assemble(out, pl.matmul_mx(a, a_s, rhs, b_s), [0, 0])
+"""
+        )
+        pipeline = _run_default_pipeline(program)
+        optimized = pipeline.transformed_program
+        groups, ungrouped = pto_backend._build_group_mapping(optimized)
+        assert len(groups) == 1
+        assert not ungrouped
+        group_name, members = next(iter(groups.items()))
+        grouped = ir.Program(members, group_name, optimized.span)
+        mlir, _, _ = pto_backend._generate_pto_bundle(
+            grouped,
+            skip_ptoas=False,
+            memory_planner=pipeline.memory_planner,
+            emit_source_loc=False,
+            is_group=True,
+        )
+        physical_n = (n + 31) // 32 * 32
+        matmuls = [line for line in mlir.splitlines() if "pto.tmatmul.mx " in line]
+        assert len(matmuls) == 1 + int(reuse_gm)
+        for matmul in matmuls:
+            assert f"loc=right, dtype={_PTO_FP8_SPELLING[pl.FP8E4M3FN]}, rows=64, cols={physical_n}" in matmul
+            assert f"loc=scaling, dtype=!pto.f8E8M0, rows=2, cols={physical_n}" in matmul
+        _assemble_mx(mlir, tmp_path)
 
 
 class TestMxANDScaleCodegen:

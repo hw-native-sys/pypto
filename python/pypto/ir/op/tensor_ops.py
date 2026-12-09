@@ -532,8 +532,8 @@ def matmul_mx(
     Two packed FP4 tensors are also supported (either format).
     FP4 ND data uses carrier shapes ``[M,K/2]`` / ``[K,N/2]``; DN uses
     ``[M/2,K]`` / ``[K/2,N]``. Scales and results use logical dimensions,
-    and the operands must have matching logical valid K extents. For FP4,
-    valid K must be positive and use the physical K scale-group count.
+    and valid K must be a positive multiple of 64 and match physical K
+    for both operands.
     Packed MX_A_ZZ and MX_B_NN scales require full M and N respectively.
     MX_A_ND can match a partial logical M.
 
@@ -552,7 +552,7 @@ def matmul_mx(
     Raises:
         ValueError: If data tensors are not static 2D MX data tensors, the inner
             dimensions do not agree, M is not divisible by 16 (32 for FP4), N is not
-            divisible by 32 (64 for FP4), K is not divisible by 64, or either scale tensor
+            divisible by 16 (64 for FP4), K is not divisible by 64, or either scale tensor
             has the wrong dtype, shape, or MX layout.
     """
     actual_span = _get_span_or_capture(span)

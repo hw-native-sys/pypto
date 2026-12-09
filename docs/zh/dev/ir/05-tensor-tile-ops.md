@@ -55,7 +55,7 @@ Scalar 比较与 XOR（`cmp` 和 `xors`）仍不在此规则的支持范围内�
 元数据。比较、XOR、`part_*`、广播、不同有效区域，以及直接使用 distributed
 window 的操作数不在这条规则范围内，因为它们当前的下降或合并契约需要单独处理。
 
-`pl.reinterpret_view(data, dtype, *, shape=None)` 会根据输入分派到等价的 `pl.tensor` 或 `pl.tile` 算子，并保持返回类型种类不变。它是覆盖完全相同字节的零拷贝视图。通用路径支持有/无符号 8/16/32/64 位整数、FP16、BF16 与 FP32；MX 下降额外只允许 INT8↔FP8E4M3FN 和 UINT8↔FP8E8M0 两对等字节 alias；packed FP4 额外允许任一 FP4 格式↔UINT8/INT8。省略 `shape` 时，ND/row-major 缩放最后一轴，DN/col-major 按源/目标字节宽度比例缩放倒数第二轴。显式 shape 必须字节数相等；除非能证明它与自动推导 shape 等价，否则必须完全静态。部分有效的 `valid_shape` 只能使用与自动推导结果等价的 shape。零值/null padding 元数据会保留，依赖 dtype 的 max/min padding 则会清除。初始可执行路径支持 packed ND in-core tensor 及 packed、flat（`none_box`）row/col-major tile；DN tensor 可做类型推导但 Tensor-to-Tile 下降会拒绝，编排层 tensor 仅支持 shape 相同的打包 FP4↔UINT8/INT8 别名。
+`pl.reinterpret_view(data, dtype, *, shape=None)` 会根据输入分派到等价的 `pl.tensor` 或 `pl.tile` 算子，并保持返回类型种类不变。它是覆盖完全相同字节的零拷贝视图。通用路径支持有/无符号 8/16/32/64 位整数、FP16、BF16 与 FP32；MX 下降额外只允许 INT8↔FP8E4M3FN/FP8E5M2 和 UINT8↔FP8E8M0 的等字节 alias；packed FP4 额外允许任一 FP4 格式↔UINT8/INT8。省略 `shape` 时，ND/row-major 缩放最后一轴，DN/col-major 按源/目标字节宽度比例缩放倒数第二轴。显式 shape 必须字节数相等；除非能证明它与自动推导 shape 等价，否则必须完全静态。部分有效的 `valid_shape` 只能使用与自动推导结果等价的 shape。零值/null padding 元数据会保留，依赖 dtype 的 max/min padding 则会清除。初始可执行路径支持 packed ND in-core tensor 及 packed、flat（`none_box`）row/col-major tile；DN tensor 可做类型推导但 Tensor-to-Tile 下降会拒绝，编排层 tensor 仅支持 shape 相同的打包 FP4↔UINT8/INT8 别名。
 
 Flat tile 可以携带显式步长（stride），但必须与完整物理 shape 的规范 row/col-major
 步长完全一致。这包括 FP4 解码后得到的 FP8 cast 结果，无需先执行展平 reshape
@@ -126,7 +126,7 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` 生成此 IR 操作。A5 标准 TEXTRACT 写入已有的连续、全有效 Left/Right 目标，并返回同一存储。与新分配结果的 `tile.extract` 不同，目标可为动态 L0 槽位视图。不支持保留父级 pitch 的半块拷贝。 |
 | - | `tile.reshape` | 重塑 tile 维度（元素总数须一致）。会把源的 `valid_shape` 带到结果上，且绝不扩大 —— 见[reshape 与有效区域（valid region）](#reshape-与有效区域valid-region) |
 | - | `tile.reinterpret_view` | 以不同 dtype 对完全相同的字节做零拷贝视图；可选 shape 默认按 layout 推导（仅支持紧密、非分形 tile） |
-| - | `tile.transpose` | 交换 tile 的两个轴 |
+| - | `tile.transpose` | 交换 tile 的两个轴及对应的有效范围 |
 | - | `tile.set_validshape` | 更新 valid_shape 元数据，不搬移数据 |
 | - | `tile.ci` | 生成连续整数序列（升序 start+k 或降序 start-k）；dtype ∈ {INT16, INT32}；最内维 != 1 |
 | - | `tile.tri` | 使用 INT32 diagonal offset 生成上三角或下三角 0/1 mask；支持可选的部分 `valid_shape`；映射为 `pto.ttri`。 |
@@ -450,6 +450,21 @@ buffer.adds(value_buffer, scalar_f32, result_buffer)  # -> Void
 列出的名称仅代表上述受限配方，不代表逻辑算子的全部形式。测试覆盖公开流水线
 转换、二进制往返、BufferIR 验证、显式目标身份和原生编译；这些验证不替代设备
 数值验收。
+
+## Ascend950 MX 存储要求 {#ascend950-mx-storage}
+
+依据 [asc_mmad_mx 规格](https://asc.gitcode.com/api/SIMD-API/c_api/cube_compute/mmad_compute/asc_mmad_mx.html)，硬件维度按逻辑元素数计算，而不是 FP4 打包后的载体字节数。
+
+- 指令 M/N 使用有效维度，仅存储空间的 M/N 向上补齐至 16 的倍数。指令 K 须按 64 对齐。K 存在尾块时，A/B 补齐区域置零，以补齐后的 K 作为有效 K，scale 覆盖全部 K/32 个分组。
+- 指令字段范围为 0 至 4095，零值对应硬件空操作。PyPTO 要求非空有效区域（1–4095，K 为 64 的倍数）；符号有效维度也须满足该契约。
+- FP8 的 L0A/L0B 数据分形分别为 16×32 / 32×16，FP4 为 16×64 / 64×16；FP32 Acc 为 16×16，E8M0 scale 为 16×2 / 2×16。当前 PyPTO FP4 更严格的搬运约束并非硬件的 M/N 对齐要求。
+- FP8 A/B 地址按 1024 字节对齐，FP4 按 512 字节对齐；Acc 按 1024、Bias 按 64 字节对齐。scale 地址为对应数据字节地址除以 16。L0A/L0B 各 64 KiB、各自 scale buffer 各 4 KiB、L0C 256 KiB、Bias 4 KiB。这些是内存分配和放置要求，而非 shape 推导检查。
+
+FP8 B 侧转置搬运的粒度受 [asc_copy_l12l0b](https://asc.gitcode.com/api/SIMD-API/c_api/cube_datamove/cube_compute_load/asc_copy_l12l0b_2d_arch_3510.html) 约束，比 MX 指令本身更严格。Tensor 路径保留所需的 32 列物理 padding；Tile 路径在兼容搬运布局下可使用 16 列存储。
+
+Tensor 降级依据生产者与消费者布局确定 FP8 RHS 存储。平坦 FP8 Vec tile 的物理行跨度须为 32 字节的倍数，cast 和 transpose 会在 MX 桥接前分配满足要求的输入和输出。
+连续 GM 数据的 reshape 直接加载新视图；片上 row-major 数据按完整字节对重排到补齐后的行跨度。同逻辑形状的 reshape 保留底层存储和结果的有效范围。
+GM 句柄保留原始描述符；共享值的向量和矩阵消费者各自加载或使用相应视图。Transpose 交换有效范围，逐元素操作统一输入的补齐形状。B 与 scale 共享物理 N，有效 N 保持原逻辑范围。
 
 ## 加载 MX scale 到已有 tile
 
