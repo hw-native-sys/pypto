@@ -759,15 +759,17 @@ def _construct_worker(
         worker_config["startup_timeout_s"] = startup_timeout_s
     if use_direct_mpi is None:
         use_direct_mpi = _default_l3_direct_mpi(platform, runtime_name, num_sub, enable_sdma)
-    # Simpler #3444 introduced device_ips alongside the mailbox override and
-    # made Direct MPI the default for eligible standalone L3 workers. Earlier
-    # supported revisions use mailbox. The transport marker below also selects
-    # the tensor handle type, so it must follow the effective transport.
-    supports_direct_mpi = "device_ips" in inspect.signature(Worker).parameters
-    if not use_direct_mpi and supports_direct_mpi:
+    # Simpler exposes the transport selector even in mailbox-only builds.
+    # The native binding exports its progress engine only when compiled with MPI.
+    has_transport_selector = "device_ips" in inspect.signature(Worker).parameters
+    if has_transport_selector and use_direct_mpi:
+        use_direct_mpi = importlib.util.find_spec("mpi4py") is not None and hasattr(
+            importlib.import_module("_task_interface"), "_MpiDirectProgress"
+        )
+    if has_transport_selector and not use_direct_mpi:
         worker_config["l2_transport"] = "mailbox"
     worker = Worker(**worker_config)
-    if supports_direct_mpi and use_direct_mpi:
+    if has_transport_selector and use_direct_mpi:
         setattr(worker, "_pypto_uses_direct_mpi", True)
     return worker
 

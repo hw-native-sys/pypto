@@ -1433,6 +1433,17 @@ static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::Codegen
   return "";
 }
 
+constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
+
+static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string& session) {
+  // PTOAS lowers a native session in an external function signature by value.
+  // Bind a C++ reference so the adapter shares the builder's mutable session.
+  const auto session_ref = cg.NewTemp();
+  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + session +
+          " : !pto.async_session<urma> to " + kSessionRef);
+  return session_ref;
+}
+
 static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
   const bool is_put = ir::IsOp(op, "pld.tile.put_async");
@@ -1463,19 +1474,13 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   for (const auto& dim : dynamic_dims) {
     auto extent = cg.EmitCastToI64(dim, cg.GetExprAsCode(dim));
     auto product = cg.NewTemp();
-    if (is_put) {
-      // Gather PUT validates fixed extents at compile time and forwards dynamic
-      // sizes to Simpler, which owns the runtime request-capacity contract.
-      cg.Emit(product + " = arith.muli " + bytes + ", " + extent + " : i64");
-    } else {
-      // Scatter GET retains its saturating length so its adapter can report an
-      // oversized dynamic request without allowing the byte count to wrap.
-      auto limit = cg.GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
-      auto factor = cg.NewTemp(), partial = cg.NewTemp();
-      cg.Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
-      cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
-      cg.Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
-    }
+    // Bound both factors before multiplication so an oversized dynamic request
+    // still reaches the adapter as out of range, even for multi-dimensional shapes.
+    auto limit = cg.GetOrEmitConstant(kMaxBytes + 1, DataType::INT64);
+    auto factor = cg.NewTemp(), partial = cg.NewTemp();
+    cg.Emit(factor + " = arith.minui " + extent + ", " + limit + " : i64");
+    cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+    cg.Emit(product + " = arith.muli " + partial + ", " + factor + " : i64");
     bytes = product;
   }
 
@@ -1490,10 +1495,9 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
   CHECK_SPAN(!is_put || mode == "defer", op->span_) << "Gather PUT requires defer_wait_event on A5";
   const bool native = mode == "wait";
   const auto* adapter = is_put ? "pypto_urma_gather_put_" : "pypto_urma_scatter_get_";
-  const auto name = (native ? "pypto_urma_prepare_scatter_" : adapter) + suffix;
-  constexpr char kSessionRef[] = R"(!emitc.opaque<"pto::comm::AsyncSession&">)";
+  const auto name = (native ? "pypto_urma_native_get_" : adapter) + suffix;
   const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + kSessionRef + ", !pto.ptr<ui8>, " +
-                         ptr + ", " + ptr + ", i64, i64)";
+                         ptr + ", " + ptr + ", i64, i64" + (native ? ", ui32, ui32, ui32)" : ")");
 
   const auto scratch = cg.FindFunctionParam(kUrmaScatterScratchParam);
   INTERNAL_CHECK_SPAN(scratch, op->span_) << kind << " requires materialized GM descriptor scratch";
@@ -1504,49 +1508,33 @@ static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::Co
       extent && buffer->dtype_ == DataType::UINT8 && extent->value_ >= urma->scatter_scratch_bytes, op->span_)
       << "URMA descriptor scratch must cover every physical sender";
   const auto session = cg.GetExprAsCode(op->args_[3]);
-  // PTOAS lowers a native session in an external function signature by value.
-  // Bind a C++ reference so the adapter shares the builder's mutable session.
-  const auto session_ref = cg.NewTemp();
-  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + session +
-          " : !pto.async_session<urma> to " + kSessionRef);
+  const auto session_ref = EmitUrmaSessionRef(cg, session);
   // The remote window supplies the peer mapping in both directions.
   const auto comm_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
   INTERNAL_CHECK_SPAN(!comm_ctx.empty(), op->span_)
       << kind << " has no CommContext bound to its window endpoint";
-  const auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
-                    cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
-                    cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
-  const std::string call = "func.call @" + name + "(" + args + ") : " + signature;
+  auto args = cg.GetDeferredCompletionRawArgsSSA() + ", " + comm_ctx + ", " + session_ref + ", " +
+              cg.GetTensorBasePtr(scratch) + ", " + cg.GetTensorBasePtr(dst) + ", " +
+              cg.GetTensorBasePtr(src) + ", " + bytes + ", " + peer;
   if (!native) {
     cg.RegisterUrmaAdapter(name, signature);
-    cg.Emit(call + " -> ()");
+    cg.Emit("func.call @" + name + "(" + args + ") : " + signature + " -> ()");
     return "";
   }
 
-  const std::string desc_type = "!pto.ptr<i8, gm>";
-  const auto segments = cg.NewTemp(), sources = cg.NewTemp();
-  cg.RegisterUrmaAdapter(name, signature + " -> " + desc_type);
-  cg.Emit(segments + " = " + call + " -> " + desc_type);
-  const auto source_sig = "(" + desc_type + ") -> " + desc_type;
-  cg.RegisterUrmaAdapter("pypto_urma_scatter_source", source_sig);
-  cg.Emit(sources + " = func.call @pypto_urma_scatter_source(" + segments + ") : " + source_sig);
-  const auto one = cg.GetOrEmitConstant(int64_t{1}, DataType::UINT32);
-  constexpr const char* policies[] = {"one_cqe", "no_cqe", "final"};
-  constexpr const char* modes[] = {"immediate", "defer", "defer_and_submit"};
-  std::string attrs =
-      std::string("cqe_policy = #pto.urma_cqe_policy<") + policies[op->GetKwarg<int>("cqe_policy", 0)] +
-      ">, submit_mode = #pto.async_submit_mode<" + modes[op->GetKwarg<int>("submit_mode", 0)] + ">";
-  if (op->HasKwarg("batch_size")) {
-    attrs += ", batch_size = " + std::to_string(op->GetKwarg<int>("batch_size")) + " : ui32";
-  }
-  // Element zero borrows dst. The only native SSA value of the GET tuple is its event.
+  const auto policy =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("cqe_policy", 0)), DataType::UINT32);
+  const auto mode_arg =
+      cg.GetOrEmitConstant(static_cast<int64_t>(op->GetKwarg<int>("submit_mode", 0)), DataType::UINT32);
+  const auto batch =
+      cg.GetOrEmitConstant(op->HasKwarg("batch_size") ? static_cast<int64_t>(op->GetKwarg<int>("batch_size"))
+                                                      : static_cast<int64_t>(UINT32_MAX),
+                           DataType::UINT32);
+  args += ", " + policy + ", " + mode_arg + ", " + batch;
+  const std::string native_signature = signature + " -> !pto.async_event<urma>";
+  cg.RegisterUrmaAdapter(name, native_signature);
   const auto event = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
-  const auto ok = cg.NewTemp();
-  const auto count = ", " + one + " : " + desc_type + ", ui32)";
-  cg.Emit(event + ", " + ok + " = pto.comm.tget_async_scatter sources(" + sources + count + " segments(" +
-          segments + count + " session(" + session + " : !pto.async_session<urma>) {" + attrs +
-          "} -> !pto.async_event<urma>, i1");
-  EmitUrmaStatusCheck(cg, ok);
+  cg.Emit(event + " = func.call @" + name + "(" + args + ") : " + native_signature);
   return "";
 }
 
@@ -1557,8 +1545,10 @@ static std::string MakeWaitEventCodegenPTO(const CallPtr& op, codegen::CodegenBa
   const auto event = cg.GetExprAsCode(op->args_[0]);
   const auto session = cg.GetExprAsCode(op->args_[1]);
   const auto done = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
-  cg.Emit(done + " = pto.comm.wait_async_event(" + event + ", " + session +
-          " : !pto.async_event<urma>, !pto.async_session<urma>) -> i1");
+  const auto session_ref = EmitUrmaSessionRef(cg, session);
+  const std::string signature = std::string("(!pto.async_event<urma>, ") + kSessionRef + ") -> i1";
+  cg.RegisterUrmaAdapter("pypto_urma_wait_event", signature);
+  cg.Emit(done + " = func.call @pypto_urma_wait_event(" + event + ", " + session_ref + ") : " + signature);
   cg.SetCurrentExprValue(done);
   return "";
 }
