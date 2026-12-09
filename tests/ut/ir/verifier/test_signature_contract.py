@@ -7,17 +7,15 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Advisory signature and task-launch contracts on pipeline input."""
+"""Signature and task-launch contracts on pipeline input."""
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, ir, passes
+from pypto import DataType, Error, ir, passes
 from pypto.pypto_core.ir import python_print_type
 
-ORDER = passes.DiagnosticCheck.ParamDirectionOrder
-RETURNS = passes.DiagnosticCheck.ReturnWritableContract
-SUBMIT = passes.DiagnosticCheck.SubmitOmittedOut
-CODES = {ORDER: 1005, RETURNS: 1006, SUBMIT: 1007}
+CONTRACT = passes.IRProperty.SignatureContractValid
+RULES = {1005: "ParamDirectionOrder", 1006: "ReturnWritableContract", 1007: "SubmitOmittedOut"}
 SPAN = ir.Span("contract.py", 10, 1)
 PARAM_SPAN = ir.Span("contract.py", 12, 5)
 TENSOR = ir.TensorType([16, 32], DataType.FP32)
@@ -39,16 +37,17 @@ def _program(*functions: ir.Function):
     return ir.Program(list(functions), "program", SPAN)
 
 
-def _diagnostics(program, *checks):
-    enabled = passes.DiagnosticCheckSet()
-    for check in checks:
-        enabled.insert(check)
-    diagnostics = passes.DiagnosticCheckRegistry.run_checks(
-        enabled, passes.DiagnosticPhase.PRE_PIPELINE, program
-    )
+def _properties():
+    properties = passes.IRPropertySet()
+    properties.insert(CONTRACT)
+    return properties
+
+
+def _diagnostics(program):
+    diagnostics = passes.PropertyVerifierRegistry.verify(_properties(), program)
     for diag in diagnostics:
-        assert diag.severity == passes.DiagnosticSeverity.Warning
-        assert (diag.rule_name, diag.error_code) in [(check.name, CODES[check]) for check in checks]
+        assert diag.severity == passes.DiagnosticSeverity.Error
+        assert diag.rule_name == RULES[diag.error_code]
         assert diag.hint_code == ""
     return diagnostics
 
@@ -64,7 +63,7 @@ def test_order_ignores_all_non_tensors(tensor):
         _param("offset", D.In, SCALAR),
         _param("ctx", D.In, ir.CommCtxType.get()),
     ]
-    assert _diagnostics(_program(_function(params)), ORDER) == []
+    assert _diagnostics(_program(_function(params))) == []
 
 
 @pytest.mark.parametrize("higher,lower", [(D.Out, D.In), (D.Out, D.InOut), (D.InOut, D.In)])
@@ -77,11 +76,12 @@ def test_first_order_violation_names_both_tensors(higher, lower, span):
         _param("another_out", D.Out),
         _param("another_in", D.In),
     ]
-    (diag,) = _diagnostics(_program(_function(params)), ORDER)
-    assert "'kernel'" in diag.message
-    assert f"'previous' ({higher.name})" in diag.message
-    assert f"'misplaced' ({lower.name})" in diag.message
-    assert "In -> InOut -> Out" in diag.message and "Scalar" in diag.message
+    (diag,) = _diagnostics(_program(_function(params)))
+    assert diag.message == (
+        f"In function 'kernel', tensor parameter 'misplaced' ({lower.name}) "
+        f"follows 'previous' ({higher.name}). "
+        "Order tensor parameters In -> InOut -> Out. Scalar parameters may appear anywhere."
+    )
     assert diag.span.begin_line == (PARAM_SPAN if span.is_valid() else SPAN).begin_line
 
 
@@ -90,7 +90,7 @@ def test_first_order_violation_names_both_tensors(higher, lower, span):
 )
 def test_checked_function_types(kind):
     func = _function([_param("out", D.Out), _param("x", D.In)], [SCALAR], type=kind)
-    assert [d.error_code for d in _diagnostics(_program(func), ORDER, RETURNS)] == [1005, 1006]
+    assert [d.error_code for d in _diagnostics(_program(func))] == [1005, 1006]
 
 
 @pytest.mark.parametrize("level", [ir.Level.HOST, ir.Level.CHIP])
@@ -98,7 +98,7 @@ def test_distributed_function_signatures(level):
     func = _function(
         [_param("out", D.Out, DIST), _param("x", D.In)], [TENSOR], level=level, role=ir.Role.Orchestrator
     )
-    assert [d.error_code for d in _diagnostics(_program(func), ORDER, RETURNS)] == [1005, 1006]
+    assert [d.error_code for d in _diagnostics(_program(func))] == [1005, 1006]
 
 
 @pytest.mark.parametrize("kind", [F.Inline, F.SIMT, F.VF])
@@ -106,7 +106,7 @@ def test_exempt_signatures(kind):
     # SIMT constructors require a void signature independently of these checks.
     returns = [] if kind == F.SIMT else [SCALAR]
     func = _function([_param("out", D.Out), _param("x", D.In)], returns, type=kind)
-    assert _diagnostics(_program(func), ORDER, RETURNS) == []
+    assert _diagnostics(_program(func)) == []
 
 
 @pytest.mark.parametrize(
@@ -123,7 +123,7 @@ def test_external_declaration(returns):
         F.AIV,
         attrs={"external_source": "external.cpp"},
     )
-    found = _diagnostics(_program(func), ORDER, RETURNS)
+    found = _diagnostics(_program(func))
     assert [d.error_code for d in found] == ([1005, 1006] if returns else [1005])
     assert all("'external'" in d.message for d in found)
 
@@ -140,23 +140,25 @@ def test_canonical_return_order_even_when_parameters_are_misordered(as_tuple):
     ]
     slots = [TENSOR, DIST, DIST, TENSOR]
     func = _function(params, [ir.TupleType(slots)] if as_tuple else slots)
-    assert _diagnostics(_program(func), RETURNS) == []
+    (diag,) = _diagnostics(_program(func))
+    assert diag.error_code == 1005  # The return slots are in canonical order.
 
 
 def test_void_and_single_tensor_returns():
     void = _function([_param("state", D.InOut), _param("out", D.Out)])
-    assert _diagnostics(_program(void), RETURNS) == []
+    assert _diagnostics(_program(void)) == []
     for ty in (TENSOR, DIST):
-        assert _diagnostics(_program(_function([_param("out", D.Out, ty)], [ty])), RETURNS) == []
+        assert _diagnostics(_program(_function([_param("out", D.Out, ty)], [ty]))) == []
 
 
 @pytest.mark.parametrize("directions,inouts,outs", [([D.InOut, D.Out], 1, 1), ([D.In], 0, 0)])
 def test_return_count_mismatch_stops_before_slot_checks(directions, inouts, outs):
     params = [_param(f"p{i}", direction) for i, direction in enumerate(directions)]
-    (diag,) = _diagnostics(_program(_function(params, [TENSOR])), RETURNS)
-    assert f"return slot count 1 differs from writable tensor parameter count {inouts + outs}" in diag.message
-    assert f"({inouts} InOut, {outs} Out)" in diag.message
-    assert "[InOut..., Out...]" in diag.message and "None" in diag.message
+    (diag,) = _diagnostics(_program(_function(params, [TENSOR])))
+    assert diag.message == (
+        f"Function 'kernel' return slot count 1 differs from writable tensor parameter count {inouts + outs} "
+        f"({inouts} InOut, {outs} Out). Match [InOut..., Out...] in count and per-slot type, or return None."
+    )
     assert diag.span.begin_line == SPAN.begin_line
 
 
@@ -179,10 +181,11 @@ def test_slot_mismatch_names_types_and_writable_parameter(actual):
         [ir.TupleType([TENSOR, actual])],
         type=F.Orchestration,
     )
-    (diag,) = _diagnostics(_program(func), RETURNS)
-    assert "'kernel' return slot 1" in diag.message
-    assert "Out parameter 'dst'" in diag.message
-    assert f"Expected {python_print_type(TENSOR)}, got {python_print_type(actual)}" in diag.message
+    (diag,) = _diagnostics(_program(func))
+    assert diag.message == (
+        f"Function 'kernel' return slot 1 must match Out parameter 'dst'. "
+        f"Expected {python_print_type(TENSOR)}, got {python_print_type(actual)}."
+    )
     assert diag.span.begin_line == SPAN.begin_line
 
 
@@ -190,19 +193,19 @@ def test_symbolic_extents_require_proof_per_axis():
     m, n = [ir.Var(name, ir.ScalarType(DataType.INDEX), SPAN) for name in ("M", "N")]
     param = _param("state", D.InOut, ir.TensorType([m, n], DataType.FP32))
     matching = ir.TensorType([m, n], DataType.FP32)
-    assert _diagnostics(_program(_function([param], [matching])), RETURNS) == []
+    assert _diagnostics(_program(_function([param], [matching]))) == []
     # A structural comparison alone would reject M + 0 versus M.
     zero = ir.ConstInt(0, DataType.INDEX, SPAN)
     equivalent = ir.TensorType([ir.Add(m, zero, DataType.INDEX, SPAN), n], DataType.FP32)
-    assert _diagnostics(_program(_function([param], [equivalent])), RETURNS) == []
+    assert _diagnostics(_program(_function([param], [equivalent]))) == []
     swapped = ir.TensorType([n, m], DataType.FP32)
-    (diag,) = _diagnostics(_program(_function([param], [swapped])), RETURNS)
+    (diag,) = _diagnostics(_program(_function([param], [swapped])))
     assert "return slot 0" in diag.message and "InOut parameter 'state'" in diag.message
 
 
-def test_one_warning_per_mismatched_slot():
+def test_one_error_per_mismatched_slot():
     func = _function([_param("state", D.InOut), _param("dst", D.Out)], [SCALAR, DIST])
-    first, second = _diagnostics(_program(func), RETURNS)
+    first, second = _diagnostics(_program(func))
     assert "return slot 0" in first.message
     assert "return slot 1" in second.message
 
@@ -212,7 +215,7 @@ def test_matching_types_do_not_require_body_lineage():
     func = ir.Function(
         "kernel", [state, out], [TENSOR, TENSOR], ir.ReturnStmt([out[0], state[0]], SPAN), SPAN
     )
-    assert _diagnostics(_program(func), RETURNS) == []
+    assert _diagnostics(_program(func)) == []
 
 
 def test_plain_and_spmd_submit_report_only_incomplete_launches():
@@ -238,12 +241,17 @@ def test_plain_and_spmd_submit_report_only_incomplete_launches():
                 (_left, _right), _tid = pl.submit(self.kernel, x)
                 (_left, _right), _tid = pl.spmd_submit(self.kernel, x, a, core_num=2)
 
-    one, two, spmd = _diagnostics(Launches, SUBMIT)
-    for d in (one, two, spmd):
-        assert "'main' submits 'kernel'" in d.message
-        assert "pl.create_tensor(...)" in d.message and "pl.spmd_submit" in d.message
-    assert "2 of 3 arguments, omitting 'right'." in one.message
-    assert "1 of 3 arguments, omitting 'left', 'right'." in two.message
+    one, two, spmd = _diagnostics(Launches)
+    remedy = (
+        "Allocate temporary outputs with pl.create_tensor(...) and pass all parameters to "
+        "pl.submit or pl.spmd_submit."
+    )
+    assert (
+        one.message == f"Function 'main' submits 'kernel' with 2 of 3 arguments, omitting 'right'. {remedy}"
+    )
+    assert two.message == (
+        f"Function 'main' submits 'kernel' with 1 of 3 arguments, omitting 'left', 'right'. {remedy}"
+    )
     assert spmd.message == one.message
     assert one.span.begin_line + 1 == two.span.begin_line == spmd.span.begin_line - 1
 
@@ -265,7 +273,7 @@ def test_omission_before_trailing_contexts_uses_callee_scope(target):
     # Even an exempt caller can contain a launch whose callee has the contract.
     caller = ir.Function("caller", args, [], ir.EvalStmt(submit, SPAN), SPAN, F.Inline)
     program = _program(caller, _function(params, type=target)) if target is not None else _program(caller)
-    found = _diagnostics(program, SUBMIT)
+    found = _diagnostics(program)
     if target == F.AIV:
         (diag,) = found
         assert "3 of 4 arguments, omitting 'omitted'." in diag.message
@@ -281,7 +289,7 @@ def test_submit_missing_output_and_trailing_context():
         ir.GlobalVar("kernel"), [x[0]], [], ir.TupleType([ir.ScalarType(DataType.TASK_ID)]), PARAM_SPAN
     )
     caller = ir.Function("caller", [x], [], ir.EvalStmt(submit, SPAN), SPAN, F.Orchestration)
-    (diag,) = _diagnostics(_program(caller, _function(params)), SUBMIT)
+    (diag,) = _diagnostics(_program(caller, _function(params)))
     assert "1 of 3 arguments, omitting 'omitted', 'ctx0'." in diag.message
 
 
@@ -309,29 +317,55 @@ def _legacy_program():
     return LegacyKernel
 
 
-@pytest.mark.parametrize("disabled_check", [None, ORDER, RETURNS, SUBMIT])
-def test_legacy_default_pipeline_and_independent_suppression(disabled_check, ascend_backend, capfd):
-    if disabled_check is None:
-        ctx = passes.PassContext([])
-    else:
-        disabled = passes.DiagnosticCheckSet()
-        disabled.insert(disabled_check)
-        ctx = passes.PassContext([], disabled_diagnostics=disabled)
-    with ctx:
-        lowered = ir.PassManager.get_strategy().run_passes(_legacy_program())
-    assert lowered.get_function("main") is not None
-    captured = capfd.readouterr()
-    output = captured.out + captured.err
-    for check in CODES:
-        assert (f"[{check.name}]" in output) == (check != disabled_check)
+def test_explicit_property_verification_throws():
+    with pytest.raises(Error, match="SignatureContractValid") as exc:
+        passes.verify_properties(_properties(), _legacy_program(), "explicit_check")
+    for rule in RULES.values():
+        assert f"ERROR - {rule}" in str(exc.value)
 
 
-def test_registry_membership_and_phase():
-    registry = passes.DiagnosticCheckRegistry
-    checks = passes.DiagnosticCheckSet()
-    for check in CODES:
-        assert registry.get_all_checks().contains(check)
-        assert registry.get_warning_checks().contains(check)
-        assert not registry.get_perf_hint_checks().contains(check)
-        checks.insert(check)
-    assert registry.run_checks(checks, passes.DiagnosticPhase.POST_PIPELINE, _legacy_program()) == []
+def test_signature_contract_applies_only_at_pipeline_input():
+    assert passes.get_verified_properties().contains(CONTRACT)
+    assert not passes.get_structural_properties().contains(CONTRACT)
+    # An instrumented standalone pass can receive an intermediate signature.
+    instrument = passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)
+    with passes.PassContext([instrument]):
+        program = _program(_function([_param("out", D.Out), _param("input", D.In)]))
+        assert passes.normalize_stmt_structure()(program).get_function("kernel") is not None
+
+
+@pytest.mark.parametrize("disable_diagnostics", [False, True])
+def test_pipeline_rejects_contract_violations_before_first_pass(disable_diagnostics):
+    ctx = (
+        passes.PassContext([], disabled_diagnostics=passes.DiagnosticCheckRegistry.get_all_checks())
+        if disable_diagnostics
+        else passes.PassContext([])
+    )
+    # An empty pipeline isolates input verification. Python exposes VerificationError as pypto.Error.
+    with ctx, pytest.raises(Error, match="Verification failed after 'pipeline_input'") as exc:
+        passes.PassPipeline().run(_legacy_program())
+    report = str(exc.value)
+    for code, rule in RULES.items():
+        assert f"ERROR - {rule}" in report
+        assert f"Error Code: {code}" in report
+
+
+def test_pipeline_accepts_valid_contract():
+    @pl.program
+    class Valid:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            return out
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[16], pl.FP32], out: pl.Out[pl.Tensor[[16], pl.FP32]]
+        ) -> pl.Tensor[[16], pl.FP32]:
+            with pl.manual_scope():
+                result, _ = pl.submit(self.kernel, x, out)
+            return result
+
+    with passes.PassContext([]):
+        assert passes.PassPipeline().run(Valid).get_function("main") is not None

@@ -379,6 +379,7 @@ set(PYPTO_SOURCES
     src/ir/verifier/verify_out_param_pass.cpp
     src/ir/verifier/verify_array_not_escaped.cpp
     src/ir/verifier/verify_inout_use.cpp
+    src/ir/verifier/verify_signature_contract.cpp
     src/ir/verifier/verify_return_params_explicit.cpp
     src/ir/verifier/verify_hardware_loop_contract.cpp
     src/ir/verifier/verify_pipeline_loop_valid.cpp
@@ -401,7 +402,6 @@ set(PYPTO_SOURCES
     src/ir/verifier/warning_unused_var.cpp
     src/ir/verifier/warning_out_param_write_dropped.cpp
     src/ir/verifier/warning_scalar_write_line_shared.cpp
-    src/ir/verifier/warning_signature_contract.cpp
     src/ir/verifier/perf_hint_tile_innermost_dim.cpp
 
     # IR - Serialization

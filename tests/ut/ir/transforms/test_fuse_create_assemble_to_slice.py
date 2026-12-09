@@ -515,8 +515,9 @@ class TestFuseCreateAssembleToSlice:
                     row = self.compute(x, scratch, row)
                 return out
 
-        after = _run_prereqs_and_fuse(Before)
-        expected = _run_prereqs_only(Expected)
+        # This already-outlined IR intentionally returns only one of the two writable parameters.
+        after = passes.fuse_create_assemble_to_slice()(passes.convert_to_ssa()(Before))
+        expected = passes.convert_to_ssa()(Expected)
         ir.assert_structural_equal(after, expected)
 
     def test_ambiguous_return_root_skips_fusion(self):
@@ -584,8 +585,9 @@ class TestFuseCreateAssembleToSlice:
                     out = pl.assemble(out, row, [r, 0])
                 return out
 
-        after = _run_prereqs_and_fuse(Before)
-        expected = _run_prereqs_only(Expected)
+        # This already-outlined IR intentionally returns only one of the two writable parameters.
+        after = passes.fuse_create_assemble_to_slice()(passes.convert_to_ssa()(Before))
+        expected = passes.convert_to_ssa()(Expected)
         ir.assert_structural_equal(after, expected)
 
     def test_zero_trip_rebind_does_not_alias_yield_root(self):

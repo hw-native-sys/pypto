@@ -36,8 +36,8 @@ def scatter_get_program():
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
             self,
-            dst: pl.InOut[pl.Tensor[[32], pl.FP32]],
             src: pld.DistributedTensor[[32], pl.FP32],
+            dst: pl.InOut[pl.Tensor[[32], pl.FP32]],
             peer: pl.Scalar[pl.INT32],
         ):
             session = pld.system.make_session(pld.get_comm_ctx(src))

@@ -168,6 +168,9 @@ PropertyVerifierPtr CreateAtomicAddDtypeValidPropertyVerifier();
  */
 PropertyVerifierPtr CreateNoScalarKernelReturnPropertyVerifier();
 
+/// Verify tensor parameter order, writable return slots, and submit argument coverage.
+PropertyVerifierPtr CreateSignatureContractValidPropertyVerifier();
+
 /**
  * @brief Factory for the InParamWritten warning verifier.
  *

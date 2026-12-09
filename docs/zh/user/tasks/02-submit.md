@@ -87,7 +87,7 @@ result, tid = pl.submit(self.kernel, *kernel_args, deps=[...], dumps=[...],
 被调方之后的位置槽是 kernel 自己的实参；其余都是可选关键字。被调方**必须**写成 `self.<kernel>`，其他任何表达式都是解析错误。
 
 显式传入被调函数的所有参数，包括 `Out` 张量。需要临时输出时用 `pl.create_tensor(...)` 分配。
-省略尾部 `Out` 参数的写法已弃用，并会触发 `SubmitOmittedOut` 告警。
+省略尾部 `Out` 参数会触发 `SubmitOmittedOut`（1007），编译在降级前失败。
 
 可用的解包形状：
 
@@ -106,7 +106,7 @@ SPMD 版本：一个编排任务，由运行时在 `core_num` 个逻辑 block �
 a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
 
-`pl.spmd_submit` 同样要求显式传入输出，省略时会触发 `SubmitOmittedOut` 告警。
+`pl.spmd_submit` 同样要求显式传入输出，省略时会触发编译错误 `SubmitOmittedOut`（1007）。
 
 `core_num` 是**必需的关键字** —— 位置槽属于 kernel。`sync_start`（默认 `False`）要求所有 block 原子启动。`deps=`、`allow_early_resolve=`、`timing_slot=` 与 `predicate=` 的行为与 `pl.submit` 完全一致。
 

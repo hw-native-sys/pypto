@@ -2574,7 +2574,9 @@ def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    # Exercise legacy omitted-Out codegen when lowering appends scatter scratch.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
     files = generate(program, str(tmp_path), skip_ptoas=True)
     orch = files["orchestration/chip.cpp"]
     assert "add_output(urma_scatter_scratch_" in orch

@@ -127,8 +127,10 @@ Graph 函数仍然写入调用方提供的张量，不能向调用方返回新�
 传给 `pl.submit` 或 `pl.spmd_submit` 的 JIT 依赖也会被发现；callee 的 constexpr
 参数参与特化，`deps` 等提交元数据仍保留在提交操作上。
 
-**已弃用：** 省略尾部 `Out` 张量会触发 `SubmitOmittedOut` 告警。请用 `pl.create_tensor(...)` 分配临时输出并传入全部实参。
-旧式首次提交仍可从完整注解推导所省略输出的形状和 dtype，其中 constexpr 使用本次调用的绑定值。JIT 优先使用特化后的返回值元数据，并用完整注解补充无法推导的槽位。
+`pl.submit` 和 `pl.spmd_submit` 必须传入全部实参，包括尾部的 `Out` 张量。
+需要临时输出时，请用 `pl.create_tensor(...)` 分配并显式传入。省略输出会在降级前触发编译错误 `SubmitOmittedOut`（1007）。
+
+JIT 优先使用特化后的返回值元数据，并用完整注解补充无法推导的槽位。
 真正无返回值的 callee 不会额外产生张量结果。Submit 在 callee 各结果后追加一个 TaskId。
 单变量 tuple 绑定及常量投影会保留张量元数据，也支持直接作为调用实参的投影；
 TaskId 槽位不会被当成张量。
@@ -342,7 +344,8 @@ def normalize(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
 张量参数（包括分布式张量）按 `In -> InOut -> Out` 排列，未标注方向的张量默认为 `In`。标量参数可放在任意位置。
 即使写入了输出，函数也可以返回 `None`。若返回非空，每个可写张量须对应一个槽位，先列出 `InOut` 参数，
 再列出 `Out` 参数，各组内保持声明顺序。每个槽位的张量种类、dtype、秩和各维大小均须匹配。
-此约定适用于除 `Inline`、`SIMT` 和 `VF` 以外的函数签名。
+除 `Inline`、`SIMT` 和 `VF` 的签名外，参数顺序错误（`ParamDirectionOrder`，1005）或返回签名不匹配
+（`ReturnWritableContract`，1006）都会在降级前导致编译失败。
 
 ```python
 @pl.jit.incore

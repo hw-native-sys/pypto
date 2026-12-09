@@ -1148,15 +1148,10 @@ class Submit : public Expr {
   //      plus a suffix, with region 2 as the gap between them. Consumers that
   //      index ``args_`` against ``params_`` must subtract ``ctx`` first.
   //
-  // Region 2 comes from *user source*, not from a pass: writing
-  // ``pl.submit(self.kernel, x)`` against a kernel that declares a trailing
-  // ``pl.Out`` param is accepted by the parser and carries the gap through the
-  // whole pipeline. (Neither pass that appends a tail ``Out`` param to a callee
-  // signature opens it — ``ConvertTensorToTileOps`` and ``InjectGMPipeBuffer``
-  // both forward the matching arg at the Submit call site.) So a pass that
-  // bails on ``args_.size() != params_.size()`` mishandles ordinary DSL input,
-  // not just a hypothetical future rewrite: relax the guard to ``<=`` for
-  // Submit (see ``.claude/rules/pass-submit-awareness.md`` §5). Regression
+  // The parser can represent an omitted Out in region 2. At pipeline input,
+  // SignatureContractValid rejects this gap for resolved, non-exempt callees.
+  // Standalone passes and codegen can still receive legacy IR directly and
+  // must account for all three regions when mapping arguments. Regression
   // coverage: ``TestDeriveSubmit`` in
   // tests/ut/ir/transforms/test_derive_call_directions.py (pass side) and
   // ``test_submit_runtime_allocated_out_synths_add_output_and_get_ref_alias``

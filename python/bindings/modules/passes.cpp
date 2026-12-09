@@ -188,7 +188,9 @@ void BindPass(nb::module_& m) {
       .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
              "Tensor uses respect materialized runtime scope lifetimes")
       .value("BackendCapabilitiesValid", IRProperty::BackendCapabilitiesValid,
-             "IR is supported by the selected backend");
+             "IR is supported by the selected backend")
+      .value("SignatureContractValid", IRProperty::SignatureContractValid,
+             "Tensor parameters, return slots, and submit arguments satisfy the signature contract");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -280,13 +282,7 @@ void BindPass(nb::module_& m) {
              "pl.write from concurrent task instances may share a 64-byte cache line")
       .value("InParamWritten", DiagnosticCheck::InParamWritten,
              "A parameter declared In that its own function body writes. The write is invisible to "
-             "dependency analysis, so nothing is ordered against it")
-      .value("ParamDirectionOrder", DiagnosticCheck::ParamDirectionOrder,
-             "Tensor parameters are out of In, InOut, Out order")
-      .value("ReturnWritableContract", DiagnosticCheck::ReturnWritableContract,
-             "Return slots do not match writable tensor parameters")
-      .value("SubmitOmittedOut", DiagnosticCheck::SubmitOmittedOut,
-             "A task submission omits a callee parameter");
+             "dependency analysis, so nothing is ordered against it");
 
   // Bind DiagnosticCheckSet
   auto diagnostic_check_set =

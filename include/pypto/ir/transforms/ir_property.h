@@ -165,6 +165,7 @@ enum class IRProperty : uint64_t {
   ClosedTypeSymbols,          ///< Function signatures only reference symbols supplied by their parameters
   RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
   BackendCapabilitiesValid,   ///< All IR entities are supported by the selected backend.
+  SignatureContractValid,     ///< Tensor parameter order, writable return slots, and submit argument coverage
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -300,7 +301,7 @@ enum class VerificationLevel {
  * ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D,
  * HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized,
  * GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid,
- * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance} — lightweight
+ * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance, SignatureContractValid} — lightweight
  * checks that catch the most common IR errors.
  */
 const IRPropertySet& GetVerifiedProperties();
@@ -309,8 +310,8 @@ const IRPropertySet& GetVerifiedProperties();
  * @brief Structural invariants that must hold at all pipeline stages
  *
  * Never declared in per-pass PassProperties. VerificationInstrument checks
- * them before and after every pass; at pipeline start PassPipeline checks only
- * the intersection with GetVerifiedProperties(). Returns {TypeChecked, SimtValid, RegScopeValid,
+ * them at pass boundaries. At pipeline input, PassPipeline also verifies the
+ * members shared with GetVerifiedProperties(). Returns {TypeChecked, SimtValid, RegScopeValid,
  * HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed,
  * NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly,
  * AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry}.

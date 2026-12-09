@@ -163,12 +163,12 @@ the entry's body — call them by name. Functions passed to `pl.submit` or
 `pl.spmd_submit` are discovered too; callee constexpr arguments specialize the
 function, while `deps` and other dispatch metadata remain on the submission.
 
-**Deprecated:** Omitting trailing `Out` tensors emits the `SubmitOmittedOut` warning.
-Allocate temporary outputs with `pl.create_tensor(...)` and pass all arguments.
-Legacy first submissions can still infer an omitted output's shape and dtype
-from its complete annotation, including call-owned constexpr values. JIT uses the specialized
-result metadata and fills unavailable slots from complete annotations. A genuinely void callee contributes no tensor result. Submit appends one TaskId
-after the callee values. Tensor metadata follows single-variable tuple bindings
+Pass every argument to `pl.submit` and `pl.spmd_submit`, including trailing `Out` tensors.
+For a temporary output, allocate it with `pl.create_tensor(...)` and pass it explicitly.
+Omitting an output raises the compiler error `SubmitOmittedOut` (1007) before lowering.
+
+JIT uses the specialized result metadata and fills unavailable slots from complete annotations.
+A genuinely void callee contributes no tensor result. Submit appends one TaskId after the callee values. Tensor metadata follows single-variable tuple bindings
 and constant projections, including projections used directly as call arguments;
 the TaskId slot is never treated as a tensor.
 The name you call is resolved in the entry's own
@@ -430,8 +430,9 @@ List tensor parameters (including distributed tensors) in `In -> InOut -> Out` o
 default to `In`. Scalar parameters can appear anywhere. A function may return `None`, even when it
 writes outputs. If it returns values, provide one slot for every writable tensor, first the `InOut`
 parameters and then the `Out` parameters, in declaration order within each group. Match each slot's
-tensor kind, dtype, rank, and dimension sizes. These conventions apply to all signatures except
-`Inline`, `SIMT`, and `VF`.
+tensor kind, dtype, rank, and dimension sizes. Except for `Inline`, `SIMT`, and `VF` signatures, the compiler
+rejects a parameter out of order (`ParamDirectionOrder`, 1005) or a mismatched return signature
+(`ReturnWritableContract`, 1006) before lowering.
 
 ```python
 @pl.jit.incore

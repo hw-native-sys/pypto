@@ -96,6 +96,7 @@ PropertyVerifierRegistry::PropertyVerifierRegistry() {
   // user-written signature at pipeline input and catching any pass that
   // synthesises one.
   Register(IRProperty::NoScalarKernelReturn, CreateNoScalarKernelReturnPropertyVerifier);
+  Register(IRProperty::SignatureContractValid, CreateSignatureContractValidPropertyVerifier);
 
   Register(IRProperty::SimtValid, CreateSimtValidPropertyVerifier);
   Register(IRProperty::SimtOutputsMaterialized, CreateSimtOutputsMaterializedPropertyVerifier);
