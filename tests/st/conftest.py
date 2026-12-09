@@ -40,6 +40,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pytest  # noqa: E402
+from _pytest.skipping import evaluate_skip_marks  # noqa: E402
 from harness import device_workers  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
@@ -1370,25 +1371,8 @@ def _inline_case_reason(item: pytest.Item) -> str | None:
 
 
 def _will_not_run(item: pytest.Item) -> bool:
-    """Will *item* be skipped before it can assert on a case?
-
-    Collection-only. ``pytest_runtest_setup`` applies :func:`marker_skip_reason`
-    and nothing else, so this stays a superset used for two decisions here: a
-    case is registered only from items that will run, and only a running item
-    can be reported as undiscovered.
-
-    ``skip`` and ``skipif`` are folded in because the pool now *executes* what it
-    registers -- the device-pool submitter puts every registered case on a card
-    before the item loop starts -- so a case behind either marker would be
-    compiled and run for a test pytest never intends to call. ``skipif``'s
-    condition is not evaluated: treating a conditional skip as "may skip" costs
-    at most a serial inline compile, while guessing the other way costs a device
-    run. ``iter_markers`` reports the two under different names, and matching
-    only ``"skip"`` misses ``skipif`` entirely.
-    """
-    if any(m.name in ("skip", "skipif") for m in item.iter_markers()):
-        return True
-    return marker_skip_reason(item) is not None
+    """Use the same pytest and harness skip conditions during discovery as at setup."""
+    return evaluate_skip_marks(item) is not None or marker_skip_reason(item) is not None
 
 
 def _discover_cases(
@@ -1430,7 +1414,7 @@ def _discover_cases(
         )
         if found or "test_runner" not in getattr(item, "fixturenames", ()):
             continue
-        if _will_not_run(item):
+        if not runs:
             continue
         if _inline_case_reason(item) is not None:
             continue

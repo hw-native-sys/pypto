@@ -526,8 +526,12 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(tmp_path, monkeypatch, f
         "    assert test_config.device_id == int(os.environ['TASK_DEVICE'])\n"
     )
     (tmp_path / "vpto/test_suite.py").write_text(
-        "def test_persistent(): pass\n"
-        "def test_reg_extended_onboard(): assert False, 'injected register failure'\n"
+        "import os\n"
+        "worker_pid = os.getpid()\n"
+        "def test_persistent(): assert os.getpid() != worker_pid\n"
+        "def test_reg_extended_onboard():\n"
+        "    assert os.getpid() != worker_pid\n"
+        "    assert False, 'injected register failure'\n"
         "def test_build_only(): assert False, 'unexpected selection'\n"
     )
     monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
