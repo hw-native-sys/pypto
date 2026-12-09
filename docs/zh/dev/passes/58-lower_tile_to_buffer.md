@@ -130,7 +130,7 @@ free 将 FIFO 信用归还给生产者。
 传输沿用已有 GM 工作区和管道初始化。部分有效载荷（空重放通道除外）、切分传输、
 带类型转换的尾处理和 PTOAS 内存规划仍使整个组使用 Tile。每次 pop 及其释放必须位于
 同一直线控制流区域内。若借用跨越循环或条件分支，两个端点均保留 Tile。这也包括降低阶段
-为运行时有效范围生成的条件分支。对借用视图设置有效形状时，整个组也保留在 Tile。
+为运行时有效范围生成的条件分支。对借用视图设置有效形状，或将借用的 tile 用作 assemble 的目标时，整个组也保留在 Tile。
 
 均匀的 `pl.MemRef(slots=N)` 可降为一次 `buffer.alloc_multi` 分配。每次使用通过
 `buffer.slot(group, index)` 选择完整槽位，例如 `i % 3` 保留在原循环内。
@@ -143,7 +143,7 @@ PYPTO 和 DSA_RP 保留规划的基址，PTOAS 接收无地址的区域。所有
 
 A5 在默认流水线保持 Tile，待取得运行时验收后再开放。
 其他 reduction、运行时 offset 的 relabel、窗口区域 carry、非连续 relabel、行距不兼容或目标为窗口的
-assemble、helper ABI 和跨核资源在正常流水线保持 Tile。同一符号分配需要多个不同形状或
+assemble、helper ABI 以及支持的 Cube→Vector FIFO 以外的跨核资源（包括拆分传输、Vector→Cube 传输和带类型转换的尾处理）在正常流水线保持 Tile。同一符号分配需要多个不同形状或
 类型的窗口父视图时也保持 Tile；对已 relabel 的窗口再 slice 同样尚未开放。已有生产配方可通过显式底层 pass 流水线开发和测试，
 配方存在本身不代表默认支持。
 

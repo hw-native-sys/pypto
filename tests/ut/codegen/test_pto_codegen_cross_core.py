@@ -72,6 +72,24 @@ def _fifo_wrap_program(case="ordinary"):
         "column": "pl.slice(value, [16, 8], [0, 8])",
     }.get(case, "value")
     consume = f"viewed = {value}\ndoubled = pl.add(viewed, viewed)\nout = pl.store(doubled, [16 * i, 0], out)"
+    helper = ""
+    if case == "two_views":
+        helper = """    @pl.function(type=pl.FunctionType.Inline)
+    def half(
+        self, tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec], start: pl.Scalar[pl.INDEX]
+    ) -> pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec]:
+        return pl.slice(tile, [8, 16], [start, 0])
+"""
+        consume = (
+            "top = self.half(value, 0)\nbottom = self.half(value, 8)\n"
+            "total = pl.add(top, bottom)\nout = pl.store(total, [16 * i, 0], out)"
+        )
+    if case == "assemble":
+        consume = (
+            "patch = pl.load(out, [16 * i, 0], [8, 16])\n"
+            "updated = pl.assemble(value, patch, [0, 0])\n"
+            "out = pl.store(updated, [16 * i, 0], out)"
+        )
     release = "pl.tfree_to_aic(value)"
     if case in ("loop", "conditional"):
         control = "for j in pl.range(count):" if case == "loop" else "if count > 0:"
@@ -82,7 +100,7 @@ def _fifo_wrap_program(case="ordinary"):
     return pl.parse_program(f"""
 @pl.program
 class C2VReceiveWrap:
-    @pl.function(type=pl.FunctionType.AIC)
+{helper}    @pl.function(type=pl.FunctionType.AIC)
     def cube(self, x: pl.Tensor[[48, 16], pl.FP16]):
         peer = pl.import_peer_buffer(name="ring", peer_func="vector")
         pl.aic_initialize_pipe(
@@ -146,7 +164,7 @@ def test_fifo_wrap_selects_both_device_functions(planner, enabled):
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 @pytest.mark.parametrize(
-    "case", ["loop", "conditional", "valid", "dynamic_guard", "flags", "row", "column", "scoped"]
+    "case", ["loop", "conditional", "valid", "dynamic_guard", "assemble", "flags", "row", "column", "scoped"]
 )
 def test_fifo_group_eligibility_matches_native_lowering(case, planner, tmp_path):
     with passes.PassContext([], memory_planner=planner):
@@ -154,7 +172,7 @@ def test_fifo_group_eligibility_matches_native_lowering(case, planner, tmp_path)
     members = _build_group_mapping(lowered)[0]["paired"]
     expected = (
         ir.FunctionIRStage.Functional
-        if case in ("loop", "conditional", "valid", "dynamic_guard")
+        if case in ("loop", "conditional", "valid", "dynamic_guard", "assemble")
         else ir.FunctionIRStage.Buffer
     )
     assert len(members) == 2 and all(fn.ir_stage == expected for fn in members)
@@ -167,12 +185,24 @@ def test_fifo_group_eligibility_matches_native_lowering(case, planner, tmp_path)
 
 
 @pytest.mark.usefixtures("ascend_backend")
-@pytest.mark.parametrize("case", ["ordinary", "row", "column"])
+@pytest.mark.parametrize("case", ["ordinary", "row", "column", "two_views", "unmarked"])
 def test_fifo_torch_replays_borrowed_ring_wrap(case):
     with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
         program = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program(case))
     vector = program.get_function("vector")
     assert vector is not None and vector.ir_stage == ir.FunctionIRStage.Buffer
+    if case == "unmarked":
+        unmarked = ir.Function(
+            vector.name,
+            list(zip(vector.params, vector.param_directions, strict=True)),
+            vector.return_types,
+            vector.body,
+            vector.span,
+            vector.func_type,
+            attrs=vector.attrs,
+        )
+        functions = [unmarked if fn.name == vector.name else fn for fn in program.functions.values()]
+        program = ir.Program(functions, program.name, program.span)
     namespace = {}
     exec(torch_codegen(program), namespace)  # noqa: S102
     x = (torch.arange(48 * 16).reshape(48, 16) % 7).half()
@@ -180,7 +210,9 @@ def test_fifo_torch_replays_borrowed_ring_wrap(case):
     actual = namespace["main"](x, 2, out)
     product = 2 * (x.float() @ x[:16].float()).reshape(3, 16, 16)
     expected = torch.zeros_like(product)
-    if case == "row":
+    if case == "two_views":
+        expected[:, :8, :] = (product[:, :8, :] + product[:, 8:, :]) / 2
+    elif case == "row":
         expected[:, :8, :] = product[:, 8:, :]
     elif case == "column":
         expected[:, :, :8] = product[:, :, 8:]

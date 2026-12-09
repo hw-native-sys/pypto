@@ -574,6 +574,9 @@ class BufferKernelSupport : public IRVisitor {
                      (!source.window || (source.root && source.slice));
       }
     } else if (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble")) {
+      if (IsOp(call, "tile.assemble") && !call->args_.empty()) {
+        supported &= !peer_views_.count(AsVarLike(call->args_[0]).get());
+      }
       CheckWindowCall(call);
     } else if (IsOp(call, "tile.reshape") || IsOp(call, "tile.reinterpret_view")) {
       const auto source = call->args_.empty() ? nullptr : As<TileType>(call->args_[0]->GetType());

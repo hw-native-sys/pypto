@@ -1924,7 +1924,7 @@ class TorchCodegen(_ir.IRVisitor):
         self._seen_var_refs: list[_ir.Var] = []
         self._name_counter: dict[str, int] = {}
         self._buffer_pools_name = "buffer_storage"
-        self._buffer_stage = False
+        self._has_buffer_reserve = False
         self._yield_targets: list[str] = []  # names to assign on yield
         self._check_shapes: bool = check_shapes
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
@@ -2079,7 +2079,7 @@ class TorchCodegen(_ir.IRVisitor):
                 self._emit(f"{name} = {param_name}.shape[{axis}]")
 
     def visit_function(self, func: _ir.Function) -> None:
-        self._buffer_stage = func.ir_stage == _ir.FunctionIRStage.Buffer
+        self._has_buffer_reserve = False
         for param in func.params:
             _validate_reference_type(param.type)
         for result_type in func.return_types:
@@ -2215,6 +2215,8 @@ class TorchCodegen(_ir.IRVisitor):
 
     def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str], kw: dict[str, Any]) -> bool:
         op_name = op.op.name
+        if op_name == "buffer.peer_reserve":
+            self._has_buffer_reserve = True
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
             address = arg_strs[1] if len(arg_strs) == 2 else "None"
@@ -2237,7 +2239,7 @@ class TorchCodegen(_ir.IRVisitor):
                 f"{prefix}{self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, {args})"
             )
         elif (
-            self._buffer_stage
+            self._has_buffer_reserve
             and op_name == _ir.get_op("system.aiv_initialize_pipe").name
             and kw.get("dir_mask") == 1
         ):

@@ -179,7 +179,7 @@ replay lane), split transport, typed epilogues, or PTOAS-managed placement.
 Each pop and its release must stay in one straight-line region. A live borrow
 across a loop or conditional keeps both endpoints on Tile. This includes guards
 that lowering generates for runtime valid extents. Setting the valid shape of a
-borrowed view also keeps the group on Tile.
+borrowed view or using a borrowed tile as an assemble destination also keeps the group on Tile.
 Torch debugging models fractal layouts and shared addressed matrix storage,
 including transpose relabels and product views. Only complete untouched Acc
 boxes have defined preservation outside a partially valid product.
@@ -198,7 +198,8 @@ the storage verifier needs concrete bounds for its simultaneous operands.
 A5 retains Tile IR until its default rollout has clean runtime acceptance.
 Other reductions, runtime-offset relabels, window region carries, strided relabels,
 assemble with incompatible pitches or window targets, helper ABIs and
-cross-core resources remain Tile in the normal pipeline. A symbolic allocation
+cross-core resources outside the supported cube-to-vector FIFO path (including split transport,
+vector-to-cube transfers, and typed epilogues) remain Tile in the normal pipeline. A symbolic allocation
 requiring several differently shaped or typed window parents also remains Tile,
 as does slicing a relabelled window. Existing production
 recipes may support more through explicit low-level pass pipelines; their
