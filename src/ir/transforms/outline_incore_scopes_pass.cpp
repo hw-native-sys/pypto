@@ -195,12 +195,11 @@ Pass OutlineIncoreScopes() {
       // symbol placeholder is not the caller's and may be reached with a
       // statically-shaped actual.
       StmtPtr source_body = func->body_;
-      if (func->func_type_ == FunctionType::Orchestration) {
+      if (func->func_type_ == FunctionType::Orchestration ||
+          (func->func_type_ == FunctionType::Opaque && scopes.found_)) {
         // InlineFunctions can introduce these reads after the authoring parser
         // established orchestration form. Canonicalize them before capture,
         // or an outlined Tensor type can retain a caller-local shape alias.
-        source_body = FoldParamDimReads(func->params_, source_body);
-      } else if (func->func_type_ == FunctionType::Opaque && scopes.found_) {
         source_body = FoldParamDimReads(func->params_, source_body);
       }
 
