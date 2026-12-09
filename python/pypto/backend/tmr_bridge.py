@@ -153,6 +153,8 @@ def _validate_parameters(prepared: PreparedKernel, *, dtypes: Mapping[DataType, 
 
 def _validate_abi(prepared: PreparedKernel) -> None:
     for arg in prepared.native_abi.parameters:
+        if arg.value == ABIValue.VIEW_POINTER:
+            raise ContractError("TMR bridge: c_pointer v1 requires an allocation-base pointer")
         if arg.value == ABIValue.DESCRIPTOR:
             raise ContractError("TMR bridge: c_pointer v1 does not define descriptor layout")
         if arg.value == ABIValue.DATA_POINTER:
@@ -477,7 +479,10 @@ def publish(task: ExternalTask, output_dir: str | Path) -> MaterializedTask:
 
 def _write_materialized(task: ExternalTask, root: Path) -> MaterializedTask:
     if task.target.runtime == "host_build_graph":
-        from .cannbotdsl_runtime import lower  # noqa: PLC0415
+        if task.prepared.native_abi.name == "pypto_pro.device_callable":
+            from .pypto_pro_hbg import lower  # noqa: PLC0415
+        else:
+            from .cannbotdsl_runtime import lower  # noqa: PLC0415
 
         expected = lower(task.prepared, task.target)
     else:

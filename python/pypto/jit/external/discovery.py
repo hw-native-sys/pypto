@@ -74,8 +74,9 @@ def _providers() -> tuple[JITProvider, ...]:
     # The adapter imports no optional DSL. Its public inspection API is used
     # only if that DSL is already loaded by the caller.
     from .providers.cannbotdsl import CANNBotDSLProvider  # noqa: PLC0415
+    from .providers.pypto_pro import PyPTOProProvider  # noqa: PLC0415
 
-    return (CANNBotDSLProvider(),)
+    return (CANNBotDSLProvider(), PyPTOProProvider())
 
 
 @cache_in_snapshot
