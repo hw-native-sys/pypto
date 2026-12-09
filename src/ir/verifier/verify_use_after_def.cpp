@@ -19,6 +19,7 @@
 
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
@@ -115,91 +116,45 @@ class UseAfterDefChecker : public IRVisitor {
     AddDefinition(op->var_.get());
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
 
-    // Bounds are evaluated in the outer scope.
-    if (op->start_) VisitExpr(op->start_);
-    if (op->stop_) VisitExpr(op->stop_);
-    if (op->step_) VisitExpr(op->step_);
-
-    // IterArg initial values are evaluated in the outer scope.
+    // Bounds and carry initializers are evaluated in the outer scope.
+    auto for_stmt = As<ForStmt>(op);
+    if (for_stmt) {
+      if (for_stmt->start_) VisitExpr(for_stmt->start_);
+      if (for_stmt->stop_) VisitExpr(for_stmt->stop_);
+      if (for_stmt->step_) VisitExpr(for_stmt->step_);
+    }
     for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) {
-        VisitExpr(iter_arg->initValue_);
-      }
+      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
 
+    // Evaluate a while condition in the same scope as the loop body.
+    const auto visit_body = [&] {
+      if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
+        VisitExpr(while_stmt->condition_);
+      }
+      if (op->body_) VisitControlFlowBody(op->body_);
+    };
     if (lexical_scopes_) {
       const size_t checkpoint = introduced_definitions_.size();
-      AddDefinition(op->loop_var_.get());
+      if (for_stmt) AddDefinition(for_stmt->loop_var_.get());
       for (const auto& iter_arg : op->iter_args_) AddDefinition(iter_arg.get());
-      if (op->body_) VisitControlFlowBody(op->body_);
+      visit_body();
       RestoreLexicalScope(checkpoint);
       for (const auto& result : op->return_vars_) AddDefinition(result.get());
       return;
     }
 
     auto saved_scope = in_scope_;
-
-    // loop_var and iter_args are in scope only inside the body.
-    if (op->loop_var_) in_scope_.insert(op->loop_var_.get());
+    if (for_stmt && for_stmt->loop_var_) in_scope_.insert(for_stmt->loop_var_.get());
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) in_scope_.insert(iter_arg.get());
     }
+    visit_body();
 
-    if (op->body_) VisitControlFlowBody(op->body_);
-
-    // Remove loop-scoped variables.
-    if (op->loop_var_) in_scope_.erase(op->loop_var_.get());
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg) in_scope_.erase(iter_arg.get());
-    }
-
-    if (!op->return_vars_.empty()) {
-      // SSA mode: only return_vars are visible after the loop.
-      in_scope_ = saved_scope;
-      for (const auto& rv : op->return_vars_) {
-        if (rv) in_scope_.insert(rv.get());
-      }
-    } else {
-      // Leak mode: body-local definitions (excluding loop_var and iter_args)
-      // are visible after the loop. loop_var and iter_args were already removed
-      // above. in_scope_ now contains saved_scope + body-leaked vars.
-      // UseAfterDef does not check leak validity — that is SSAVerify's job.
-    }
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-
-    // IterArg initial values are evaluated in the outer scope.
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) {
-        VisitExpr(iter_arg->initValue_);
-      }
-    }
-
-    if (lexical_scopes_) {
-      const size_t checkpoint = introduced_definitions_.size();
-      for (const auto& iter_arg : op->iter_args_) AddDefinition(iter_arg.get());
-      if (op->condition_) VisitExpr(op->condition_);
-      if (op->body_) VisitControlFlowBody(op->body_);
-      RestoreLexicalScope(checkpoint);
-      for (const auto& result : op->return_vars_) AddDefinition(result.get());
-      return;
-    }
-
-    auto saved_scope = in_scope_;
-
-    // iter_args are in scope for condition and body.
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg) in_scope_.insert(iter_arg.get());
-    }
-
-    if (op->condition_) VisitExpr(op->condition_);
-    if (op->body_) VisitControlFlowBody(op->body_);
-
+    if (for_stmt && for_stmt->loop_var_) in_scope_.erase(for_stmt->loop_var_.get());
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) in_scope_.erase(iter_arg.get());
     }

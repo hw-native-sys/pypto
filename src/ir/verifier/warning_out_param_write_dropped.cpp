@@ -131,26 +131,17 @@ class DefinitionGraphBuilder : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
-    IRVisitor::VisitStmt_(op);
-    AddRegionCarry(op->iter_args_, op->return_vars_, op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     AddRegionCarry(op->iter_args_, op->return_vars_, op->body_);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
     IRVisitor::VisitStmt_(op);
-    VarSet sources = CollectYieldedVars(op->then_body_);
-    if (op->HasElse()) {
-      VarSet else_vars = CollectYieldedVars(op->else_body_);
-      sources.insert(else_vars.begin(), else_vars.end());
-    }
+    VarSet sources;
+    op->ForEachBody([&](const ControlFlowBodyPtr& body) { sources.merge(CollectYieldedVars(body)); });
     for (const auto& rv : op->return_vars_) {
       if (rv) AddDefinition(rv.get(), sources);
     }

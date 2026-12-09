@@ -67,30 +67,21 @@ class UseCollector : public IRVisitor {
     // Skip var_ — definition site, not a use
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
-    if (op->start_) VisitExpr(op->start_);
-    if (op->stop_) VisitExpr(op->stop_);
-    if (op->step_) VisitExpr(op->step_);
+    if (auto for_stmt = As<ForStmt>(op)) {
+      if (for_stmt->start_) VisitExpr(for_stmt->start_);
+      if (for_stmt->stop_) VisitExpr(for_stmt->stop_);
+      if (for_stmt->step_) VisitExpr(for_stmt->step_);
+    }
     for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) {
-        VisitExpr(iter_arg->initValue_);
-      }
+      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+    }
+    if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
+      VisitExpr(while_stmt->condition_);
     }
     if (op->body_) VisitControlFlowBody(op->body_);
-    // Skip loop_var_, iter_args_ (as vars), return_vars_ — definition sites
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) {
-        VisitExpr(iter_arg->initValue_);
-      }
-    }
-    if (op->condition_) VisitExpr(op->condition_);
-    if (op->body_) VisitControlFlowBody(op->body_);
-    // Skip iter_args_ (as vars), return_vars_ — definition sites
+    // Skip the induction variable, carry variables and results: these are definitions.
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -130,40 +121,22 @@ class UnusedVarChecker : public IRVisitor {
     if (!check_return_vars_ && op->var_) CheckUnused(op->var_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    if (!op) return;
-    if (op->body_) VisitControlFlowBody(op->body_);
-    if (check_return_vars_) {
-      for (const auto& rv : op->return_vars_) {
-        CheckUnused(rv);
-      }
-    }
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    if (op->body_) VisitControlFlowBody(op->body_);
-    if (check_return_vars_) {
-      for (const auto& rv : op->return_vars_) {
-        CheckUnused(rv);
-      }
-    }
-  }
-
-  void VisitStmt_(const IfStmtPtr& op) override {
-    if (!op) return;
-    if (op->then_body_) VisitControlFlowBody(op->then_body_);
-    if (op->HasElse() && op->else_body_) {
-      VisitControlFlowBody(op->else_body_);
-    }
-    if (check_return_vars_) {
-      for (const auto& rv : op->return_vars_) {
-        CheckUnused(rv);
-      }
-    }
-  }
+  void VisitLoopStmt_(const LoopStmtPtr& op) override { CheckControlFlow(op); }
+  void VisitStmt_(const IfStmtPtr& op) override { CheckControlFlow(op); }
 
  private:
+  void CheckControlFlow(const ControlFlowStmtPtr& op) {
+    if (!op) return;
+    op->ForEachBody([&](const ControlFlowBodyPtr& body) {
+      if (body) VisitControlFlowBody(body);
+    });
+    if (check_return_vars_) {
+      for (const auto& rv : op->return_vars_) {
+        CheckUnused(rv);
+      }
+    }
+  }
+
   void CheckUnused(const VarPtr& var) {
     if (!var) return;
     if (param_vars_.count(var.get()) > 0) return;

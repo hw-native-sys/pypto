@@ -21,6 +21,7 @@
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -69,8 +70,7 @@ class SSAVerifier : public IRVisitor {
   void VisitVarLike_(const VarPtr& op) override;
   void VisitStmt_(const AssignStmtPtr& op) override;
   void VisitStmt_(const SimtLaunchStmtPtr& op) override;
-  void VisitStmt_(const ForStmtPtr& op) override;
-  void VisitStmt_(const WhileStmtPtr& op) override;
+  void VisitLoopStmt_(const LoopStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
 
   /**
@@ -249,98 +249,39 @@ void SSAVerifier::VisitStmt_(const AssignStmtPtr& op) {
   RegisterTypeVars(op->var_->GetType());
 }
 
-void SSAVerifier::VisitStmt_(const ForStmtPtr& op) {
+void SSAVerifier::VisitLoopStmt_(const LoopStmtPtr& op) {
   if (!op) return;
 
-  // return_vars are visible after the loop, but not while evaluating the loop
-  // header or body.
+  // Check assignments in the enclosing scope. The results become visible
+  // only after the loop exits.
   for (const auto& return_var : op->return_vars_) {
-    if (return_var) {
-      CheckVariableAssignment(return_var);
-    }
+    if (return_var) CheckVariableAssignment(return_var);
   }
 
-  // Visit start, stop, step, and iter_args' initValue in current (outer) scope
-  if (op->start_) VisitExpr(op->start_);
-  if (op->stop_) VisitExpr(op->stop_);
-  if (op->step_) VisitExpr(op->step_);
-
+  auto for_stmt = As<ForStmt>(op);
+  if (for_stmt) {
+    if (for_stmt->start_) VisitExpr(for_stmt->start_);
+    if (for_stmt->stop_) VisitExpr(for_stmt->stop_);
+    if (for_stmt->step_) VisitExpr(for_stmt->step_);
+  }
   for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg && iter_arg->initValue_) {
-      VisitExpr(iter_arg->initValue_);
-    }
+    if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
   }
 
-  // Enter body scope for loop_var and iter_args
   EnterScope();
-
-  // Define loop_var in body scope
-  DefineVar(op->loop_var_);
-
-  // Define iter_args in body scope
+  if (for_stmt) DefineVar(for_stmt->loop_var_);
   for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg) {
-      DefineVar(iter_arg);
-    }
+    if (iter_arg) DefineVar(iter_arg);
   }
 
-  // Visit loop body
-  if (op->body_) {
-    VisitControlFlowBody(op->body_);
+  // The while condition can reference the current carries.
+  if (auto while_stmt = As<WhileStmt>(op); while_stmt && while_stmt->condition_) {
+    VisitExpr(while_stmt->condition_);
   }
-
+  if (op->body_) VisitControlFlowBody(op->body_);
   ExitScope();
 
-  // return_vars become visible only after the loop exits
-  for (const auto& return_var : op->return_vars_) {
-    DefineVar(return_var);
-  }
-}
-
-void SSAVerifier::VisitStmt_(const WhileStmtPtr& op) {
-  if (!op) return;
-
-  // return_vars are visible after the loop, but not while evaluating the loop
-  // header, condition, or body.
-  for (const auto& return_var : op->return_vars_) {
-    if (return_var) {
-      CheckVariableAssignment(return_var);
-    }
-  }
-
-  // Visit iter_args' initValue in current (outer) scope
-  for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg && iter_arg->initValue_) {
-      VisitExpr(iter_arg->initValue_);
-    }
-  }
-
-  // Enter body scope
-  EnterScope();
-
-  // Define iter_args in body scope
-  for (const auto& iter_arg : op->iter_args_) {
-    if (iter_arg) {
-      DefineVar(iter_arg);
-    }
-  }
-
-  // Visit condition in body scope (it references iter_args)
-  if (op->condition_) {
-    VisitExpr(op->condition_);
-  }
-
-  // Visit loop body
-  if (op->body_) {
-    VisitControlFlowBody(op->body_);
-  }
-
-  ExitScope();
-
-  // return_vars become visible only after the loop exits
-  for (const auto& return_var : op->return_vars_) {
-    DefineVar(return_var);
-  }
+  for (const auto& return_var : op->return_vars_) DefineVar(return_var);
 }
 
 void SSAVerifier::VisitStmt_(const IfStmtPtr& op) {

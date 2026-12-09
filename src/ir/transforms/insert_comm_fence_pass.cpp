@@ -162,18 +162,9 @@ class KernelCacheAccess : public IRVisitor {
   // the current SSA value, including when it initializes a nested loop.
   void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
 
-  void VisitInitialValues(const std::vector<IterArgPtr>& args) {
-    for (const auto& arg : args) VisitExpr(arg->initValue_);
-  }
-
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    VisitInitialValues(loop->iter_args_);
-    IRVisitor::VisitStmt_(loop);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    VisitInitialValues(loop->iter_args_);
-    IRVisitor::VisitStmt_(loop);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    for (const auto& arg : loop->iter_args_) VisitExpr(arg->initValue_);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
   void VisitExpr_(const CallPtr& call) override {
@@ -377,8 +368,6 @@ class GetPayloadAcquires : public IRMutator {
   WRAP_ACQUIRE(ReturnStmt)
   WRAP_ACQUIRE(ContinueStmt)
   WRAP_ACQUIRE(IfStmt)
-  WRAP_ACQUIRE(ForStmt)
-  WRAP_ACQUIRE(WhileStmt)
   WRAP_ACQUIRE(SeqStmts)
   WRAP_ACQUIRE(InCoreScopeStmt)
   WRAP_ACQUIRE(ClusterScopeStmt)
@@ -393,6 +382,8 @@ class GetPayloadAcquires : public IRMutator {
   WRAP_ACQUIRE(SimtScopeStmt)
   WRAP_ACQUIRE(InlineStmt)
 #undef WRAP_ACQUIRE
+
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override { return Wrap(op, IRMutator::VisitLoopStmt_(op)); }
 
   StmtPtr Wrap(const StmtPtr& stmt, const StmtPtr& body) const {
     const bool before = before_.count(stmt.get()) != 0;
@@ -463,11 +454,11 @@ class GetPayloadAcquires : public IRMutator {
     } else {
       LoopUse use = LoopUse::kNoRequiredRead;
       bool must_enter = false;
-      if (auto loop = As<ForStmt>(stmt)) {
+      if (auto loop = As<LoopStmt>(stmt)) {
         use = ClassifyLoopUse(loop->body_);
-        must_enter = transform_utils::EvalConstTripCount(loop).value_or(0) > 0;
-      } else if (auto loop = As<WhileStmt>(stmt)) {
-        use = ClassifyLoopUse(loop->body_);
+        if (auto for_stmt = As<ForStmt>(loop)) {
+          must_enter = transform_utils::EvalConstTripCount(for_stmt).value_or(0) > 0;
+        }
       } else if (auto scope = As<ScopeStmt>(stmt)) {
         use = ClassifyLoopUse(scope->body_);  // A lane-predicated scope may skip the entire body.
       }
@@ -657,8 +648,10 @@ class InsertCommMarkers : public IRMutator {
     return result;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op, op->body_); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op, op->body_); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto body = MarkBody(op->body_);
+    return body == op->body_ ? op : op->WithBody(std::move(body));
+  }
 
  private:
   // Visit a body that may be a bare single statement (an `if`/`for` body without
@@ -703,15 +696,6 @@ class InsertCommMarkers : public IRMutator {
     return SeqStmts::Flatten(std::move(out), body->span_);
   }
 
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
-    auto new_body = MarkBody(body);
-    if (new_body.get() == body.get()) return op;
-    auto result = MutableCopy(op);
-    result->body_ = std::move(new_body);
-    return result;
-  }
-
   // True if `stmt` is a for/while whose body (through seq/if/for/while nesting)
   // contains only communication waits, at least one requiring a local acquire, and whose
   // control expressions are memory-inert. No read or write can occur between
@@ -719,8 +703,7 @@ class InsertCommMarkers : public IRMutator {
   // equivalent to one after every wait — turning (P-1) whole-cache flushes into
   // 1 per barrier generation in the mesh composite.
   bool IsPureWaitLoop(const StmtPtr& stmt) {
-    return (As<ForStmt>(stmt) || As<WhileStmt>(stmt)) &&
-           ClassifyWaitPurity(stmt) == WaitPurity::kPureWithAcquire;
+    return IsA<LoopStmt>(stmt) && ClassifyWaitPurity(stmt) == WaitPurity::kPureWithAcquire;
   }
 
   // Empty paths and PUT-only waits can participate in a wait run or loop
@@ -773,16 +756,12 @@ class InsertCommMarkers : public IRMutator {
                  ? WaitPurity::kPureWithAcquire
                  : WaitPurity::kPureWithoutAcquire;
     }
-    if (auto loop = As<ForStmt>(stmt)) return ClassifyWaitLoop(loop);
-    if (auto loop = As<WhileStmt>(stmt)) return ClassifyWaitLoop(loop);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      KernelCacheAccess header(program_, definitions_);
+      header.InspectOperands(loop);
+      return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
+    }
     return ClassifyWaitLeaf(GetCallFromStmt(stmt));
-  }
-
-  template <typename LoopPtr>
-  WaitPurity ClassifyWaitLoop(const LoopPtr& loop) {
-    KernelCacheAccess header(program_, definitions_);
-    header.InspectOperands(loop);
-    return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
   }
 
   bool ExprMayRead(const ExprPtr& expr) const {

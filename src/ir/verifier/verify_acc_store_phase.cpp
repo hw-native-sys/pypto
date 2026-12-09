@@ -165,32 +165,22 @@ class AccStorePhaseVisitor : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
-    ScanExpr(op->start_);
-    ScanExpr(op->stop_);
-    ScanExpr(op->step_);
+    auto for_stmt = As<ForStmt>(op);
+    if (for_stmt) {
+      ScanExpr(for_stmt->start_);
+      ScanExpr(for_stmt->stop_);
+      ScanExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      ScanExpr(while_stmt->condition_);
+    }
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) ScanExpr(iter_arg->initValue_);
     }
-    BreakRegion("before entering a loop");
-    AnalyzeIsolatedRegion(op->body_, "before completing a loop iteration");
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg) var_tokens_.erase(iter_arg.get());
-    }
-    for (const auto& var : op->return_vars_) {
-      if (var) var_tokens_.erase(var.get());
-    }
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    ScanExpr(op->condition_);
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg) ScanExpr(iter_arg->initValue_);
-    }
-    BreakRegion("before entering a while loop");
-    AnalyzeIsolatedRegion(op->body_, "before completing a while-loop iteration");
+    BreakRegion(for_stmt ? "before entering a loop" : "before entering a while loop");
+    AnalyzeIsolatedRegion(op->body_, for_stmt ? "before completing a loop iteration"
+                                              : "before completing a while-loop iteration");
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg) var_tokens_.erase(iter_arg.get());
     }

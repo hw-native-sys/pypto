@@ -184,15 +184,13 @@ void WalkStmtsVerifyInitializePipe(const std::vector<StmtPtr>& stmts, const std:
                                    std::vector<Diagnostic>& diagnostics) {
   for (const auto& stmt : stmts) {
     TryVerifyInitializePipeFromStmt(stmt, func_name, diagnostics);
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(for_stmt->body_->stmts_->stmts_, func_name, diagnostics);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(if_stmt->then_body_->stmts_->stmts_, func_name, diagnostics);
-      if (const auto& else_body = if_stmt->else_body_) {
+    if (auto loop = As<LoopStmt>(stmt)) {
+      WalkStmtsVerifyInitializePipe(loop->body_->stmts_->stmts_, func_name, diagnostics);
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      WalkStmtsVerifyInitializePipe(branch->then_body_->stmts_->stmts_, func_name, diagnostics);
+      if (const auto& else_body = branch->else_body_) {
         WalkStmtsVerifyInitializePipe(else_body->stmts_->stmts_, func_name, diagnostics);
       }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      WalkStmtsVerifyInitializePipe(while_stmt->body_->stmts_->stmts_, func_name, diagnostics);
     }
   }
 }
@@ -250,19 +248,16 @@ void WalkStmtsCountReserveImport(const std::vector<StmtPtr>& stmts, int& reserve
     TryCountReserveImportFromStmt(stmt, reserve_count, import_count);
     AccumulateRequiredReserveImport(transform_utils::GetCallFromStmt(stmt), func_type, required_reserve_count,
                                     required_import_count);
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      WalkStmtsCountReserveImport(for_stmt->body_->stmts_->stmts_, reserve_count, import_count,
+    if (auto loop = As<LoopStmt>(stmt)) {
+      WalkStmtsCountReserveImport(loop->body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      WalkStmtsCountReserveImport(if_stmt->then_body_->stmts_->stmts_, reserve_count, import_count,
+    } else if (auto branch = As<IfStmt>(stmt)) {
+      WalkStmtsCountReserveImport(branch->then_body_->stmts_->stmts_, reserve_count, import_count,
                                   required_reserve_count, required_import_count, func_type);
-      if (const auto& else_body = if_stmt->else_body_) {
+      if (const auto& else_body = branch->else_body_) {
         WalkStmtsCountReserveImport(else_body->stmts_->stmts_, reserve_count, import_count,
                                     required_reserve_count, required_import_count, func_type);
       }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      WalkStmtsCountReserveImport(while_stmt->body_->stmts_->stmts_, reserve_count, import_count,
-                                  required_reserve_count, required_import_count, func_type);
     }
   }
 }
@@ -461,15 +456,13 @@ void VerifyTpopTfreeMatchingInBlock(const std::vector<StmtPtr>& stmts, const Fun
 
 void VerifyNestedTpopTfreeMatching(const StmtPtr& stmt, const FunctionPtr& func,
                                    std::vector<Diagnostic>& diagnostics) {
-  if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(for_stmt->body_->stmts_->stmts_, func, diagnostics);
-  } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(if_stmt->then_body_->stmts_->stmts_, func, diagnostics);
-    if (const auto& else_body = if_stmt->else_body_) {
+  if (auto loop = As<LoopStmt>(stmt)) {
+    VerifyTpopTfreeMatchingInBlock(loop->body_->stmts_->stmts_, func, diagnostics);
+  } else if (auto branch = As<IfStmt>(stmt)) {
+    VerifyTpopTfreeMatchingInBlock(branch->then_body_->stmts_->stmts_, func, diagnostics);
+    if (const auto& else_body = branch->else_body_) {
       VerifyTpopTfreeMatchingInBlock(else_body->stmts_->stmts_, func, diagnostics);
     }
-  } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-    VerifyTpopTfreeMatchingInBlock(while_stmt->body_->stmts_->stmts_, func, diagnostics);
   }
 }
 
@@ -964,13 +957,9 @@ void VerifyFixpipeContracts(const ProgramPtr& program, std::vector<Diagnostic>& 
       for (const auto& stmt : stmts) {
         auto call = transform_utils::GetCallFromStmt(stmt);
         if (!call) {
-          if (auto loop = As<ForStmt>(stmt)) {
-            verify_block(loop->body_->stmts_->stmts_, visible);
-          } else if (auto loop = As<WhileStmt>(stmt)) {
-            verify_block(loop->body_->stmts_->stmts_, visible);
-          } else if (auto branch = As<IfStmt>(stmt)) {
-            verify_block(branch->then_body_->stmts_->stmts_, visible);
-            if (branch->HasElse()) verify_block(branch->else_body_->stmts_->stmts_, visible);
+          if (auto control = As<ControlFlowStmt>(stmt)) {
+            control->ForEachBody(
+                [&](const ControlFlowBodyPtr& body) { verify_block(body->stmts_->stmts_, visible); });
           } else {
             continue;
           }

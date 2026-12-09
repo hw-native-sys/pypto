@@ -92,20 +92,14 @@ class MultiAssignCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    Define(op->loop_var_.get());
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) Define(for_stmt->loop_var_.get());
     for (const auto& v : op->iter_args_) Define(v.get());
     for (const auto& v : op->return_vars_) Define(v.get());
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
-    for (const auto& v : op->return_vars_) Define(v.get());
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    for (const auto& v : op->iter_args_) Define(v.get());
     for (const auto& v : op->return_vars_) Define(v.get());
     IRVisitor::VisitStmt_(op);
   }
@@ -198,12 +192,17 @@ class ReturnVarEscapeIndex : public IRVisitor {
   // Their traversal order mirrors the IRVisitor base; it is spelled out here
   // only so the body is walked inside its own scope.
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    RecordSite(op.get());
-    VisitExpr(op->loop_var_);
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) {
+      RecordSite(op.get());
+      VisitExpr(for_stmt->loop_var_);
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      // While restores the body scope but never folds away.
+      VisitExpr(while_stmt->condition_);
+    }
     for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
     EnterScope();
     VisitControlFlowBody(op->body_);
@@ -226,17 +225,6 @@ class ReturnVarEscapeIndex : public IRVisitor {
       VisitControlFlowBody(op->else_body_);
       LeaveScope();
     }
-    for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    // No RecordSite: Simplify never folds a WhileStmt away, it only restores
-    // var_remap_ around the body -- which is what makes this a scope.
-    VisitExpr(op->condition_);
-    for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
-    EnterScope();
-    VisitControlFlowBody(op->body_);
-    LeaveScope();
     for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
   }
 
