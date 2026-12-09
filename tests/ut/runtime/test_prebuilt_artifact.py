@@ -1114,6 +1114,53 @@ def test_packaged_extern_promotes_after_store_drops_empty_directories(tmp_path, 
     assert runtime.handle.spec.state is ArtifactState.BINARY_READY
 
 
+@pytest.mark.parametrize("unknown", [False, True])
+def test_text_only_packaging_and_binary_admission(tmp_path, fake_runtime, unknown):
+    root = tmp_path / "chip"
+    _generated(root, BuildKind.SINGLE_CHIP)
+    external = tmp_path / "bundle"
+    _write(external / "entry.cpp", '#include "call_adapter.hpp"')
+    _write(external / "call_adapter.hpp", '#include "native/device_callable.hpp"')
+    _write(external / "native/device_callable.hpp", '#include "asc_ext/local.h"')
+    headers = [
+        "c_api/asc_simd.h",
+        "c_api/scalar_compute/scalar_compute.h",
+        "tensormap_and_ringbuffer/tensor.h",
+        "host_build_graph/tensor.h",
+    ]
+    if unknown:
+        headers.append("c_api/unknown.h")
+    _write(external / "asc_ext/local.h", "\n".join(f'#include "{name}"' for name in headers))
+    with (root / "kernel_config.py").open("a") as stream:
+        stream.write(
+            f"\nKERNELS[0].update(external=True, binary_policy='a5-text-only', "
+            f"source={str(external / 'entry.cpp')!r}, extra_include_dirs=[{str(external)!r}])\n"
+        )
+    if unknown:
+        with pytest.raises(UnsupportedArtifactInput, match="unknown.h"):
+            package_generated_sources(root, BuildKind.SINGLE_CHIP)
+        return
+    package_generated_sources(root, BuildKind.SINGLE_CHIP)
+    for file in external.rglob("*"):
+        if file.is_file():
+            assert (root / "extern/0" / file.relative_to(external)).read_bytes() == file.read_bytes()
+    shutil.rmtree(external)
+    validate_generated_sources(root, BuildKind.SINGLE_CHIP)
+    _prebuilt.prepare_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    loaded = _prebuilt.read_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+    assert loaded["."]["kernels"][0]["binary_policy"] == "a5-text-only"
+    manifest = root / _prebuilt.BINARY_MANIFEST
+    record = json.loads(manifest.read_bytes())
+    for value in (None, "ordinary", "unknown"):
+        if value is None:
+            del record["kernels"][0]["binary_policy"]
+        else:
+            record["kernels"][0]["binary_policy"] = value
+        manifest.write_text(json.dumps(record))
+        with pytest.raises(ValueError, match="binary_policy"):
+            _prebuilt.read_prebuilt(root, "a5", BuildKind.SINGLE_CHIP)
+
+
 @pytest.mark.parametrize("link_kind", ["header", "include_dir", "parent_traversal"])
 def test_extern_symlinks_fail_before_generated_publication(tmp_path, fake_runtime, link_kind):
     external = tmp_path / "extern-source"
@@ -1389,7 +1436,7 @@ def distributed_jit_case(tmp_path, fake_runtime, monkeypatch):
     return make_kernel, build
 
 
-@pytest.mark.parametrize("stage", list(ArtifactState))
+@pytest.mark.parametrize("stage", (ArtifactState.GENERATED, ArtifactState.BINARY_READY))
 @pytest.mark.parametrize(
     ("original_dc", "requested_dc"),
     [

@@ -14,7 +14,10 @@ SHA-256 源码和特化摘要。其记录保留每个环境组件摘要和两个
 产物 schema。身份缺失、摘要截断或格式错误会抛出 `ValueError`。此处只验证表示形式，
 不证明适配器提供的源码或工具链清单完整。
 
-`ArtifactSpec` 指定 `GENERATED` 或 `BINARY_READY`、单芯片或分布式构建类型，
+外部准备阶段将已验证的 provider 元数据及源码保存在 `ArtifactState.PREPARED`
+（`prepared/`）。生成程序使用 `generated/`，通过准入的二进制使用 `ready/`。
+
+`ArtifactSpec` 指定 `PREPARED`、`GENERATED` 或 `BINARY_READY`、单芯片或分布式构建类型，
 以及非空且无重复的必需文件相对路径列表。存储层将阶段、构建类型和排序后的必需文件列表
 共同计算出的摘要纳入 slot 路径。因此 spec 变化会选择新 slot 并正常未命中，
 不依赖适配器的特化摘要约定；原 spec 仍可复用。
@@ -73,7 +76,7 @@ runtime，因此保留参数别名和每次调用的 Scalar 值。Tensor/storage
     .tmp.<random>/
 ```
 
-阶段为 `generated` 或 `ready`，各自有独立的 spec 摘要。
+阶段为 `prepared`、`generated` 或 `ready`，各自有独立的 spec 摘要。
 每个已发布阶段的目录包含实际文件及 `artifact_manifest.json`。
 完成标记包含 schema、完整 key 及其组件、阶段、构建类型、必需文件列表，
 以及所有实际文件的有序清单：相对路径、字节数、SHA-256 摘要和所有者可执行标志。标记大小上限为 16 MiB。

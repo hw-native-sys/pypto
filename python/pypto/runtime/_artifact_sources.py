@@ -73,7 +73,22 @@ def _external_path(path: Path) -> Path:
     return path.resolve(strict=True)
 
 
-def _external_files(source: Path, search_dirs: tuple[tuple[Path, Path | None], ...]) -> dict[Path, bytes]:
+_A5_SDK_INCLUDES = frozenset(
+    {
+        "c_api/asc_simd.h",
+        "c_api/scalar_compute/scalar_compute.h",
+        "tensormap_and_ringbuffer/tensor.h",
+        "host_build_graph/tensor.h",
+    }
+)
+
+
+def _external_files(
+    source: Path,
+    search_dirs: tuple[tuple[Path, Path | None], ...],
+    *,
+    allowed_sdk_includes: frozenset[str] = frozenset(),
+) -> dict[Path, bytes]:
     """Collect local files using compiler include order and SDK roots for containment."""
     files: dict[Path, bytes] = {}
 
@@ -106,7 +121,7 @@ def _external_files(source: Path, search_dirs: tuple[tuple[Path, Path | None], .
                     )
                 break
             else:
-                if delimiter == '"':
+                if delimiter == '"' and name not in allowed_sdk_includes:
                     raise UnsupportedArtifactInput(f"Unresolved local extern include: {path}: {name}")
             # Unresolved angle includes belong to the separately identified SDK.
 
@@ -137,7 +152,12 @@ def _package_external(
     source = _external_path(canonical_root / source.relative_to(lexical_root))
     canonical_dirs = {p: _external_path(canonical_root / p.relative_to(lexical_root)) for p in local_dirs}
     search_dirs.update((original, (path, None)) for original, path in canonical_dirs.items())
-    files = _external_files(source, tuple(search_dirs[path] for path in includes))
+    allowed: frozenset[str] = (
+        _A5_SDK_INCLUDES if kernel.get("binary_policy") == "a5-text-only" else frozenset()
+    )
+    files = _external_files(
+        source, tuple(search_dirs[path] for path in includes), allowed_sdk_includes=allowed
+    )
     common = Path(os.path.commonpath([p.parent for p in files] + list(canonical_dirs.values())))
     destination = root / "extern" / str(index)
     for path, data in files.items():

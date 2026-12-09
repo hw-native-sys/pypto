@@ -56,8 +56,27 @@ bytes. Providers encode all relevant source, referenced constants and dependenci
 into the snapshot, and decode that snapshot during preparation. The `complete`
 flag is still a provider promise of completeness; digest verification cannot prove
 that an undeclared dependency was included. `False` yields no reusable preparation
-key. `CapturedKernel.prepare()` always prepares afresh; task 34.6 adds artifact-store
-reuse. Output validation rejects a changed request or capture identity.
+key. `CapturedKernel.prepare()` delegates to `prepare_cached` under the effective
+`CacheConfig`. Supply a usable toolchain or both `platform` and `runtime_name`.
+The `ArtifactState.PREPARED` key covers the normalized request, complete provider
+identity, extra sources and fingerprint, bridge identity, toolchain and semantic
+environment. A hit validates the schema-1 data in `prepared_kernel.json` against
+the captured request and identity, then returns the contract, ABI, execution
+requirements and owned source bytes. Payloads in `files/` must be regular files
+with matching SHA-256 digests. The bundle survives removal of the cache or
+private build directory.
+
+Concurrent writers share a build and recheck under the per-key lock. Read-only
+misses and corrupt entries build privately. The store ignores interrupted staging
+directories. Provider failures and cancellation propagate. Incomplete identity,
+unavailable fingerprints and forced rebuilds bypass publication, as do extra
+sources that change during preparation. Disabled caching performs no storage lookup.
+`CacheStats.preparation_requests` counts calls, `preparation_hits` counts reuse,
+and `preparation_builds` counts provider invocations. Enabled-cache bypasses
+increment `preparation_bypasses`. Disabled calls count a request and build.
+Waiters that share a private result add requests, with a single provider build
+across the group.
+
 The earlier prepare-only `ExternalKernelProvider` protocol remains available for
 direct callers; registration uses the capture-aware protocol.
 
@@ -137,15 +156,14 @@ The owned artifact contains `device_callable.hpp`, the complete
 `device_manifest.json`, and digest-checked copies of DSL extension headers. The
 manifest retains descriptor layout, view constraints, state clobbers, exclusive
 resources, cache-line write isolation, completion and binary-loading requirements.
-CANN SDK headers remain a consumer toolchain dependency. Preparation runs afresh;
-its identity is explicitly incomplete because no complete Python closure/input
-snapshot exists. This provider is therefore not registered with the capture-only
-registry and does not claim preparation-cache reuse.
+CANN SDK headers remain a consumer toolchain dependency. Each request calls the
+exporter with the live Python kernel. The exporter can reuse verified compiler
+input in process. The capture-aware registry requires a separate immutable input snapshot.
 
 The A5 bridge supports direct TMR execution and automatic ordinary JIT discovery
 on TMR or A5 default HBG (`host_build_graph`) for single-block AIC/AIV/MIX kernels.
-Complete input capture, persistent reuse, and performance acceptance remain
-separate work. Preparation and native binary compilation do not use caches.
+The ordinary JIT path can reuse persistent artifacts after identifying the export.
+Performance acceptance requires device tests.
 
 ### Ordinary JIT discovery
 
@@ -177,7 +195,10 @@ traversed by the PyPTO specializer. Importing PyPTO does not import CANNBotDSL.
 Adapters are deduplicated by object identity within each compilation request,
 including unhashable objects, and hold the kernel and internal signature declaration
 until preparation finishes. Rebinding a kernel between requests is rediscovered.
-This direct provider path does not claim immutable input capture or enable caches.
+With `cannbot-dsl>=0.8.5`, `export_device()` caches verified post-trace MLIR
+bytecode in process. PyPTO reports export hits, misses and bypasses through the
+preparation counters. Older APIs without export statistics count a bypass and build.
+The direct provider retains `complete=False` because closures are live at trace time.
 
 Read/write directions and hidden SSA writebacks
 come from the validated native export. AIC/AIV/MIX topology is also inferred
@@ -202,13 +223,18 @@ device argument order onto the boundary and checks the actual views before every
 submission, including cache hits. For conditional or repeated native calls, put the condition
 or loop around the Graph invocation. The ordered direct batch submitter uses TMR.
 
-Each compilation prepares afresh and owns its exported sources in a private
-subdirectory of the program output. A later `CompiledProgram.load()` remains valid
-after the preparation call returns. Programs containing these bindings bypass
-both JIT cache levels because Python closure capture is incomplete. Each native
-member also bypasses raw/stripped binary caches and must pass zero-stack and
-text-only ELF admission with the compiler's selected SDK. Task 34.6 remains
-responsible for reusable preparation identities.
+Before either JIT cache lookup, `prepare_task` exports and lowers each call-site
+variant. The prepared content digest, bridge version, runtime name/version and
+binary policy identify the compiled object and persistent artifact. A changed
+export from a closure, helper or constexpr selects a new specialization.
+On generation, `attach_task` publishes those same bytes. Diagnostic builds
+and one-phase adapters use their ordinary preparation entry point.
+
+The generated artifact packages local headers. The identified SDK and runtime
+supply their declared system headers. Promotion records `a5-text-only` after
+zero-stack and text-only ELF admission. The READY reader checks that policy
+against the packaged kernel configuration. The legacy raw binary cache is bypassed.
+Generated orchestration checks live bindings on every submission after reuse.
 
 All tasks in such an orchestration disable early dispatch, including ordinary
 PyPTO consumers, so dependencies wait for producer completion and all MIX FINs.
@@ -345,9 +371,9 @@ keeps its existing behavior. The check validates compiler-produced binary
 structure; it does not prove arbitrary machine code position-independent.
 It does not enable descriptor JIT calls, reserve local memory/synchronization
 resources, enforce batch ordering or establish device completion visibility.
-The bridge must still establish those guarantees before submission. A future
-artifact-cache integration must include this build policy in its identity and
-retain admission evidence; this direct compile path performs no cache lookup.
+The bridge establishes those guarantees before submission. The JIT artifact key
+includes the build policy and READY retains admission evidence. Direct native
+compilation performs admission for each build.
 
 `test_kernel_compiler.py` covers invalid images and stack reports, failure cleanup,
 and real CANNBotDSL static/dynamic exports compiled and linked with CCEC when
@@ -728,7 +754,6 @@ Compilation verifies native argument count, types, sizes and alignments.
 includes, contract and checker to an existing extern specialization. Keep that lease
 alive until the existing runtime has compiled/published its sources. AIC/AIV members,
 mixed Groups and vector lane count come from the execution contract.
-Persistent reuse remains task 34.6.
 CANNBotDSL supports direct runtime execution and automatic JIT discovery.
 
 Orchestration invokes the checker after building actual task arguments and before

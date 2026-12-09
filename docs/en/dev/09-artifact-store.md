@@ -17,7 +17,11 @@ also includes the artifact schema. Missing identities and truncated or malformed
 digests raise `ValueError`. This validates the representation, not the
 completeness of the adapter's source/toolchain inventories.
 
-`ArtifactSpec` identifies `GENERATED` or `BINARY_READY`, the single-chip or
+External preparation uses `ArtifactState.PREPARED` (`prepared/`) for validated
+provider metadata and source payloads. Generated programs use `generated/` and
+admitted binaries use `ready/`.
+
+`ArtifactSpec` identifies `PREPARED`, `GENERATED` or `BINARY_READY`, the single-chip or
 distributed build kind, and a nonempty, unique list of required relative files.
 The store includes a digest of the state, build kind, and sorted required-file
 list in the slot path. A changed spec therefore selects a new slot and misses
@@ -93,7 +97,7 @@ this helper does not change their behavior or introduce a kernel calling API.
     .tmp.<random>/
 ```
 
-The state is `generated` or `ready`; each has its own spec digest. Each
+The states `prepared`, `generated` and `ready` each have their own spec digest. Each
 published stage contains its payload beside `artifact_manifest.json`.
 The completion marker contains the schema, full key and components, state,
 build kind, required-file list, and a sorted inventory of every payload file's

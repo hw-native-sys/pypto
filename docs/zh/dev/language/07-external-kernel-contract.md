@@ -49,8 +49,20 @@ registry 不持有已发现的 kernel 或捕获结果。注销只影响后续发
 由 provider 编码的字节快照及 `PreparationIdentity`；摘要必须与快照字节一致。
 Provider 将相关源码、引用常量和依赖编码到快照中，并在准备阶段解码快照。
 `complete` 仍是 provider 对完整性的承诺，摘要校验无法证明未声明的依赖已被捕获。
-`False` 不产生可复用的准备键。`CapturedKernel.prepare()` 每次重新准备；
-任务 34.6 将接入 artifact store 复用。输出校验拒绝 provider 改变请求或捕获身份。
+`False` 不产生可复用的准备键。`CapturedKernel.prepare()` 通过 `prepare_cached`
+使用当前 `CacheConfig`。调用方提供可用的工具链身份，或同时指定 `platform` 和
+`runtime_name`。`ArtifactState.PREPARED` 的键包含规范化请求、完整 provider 身份、
+附加源码与指纹、bridge 身份、工具链及影响编译语义的环境。命中时将
+`prepared_kernel.json` 的 schema 1 数据与捕获的请求和身份核对，并返回契约、ABI、执行要求及自持有的源码字节。
+`files/` 内的载荷必须是 SHA-256 摘要相符的普通文件。清理缓存或私有构建目录后，返回值仍可使用。
+
+并发写入者共享构建，并在按键加锁后再次查找。只读未命中和损坏条目走私有构建；
+未完成的暂存目录会被忽略。provider 异常及取消直接传播。身份不完整、指纹不可用、
+强制重建或准备期间附加源码发生变化时跳过发布。禁用缓存时不探测存储。
+`CacheStats.preparation_requests` 统计请求，`preparation_hits` 统计复用，
+`preparation_builds` 统计 provider 调用。启用缓存后发生的绕过计入
+`preparation_bypasses`，禁用时只计请求和构建。共享私有结果的等待者分别计入请求，整组只计一次 provider 构建。
+
 原有仅提供 prepare 的 `ExternalKernelProvider` 协议继续供直接调用者使用；
 registry 使用支持 capture 的协议。
 
@@ -112,11 +124,11 @@ int64 动态 shape 字段和动态 stride 字段，整体按 8 字节对齐。�
 产物拥有 `device_callable.hpp`、完整的 `device_manifest.json`，以及经过摘要校验的
 DSL 扩展头文件副本。Manifest 保留描述符布局、view 约束、状态修改、独占资源、
 缓存行写隔离、完成条件和二进制加载要求。CANN SDK 头文件仍由消费端工具链提供。
-每次准备都重新导出；由于尚未建立完整的 Python 闭包/输入快照，身份明确标记为不完整。
-因此该 provider 尚未注册到仅支持 capture 的 registry，也不声明 preparation 缓存复用。
+每个请求都将活动的 Python kernel 传给导出器。导出器可以在进程内复用已验证的编译输入。
+捕获型 registry 需要独立的不可变输入快照。
 
 A5 bridge 支持下述单 block AIC/AIV/MIX 子集的 TMR 直接执行，以及 TMR 和 A5 默认 HBG（`host_build_graph`）上的普通 JIT 自动发现。
-完整输入捕获、持久复用及性能验收仍单独跟踪。准备和原生二进制编译不使用缓存。
+普通 JIT 在确定导出身份后可以复用持久化产物。性能验收需要设备测试。
 
 ### 普通 JIT 自动发现
 
@@ -143,7 +155,9 @@ AIC、AIV、MIX 均无需注册或编写 `pl.jit.extern` 声明。自动发现�
 PyPTO 不遍历原生函数体，导入 PyPTO 也不会导入 CANNBotDSL。
 
 适配器按对象身份在一次编译请求内去重，支持不可哈希对象，并持有 kernel 和内部签名声明。
-不同请求间重新绑定的 kernel 会重新发现；这不代表完整输入捕获，也不会启用缓存。
+不同请求间重新绑定的 kernel 会重新发现。`cannbot-dsl>=0.8.5` 的 `export_device()` 按跟踪后
+已验证的 MLIR 字节码在进程内缓存。PyPTO 将导出命中、未命中及绕过计入准备阶段统计；
+旧版 API 缺少统计时计为一次绕过和构建。闭包在跟踪时仍是活动对象，因此直接 provider 保留 `complete=False`。
 
 读写方向与
 隐藏 SSA 回写由经过校验的原生导出决定。AIC/AIV/MIX 拓扑也从导出推导，MIX 生成为
@@ -161,10 +175,13 @@ ND shape、连续紧凑 strides、首元素地址 64 字节对齐，且整个视
 在每次提交 Graph 前执行绑定检查，覆盖首次录制与命中缓存的回放。条件或循环可放在调用 Graph 的外层。
 直接批量提交接口继续使用 TMR。
 
-每次编译重新准备，在程序输出目录的独立子目录保存拥有所有权的导出源码，因此准备结束后
-仍可调用 `CompiledProgram.load()`。由于 Python 闭包捕获尚不完整，含绑定的程序绕过两级
-JIT 缓存。每个原生成员也绕过原始及剥离后二进制缓存，使用编译器选定的 SDK 重新执行
-零栈与 text-only ELF 准入。可复用的准备阶段身份仍由任务 34.6 负责。
+两级 JIT 查找前，`prepare_task` 导出并降低各调用点变体。准备结果的内容摘要、bridge 版本、
+运行时名称和版本及二进制策略共同标识编译对象与持久化产物。闭包、辅助函数或 constexpr
+改变导出结果时会选择新的特化。生成时 `attach_task` 发布同一份字节。诊断构建和单阶段适配器使用原准备入口。
+
+生成产物打包本地头文件，已纳入身份的 SDK 和运行时提供声明的系统头文件。晋级时在通过零栈与
+text-only ELF 准入后记录 `a5-text-only`；读取 READY 时与打包的 kernel 配置核对策略。
+旧式原始二进制缓存继续绕过。命中后每次提交仍通过生成的编排检查实际绑定。
 
 这类编排的全部任务均关闭 early dispatch，包括普通 PyPTO 消费者，确保依赖等待生产者完成
 及 MIX 全部 FIN。显式 `allow_early_resolve=True` 提示不能覆盖此要求。
@@ -263,8 +280,8 @@ Simpler 或 CANN，也不运行该直接 runtime 测试。不能据仅编译结�
 此模式支持 A5 AIC/AIV 编译；拒绝模拟器及独立编译的 VPTO helper，因为其栈证据不在本次
 校验范围内。普通编译保留既有行为。该检查验证编译器产物结构，不能证明任意机器码与
 位置无关。它不会启用描述符 JIT 调用、预留本地内存/同步资源、落实批次排序或证明设备
-完成可见性；bridge 仍须在提交前建立这些保证。后续接入产物缓存时，必须将该构建策略
-纳入身份并保留准入证据；此直接编译路径不查找缓存。
+完成可见性；bridge 仍须在提交前建立这些保证。JIT 产物身份包含该构建策略，READY 保留准入证据。
+直接原生编译路径会对每次构建执行准入检查。
 
 `test_kernel_compiler.py` 覆盖无效二进制和栈报告、失败清理，并在环境可用时使用 CCEC
 编译链接真实 CANNBotDSL 静态/动态导出。这些是二进制准入检查，不代表设备执行验收。
@@ -610,8 +627,7 @@ C++ 类型须匹配声明。维度、stride 和 offset 使用 1/2/4/8 字节无�
 `with materialize(task) as native:` 建立私有源码租约；
 `native.configure_context(context)` 校验请求，并给既有 extern 特化附加源码、include、
 契约及检查器。保持租约直到既有 runtime 完成源码编译/发布。AIC/AIV、mixed Group
-和向量 lane 数来自执行契约。注册对象接入仍属任务 34.5，持久化
-复用属任务 34.6。CANNBotDSL 支持上文的直接 runtime 和自动 JIT 发现路径。
+和向量 lane 数来自执行契约。CANNBotDSL 支持上文的直接 runtime 和自动 JIT 发现路径。
 
 每次调用都在实际参数打包后、提交前检查 rank/dtype、固定及共享维度、正 stride、
 offset、对齐、存储/地址边界和原生元数据位宽，支持普通调用、显式 submit 及参数重排的

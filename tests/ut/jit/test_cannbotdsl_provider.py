@@ -23,6 +23,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from pypto import cache_stats
 from pypto.backend.cannbotdsl_abi import build_binding_checker, build_call_adapter, build_conflict_checker
 from pypto.backend.cannbotdsl_submit import build_ordered_submitter
 from pypto.backend.external_bridge import RuntimeTarget
@@ -234,6 +235,45 @@ def test_preparation_preserves_physical_order_and_hidden_partial_writes(compiler
     assert len(compiler.calls) == 2  # No hidden provider compilation cache.
 
 
+@pytest.mark.parametrize("event", ["misses", "hits", "bypasses", "legacy"])
+def test_export_cache_statistics(compiler, event):
+    if event != "legacy":
+        compiler.cb.device_export_cache_info = lambda: SimpleNamespace(
+            **{key: len(compiler.calls) if key == event else 0 for key in ("hits", "misses", "bypasses")}
+        )
+    before = cache_stats()
+    result = adapter.CANNBotDSLProvider().prepare(_kernel, _request())
+    after = cache_stats()
+    assert not result.identity.complete
+    assert after.preparation_requests - before.preparation_requests == 1
+    assert after.preparation_hits - before.preparation_hits == (event == "hits")
+    assert after.preparation_builds - before.preparation_builds == (event != "hits")
+    assert after.preparation_bypasses - before.preparation_bypasses == (event in ("bypasses", "legacy"))
+
+
+def test_live_export_cache_reuses_verified_trace():
+    cb = pytest.importorskip("cannbotdsl")
+    if not callable(getattr(cb, "device_export_cache_info", None)):
+        pytest.skip("requires cannbot-dsl 0.8.5 export statistics")
+
+    bias = 1.0
+
+    @cb.kernel
+    def cached_scale(alpha, x, out):
+        for row in cb.range(x.shape[0]):
+            for col in cb.range(32):
+                out[row, col] = x[row, col] * alpha + bias
+
+    provider = adapter.CANNBotDSLProvider()
+    cold = provider.prepare(cached_scale, _request())
+    before = cache_stats()
+    assert prepared_digest(provider.prepare(cached_scale, _request())) == prepared_digest(cold)
+    assert cache_stats().preparation_hits == before.preparation_hits + 1
+    bias = 2.0
+    assert prepared_digest(provider.prepare(cached_scale, _request())) != prepared_digest(cold)
+    assert cache_stats().preparation_builds == before.preparation_builds + 1
+
+
 def test_dynamic_symbols_and_scalar_types_are_shared_without_addresses(compiler):
     adapter.CANNBotDSLProvider().prepare(_kernel, _request())
     kernel, args, kwargs = compiler.calls[0]
@@ -282,6 +322,10 @@ def test_declared_header_read_failure_is_a_contract_error(compiler, monkeypatch,
 
 
 def test_artifact_owns_headers_and_retains_execution_requirements(compiler):
+    class GeneratedSource(str):
+        """The 0.8.5 API can attach diagnostic locations to its source text."""
+
+    compiler.export.source = GeneratedSource(compiler.export.source)
     prepared = adapter.CANNBotDSLProvider().prepare(_kernel, _request())
     before = prepared_digest(prepared)
     (compiler.include / "asc_ext/b64.h").unlink()
@@ -777,6 +821,8 @@ def _compile_call(
             pytest.skip("CANN C API headers unavailable")
         includes.extend(header.parents[1] for header in headers)
         includes.extend(header.parents[2] for header in headers)
+        # CANN 9.3 C API headers also include the SDK version header. Match compile_task.
+        includes.extend(header.parents[3] / "include" for header in headers)
         flags += ["-c", "-x", "cce", "--cce-aicore-only", "--cce-aicore-arch=dav-c310-vec"]
     result = subprocess.run(
         [compiler, *flags, *(f"-I{path}" for path in includes), str(source), "-o", str(output)],

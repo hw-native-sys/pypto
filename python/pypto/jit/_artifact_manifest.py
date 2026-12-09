@@ -29,6 +29,7 @@ _MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 class ArtifactState(Enum):
     """Independently published stages of one compilation key."""
 
+    PREPARED = "prepared"
     GENERATED = "generated"
     BINARY_READY = "ready"
 

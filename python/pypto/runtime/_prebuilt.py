@@ -97,14 +97,16 @@ def write_chip_binaries(
         if binary_record is None:
             binary_record = _save_bytes(directory, f"prebuilt/kernel_{len(binaries)}.bin", binary)
             binaries[binary] = binary_record
-        kernel_records.append(
-            {
-                "func_id": kernel["func_id"],
-                "name": kernel.get("name", str(kernel["func_id"])),
-                "signature": _encode_signature(kernel.get("signature", [])),
-                "binary": binary_record,
-            }
-        )
+        entry = {
+            "func_id": kernel["func_id"],
+            "name": kernel.get("name", str(kernel["func_id"])),
+            "signature": _encode_signature(kernel.get("signature", [])),
+            "binary": binary_record,
+        }
+        policy = kernel.get("binary_policy", "ordinary")
+        if policy != "ordinary":
+            entry["binary_policy"] = policy
+        kernel_records.append(entry)
     record = {
         "schema": _BINARY_SCHEMA,
         "platform": platform,
@@ -211,11 +213,7 @@ def ready_spec(directory: Path, generated: ArtifactSpec, *, metadata_only: bool 
         if metadata.is_file():
             # Metadata may be inspected speculatively before lookup validation.
             # It only selects a slot; the selected READY payload is fully validated.
-            with _relative_file(chip, "kernel_config.json").open("rb") as stream:
-                raw = stream.read(16 * 1024 * 1024 + 1)
-            if len(raw) > 16 * 1024 * 1024:
-                raise ValueError(f"Kernel configuration metadata is too large: {chip}")
-            record = json.loads(raw, object_pairs_hook=_unique_object)
+            record = _read_json_file(chip, "kernel_config.json")
             config = ModuleType("_pypto_ready_config")
             config.__dict__.update(KERNELS=record["kernels"], ORCHESTRATION=record["orchestration"])
             for entry in [*config.KERNELS, config.ORCHESTRATION]:
@@ -242,15 +240,19 @@ def ready_spec(directory: Path, generated: ArtifactSpec, *, metadata_only: bool 
     )
 
 
-def _read_json(root: Path) -> dict[str, Any]:
-    with _relative_file(root, BINARY_MANIFEST).open("rb") as stream:
+def _read_json_file(root: Path, name: str) -> dict[str, Any]:
+    with _relative_file(root, name).open("rb") as stream:
         raw = stream.read(16 * 1024 * 1024 + 1)
     if len(raw) > 16 * 1024 * 1024:
-        raise ValueError(f"Prebuilt manifest is too large: {root}")
-    record: Any = json.loads(raw, object_pairs_hook=_unique_object)
+        raise ValueError(f"Prebuilt metadata is too large: {root / name}")
+    record = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(record, dict):
-        raise ValueError(f"Unsupported prebuilt manifest schema: {root}")
-    record_map = cast("dict[str, Any]", record)
+        raise ValueError(f"Expected JSON object: {root / name}")
+    return cast("dict[str, Any]", record)
+
+
+def _read_json(root: Path) -> dict[str, Any]:
+    record_map = _read_json_file(root, BINARY_MANIFEST)
     if type(record_map.get("schema")) is not int or record_map["schema"] != _BINARY_SCHEMA:
         raise ValueError(
             f"Unsupported prebuilt manifest schema {record_map.get('schema')!r}: {root}. "
@@ -347,26 +349,60 @@ def _read_chip(
             raise ValueError(f"Invalid prebuilt orchestration {name}: {root}")
     _signature(orch["signature"])
     orch["binary"] = _binary(root, orch["binary"], validated_files, binary_cache)
-    kernels_list: Any = record["kernels"]
+    _read_kernels(root, record["kernels"], validated_files, binary_cache)
+    _read_ccu_modules(root, record, validated_files, binary_cache)
+    return record
+
+
+def _read_kernels(
+    root: Path,
+    kernels_list: Any,
+    validated_files: dict[Path, dict[str, Any]] | None,
+    binary_cache: dict[Path, tuple[bytes, str]],
+) -> None:
     if not isinstance(kernels_list, list):
         raise ValueError(f"Invalid prebuilt kernel list: {root}")
-    seen: set[int] = set()
+    policies: dict[int, str] = {}
     for kernel in cast("list[Any]", kernels_list):
         if not isinstance(kernel, dict):
             raise ValueError(f"Invalid prebuilt kernel record: {root}")
         kernel = cast("dict[str, Any]", kernel)
-        if set(kernel) != {"func_id", "name", "signature", "binary"}:
+        if "binary_policy" in kernel and kernel["binary_policy"] != "a5-text-only":
+            raise ValueError(f"Invalid prebuilt binary_policy: {root}")
+        if set(kernel) - {"binary_policy"} != {"func_id", "name", "signature", "binary"}:
             raise ValueError(f"Invalid prebuilt kernel record: {root}")
         fid = kernel["func_id"]
-        if type(fid) is not int or not 0 <= fid < 2**31 or fid in seen:
+        if type(fid) is not int or not 0 <= fid < 2**31 or fid in policies:
             raise ValueError(f"Invalid or duplicate prebuilt function ID: {fid!r}")
-        seen.add(fid)
+        policies[fid] = kernel.get("binary_policy", "ordinary")
         if not isinstance(kernel["name"], str) or not kernel["name"]:
             raise ValueError(f"Invalid prebuilt kernel name: {root}")
         _signature(kernel["signature"])
         kernel["binary"] = _binary(root, kernel["binary"], validated_files, binary_cache)
-    _read_ccu_modules(root, record, validated_files, binary_cache)
-    return record
+    _check_binary_policies(root, policies)
+
+
+def _check_binary_policies(root: Path, policies: dict[int, str]) -> None:
+    metadata = root / "kernel_config.json"
+    if not metadata.exists() and not metadata.is_symlink():
+        return
+    configured = _read_json_file(root, metadata.name).get("kernels")
+    if not isinstance(configured, list):
+        raise ValueError(f"Expected kernel list in {metadata}")
+    # Match by function ID. Missing, extra and duplicate registrations all fail.
+    for entry in cast(list[Any], configured):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Invalid kernel record in {metadata}")
+        kernel = cast(dict[str, Any], entry)
+        fid = kernel.get("func_id")
+        if (
+            type(fid) is not int
+            or fid not in policies
+            or policies.pop(fid) != kernel.get("binary_policy", "ordinary")
+        ):
+            raise ValueError(f"Prebuilt binary_policy differs from kernel configuration: {root}")
+    if policies:
+        raise ValueError(f"Missing kernel configuration for prebuilt binary_policy: {root}")
 
 
 def read_prebuilt(

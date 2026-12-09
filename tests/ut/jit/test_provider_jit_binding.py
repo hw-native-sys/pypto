@@ -10,15 +10,18 @@
 """Provider preparation through ordinary JIT, including all native topologies."""
 
 import gc
+import hashlib
 import inspect
 import sys
 import weakref
+from enum import Enum
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pypto.language as pl
 import pytest
-from pypto import backend, passes
+from pypto import CacheConfig, backend, cache_stats, passes
+from pypto._identity import ToolchainIdentity
 from pypto.backend import pto_backend
 from pypto.backend.cannbotdsl_jit import CANNBotDSLBinding
 from pypto.jit._source import capture_namespaces
@@ -29,13 +32,19 @@ from pypto.jit.external.contracts import (
     Coverage,
     KernelContract,
     TensorEffect,
+    TensorSpec,
     WritebackBinding,
 )
 from pypto.jit.external.discovery import JITDeclaration, discover_jit
 from pypto.jit.external.providers.cannbotdsl import CANNBotDSLProvider
 from pypto.jit.external.validation import ContractError
 from pypto.jit.specializer import TensorMeta, build_specialize_context
-from pypto.runtime import ExecutionMode, RunConfig
+from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
+from pypto.runtime._artifact_sources import read_kernel_config
+
+from . import test_cannbotdsl_provider as cb_tests
+
+export_compiler = cb_tests.compiler
 
 
 class _Binding:
@@ -391,6 +400,144 @@ def test_binding_completion_overrides_explicit_hints(
     assert source.count(".set_allow_early_resolve(false)") == (2 if require_completion else 0)
 
 
+def _compile_fixture_binaries(directory, platform, *, save_prebuilt):
+    """Replace hardware compilation only. Promotion writes and validates real manifests."""
+    assert save_prebuilt
+    config = read_kernel_config(directory / "kernel_config.py")
+    _prebuilt.write_chip_binaries(
+        directory,
+        platform,
+        config.ORCHESTRATION,
+        [(kernel, b"device") for kernel in config.KERNELS],
+        b"host",
+        config.RUNTIME_CONFIG["runtime"],
+        config.RUNTIME_CONFIG,
+    )
+
+
+@pytest.fixture
+def cache_target(tmp_path, monkeypatch):
+    # Generated kernel_config.py only needs the runtime's argument-direction enum.
+    interface = ModuleType("simpler.task_interface")
+    interface.ArgDirection = Enum("ArgDirection", "IN OUT INOUT SCALAR")
+    monkeypatch.setitem(sys.modules, "simpler.task_interface", interface)
+    monkeypatch.setattr(
+        "pypto.jit._persistent.capture_toolchain", lambda *_: ToolchainIdentity(*("1" * 64 for _ in range(5)))
+    )
+    monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
+    backend.reset_for_testing()
+
+    return tmp_path / "cache"
+
+
+def test_live_jit_restores_generated_export(cache_target):
+    cb = pytest.importorskip("cannbotdsl")
+    if not callable(getattr(cb, "device_export_cache_info", None)):
+        pytest.skip("requires cannbot-dsl 0.8.5 export statistics")
+
+    @cb.kernel
+    def increment(x, out):
+        for i in cb.range(x.shape[0]):
+            out[i] = x[i] + 1.0
+
+    @pl.jit
+    def entry(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+        increment(x, out)
+        return out
+
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(True, cache_target),
+    )
+    entry.compile(config=config)
+    before = cache_stats()
+    entry._artifact_objects.clear()
+    restored = entry.compile(config=config)
+    assert restored.program is None
+    assert cache_stats().generated_hits == before.generated_hits + 1
+    assert cache_stats().preparation_hits == before.preparation_hits + 1
+    assert cache_stats().generation_builds == before.generation_builds
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_two_phase_jit_reuses_verified_export(
+    export_compiler, tmp_path, monkeypatch, persistent, cache_target
+):
+    compiler = export_compiler
+    native = cb_tests._kernel
+    cb_tests._aiv_runtime_manifest(compiler)
+    cb_tests._prepare_binding(compiler, TensorSpec((64,), pl.FP32, strides=(1,), alignment=64))
+    compiler.calls.clear()
+    compiler.cb.inspect_kernel = lambda kernel: (
+        SimpleNamespace(configured=False, signature=inspect.signature(native)) if kernel is native else None
+    )
+
+    @pl.jit
+    def entry(
+        x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]], scale: pl.Scalar[pl.FP32]
+    ):
+        native(scale, x, out)
+        return out
+
+    config = RunConfig(
+        backend_type=backend.BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        cache_config=CacheConfig(persistent, cache_target),
+    )
+    before = cache_stats()
+    first = entry.compile(config=config)
+    assert len(compiler.calls) == 1
+    assert entry.compile(config=config) is first
+    assert len(compiler.calls) == 2
+    if persistent:
+        entry._artifact_objects.clear()
+        restored = entry.compile(config=config)
+        assert restored.program is None
+        assert cache_stats().generated_hits == before.generated_hits + 1
+        (source,) = Path(restored.output_dir).glob("orchestration/*.cpp")
+        assert "pypto_cannbotdsl_check_" in source.read_text()
+        # Promote the packaged sources and restore through the real READY lookup.
+        # Device compilation and callable construction are the two hardware boundaries.
+        runner = SimpleNamespace(_compile_and_assemble=_compile_fixture_binaries)
+        monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", runner)
+        monkeypatch.setattr("pypto.runtime._artifact_runtime.load_prebuilt", lambda *args, **kwargs: {})
+        restored._artifact_runtime.load()
+        entry._artifact_objects.clear()
+        ready = entry.compile(config=config)
+        assert cache_stats().ready_hits == before.ready_hits + 1
+        manifest = _prebuilt.read_prebuilt(
+            Path(ready.output_dir), "a5", ready._artifact_runtime.handle.spec.build_kind
+        )
+        assert {k.get("binary_policy") for k in manifest["."]["kernels"]} == {"a5-text-only"}
+    assert cache_stats().generation_builds == before.generation_builds + 1
+
+    # Simulate a different verified post-trace export with the same live callable.
+    compiler.export.source += "// changed helper body\n"
+    compiler.manifest["source_sha256"] = hashlib.sha256(compiler.export.source.encode()).hexdigest()
+    changed = entry.compile(config=config)
+    assert changed is not first and changed.program is not None
+    assert cache_stats().generation_builds == before.generation_builds + 2
+    for diagnostic in (
+        {"dump_passes": True},
+        {"save_kernels": True, "save_kernels_dir": str(tmp_path / "saved")},
+    ):
+        count = len(compiler.calls)
+        cfg = RunConfig(
+            backend_type=backend.BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            cache_config=config.cache_config,
+            **diagnostic,
+        )
+        assert entry.compile(config=cfg) is not changed
+        assert len(compiler.calls) == count + 1
+    assert cache_stats().forced_rebuilds == before.forced_rebuilds + 2
+    calls = len(compiler.calls)
+    with pytest.raises(RuntimeError, match="prepare outside capture"):
+        entry._resolve_compiled((), {"config": config}, allow_signature_mode=True, _lookup_only=True)
+    assert len(compiler.calls) == calls
+
+
 def test_discovered_kernel_requires_target(native_api):
     with pytest.raises(ValueError, match="explicit target"):
         _automatic_entry(_Native(_Binding("aiv"))).specialize()
@@ -470,6 +617,30 @@ def test_automatic_discovery_rejects_configured_kernel(native_api):
     native.configured = True
     with pytest.raises(ContractError, match="unconfigured kernel"):
         discover_jit(native)
+
+
+def test_rebinding_one_of_three_native_aliases_changes_source_identity(native_api):
+    first = _Native(_Binding("aiv"))
+    second = _Native(_Binding("mixed"))
+    alias = first
+
+    @pl.jit
+    def entry(x: pl.Tensor[[32], pl.FP32], out: pl.InOut[pl.Tensor[[32], pl.FP32]]):
+        first(x, out)
+        second(x, out)
+        alias(x, out)
+        return out
+
+    def identities():
+        with capture_namespaces():
+            return entry._get_source_hash(), entry._persistent_source_digest()
+
+    original = identities()
+    assert identities() == original
+    alias = second
+    # The first two calls keep both native declarations in their original order.
+    # Only the third call's target changed, so the wrapper wiring must identify it.
+    assert all(after != before for after, before in zip(identities(), original, strict=True))
 
 
 def test_automatic_discovery_refreshes_rebound_native(monkeypatch, native_api):

@@ -356,6 +356,14 @@ def _capture_persistent_identity(
     return None
 
 
+def _default_private_root(cache_root: Path) -> Path:
+    """Select private output storage without probing TMPDIR inside a sealed cache."""
+    private_root = default_output_root().resolve()
+    if private_root.is_relative_to(cache_root):
+        return _fallback_private_root(cache_root, os.getpid())
+    return private_root
+
+
 def resolve_persistent(
     owner: Any,
     object_key: Any,
@@ -414,9 +422,7 @@ def resolve_persistent(
         store = JITArtifactStore(config.root, readonly=config.readonly)
         # Resolve here instead of in ArtifactStore so containment sees symlinks
         # without adding a second filesystem traversal for the private root.
-        private_root = default_output_root().resolve()
-        if private_root == store.root or store.root in private_root.parents:
-            private_root = _fallback_private_root(store.root, os.getpid())
+        private_root = _default_private_root(store.root)
         store.private_root = private_root
         spec = ArtifactSpec(
             ArtifactState.GENERATED,

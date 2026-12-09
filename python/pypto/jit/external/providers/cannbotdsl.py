@@ -10,8 +10,8 @@
 """Prepare owned CANNBotDSL exports through its public device-callable API.
 
 This is the direct provider protocol, not a capturing registry implementation.
-Python closures cannot yet be snapshotted completely, so every preparation exports
-again. The named descriptor ABI deliberately requires a dedicated runtime bridge;
+Every request passes live Python inputs to export_device, which can reuse a verified trace.
+The named descriptor ABI deliberately requires a dedicated runtime bridge;
 it must never be relabeled as c_pointer or executed without manifest checks.
 """
 
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Annotated, Any, cast, get_args, get_origin
 if TYPE_CHECKING:
     from ..discovery import JITDeclaration
 
+from pypto._cache_config import record_stats
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import TensorLayout
 
@@ -286,9 +287,12 @@ def _validate_logical_contract(manifest: dict[str, Any], request: KernelRequest)
     )
 
 
-def _artifact(cb: Any, source: str, manifest: dict[str, Any]) -> SourceArtifact:
-    _require(type(source) is str, "device source must be text")
-    payload = source.encode("utf-8")
+def _artifact(cb: Any, source: object, manifest: dict[str, Any]) -> SourceArtifact:
+    if not isinstance(source, str):
+        raise ContractError("CANNBotDSL: device source must be text")
+    # 0.8.5 attaches diagnostic locations to a str subclass. Own only the UTF-8
+    # source covered by the manifest digest, independent of those locations.
+    payload = str.encode(source, "utf-8")
     _require(bool(payload), "device export returned empty source")
     _require(hashlib.sha256(payload).hexdigest() == manifest["source_sha256"], "source digest mismatch")
     # Preserve all provider-specific requirements for the named ABI's runtime
@@ -466,7 +470,7 @@ def _prepare_export(cb: Any, export: Any, request: KernelRequest) -> PreparedKer
 
 
 class CANNBotDSLProvider:
-    """Direct, uncached preparation and automatic ordinary JIT discovery.
+    """Direct device export and automatic ordinary JIT discovery.
 
     TMRBridge.lower supports the checked single-block A5 AIC/AIV/MIX subset.
     Call the native kernel directly in ordinary JIT, or use
@@ -513,7 +517,16 @@ class CANNBotDSLProvider:
             ),
             "installed package needs export_device(), inspect_kernel() and get_include()",
         )
-        export = cb.export_device(kernel, *_arguments(cb, kernel, request), arch="dav-3510")
+        arguments = _arguments(cb, kernel, request)
+        info = getattr(cb, "device_export_cache_info", None)
+        before = cast(Any, info()) if callable(info) else None
+        export = cb.export_device(kernel, *arguments, arch="dav-3510")
+        after = cast(Any, info()) if callable(info) else None
+        if before is not None and after is not None and after.hits > before.hits:
+            record_stats(preparation_requests=1, preparation_hits=1)
+        else:
+            bypassed = before is None or after is None or after.bypasses > before.bypasses
+            record_stats(preparation_requests=1, preparation_builds=1, preparation_bypasses=int(bypassed))
         try:
             return _prepare_export(cb, export, request)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
