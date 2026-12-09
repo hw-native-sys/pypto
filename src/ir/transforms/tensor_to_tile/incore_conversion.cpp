@@ -626,7 +626,7 @@ class ConsumerSpaceCollector : public IRVisitor {
 
   bool FeedsRowCoefficient(const Var* var) const { return row_coefficients_.count(var) != 0; }
   bool NeedsLowPrecisionStorage(const Var* var) const { return low_precision_storage_.count(var) != 0; }
-  bool HasVectorUse(const Var* var) const { return low_precision_users_.count(var) != 0; }
+  bool HasVectorUse(const Var* var) const { return vector_inputs_.count(var) != 0; }
 
   // A carried or yielded tensor and its phi value must share a tile descriptor
   // on every path, including the initializer of a zero-trip loop.
@@ -690,6 +690,17 @@ class ConsumerSpaceCollector : public IRVisitor {
       // through an alias must not keep whichever demand this sweep happened to
       // reach first (see MergeConsumerReq).
       if (!inserted) MergeConsumerReq(&ins_it->second, req);
+    }
+    // A view without a cube consumer takes the default vector placement.
+    // Otherwise its source only needs Vec when a downstream use computes in Vec.
+    for (const auto& [src, users] : low_precision_users_) {
+      if (std::any_of(users.begin(), users.end(),
+                      [&](const Var* user) { return !consumer_reqs_.count(user); })) {
+        vector_inputs_.insert(src);
+      }
+    }
+    for (auto it = propagation_edges_.rbegin(); it != propagation_edges_.rend(); ++it) {
+      if (HasVectorUse(it->first)) vector_inputs_.insert(it->second);
     }
     // Low-bit producers can themselves need aligned operands before their
     // instruction executes. Follow data dependencies independently of the
@@ -772,6 +783,10 @@ class ConsumerSpaceCollector : public IRVisitor {
     const auto* producer_entry = producer_call ? registry_.Lookup(producer_call->op_->name_) : nullptr;
     const bool vector_use = !producer_call || (producer_entry && producer_entry->input_reqs.empty() &&
                                                UsesDefaultTileInputs(producer_call));
+    const auto* info = producer_call ? LookupOpEntry(producer_call->op_) : nullptr;
+    const bool computes_in_vec =
+        vector_use && info &&
+        (!info->OutputMemoryInheritsInput() || IsFp8PitchChangingReshape(producer_call));
     // FP8 transpose and reshape can introduce a padded byte pitch even when
     // the result has only vector users. Propagate that producer demand through
     // the same graph as cube staging so co-operands keep compatible shapes.
@@ -788,6 +803,7 @@ class ConsumerSpaceCollector : public IRVisitor {
         if (type && type->shape_.size() == 2) {
           low_precision_producers_[op->var_.get()].push_back(var.get());
           if (vector_use) low_precision_users_[var.get()].push_back(op->var_.get());
+          if (computes_in_vec) vector_inputs_.insert(var.get());
         }
       };
       if (const auto call = As<Call>(op->value_)) {
@@ -895,6 +911,7 @@ class ConsumerSpaceCollector : public IRVisitor {
   std::unordered_map<const Var*, std::vector<const Var*>> coefficient_edges_;
   std::unordered_map<const Var*, std::vector<const Var*>> fp8_value_edges_;
   std::unordered_set<const Var*> low_precision_storage_;
+  std::unordered_set<const Var*> vector_inputs_;
   std::unordered_map<const Var*, std::vector<const Var*>> low_precision_producers_;
   std::unordered_map<const Var*, std::vector<const Var*>> low_precision_users_;
   // `dst -> src` edges captured in program order — covers both Call-valued
@@ -1846,7 +1863,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     auto req = var ? consumer_collector_.GetConsumerReq(var.get()) : std::nullopt;
     // A GM source has no permanent Mat/Vec placement. A default vector use
     // of a low-bit operand must not inherit the independently boxed cube load.
-    if (default_compute && var &&
+    if (default_compute && var && (!req || consumer_collector_.HasVectorUse(var.get())) &&
         (IsLowPrecisionPayload(tensor_type->dtype_) ||
          consumer_collector_.NeedsLowPrecisionStorage(var.get()))) {
       req = ConsumerSpaceReq{MemorySpace::Vec};
