@@ -255,9 +255,9 @@ PYPTO_VPTO_TIMEOUT=900 python -m pytest \
   tests/st/runtime/vpto --platform=a5 -k persistent -v
 ```
 
-The per-PR `onboard-tests-a5` job runs this suite in its `vf-tests-a5` step.
-It reserves four A5 cards together. Four pytest workers share the persistent VF cases and the
-prebuilt extended register test. Each worker uses its assigned card and a separate VF output directory.
+The `onboard-tests-a5` job runs this suite, operator tests and the prebuilt extended register test in
+one four-card allocation. Four pytest workers share the full test list. Each test runs in a forked
+process on its worker's card. VF tests keep their own persistent Worker lifecycle and per-card diagnostics.
 The suite checks the selected device model through ACL in a bounded child
 process; it does not require `torch_npu`. Acceptance workers explicitly pass
 their source checkout to `check_runtime_pin(checkout_root=...)`, so wheel-based

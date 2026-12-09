@@ -46,8 +46,9 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 
 `onboard-tests-a5` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
 并行准备能由测试框架发现的 mixed-kernel、GEMV 和 MX 用例，将编译产物、输入和 golden 输出写入
-当前工作树的新目录。执行阶段沿用同一份用例清单和 `--prepared-cases=DIR`。算子和 VF/寄存器步骤都使用
-`--device-workers="$A5_DEVICE_WORKERS"`，此 workflow 将卡数配置为 4。HF32 用例需要在测试体内修改编译器行为，仍在该处编译。
+当前工作树的新目录。扩展寄存器产物也在申请设备前构建。随后一次申请四张卡，在同一次 pytest 调用中通过
+`--prepared-cases=DIR` 和 `--device-workers=4` 执行算子、常驻 VF 和扩展寄存器测试。
+四个 worker 从同一份用例清单领取测试。HF32 用例在测试体内修改编译器行为并编译。
 
 ## 按需运行 A5 分布式 CI
 

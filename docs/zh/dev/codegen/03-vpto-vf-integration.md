@@ -218,9 +218,9 @@ PYPTO_VPTO_TIMEOUT=900 python -m pytest \
   tests/st/runtime/vpto --platform=a5 -k persistent -v
 ```
 
-每个 PR 的 `onboard-tests-a5` job 通过 `vf-tests-a5` 步骤运行此套件，
-通过 `task-submit` 一次预约四张 A5 卡。四个 pytest worker 各用一张卡和独立的 VF 输出目录，
-并行运行常驻 VF 用例和预编译的扩展寄存器测试。套件通过有超时限制的子进程
+`onboard-tests-a5` 一次预约四张 A5 卡，在同一次 pytest 调用中执行算子、常驻 VF 和预编译的扩展寄存器测试。
+四个 pytest worker 共用一份清单，每个用例在独立的 fork 子进程中使用分配给该 worker 的卡。
+VF 用例继续管理自己的常驻 Worker，诊断文件按卡保存。套件通过有超时限制的子进程
 使用 ACL 核验所选设备型号，不依赖 `torch_npu`。验收 Worker 显式调用
 `check_runtime_pin(checkout_root=...)` 指定源码 checkout，因此通过 wheel 安装的
 CI 环境仍会比较扩展编译标记、runtime HEAD 和 checkout 的 gitlink。版本未知或

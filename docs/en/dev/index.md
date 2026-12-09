@@ -50,8 +50,9 @@ Use this mode for independent single-card tests. Collection and codegen-only run
 `onboard-tests-a5` prepares the discovered mixed-kernel, GEMV and MX cases using
 `--collect-only --precompile-workers=16 --prepared-cases=DIR` before requesting cards.
 This writes the compiled programs, inputs and golden outputs to a fresh directory in the checkout.
-The device phase uses the same test selection and `--prepared-cases=DIR`. Both the operator and VF/register steps use
-`--device-workers="$A5_DEVICE_WORKERS"`. This workflow sets the count to four.
+The host also builds the extended register artifacts before requesting devices. One pytest invocation runs the
+operators, persistent VF tests and extended register test with `--prepared-cases=DIR` and `--device-workers=4`.
+All four workers draw from the same test list for the duration of one allocation.
 The HF32 test patches the compiler inside its test body and compiles there.
 
 ## Run A5 distributed CI on demand

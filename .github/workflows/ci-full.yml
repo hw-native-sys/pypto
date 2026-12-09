@@ -2015,8 +2015,8 @@ jobs:
 
   onboard-tests-a5:
     # A5 (Ascend950) on-board coverage. Prepare mixed, GEMV and MX harness cases
-    # once on the host, then run one pytest worker per allocated card. VF
-    # persistent Workers and extended register ST share a second allocation.
+    # and build extended register artifacts on the host. All onboard tests
+    # then share one allocation and one pytest-xdist session.
     #
     # Everything else in this workflow exercises the mixed / cross-core path on
     # a2a3 (910) only: `system-tests*` run --platform=a2a3, and
@@ -2108,7 +2108,7 @@ jobs:
         working-directory: a5-checkout
     env:
       A5_DEVICE_WORKERS: 4
-      A5_OP_TESTS: |-
+      A5_TEST_PATHS: |-
         tests/st/runtime/cross_core/test_cross_core.py
         tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py
         tests/st/runtime/ops/test_matmul.py::test_fp32_matmul_clears_inherited_hf32
@@ -2119,6 +2119,9 @@ jobs:
         tests/st/runtime/ops/test_fp4.py::test_direct_fp4_to_fp8_all_patterns
         tests/st/runtime/ops/test_quant_mx.py
         tests/st/runtime/ops/test_quantized_matmul_mx.py
+        tests/st/runtime/vpto
+      # All selected operator tests plus the persistent VF and extended register cases.
+      A5_TEST_FILTER: "not vpto or persistent or test_reg_extended_onboard"
       OMP_NUM_THREADS: 1
       PTOAS_ROOT: ${{ github.workspace }}/a5-checkout/ptoas-bin
       PTOAS_VERSION: ${{ needs.toolchain.outputs.ptoas_version }}
@@ -2174,21 +2177,9 @@ jobs:
           output=$(mktemp -d "$PWD/build/onboard-a5.XXXXXX")
           mkdir "$output/vf" "$output/reg"
           echo "artifacts=$output" >> "$GITHUB_OUTPUT"
-          mapfile -t cases <<< "$A5_OP_TESTS"
-          python -m pytest "${cases[@]}" --platform=a5 --strict-case-discovery --collect-only -q \
+          mapfile -t cases <<< "$A5_TEST_PATHS"
+          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery --collect-only -q \
             --prepared-cases="$output/cases" --precompile-workers="$PYPTO_TEST_JOBS"
-
-      - name: Run mixed-kernel, GEMV and MX tests on A5
-        shell: bash
-        env:
-          OUTPUT: ${{ steps.prepare.outputs.artifacts }}
-        timeout-minutes: 125
-        run: |
-          source activate.sh
-          mapfile -t cases <<< "$A5_OP_TESTS"
-          python -m pytest "${cases[@]}" --platform=a5 --strict-case-discovery -v --forked --durations=10 \
-            --prepared-cases="$OUTPUT/cases" --device-workers="$A5_DEVICE_WORKERS" \
-            --task-queue-timeout=7200 --task-max-time=3600
 
       - name: Build extended register ST artifacts
         id: reg-extended-build
@@ -2201,8 +2192,8 @@ jobs:
           source activate.sh
           python tests/st/runtime/vpto/test_reg_extended_onboard.py --build "$OUTPUT/reg" 2>&1 | tee "$OUTPUT/reg/build.log"
 
-      - name: vf-tests-a5
-        id: vf-tests
+      - name: Run A5 onboard tests
+        id: onboard
         shell: bash
         env:
           OUTPUT: ${{ steps.prepare.outputs.artifacts }}
@@ -2212,15 +2203,17 @@ jobs:
           export PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_TIMEOUT=900 PYPTO_SKIP_RUNTIME_PIN_CHECK=0
           export PYPTO_VPTO_RUNTIME_OUTPUT="$OUTPUT/vf" PYPTO_REG_EXTENDED_ARTIFACTS="$OUTPUT/reg"
           export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+          mapfile -t cases <<< "$A5_TEST_PATHS"
           status=0
-          python -m pytest tests/st/runtime/vpto -k 'persistent or test_reg_extended_onboard' --platform=a5 -v \
-            --device-workers="$A5_DEVICE_WORKERS" --task-queue-timeout=7200 --task-max-time=3600 \
+          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery -v --forked \
+            --durations=10 --prepared-cases="$OUTPUT/cases" --device-workers="$A5_DEVICE_WORKERS" \
+            --task-queue-timeout=7200 --task-max-time=3600 \
             --junitxml="$OUTPUT/vf/junit.xml" 2>&1 | tee "$OUTPUT/vf/task-submit.log" "$OUTPUT/reg/task-submit.log" || status=$?
           if [[ -f $OUTPUT/vf/junit.xml ]]; then cp "$OUTPUT/vf/junit.xml" "$OUTPUT/reg/junit.xml"; fi
           exit "$status"
 
       - name: Upload VF A5 results
-        if: always() && (steps.vf-tests.outcome == 'success' || steps.vf-tests.outcome == 'failure')
+        if: always() && (steps.onboard.outcome == 'success' || steps.onboard.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: vf-a5-results
