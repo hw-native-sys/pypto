@@ -2215,7 +2215,7 @@ class TorchCodegen(_ir.IRVisitor):
 
     def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str], kw: dict[str, Any]) -> bool:
         op_name = op.op.name
-        if op_name == "buffer.peer_reserve":
+        if op_name == _ir.get_op("buffer.peer_reserve").name:
             self._has_buffer_reserve = True
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
