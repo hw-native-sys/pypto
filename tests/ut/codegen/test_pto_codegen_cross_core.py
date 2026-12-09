@@ -27,12 +27,16 @@ Multiple explicit pipes:
 """
 
 import re
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
+import torch
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
-from pypto.backend.pto_backend import _build_group_mapping
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _build_group_mapping, _get_ptoas_flags, _run_ptoas
+from pypto.debug import torch_codegen
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.runtime import RunConfig
 
@@ -48,6 +52,34 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     return mlir_code[start:next_start]
 
 
+def _fifo_wrap_program(case="ordinary"):
+    producer_body = (
+        "left = pl.load(x, [16 * i, 0], [16, 16])\npl.tpush_to_aiv(pl.matmul(left, right), split=0)"
+    )
+    producer = "for i in pl.unroll(3):\n" + indent(producer_body, "    ")
+    if case == "flags":
+        producer = "for i, (event,) in pl.range(3, init_values=(pl.const(0, pl.INDEX),)):\n" + indent(
+            "pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, event)\n"
+            "pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, event)\n"
+            + producer_body
+            + "\nevent_out = pl.yield_(1 - event)",
+            "    ",
+        )
+    value = {
+        "valid": "pl.set_validshape(value, 8, 16)",
+        "dynamic_guard": "pl.slice(value, [8, 16], [0, 0], valid_shape=[count, 16])",
+        "row": "pl.slice(value, [8, 16], [8, 0])",
+        "column": "pl.slice(value, [16, 8], [0, 8])",
+    }.get(case, "value")
+    consume = f"viewed = {value}\ndoubled = pl.add(viewed, viewed)\nout = pl.store(doubled, [16 * i, 0], out)"
+    release = "pl.tfree_to_aic(value)"
+    if case in ("loop", "conditional"):
+        control = "for j in pl.range(count):" if case == "loop" else "if count > 0:"
+        consume = control + "\n" + indent(consume, "    ")
+    producer = indent(producer, "        ")
+    receiver_loop = "pl.range(3)" if case == "scoped" else "pl.unroll(3)"
+    consumer = indent(consume + "\n" + release, "            ")
+    return pl.parse_program(f"""
 @pl.program
 class C2VReceiveWrap:
     @pl.function(type=pl.FunctionType.AIC)
@@ -57,35 +89,39 @@ class C2VReceiveWrap:
             peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
         )
         right = pl.load(x, [0, 0], [16, 16])
-        for i in pl.unroll(3):
-            left = pl.load(x, [16 * i, 0], [16, 16])
-            pl.tpush_to_aiv(pl.matmul(left, right), split=0)
+{producer}
 
     @pl.function(type=pl.FunctionType.AIV)
-    def vector(self, out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]) -> pl.Tensor[[48, 16], pl.FP32]:
+    def vector(
+        self, count: pl.Scalar[pl.INDEX], out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
         ring = pl.reserve_buffer(name="ring", size=2048, base=4096)
         pl.aiv_initialize_pipe(
             ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
         )
-        for i in pl.unroll(3):
+        for i in {receiver_loop}:
             value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
-            doubled = pl.add(value, value)
-            pl.tfree_to_aic(value)
-            out = pl.store(doubled, [16 * i, 0], out)
+{consumer}
         return out
 
     @pl.function(type=pl.FunctionType.Group)
     def paired(
-        self, x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]
+        self, x: pl.Tensor[[48, 16], pl.FP16], count: pl.Scalar[pl.INDEX],
+        out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
     ) -> pl.Tensor[[48, 16], pl.FP32]:
         self.cube(x)
-        return self.vector(out)
+        return self.vector(count, out)
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
-        self, x: pl.Tensor[[48, 16], pl.FP16], out: pl.Out[pl.Tensor[[48, 16], pl.FP32]]
+        self, x: pl.Tensor[[48, 16], pl.FP16], count: pl.Scalar[pl.INDEX],
+        out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
     ) -> pl.Tensor[[48, 16], pl.FP32]:
-        return self.paired(x, out)
+        return self.paired(x, count, out)
+""")
+
+
+C2VReceiveWrap = _fifo_wrap_program()
 
 
 @pytest.mark.usefixtures("ascend_backend")
@@ -104,6 +140,53 @@ def test_fifo_wrap_selects_both_device_functions(planner, enabled):
         assert endpoint is not None
         assert (endpoint.ir_stage == ir.FunctionIRStage.Buffer) == expected
         assert (op in ir.python_print(endpoint)) == expected
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(
+    "case", ["loop", "conditional", "valid", "dynamic_guard", "flags", "row", "column", "scoped"]
+)
+def test_fifo_group_eligibility_matches_native_lowering(case, planner, tmp_path):
+    with passes.PassContext([], memory_planner=planner):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program(case))
+    members = _build_group_mapping(lowered)[0]["paired"]
+    expected = (
+        ir.FunctionIRStage.Functional
+        if case in ("loop", "conditional", "valid", "dynamic_guard")
+        else ir.FunctionIRStage.Buffer
+    )
+    assert len(members) == 2 and all(fn.ir_stage == expected for fn in members)
+    module = ir.Program(members, "paired", lowered.span)
+    source = tmp_path / "paired.pto"
+    source.write_text(codegen.PTOCodegen().generate(module, emit_source_loc=False))
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    _run_ptoas(str(source), str(tmp_path / "paired.cpp"), [*_get_ptoas_flags(planner), "--pto-arch=a2"])
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("case", ["ordinary", "row", "column"])
+def test_fifo_torch_replays_borrowed_ring_wrap(case):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program(case))
+    vector = program.get_function("vector")
+    assert vector is not None and vector.ir_stage == ir.FunctionIRStage.Buffer
+    namespace = {}
+    exec(torch_codegen(program), namespace)  # noqa: S102
+    x = (torch.arange(48 * 16).reshape(48, 16) % 7).half()
+    out = torch.zeros((48, 16))
+    actual = namespace["main"](x, 2, out)
+    product = 2 * (x.float() @ x[:16].float()).reshape(3, 16, 16)
+    expected = torch.zeros_like(product)
+    if case == "row":
+        expected[:, :8, :] = product[:, 8:, :]
+    elif case == "column":
+        expected[:, :, :8] = product[:, :, 8:]
+    else:
+        expected = product
+    torch.testing.assert_close(actual, expected.reshape(48, 16))
 
 
 @pytest.mark.usefixtures("ascend_backend")

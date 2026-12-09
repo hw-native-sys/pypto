@@ -237,7 +237,7 @@ def compile_option_identity(
         ("runtime", runtime_implementation_name(runtime, platform)),
         ("sync_strategy", sync_strategy.name.lower()),
         ("enable_buffer_ir", enable_buffer_ir),
-        ("buffer_ir_version", 17 if enable_buffer_ir else 0),
+        ("buffer_ir_version", 18 if enable_buffer_ir else 0),
         # Tile fallback also needs the full native compare-gather scratch backing.
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),

@@ -1053,7 +1053,7 @@ class TileToBufferMutator : public IRMutator {
 
   StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
     if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
-      return std::make_shared<EvalStmt>(call, call->span_);
+      return std::make_shared<EvalStmt>(IRMutator::VisitExpr_(call), call->span_);
     }
     if (cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPop(call) ||
         op_predicates::IsTFree(call) || op_predicates::IsTPush(call)) {

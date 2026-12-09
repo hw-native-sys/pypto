@@ -803,6 +803,37 @@ def _matrix_alloc(pools, space, address, shape, dtype, valid, row_major, inner_r
                else pools[space][address:address + size])
     return _MatrixBuffer(storage, shape, dtype, valid, row_major, inner_row_major, fractal)
 
+class _PeerReserve:
+    def __init__(self, size):
+        self.storage = bytearray(size)
+        self.next_slot = 0
+        self.live = deque()
+
+    def initialize(self, stride, depth):
+        self.stride = stride
+        self.depth = depth
+
+    def pop(self, payload, shape, valid):
+        if len(self.live) >= self.depth:
+            raise ValueError("FIFO pop would overwrite a live borrow")
+        count = shape[0] * shape[1]
+        if count * payload.element_size() > self.stride:
+            raise ValueError("FIFO payload does not fit in one slot")
+        offset = self.next_slot * self.stride
+        # Slot starts are byte addresses and need not be multiples of the payload element size.
+        view = torch.frombuffer(self.storage, dtype=payload.dtype, count=count, offset=offset).view(shape)
+        rows, cols = _coerce_shape(valid)
+        view[:rows, :cols].copy_(payload[:rows, :cols])
+        view._peer_reserve = self
+        self.live.append(view)
+        self.next_slot = (self.next_slot + 1) % self.depth
+        return _buffer_set_valid(view, valid)
+
+    def free(self, view):
+        if not self.live or self.live[0] is not view:
+            raise ValueError("FIFO free requires the oldest live borrow")
+        self.live.popleft()
+
 def _buffer_alloc_slots(allocate, count, stride, pools, space, address, *descriptor):
     return tuple(allocate(pools, space, None if address is None else address + slot * stride, *descriptor)
                  for slot in range(count))
@@ -1323,6 +1354,8 @@ def _handle_tpop_from_aiv(_a: list[str], kw: dict[str, Any]) -> str:
 # fails at import. A bare literal here would instead drop silently out of the membership test in
 # _collect_cross_core_split_from_expr and route the call down the wrong codegen path.
 _CROSS_CORE_SPLIT_OPS = {
+    _ir.get_op("buffer.peer_push").name,
+    _ir.get_op("buffer.peer_pop").name,
     _ir.get_op("tile.tpush_to_aiv").name,
     _ir.get_op("tile.tpush_to_aic").name,
     _ir.get_op("tile.tpop_from_aic").name,
@@ -1790,6 +1823,10 @@ def _register_ops() -> None:  # noqa: PLR0915
     ):
         m[op_name] = _noop(op_name.split(".")[-1])
 
+    m["buffer.peer_reserve"] = lambda _a, kw: f"_PeerReserve({kw['size']})"
+    m["buffer.peer_reserve_addr"] = lambda a, _kw: a[0]
+    m["buffer.peer_free"] = lambda a, _kw: f"{a[0]}._peer_reserve.free({a[0]})"
+    m["buffer.peer_push"] = lambda a, kw: _handle_tpush_to_aiv([f"_buffer_read({a[0]}, {a[1]})"], kw)
     m["system.aic_initialize_pipe"] = _handle_aic_initialize_pipe
 
 
@@ -1887,6 +1924,7 @@ class TorchCodegen(_ir.IRVisitor):
         self._seen_var_refs: list[_ir.Var] = []
         self._name_counter: dict[str, int] = {}
         self._buffer_pools_name = "buffer_storage"
+        self._buffer_stage = False
         self._yield_targets: list[str] = []  # names to assign on yield
         self._check_shapes: bool = check_shapes
         self._group_meta: dict[str, dict[str, Any]] = group_meta or {}
@@ -2041,6 +2079,7 @@ class TorchCodegen(_ir.IRVisitor):
                 self._emit(f"{name} = {param_name}.shape[{axis}]")
 
     def visit_function(self, func: _ir.Function) -> None:
+        self._buffer_stage = func.ir_stage == _ir.FunctionIRStage.Buffer
         for param in func.params:
             _validate_reference_type(param.type)
         for result_type in func.return_types:
@@ -2174,7 +2213,7 @@ class TorchCodegen(_ir.IRVisitor):
             f"{descriptor.slayout == _ir.TileLayout.row_major}, {descriptor.fractal}"
         )
 
-    def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str]) -> bool:
+    def _visit_buffer_call(self, op: _ir.Call, arg_strs: list[str], kw: dict[str, Any]) -> bool:
         op_name = op.op.name
         if op_name in (_ir.get_op("buffer.alloc").name, _ir.get_op("buffer.alloc_multi").name):
             descriptor = self._buffer_descriptor(op)
@@ -2197,6 +2236,17 @@ class TorchCodegen(_ir.IRVisitor):
             self._expr_result = (
                 f"{prefix}{self._buffer_pools_name}, {descriptor.memory_space.value}, {address}, {args})"
             )
+        elif (
+            self._buffer_stage
+            and op_name == _ir.get_op("system.aiv_initialize_pipe").name
+            and kw.get("dir_mask") == 1
+        ):
+            depth = kw.get("local_slot_num", kw.get("slot_num", 8))
+            self._expr_result = f"{arg_strs[0]}.initialize({kw['slot_size']}, {depth})"
+        elif op_name == _ir.get_op("buffer.peer_pop").name:
+            payload = _handle_tpop_from_aic([], kw)
+            descriptor = self._buffer_descriptor(op)
+            self._expr_result = f"{arg_strs[0]}.pop({payload}, {tuple(descriptor.shape)!r}, {arg_strs[1]})"
         elif op_name == _ir.get_op("buffer.slot").name:
             self._expr_result = f"{arg_strs[0]}[{arg_strs[1]}]"
         elif op_name == _ir.get_op("buffer.subview").name:
@@ -2241,7 +2291,7 @@ class TorchCodegen(_ir.IRVisitor):
         arg_strs = [self._visit_expr_str(a) for a in op.args]
         kw = _reference_call_kwargs(op, arg_strs, self._a5_fixpipe)
 
-        if self._visit_buffer_call(op, arg_strs):
+        if self._visit_buffer_call(op, arg_strs, kw):
             return
         if op_name == _ir.get_op("tensor.view").name:
             if len(arg_strs) >= 4:

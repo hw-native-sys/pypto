@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -110,6 +111,7 @@ class BufferKernelSupport : public IRVisitor {
   bool has_pop = false;
   bool has_push = false;
   bool has_store = false;
+  bool HasOutstandingPops() const { return !outstanding_pops_.empty(); }
   bool HasSlotFamilies() const { return !slot_descriptors_.empty(); }
 
   // Both addressed planners can start a ring at the end of another allocation
@@ -203,6 +205,16 @@ class BufferKernelSupport : public IRVisitor {
 
   void VisitExpr(const ExprPtr& expr) override {
     if (!supported || !expr) return;
+    // Lowering guards data operations with runtime-valid extents even in authored
+    // straight-line code. A live FIFO borrow cannot cross those generated branches.
+    if (const auto tile = As<TileType>(expr->GetType()); !outstanding_pops_.empty() && tile) {
+      const auto valid = ValidShape(tile);
+      if (std::any_of(valid.begin(), valid.end(),
+                      [](const ExprPtr& extent) { return !As<ConstInt>(extent); })) {
+        supported = false;
+        return;
+      }
+    }
     if (As<TupleGetItemExpr>(expr) || As<Submit>(expr) || As<Pow>(expr)) {
       supported = false;
       return;
@@ -281,6 +293,15 @@ class BufferKernelSupport : public IRVisitor {
   }
 
   void VisitStmt_(const AssignStmtPtr& assign) override {
+    const auto definition = As<Call>(assign->value_);
+    const auto alias_source = AsVarLike(op_predicates::GetBufferAliasSource(assign->value_));
+    if (op_predicates::IsTPop(definition)) {
+      peer_views_.insert(assign->var_.get());
+      outstanding_pops_.push_back(assign->var_.get());
+      supported &= outstanding_pops_.size() <= peer_depth_;
+    } else if (peer_views_.count(alias_source.get())) {
+      peer_views_.insert(assign->var_.get());
+    }
     if (As<TupleType>(assign->var_->GetType())) {
       const auto result = tuples_.Get(assign->var_);
       supported &= result && result->call == assign->value_;
@@ -521,6 +542,11 @@ class BufferKernelSupport : public IRVisitor {
       }
       has_push |= push;
       has_pop |= pop;
+      if (free && supported) {
+        supported =
+            !outstanding_pops_.empty() && outstanding_pops_.front() == AsVarLike(call->args_[0]).get();
+        if (supported) outstanding_pops_.pop_front();
+      }
     } else if (IsOp(call, "tile.load")) {
       has_load = true;
       CheckTransferParameter(call, 0, true);
@@ -544,7 +570,8 @@ class BufferKernelSupport : public IRVisitor {
         const auto source = views_.Get(call->args_[0]);
         // A setter reconstructs the original slice. Relabelled windows have no
         // such coordinate recipe and need a separate typed-parent conversion.
-        supported &= !source.window || (source.root && source.slice);
+        supported &= !peer_views_.count(AsVarLike(call->args_[0]).get()) &&
+                     (!source.window || (source.root && source.slice));
       }
     } else if (IsOp(call, "tile.slice") || IsOp(call, "tile.assemble")) {
       CheckWindowCall(call);
@@ -744,6 +771,7 @@ class BufferKernelSupport : public IRVisitor {
     }
     if (core_ == FunctionType::AIV) {
       const auto ring = cross_core_pipe::GetReceiveRing(call);
+      if (ring) peer_depth_ = ring->local_slots;
       return ring && ring->StorageBytes() <= peer_reserve_bytes_;
     }
     return true;
@@ -903,10 +931,12 @@ class BufferKernelSupport : public IRVisitor {
   }
 
   void CheckRegion(const ControlFlowBodyPtr& body, Region& region) {
+    supported &= outstanding_pops_.empty();
     auto* outer = region_;
     region_ = &region;
     VisitControlFlowBody(body);
     supported &= region.results.empty() || region.yielded;
+    supported &= outstanding_pops_.empty();
     region_ = outer;
   }
 
@@ -976,6 +1006,9 @@ class BufferKernelSupport : public IRVisitor {
   Region* region_ = nullptr;
   const Var* peer_address_ = nullptr;
   std::optional<int> peer_id_;
+  std::unordered_set<const Var*> peer_views_;
+  std::deque<const Var*> outstanding_pops_;
+  size_t peer_depth_ = 0;
   int peer_slot_bytes_ = 0;
   int peer_reserve_bytes_ = 0;
   FunctionType core_;
@@ -1030,7 +1063,7 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
     support.supported = slots.unsupported_bases.empty() && support.HasAlignedSlotBases();
   }
   if (support.supported) support.supported = BufferValidAnalysis(function->body_).supported();
-  support.supported &= has_workspace == support.has_peer &&
+  support.supported &= !support.HasOutstandingPops() && has_workspace == support.has_peer &&
                        (!(support.has_flag || support.has_lane_return) || support.has_peer);
   if (support.has_peer) {
     const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;

@@ -176,6 +176,10 @@ storage from the initialized local reserve. Free returns a FIFO credit to the pr
 The existing GM workspace and pipe initialization supply the transport. The
 selector keeps the whole group on Tile for partial payloads (besides the empty
 replay lane), split transport, typed epilogues, or PTOAS-managed placement.
+Each pop and its release must stay in one straight-line region. A live borrow
+across a loop or conditional keeps both endpoints on Tile. This includes guards
+that lowering generates for runtime valid extents. Setting the valid shape of a
+borrowed view also keeps the group on Tile.
 Torch debugging models fractal layouts and shared addressed matrix storage,
 including transpose relabels and product views. Only complete untouched Acc
 boxes have defined preservation outside a partially valid product.
