@@ -27,9 +27,11 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/codegen/pto/pto_type_utils.h"
@@ -693,8 +695,8 @@ static std::string MakeCrossCoreSyncCodegenPTO(const char* action, const CallPtr
   return "";
 }
 
-static std::string MakeIntraBlockSyncCodegenPTO(AscendPtoTarget pto_target, const char* action,
-                                                const CallPtr& op, codegen::CodegenBase& codegen_base) {
+static std::string MakeIntraBlockSyncCodegenPTO(const char* action, const CallPtr& op,
+                                                codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() <= 1, op->span_)
       << "Named intra-block sync accepts at most one dynamic event-id operand";
@@ -713,12 +715,8 @@ static std::string MakeIntraBlockSyncCodegenPTO(AscendPtoTarget pto_target, cons
     INTERNAL_CHECK_SPAN(event_id >= 0 && event_id <= 31, op->span_)
         << "Named intra-block static event_id must be in [0, 31]";
   }
-  if (pto_target != AscendPtoTarget::kA5) {
-    CHECK_SPAN(pipe != static_cast<int>(ir::PipeType::S), op->span_)
-        << "Named intra-block PIPE_S requires A5; A2/A3 supports FIX, MTE1, MTE2, MTE3, or V";
-    CHECK_SPAN(!op->HasKwarg("event_id") || op->GetKwarg<int>("event_id") <= 15, op->span_)
-        << "Named intra-block static event_id on A2/A3 must be in [0, 15]";
-  }
+  auto support = CheckAscendIntraBlockSupport(codegen.GetBackend(), op);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
   std::ostringstream oss;
   oss << "pto." << action << "_intra_block <PIPE_" << ir::PipeTypeToString(static_cast<ir::PipeType>(pipe))
       << ">, ";
@@ -880,12 +878,22 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   reg("system.sync_wait", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeCrossCoreSyncCodegenPTO("wait", op, codegen);
   });
-  reg("system.set_intra_block", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeIntraBlockSyncCodegenPTO(pto_target, "set", op, codegen);
-  });
-  reg("system.wait_intra_block", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeIntraBlockSyncCodegenPTO(pto_target, "wait", op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "system.set_intra_block")) {
+    backend.RegisterOp("system.set_intra_block")
+        .f_check_support(
+            [&backend](const CallPtr& call) { return CheckAscendIntraBlockSupport(backend, call); })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeIntraBlockSyncCodegenPTO("set", op, codegen);
+        });
+  }
+  if (ShouldRegister(exclude_ops, "system.wait_intra_block")) {
+    backend.RegisterOp("system.wait_intra_block")
+        .f_check_support(
+            [&backend](const CallPtr& call) { return CheckAscendIntraBlockSupport(backend, call); })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeIntraBlockSyncCodegenPTO("wait", op, codegen);
+        });
+  }
   reg("system.set_ffts", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeSetFFTSCodegenPTO(op, codegen);
   });

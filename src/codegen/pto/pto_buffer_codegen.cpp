@@ -785,8 +785,8 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     if (accumulate) inputs.insert(inputs.begin(), call->args_[2]);
     Emit(std::string(accumulate ? "pto.tmatmul.acc " : "pto.tmatmul ") +
          BufferInsOutsClause(inputs, call->args_[2]) +
-         FormatMatmulTf32Attr(
-             call, backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch));
+         FormatMatmulTf32Attr(call,
+                              backend_->RequireExtension<backend::AscendTargetSpec>().supports_matmul_tf32));
   } else if (ir::IsOp(call, "buffer.extract")) {
     const std::string row = EmitArithOperand(call->args_[1], "index");
     const std::string col = EmitArithOperand(call->args_[2], "index");

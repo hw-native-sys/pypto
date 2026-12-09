@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/backend_type.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
@@ -28,6 +29,7 @@
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/l0_tile_chooser.h"
 #include "pypto/ir/transforms/utils/stmt_dependency_analysis.h"
+#include "pypto/ir/verifier/backend_capabilities.h"
 #include "pypto/ir/verifier/diagnostic_check_registry.h"
 #include "pypto/ir/verifier/property_verifier_registry.h"
 #include "pypto/ir/verifier/verification_error.h"
@@ -184,7 +186,9 @@ void BindPass(nb::module_& m) {
              "Distributed async events and sessions trace to matching SSA definitions")
       .value("ClosedTypeSymbols", IRProperty::ClosedTypeSymbols, "Function signature symbols are bound")
       .value("RuntimeScopeLifetimeValid", IRProperty::RuntimeScopeLifetimeValid,
-             "Tensor uses respect materialized runtime scope lifetimes");
+             "Tensor uses respect materialized runtime scope lifetimes")
+      .value("BackendCapabilitiesValid", IRProperty::BackendCapabilitiesValid,
+             "IR is supported by the selected backend");
 
   // Bind IRPropertySet
   auto ir_property_set = nb::class_<IRPropertySet>(passes, "IRPropertySet", "A set of IR properties");
@@ -325,6 +329,37 @@ void BindPass(nb::module_& m) {
       "Get the set of properties automatically verified during compilation");
   passes.def("get_default_verification_level", &GetDefaultVerificationLevel,
              "Get the default verification level (from PYPTO_VERIFY_LEVEL env var, default: Basic)");
+  passes.def(
+      "check_backend_support",
+      [](const ProgramPtr& program, const nb::object& target) {
+        const backend::Backend* selected;
+        if (target.is_none()) {
+          selected = PassContext::CurrentBackend();
+        } else if (nb::isinstance<backend::BackendType>(target)) {
+          selected = backend::GetBackendInstance(nb::cast<backend::BackendType>(target));
+        } else {
+          selected = nb::cast<const backend::Backend*>(target);
+        }
+        return VerifyBackendCapabilities(program, *selected);
+      },
+      nb::arg("program"), nb::arg("backend") = nb::none(),
+      "Check the original IR against an explicit or configured backend.");
+  passes.def(
+      "verify_backend_capabilities",
+      [](const nb::object& target) {
+        const backend::Backend* selected = nullptr;
+        if (!target.is_none()) {
+          if (nb::isinstance<backend::BackendType>(target)) {
+            selected = backend::GetBackendInstance(nb::cast<backend::BackendType>(target));
+          } else {
+            selected = nb::cast<const backend::Backend*>(target);
+          }
+        }
+        return CreateVerifyBackendCapabilitiesPass(selected);
+      },
+      nb::arg("backend") = nb::none(),
+      "Create a backend-capability verifier pass bound to an explicit backend (or active context if None).");
+
   passes.def("verify_properties", &pass::VerifyProperties, nb::arg("properties"), nb::arg("program"),
              nb::arg("pass_name"), "Verify properties on a program and throw on errors");
 

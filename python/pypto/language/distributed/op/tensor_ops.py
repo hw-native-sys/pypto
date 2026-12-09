@@ -679,7 +679,10 @@ def put_async(
 def get_async_event(
     dst: TensorT, peer: IntLike, src: DistributedTensor, *, engine: CommEngine = CommEngine.URMA
 ) -> tuple[TensorT, AsyncEvent]:
-    """Submit a single-peer GET of dense GM views and expose its completion event.
+    """Build a single-peer GET of dense GM views and expose its completion event.
+
+    Use ``pl.capabilities.is_supported("pld.tensor.get_async_event", backend)`` to query
+    availability of the event-returning transfer.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.

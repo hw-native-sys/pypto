@@ -17,7 +17,10 @@
 #include <vector>
 
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/capability.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/type.h"
 #include "pypto/sync/isa_macro_resources.h"
 
 namespace pypto {
@@ -51,6 +54,10 @@ class Backend910 : public Backend {
   [[nodiscard]] std::string GetTypeName() const override { return "910"; }
   [[nodiscard]] std::string GetArchFamily() const override { return "ascend"; }
 
+  [[nodiscard]] std::vector<BackendCapability> GetCapabilities() const override;
+  [[nodiscard]] OpSupportResult CheckTypeSupport(const ir::TypePtr& type, bool device) const override;
+  [[nodiscard]] OpSupportResult CheckStmtSupport(const ir::StmtPtr& stmt, bool in_reg_scope) const override;
+  [[nodiscard]] OpSupportResult CheckFunctionSupport(const ir::FunctionPtr& func) const override;
   [[nodiscard]] std::string GetTargetName() const override;
   [[nodiscard]] std::string GetDefaultSimPlatform() const override;
   [[nodiscard]] std::optional<sync::IsaMacroResources> FindIsaMacroResources(
@@ -66,6 +73,10 @@ class Backend910 : public Backend {
    * @return Generated MLIR code string
    */
   std::string GenerateCode(const ir::ProgramPtr& program);
+
+ protected:
+  [[nodiscard]] OpSupportResult CheckLoweredOpSupport(const std::string& name,
+                                                      const ir::CallPtr& call) const override;
 
  private:
   /**

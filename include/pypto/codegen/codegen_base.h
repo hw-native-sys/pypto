@@ -196,9 +196,11 @@ class CodegenBase : public ir::IRVisitor {
    * Subclasses call this from VisitExpr_(Call) when the op has no platform codegen.
    *
    * @param op_name IR operation name (e.g., "tile.load")
+   * @param reason Target's explanation when the operation is unsupported
    */
-  [[noreturn]] void ThrowNoCodegenForCall(const std::string& op_name) const {
-    throw ValueError("No codegen registered for operation: " + op_name);
+  [[noreturn]] void ThrowNoCodegenForCall(const std::string& op_name, const std::string& reason = "") const {
+    throw ValueError("No codegen registered for operation: " + op_name +
+                     (reason.empty() ? "" : ". " + reason));
   }
 
   /**

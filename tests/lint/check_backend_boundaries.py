@@ -25,8 +25,14 @@ HANDLER_HEADER = "include/pypto/backend/common/backend_handler.h"
 RETIRED_HANDLER = re.compile(r"\b(?:BackendHandler|GetHandler|get_handler)\b")
 COMMON_PREFIXES = ("include/pypto/backend/common/", "src/backend/common/")
 ARCH_PREFIXES = ("include/pypto/backend/ascend/", "src/backend/ascend/", "python/pypto/backend/ascend/")
+IR_PREFIXES = ("include/pypto/ir/", "src/ir/")
+CAPABILITY_VERIFIER = {
+    "include/pypto/ir/verifier/backend_capabilities.h",
+    "src/ir/verifier/verify_backend_capabilities.cpp",
+}
 COMMON_HEADERS = {
     BACKEND_HEADER,
+    "include/pypto/backend/common/capability.h",
     "include/pypto/backend/common/op_rules.h",
     "include/pypto/backend/common/backend_registry.h",
     "include/pypto/backend/common/lowering_options.h",
@@ -98,6 +104,24 @@ def _python_code(text: str) -> str:
     return " ".join(tokens)
 
 
+def _capability_boundaries(name: str, source: str) -> list[str]:
+    if not name.startswith(COMMON_PREFIXES + IR_PREFIXES):
+        return []
+    violations = [
+        f"{name}: Rule B: Ascend capability ID {cap} in neutral code"
+        for cap in re.findall(r'"(ascend\.[a-z0-9_.]+)"', source)
+    ]
+    if name.startswith(COMMON_PREFIXES) or name in CAPABILITY_VERIFIER:
+        violations.extend(
+            f"{name}: Rule B: architecture include {m[1]}" for m in ARCH_INCLUDE.finditer(source)
+        )
+        identifiers = set(re.findall(r"\b\w*(?:Ascend\w*|ascend_capabilities)\b", _cpp_code(source)))
+        if name in COMMON_HEADERS:
+            identifiers.update(ASCEND_IDENTIFIERS.findall(_cpp_code(source)))
+        violations.extend(f"{name}: Rule B: Ascend-specific identifier {i}" for i in sorted(identifiers))
+    return violations
+
+
 def find_violations(root: Path) -> list[str]:
     """Return diagnostics for all three rules relative to the supplied source root."""
     violations = []
@@ -131,12 +155,8 @@ def find_violations(root: Path) -> list[str]:
                 or name == "python/bindings/modules/backend.cpp"
             ):
                 continue
-            if path.suffix in CPP_SUFFIXES and name.startswith(COMMON_PREFIXES):
-                for match in ARCH_INCLUDE.finditer(source):
-                    violations.append(f"{name}: Rule B: architecture include {match[1]}")
-            if name in COMMON_HEADERS:
-                for identifier in sorted(set(ASCEND_IDENTIFIERS.findall(code))):
-                    violations.append(f"{name}: Rule B: Ascend-specific identifier {identifier}")
+            if path.suffix in CPP_SUFFIXES:
+                violations.extend(_capability_boundaries(name, source))
             comparisons = len(FORWARD_COMPARISON.findall(code)) + len(REVERSE_COMPARISON.findall(code))
             references = len(BACKEND_TYPE.findall(code))
             if comparisons or references:

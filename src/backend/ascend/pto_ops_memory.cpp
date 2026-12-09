@@ -25,6 +25,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_l0_spec.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
@@ -94,13 +95,12 @@ static std::string MakeStoreFPCodegenPTO(const std::string& pto_op_name, const C
 
 // Select native PTO enum spellings from the semantic frontend policy after
 // choosing the target. PTOAS owns encodings, target/path checks and ISA emission.
-static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, AscendPtoTarget pto_target, bool store) {
+static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend& backend, bool store) {
   const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  if (policy == ir::CachePolicy::kDefault) return std::nullopt;
-  if (pto_target != AscendPtoTarget::kA5) {
-    CHECK_SPAN(!store && policy == ir::CachePolicy::kBypass, op->span_)
-        << (store ? "store" : "load") << " cache policy " << ir::CachePolicyToString(policy)
-        << " is only supported on A5; A2/A3 supports load DEFAULT/BYPASS and store DEFAULT";
+  const auto support = CheckAscendCachePolicySupport(backend, policy, store);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
+  if (policy == ir::CachePolicy::kDefault ||
+      !backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
     return std::nullopt;
   }
   // PTOAS owns the direction-specific encodings and checks the target/path.
@@ -113,17 +113,12 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, AscendPtoTarge
     case ir::CachePolicy::kNormalPersistent:
       return "normal_persistent";
     case ir::CachePolicy::kBypass:
-      CHECK_SPAN(!store, op->span_)
-          << "CachePolicy.BYPASS is load-only; use CachePolicy.NOT_ALLOC_CLEAN for an A5 store";
       // Preserve existing A5 BYPASS reads without using the A2/A3 offset path.
-      return "not_alloc_keep";
     case ir::CachePolicy::kNotAllocKeep:
-      CHECK_SPAN(!store, op->span_) << "store does not support CachePolicy.NOT_ALLOC_KEEP";
       return "not_alloc_keep";
     case ir::CachePolicy::kNotAllocClean:
       return "not_alloc_clean";
     case ir::CachePolicy::kNotAllocDrop:
-      CHECK_SPAN(!store, op->span_) << "store does not support CachePolicy.NOT_ALLOC_DROP";
       return "not_alloc_drop";
     case ir::CachePolicy::kDefault:
       break;
@@ -202,7 +197,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   // attribute alone declares the policy but moves no address. Both are attached
   // below, alongside the MX layout attribute when it applies.
   const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  const auto l2_hint = GetPtoL2Hint(op, pto_target, false);
+  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), false);
 
   std::string dtype_str = codegen.GetTypeString(tensor_type->dtype_);
   std::string tile_buf = codegen.GetCurrentResultTarget();
@@ -642,7 +637,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
     attrs.emplace_back("atomicType = #pto<atomic_type atomic_add>");
   }
 
-  const auto l2_hint = GetPtoL2Hint(op, pto_target, true);
+  const auto l2_hint = GetPtoL2Hint(op, codegen.GetBackend(), true);
   if (l2_hint) {
     attrs.emplace_back("l2_hint = #pto.store_l2_hint<" + *l2_hint + ">");
   }
@@ -1162,7 +1157,10 @@ static std::string EmitLocalArrayValue(codegen::PTOCodegen& codegen, const ir::E
   return out;
 }
 
-bool SupportsAscendRemoteBf16AtomicAdd(AscendPtoTarget target) { return target == AscendPtoTarget::kA2A3; }
+bool SupportsAscendRemoteBf16AtomicAdd(AscendPtoTarget target) {
+  return (target == AscendPtoTarget::kA2A3 ? GetAscend910TargetSpec() : GetAscend950TargetSpec())
+      .supports_atomic_add_bf16;
+}
 
 bool SupportsAscendLocalBf16AtomicAdd(const Backend& backend, AscendPtoTarget target) {
   return backend.RequireExtension<AscendL0Spec>().supports_bf16_tstore_atomic ||
@@ -1234,12 +1232,11 @@ static OpSupportResult CheckStoreSupport(const Backend& backend, AscendPtoTarget
   const auto src = As<ir::TileType>(call->args_[0]->GetType());
   const auto dst = AsTensorTypeLike(call->args_[2]->GetType());
   if (!dst) return {OpSupportStatus::Unknown, "tile.store requires a destination tensor"};
-  if (call->GetKwarg<int>("atomic", 0) == static_cast<int>(ir::AtomicType::kAdd) &&
-      dst->dtype_ == DataType::BF16 && !SupportsAscendLocalBf16AtomicAdd(backend, target)) {
-    return {OpSupportStatus::Unsupported,
-            "bf16 atomic-add requires the Ascend910 (A2/A3) profile, whose store pipe honours "
-            "set_atomic_bf16. Accumulate into an fp32 tensor and cast to bf16 after the reduction instead."};
-  }
+  auto cache = CheckAscendCachePolicySupport(
+      backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), true);
+  if (cache.status != OpSupportStatus::Supported) return cache;
+  auto atomic = CheckAscendAtomicSupport(backend, call, 2);
+  if (atomic.status != OpSupportStatus::Supported) return atomic;
   if (!src || !src->GetMemorySpace()) {
     return {OpSupportStatus::Unknown, "tile.store requires a resolved source tile"};
   }
@@ -1451,9 +1448,16 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     return oss.str();
   });
 
-  reg("tile.load", [pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTileLoadCodegenPTO(pto_target, op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "tile.load")) {
+    backend.RegisterOp("tile.load")
+        .f_check_support([&backend](const CallPtr& call) {
+          return CheckAscendCachePolicySupport(
+              backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
+        })
+        .f_codegen([pto_target](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeTileLoadCodegenPTO(pto_target, op, codegen);
+        });
+  }
   if (ShouldRegister(exclude_ops, "tile.store")) {
     backend.RegisterOp("tile.store")
         .f_check_support([&backend, pto_target](const CallPtr& call) {

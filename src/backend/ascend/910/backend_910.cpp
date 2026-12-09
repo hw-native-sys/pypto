@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cast_spec.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
@@ -28,9 +29,12 @@
 #include "pypto/backend/common/backend.h"
 #include "pypto/backend/common/backend_registry.h"
 #include "pypto/backend/common/backend_type.h"
+#include "pypto/backend/common/capability.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/soc.h"
 #include "pypto/codegen/pto/pto_codegen.h"
 #include "pypto/ir/program.h"
+#include "pypto/ir/type.h"
 #include "pypto/sync/isa_macro_resources.h"
 #include "pypto/sync/resource_catalog.h"
 #include "src/backend/ascend/isa_macro_resources.h"
@@ -65,6 +69,24 @@ const bool registered = [] {
   return true;
 }();
 }  // namespace
+
+std::vector<BackendCapability> Backend910::GetCapabilities() const { return GetAscendCapabilities(*this); }
+
+OpSupportResult Backend910::CheckTypeSupport(const ir::TypePtr& type, bool device) const {
+  return CheckAscendTypeSupport(*this, type, device);
+}
+
+OpSupportResult Backend910::CheckStmtSupport(const ir::StmtPtr& stmt, bool in_reg_scope) const {
+  return CheckAscendStmtSupport(*this, stmt, in_reg_scope);
+}
+
+OpSupportResult Backend910::CheckFunctionSupport(const ir::FunctionPtr& func) const {
+  return CheckAscendFunctionSupport(*this, func);
+}
+
+OpSupportResult Backend910::CheckLoweredOpSupport(const std::string& name, const ir::CallPtr& call) const {
+  return CheckAscendLoweredOpSupport(*this, name, call);
+}
 
 std::string Backend910::GetTargetName() const { return GetAscend910TargetSpec().toolchain.pto_target_arch; }
 

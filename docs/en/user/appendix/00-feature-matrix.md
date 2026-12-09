@@ -15,10 +15,50 @@ changes both the passes that run and the ISA that is emitted.
 | GM pipe buffer injection | Yes (`InjectGMPipeBuffer` is backend-gated) | No |
 | Multi-hop `tile.cast` expansion | Not needed | `INT32 -> FP16` expands via FP32 ([Precision](../precision/00-workflow.md)) |
 | MX matmul family | No | Yes |
+| `pl.hardware_loop` | No | Yes, inside `pl.reg_scope()` |
 
 Per-operator support is tracked in [PTOAS Operator Status](../../dev/ptoas-op-status.md),
 which is generated rather than hand-maintained; the table above covers the feature-level
 differences a user hits.
+
+## Frontend capability queries
+
+Use `pl.mx` for MX operations, scale layouts and packed FP4 types. Existing top-level spellings are aliases. `pl.reg` and `pl.simt` expose their respective dialects. For a parsed `program`, query a backend without changing the active compilation target.
+
+```python
+import pypto.language as pl
+from pypto import backend, ir
+
+targets = pl.capabilities.supported_backends(pl.mx.quant_mx)
+target = backend.get_backend_instance(backend.BackendType.Ascend910)
+pl.capabilities.is_supported(pl.matmul, target, param="tf32_mode")
+pl.capabilities.get_contract(pl.store).param_capabilities
+diagnostics = ir.check_backend_support(program, target)
+```
+
+`pld.tensor.indexed_all_to_all_v` requires URMA.
+
+| Capability ID | Ascend910 | Ascend950 |
+| ------------- | --------- | --------- |
+| `ir.reg_scope` | No | Yes |
+| `ir.simt_scope` | No | Yes |
+| `ir.mx_quant` | No | Yes |
+| `ir.packed_fp4` | No | Yes |
+| `ir.matmul_tf32` | No | Yes |
+| `ir.matmul_fp8` | No | Yes |
+| `ir.row_quant` | No | Yes |
+| `ir.hardware_loop` | No | Yes |
+| `ascend.urma_async` | No | Yes |
+| `ascend.ccu_collective` | No | Yes |
+| `ascend.manual_buffer_token` | No | Yes |
+| `ascend.direct_peer_push` | No | Yes |
+| `ascend.extended_cache_policy` | No | Yes |
+| `ascend.atomic_add_bf16` | Yes | No |
+| `ascend.high_precision_algorithm` | No | Yes |
+| `ascend.intra_block_pipe_s` | No | Yes |
+| `ascend.extended_intra_block_event_ids` | No | Yes |
+
+A capability describes a feature. Individual operations also require a lowering. `list_apis(tier=ApiTier.FEATURE_GATED)` lists the gated contracts, and `support_matrix()` reports availability by backend. The `high_precision` query for `div`, `log`, `recip` and `fmod` reports native algorithm selection. Compilation on Ascend910 emits `HighPrecisionIgnored` and uses default precision.
 
 ## Memory planners
 

@@ -67,9 +67,7 @@ def _audit_issues(
     if declared_targets != set(_TARGETS):
         issues.append("Supported backend targets differ from the migration classification targets")
     for target, actual in snapshots.items():
-        declared = set(historical) | {
-            name for family in families if target in family.targets for name in family.operations
-        }
+        declared = set(historical) | {name for family in families for name in family.operations_on(target)}
         if unknown := actual - declared:
             issues.append(f"{target.name} has unclassified backend entries: {sorted(unknown)}")
         if stale := declared - actual:
@@ -139,7 +137,7 @@ def test_every_backend_entry_has_one_current_migration_classification(registry_s
 
     # These are audited baseline sizes, not a count of implemented recipes.
     assert len(MIGRATION_FAMILIES) == 22
-    assert sum(len(family.operations) for family in MIGRATION_FAMILIES) == 197
+    assert sum(len(family.operations) for family in MIGRATION_FAMILIES) == 198
     assert len(HISTORICAL_CALLBACKS) == 8
 
 

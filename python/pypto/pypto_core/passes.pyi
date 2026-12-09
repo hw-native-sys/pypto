@@ -13,7 +13,7 @@ from enum import Enum
 from types import TracebackType
 from typing import Any, overload
 
-from pypto.pypto_core.backend import Backend
+from pypto.pypto_core.backend import Backend, BackendType
 from pypto.pypto_core.ir import Function, HardwareLoopProfile, HardwareLoopQualification, Program, Span, Stmt
 
 class IRProperty(Enum):
@@ -78,6 +78,7 @@ class IRProperty(Enum):
     AsyncHandleProvenance = ...
     ClosedTypeSymbols = ...
     RuntimeScopeLifetimeValid = ...
+    BackendCapabilitiesValid = ...
 
 class IRPropertySet:
     """A set of IR properties backed by a bitset."""
@@ -1009,6 +1010,12 @@ class UseAfterDefErrorType(Enum):
 
     USE_BEFORE_DEF = ...
     """Variable used before any definition in scope."""
+
+def check_backend_support(program: Program, backend: Backend | BackendType | None = None) -> list[Diagnostic]:
+    """Return source diagnostics without changing the configured backend."""
+
+def verify_backend_capabilities(backend: Backend | BackendType | None = None) -> Pass:
+    """Create a backend-capability verifier pass bound to an explicit backend (or active context if None)."""
 
 class DiagnosticSeverity(Enum):
     """Severity level for diagnostics."""

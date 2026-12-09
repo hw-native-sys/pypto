@@ -20,6 +20,7 @@
  */
 
 #include "pypto/backend/ascend/910/backend_910.h"
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_pto_ops.h"
 
 namespace pypto {
@@ -28,12 +29,33 @@ namespace backend {
 static const bool kOpsRegistered = [] {
   RegisterSelectOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
   RegisterCastOps(Backend910::Instance(), AscendPtoTarget::kA2A3);
-  // Only the A5 backend exposes these MX operations and row-wise quantization.
-  RegisterPTOOps(
-      Backend910::Instance(), AscendPtoTarget::kA2A3,
-      {"tile.matmul_mx", "tile.matmul_mx_acc", "tile.matmul_mx_bias", "tile.gemv_mx", "tile.gemv_mx_acc",
-       "tile.gemv_mx_bias", "tile.bind_scale_addr", "tile.extract_into", "tile.tget_scale_addr",
-       "tile.tquant_mx_raw", "tile.tmov_x2zz", "tile.quant", "tile.bind_reserved_mat"});
+  // These device instructions and URMA transfers require the A5 profile.
+  RegisterPTOOps(Backend910::Instance(), AscendPtoTarget::kA2A3,
+                 {"tile.matmul_mx",
+                  "tile.matmul_mx_acc",
+                  "tile.matmul_mx_bias",
+                  "tile.gemv_mx",
+                  "tile.gemv_mx_acc",
+                  "tile.gemv_mx_bias",
+                  "tile.bind_reserved_mat",
+                  "tile.bind_scale_addr",
+                  "tile.extract_into",
+                  "tile.tget_scale_addr",
+                  "tile.tquant_mx_raw",
+                  "tile.tmov_x2zz",
+                  "tile.quant",
+                  "system.get_buf",
+                  "system.rls_buf",
+                  "tile.tpush_to_aiv_direct",
+                  "tile.mark_remote_written",
+                  "pld.system.make_session",
+                  "pld.system.defer_wait_event",
+                  "pld.system.wait_event",
+                  "pld.tile.put_async",
+                  "pld.tile.get_async",
+                  "pld.tensor.put_async",
+                  "pld.tensor.get_async"});
+  RegisterAscendFrontendOpSupport(Backend910::Instance());
   return true;
 }();
 

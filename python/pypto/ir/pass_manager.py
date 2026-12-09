@@ -201,12 +201,14 @@ class PassManager:
         *,
         analyze_auto_scopes_for_deps: bool = False,
         backend: _backend_core.Backend | None = None,
+        verify_backend_capabilities: bool = False,
     ) -> "PassManager":
         """Get a PassManager configured for the specified strategy.
 
         Args:
             strategy: The optimization strategy to use (default: Default)
             backend: Backend that supplies the lowering passes. Defaults to the active target.
+            verify_backend_capabilities: Check the simplified frontend IR against the active target.
             analyze_auto_scopes_for_deps: If True, enable compiler-derived task
                 dependency analysis for AUTO runtime scopes. The default stays
                 False so runtime AUTO tracking remains the only AUTO-scope
@@ -220,6 +222,7 @@ class PassManager:
         return cls(
             strategy,
             backend=backend,
+            verify_backend_capabilities=verify_backend_capabilities,
             analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         )
 
@@ -229,12 +232,14 @@ class PassManager:
         *,
         analyze_auto_scopes_for_deps: bool = False,
         backend: _backend_core.Backend | None = None,
+        verify_backend_capabilities: bool = False,
     ):
         """Initialize PassManager with a specific strategy.
 
         Args:
             strategy: The optimization strategy to use
             backend: Backend that supplies the lowering passes. Defaults to the active target.
+            verify_backend_capabilities: Check the simplified frontend IR against the active target.
             analyze_auto_scopes_for_deps: If True, enable compiler-derived task
                 dependency analysis for AUTO runtime scopes.
         """
@@ -260,10 +265,6 @@ class PassManager:
         # the active planner to retain automatic dbC only for PTOAS.
         self._construction_planner = ctx.get_memory_planner() if ctx else passes.MemoryPlanner.PYPTO
         self._construction_buffer_ir = ctx.get_enable_buffer_ir() if ctx else True
-        self._pipeline = passes.PassPipeline()
-        for factory in self._get_frontend_pass_factories(strategy):
-            self._pipeline.add_pass(factory())
-
         if backend is None and ctx is not None:
             backend = ctx.try_get_backend()
         if backend is None:
@@ -273,6 +274,13 @@ class PassManager:
                 if _backend_core.is_backend_configured()
                 else _backend_core.get_backend_instance(_backend_core.BackendType.Ascend910)
             )
+        self._pipeline = passes.PassPipeline()
+        for factory in self._get_frontend_pass_factories(strategy):
+            self._pipeline.add_pass(factory())
+            if verify_backend_capabilities and factory is passes.simplify:
+                # Simplify drops dead branches before we check frontend ops that lowering may erase.
+                self._pipeline.add_pass(passes.verify_backend_capabilities(backend))
+
         backend.populate_lowering_passes(
             self._pipeline,
             _backend_core.BackendLoweringOptions(

@@ -1135,6 +1135,7 @@ void BindIR(nb::module_& m) {
       [](const std::string& op_name) { return OpRegistry::GetInstance().IsRegistered(op_name); },
       nb::arg("op_name"), "Check if an operator is registered");
 
+  ir.def("get_public_op_names", [] { return OpRegistry::GetInstance().GetPublicOpNames(); });
   ir.def(
       "get_op", [](const std::string& op_name) { return OpRegistry::GetInstance().GetOp(op_name); },
       nb::arg("op_name"), "Get an operator instance by name");
