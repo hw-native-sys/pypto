@@ -404,4 +404,6 @@ nav:
       - Debug:
           - en/dev/debug/index.md
           - en/dev/debug/00-torch_codegen.md
+      - Rust Frontend:
+          - en/dev/rust/index.md
   - Runtime: https://www.pypto.ai/simpler/
