@@ -22,6 +22,7 @@ same loop-local names without the renamer emitting an out-of-scope bridge.
 """
 
 import re
+from unittest.mock import Mock
 
 import pypto.language as pl
 import pytest
@@ -30,6 +31,7 @@ from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir import compile as compile_ir
 from pypto.jit.decorator import jit
+from pypto.language import no_dep
 from pypto.pypto_core import ir
 from pypto.runtime import ExecutionMode, RunConfig
 
@@ -564,7 +566,7 @@ def test_constexpr_manual_parallel_tensor_and_taskid_merge_compiles(tmp_path, mo
 
 
 @pytest.mark.parametrize("scratch_rows", [8, 16])
-def test_dead_direct_call_specializes_live_spmd_submit_target(scratch_rows):
+def test_dead_direct_call_specializes_live_spmd_submit_target(scratch_rows, monkeypatch):
     """Keep the A2/A3 decode pattern that seeds a submit callee with a scratch call."""
 
     @jit.incore
@@ -579,19 +581,99 @@ def test_dead_direct_call_specializes_live_spmd_submit_target(scratch_rows):
             copy_kernel(a, scratch)
         result, _ = pl.spmd_submit(
             self.copy_kernel,  # noqa: F821  # pyright: ignore[reportUndefinedVariable]
-            a,
+            pl.no_dep(a),
             out,
-            core_num=1,
+            core_num=4,
         )
         return result
+
+    parse = Mock(wraps=pl.parse)
+    monkeypatch.setattr(pl, "parse", parse)
+    program = entry.specialize()
+    kernel = program.get_function("copy_kernel")
+    assert kernel is not None
+    assert all(ir.structural_equal(param.type, ir.TensorType([8, 64], pl.FP32)) for param in kernel.params)
+    generated = parse.call_args.args[0]
+    assert "pl.spmd_submit(self.copy_kernel, pl.no_dep(a), out, core_num=4)" in generated
+    # The parser records the marker by argument index for the IR printer.
+    source = program.as_python()
+    assert "pl.spmd_submit(self.copy_kernel," in source
+    assert '"arg_direction_overrides": [0]' in source
+    assert "scratch" not in generated and "scratch" not in source
+
+
+def test_direct_call_infers_bare_and_nested_no_dep_args():
+    @jit.incore
+    def copy_kernel(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+        return pl.store(pl.load(a, [0, 0], [8, 64]), [0, 0], out)
+
+    @jit
+    def entry(a: pl.Tensor[[8, 64], pl.FP32], out: pl.Out[pl.Tensor[[8, 64], pl.FP32]]):
+        return copy_kernel(no_dep(a), pl.no_dep(pl.no_dep(out)))
 
     program = entry.specialize()
     kernel = program.get_function("copy_kernel")
     assert kernel is not None
-    assert [d.value for d in kernel.params[1].type.shape] == [8, 64]
-    source = program.as_python()
-    assert "pl.spmd_submit(self.copy_kernel," in source
-    assert "scratch" not in source
+    assert all(ir.structural_equal(param.type, ir.TensorType([8, 64], pl.FP32)) for param in kernel.params)
+    assert '"arg_direction_overrides": [0, 1]' in program.as_python()
+
+
+def test_submit_infers_marked_slice_and_propagates_marked_output_metadata():
+    @jit.incore
+    def copy_kernel(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+        return pl.store(pl.load(a, [0, 0], [8, 64]), [0, 0], out)
+
+    @jit.incore
+    def consume(value: pl.Tensor):
+        _ = pl.load(value, [0, 0], [8, 64])
+
+    @jit
+    def entry(a: pl.Tensor[[16, 64], pl.FP32], out: pl.Out[pl.Tensor[[8, 64], pl.FP32]]):
+        result, _ = pl.submit(copy_kernel, pl.no_dep(pl.slice(a, [8, 64], [0, 0])), pl.no_dep(out))
+        consume(result)
+        return result
+
+    program = entry.specialize()
+    kernel = program.get_function("copy_kernel")
+    consumer = program.get_function("consume")
+    assert kernel is not None and consumer is not None
+    expected = ir.TensorType([8, 64], pl.FP32)
+    assert ir.structural_equal(kernel.params[0].type, expected)
+    assert ir.structural_equal(consumer.params[0].type, expected)
+    assert '"arg_direction_overrides": [0, 1]' in program.as_python()
+
+
+def test_no_dep_arg_cascades_dynamic_dimension_to_entry():
+    rows = pl.dynamic("rows")
+
+    @jit.incore
+    def read_kernel(x: pl.Tensor[[rows, 64], pl.FP32]):
+        _ = pl.load(x, [0, 0], [8, 64])
+
+    @jit
+    def entry(x: pl.Tensor[[16, 64], pl.FP32]):
+        read_kernel(pl.no_dep(x))
+
+    program = entry.specialize()
+    for name in ("entry", "read_kernel"):
+        func = program.get_function(name)
+        assert func is not None
+        tensor_type = func.params[0].type
+        assert isinstance(tensor_type, ir.TensorType)
+        assert isinstance(tensor_type.shape[0], ir.Var)
+
+
+def test_no_dep_arg_is_rejected_for_constexpr_parameter():
+    @jit.incore
+    def read_kernel(x: pl.Tensor, width: pl.constexpr):
+        _ = pl.load(x, [0, 0], [8, width])
+
+    @jit
+    def entry(x: pl.Tensor[[8, 16], pl.FP32]):
+        read_kernel(x, pl.no_dep(16))  # pyright: ignore[reportArgumentType]
+
+    with pytest.raises(TypeError, match=r"constexpr parameter 'width'.*pl\.no_dep\(16\)"):
+        entry.specialize()
 
 
 if __name__ == "__main__":

@@ -30,7 +30,7 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir
 
 from . import _arguments, _ast_analysis, _call_binding
-from ._call_syntax import dependency_call
+from ._call_syntax import dependency_call, unwrap_call_arg_marker
 from ._call_syntax import writeback_return_operand as _writeback_return_operand
 from ._scalar_meta import ScalarTypes
 from ._specialize_body import BodyTransformer, return_value
@@ -2797,6 +2797,7 @@ def _call_tensor_metas(
     )
     metas: dict[str, TensorMeta] = {}
     for name, expr in expressions.items():
+        expr = unwrap_call_arg_marker(expr)
         meta = (
             local.get(expr.id) if isinstance(expr, ast.Name) else resolve_expr(expr) if resolve_expr else None
         )
