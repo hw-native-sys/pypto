@@ -25,8 +25,7 @@ names its own internals and offers no remedy:
 'pto.alloc_tile' op expects result boxed tile rows to be a multiple of innerRows (16), but got 100
 ```
 
-Raising at the emission site instead reports the tile, the axis, the extent to
-reach, and how to reach it:
+PyPTO reports the tile, the axis, the required extent, and how to reach it.
 
 ```text
 a Mat tile of physical shape [100, 128] and dtype fp16 must be a whole number of
@@ -38,10 +37,10 @@ which moves and computes only the real data. A tensor-level pl.matmul /
 pl.matmul_acc does this for its M axis automatically.
 ```
 
-`ComputeAllocTileFields` is the single choke point every allocation passes
-through — the per-variable declaration, the hoisted `extra_alloc_tiles`, and the
-control-flow paths alike — so the check sees exactly what is emitted and cannot
-drift from it. A tensor-level `pl.matmul` / `pl.matmul_acc` never trips it *on
-its M axis*, which is boxed for the user in
+`PrepareTileStorage` prepares `TileAllocSpec` structures and defers physical
+extent validation until allocation emission. At emission, `EmitAllocTileOperands`
+validates physical extents through `CheckDeferredExtents`. Direct calls to
+`PlanTileAllocSpec` validate physical extents immediately by default. For
+tensor-level `pl.matmul` and `pl.matmul_acc`, the *M axis* is boxed automatically by
 [`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md#cube-operand-m-axis-boxing).
 The axes that remain the user's responsibility are `K` and `N`.

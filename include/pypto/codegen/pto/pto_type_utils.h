@@ -103,7 +103,7 @@ struct TileTypeComponents {
 /// `v_row_dynamic` / `v_col_dynamic` are always set when the corresponding rank is
 /// present, so the resulting `!pto.tile_buf<...>` type string always reads
 /// `v_row=?, v_col=?`. The actual extents are conveyed via the `valid_row` /
-/// `valid_col` operands on `pto.alloc_tile` (see ComputeAllocTileFields).
+/// `valid_col` operands on `pto.alloc_tile`.
 ///
 /// @param dtype_str_override Optional override for the dtype string (e.g.,
 ///                           PTOCodegen::GetTypeString); empty falls back to

@@ -63,7 +63,6 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/structural_comparison.h"
-#include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
@@ -82,6 +81,7 @@
 #include "pypto/ir/type_inference.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
+#include "src/codegen/pto/pto_tile_storage_plan.h"
 
 namespace pypto {
 namespace codegen {
@@ -354,23 +354,6 @@ bool SpanContains(const ir::Span* outer, const ir::Span& inner) {
   return inner.begin_line_ >= outer->begin_line_ && inner_end <= outer_end;
 }
 
-// Full-MemRef-identity key used by PTOAS memory-planner codegen to decide when
-// two tile variables denote the *same* buffer (and must share one tile_buf
-// handle so the op writes in place). Same base + byte_offset + size = same
-// buffer (loop-carried accumulator, in-place op result). A view shares the
-// base but differs in offset and/or size, so it gets a distinct key.
-std::string MemRefIdentityKey(const ir::MemRefPtr& memref) {
-  std::ostringstream key;
-  key << static_cast<const void*>(memref->base_.get()) << '|';
-  if (auto off = As<ir::ConstInt>(memref->byte_offset_)) {
-    key << "off" << off->value_;
-  } else {
-    key << "off@" << static_cast<const void*>(memref->byte_offset_.get());
-  }
-  key << "|sz" << memref->size_;
-  return key.str();
-}
-
 // Base Ptrs of tile phis — an `IfStmt` / `ForStmt` / `WhileStmt` return var, or a
 // loop-carried iter_arg. Under the PTOAS planner those take a handle declared in
 // the function head (see pto_control_flow_codegen.cpp), which a per-use
@@ -531,7 +514,7 @@ bool DisjointRotatingSlots(const MemRefPtr& a, const MemRefPtr& b,
 
 // The (valid_row, valid_col) extents a tile declares, when both are compile-time.
 //
-// Same source of truth as ComputeAllocTileFields — the author's valid_shape when
+// Same source of truth as PlanTileAllocSpec — the author's valid_shape when
 // there is one, the physical shape otherwise — but as values rather than emitted
 // SSA, because a multi-buffer region states ONE valid extent for all its slots and
 // therefore has to compare them before declaring it. The tile_buf type string
@@ -699,98 +682,6 @@ std::vector<VarPtr> CollectTensorShapeDynVarsImpl(const FunctionPtr& func) {
   return dyn_vars;
 }
 
-// In-place DPS ops that write into input 0 rather than a freshly-allocated
-// result tile:
-//   * scatter family (`set_output_reuses_input(0)`): a tscatter into a fresh
-//     uninitialized tile would lose the rows it does not write;
-//   * `tile.assemble` (`set_output_memory_inherit_input()`): the result is the
-//     target with one window overwritten — written in place so the out-of-window
-//     data is preserved (and the Acc->Mat pto.tmov stays a clean converting move,
-//     not an unsupported Mat->Mat preservation copy);
-//   * `tile.tget_scale_addr` (`set_output_reuses_input(0)`): rebinds the scale
-//     tile address in place (ISA GetScaleAddr); outs() must alias dst_scale.
-//   * `tile.write`: tsetval updates input 0 and returns that exact tile. Follow
-//     its current SSA binding, which may be an independent control-flow phi.
-// The aliasing is gated below on the result and input actually sharing a base
-// memref, so it only triggers when memory reuse merged them in place.
-bool IsInPlaceInput0DpsOp(const ir::OpPtr& op) {
-  return ir::IsOp(op, "tile.scatter") || ir::IsOp(op, "tile.scatter_mask") || ir::IsOp(op, "tile.assemble") ||
-         ir::IsOp(op, "tile.tget_scale_addr") || ir::IsOp(op, "tile.write");
-}
-
-bool ShareOneMemRefWindow(const std::shared_ptr<const TileType>& lhs,
-                          const std::shared_ptr<const TileType>& rhs) {
-  auto lhs_memref = ir::GetDefinedMemRef(lhs);
-  auto rhs_memref = ir::GetDefinedMemRef(rhs);
-  if (!lhs_memref || !rhs_memref) return false;
-  if (lhs_memref->base_.get() != rhs_memref->base_.get()) return false;
-  // Same base is not enough: two *different* windows of one allocation share it,
-  // and aliasing those would silently redirect the write. Require the same byte
-  // offset and extent too. The offset is an expression (a slice of a loop-carried
-  // tile carries a loop-dependent one), so compare it structurally.
-  if (lhs_memref->size_ != rhs_memref->size_) return false;
-  const auto& lhs_offset = lhs_memref->byte_offset_;
-  const auto& rhs_offset = rhs_memref->byte_offset_;
-  if (!lhs_offset || !rhs_offset) return lhs_offset == rhs_offset;
-  return ir::structural_equal(lhs_offset, rhs_offset);
-}
-
-// Whether `stmt`'s result Var should be bound to the SSA of the operand the call
-// writes in place, instead of getting its own `pto.alloc_tile`.
-//
-// Two arms, deliberately kept apart:
-//
-//   * `IsInPlaceInput0DpsOp` — ops whose in-place-ness is a codegen-lowering fact.
-//     Gated on a shared base memref only, which is the long-standing behaviour.
-//
-//   * `BuiltinWritebackArgIndex` — the declared, op-level truth: the registry's
-//     `set_output_reuses_input` slot. Deliberately not `ResultAliasedArgIndex`,
-//     which answers the *lineage* question (which argument does the result
-//     name) and additionally covers host-level ops whose result is a window,
-//     not a buffer this emitter may alias.
-//     This is what lets `tile.matmul_acc` accumulate directly into its
-//     accumulator operand: when that operand is a `tile.slice` of a larger Acc
-//     tile its SSA is a `pto.subview`, so the MAD writes straight into the
-//     destination window instead of into a private L0C buffer that would then
-//     need an acc->acc `tmov` the ISA cannot express.
-//
-//     This arm additionally requires an identical `TileBufSignature`. One MLIR
-//     SSA value has exactly one type, so aliasing two vars whose tile configs
-//     differ would silently drop one of them — `tile.fillpad_inplace` reuses its
-//     input's buffer but its result carries `pad`, which the input does not.
-//
-// A declared index naming a non-tile argument (`tile.store` declares index 2,
-// a TensorType) drops out: GetTileTypeWithMemRef returns null.
-bool ShouldAliasResultToInPlaceInput(const AssignStmtPtr& stmt) {
-  auto call = As<ir::Call>(stmt->value_);
-  if (!call || !call->op_) return false;
-
-  auto result_tile_type = ir::GetTileTypeWithMemRef(stmt->var_->GetType());
-  if (!result_tile_type) return false;
-
-  auto input_tile_type_at = [&](size_t index) -> std::shared_ptr<const TileType> {
-    if (index >= call->args_.size()) return nullptr;
-    return ir::GetTileTypeWithMemRef(call->args_[index]->GetType());
-  };
-
-  // Legacy arm: shared base memref only, exactly as before.
-  if (IsInPlaceInput0DpsOp(call->op_)) {
-    auto input_tile_type = input_tile_type_at(0);
-    if (!input_tile_type) return false;
-    auto result_memref = ir::GetDefinedMemRef(result_tile_type);
-    auto input_memref = ir::GetDefinedMemRef(input_tile_type);
-    return result_memref && input_memref && result_memref->base_.get() == input_memref->base_.get();
-  }
-
-  auto declared = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-  if (!declared.has_value()) return false;
-  auto input_tile_type = input_tile_type_at(*declared);
-  if (!input_tile_type) return false;
-  return ShareOneMemRefWindow(result_tile_type, input_tile_type) &&
-         ir::TileBufSignature::FromTileType(*result_tile_type) ==
-             ir::TileBufSignature::FromTileType(*input_tile_type);
-}
-
 // `array.update_element` is SSA-functional in the IR (returns a fresh
 // ArrayType value), but on-core arrays lower to a single `pto.declare_local_array`
 // that is mutated in place. Aliasing the result Var to the input array's SSA
@@ -861,102 +752,6 @@ std::vector<VarPtr> CollectVarsFromShapeExpr(const ExprPtr& expr) {
 std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
   return CollectTensorShapeDynVarsImpl(func);
 }
-
-static std::optional<bool> StaticWindowEmptiness(const std::vector<ir::ExprPtr>& extents) {
-  if (ir::tile_view_semantics::HasZeroValidExtent(extents)) return true;
-  for (const auto& extent : extents) {
-    if (!As<ir::ConstInt>(extent)) return std::nullopt;
-  }
-  return false;
-}
-
-template <typename Key>
-static void RecordWindowEmptiness(std::map<Key, std::optional<bool>>& updates, const Key& key,
-                                  const std::vector<ir::ExprPtr>& shape) {
-  const auto empty = StaticWindowEmptiness(shape);
-  auto [it, inserted] = updates.emplace(key, empty);
-  if (!inserted && it->second != empty) it->second = std::nullopt;
-}
-
-// Visitor to collect all MemRef objects from TileType variables. Also
-// piggy-backs synthetic-parameter detection (prefetch.make_context and the
-// SPMD identity ops) on the same body walk so callers do not need a separate
-// IR traversal.
-class MemRefCollectorVisitor : public ir::IRVisitor {
- public:
-  MemRefCollectorVisitor() = default;
-
-  std::map<uint8_t, std::optional<bool>> valid_shape_update_emptiness;
-
-  [[nodiscard]] const std::vector<MemRefPtr>& GetMemRefs() const { return memrefs_; }
-  [[nodiscard]] const std::map<const ir::Var*, std::shared_ptr<const TileType>>& GetMemRefTileTypes() const {
-    return memref_tile_types_;
-  }
-
-  [[nodiscard]] const std::set<const ir::Var*>& GetFFTSWorkspaceVars() const { return ffts_workspace_vars_; }
-
-  void VisitExpr_(const VarPtr& op) override {
-    if (iter_arg_ids_.count(op->UniqueId())) return;
-    if (auto tile_type = ir::GetTileTypeWithMemRef(op->GetType())) {
-      AddMemRefIfUnique(ir::GetDefinedMemRef(tile_type), tile_type);
-    }
-  }
-
-  void VisitExpr_(const ir::IterArgPtr& op) override {
-    iter_arg_ids_.insert(op->UniqueId());
-    ir::IRVisitor::VisitExpr_(op);
-  }
-
-  void VisitExpr_(const ir::CallPtr& op) override {
-    if (op->op_) {
-      if (ir::IsOp(op, "tile.set_validshape") && op->args_.size() == 3) {
-        if (const auto tile = As<TileType>(op->args_[0]->GetType())) {
-          RecordWindowEmptiness(valid_shape_update_emptiness, tile->dtype_.Code(),
-                                {op->args_[1], op->args_[2]});
-        }
-      }
-      if (ir::IsOp(op, "system.set_ffts") && op->args_.size() == 1) {
-        if (auto workspace = As<ir::Var>(op->args_[0])) {
-          ffts_workspace_vars_.insert(workspace.get());
-        }
-      }
-    }
-    ir::IRVisitor::VisitExpr_(op);
-  }
-
- private:
-  std::vector<MemRefPtr> memrefs_;
-  std::set<const ir::Var*> seen_bases_;
-  std::map<const ir::Var*, std::shared_ptr<const TileType>> memref_tile_types_;
-  std::set<uint64_t> iter_arg_ids_;
-  std::set<const ir::Var*> ffts_workspace_vars_;
-
-  void AddMemRefIfUnique(const MemRefPtr& memref, const std::shared_ptr<const TileType>& tile_type) {
-    const ir::Var* base_ptr = memref->base_.get();
-    if (seen_bases_.insert(base_ptr).second) {
-      memrefs_.push_back(memref);
-      memref_tile_types_[base_ptr] = tile_type;
-    } else {
-      // Merge TileView properties when multiple tiles share the same allocation:
-      // - Keep valid_shape from the original tile (e.g., from load)
-      // - Take pad from the new tile if it has a non-null pad (e.g., from fillpad)
-      // This ensures fillpad's pad_value is used while preserving the original valid_shape
-      auto existing = memref_tile_types_[base_ptr];
-      if (const auto& tile_view = tile_type->tile_view_;
-          tile_view.has_value() && tile_view->pad != ir::PadValue::null) {
-        // Merge: keep valid_shape from existing, take pad from new tile
-        ir::TileView merged_view;
-        if (const auto& existing_view = existing->tile_view_) {
-          merged_view = *existing_view;
-        }
-        merged_view.pad = tile_view->pad;
-        auto merged_tile_type = std::make_shared<TileType>(
-            existing->shape_, existing->dtype_, existing->memref_, merged_view, existing->memory_space_);
-        memref_tile_types_[base_ptr] = merged_tile_type;
-      }
-    }
-  }
-};
 
 // ========================================================================
 // Constructors
@@ -1318,7 +1113,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
   }
-  parameter_backed_tile_bases_.clear();
   if (UsesBufferIR(func)) {
     GenerateBufferFunction(func);
     return;
@@ -1327,6 +1121,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
+  std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
   // Resolve MX consumer pairs before emitting the scale writes.
   {
     class MxScaleBindingCollector : public ir::IRVisitor {
@@ -1653,7 +1448,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
           auto var = pending.back();
           pending.pop_back();
           if (!var || !visited.insert(var.get()).second) continue;
-          auto [it, inserted] = fs_.mx_scale_payloads.emplace(var.get(), payload);
+          auto [it, inserted] = mx_scale_payloads.emplace(var.get(), payload);
           if (!inserted && it->second != payload) {
             auto left = ir::GetTileTypeWithMemRef(it->second->GetType());
             auto right = ir::GetTileTypeWithMemRef(payload->GetType());
@@ -1731,16 +1526,15 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + i));
   }
 
-  BuildVarToMemRefMapping(func);
+  fs_.tile_storage_plan = std::make_shared<const TileStoragePlan>(
+      PrepareTileStorage(*func, emit_tile_addr_, mx_scale_payloads,
+                         [this](DataType dtype) { CheckIncoreDataTypeSupport(dtype); }));
+  const auto& storage = *fs_.tile_storage_plan;
+  fs_.var_to_memref = storage.var_to_memref;
 
   // Hidden parameters must match the arguments forwarded by the Python wrapper.
   const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
-  MemRefCollectorVisitor collector;
-  if (func->body_) {
-    collector.VisitStmt(func->body_);
-  }
-  const auto& ffts_workspace_vars = collector.GetFFTSWorkspaceVars();
-  fs_.loop_update_emptiness = std::move(collector.valid_shape_update_emptiness);
+  const auto& ffts_workspace_vars = storage.ffts_workspace_vars;
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (abi.uses_sdma_workspace) {
     fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
@@ -1759,55 +1553,21 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     fs_.used_ssa_names.insert("__pypto_spmd_subblock_idx");
   }
 
-  // Still collect fs_.memref_to_tile_type for GetTileBufTypeString fallback paths
-  fs_.memref_to_tile_type = collector.GetMemRefTileTypes();
-
-  // Per-var SSA binding: each tile variable gets its own SSA name — except in
-  // PTOAS memory-planner mode (no addr baked), where variables denoting the
-  // *same* buffer (same MemRef base+offset+size, e.g. a loop-carried
-  // accumulator coalesced by MemoryReuse) must share one tile_buf handle. In
-  // level3 that aliasing was carried by an identical `addr`; without addr, ptoas
-  // PlanMemory would otherwise allocate them separately, so we instead emit a
-  // single alloc_tile and let the op write in place (`outs(%acc)`).
-  for (const auto& [tile_var, tile_type] : fs_.tile_var_allocs) {
-    auto memref = ir::GetDefinedMemRef(tile_type);
-
-    std::string type_str = GetTileBufTypeStringFromTileType(tile_type);
-
+  // Allocate SSA names in assignment order, sharing the representative's original
+  // handle for every member of an address-less storage group.
+  fs_.storage_group_names.resize(storage.storage_groups.size());
+  for (const auto& entry : storage.tile_var_allocs) {
     std::string ssa_name;
-    if (!emit_tile_addr_) {
-      const std::string ident = MemRefIdentityKey(memref);
-      auto it = fs_.memref_identity_to_mlir.find(ident);
-      if (it != fs_.memref_identity_to_mlir.end()) {
-        ssa_name = it->second;  // reuse the shared handle (in-place aliasing)
-      } else {
-        ssa_name = NewNamedTemp(tile_var->name_hint_);
-        fs_.memref_identity_to_mlir[ident] = ssa_name;
-      }
-      // Same bytes does not mean same tile_buf type: a [1, N] row-major op result
-      // and its [N, 1] col-major reshape view share base+offset+size. They still
-      // share one handle (differently-typed reads become `pto.treshape` views of
-      // it), but an MLIR SSA value has exactly one type, so callers that want to
-      // *re-type* the handle — the IfStmt phi head-declaration — must not touch a
-      // mixed-type identity. Record which identities are uniform.
-      auto [type_it, fresh] = fs_.memref_identity_type.emplace(ident, type_str);
-      if (!fresh && type_it->second != type_str) {
-        fs_.memref_identity_mixed_types.insert(ident);
-      }
+    if (emit_tile_addr_) {
+      ssa_name = NewNamedTemp(entry.var->name_hint_);
     } else {
-      ssa_name = NewNamedTemp(tile_var->name_hint_);
+      auto& shared = fs_.storage_group_names[entry.storage_group_index];
+      if (shared.empty()) shared = NewNamedTemp(entry.var->name_hint_);
+      ssa_name = shared;
     }
-    BindVarToMlir(tile_var, ssa_name);
-
-    // Pre-populate type so body visitors (e.g., tile.reshape no-op check)
-    // can query it before per-variable alloc_tile emission runs.
-    RegisterTileBufType(ssa_name, type_str, tile_type);
-
-    // Also maintain fs_.memref_to_mlir for compatibility (first var per allocation)
-    const ir::Var* base_ptr = memref->base_.get();
-    if (fs_.memref_to_mlir.find(base_ptr) == fs_.memref_to_mlir.end()) {
-      fs_.memref_to_mlir[base_ptr] = ssa_name;
-    }
+    BindVarToMlir(entry.var, ssa_name);
+    RegisterTileBufType(ssa_name, entry.alloc_spec.type_str, entry.tile_type);
+    fs_.memref_to_mlir.try_emplace(entry.base_ptr, ssa_name);
   }
 
   // ``dyn_vars`` was computed at the top of GenerateFunction; it carries the
@@ -1940,15 +1700,11 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   indent_level_++;
   fs_.constants_indent = GetIndent();
 
-  // Pre-emit alloc_tile address constants now that indent_level_ is set.
-  // For addr constants specifically, codegen preserves the IR ConstInt
-  // dtype 1:1 (other operands like valid_row/valid_col adapt to the
-  // consumer's type via cast_to_index — see ComputeAllocTileFields).
+  // Reserve address constants in IR order, including offsets of shared storage.
   if (emit_tile_addr_) {
-    for (const auto& [tile_var, tile_type] : fs_.tile_var_allocs) {
-      auto memref = ir::GetDefinedMemRef(tile_type);
-      if (auto const_offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr) {
-        GetOrEmitConstant(const_offset->value_, const_offset->dtype());
+    for (const auto& entry : storage.tile_var_allocs) {
+      if (auto offset = As<ir::ConstInt>(ir::GetDefinedMemRef(entry.tile_type)->byte_offset_)) {
+        GetOrEmitConstant(offset->value_, offset->dtype());
       }
     }
   }
@@ -2014,22 +1770,20 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // handle PTOAS needs for both tile ops and tile_buf_addr.
   // These addresses must not enter the allocator's pool of owned allocations.
   for (const auto& param : func->params_) {
-    if (auto tile_type = As<ir::TileType>(param->GetType());
-        tile_type && tile_type->memory_space_ == ir::MemorySpace::Vec) {
+    if (auto it = storage.param_tile_allocs.find(param.get()); it != storage.param_tile_allocs.end()) {
+      const auto& tile_type = it->second.tile_type;
       SpanScope param_loc(this, ParameterPrologueSpan(*func, *param));
       const auto ptr = GetVarName(param);
       const auto addr = NewNamedTemp(param->name_hint_ + "_addr");
       Emit(addr + " = pto.castptr " + ptr + " : !pto.ptr<" + GetTypeString(tile_type->dtype_) +
            ", ub> -> i64");
-      const auto fields = ComputeAllocTileFields(tile_type);
+      const auto fields = EmitAllocTileOperands(it->second, &param->span_);
       const auto handle = NewNamedTemp(param->name_hint_ + "_tile");
       Emit(handle + " = pto.alloc_tile addr = " + addr + " valid_row = " + fields.valid_row_ssa +
            " valid_col = " + fields.valid_col_ssa + " : " + fields.type_str);
       BindVarToMlir(param, handle);
       RegisterTileBufType(handle, fields.type_str, tile_type);
       RegisterMutableTileName(handle);
-      auto memref = ir::GetDefinedMemRef(tile_type);
-      if (memref) parameter_backed_tile_bases_.insert(memref->base_.get());
     }
   }
 
@@ -2084,51 +1838,6 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   indent_level_--;
   stream_ << "  }\n";
-}
-
-void PTOCodegen::BuildVarToMemRefMapping(const FunctionPtr& func) {
-  class VarMemRefMapper : public ir::IRVisitor {
-   public:
-    std::map<const ir::Var*, const ir::Var*>& var_to_memref;    ///< tile var → base_ Ptr
-    std::map<const ir::Var*, std::string>& memref_to_var_name;  ///< base_ Ptr → var name
-    std::vector<std::pair<VarPtr, std::shared_ptr<const TileType>>>& tile_var_allocs;
-    bool& has_software_pipeline_slots;
-
-    VarMemRefMapper(std::map<const ir::Var*, const ir::Var*>& mapping,
-                    std::map<const ir::Var*, std::string>& reverse_mapping,
-                    std::vector<std::pair<VarPtr, std::shared_ptr<const TileType>>>& allocs,
-                    bool& software_pipeline_slots)
-        : var_to_memref(mapping),
-          memref_to_var_name(reverse_mapping),
-          tile_var_allocs(allocs),
-          has_software_pipeline_slots(software_pipeline_slots) {}
-
-    void VisitStmt_(const AssignStmtPtr& op) override {
-      if (auto tile_type = ir::GetTileTypeWithMemRef(op->var_->GetType())) {
-        const auto memref = ir::GetDefinedMemRef(tile_type);
-        // CloneIteration marks the slot producers, including preload-only schedules
-        // with no steady loop. Collect that IR fact before rendering any tile types.
-        const auto call = As<ir::Call>(op->value_);
-        if (memref->slot_count_ > 1 && call && call->GetAttr<bool>(ir::kSoftwarePipelineSlotsAttr, false) &&
-            (ir::IsOp(call, "tile.load") || ir::IsOp(call, "tile.create"))) {
-          has_software_pipeline_slots = true;
-        }
-        const ir::Var* base_ptr = memref->base_.get();
-        var_to_memref[op->var_.get()] = base_ptr;
-        if (memref_to_var_name.find(base_ptr) == memref_to_var_name.end()) {
-          memref_to_var_name[base_ptr] = op->var_->name_hint_;
-        }
-        tile_var_allocs.emplace_back(op->var_, tile_type);
-      }
-      ir::IRVisitor::VisitStmt_(op);
-    }
-  };
-
-  VarMemRefMapper mapper(fs_.var_to_memref, fs_.memref_to_var_name, fs_.tile_var_allocs,
-                         fs_.has_software_pipeline_slots);
-  if (func->body_) {
-    mapper.VisitStmt(func->body_);
-  }
 }
 
 static std::string LayoutSpelling(ir::TensorLayout layout) {
@@ -2217,94 +1926,50 @@ std::string PTOCodegen::EmitTileByteAddress(const ir::ExprPtr& offset) {
   return wide;
 }
 
-PTOCodegen::AllocTileFields PTOCodegen::ComputeAllocTileFields(
-    const std::shared_ptr<const ir::TileType>& tile_type, bool use_physical_valid_shape) {
-  AllocTileFields fields;
-  fields.tile_type = tile_type;
+PTOCodegen::AllocTileOperands PTOCodegen::EmitTileValidShapeOperands(const TileAllocSpec& spec) {
+  AllocTileOperands operands;
+  operands.type_str = spec.type_str;
+  operands.tile_type = spec.tile_type;
+  if (spec.valid_row_expr) operands.valid_row_ssa = EmitArithOperand(spec.valid_row_expr, "index");
+  if (spec.valid_col_expr) operands.valid_col_ssa = EmitArithOperand(spec.valid_col_expr, "index");
+  return operands;
+}
 
-  // Type string always uses dynamic valid dims (v_row=?, v_col=?); the actual
-  // extent is conveyed via valid_row / valid_col operands below.
-  fields.type_str = GetTileBufTypeStringFromTileType(tile_type);
-
-  // Every `pto.alloc_tile` PyPTO emits passes through here, so this is the one
-  // place a physically illegal box grid can be caught with the IR location and
-  // an actionable remedy -- rather than by PTOAS, whose message names its own
-  // internals and points at whichever line the location happened to carry.
-  const auto alloc_components = ExtractTileTypeInfo(*tile_type, GetTypeString(tile_type->dtype_));
-  CheckBoxedTileExtents(*tile_type, alloc_components, current_span_);
-  CheckFlatTileExtents(*tile_type, alloc_components, current_span_);
-
-  // Cast a non-index integer SSA to `index` (PTOAS expects index typed
-  // valid_row / valid_col operands). Floating-point operands are rejected.
-  auto cast_to_index = [&](const std::string& ssa, const ir::ExprPtr& expr) -> std::string {
-    auto scalar_type = As<ScalarType>(expr->GetType());
-    if (!scalar_type || scalar_type->dtype_ == DataType::INDEX) return ssa;
-    CHECK(scalar_type->dtype_.IsInt())
-        << "alloc_tile valid_row/valid_col operand must be integer or index typed, got "
-        << GetTypeString(scalar_type->dtype_);
-    std::string idx = NewTemp();
-    Emit(idx + " = arith.index_cast " + ssa + " : " + GetTypeString(scalar_type->dtype_) + " to index");
-    return idx;
-  };
-
-  // Lower a single valid_shape dim expression to an `index` SSA value.
-  auto lower_dim = [&](const ir::ExprPtr& expr) -> std::string {
-    if (!expr) return "";
-    if (auto ci = As<ir::ConstInt>(expr)) {
-      return GetOrEmitConstant(ci->value_, DataType::INDEX);
-    }
-    return cast_to_index(GetExprAsCode(expr), expr);
-  };
-
-  // Source of truth for valid_row / valid_col operand values:
-  //   - tile_view.valid_shape when populated (preferred — captures user intent
-  //     such as a smaller load region or a runtime ctx_len);
-  //   - tile_type->shape_ otherwise (physical dims).
-  const std::vector<ir::ExprPtr>* dims = nullptr;
-  if (const auto& tile_view = tile_type->tile_view_;
-      !use_physical_valid_shape && tile_view.has_value() && !tile_view->valid_shape.empty()) {
-    dims = &tile_view->valid_shape;
-  } else if (!tile_type->shape_.empty()) {
-    dims = &tile_type->shape_;
+PTOCodegen::AllocTileOperands PTOCodegen::EmitAllocTileOperands(const TileAllocSpec& spec,
+                                                                const ir::Span* span) {
+  spec.CheckDeferredExtents(span);
+  // A selected software-pipeline slot can have a static view type. Region
+  // planning establishes this after storage preparation.
+  auto operands = UsesSoftwarePipelineViewType(spec.tile_type)
+                      ? EmitTileValidShapeOperands(
+                            spec.WithTypeString(GetViewTileBufTypeStringFromTileType(spec.tile_type)))
+                      : EmitTileValidShapeOperands(spec);
+  switch (spec.addr_kind) {
+    case TileAllocSpec::AddrKind::kMemRefByteOffset:
+      if (auto offset = As<ir::ConstInt>(spec.byte_offset_expr)) {
+        operands.addr_ssa = GetOrEmitConstant(offset->value_, DataType::INT64);
+      } else {
+        operands.addr_ssa = EmitTileByteAddress(spec.byte_offset_expr);
+      }
+      break;
+    case TileAllocSpec::AddrKind::kMxScaleDerived:
+      INTERNAL_CHECK(span) << "Internal error: MX scale allocation requires its definition span";
+      operands.addr_ssa = EmitMxScaleAddress(spec.mx_payload_var, *span);
+      break;
+    case TileAllocSpec::AddrKind::kNone:
+      break;
   }
-
-  std::vector<ir::ExprPtr> logical_dims;
-  if (dims != nullptr) {
-    // Match FormatTileBufTypeString for runtime constructor operands too.
-    logical_dims = GetPtoTileCoordinates(*tile_type, *dims);
-    dims = &logical_dims;
-    if (dims->size() == 1) {
-      // Match ExtractTileTypeInfo: 1-D tile maps to rows=1, cols=shape[0].
-      fields.valid_row_ssa = GetOrEmitConstant(static_cast<int64_t>(1), DataType::INDEX);
-      fields.valid_col_ssa = lower_dim((*dims)[0]);
-    } else {
-      if (dims->size() >= 1) fields.valid_row_ssa = lower_dim((*dims)[0]);
-      if (dims->size() >= 2) fields.valid_col_ssa = lower_dim((*dims)[1]);
-    }
-  }
-
-  auto memref = ir::GetDefinedMemRef(tile_type);
-  if (memref && emit_tile_addr_) {
-    if (auto const_offset = As<ir::ConstInt>(memref->byte_offset_)) {
-      fields.addr_ssa = GetOrEmitConstant(const_offset->value_, DataType::INT64);
-    } else if (memref->byte_offset_) {
-      // A runtime address: a declared allocation's slot index scaled to a byte
-      // offset (`l0c[i % 2]`) and added to the base by AllocateMemoryAddr. The
-      // `alloc_tile` addr operand is i64, and PTOAS lowers it to a runtime
-      // `TASSIGN(tile, addr)`, so an SSA value is as valid here as a constant.
-      fields.addr_ssa = EmitTileByteAddress(memref->byte_offset_);
-    }
-  }
-  if (fields.type_str.find("v_row=?") == std::string::npos) fields.valid_row_ssa.clear();
-  if (fields.type_str.find("v_col=?") == std::string::npos) fields.valid_col_ssa.clear();
-  return fields;
+  return operands;
 }
 
 void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   fs_.multi_buffer_regions.clear();
   fs_.multi_buffer_region_order.clear();
 
-  if (emit_tile_addr_ && !fs_.has_software_pipeline_slots) return;
+  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, func->span_)
+      << "Internal error: multi-buffer planning requires a tile storage plan";
+  const auto& storage = *fs_.tile_storage_plan;
+  if (emit_tile_addr_ && !storage.has_software_pipeline_slots) return;
 
   bool use_addressed_slots = false;
   if (emit_tile_addr_) {
@@ -2371,7 +2036,9 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   // supply the baseline — it names no slot, so its type says nothing about what
   // the slots hold. Reading geometry from whichever tile came first would also
   // make the outcome depend on discovery order.
-  for (const auto& [tile_var, tile_type] : fs_.tile_var_allocs) {
+  for (const auto& entry : storage.tile_var_allocs) {
+    const auto& tile_var = entry.var;
+    const auto& tile_type = entry.tile_type;
     auto memref = ir::GetDefinedMemRef(tile_type);
     if (memref->slot_count_ <= 1) continue;
     const ir::Var* base = memref->base_.get();
@@ -2386,7 +2053,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       candidate.count = memref->slot_count_;
     }
     if (candidate.reference_tile || !memref->slot_index_.has_value() || !*memref->slot_index_) continue;
-    // A multi-buffer region's slots never pass through ComputeAllocTileFields:
+    // A multi-buffer region's slots bypass ordinary alloc_tile validation:
     // the whole region is emitted as one `pto.alloc_multi_tile` by
     // EmitMultiBufferRegionAllocs, which takes only the rendered strings. Run
     // the flat-extent check on the reference tile, which describes every slot,
@@ -2395,8 +2062,8 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
     // predates this check and widening it is not this change's business.)
     CheckFlatTileExtents(*tile_type, ExtractTileTypeInfo(*tile_type, GetTypeString(tile_type->dtype_)),
                          &tile_var->span_);
-    candidate.slot_type_str = emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type)
-                                              : GetTileBufTypeStringFromTileType(tile_type);
+    candidate.slot_type_str =
+        emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type) : entry.alloc_spec.type_str;
     const auto reference_extents = StaticValidExtents(tile_type);
     candidate.has_extents = reference_extents.has_value();
     candidate.valid_row = candidate.has_extents ? reference_extents->first : 0;
@@ -2409,14 +2076,16 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   // type — ptoas requires `multi_tile_get`'s result to equal the region's slot
   // type, and a user that selects no slot (a view of the region, an unsubscripted
   // binding) wants an address the region hands out to nobody.
-  for (const auto& [tile_var, tile_type] : fs_.tile_var_allocs) {
+  for (const auto& entry : storage.tile_var_allocs) {
+    const auto& tile_var = entry.var;
+    const auto& tile_type = entry.tile_type;
     auto memref = ir::GetDefinedMemRef(tile_type);
     auto it = candidates.find(memref->base_.get());
     if (it == candidates.end()) continue;
     Candidate& candidate = it->second;
     if (!candidate.blocker.empty()) continue;  // first reason wins
-    const std::string type_str = emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type)
-                                                 : GetTileBufTypeStringFromTileType(tile_type);
+    const std::string type_str =
+        emit_tile_addr_ ? GetViewTileBufTypeStringFromTileType(tile_type) : entry.alloc_spec.type_str;
     // Compared separately from the type string, which renders `v_row=?, v_col=?`
     // by design: the region declares ONE valid extent for every slot, so two slots
     // that print alike but differ in valid_shape would silently give one of them
@@ -2657,7 +2326,9 @@ void PTOCodegen::EmitMultiBufferRegionAllocs() {
 }
 
 ir::VarPtr PTOCodegen::FindMultiTileInputAlias(const AssignStmtPtr& stmt) const {
-  if (!emit_tile_addr_ || !fs_.has_software_pipeline_slots) return nullptr;
+  if (!emit_tile_addr_ || !fs_.tile_storage_plan || !fs_.tile_storage_plan->has_software_pipeline_slots) {
+    return nullptr;
+  }
   auto result_type = ir::GetTileTypeWithMemRef(stmt->var_->GetType());
   auto call = As<ir::Call>(stmt->value_);
   if (!result_type || !call || !call->op_ || !ir::OpRegistry::GetInstance().IsRegistered(call->op_->name_)) {
@@ -2721,15 +2392,16 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
   // one. Allocations with no eligible region keep ordinary addressed alloc_tile
   // lowering. An unsupported unaddressed declaration has already been rejected
   // by PlanMultiBufferRegions.
-  auto paired = fs_.mx_scale_payloads.find(tile_var.get());
-  if (paired == fs_.mx_scale_payloads.end() && TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) {
-    return;
-  }
-
-  AllocTileFields fields = ComputeAllocTileFields(tile_type);
-  if (paired != fs_.mx_scale_payloads.end()) {
-    fields.addr_ssa = EmitMxScaleAddress(paired->second, tile_var->span_);
-  }
+  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, tile_var->span_)
+      << "Internal error: alloc_tile requires a tile storage plan";
+  const auto* entry = fs_.tile_storage_plan->FindTileVarAlloc(tile_var.get());
+  const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+  const auto phi = phis.find(tile_var.get());
+  INTERNAL_CHECK_SPAN(entry || phi != phis.end(), tile_var->span_)
+      << "Internal error: missing tile allocation plan for " << tile_var->name_hint_;
+  const auto& spec = entry ? entry->alloc_spec : phi->second.logical_spec;
+  if (!spec.mx_payload_var && TryEmitMultiTileGet(tile_type, tile_buf, tile_var->span_)) return;
+  const auto fields = EmitAllocTileOperands(spec, &tile_var->span_);
 
   std::ostringstream line;
   line << tile_buf << " = pto.alloc_tile";
@@ -2850,9 +2522,9 @@ std::string PTOCodegen::GetTileBufForMemRef(const MemRefPtr& memref) const {
 bool PTOCodegen::IsParameterBackedTile(const std::shared_ptr<const ir::TileType>& tile_type) const {
   // Pipe-owned handles can legitimately omit MemRef; they are not Tile
   // parameters and must continue through their existing handle-based path.
-  if (!tile_type || !tile_type->memref_) return false;
+  if (!fs_.tile_storage_plan || !tile_type || !tile_type->memref_) return false;
   auto memref = *tile_type->memref_;
-  return memref && parameter_backed_tile_bases_.count(memref->base_.get()) > 0;
+  return memref && fs_.tile_storage_plan->IsParameterBackedBase(memref->base_.get());
 }
 
 std::string PTOCodegen::AllocNewTileBuf(const std::string& tile_buf_type_string, const std::string& name_hint,
@@ -2873,19 +2545,21 @@ std::string PTOCodegen::TryGetSharedTileBufHandle(const std::shared_ptr<const ir
                                                   const std::string& expected_type,
                                                   const ir::VarPtr& then_value,
                                                   const ir::VarPtr& else_value) const {
-  if (emit_tile_addr_ || !tile_type || !tile_type->memref_.has_value()) {
+  if (emit_tile_addr_ || !fs_.tile_storage_plan || !tile_type || !tile_type->memref_.has_value()) {
     return "";
   }
   auto memref = ir::GetDefinedMemRef(tile_type);
   const std::string ident = MemRefIdentityKey(memref);
-  auto it = fs_.memref_identity_to_mlir.find(ident);
-  if (it == fs_.memref_identity_to_mlir.end()) return "";
+  const auto& groups = fs_.tile_storage_plan->identity_to_group;
+  const auto it = groups.find(ident);
+  if (it == groups.end()) return "";
+  const auto& canonical = fs_.storage_group_names[it->second];
   // A mixed-type identity must never re-type the shared SSA. A view also
   // requires exact common yield identity, rather than just shared storage.
   // Its definition must dominate this if: function-wide emitted-name dedup
   // contains allocations from completed sibling regions, which cannot be reused.
   // Before declaration, the pre-populated type may come from another alias.
-  if (fs_.memref_identity_mixed_types.count(ident) != 0 || fs_.tile_view_scope.count(it->second)) {
+  if (fs_.tile_storage_plan->IsMixedTypeIdentity(ident) || fs_.tile_view_scope.count(canonical)) {
     const auto memory_space = tile_type->GetMemorySpace();
     if (!memory_space.has_value()) return "";
     // InitMemRef may inherit only the then arm's storage. That does not prove
@@ -2916,7 +2590,7 @@ std::string PTOCodegen::TryGetSharedTileBufHandle(const std::shared_ptr<const ir
     }
     return shared_handle;
   }
-  return it->second;
+  return canonical;
 }
 
 bool PTOCodegen::HasDominatingTileDescriptor(const std::string& name) const {
@@ -2927,22 +2601,24 @@ bool PTOCodegen::HasDominatingTileDescriptor(const std::string& name) const {
          (view_scope != fs_.tile_view_scope.end() && fs_.active_tile_alloc_scopes.count(view_scope->second));
 }
 
-bool PTOCodegen::DeclareTileBufAtHead(const std::string& ssa_name, const AllocTileFields& fields) {
+void PTOCodegen::DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec,
+                                      const ir::Span& span) {
   // Both arms may yield the same dominating view. Its SSA is already defined
   // by the view op; reuse it without staging a second alloc_tile or copying it.
   if (fs_.tile_view_scope.count(ssa_name)) {
-    INTERNAL_CHECK(HasDominatingTileDescriptor(ssa_name)) << "Internal error: shared view must dominate if";
-    return false;
+    INTERNAL_CHECK_SPAN(HasDominatingTileDescriptor(ssa_name), span)
+        << "Internal error: shared view must dominate if";
+    return;
   }
   if (!fs_.emitted_tile_alloc_names.insert(ssa_name).second) {
-    return false;  // already declared — in the head, or inline earlier in the body
+    return;  // already declared — in the head, or inline earlier in the body
   }
+  const auto fields = EmitAllocTileOperands(spec, &span);
   fs_.extra_alloc_tiles.push_back(FunctionState::ExtraAllocTile{ssa_name, fields.type_str, fields.addr_ssa,
                                                                 fields.valid_row_ssa, fields.valid_col_ssa});
   RegisterTileBufType(ssa_name, fields.type_str, fields.tile_type);
   RegisterMutableTileName(ssa_name);
   fs_.tile_alloc_scope[ssa_name] = 0;
-  return true;
 }
 
 void PTOCodegen::SetCurrentResultBuf(const std::string& buf) { fs_.current_result_buf = buf; }
@@ -3079,7 +2755,8 @@ std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
     return update != updates.end() && update->second != empty;
   };
   if (may_change(fs_.descriptor_update_emptiness, descriptor) ||
-      (fs_.inside_repeating_shape_loop && may_change(fs_.loop_update_emptiness, dtype.Code()))) {
+      (fs_.inside_repeating_shape_loop && fs_.tile_storage_plan &&
+       may_change(fs_.tile_storage_plan->valid_shape_update_emptiness, dtype.Code()))) {
     return std::nullopt;
   }
   return empty;
@@ -3446,7 +3123,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   if (TryEmitRegCall(call, op->var_)) return;
   if (fs_.buffer_ir && TryEmitBufferCall(call, op->var_)) return;
   const bool is_set_validshape = ir::IsOp(call, "tile.set_validshape");
-  const bool alias_result_to_in_place_input = ShouldAliasResultToInPlaceInput(op);
+  const auto* entry =
+      fs_.tile_storage_plan ? fs_.tile_storage_plan->FindTileVarAlloc(op->var_.get()) : nullptr;
+  const bool alias_result_to_in_place_input = entry && entry->aliases_in_place_input;
   const bool alias_array_update_to_input = ShouldAliasArrayUpdateResultToInput(op);
   const auto multi_tile_alias = FindMultiTileInputAlias(op);
   if (multi_tile_alias) {
@@ -3845,10 +3524,14 @@ std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
       << "Internal error: PTO expression emitter produced no SSA operand for " << expr->TypeName();
 }
 
-std::string PTOCodegen::GetTypeString(const DataType& dtype) const {
+void PTOCodegen::CheckIncoreDataTypeSupport(const DataType& dtype) const {
   const auto support = backend::CheckAscendIncoreDataTypeSupport(
       backend_->RequireExtension<backend::AscendTargetSpec>(), dtype);
   CHECK(support.status == backend::OpSupportStatus::Supported) << support.reason;
+}
+
+std::string PTOCodegen::GetTypeString(const DataType& dtype) const {
+  CheckIncoreDataTypeSupport(dtype);
   return DataTypeToMLIR(dtype);
 }
 
@@ -4029,8 +3712,11 @@ std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_typ
 
 std::string PTOCodegen::GetTileBufTypeString(const ir::Var* base_ptr) const {
   INTERNAL_CHECK(base_ptr != nullptr) << "Internal error: null base_ptr passed to GetTileBufTypeString";
-  auto tile_it = fs_.memref_to_tile_type.find(base_ptr);
-  INTERNAL_CHECK_SPAN(tile_it != fs_.memref_to_tile_type.end(), base_ptr->span_)
+  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, base_ptr->span_)
+      << "Internal error: tile type lookup by MemRef requires a tile storage plan";
+  const auto& types = fs_.tile_storage_plan->memref_to_tile_type;
+  auto tile_it = types.find(base_ptr);
+  INTERNAL_CHECK_SPAN(tile_it != types.end(), base_ptr->span_)
       << "Internal error: missing tile type for base Ptr '" << base_ptr->name_hint_ << "'";
   auto memory_space = tile_it->second->GetMemorySpace();
   INTERNAL_CHECK_SPAN(memory_space.has_value(), base_ptr->span_)
@@ -4042,14 +3728,18 @@ std::string PTOCodegen::GetTileBufTypeString(const ir::Var* base_ptr) const {
                                  c.compact, c.v_row, c.v_col, c.v_row_dynamic, c.v_col_dynamic);
 }
 
+bool PTOCodegen::UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const {
+  return emit_tile_addr_ && fs_.tile_storage_plan && fs_.tile_storage_plan->has_software_pipeline_slots &&
+         tile->memref_ && GetMultiBufferRegion(*tile->memref_);
+}
+
 std::string PTOCodegen::GetTileBufTypeStringFromTileType(
     const std::shared_ptr<const ir::TileType>& tile_type) const {
   INTERNAL_CHECK(tile_type) << "Internal error: tile_type must not be null";
   // Planned slot views have no valid-shape constructor operands, so their
   // types carry the proven static extent. Unsupported regions fall back to
   // ordinary alloc_tile handles, which need dynamic validity for set_validshape.
-  if (fs_.has_software_pipeline_slots && emit_tile_addr_ && tile_type->memref_ &&
-      GetMultiBufferRegion(*tile_type->memref_)) {
+  if (UsesSoftwarePipelineViewType(tile_type)) {
     return GetViewTileBufTypeStringFromTileType(tile_type);
   }
   auto memory_space = tile_type->GetMemorySpace();
@@ -4077,7 +3767,7 @@ std::string PTOCodegen::GetViewTileBufTypeStringFromTileType(
   const bool empty = ir::tile_view_semantics::HasZeroValidExtent(valid);
   if (!empty) {
     if (valid.size() == 1) {
-      // Match ComputeAllocTileFields / ExtractTileTypeInfo: a 1-D valid_shape
+      // Match PlanTileAllocSpec / ExtractTileTypeInfo: a 1-D valid_shape
       // maps to rows=1, cols=shape[0]. Keep positive constant views static,
       // including the implicit row, without a runtime metadata update.
       if (auto v_col = As<ir::ConstInt>(valid[0])) {
@@ -4168,8 +3858,7 @@ std::string PTOCodegen::GetExprTypeAnnotation(const ir::ExprPtr& expr) {
 }
 
 std::string PTOCodegen::GetCurrentResultTileBufTypeString() const {
-  // Prefer the type registered by alloc_tile (always dynamic
-  // `v_row=?, v_col=?` per ComputeAllocTileFields).
+  // A planned slot view can have a more specific type than its backing allocation.
   if (!fs_.current_result_buf.empty()) {
     auto ssa_it = fs_.ssa_to_tile_buf_type.find(fs_.current_result_buf);
     if (ssa_it != fs_.ssa_to_tile_buf_type.end()) {

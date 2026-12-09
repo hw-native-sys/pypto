@@ -189,7 +189,7 @@ class PTOCodegen : public CodegenBase {
 | 组件 | 用途 |
 | ---- | ---- |
 | `PTOCodegen` | 主访问者类 (继承 `CodegenBase`), 用于 IR 遍历 |
-| `MemRefCollectorVisitor` | 收集 MemRef 对象及其关联的 TileType 用于分配 |
+| `PrepareTileStorage` | 构建 `TileStoragePlan`，记录 MemRef 标识、Tile 分配规格和共享存储组 |
 | 辅助函数 | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
 
 ## Python API
