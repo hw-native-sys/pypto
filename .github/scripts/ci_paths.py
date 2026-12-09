@@ -8,39 +8,18 @@
 # -----------------------------------------------------------------------------------------------------------
 """Select CI jobs from the PR's pinned GitHub comparison."""
 
+from __future__ import annotations
+
 import os
 import re
 import subprocess
-from typing import Any
 
-from ci_control import api, is_doc_path, output, sha
-from run_examples import is_simulator_example
+from ci_control import api, changed_paths, comparison_files, is_doc_path, output, sha
+from example_paths import is_simulator_example
 
 QWEN_WEIGHTS = "examples/models/qwen3_tp/weights.py"
-EXAMPLE_RUNNER = "tests/docs/run_examples.py"
 VERSIONS = "toolchain/versions.env"
-
-
-def changed_paths(files: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
-    paths: set[str] = set()
-    removed: set[str] = set()
-    for file in files:
-        path = file["filename"]
-        status = file["status"]
-        previous = file.get("previous_filename")
-        if not isinstance(path, str) or not path:
-            raise ValueError("Missing filename")
-        if status not in {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}:
-            raise ValueError("Unknown comparison file status")
-        paths.add(path)
-        if status == "removed":
-            removed.add(path)
-        if previous is not None or status == "renamed":
-            if not isinstance(previous, str) or not previous:
-                raise ValueError("Missing rename source")
-            paths.add(previous)
-            removed.add(previous)
-    return paths, removed
+STANDALONE_A5_EXAMPLES = {"examples/a5/01_register_add_mul.py", "examples/a5/10_register_softmax.py"}
 
 
 def ptoas_version(repo: str, revision: str) -> str:
@@ -58,11 +37,12 @@ def ptoas_version(repo: str, revision: str) -> str:
     return version
 
 
-def classify(repo: str, event: str, number: str, base: str, head: str, workflow_sha: str) -> dict[str, bool]:
+def classify(repo: str, event: str, number: str, base: str, merge: str, workflow_sha: str) -> dict[str, bool]:
     full = {
         "docs_only": False,
         "docs_changed": True,
         "run_core": True,
+        "run_project_tests": True,
         "run_examples": True,
         "qwen_weights_changed": bool(number),
         "ptoas_version_changed": bool(number) or event == "workflow_dispatch",
@@ -70,14 +50,13 @@ def classify(repo: str, event: str, number: str, base: str, head: str, workflow_
     if not number:
         return full
     try:
-        comparison = api(f"repos/{repo}/compare/{sha(base)}...{sha(head)}?per_page=1")
-        files = comparison["files"]
-        if not isinstance(files, list) or not files:
+        files = comparison_files(repo, base, merge)
+        if not files:
             raise ValueError("Empty or missing comparison files")
         if len(files) >= 300:
             # GitHub caps the file list on the first page. The pin itself can still be compared.
             print("Compare file list reached 300 paths. Selecting all test suites.")
-            return {**full, "ptoas_version_changed": ptoas_version(repo, base) != ptoas_version(repo, head)}
+            return {**full, "ptoas_version_changed": ptoas_version(repo, base) != ptoas_version(repo, merge)}
 
         paths, removed = changed_paths(files)
         code = {path for path in paths if not is_doc_path(path)}
@@ -89,23 +68,31 @@ def classify(repo: str, event: str, number: str, base: str, head: str, workflow_
         if core_paths:
             print(f"Full core tests selected by {min(core_paths)!a}.")
         if examples and not core and event == "workflow_dispatch" and base != workflow_sha:
-            # A PR may test an older main. Only narrow the run if its simulator
-            # discovers the same examples as the trusted classifier imported above.
-            tested_runner = api(f"repos/{repo}/contents/{EXAMPLE_RUNNER}?ref={base}")
-            trusted_blob = subprocess.check_output(["git", "hash-object", EXAMPLE_RUNNER], text=True).strip()
-            core = tested_runner["sha"] != trusted_blob
+            # The tested base must have the same simulator matrix and test consumers.
+            tree = api(f"repos/{repo}/git/trees/{sha(base)}")["tree"]
+            tested_tests = next(entry["sha"] for entry in tree if entry["path"] == "tests")
+            trusted_tests = subprocess.check_output(["git", "rev-parse", "HEAD:tests"], text=True).strip()
+            core = tested_tests != trusted_tests
             if core:
-                print("The pinned base uses a different example runner. Selecting full core tests.")
+                print("The pinned base uses a different tests tree. Selecting full core tests.")
+
+        # The teaching packages eagerly load their examples on import. Project
+        # tests also load the A5 SIMT examples directly by filename.
+        project_tests = core or any(
+            not path.startswith("examples/distributed/") and path not in STANDALONE_A5_EXAMPLES
+            for path in examples
+        )
         return {
             "docs_only": not code,
             "docs_changed": any(path.startswith("docs/") for path in paths),
             "run_core": core,
+            "run_project_tests": project_tests,
             "run_examples": core or bool(examples),
             "qwen_weights_changed": QWEN_WEIGHTS in paths,
             "ptoas_version_changed": VERSIONS in paths
-            and ptoas_version(repo, base) != ptoas_version(repo, head),
+            and ptoas_version(repo, base) != ptoas_version(repo, merge),
         }
-    except (ValueError, TypeError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, TypeError, KeyError, StopIteration, OSError, subprocess.CalledProcessError) as error:
         print(f"Could not classify the pinned revisions ({str(error)!a}). Selecting all test suites.")
         return full
 
@@ -116,10 +103,10 @@ if __name__ == "__main__":
         os.environ["EVENT_NAME"],
         os.environ["PR_NUMBER"],
         os.environ["PR_BASE_SHA"],
-        os.environ["PR_HEAD_SHA"],
+        os.environ["TEST_MERGE_SHA"],
         os.environ["WORKFLOW_SHA"],
     )
-    selection["run_unit_tests"] = selection["run_core"] or selection["qwen_weights_changed"]
+    selection["run_unit_tests"] = selection["run_project_tests"] or selection["qwen_weights_changed"]
     outputs = {name: str(selected).lower() for name, selected in selection.items()}
     print("CI selection:", outputs)
     output(outputs)

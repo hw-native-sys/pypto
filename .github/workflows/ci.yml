@@ -33,6 +33,7 @@ jobs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
       run_core: ${{ steps.classify.outputs.run_core }}
+      run_project_tests: ${{ steps.classify.outputs.run_project_tests }}
       run_examples: ${{ steps.classify.outputs.run_examples }}
       qwen_weights_changed: ${{ steps.classify.outputs.qwen_weights_changed }}
       run_unit_tests: ${{ steps.classify.outputs.run_unit_tests }}
@@ -65,10 +66,17 @@ jobs:
           PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.inputs.base_sha || github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.inputs.head_sha || github.event.pull_request.head.sha }}
+          TEST_MERGE_SHA: ${{ steps.target.outputs.checkout_sha }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           REPO: ${{ github.repository }}
           PYTHONPATH: tests/docs
         run: |
+          if [[ "$EVENT_NAME" == 'pull_request' ]]; then
+            # Use the base GitHub actually merged into, including for old-base lint.
+            PR_BASE_SHA=$(gh api "repos/$REPO/git/commits/$TEST_MERGE_SHA" | jq -er --arg head "$PR_HEAD_SHA" '
+              .parents | select(length == 2 and .[1].sha == $head) | .[0].sha
+            ') || PR_BASE_SHA=''
+          fi
           if [[ "$EVENT_NAME" != 'pull_request' || -f .github/scripts/ci_paths.py ]]; then
             exec python .github/scripts/ci_paths.py
           fi
@@ -77,8 +85,8 @@ jobs:
           # scheduling input is docs_only. Preserve the original clang-tidy exemption.
           set -o pipefail
           docs_only=false
-          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             gh api "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1" | jq -e '
+          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$TEST_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             gh api "repos/$REPO/compare/$PR_BASE_SHA...$TEST_MERGE_SHA?per_page=1" | jq -e '
                def doc: type == "string" and (startswith("docs/") or endswith(".md") or . == "mkdocs.yml");
                .files | type == "array" and length > 0 and length < 300 and
                all(.[]; (.filename | doc) and

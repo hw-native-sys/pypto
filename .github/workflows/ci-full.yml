@@ -62,6 +62,7 @@ jobs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
       run_core: ${{ steps.classify.outputs.run_core }}
+      run_project_tests: ${{ steps.classify.outputs.run_project_tests }}
       run_examples: ${{ steps.classify.outputs.run_examples }}
       qwen_weights_changed: ${{ steps.classify.outputs.qwen_weights_changed }}
       run_unit_tests: ${{ steps.classify.outputs.run_unit_tests }}
@@ -94,10 +95,17 @@ jobs:
           PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.inputs.base_sha || github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.inputs.head_sha || github.event.pull_request.head.sha }}
+          TEST_MERGE_SHA: ${{ steps.target.outputs.checkout_sha }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
           REPO: ${{ github.repository }}
           PYTHONPATH: tests/docs
         run: |
+          if [[ "$EVENT_NAME" == 'pull_request' ]]; then
+            # Use the base GitHub actually merged into, including for old-base lint.
+            PR_BASE_SHA=$(gh api "repos/$REPO/git/commits/$TEST_MERGE_SHA" | jq -er --arg head "$PR_HEAD_SHA" '
+              .parents | select(length == 2 and .[1].sha == $head) | .[0].sha
+            ') || PR_BASE_SHA=''
+          fi
           if [[ "$EVENT_NAME" != 'pull_request' || -f .github/scripts/ci_paths.py ]]; then
             exec python .github/scripts/ci_paths.py
           fi
@@ -106,8 +114,8 @@ jobs:
           # scheduling input is docs_only. Preserve the original clang-tidy exemption.
           set -o pipefail
           docs_only=false
-          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-             gh api "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1" | jq -e '
+          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$TEST_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             gh api "repos/$REPO/compare/$PR_BASE_SHA...$TEST_MERGE_SHA?per_page=1" | jq -e '
                def doc: type == "string" and (startswith("docs/") or endswith(".md") or . == "mkdocs.yml");
                .files | type == "array" and length > 0 and length < 300 and
                all(.[]; (.filename | doc) and
@@ -370,7 +378,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     permissions:
       contents: read
     strategy:
@@ -457,7 +465,7 @@ jobs:
       needs.changes.result == 'success' &&
       needs.lint-gate.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     # `packages: read` is not decoration. Declaring a `permissions:` block at
     # all narrows GITHUB_TOKEN to exactly what it lists, and pulling the job
     # container is an authenticated ghcr.io read — so `contents: read` alone
@@ -621,7 +629,7 @@ jobs:
       with:
         ref: ${{ needs.changes.outputs.checkout_sha }}
         persist-credentials: false
-        submodules: ${{ needs.changes.outputs.run_core == 'true' }}
+        submodules: ${{ needs.changes.outputs.run_project_tests == 'true' }}
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v5
       with:
@@ -639,7 +647,7 @@ jobs:
     # build of the same tree. Restore-only: this job publishes nothing.
     - name: Download the prebuilt wheels
       if: >-
-        needs.changes.outputs.run_core == 'true'
+        needs.changes.outputs.run_project_tests == 'true'
         && needs.prebuild-wheels-github.outputs.artifact_name != ''
       continue-on-error: true
       uses: actions/download-artifact@v4
@@ -657,7 +665,7 @@ jobs:
       run: python -m pip install numpy safetensors
 
     - name: Install project and dependencies
-      if: needs.changes.outputs.run_core == 'true'
+      if: needs.changes.outputs.run_project_tests == 'true'
       run: |
         whl="$(ls wheelhouse/pypto-*.whl 2>/dev/null | head -1)"
         if [ -n "$whl" ]; then
@@ -674,11 +682,11 @@ jobs:
         python -c "import pypto; print('env OK:', pypto.__file__)"
 
     - name: Test unit tests
-      if: needs.changes.outputs.run_core == 'true'
+      if: needs.changes.outputs.run_project_tests == 'true'
       run: pytest tests/ut -n auto --maxprocesses 8 -v
 
     - name: Test Qwen tensor-parallel weights
-      if: needs.changes.outputs.run_core == 'false'
+      if: needs.changes.outputs.run_project_tests == 'false'
       run: |
         python -m pip install pytest
         python -m pytest --confcutdir=tests/ut/codegen/distributed tests/ut/codegen/distributed/test_qwen3_tp_weights.py
@@ -879,7 +887,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     runs-on: [self-hosted, linux, cpu]
     defaults:
       run:
@@ -979,7 +987,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1124,7 +1132,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1436,7 +1444,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -1980,7 +1988,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     # Checkout + test only — no write scopes needed on GITHUB_TOKEN.
     permissions:
       contents: read
@@ -2189,7 +2197,7 @@ jobs:
       needs.lint-gate.result == 'success' &&
       needs.toolchain.result == 'success' &&
       needs.changes.outputs.full == 'true' &&
-      needs.changes.outputs.run_core == 'true'
+      needs.changes.outputs.run_project_tests == 'true'
     runs-on: ubuntu-latest
     env:
       PTOAS_ROOT: ${{ github.workspace }}/ptoas-bin

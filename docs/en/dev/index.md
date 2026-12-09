@@ -157,17 +157,20 @@ while reusing lint for that head.
 
 The downstream run skips both lint jobs. A lightweight gate verifies their
 reuse before tests start; revision checks and toolchain preparation still run.
-For PRs, `/ci full` selects tests from the pinned base/head comparison. Changes limited to
+For PRs, `/ci full` selects tests from the diff from the tested base to its pinned test merge. Changes limited to
 `docs/`, Markdown or `mkdocs.yml` reuse lint. Touching `docs/` also runs the manual's executable
 blocks in `docs-examples`. The separate `Docs / build` workflow builds the site on PR updates.
-Changes to scripts covered by the example simulator select `examples-tests`. Changes to
+Standalone distributed simulator examples and the A5 register examples (`01_register_add_mul.py` and
+`10_register_softmax.py`) run only `examples-tests`. The `basics`, `kernels` and `orchestration` packages load their examples on
+import, and project tests load the A5 SIMT examples directly. Changes to those examples also run
+the repository's unit, codegen and system tests, including distributed and A5 jobs. Changes to
 `examples/models/qwen3_tp/weights.py` select its CPU weight tests. A PR touching both
 documentation and covered examples runs the applicable checks from both groups.
 
 Other code, including examples outside those checks and removed or renamed example scripts,
 selects the full unit, example, codegen, system, distributed, pypto-lib, A5 and wheel jobs.
 An unavailable, empty or capped comparison also selects the full suites. For an example change,
-CI checks that the pinned base uses the same example runner before narrowing the run.
+CI checks that the pinned base uses the same tests tree, including the simulator and its consumers, before narrowing the run.
 A `PTOAS_VERSION` change requires
 both `serving-guard-a2a3` and `serving-guard-a5` to pass. They select `unit-tests` and `v41-a5-smoke`, respectively,
 from the serving CI workflow on `hw-native-sys/pypto-serving@main` and pass the tested PyPTO merge SHA.
@@ -285,8 +288,8 @@ Repeated comments preserve an ongoing run for the same head, or a successful res
 that still meets this limit. This check is made at publication time; an already
 published success is not automatically invalidated by a later main push. Requiring
 an up-to-date branch at merge time is a separate ruleset policy, unchanged here.
-Changed-path classification compares the pinned base and head SHAs, so later
-PR pushes cannot change which conditional tests run. If the comparison fails
+Changed-path classification compares the test merge with its first parent. If `main` moved
+a file after the PR branched, CI uses the path where the merge applies the edit. If the comparison fails
 or reaches GitHub’s 300-file limit, all conditional checks are enabled.
 
 If the live-run lookup fails, the publisher validates the GitHub event’s workflow,
@@ -482,9 +485,9 @@ Administrators enable or disable reviews with the repository Actions variable
 `NEON_REVIEW_ENABLED`. Set it to `true` to enable reviews or `false` to disable them.
 Close-event session cleanup runs in either case.
 
-Set the Gemini review and approval variables before merging the cutover. When the replacement
-workflows reach `main`, new PR events and `/ai-review` use Gemini Neon. Disable the retired workflows'
-enable and approval variables at cutover if historical runs are still available for manual replay.
+Gemini Review keeps `NEON_REVIEW_ENABLED` and `NEON_REVIEW_AUTO_APPROVE` for reviews and automatic
+approvals. Keep their configured values through the rename. If historical runs can still be replayed,
+disable only the variables for workflows retired before the rename.
 The separate GitHub App handles automatic Codex reviews and `@codex review`. Disable Code Review
 for the repository in [Codex settings](https://chatgpt.com/codex/cloud/settings/code-review).
 

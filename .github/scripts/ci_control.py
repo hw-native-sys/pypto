@@ -37,20 +37,20 @@ FULL_TITLE = re.compile(
 LINT_TITLE = re.compile(r"CI lint PR #([1-9][0-9]*) @([0-9a-f]{40}) base:([0-9a-f]{40})")
 UNFINISHED = ("queued", "in_progress", "requested", "waiting", "pending")
 REQUIRED = {"changes", "toolchain", "lint-gate"}
-CORE_TESTS = {
+PROJECT_TESTS = {
     "codegen-tests",
     "system-tests",
     "system-tests-direct",
     "dist-system-tests",
-    "pypto-lib-compile",
-    "pypto-lib-model",
     "onboard-tests-a5",
     "system-tests-a5sim",
 }
 OPTIONAL = {"prebuild-wheels", "prebuild-wheels-github", "pre-commit", "clang-tidy"}
 SERVING_RESULTS = {"serving-guard-a2a3": "a2a3-result", "serving-guard-a5": "a5-result"}
 CONDITIONAL = {
-    **dict.fromkeys(CORE_TESTS, "run_core"),
+    **dict.fromkeys(PROJECT_TESTS, "run_project_tests"),
+    "pypto-lib-compile": "run_core",
+    "pypto-lib-model": "run_core",
     "unit-tests": "run_unit_tests",
     "examples-tests": "run_examples",
     "docs-examples": "docs_changed",
@@ -290,13 +290,19 @@ def verify_merge(repo: str, pr: dict[str, Any], head: str, base: str | None, mer
         raise MergePendingError("GitHub has not confirmed PR mergeability yet")
     if pr.get("merge_commit_sha") != merge:
         raise ValueError("merge_sha is not the PR's current test merge; post /ci full again")
-    commit = api(f"repos/{repo}/git/commits/{merge}")
-    parents = [parent["sha"] for parent in commit["parents"]]
-    if len(parents) != 2 or parents[1] != head or (base is not None and parents[0] != base):
+    tested_base = test_merge_base(repo, merge, head)
+    if base is not None and tested_base != base:
         raise MergePendingError("Test merge does not have the authorized base and head parents")
-    tested_base = sha(parents[0])
     verify_result_freshness(repo, head, tested_base)
     return tested_base
+
+
+def test_merge_base(repo: str, merge: str, head: str) -> str:
+    """Return the first parent of the test merge for this PR head."""
+    parents = api(f"repos/{repo}/git/commits/{sha(merge)}")["parents"]
+    if len(parents) != 2 or parents[1]["sha"] != head:
+        raise MergePendingError("Test merge does not have the authorized base and head parents")
+    return sha(parents[0]["sha"])
 
 
 def verify_result_freshness(repo: str, head: str, tested_base: str) -> None:
@@ -365,6 +371,36 @@ def effective_jobs(repo: str, run: dict[str, Any]) -> list[dict[str, Any]]:
     return list(latest.values())
 
 
+def comparison_files(repo: str, base: str, merge: str) -> list[dict[str, Any]]:
+    """Get changed paths from the first comparison page, where GitHub returns them."""
+    files: list[dict[str, Any]] = api(f"repos/{repo}/compare/{sha(base)}...{sha(merge)}?per_page=1")["files"]
+    if type(files) is not list:
+        raise ValueError("Expected a list of comparison files")
+    return files
+
+
+def changed_paths(files: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    paths: set[str] = set()
+    removed: set[str] = set()
+    for file in files:
+        path = file["filename"]
+        status = file["status"]
+        previous = file.get("previous_filename")
+        if not isinstance(path, str) or not path:
+            raise ValueError("Missing filename")
+        if status not in {"added", "removed", "modified", "renamed", "copied", "changed", "unchanged"}:
+            raise ValueError("Unknown comparison file status")
+        paths.add(path)
+        if status == "removed":
+            removed.add(path)
+        if previous is not None or status == "renamed":
+            if not isinstance(previous, str) or not previous:
+                raise ValueError("Missing rename source")
+            paths.add(previous)
+            removed.add(previous)
+    return paths, removed
+
+
 def is_doc_path(path: str) -> bool:
     return path.startswith("docs/") or path.endswith(".md") or path == "mkdocs.yml"
 
@@ -418,17 +454,14 @@ def matching_lint_run(repo: str, pr: dict[str, Any], command: str = "/ci full") 
             raise ValueError(f"PR lint job {name} is missing or still running; wait before {command}")
         result = selected[0]["conclusion"]
         if name == "clang-tidy" and result == "skipped":
-            files = pages(f"repos/{repo}/pulls/{pr['number']}/files")
-            # Match the workflow's docs-only exemption, including rename sources.
-            # The PR files API caps at 3,000; never accept truncated classification.
-            paths = [
-                value
-                for file in files
-                for value in (file["filename"], file.get("previous_filename"))
-                if value
-            ]
-            if files and len(files) < 3000 and all(is_doc_path(path) for path in paths):
-                continue
+            merge = sha(pr["merge_commit_sha"])
+            tested_base = test_merge_base(repo, merge, head)
+            files = comparison_files(repo, tested_base, merge)
+            # Match the tested tree and the comparison cap used by the workflow.
+            if 0 < len(files) < 300:
+                paths, _ = changed_paths(files)
+                if all(is_doc_path(path) for path in paths):
+                    continue
         if result != "success":
             raise ValueError(f"PR lint job {name} did not pass; fix or rerun lint before {command}")
     report(f"Reusing lint from https://github.com/{repo}/actions/runs/{run['id']}")

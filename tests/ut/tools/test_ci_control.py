@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Exercise CI routing and merge-gate failures without GitHub writes or devices."""
 
+import ast
 import copy
 import importlib.util
 import json
@@ -92,6 +93,7 @@ def needs(control):
     result: dict[str, Any] = {name: {"result": "success"} for name in control.REQUIRED | control.OPTIONAL}
     flags = {
         "run_core": "true",
+        "run_project_tests": "true",
         "run_examples": "true",
         "run_unit_tests": "true",
         "docs_changed": "false",
@@ -107,7 +109,7 @@ def needs(control):
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped"])
 def test_required_core_results_block_merge(control, needs, job, result):
     # A skipped required job must still block the aggregate merge check.
-    assert control.CONDITIONAL[job] == "run_core"
+    assert control.CONDITIONAL[job] == "run_project_tests"
     needs[job]["result"] = result
     with pytest.raises(ValueError, match=job):
         control.aggregate(needs)
@@ -159,7 +161,8 @@ def test_successful_call_requires_its_selected_serving_job(control, needs, platf
     "flag,job",
     [
         ("docs_changed", "docs-examples"),
-        ("run_core", "codegen-tests"),
+        ("run_project_tests", "codegen-tests"),
+        ("run_core", "pypto-lib-compile"),
         ("run_unit_tests", "unit-tests"),
         ("run_examples", "examples-tests"),
     ],
@@ -903,7 +906,7 @@ def test_workflow_wiring_covers_every_full_job(control):
     for name, flag in control.CONDITIONAL.items():
         assert f"needs.changes.outputs.{flag} == 'true'" in jobs[name]["if"], name
     for name in ("prebuild-wheels", "prebuild-wheels-github"):
-        assert "needs.changes.outputs.run_core == 'true'" in jobs[name]["if"]
+        assert "needs.changes.outputs.run_project_tests == 'true'" in jobs[name]["if"]
 
     dependency_checkouts = []
     for name, job in jobs.items():
@@ -1593,7 +1596,8 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
     assert prepare["env"]["CI_COMMENT_TIERS_ENABLED"] == "true"
 
 
-CORE_SUITES = {"run_core", "run_examples", "run_unit_tests"}
+PROJECT_SUITES = {"run_project_tests", "run_examples", "run_unit_tests"}
+CORE_SUITES = PROJECT_SUITES | {"run_core"}
 ALL_SUITES = CORE_SUITES | {"docs_changed", "qwen_weights_changed", "ptoas_version_changed"}
 
 
@@ -1606,8 +1610,19 @@ ALL_SUITES = CORE_SUITES | {"docs_changed", "qwen_weights_changed", "ptoas_versi
         ("markdown", "workflow_dispatch", {"docs_only"}),
         ("example", "workflow_dispatch", {"run_examples"}),
         ("new-example", "workflow_dispatch", {"run_examples"}),
+        ("a5-standalone", "workflow_dispatch", {"run_examples"}),
+        ("a5-register-softmax", "workflow_dispatch", {"run_examples"}),
+        ("shared-basics", "workflow_dispatch", PROJECT_SUITES),
+        ("shared-orchestration", "workflow_dispatch", PROJECT_SUITES),
+        ("shared-kernel", "workflow_dispatch", PROJECT_SUITES),
+        ("shared-a5", "workflow_dispatch", PROJECT_SUITES),
+        ("base-moved-example", "workflow_dispatch", CORE_SUITES),
+        ("base-moved-example", "pull_request", CORE_SUITES),
+        ("wrong-merge-head", "pull_request", ALL_SUITES),
+        ("merge-lookup-failed", "pull_request", ALL_SUITES),
         ("older-base-same-runner", "workflow_dispatch", {"run_examples"}),
         ("older-base-different-runner", "workflow_dispatch", CORE_SUITES),
+        ("older-base-missing-tests", "workflow_dispatch", ALL_SUITES),
         ("docs-and-example", "workflow_dispatch", {"docs_changed", "run_examples"}),
         ("weights", "workflow_dispatch", {"run_unit_tests", "qwen_weights_changed"}),
         ("core-and-weights", "workflow_dispatch", CORE_SUITES | {"qwen_weights_changed"}),
@@ -1644,8 +1659,9 @@ def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, ev
     classify = next(s for s in job["steps"] if s.get("id") == "classify")
     assert "inputs.base_sha" in classify["env"]["PR_BASE_SHA"]
     assert "inputs.head_sha" in classify["env"]["PR_HEAD_SHA"]
+    assert classify["env"]["TEST_MERGE_SHA"] == "${{ steps.target.outputs.checkout_sha }}"
     docs = {"filename": "docs/en/example.md", "status": "modified"}
-    example = {"filename": "examples/basics/01_hello_world.py", "status": "modified"}
+    example = {"filename": "examples/distributed/01_hello_rank.py", "status": "modified"}
     weights = {"filename": "examples/models/qwen3_tp/weights.py", "status": "modified"}
     paths = {
         "markdown": [
@@ -1655,7 +1671,17 @@ def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, ev
         "example": [example],
         "older-base-same-runner": [example],
         "older-base-different-runner": [example],
-        "new-example": [{"filename": "examples/kernels/new_example.py", "status": "added"}],
+        "new-example": [{"filename": "examples/distributed/new_example.py", "status": "added"}],
+        "a5-standalone": [{**example, "filename": "examples/a5/01_register_add_mul.py"}],
+        "a5-register-softmax": [{**example, "filename": "examples/a5/10_register_softmax.py"}],
+        "shared-basics": [{**example, "filename": "examples/basics/01_hello_world.py"}],
+        "shared-orchestration": [
+            {**example, "filename": "examples/orchestration/04_phase_fence_dep_compression.py"}
+        ],
+        "shared-kernel": [{**example, "filename": "examples/kernels/06_dyn_valid_shape.py"}],
+        "shared-a5": [{**example, "filename": "examples/a5/02_simt_compaction.py"}],
+        "base-moved-example": [{**example, "filename": "tests/st/runtime/moved_example.py"}],
+        "older-base-missing-tests": [example],
         "docs-and-example": [example, docs],
         "weights": [weights],
         "core-and-weights": [weights, {"filename": "python/pypto/__init__.py", "status": "modified"}],
@@ -1685,37 +1711,47 @@ def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, ev
         GITHUB_OUTPUT=str(output_file),
         EVENT_NAME=event_name,
         PR_NUMBER="" if case == "no-pr" else "123",
-        PR_BASE_SHA=BASE,
+        PR_BASE_SHA="d" * 40 if case == "base-moved-example" and event_name == "pull_request" else BASE,
         PR_HEAD_SHA=HEAD,
+        TEST_MERGE_SHA=MERGE,
+        CI_TEST_MERGE_BASE=BASE,
         WORKFLOW_SHA=MERGE if case.startswith("older-base") else BASE,
         REPO=REPO,
         CI_TEST_CALLS=str(calls_file),
         CI_TEST_COMPARISON=json.dumps({} if case == "missing-files" else {"files": files}),
         CI_TEST_CASE=case,
     )
-    # Only the pinned comparison and the two version-file reads can succeed.
+    # Model a base-side move: only the test merge reports the new filename.
     gh = tmp_path / "gh"
     gh.write_text(r"""#!/usr/bin/env bash
 endpoint="${!#}"
 printf '%s\n' "$endpoint" >> "$CI_TEST_CALLS"
 case "$endpoint" in
-  "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1")
+  "repos/$REPO/git/commits/$TEST_MERGE_SHA")
+    [ "$CI_TEST_CASE" != merge-lookup-failed ] || exit 1
+    head=$PR_HEAD_SHA
+    if [ "$CI_TEST_CASE" = wrong-merge-head ]; then head=$TEST_MERGE_SHA; fi
+    printf '{"parents":[{"sha":"%s"},{"sha":"%s"}]}\n' "$CI_TEST_MERGE_BASE" "$head" ;;
+  "repos/$REPO/compare/$CI_TEST_MERGE_BASE...$PR_HEAD_SHA?per_page=1")
+    printf '{"files":[{"filename":"examples/distributed/01_hello_rank.py","status":"modified"}]}\n' ;;
+  "repos/$REPO/compare/$CI_TEST_MERGE_BASE...$TEST_MERGE_SHA?per_page=1")
     [ "$CI_TEST_CASE" != unavailable ] || exit 1
     printf '%s\n' "$CI_TEST_COMPARISON" ;;
   "repos/$REPO/contents/toolchain/versions.env?ref=$PR_BASE_SHA")
     printf 'PTOAS_VERSION=1\n' ;;
-  "repos/$REPO/contents/toolchain/versions.env?ref=$PR_HEAD_SHA")
+  "repos/$REPO/contents/toolchain/versions.env?ref=$TEST_MERGE_SHA")
     case "$CI_TEST_CASE" in
       missing-version|300-files-missing-version) exit 1 ;;
       same-version|300-files) printf '# changed comment\nPTOAS_VERSION=1\n' ;;
       *) printf 'PTOAS_VERSION=2\n' ;;
     esac ;;
-  "repos/$REPO/contents/tests/docs/run_examples.py?ref=$PR_BASE_SHA")
-    if [ "$CI_TEST_CASE" = older-base-same-runner ]; then
-      printf '{"sha":"%s"}\n' "$(git hash-object tests/docs/run_examples.py)"
-    else
-      printf '{"sha":"%s"}\n' "$PR_HEAD_SHA"
-    fi ;;
+  "repos/$REPO/git/trees/$PR_BASE_SHA")
+    case "$CI_TEST_CASE" in
+      older-base-same-runner) tree=$(git rev-parse HEAD:tests) ;;
+      older-base-missing-tests) printf '{"tree":[]}\n'; exit 0 ;;
+      *) tree=$PR_HEAD_SHA ;;
+    esac
+    printf '{"tree":[{"path":"tests","sha":"%s"}]}\n' "$tree" ;;
   *) exit 99 ;;
 esac
 """)
@@ -1729,20 +1765,37 @@ esac
         assert not calls_file.exists()
     else:
         calls = calls_file.read_text().splitlines()
-        assert calls[0] == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1"
+        if event_name == "pull_request":
+            assert calls.pop(0) == f"repos/{REPO}/git/commits/{MERGE}"
+        if case in {"wrong-merge-head", "merge-lookup-failed"}:
+            assert calls == []
+            return
+        assert calls[0] == f"repos/{REPO}/compare/{BASE}...{MERGE}?per_page=1"
         assert all("/pulls/" not in call for call in calls)
         if case.startswith("300-files"):
             version_path = f"repos/{REPO}/contents/toolchain/versions.env"
-            assert calls[1:] == [f"{version_path}?ref={BASE}", f"{version_path}?ref={HEAD}"]
+            assert calls[1:] == [f"{version_path}?ref={BASE}", f"{version_path}?ref={MERGE}"]
         if case.startswith("older-base"):
-            assert calls[1:] == [f"repos/{REPO}/contents/tests/docs/run_examples.py?ref={BASE}"]
+            assert calls[1:] == [f"repos/{REPO}/git/trees/{BASE}"]
 
 
-def test_example_classification_matches_the_actual_simulator_matrix():
+def test_example_classification_matches_the_actual_simulator_matrix(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "tests/docs"))
     runner = runpy.run_path(str(ROOT / "tests/docs/run_examples.py"))
     scripts = {path.relative_to(ROOT).as_posix() for path in (ROOT / "examples").rglob("*.py")}
     covered = {path for path in scripts if runner["is_simulator_example"](path)}
     assert covered == {args[0] for args in runner["invocations"]("a2a3sim")}
+
+
+def test_classifier_imports_on_standalone_python(monkeypatch):
+    for directory in (".github/scripts", "tests/docs"):
+        monkeypatch.syspath_prepend(str(ROOT / directory))
+    for path in (".github/scripts/ci_paths.py", "tests/docs/example_paths.py"):
+        ast.parse((ROOT / path).read_text(), filename=path, feature_version=8)
+    # Python 3.8 evaluates list[...] eagerly unless annotations are postponed.
+    monkeypatch.setitem(sys.modules, "run_examples", None)
+    classifier = runpy.run_path(str(ROOT / ".github/scripts/ci_paths.py"))
+    assert isinstance(classifier["classify"].__annotations__["return"], str)
 
 
 @pytest.mark.parametrize(
@@ -1763,11 +1816,16 @@ def test_pr_lint_on_an_older_base_preserves_docs_exemption(tmp_path, files, docs
         GITHUB_OUTPUT=str(outputs),
         PR_BASE_SHA=BASE,
         PR_HEAD_SHA=HEAD,
+        TEST_MERGE_SHA=MERGE,
         REPO=REPO,
         COMPARISON=json.dumps({"files": files}),
     )
     stub = """gh() {
-      [[ "$*" == "api repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1" ]] || return 1
+      if [[ "$*" == "api repos/$REPO/git/commits/$TEST_MERGE_SHA" ]]; then
+        printf '{"parents":[{"sha":"%s"},{"sha":"%s"}]}' "$PR_BASE_SHA" "$PR_HEAD_SHA"
+        return
+      fi
+      [[ "$*" == "api repos/$REPO/compare/$PR_BASE_SHA...$TEST_MERGE_SHA?per_page=1" ]] || return 1
       echo "$COMPARISON"
     }
     """
@@ -1784,10 +1842,12 @@ def test_pr_lint_on_an_older_base_preserves_docs_exemption(tmp_path, files, docs
 def test_scoped_unit_and_example_jobs_execute_the_selected_steps():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
     unit = {step["name"]: step for step in jobs["unit-tests"]["steps"]}
-    assert unit["Install project and dependencies"]["if"] == "needs.changes.outputs.run_core == 'true'"
-    assert unit["Test unit tests"]["if"] == "needs.changes.outputs.run_core == 'true'"
+    assert (
+        unit["Install project and dependencies"]["if"] == "needs.changes.outputs.run_project_tests == 'true'"
+    )
+    assert unit["Test unit tests"]["if"] == "needs.changes.outputs.run_project_tests == 'true'"
     weights = unit["Test Qwen tensor-parallel weights"]
-    assert weights["if"] == "needs.changes.outputs.run_core == 'false'"
+    assert weights["if"] == "needs.changes.outputs.run_project_tests == 'false'"
     assert "tests/ut/codegen/distributed/test_qwen3_tp_weights.py" in weights["run"]
     examples = {step["name"]: step for step in jobs["examples-tests"]["steps"]}
     assert "if" not in examples["Run every example on the simulator"]
@@ -2277,10 +2337,14 @@ def lint_run(control, monkeypatch, pr):
         for name in ("changes", "pre-commit", "clang-tidy")
     ]
     runs = [run]
-    files = [{"filename": "docs/en/dev/index.md"}]
+    files = [{"filename": "docs/en/dev/index.md", "status": "modified"}]
 
     def api(path, payload=None):
         assert payload is None, "Lint reuse cannot write to GitHub"
+        if path == f"repos/{REPO}/git/commits/{MERGE}":
+            return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
+        if path == f"repos/{REPO}/compare/{BASE}...{MERGE}?per_page=1":
+            return {"files": files}
         if "/compare/" in path:
             assert path == f"repos/{REPO}/compare/{'d' * 40}...{BASE}?per_page=1"
             return {"merge_base_commit": {"sha": "d" * 40}}
@@ -2292,8 +2356,7 @@ def lint_run(control, monkeypatch, pr):
             return runs
         if path == f"repos/{REPO}/actions/runs/40/attempts/1/jobs":
             return jobs
-        assert path == f"repos/{REPO}/pulls/123/files"
-        return files
+        pytest.fail(f"Unexpected lint metadata path: {path}")
 
     monkeypatch.setattr(control, "api", api)
     monkeypatch.setattr(control, "pages", pages)
@@ -2451,12 +2514,15 @@ def test_green_result_survives_allowed_main_advance(control, monkeypatch, pr, pu
         ([{"filename": "docs/new.md", "previous_filename": "docs/old.md"}], True),
         ([{"filename": "python/changed.py"}], False),
         ([], False),
-        ([{"filename": "docs/page.md"}] * 3000, False),
+        ([{"filename": "docs/page.md"}] * 299, True),
+        ([{"filename": "docs/page.md"}] * 300, False),
     ],
 )
 def test_lint_reuse_skipped_clang_requires_docs_only(control, pr, lint_run, files, accepted):
     lint_run[2][2]["conclusion"] = "skipped"
-    lint_run[3][:] = files
+    lint_run[3][:] = [
+        {**item, "status": "renamed" if "previous_filename" in item else "modified"} for item in files
+    ]
     if accepted:
         assert control.matching_lint_run(REPO, pr)["id"] == 40
     else:

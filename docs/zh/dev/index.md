@@ -119,15 +119,18 @@ pending 请求。原生 rerun 已开始、状态仍显示上次失败时，也�
 head 未变时不会重新运行 lint；full 测试固定的主线合并版本，复用该 head 的 lint 结果。
 
 后续运行跳过两个 lint 任务，轻量门禁确认复用有效后再启动测试；版本校验和工具链
-准备仍会执行。`/ci full` 根据 PR 固定的 base 和 head 选择测试。只改 `docs/`、Markdown 或
+准备仍会执行。`/ci full` 根据测试合并提交相对其第一父提交的差异选择测试。只改 `docs/`、Markdown 或
 `mkdocs.yml` 时复用 lint，涉及 `docs/` 时还会由 `docs-examples` 执行手册中的代码块。
-独立的 `Docs / build` 在 PR 更新时构建文档站。修改示例模拟器覆盖的脚本会运行
-`examples-tests`，修改 `examples/models/qwen3_tp/weights.py` 会运行对应的 CPU 权重测试。
+独立的 `Docs / build` 在 PR 更新时构建文档站。独立的分布式模拟器示例和
+两个 A5 寄存器示例（`01_register_add_mul.py` 和 `10_register_softmax.py`）只运行 `examples-tests`。
+`basics`、`kernels` 和 `orchestration` 包会在导入时加载其中的示例，项目测试也会直接加载 A5 SIMT 示例。
+修改这些示例还会运行仓库的单元、代码生成和系统测试，包括分布式和 A5 任务。修改 `examples/models/qwen3_tp/weights.py` 会运行对应的 CPU 权重测试。
 同时修改文档和已覆盖的示例时，两组适用的检查都会运行。
 
 其他代码变更（含上述检查未覆盖的示例、删除或重命名的示例脚本）会触发全量单测、示例、
 代码生成、系统、分布式、pypto-lib、A5 和 wheel 任务。文件列表读取失败、为空或达到截断上限时
-也会运行全量测试。针对示例缩小测试范围前，CI 会核对固定的 base 是否使用同一份示例运行脚本。
+也会运行全量测试。缩小示例的测试范围前，CI 会核对被测基线与工作流版本的测试目录是否一致，
+包括模拟器和引用示例的测试。
 变更 `PTOAS_VERSION` 的 PR 必须同时通过 `serving-guard-a2a3` 和 `serving-guard-a5`。
 两个任务调用 `hw-native-sys/pypto-serving@main` 的同一份 CI 工作流，分别选择 `unit-tests` 和
 `v41-a5-smoke`，并传入本次测试的 PyPTO 合并提交 SHA。PyPTO 通过 `runner-labels` 为 A2/A3 选择 `npu-xp`，
@@ -223,7 +226,7 @@ ID 填入 `run_id`。该操作仅同步元数据，不调度测试或占用设�
 并在状态说明中提醒 rebase；主线历史不再包含测试 base 时也拒绝通过。
 重复评论会复用同一 head 的进行中运行，以及仍满足该规则的成功结果。
 此校验发生在发布时；成功发布后 main 再更新，不会自动撤销已有成功状态。合入时强制分支跟上最新 main 属于独立的 ruleset 策略，本 PR 不修改。
-变更路径分类使用固定的 base/head SHA 比较，后续 PR 推送不会改变本次运行应执行的条件检查。
+CI 比较测试合并提交与其第一父提交。如果 `main` 在 PR 分支创建后移动了文件，CI 会按合并后实际修改的路径选择检查。
 比较失败或达到 GitHub 的 300 文件上限时，会启用所有条件检查。
 
 如果无法读取实时运行信息，发布器先校验 GitHub 事件中的工作流、仓库、分支和运行身份，
@@ -376,8 +379,8 @@ Runner 故障可能阻止 `always()` 步骤执行，下一次在同一宿主机�
 仓库 Actions 变量 `NEON_REVIEW_ENABLED` 设为 `true` 时启用审查，设为 `false` 时禁用审查。
 关闭 PR 时均会清理会话。
 
-合并切换前先配置 Gemini 审查和自动批准变量。新工作流进入 `main` 后，新的 PR 事件和 `/ai-review`
-都由 Gemini Neon 处理。如果历史运行仍可手动重跑，切换时应关闭旧工作流的启用和批准变量。
+Gemini Review 沿用 `NEON_REVIEW_ENABLED` 控制审查，沿用 `NEON_REVIEW_AUTO_APPROVE` 控制自动批准。
+更名时保留这两个变量的现有配置。如果历史运行仍可手动重跑，只关闭本次更名前已停用工作流的变量。
 独立的 GitHub App 处理 Codex 自动审查和 `@codex review`。请在
 [Codex 设置](https://chatgpt.com/codex/cloud/settings/code-review)中关闭该仓库的 Code Review。
 
