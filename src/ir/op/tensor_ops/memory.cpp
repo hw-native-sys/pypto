@@ -951,6 +951,9 @@ REGISTER_OP("scalar.st_dev")
     .add_argument("tensor", "Destination tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
     .add_argument("value", "Value to write (ScalarType)")
+    // Leave the write channel unset: st_dev bypasses the scalar D-cache, so
+    // the cached-write/MTE3 conflict check does not apply. Callers must order
+    // payload writes before publishing a ready flag.
     .set_arg_effect(0, ArgEffect::Write)
     .set_output_reuses_input(0)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
