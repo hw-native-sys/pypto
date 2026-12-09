@@ -268,12 +268,7 @@ def check_abi(args):
 def check_nz_upload(args):
     import torch_npu  # noqa: PLC0415
 
-    from examples.models.deepseek_v4_flash.dspark_experts import (  # noqa: PLC0415
-        consume_native_expert_weights,
-    )
     from examples.models.deepseek_v4_flash.weights import (  # noqa: PLC0415
-        PackedNZStager,
-        pack_transposed_expert_weight,
         physical_byte_view,
         upload_packed_nz,
     )
@@ -289,39 +284,6 @@ def check_nz_upload(args):
         assert torch_npu.get_npu_format(actual) == 29
         assert torch.equal(actual.cpu(), case["logical"])
         print(f"Native NZ physical upload passed: {case['logical'].dtype}", flush=True)
-    device = torch.device("npu:0")
-    for chunk_bytes in (cases[0]["packed"].nbytes, 768):
-        stager = PackedNZStager(device, chunk_bytes)
-        for case in (*cases, *reversed(cases)):
-            actual = stager.upload(case["packed"])
-            assert torch_npu.get_npu_format(actual) == 29
-            assert torch.equal(actual.cpu(), case["logical"])
-    print("Staged NZ upload passed exact, partial, and reused-buffer cases", flush=True)
-    for case in cases:
-        if case["logical"].dtype == torch.int8:
-            logical = case["logical"].to(device)
-            fused = torch.cat((logical, -logical), dim=1).transpose(1, 2).contiguous()
-            native = torch_npu.npu_format_cast(fused, 29)
-            gate, up = torch_npu.npu_format_cast(native, 2).chunk(2, dim=-1)
-            for projection, expected in ((gate, case["packed"]), (up, -case["packed"])):
-                actual = pack_transposed_expert_weight(projection)
-                assert torch.equal(actual.cpu(), expected.reshape(-1).view(torch.uint8))
-            gates = [case["logical"], case["logical"].flip(0)]
-            ups = [-x for x in gates]
-            downs = [x.transpose(1, 2).contiguous() for x in gates]
-            native_down = [
-                torch_npu.npu_format_cast(x.transpose(1, 2).contiguous().to(device), 29) for x in downs
-            ]
-            native_gate_up = [
-                torch_npu.npu_format_cast(torch.cat((g, u), 1).transpose(1, 2).contiguous().to(device), 29)
-                for g, u in zip(gates, ups, strict=True)
-            ]
-            banks = consume_native_expert_weights(native_down, native_gate_up)
-            assert not native_down and not native_gate_up
-            for key, source in (("routed_w1", gates), ("routed_w2", downs), ("routed_w3", ups)):
-                assert torch_npu.get_npu_format(banks[key]) == 29
-                assert torch.equal(banks[key].cpu(), torch.cat(source))
-    print("Native expert conversion passed layer order, gate/up split, and physical NZ checks", flush=True)
     if args.large_upload:
         with safe_open(args.sidecar, framework="pt", device="cpu") as packed:
             source = packed.get_tensor("routed_w1")[0, :257]

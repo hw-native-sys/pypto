@@ -315,7 +315,7 @@ frame 使用期间，调用方不能 resize 或使借用的 storage 失效。
   BOOL Scalar 仍受支持。
 - 对照 `ParamInfo` 校验 dtype 和 rank。静态 carrier 维度必须匹配；`-1` 维度使用
   本次大小。打包 FP4 直接使用 `ParamInfo` 已提供的 carrier shape，不再次展开。
-- 要求 base NCHW (0) 或 ND (2) 格式的连续 strided view，保留非零 storage offset
+- 要求 base NCHW (0)、ND (2) 或 NCDHW (30) 格式的连续 strided view，保留非零 storage offset
   和逻辑地址。其他格式、转置 view、未解析的 conjugate/negative view 及无效 storage
   边界明确报错，不进行复制或格式转换。
 - 显式 `layout="NZ"` 且 `platform="a2a3"` 时允许只读 FP16/BF16/INT8 的原生
@@ -710,46 +710,3 @@ python tests/st/runtime/kernel/deepseek_fullnet_probe.py check-abi \
 
 ABI 检查仅证明形状与绑定兼容。设备数值验证仍需使用上述准备输入、
 对应产物对及原生基线。
-
-### 八卡 A3 原生 prefill 接 DSpark decode
-
-该示例用 vLLM Ascend 的 DeepSeek V4 Flash W8A8 backbone 执行 prefill 并采样首个
-token。下一次调度时，worker 将本次请求的 KV 缓存和末层隐藏状态交给 DSpark
-bootstrap，在卡上转换已有的路由专家权重，再通过 Simpler KERNEL 运行融合 decode。
-Gloo 协调交接并建立 SHMEM 窗口。DSpark 内核使用窗口交换模型数据，原生 prefill
-沿用 Ascend 的设备通信。
-
-每个引擎接受一条完整的 128-token 输入，以 greedy 方式输出 1–64 个 token。
-原生 prefill 使用 TP8/EP8，DSpark decode 使用两组 TP4。交接时会释放原生模型，
-下一条请求需新建引擎。该固定形状用例在 vLLM 0.20.2 和 vLLM Ascend
-`367b8e62` 上验证。
-
-在 PyPTO 仓根目录设置 DSpark W8A8 检查点路径 `MODEL`、配套 pypto-lib 源码路径
-`LIB` 及新输出目录 `BUNDLE`。将 pypto-serving 版本 `9e16e450` 加入 Python
-搜索路径，供离线权重转换使用。在配置 A3 工具链的 CPU 主机上准备两份内核与权重。
-权重转换需要数百 GiB 主机内存。设备执行时使用同一检查点并保留分片文件的时间戳。
-
-```bash
-for phase in bootstrap decode weights; do
-    python -m examples.models.deepseek_v4_flash.prepare_dspark "$phase" \
-        --pypto-lib "$LIB" --model "$MODEL" --output "$BUNDLE" || exit 1
-done
-```
-
-在分配的八张卡上启用 V4 attention 补丁、FlashComm1 和混合 KV 缓存组。
-`prompt.json` 是包含 128 个词表 ID 的 JSON 数组。
-
-```bash
-export VLLM_ASCEND_APPLY_DSV4_PATCH=1 VLLM_ASCEND_ENABLE_FLASHCOMM1=1 VLLM_ASCEND_ENABLE_FUSED_MC2=0
-export USE_MULTI_BLOCK_POOL=1 USE_MULTI_GROUPS_KV_CACHE=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
-export NPU_SHMEM_SYMMETRIC_SIZE=2147483648 HCCL_BUFFSIZE=1024
-python -m examples.models.deepseek_v4_flash.run_dspark --model "$MODEL" --bundle "$BUNDLE" \
-    --prompt prompt.json --output dspark.json
-```
-
-以下测试分别启动原生与接入 DSpark 的引擎，逐个比较返回的 token。
-
-```bash
-PYPTO_DSPARK_MODEL="$MODEL" PYPTO_DSPARK_BUNDLE="$BUNDLE" python -m pytest -q \
-    tests/st/runtime/kernel/test_dspark_vllm_generate.py
-```
