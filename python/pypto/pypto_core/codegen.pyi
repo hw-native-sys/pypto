@@ -19,7 +19,7 @@ def data_type_to_mlir(dtype: DataType) -> str:
     """Return the PTO MLIR spelling of an element data type."""
 
 class VFHelper:
-    """No-Bridge VF/SIMT helper and adapter with ordered storage effects."""
+    """VPTO compilation unit for a VF helper, SIMT helper, or native AICore body."""
 
     @property
     def kind(self) -> str: ...

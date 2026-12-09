@@ -802,6 +802,19 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // Generate entry and GenerateFunction
 // ========================================================================
 
+namespace {
+class DeviceAccessFinder : public ir::IRVisitor {
+ public:
+  bool found = false;
+
+ protected:
+  void VisitExpr_(const ir::CallPtr& op) override {
+    found |= ir::IsOp(op, "scalar.ld_dev") || ir::IsOp(op, "scalar.st_dev");
+    ir::IRVisitor::VisitExpr_(op);
+  }
+};
+}  // namespace
+
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
   separate_vf_ = false;
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
@@ -823,6 +836,22 @@ void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
   if (entry_helper_uses_.emplace(function->name_, symbol).second) {
     entry->second.push_back(symbol);
   }
+}
+
+std::string PTOCodegen::GenerateNativeEntry(const FunctionPtr& func, const ProgramPtr& program) {
+  // Each entry needs its own target and kernel ABI even if a grouped task
+  // registers an EmitC sibling. Keep device helper definitions in scope.
+  PTOCodegen native(backend_);
+  native.native_device_entry_ = true;
+  native.SetScalarOffsetProgram(scalar_offset_program_ ? scalar_offset_program_ : program);
+  std::vector<FunctionPtr> definitions{func};
+  for (const auto& [_, other] : program->functions_) {
+    if (other->func_type_ == ir::FunctionType::VF || other->func_type_ == ir::FunctionType::SIMT) {
+      definitions.push_back(other);
+    }
+  }
+  auto unit = std::make_shared<ir::Program>(definitions, func->name_, program->span_);
+  return native.Generate(unit, emit_tile_addr_, emit_source_loc_);
 }
 
 std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
@@ -897,7 +926,10 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   } detector;
   detector.VisitProgram(program);
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
-  if (detector.found && !separate_vf_) stream_ << ", pto.backend = \"vpto\"";
+  if (native_device_entry_) {
+    stream_ << ", pto.kernel_kind = #pto.kernel_kind<" << (aic_count ? "cube" : "vector") << ">";
+  }
+  if (native_device_entry_ || (detector.found && !separate_vf_)) stream_ << ", pto.backend = \"vpto\"";
   stream_ << "} {\n";
 
   for (const auto& [gvar, func] : program->functions_) {
@@ -908,7 +940,24 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     // Keep empty entries as well, so consumers can distinguish an emitted
     // function with no helper dependencies from a missing ownership record.
     entry_helpers_.try_emplace(func->name_);
-    GenerateFunction(func);
+    DeviceAccessFinder device_access;
+    if (!native_device_entry_) device_access.VisitStmt(func->body_);
+    if (device_access.found) {
+      auto source = GenerateNativeEntry(func, program);
+      if (!separate_vf_) {
+        if (incore_count == 1) return source;
+        stream_ << source;
+      } else {
+        VFHelper entry;
+        entry.kind = "aicore";
+        entry.symbol = func->name_;
+        entry.source = std::move(source);
+        entry_helpers_.at(func->name_).push_back(entry.symbol);
+        vf_helpers_.push_back(std::move(entry));
+      }
+    } else {
+      GenerateFunction(func);
+    }
   }
   if (!separate_vf_) {
     for (const auto& name : used_simt_functions_) stream_ << GenerateSimtFunction(simt_functions_.at(name));
@@ -940,6 +989,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   EmitDeferredCompletionAdapterDeclaration();
   EmitUrmaTransferAdapterDeclarations();
   for (const auto& helper : vf_helpers_) {
+    if (helper.kind == "aicore") continue;
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
           << "Reserved VF helper/adapter symbol: " << func->name_;
@@ -1714,16 +1764,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
 
   stream_ << ")";
-  switch (func->func_type_) {
-    case ir::FunctionType::AIC:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
-      break;
-    case ir::FunctionType::AIV:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
-      break;
-    default:
-      // Other function types like InCore are not expected here and have no kernel_kind.
-      break;
+  if (native_device_entry_) {
+    stream_ << " attributes {pto.aicore}";
+  } else if (func->func_type_ == ir::FunctionType::AIC) {
+    stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
+  } else if (func->func_type_ == ir::FunctionType::AIV) {
+    stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
   }
   stream_ << " {\n";
   indent_level_++;

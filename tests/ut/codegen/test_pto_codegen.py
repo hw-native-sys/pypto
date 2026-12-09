@@ -1056,6 +1056,41 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     assert "!pto.ptr<f32>" in store_scalar
 
 
+def _compile_native_llvm(mlir, tmp_path):
+    source = tmp_path / "kernel.pto"
+    output = tmp_path / "kernel.ll"
+    source.write_text(mlir)
+    pto_backend._run_ptoas(
+        str(source), str(output), ptoas_flags=["--pto-level=level3", "--emit-vpto-llvm-ir"]
+    )
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("core", ["AIV", "AIC"])
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("signed", [True, False])
+def test_native_scalar_device_integer_widths(core, width, signed, tmp_path):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    dtype = f"{'INT' if signed else 'UINT'}{width}"
+    program = pl.parse_program(f"""
+@pl.program
+class Width:
+    @pl.function(type=pl.FunctionType.{core})
+    def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
+        value = pl.scalar.ld_dev(flags, i)
+        pl.scalar.st_dev(flags, 0, value)
+""")
+    mlir = _generate_default_mlir(program)
+    assert "pto.ld_dev" in mlir and "pto.st_dev" in mlir
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    llvm = _compile_native_llvm(mlir, tmp_path)
+    assert f"call i64 @llvm.hivm.LD.DEV.u{width}.GM" in llvm
+    assert f"call void @llvm.hivm.ST.DEV.u{width}" in llvm
+
+
 @pytest.mark.parametrize("core", [pl.FunctionType.AIV, pl.FunctionType.AIC])
 def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
     backend.reset_for_testing()
@@ -1068,15 +1103,15 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
 
     mlir = _generate_default_mlir(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown()))
     loop = mlir.index("scf.while")
-    load = mlir.index('emitc.call_opaque "ld_dev"')
+    load = mlir.index("pto.ld_dev")
     condition = mlir.index("scf.condition", load)
-    store = mlir.index('emitc.call_opaque "st_dev"')
-    refresh = mlir.index('emitc.call_opaque "ld_dev"', load + 1)
+    store = mlir.index("pto.st_dev")
+    refresh = mlir.index("pto.ld_dev", load + 1)
     assert load < loop < condition < store < refresh < mlir.index("scf.yield", refresh)
-    assert "__gm__ uint32_t" in mlir
+    assert 'pto.backend = "vpto"' in mlir and "pto.aicore" in mlir
     if find_ptoas_binary() is not None:
-        cpp = pto_backend._compile_pto_module(mlir, "copy_flags", str(tmp_path))
-        assert "ld_dev(" in cpp and "st_dev(" in cpp
+        llvm = _compile_native_llvm(mlir, tmp_path)
+        assert "llvm.hivm.LD.DEV" in llvm and "llvm.hivm.ST.DEV" in llvm
 
 
 def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
@@ -1090,12 +1125,11 @@ def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
             i = (i + 1) % 8
 
     mlir = _generate_default_mlir(ir.Program([poll_view], "PollView", ir.Span.unknown()))
-    first, refresh = [m.start() for m in re.finditer('emitc.call_opaque "ld_dev"', mlir)]
+    first, refresh = [m.start() for m in re.finditer("pto.ld_dev", mlir)]
     loop = mlir.index("scf.while")
     assert first < loop < mlir.index("scf.condition", loop) < refresh < mlir.index("scf.yield", refresh)
     if find_ptoas_binary() is not None:
-        cpp = pto_backend._compile_pto_module(mlir, "poll_view", str(tmp_path))
-        assert cpp.count("ld_dev(") == 2
+        assert _compile_native_llvm(mlir, tmp_path).count("call i64 @llvm.hivm.LD.DEV") == 2
 
 
 def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
@@ -1115,9 +1149,10 @@ def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
         out[0:1, 0:32] = pl.add(payload, payload)
 
     mlir = _generate_default_mlir(ir.Program([consume], "Consume", ir.Span.unknown()))
-    assert mlir.rindex('emitc.call_opaque "ld_dev"') < mlir.index("pto.fence") < mlir.index("pto.tload")
+    assert mlir.rindex("pto.ld_dev") < mlir.index('pto.dsb "DDR"') < mlir.index("pto.tload")
     if find_ptoas_binary() is not None:
-        pto_backend._compile_pto_module(mlir, "consume", str(tmp_path))
+        llvm = _compile_native_llvm(mlir, tmp_path)
+        assert llvm.count("call i64 @llvm.hivm.LD.DEV") == 2
 
 
 def test_scalar_device_poll_break_exits_before_next_load(tmp_path):
@@ -1135,11 +1170,11 @@ def test_scalar_device_poll_break_exits_before_next_load(tmp_path):
     mlir = _generate_default_mlir(ir.Program([poll_bounded], "PollBounded", ir.Span.unknown()))
     loop = mlir.index("scf.while")
     enter = mlir.index("scf.condition", loop)
-    load = mlir.index('emitc.call_opaque "ld_dev"')
+    load = mlir.index("pto.ld_dev")
     assert enter < load < mlir.index("scf.yield", load)
-    assert mlir.count('emitc.call_opaque "ld_dev"') == 1
+    assert mlir.count("pto.ld_dev") == 1
     if find_ptoas_binary() is not None:
-        pto_backend._compile_pto_module(mlir, "poll_bounded", str(tmp_path))
+        _compile_native_llvm(mlir, tmp_path)
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])

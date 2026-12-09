@@ -191,7 +191,7 @@ class KernelCompiler:
         SDK toolchains supply fixed target flags. PyPTO owns the invocation,
         output validation and cleanup, including failed compiles and links.
         ``build_dir`` optionally selects the parent for temporary build files.
-        ``vpto_sources`` supplies A5 AIV device functions. The device linker
+        ``vpto_sources`` supplies A5 VF/SIMT helpers or one lowered AIC/AIV kernel body. The device linker
         resolves references across the caller and helper objects before the
         persistent loader extracts .text.
         ``text_only=True`` admits only A5 compiler-produced, static zero-stack
@@ -204,7 +204,7 @@ class KernelCompiler:
         if text_only and (self.platform != "a5" or helpers):
             raise ValueError("text_only requires platform='a5' without separately compiled VPTO helpers")
         if helpers:
-            _vpto.validate_target(self.platform, core_type)
+            _vpto.validate_target(self.platform, core_type, helpers)
             if _vpto_snapshot is None:
                 _vpto_snapshot = _vpto.snapshot_sources(helpers)
         if core_type not in ("aic", "aiv"):
@@ -252,9 +252,7 @@ class KernelCompiler:
                 return binary
             assert self.sdk.ccec is not None, "Device linking requires the CCEC toolchain"
             linked = output.with_suffix(".elf")
-            helper_objects = (
-                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot) if helpers else []
-            )
+            helper_objects = self._compile_vpto_sources(helpers, Path(directory), _vpto_snapshot, core_type)
             link_flags: list[str] = []
             if helpers or text_only:
                 order = Path(directory) / "entry.order"
@@ -333,10 +331,17 @@ class KernelCompiler:
         assumed immutable. Rebuilding a tool under an unchanged version is
         outside this version-based identity contract.
         """
-        _vpto.validate_target(self.platform, core_type)
+        _vpto.validate_target(self.platform, core_type, sources)
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
-        effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
-        ptoas, bisheng = self._vpto_toolchain()
+        assert self.sdk.ccec is not None
+        if _vpto.is_native_entry(sources):
+            bisheng = str(Path(self.sdk.ccec.cxx_path).with_name("bisheng"))
+            effective_flags = (_vpto.native_device_flags(core_type),)
+            assembler = "native-device-function-abi-v1"
+        else:
+            effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
+            ptoas, bisheng = self._vpto_toolchain()
+            assembler = check_ptoas_version(ptoas)
         result = subprocess.run(
             [bisheng, "--version"],
             env=toolchain_probe_env(),
@@ -353,13 +358,14 @@ class KernelCompiler:
             "reg-auto-sync-v1",
             repr(effective_flags),
             "native-vf-and-simt-object-abi-v2",
+            core_type,
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
             "reg-spill-policy-v1",
             "device-image-allocated-sections-v3",
             _vpto.REG_SPILL_GUARD_FLAG,
             "bisheng-memory-attrs-v1",
-            check_ptoas_version(ptoas),
+            assembler,
             result.stdout,
             result.stderr,
             repr(_vpto.PTOAS_FLAGS),
@@ -377,6 +383,23 @@ class KernelCompiler:
                 digest.update(len(payload).to_bytes(8, "little"))
                 digest.update(payload)
         return digest.hexdigest()
+
+    def _compile_vpto_sources(
+        self, paths: tuple[str, ...], directory: Path, snapshot: tuple[str, ...] | None, core_type: str
+    ) -> list[Path]:
+        if not paths:
+            return []
+        if not _vpto.is_native_entry(paths):
+            return self._compile_vpto_helpers(paths, directory, snapshot)
+        assert snapshot is not None
+        assert self.sdk.ccec is not None
+        bisheng = str(Path(self.sdk.ccec.cxx_path).with_name("bisheng"))
+        llvm = directory / "entry.ll"
+        llvm.write_text(snapshot[0])
+        obj = llvm.with_suffix(".o")
+        flags = _vpto.native_device_flags(core_type)
+        self._run([bisheng, *flags, "-c", "-x", "ir", str(llvm), "-o", str(obj)], obj, "VPTO AICore body")
+        return [obj]
 
     def _compile_vpto_helpers(
         self, sources: tuple[str, ...], directory: Path, snapshot: tuple[str, ...] | None = None

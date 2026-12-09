@@ -1166,6 +1166,21 @@ def test_actual_compilation_inherits_runtime_injection(compiler_module, monkeypa
     assert compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path)) == device_elf()
 
 
+def test_native_vpto_abi_preserves_other_function_annotations():
+    from pypto.runtime._vpto import device_callable_llvm  # noqa: PLC0415
+
+    text = (
+        "!hivm.annotations = !{!1, !2, !3, !4}\n"
+        '!1 = !{ptr @body_mix_aiv, !"kernel", i32 1}\n'
+        '!2 = !{ptr @body_mix_aiv, !"kernel_with_simd", i32 1}\n'
+        '!3 = !{ptr @vf, !"vector", i32 1}\n'
+        '!4 = !{ptr @another_entry, !"kernel", i32 1}\n'
+    )
+    assert device_callable_llvm(text, "body_mix_aiv") == text.replace("!{!1, !2, !3, !4}", "!{!3, !4}")
+    with pytest.raises(ValueError, match="launch annotation"):
+        device_callable_llvm(text, "body_mix_aic")
+
+
 @pytest.mark.parametrize("effect", ["none", "read", "write", "argmem: read, inaccessiblemem: write"])
 def test_bisheng_memory_annotations_preserve_other_llvm_text(effect):
     from pypto.runtime._vpto import prepare_llvm_for_bisheng  # noqa: PLC0415

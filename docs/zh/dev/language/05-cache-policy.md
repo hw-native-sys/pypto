@@ -399,11 +399,10 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     pl.scalar.st_dev(out, 0, value)
 ```
 
-PTOAS 0.80 和 0.81 的 VPTO 后端可以把 AICore 入口函数中的 PTO 方言操作
-`pto.ld_dev` 和 `pto.st_dev` 降到 LLVM。PyPTO 的外层 AIC 或 AIV kernel 走
-EmitC，这两个版本的 EmitC 都无法转换这两个操作。因此 PyPTO 先算出 GM 元素地址，
-再生成设备 C++ 内建调用 `ld_dev(addr, 0)` 和 `st_dev(value, addr, 0)`。
-即使 kernel 调用独立的 VF，外层循环也能直接使用读回的标量。
+对于使用这些访存操作的 A5 kernel，PyPTO 将整个 kernel 生成为 VPTO AICore
+入口。外层循环直接使用 `pto.ld_dev` 的返回值。PTOAS 0.80 和 0.81 将整个函数体
+降到 LLVM，包括 `pto.st_dev` 和显式 fence。设备侧的 `kernel_entry` 解包
+Simpler 任务参数，再按设备函数调用约定调用链接后的函数体。
 
 ## 另请参阅
 

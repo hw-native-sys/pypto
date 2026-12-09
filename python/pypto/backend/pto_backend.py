@@ -1540,6 +1540,18 @@ def _wrap_vf_adapters_for_reg_saturation(ptoas_body: str, adapter_symbols: tuple
     return ptoas_body
 
 
+def _kernel_body_call(name: str, args: list[str], native_symbol: str | None) -> str:
+    operands = ", ".join(args)
+    if native_symbol is None:
+        return f"    {name}({operands});"
+    # Match the unpacked address spaces, scalars, dynamic shapes and SPMD identity.
+    types = ", ".join(f"decltype({arg})" for arg in args)
+    return (
+        f'    extern __aicore__ void __pypto_native_body({types}) __asm__("{native_symbol}");\n'
+        f"    __pypto_native_body({operands});"
+    )
+
+
 def _generate_kernel_wrapper(
     func: _ir_core.Function,
     ptoas_code: str,
@@ -1548,6 +1560,7 @@ def _generate_kernel_wrapper(
     module_urma_adapter: str | None = None,
     uses_reg_saturation: bool | None = None,
     reg_saturation_vf_adapters: tuple[str, ...] = (),
+    native_symbol: str | None = None,
 ) -> str:
     """Generate a complete kernel wrapper file for one InCore function.
 
@@ -1654,10 +1667,11 @@ def _generate_kernel_wrapper(
         call_args_list = call_args_list + ["__pypto_spmd_block_idx", "__pypto_spmd_block_num"]
     if wrapper_uses_subblock:
         call_args_list = call_args_list + ["__pypto_spmd_subblock_idx"]
-    call_args = ", ".join(call_args_list)
+    forward = _kernel_body_call(func.name, call_args_list, native_symbol)
 
     saturation_restore = ""
-    if func_uses_reg_saturation and not reg_saturation_vf_adapters:
+    # A native VPTO entry also selects USE_API in its generated prologue.
+    if (func_uses_reg_saturation or native_symbol) and not reg_saturation_vf_adapters:
         saturation_setup = (
             "    // Start A5 vector tasks that use register-level VCVT in USE_API\n"
             "    // saturation mode (CTRL[60] = 0), so per-instruction #sat flags are\n"
@@ -1702,7 +1716,7 @@ def _generate_kernel_wrapper(
         f"{sdma_setup}"
         f"{l2_cache_offset_setup}"
         f"    // Forward to ptoas-generated function\n"
-        f"    {func.name}({call_args});\n"
+        f"{forward}\n"
         f"{saturation_restore}"
         "}\n"
     )
@@ -2215,7 +2229,7 @@ def _group_memory_planner(
     return default
 
 
-def _emit_group_output(
+def _emit_group_output(  # noqa: PLR0913
     result_files: dict[str, str],
     group_name: str,
     members: list[_ir_core.Function],
@@ -2225,6 +2239,7 @@ def _emit_group_output(
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
     *,
+    group_uses_spmd: bool = False,
     entry_reg_saturation_vf_adapters: dict[str, tuple[str, ...]] | None = None,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
@@ -2263,7 +2278,7 @@ def _emit_group_output(
             object_bytes = object_file.read()
         _emit_vpto_object(result_files, os.path.join("kernels", f"{group_name}.o"), object_bytes, output_dir)
         return
-    group_uses_spmd = any(_uses_spmd_block_ops(f) for f in members)
+    group_uses_spmd = group_uses_spmd or any(_uses_spmd_block_ops(f) for f in members)
     # Each member compiles the whole PTOAS translation unit, including the
     # sibling declarations that mention Simpler's session type.
     module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
@@ -2329,6 +2344,13 @@ class _CodegenUnit:
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
     allow_reg_spill: bool = True
 
+    def runtime_sources(self) -> dict[str, list[str]]:
+        paths = {
+            h.symbol: f"vpto/{self.name}/{h.symbol}.{'ll' if h.kind == 'aicore' else 'pto'}"
+            for h in self.helpers
+        }
+        return {name: [paths[symbol] for symbol in symbols] for name, symbols in self.entry_helpers.items()}
+
 
 @dataclass
 class _EmitResult:
@@ -2338,6 +2360,40 @@ class _EmitResult:
     files: dict[str, str]
     ptoas_record: StageRecord
     error: Exception | None = None
+
+
+def _emit_native_entry(
+    files: dict[str, str],
+    unit: _CodegenUnit,
+    func: _ir_core.Function,
+    output_dir: str,
+    memory_planner: _passes.MemoryPlanner,
+    sync_strategy: _passes.AutoSyncStrategy,
+    dump_passes: bool,
+    group_uses_spmd: bool,
+) -> None:
+    """Lower the entire entry and link it behind the same dispatch wrapper as other tasks."""
+    from pypto.runtime import _vpto  # noqa: PLC0415
+
+    stem = f"vpto/{unit.name}/{func.name}"
+    path = Path(output_dir, stem + ".pto")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(files[stem + ".pto"])
+    llvm = path.with_suffix(".ll")
+    dump_dir = str(Path(output_dir, "ptoas_passes", unit.name, func.name)) if dump_passes else None
+    flags = _get_ptoas_flags(memory_planner, dump_dir, sync_strategy=sync_strategy)
+    _run_ptoas(str(path), str(llvm), ptoas_flags=[*flags, _vpto.LLVM_IR_FLAG])
+    core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
+    symbol = f"{func.name}_mix_{core}"
+    files[stem + ".ll"] = _vpto.device_callable_llvm(llvm.read_text(), symbol)
+    llvm.write_text(files[stem + ".ll"])
+    files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
+        func,
+        "",
+        native_symbol=symbol,
+        group_uses_spmd=group_uses_spmd,
+        uses_reg_saturation=func.name in unit.entry_uses_reg_saturation,
+    )
 
 
 def _emit_unit(
@@ -2356,6 +2412,8 @@ def _emit_unit(
     local_files: dict[str, str] = {}
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
+    native_entries = {h.symbol for h in unit.helpers if h.kind == "aicore"}
+    helpers = [h for h in unit.helpers if h.kind != "aicore"]
     for helper in unit.helpers:
         policy = (
             f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
@@ -2363,7 +2421,7 @@ def _emit_unit(
             else ""
         )
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
-    if unit.helpers:
+    if helpers:
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
         )
@@ -2371,13 +2429,15 @@ def _emit_unit(
             json.dumps(
                 {
                     "schema_version": 5,
-                    "entry_helpers": unit.entry_helpers,
+                    "entry_helpers": {
+                        name: deps for name, deps in unit.entry_helpers.items() if name not in native_entries
+                    },
                     "target": "a5",
                     "core_type": "aiv",
                     "bridge": False,
                     "synchronization": "ptoas-bufid-sync" if uses_bufids else "ptoas-insert-sync",
                     "effect_scope": "whole-storage"
-                    if any(h.kind == "simt" for h in unit.helpers)
+                    if any(h.kind == "simt" for h in helpers)
                     else "whole-tile",
                     "helpers": [
                         {
@@ -2395,7 +2455,7 @@ def _emit_unit(
                                 local_files[f"vpto/{unit.name}/{h.symbol}.pto"].encode()
                             ).hexdigest(),
                         }
-                        for h in unit.helpers
+                        for h in helpers
                     ],
                 },
                 indent=2,
@@ -2423,20 +2483,35 @@ def _emit_unit(
             if ptoas_bin is None:
                 raise RuntimeError("VF/SIMT adapter compilation requires PTOAS; set PTOAS_ROOT.")
             _check_ptoas_version(ptoas_bin)
-        if unit.is_group:
+        ordinary = [func for func in unit.funcs if func.name not in native_entries]
+        group_uses_spmd = unit.is_group and any(_uses_spmd_block_ops(f) for f in unit.funcs)
+        for func in unit.funcs:
+            if func.name in native_entries:
+                _emit_native_entry(
+                    local_files,
+                    unit,
+                    func,
+                    output_dir,
+                    memory_planner,
+                    sync_strategy,
+                    dump_ptoas_passes,
+                    group_uses_spmd,
+                )
+        if unit.is_group and ordinary:
             _emit_group_output(
                 local_files,
                 unit.name,
-                unit.funcs,
+                ordinary,
                 unit.pto_code,
                 output_dir,
                 skip_ptoas,
                 memory_planner,
                 dump_ptoas_passes,
+                group_uses_spmd=group_uses_spmd,
                 entry_reg_saturation_vf_adapters=entry_adapters,
                 sync_strategy=sync_strategy,
             )
-        else:
+        elif ordinary:
             _emit_single_function_output(
                 local_files,
                 unit.funcs[0],
@@ -3281,12 +3356,10 @@ def _generate_single_chip(
                             # Registration lookup uses each member's code_name. A
                             # group name is not a callable entry and would silently
                             # drop AIV dependencies (or attach them to the AIC).
-                            func.name: [
-                                f"vpto/{unit.name}/{symbol}.pto" for symbol in unit.entry_helpers[func.name]
-                            ]
+                            name: paths
                             for unit in units
                             if unit.helpers
-                            for func in unit.funcs
+                            for name, paths in unit.runtime_sources().items()
                         },
                     ),
                 )

@@ -68,7 +68,7 @@ def compile_vf_bundle(bundle, tmp_path):
 
 
 @pytest.mark.ptoas_compile
-def test_scalar_flag_poll_stays_in_caller_with_vf(tmp_path):
+def test_scalar_flag_poll_stays_in_native_body_with_reg_scope(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(flags: pl.InOut[pl.Tensor[[2], pl.INT32]], out: pl.Out[pl.Tensor[[1, 64], pl.INT32]]):
         ready = pl.scalar.ld_dev(flags, 0)
@@ -87,12 +87,12 @@ def test_scalar_flag_poll_stays_in_caller_with_vf(tmp_path):
     program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(ir.Program([kernel], "Poll", SPAN))
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
     compile_vf_bundle(bundle, tmp_path)
-    (helper,) = bundle.helpers
-    caller = (tmp_path / "caller.cpp").read_text()
-    # The outer kernel polls, passes the observed value to the VF, then publishes.
-    first, refresh = [m.start() for m in re.finditer(r"\bld_dev\(", caller)]
-    vf_call = caller.index(f"{helper.adapter_symbol}(", refresh)
-    assert first < refresh < vf_call < caller.index("st_dev(")
+    (entry,) = bundle.helpers
+    assert entry.kind == "aicore" and "pto.ld_dev" not in bundle.caller_source
+    first, refresh = [m.start() for m in re.finditer(r"pto\.ld_dev", entry.source)]
+    assert first < entry.source.index("scf.while") < refresh < entry.source.index("pto.vecscope")
+    assert entry.source.index("pto.vecscope") < entry.source.index("pto.st_dev")
+    assert "llvm.hivm.LD.DEV" in (tmp_path / "helper_0.ll").read_text()
 
 
 @pytest.mark.ptoas_compile
@@ -538,6 +538,40 @@ def mixed_local_program():
     assert vector is not None
     cube = ir.Function("cube", [], [], ir.SeqStmts([], SPAN), SPAN, type=ir.FunctionType.AIC)
     return ir.Program([cube, vector], "MixedLocal", SPAN)
+
+
+@pytest.mark.ptoas_compile
+def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        value = pl.scalar.ld_dev(flags, 0)
+        pl.scalar.st_dev(flags, 1, value)
+
+    vector = build_kernel().get_function("register_kernel")
+    assert vector is not None
+    program = ir.Program([cube, vector], "Mixed", SPAN)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    unit = pto_backend._CodegenUnit(
+        name="Mixed",
+        pto_code=bundle.caller_source,
+        funcs=[cube, vector],
+        is_group=True,
+        stage_record=pto_backend.StageRecord(name="test", start=0),
+        helpers=tuple(bundle.helpers),
+        entry_helpers=bundle.entry_helpers,
+    )
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    assert result.error is None, result.error
+    deps = unit.runtime_sources()
+    assert deps["cube"] == ["vpto/Mixed/cube.ll"]
+    assert len(deps["register_kernel"]) == 1 and deps["register_kernel"][0].endswith(".pto")
+    assert "!hivm.annotations = !{}" in result.files[deps["cube"][0]]
+    assert "llvm.hivm.LD.DEV" in result.files[deps["cube"][0]]
+    assert ' __asm__("cube_mix_aic")' in result.files["kernels/aic/cube.cpp"]
+    assert "__pypto_native_body" not in result.files["kernels/aiv/register_kernel.cpp"]
 
 
 @pytest.mark.ptoas_compile

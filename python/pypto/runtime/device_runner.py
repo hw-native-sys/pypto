@@ -154,7 +154,7 @@ def _kernel_cache_file(
         ]
     helpers = _vpto.source_paths(kernel.get("vpto_sources"))
     if helpers:
-        _vpto.validate_target(platform, kernel["core_type"])
+        _vpto.validate_target(platform, kernel["core_type"], helpers)
     path = kernel_binary_cache_path(
         cache_dir,
         source=kernel["source"],
@@ -347,7 +347,7 @@ def _compile_single_kernel(
         includes.extend((str(cann_include), str(cann_include.parent), str(Path(sdk_root) / "include")))
     helpers = _vpto.source_paths(kernel.get("vpto_sources"))
     if helpers:
-        _vpto.validate_target(platform, core_type)
+        _vpto.validate_target(platform, core_type, helpers)
 
     ext = ".so" if platform.endswith("sim") else ".o"
     # Templates and external sources keep per-registration compilation contracts.

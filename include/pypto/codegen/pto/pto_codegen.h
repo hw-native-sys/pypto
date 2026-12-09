@@ -84,7 +84,7 @@ std::vector<ir::VarPtr> CollectTensorShapeDynVars(const ir::FunctionPtr& func);
 /// caller retains storage handles for PTOAS sync; the separate VPTO helper
 /// receives UB/GM pointers. Effects conservatively cover the entire storage.
 struct VFHelper {
-  /// Execution family; both VF and SIMT exports use the device helper bundle.
+  /// Artifact kind: "vf", "simt", or "aicore" for a whole VPTO kernel body.
   std::string kind = "vf";
   std::string symbol;
   std::string adapter_symbol;
@@ -916,6 +916,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Check if the current function is an AIC (Cube) function
    */
   [[nodiscard]] bool IsAICFunction() const;
+  [[nodiscard]] bool IsNativeDeviceEntry() const { return native_device_entry_; }
 
   /**
    * @brief Check if the current function is an AIV (Vector) function
@@ -972,6 +973,8 @@ class PTOCodegen : public CodegenBase {
   ir::ExprPtr squeeze_destination_;
   std::string squeeze_cursor_;
   std::string squeeze_pointer_type_;
+  // A native AICore entry is compiled with VPTO and called by the runtime ABI wrapper.
+  bool native_device_entry_ = false;
   bool separate_vf_ = false;
   bool supported_vf_entries_ = false;
   std::vector<VFHelper> vf_helpers_;
@@ -981,6 +984,7 @@ class PTOCodegen : public CodegenBase {
   /// Separate membership index preserves first-use order without linear scans.
   std::set<std::pair<std::string, std::string>> entry_helper_uses_;
   void RecordEntryHelperUse(const std::string& symbol);
+  std::string GenerateNativeEntry(const ir::FunctionPtr& func, const ir::ProgramPtr& program);
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
   // Retained for the generation call: owns original Vars used as alias keys.
   ir::ProgramPtr vf_program_;

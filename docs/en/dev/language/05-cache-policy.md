@@ -443,12 +443,11 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     pl.scalar.st_dev(out, 0, value)
 ```
 
-PTOAS 0.80 and 0.81 lower the PTO dialect operations `pto.ld_dev` and
-`pto.st_dev` to LLVM in VPTO AICore entries. PyPTO compiles the outer AIC or
-AIV kernel with EmitC, which cannot lower those operations in either version.
-There PyPTO computes the GM element address and emits the device C++ intrinsics
-`ld_dev(addr, 0)` and `st_dev(value, addr, 0)`. This lets the outer loop use
-the loaded scalar directly, including when the kernel calls a separate VF.
+PyPTO emits the entire A5 kernel containing these accesses as a VPTO AICore
+entry. The outer loop consumes the result of `pto.ld_dev` directly. PTOAS 0.80
+and 0.81 lower the body to LLVM, including `pto.st_dev` and explicit fences.
+At the device boundary, `kernel_entry` unpacks the Simpler task arguments and
+calls the linked body using the device function ABI.
 
 ## See Also
 

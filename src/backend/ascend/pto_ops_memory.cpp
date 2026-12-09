@@ -1014,26 +1014,40 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
-// PTOAS 0.80/0.81 lower pto.ld_dev and pto.st_dev through VPTO. The outer
-// AIC/AIV kernel goes through EmitC (PTOAS#1786), so call the device intrinsic
-// here, where a polling loop can use the load result. Its unsigned GM pointer
-// already includes the element offset, hence the zero intrinsic displacement.
+// VPTO's DEV operations take a signless integer and an offset in elements.
 static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, const std::string& base,
-                                   const std::string& offset, const std::string& value,
-                                   const std::string& result) {
+                                   const std::string& offset, std::string value, const std::string& result) {
   const auto type = cg.GetTypeString(dtype);
-  const auto ptr = cg.NewTemp();
-  const auto raw = cg.NewTemp();
-  const auto abi = "!emitc.ptr<!emitc.opaque<\"__gm__ uint" + std::to_string(dtype.GetBit()) + "_t\">>";
-  cg.Emit(ptr + " = pto.addptr " + base + ", " + offset + " : <" + type + ">, index -> <" + type + ">");
-  cg.Emit(raw + " = builtin.unrealized_conversion_cast " + ptr + " : !pto.ptr<" + type + "> to " + abi);
-  const auto zero = cg.GetOrEmitConstant(int64_t{0}, DataType::INT64);
+  const auto bits = "i" + std::to_string(dtype.GetBit());
+  const auto pointer = "!pto.ptr<" + bits + ">";
+  auto address = base;
+  if (type != bits) {
+    address = cg.NewTemp();
+    cg.Emit(address + " = pto.castptr " + base + " : !pto.ptr<" + type + "> -> " + pointer);
+  }
+  const auto operand = address + "[" + offset + "] : " + pointer + ", index";
   if (value.empty()) {
-    cg.Emit(result + " = emitc.call_opaque \"ld_dev\"(" + raw + ", " + zero + ") : (" + abi + ", i64) -> " +
-            type);
+    const auto loaded = type == bits ? result : cg.NewTemp();
+    cg.Emit(loaded + " = pto.ld_dev " + operand + " -> " + bits);
+    // PTOAS 0.80/0.81 model ld_dev as a plain memory read and can erase an
+    // otherwise effect-free polling loop. Consume the sample in a compiler
+    // barrier. Bisheng accepts an i64 scalar constraint and emits no instruction.
+    auto sample = loaded;
+    if (dtype.GetBit() < 64) {
+      sample = cg.NewTemp();
+      cg.Emit(sample + " = arith.extui " + loaded + " : " + bits + " to i64");
+    }
+    cg.Emit("llvm.inline_asm has_side_effects \"\", \"l,~{memory}\" " + sample + " : (i64) -> ()");
+    if (type != bits) {
+      cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
+    }
   } else {
-    cg.Emit("emitc.call_opaque \"st_dev\"(" + value + ", " + raw + ", " + zero + ") : (" + type + ", " + abi +
-            ", i64) -> ()");
+    if (type != bits) {
+      const auto converted = cg.NewTemp();
+      cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
+      value = converted;
+    }
+    cg.Emit("pto.st_dev " + value + ", " + operand + ", " + bits);
   }
 }
 
@@ -1547,7 +1561,19 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.empty(), op->span_)
         << "system.fence takes no arguments, got " << op->args_.size();
-    codegen.Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
+    if (codegen.IsNativeDeviceEntry()) {
+      // Match the GM pipe drains and DDR data barrier used by PTOAS EmitC.
+      if (codegen.IsAICFunction()) {
+        for (auto pipe : {"PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"}) {
+          codegen.Emit(std::string("pto.barrier #pto.pipe<") + pipe + ">");
+        }
+      } else {
+        codegen.Emit("pto.barrier #pto.pipe<PIPE_ALL>");
+      }
+      codegen.Emit("pto.dsb \"DDR\"");
+    } else {
+      codegen.Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
+    }
     return std::string("");
   });
 
