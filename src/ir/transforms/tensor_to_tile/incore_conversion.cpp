@@ -697,7 +697,7 @@ class ConsumerSpaceCollector : public IRVisitor {
     // logical row width changes can require a fresh allocation. Also propagate
     // to vector users and their co-operands so a shared cube value does not
     // leave a narrower, non-addressable byte tile on another consumer path.
-    std::vector<const Var*> pending;
+    std::vector<const Var*> pending(low_precision_storage_.begin(), low_precision_storage_.end());
     for (const auto& [var, req] : consumer_reqs_) {
       if (NeedsFp8Boxing(var, req) && low_precision_storage_.insert(var).second) {
         pending.push_back(var);
@@ -772,6 +772,14 @@ class ConsumerSpaceCollector : public IRVisitor {
     const auto* producer_entry = producer_call ? registry_.Lookup(producer_call->op_->name_) : nullptr;
     const bool vector_use = !producer_call || (producer_entry && producer_entry->input_reqs.empty() &&
                                                UsesDefaultTileInputs(producer_call));
+    // FP8 transpose and reshape can introduce a padded byte pitch even when
+    // the result has only vector users. Propagate that producer demand through
+    // the same graph as cube staging so co-operands keep compatible shapes.
+    if (producer_call && output_type && output_type->shape_.size() == 2 &&
+        IsMxFp8DataType(output_type->dtype_) &&
+        (IsOp(producer_call, "tensor.transpose") || IsFp8PitchChangingReshape(producer_call))) {
+      low_precision_storage_.insert(op->var_.get());
+    }
     if (output_type && output_type->shape_.size() == 2 &&
         (IsLowPrecisionPayload(output_type->dtype_) || vector_use)) {
       const auto record = [&](const ExprPtr& input) {
@@ -1217,8 +1225,10 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // feeding into tensor.matmul → load to Mat instead of default Vec).
     if (IsOp(call, "tensor.slice")) {
       auto consumer_req = consumer_collector_.GetConsumerReq(op->var_.get());
-      if (consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()) &&
-          (!consumer_req || consumer_collector_.HasVectorUse(op->var_.get()))) {
+      const auto slice_type = AsTensorTypeLike(op->var_->GetType());
+      const bool shared_payload = slice_type && IsLowPrecisionPayload(slice_type->dtype_) && consumer_req &&
+                                  consumer_collector_.HasVectorUse(op->var_.get());
+      if (shared_payload || (!consumer_req && consumer_collector_.NeedsLowPrecisionStorage(op->var_.get()))) {
         consumer_req = ConsumerSpaceReq{MemorySpace::Vec};
       }
       if (consumer_req) {
@@ -1522,7 +1532,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
   }
 
   ConversionResult LoadGmFp8Reshape(const CallPtr& call, const TensorTypePtr& logical, MemorySpace space,
-                                    std::vector<StmtPtr>& stmts) {
+                                    bool box_storage, std::vector<StmtPtr>& stmts) {
     const auto span = call->span_;
     auto view = op_registry_.Create("tensor.view", {call->args_[0], MakeShapeTuple(logical->shape_, span)},
                                     {{"layout", TensorLayout::ND}}, span);
@@ -1532,7 +1542,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
     AppendCachePolicyKwarg(call->args_[0], cache_policies_, &kwargs);
     const auto view_layout = tile_view_semantics::GetImplicitTileView(logical->shape_, space);
     const TileType tile(logical->shape_, logical->dtype_, std::nullopt, view_layout, space);
-    auto physical = BoxTileForStorage(tile, logical->shape_, span);
+    auto physical = box_storage ? BoxTileForStorage(tile, logical->shape_, span) : logical->shape_;
     return ConversionResult{MarkCompilerMatBridge(
         op_registry_.Create("tile.load",
                             {gm_view, MakeZeroOffsets(2, span), MakeShapeTuple(physical, span),
@@ -1656,7 +1666,8 @@ class TensorToTileMutator : public TypePropagatingMutator {
       const auto req = consumer_collector_.GetConsumerReq(result.get());
       const auto space =
           req && !consumer_collector_.HasVectorUse(result.get()) ? req->space : MemorySpace::Vec;
-      return LoadGmFp8Reshape(call, logical, space, stmts);
+      return LoadGmFp8Reshape(call, logical, space,
+                              consumer_collector_.NeedsLowPrecisionStorage(result.get()), stmts);
     }
     const auto source = args.empty() ? nullptr : As<TileType>(args[0]->GetType());
     const auto declared =
@@ -1852,9 +1863,7 @@ class TensorToTileMutator : public TypePropagatingMutator {
       if (!AreExprVectorsEqual(boxed, tensor_type->shape_)) shapes = MakeShapeTuple(boxed, span);
     }
     auto load = op_registry_.Create("tile.load", {source, offsets, shapes, valid}, kwargs, span);
-    if (var &&
-        (consumer_collector_.NeedsLowPrecisionStorage(var.get()) ||
-         (default_compute && IsLowPrecisionPayload(tensor_type->dtype_))) &&
+    if (var && consumer_collector_.NeedsLowPrecisionStorage(var.get()) &&
         (!req || req->space == MemorySpace::Vec)) {
       const auto tile = As<TileType>(load->GetType());
       auto boxed = BoxTileForStorage(*tile, tile->shape_, span);

@@ -826,6 +826,21 @@ class Program:
 
 
 class TestMxMatmulCodegen:
+    @pytest.mark.parametrize("producer", ["pl.transpose(x, 0, 1)", "pl.reshape(x, [64, 16])"])
+    def test_vector_only_fp8_producer_preserves_logical_width_for_bf16_add(self, producer):
+        program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, x: pl.Tensor[[16, 64], pl.FP8E4M3FN], bias: pl.Tensor[[64, 16], pl.BF16],
+             out: pl.Out[pl.Tensor[[64, 16], pl.BF16]]) -> pl.Tensor[[64, 16], pl.BF16]:
+        value = {producer}
+        return pl.assemble(out, pl.add(pl.cast(value, pl.BF16), bias), [0, 0])
+""")
+        mlir = _emit_incore_mlir(program)
+        add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
+        assert "dtype=bf16, rows=64, cols=16," in add
+
     @pytest.mark.ptoas_compile
     def test_nested_mixed_rhs_reaches_codegen(self, tmp_path):
         program = pl.parse_program("""
@@ -2014,14 +2029,16 @@ class Program:
 
     @pytest.mark.ptoas_compile
     @pytest.mark.parametrize("n", [16, 32, 48])
-    @pytest.mark.parametrize("from_cast", [False, True])
+    @pytest.mark.parametrize("source", ["gm", "cast", "slice"])
     @pytest.mark.parametrize("case", ["transpose", "transpose_wide_add", "reshape", "identity", "byte_add"])
     @pytest.mark.parametrize("mx_first", [True, False])
-    def test_tensor_matmul_mx_shared_rhs_logical_consumers(self, n, from_cast, case, mx_first, tmp_path):
+    def test_tensor_matmul_mx_shared_rhs_logical_consumers(self, n, source, case, mx_first, tmp_path):
         # Matrix and vector consumers need separate physical layouts for one
         # logical value, regardless of whether the value is in GM or on chip.
-        source_dtype = "FP16" if from_cast else "FP8E4M3FN"
-        rhs = "pl.cast(b, pl.FP8E4M3FN)" if from_cast else "b"
+        source_dtype = "FP16" if source == "cast" else "FP8E4M3FN"
+        rhs = {"gm": "b", "cast": "pl.cast(b, pl.FP8E4M3FN)", "slice": f"pl.slice(b, [64, {n}], [1, 0])"}[
+            source
+        ]
         shape, dtype, expression = {
             "transpose": ([n, 64], "FP8E4M3FN", "pl.transpose(rhs, 0, 1)"),
             "transpose_wide_add": ([n, 64], "FP16", "pl.add(pl.cast(pl.transpose(rhs, 0, 1), pl.FP16), c)"),
@@ -2043,7 +2060,7 @@ class Program:
     def main(self,
         a: pl.Tensor[[16, 64], pl.FP8E4M3FN],
         a_s: pl.Tensor[[16, 2], pl.FP8E8M0, pl.MX_A_ZZ],
-        b: pl.Tensor[[64, {n}], pl.{source_dtype}],
+        b: pl.Tensor[[{65 if source == "slice" else 64}, {n}], pl.{source_dtype}],
         b_s: pl.Tensor[[2, {n}], pl.FP8E8M0, pl.MX_B_NN],
         {c_param}
         mx_out: pl.Out[pl.Tensor[[16, {n}], pl.FP32]],
@@ -2084,9 +2101,9 @@ class Program:
         if case == "byte_add":
             add = next(line for line in mlir.splitlines() if "pto.tadd " in line)
             assert f"dtype=i8, rows=64, cols={physical_n}," in add
-        if case == "reshape" and from_cast and n != 32:
+        if case == "reshape" and source != "gm" and n != 32:
             assert "pto.tgather " in mlir
-        if case == "reshape" and not from_cast:
+        if case == "reshape" and source == "gm":
             assert "pto.tgather " not in mlir
         _assemble_mx(mlir, tmp_path)
 

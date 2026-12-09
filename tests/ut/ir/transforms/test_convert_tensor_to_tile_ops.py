@@ -249,6 +249,25 @@ def _assert_convert_equal(before: ir.Program, expected: ir.Program) -> None:
     _assert_convert_output_equal(passes.convert_tensor_to_tile_ops()(before), expected)
 
 
+def test_fp4_decode_add_uses_logical_width_without_mx_staging():
+    specs = [("src", [64, 16], DataType.FP4E2M1X2), ("bias", [64, 32], DataType.BF16)]
+    shape = [64, 32]
+
+    def tensor_body(ib, inputs):
+        decoded = ib.let("decoded", tensor_ops.cast(inputs[0], DataType.BF16))
+        return ib.let("result", tensor_ops.add(decoded, inputs[1]))
+
+    def tile_body(ib, inputs):
+        decoded = ib.let("decoded", tile_ops.cast(inputs[0], DataType.BF16))
+        return ib.let("result", tile_ops.add(decoded, inputs[1]))
+
+    before = _make_before(in_specs=specs, out_shape=shape, out_dtype=DataType.BF16, body=tensor_body)
+    expected = _make_expected(
+        in_specs=specs, out_shape=shape, out_dtype=DataType.BF16, body=tile_body, load_shapes=[[64, 16], None]
+    )
+    _assert_convert_equal(before, expected)
+
+
 def test_fp8_identity_reshape_preserves_narrowed_valid_rows():
     shape = [64, 32]
     valid = [32, 32]
