@@ -52,6 +52,7 @@ DEVICE_FLAGS = (
 # Generated VF source comments carry compile policy into artifact replay.
 # Only marked A5 RegScope helpers receive the zero-VF-stack Bisheng guard.
 REG_SPILL_DENY_MARKER = "// pypto.reg_spill: deny"
+LLVM_REG_SPILL_DENY_MARKER = "; pypto.reg_spill: deny"
 REG_SPILL_GUARD_FLAG = "--cce-disable-vf-stack-reserved-ubuf"
 
 REG_AUTO_SYNC_PREFIX = "// pypto.reg_auto_sync:"
@@ -153,7 +154,7 @@ def prepare_llvm_for_bisheng(text: str) -> str:
     return text
 
 
-def device_callable_llvm(text: str, symbol: str) -> str:
+def device_callable_llvm(text: str, symbol: str, *, scalar_access: bool = False) -> str:
     """Give the VPTO entry a device-function ABI for the Simpler wrapper.
 
     A launch entry obtains its arguments from PARA_BASE and terminates the core
@@ -176,6 +177,15 @@ def device_callable_llvm(text: str, symbol: str) -> str:
         raise ValueError(f"Unreferenced PTOAS launch annotation for {symbol}")
     kept = ", ".join(ref for ref in refs if ref not in tags)
     text = text[: annotations.start(1)] + kept + text[annotations.end(1) :]
+    if scalar_access:
+        # A leaf containing only LD_DEV or ST_DEV never consumes the launch
+        # entry's vector conversion mode. Preserve the caller's live CTRL[60].
+        # Removing the void write keeps LLVM's numbered SSA values intact.
+        text, writes = re.subn(
+            r"^  call void @llvm\.hivm\.SET\.CTRL\(i64 %\d+\)\n", "", text, flags=re.MULTILINE
+        )
+        if writes != 1:
+            raise ValueError(f"Unexpected PTOAS scalar access CTRL prologue for {symbol}")
     return prepare_llvm_for_bisheng(text)
 
 
@@ -195,24 +205,18 @@ def source_paths(value: object) -> tuple[str, ...]:
     return tuple(paths)
 
 
-def is_native_entry(paths: tuple[str, ...]) -> bool:
-    return len(paths) == 1 and Path(paths[0]).suffix == ".ll"
-
-
-def native_device_flags(core_type: str) -> tuple[str, ...]:
+def native_device_flags(core_type: str, source: str) -> tuple[str, ...]:
     arch = "dav-c310-cube" if core_type == "aic" else "dav-c310-vec"
-    return (f"--cce-aicore-arch={arch}", *DEVICE_FLAGS[1:])
+    spill = (REG_SPILL_GUARD_FLAG,) if source.startswith(LLVM_REG_SPILL_DENY_MARKER + "\n") else ()
+    return (f"--cce-aicore-arch={arch}", *DEVICE_FLAGS[1:], *spill)
 
 
 def validate_target(platform: str, core_type: str, sources: tuple[str, ...] = ()) -> None:
-    """Reject CPU simulation and other device targets before cache lookup."""
-    if any(Path(source).suffix == ".ll" for source in sources):
-        if not is_native_entry(sources) or platform != "a5" or core_type not in ("aic", "aiv"):
-            raise ValueError(
-                f"A native VPTO kernel requires one LLVM body on A5 AIC/AIV, got {platform}/{core_type}"
-            )
-        return
-    if platform != "a5" or core_type != "aiv":
+    """LLVM device functions can link on either core. VF/SIMT PTO requires AIV."""
+    if sources and all(Path(path).suffix == ".ll" for path in sources):
+        if platform != "a5" or core_type not in ("aic", "aiv"):
+            raise ValueError(f"A native VPTO kernel requires A5 AIC/AIV, got {platform}/{core_type}")
+    elif platform != "a5" or core_type != "aiv":
         raise ValueError(
             f"VPTO helpers require platform='a5' and core_type='aiv', got {platform!r}/{core_type!r}. "
             "The a5sim platform is CPU simulation and cannot execute VPTO device objects."

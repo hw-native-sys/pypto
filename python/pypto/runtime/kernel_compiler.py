@@ -334,12 +334,15 @@ class KernelCompiler:
         _vpto.validate_target(self.platform, core_type, sources)
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
         assert self.sdk.ccec is not None
-        if _vpto.is_native_entry(sources):
-            bisheng = str(Path(self.sdk.ccec.cxx_path).with_name("bisheng"))
-            effective_flags = (_vpto.native_device_flags(core_type),)
-            assembler = "native-device-function-abi-v1"
-        else:
-            effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
+        effective_flags = tuple(
+            _vpto.native_device_flags(core_type, text)
+            if Path(path).suffix == ".ll"
+            else _vpto.ptoas_flags_for_source(text)
+            for path, text in zip(sources, snapshots, strict=True)
+        )
+        bisheng = str(Path(self.sdk.ccec.cxx_path).with_name("bisheng"))
+        assembler = "native-device-function-abi-v1"
+        if any(Path(path).suffix == ".pto" for path in sources):
             ptoas, bisheng = self._vpto_toolchain()
             assembler = check_ptoas_version(ptoas)
         result = subprocess.run(
@@ -389,17 +392,25 @@ class KernelCompiler:
     ) -> list[Path]:
         if not paths:
             return []
-        if not _vpto.is_native_entry(paths):
-            return self._compile_vpto_helpers(paths, directory, snapshot)
-        assert snapshot is not None
+        snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(paths)
+        helpers = [(p, t) for p, t in zip(paths, snapshots, strict=True) if Path(p).suffix == ".pto"]
+        objects = (
+            self._compile_vpto_helpers(tuple(p for p, _ in helpers), directory, tuple(t for _, t in helpers))
+            if helpers
+            else []
+        )
         assert self.sdk.ccec is not None
         bisheng = str(Path(self.sdk.ccec.cxx_path).with_name("bisheng"))
-        llvm = directory / "entry.ll"
-        llvm.write_text(snapshot[0])
-        obj = llvm.with_suffix(".o")
-        flags = _vpto.native_device_flags(core_type)
-        self._run([bisheng, *flags, "-c", "-x", "ir", str(llvm), "-o", str(obj)], obj, "VPTO AICore body")
-        return [obj]
+        for index, (path, text) in enumerate(zip(paths, snapshots, strict=True)):
+            if Path(path).suffix != ".ll":
+                continue
+            llvm = directory / f"native_{index}.ll"
+            llvm.write_text(text)
+            obj = llvm.with_suffix(".o")
+            flags = _vpto.native_device_flags(core_type, text)
+            self._run([bisheng, *flags, "-c", "-x", "ir", str(llvm), "-o", str(obj)], obj, "VPTO AICore body")
+            objects.append(obj)
+        return objects
 
     def _compile_vpto_helpers(
         self, sources: tuple[str, ...], directory: Path, snapshot: tuple[str, ...] | None = None

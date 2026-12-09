@@ -11,11 +11,14 @@
 
 import json
 import re
+import shutil
 import subprocess
 import textwrap
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import pto_backend
@@ -71,6 +74,7 @@ def compile_vf_bundle(bundle, tmp_path):
 def test_scalar_flag_poll_stays_in_native_body_with_reg_scope(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(flags: pl.InOut[pl.Tensor[[2], pl.INT32]], out: pl.Out[pl.Tensor[[1, 64], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
         ready = pl.scalar.ld_dev(flags, 0)
         while ready == 0:
             ready = pl.scalar.ld_dev(flags, 0)
@@ -540,6 +544,207 @@ def mixed_local_program():
     return ir.Program([cube, vector], "MixedLocal", SPAN)
 
 
+def _emit_access_bundle(functions, tmp_path, *, group=False):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    program = ir.Program(functions, "MixedAccess", SPAN)
+    source, helpers, owners = _generate_pto_bundle(
+        program,
+        skip_ptoas=False,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        emit_source_loc=False,
+        is_group=group,
+    )
+    unit = pto_backend._CodegenUnit(
+        name=program.name,
+        pto_code=source,
+        funcs=functions,
+        is_group=group,
+        stage_record=pto_backend.StageRecord(name="test", start=0),
+        helpers=helpers,
+        entry_helpers=owners,
+        allow_reg_spill=False,
+        entry_uses_reg_saturation=frozenset(f.name for f in functions if pto_backend._uses_reg_saturation(f)),
+        entry_uses_bf16_to_fp16_cast=frozenset(
+            f.name for f in functions if pto_backend._uses_bf16_to_fp16_tile_cast(f)
+        ),
+    )
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    assert result.error is None, result.error
+    if shutil.which("ccec") and shutil.which("bisheng"):
+        pytest.importorskip("simpler_setup")
+        from pypto.runtime import pto_isa_include_dir  # noqa: PLC0415
+        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+        compiler = KernelCompiler("a5")
+        for func in functions:
+            core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
+            wrapper = f"kernels/{core}/{func.name}.cpp"
+            sources = unit.runtime_sources()[func.name]
+            for name in [wrapper, *sources]:
+                path = tmp_path / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(result.files[name])
+            image = compiler.compile_incore(
+                str(tmp_path / wrapper),
+                core_type=core,
+                pto_isa_root=str(Path(pto_isa_include_dir()).parent),
+                runtime_name="tensormap_and_ringbuffer",
+                vpto_sources=[str(tmp_path / name) for name in sources],
+            )
+            assert image.startswith(b"\x7fELF")
+    return unit, result.files
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        peer = pl.import_peer_buffer(name="slot", peer_func="vector")
+        pl.scalar.st_dev(flags, 0, peer)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        base = pl.reserve_buffer(name="slot", size=256, base=256)
+        observed = pl.scalar.ld_dev(flags, 0)
+        pl.scalar.st_dev(flags, 1, observed + base)
+
+    unit, files = _emit_access_bundle([cube, vector], tmp_path, group=True)
+    assert "pto.reserve_buffer" in unit.pto_code and "peer_func = @vector" in unit.pto_code
+    for name, sources in unit.runtime_sources().items():
+        core = "aic" if name == "cube" else "aiv"
+        assert len(sources) == (1 if name == "cube" else 2)
+        for path in sources:
+            assert path.endswith(f"_{core}.ll")
+            assert "call void @llvm.hivm.SET.CTRL" not in files[path]
+            assert f"_mix_{core}(" in files[f"kernels/{core}/{name}.cpp"]
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_preserves_manual_vf_policy(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        observed = pl.scalar.ld_dev(flags, 0)
+        with pl.reg_scope(auto_sync=False):
+            pl.reg.mem_bar("VST_VLD")
+        pl.scalar.st_dev(flags, 1, observed)
+
+    unit, files = _emit_access_bundle([vector], tmp_path)
+    sources = unit.runtime_sources()["vector"]
+    (vf,) = [path for path in sources if path.endswith(".pto")]
+    assert "// pypto.reg_spill: deny" in files[vf] and "// pypto.reg_auto_sync: false" in files[vf]
+    assert 'pto.mem_bar "VST_VLD"' in files[vf]
+    assert sum(path.endswith(".ll") for path in sources) == 2
+
+
+@pytest.mark.ptoas_compile
+def test_emitc_scalar_access_with_saturating_register_and_tile_casts(tmp_path):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+
+    @pl.jit.aiv
+    def convert(
+        src: pl.Tensor[[1, 64], pl.BF16],
+        flag: pl.InOut[pl.Tensor[[2], pl.UINT32]],
+        dst: pl.Out[pl.Tensor[[1, 64], pl.FP16]],
+        ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
+    ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
+        sample = pl.scalar.ld_dev(flag, 0)
+        x = pl.load(src, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
+        dst = pl.store(pl.cast(x, pl.FP16, saturation_mode="on"), [0, 0], dst)
+        buf = pl.tile.create([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            value = pl.reg.broadcast(2.0, dtype=pl.FP32, lanes=64)
+            result = pl.reg.convert(value, dtype=pl.INT32, rounding="Z", saturate=True)
+            buf = pl.reg.store(buf, value=result)
+        ints = pl.store(pl.reshape(buf, [1, 64]), [0, 0], ints)
+        pl.scalar.st_dev(flag, 1, sample)
+        return flag, dst, ints
+
+    @pl.jit
+    def main(
+        src: pl.Tensor[[1, 64], pl.BF16],
+        flag: pl.InOut[pl.Tensor[[2], pl.UINT32]],
+        dst: pl.Out[pl.Tensor[[1, 64], pl.FP16]],
+        ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
+    ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
+        return convert(src, flag, dst, ints)
+
+    from pypto.runtime import RunConfig  # noqa: PLC0415
+
+    compiled = main.compile(
+        config=RunConfig(
+            backend_type=backend.BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            save_kernels_dir=str(tmp_path),
+            allow_reg_spill=False,
+        )
+    )
+    wrapper = (tmp_path / "kernels/aiv/convert.cpp").read_text()
+    assert "__PyptoRegSatCtrlGuard" in wrapper
+    assert "__pypto_ld_dev_i32_aiv_mix_aiv" in wrapper
+    if shutil.which("ccec") and shutil.which("bisheng"):
+        pytest.importorskip("simpler_setup")
+        compiled.load()
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def transfer(
+        dst: pld.DistributedTensor[[16, 64], pl.FP32],
+        src: pld.DistributedTensor[[16, 64], pl.FP32],
+        signal: pld.DistributedTensor[[4], pl.INT32],
+        flags: pl.InOut[pl.Tensor[[1], pl.INT32]],
+    ):
+        peer = pl.scalar.ld_dev(flags, 0)
+        _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
+        pld.system.defer_wait(signal, offsets=[0], expected=peer, cmp=pld.WaitCmp.Ge)
+
+    program = passes.materialize_dist_tensor_ctx()(ir.Program([transfer], "Transfer", SPAN))
+    unit, files = _emit_access_bundle([program.get_function("transfer")], tmp_path)
+    [leaf] = unit.runtime_sources()["transfer"]
+    assert "llvm.hivm.LD.DEV" in files[leaf]
+    wrapper = files["kernels/aiv/transfer.cpp"]
+    for adapter in ("pypto_register_counter_completion", "pypto_urma_put_async_f32"):
+        assert f"func.call @{adapter}" in unit.pto_code
+        assert f"static __aicore__ void {adapter}(" in wrapper
+        assert adapter not in files[leaf]
+
+
+def test_kernel_backend_is_selected_by_function_attribute():
+    @pl.function(type=pl.FunctionType.AIV)
+    def native(out: pl.Out[pl.Tensor[[1], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
+        pl.tensor.write(out, [0], pl.const(7, pl.INT32))
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def ordinary(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        word = pl.scalar.ld_dev(flags, 0)
+        pl.scalar.st_dev(flags, 1, word)
+
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([native, ordinary], "Entries", SPAN))
+    assert [h.symbol for h in bundle.helpers if h.kind == "aicore"] == ["native"]
+    assert "func.func @ordinary(" in bundle.caller_source
+    assert "func.call @__pypto_ld_dev" in bundle.caller_source
+    assert "func.func @native(" not in bundle.caller_source
+
+
+@pytest.mark.ptoas_compile
+def test_single_aiv_group_with_native_access(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
+        word = pl.scalar.ld_dev(flags, 0)
+        pl.scalar.st_dev(flags, 1, word)
+
+    unit, files = _emit_access_bundle([vector], tmp_path, group=True)
+    [body] = unit.runtime_sources()["vector"]
+    assert "llvm.hivm.LD.DEV" in files[body] and "llvm.hivm.ST.DEV" in files[body]
+    assert files[body].startswith("; pypto.reg_spill: deny\n")
+    assert ' __asm__("vector_mix_aiv")' in files["kernels/aiv/vector.cpp"]
+
+
 @pytest.mark.ptoas_compile
 def test_native_entry_pass_dumps(tmp_path):
     if find_ptoas_binary() is None:
@@ -547,6 +752,7 @@ def test_native_entry_pass_dumps(tmp_path):
 
     @pl.function(type=pl.FunctionType.AIV)
     def publish(flags: pl.InOut[pl.Tensor[[1], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
         pl.scalar.st_dev(flags, 0, 1)
 
     bundle = codegen.PTOCodegen().generate_bundle(ir.Program([publish], "Publish", SPAN))
@@ -571,6 +777,7 @@ def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
 
     @pl.function(type=pl.FunctionType.AIC)
     def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
         value = pl.scalar.ld_dev(flags, 0)
         pl.scalar.st_dev(flags, 1, value)
 

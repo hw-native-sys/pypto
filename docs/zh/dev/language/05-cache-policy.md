@@ -384,6 +384,7 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 ```python
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.func_attr({"pto_backend": "vpto"})
     pl.scalar.st_dev(payload, 0, 42)
     pl.system.fence()
     pl.scalar.st_dev(flag, 0, 1)
@@ -391,6 +392,7 @@ def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    pl.func_attr({"pto_backend": "vpto"})
     ready = pl.scalar.ld_dev(flag, 0)
     while ready == 0:
         ready = pl.scalar.ld_dev(flag, 0)
@@ -399,10 +401,13 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     pl.scalar.st_dev(out, 0, value)
 ```
 
-对于使用这些访存操作的 A5 kernel，PyPTO 将整个 kernel 生成为 VPTO AICore
-入口。外层循环直接使用 `pto.ld_dev` 的返回值。PTOAS 0.80 和 0.81 将整个函数体
+函数属性 `pto_backend="vpto"` 为标记的 A5 AIC 或 AIV 入口选择整核 VPTO 编译。外层循环直接使用 `pto.ld_dev` 的返回值。PTOAS 0.80 和 0.81 将整个函数体
 降到 LLVM，包括 `pto.st_dev` 和显式 fence。设备侧的 `kernel_entry` 解包
 Simpler 任务参数，再按设备函数调用约定调用链接后的函数体。
+
+默认的 `pto_backend="emitc"` 支持跨核 peer buffer、分布式运行时适配器和单独编译的寄存器/SIMT helper。PyPTO 将这些依赖保留在 EmitC 调用方，每次标量访存通过
+带类型的设备函数调用执行。链接进来的标量函数包含原生 VPTO 读写操作。
+同一个编排函数也可以分别提交普通 EmitC kernel 和完整的 VPTO 轮询 kernel。
 
 ## 另请参阅
 

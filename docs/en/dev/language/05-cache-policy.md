@@ -428,6 +428,7 @@ the flag set to zero and launch the producer and consumer on separate cores.
 ```python
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.func_attr({"pto_backend": "vpto"})
     pl.scalar.st_dev(payload, 0, 42)
     pl.system.fence()
     pl.scalar.st_dev(flag, 0, 1)
@@ -435,6 +436,7 @@ def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    pl.func_attr({"pto_backend": "vpto"})
     ready = pl.scalar.ld_dev(flag, 0)
     while ready == 0:
         ready = pl.scalar.ld_dev(flag, 0)
@@ -443,11 +445,19 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     pl.scalar.st_dev(out, 0, value)
 ```
 
-PyPTO emits the entire A5 kernel containing these accesses as a VPTO AICore
-entry. The outer loop consumes the result of `pto.ld_dev` directly. PTOAS 0.80
+The function attribute `pto_backend="vpto"` selects whole-kernel VPTO compilation
+for each annotated A5 AIC or AIV entry. The outer loop consumes the result of
+`pto.ld_dev` directly. PTOAS 0.80
 and 0.81 lower the body to LLVM, including `pto.st_dev` and explicit fences.
 At the device boundary, `kernel_entry` unpacks the Simpler task arguments and
 calls the linked body using the device function ABI.
+
+The default `pto_backend="emitc"` supports cross-core peer buffers, distributed
+runtime adapters and separately compiled register/SIMT helpers. PyPTO
+keeps those dependencies in the EmitC caller and emits a typed device call for
+each access. The linked scalar function contains the native VPTO load or store.
+An ordinary EmitC kernel and a whole VPTO polling kernel can also be submitted
+as separate tasks in the same orchestration.
 
 ## See Also
 

@@ -802,19 +802,6 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // Generate entry and GenerateFunction
 // ========================================================================
 
-namespace {
-class DeviceAccessFinder : public ir::IRVisitor {
- public:
-  bool found = false;
-
- protected:
-  void VisitExpr_(const ir::CallPtr& op) override {
-    found |= ir::IsOp(op, "scalar.ld_dev") || ir::IsOp(op, "scalar.st_dev");
-    ir::IRVisitor::VisitExpr_(op);
-  }
-};
-}  // namespace
-
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
   separate_vf_ = false;
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
@@ -838,6 +825,39 @@ void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
   }
 }
 
+std::string PTOCodegen::RegisterScalarAccess(const std::string& bits, bool load) {
+  CHECK(separate_vf_) << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
+  const bool cube = IsAICFunction();
+  const std::string core = cube ? "aic" : "aiv";
+  const std::string name = std::string("__pypto_") + (load ? "ld_dev_" : "st_dev_") + bits + "_" + core;
+  const auto symbol = name + "_mix_" + core;
+  RecordEntryHelperUse(name);
+  if (scalar_access_declarations_.count(symbol)) return symbol;
+
+  const auto ptr = "!pto.ptr<" + bits + ">";
+  const auto result = load ? " -> " + bits : "";
+  scalar_access_declarations_.emplace(symbol,
+                                      "(" + ptr + ", index" + (load ? "" : ", " + bits) + ")" + result);
+  VFHelper helper;
+  helper.kind = "scalar";
+  helper.symbol = name;
+  helper.adapter_symbol = symbol;
+  std::ostringstream source;
+  source
+      << R"(module attributes {pto.target_arch = "a5", pto.backend = "vpto", pto.kernel_kind = #pto.kernel_kind<)"
+      << (cube ? "cube" : "vector") << ">} {\n  func.func @" << name << "(%p: " << ptr << ", %i: index"
+      << (load ? "" : ", %v: " + bits) << ")" << result << " attributes {pto.aicore} {\n    ";
+  if (load) {
+    source << "%v = pto.ld_dev %p[%i] : " << ptr << ", index -> " << bits << "\n    return %v : " << bits;
+  } else {
+    source << "pto.st_dev %v, %p[%i] : " << ptr << ", index, " << bits << "\n    return";
+  }
+  source << "\n  }\n}\n";
+  helper.source = source.str();
+  vf_helpers_.push_back(std::move(helper));
+  return symbol;
+}
+
 std::string PTOCodegen::GenerateNativeEntry(const FunctionPtr& func, const ProgramPtr& program) {
   // Each entry needs its own target and kernel ABI even if a grouped task
   // registers an EmitC sibling. Keep device helper definitions in scope.
@@ -857,6 +877,7 @@ std::string PTOCodegen::GenerateNativeEntry(const FunctionPtr& func, const Progr
 std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
   ir::return_lineage::ScopedTraceCache lineage_cache;
   vf_helpers_.clear();
+  scalar_access_declarations_.clear();
   c2v_release_symbols_.clear();
   vf_program_ = program;
   // A separately emitted unit shares Function/Var identities with its full
@@ -940,13 +961,21 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     // Keep empty entries as well, so consumers can distinguish an emitted
     // function with no helper dependencies from a missing ownership record.
     entry_helpers_.try_emplace(func->name_);
-    DeviceAccessFinder device_access;
-    if (!native_device_entry_) device_access.VisitStmt(func->body_);
-    if (device_access.found) {
+    const auto entry_backend = func->GetAttr<std::string>("pto_backend", "emitc");
+    CHECK_SPAN(entry_backend == "emitc" || entry_backend == "vpto", func->span_)
+        << "pto_backend must be 'emitc' or 'vpto', got '" << entry_backend << "'";
+    if (!native_device_entry_ && entry_backend == "vpto") {
+      CHECK_SPAN(target_arch == "a5" &&
+                     (func->func_type_ == ir::FunctionType::AIC || func->func_type_ == ir::FunctionType::AIV),
+                 func->span_)
+          << "pto_backend='vpto' requires an A5 AIC or AIV kernel";
+      CHECK_SPAN(!backend::AnalyzeAscendKernelAbi(func, *backend_).uses_raw_dispatch_args, func->span_)
+          << "Deferred completion and URMA runtime adapters require pto_backend='emitc'";
       auto source = GenerateNativeEntry(func, program);
       if (!separate_vf_) {
-        if (incore_count == 1) return source;
-        stream_ << source;
+        CHECK_SPAN(incore_count == 1, func->span_)
+            << "Multi-entry codegen with a VPTO kernel requires generate_bundle for separate PTO modules";
+        return source;
       } else {
         VFHelper entry;
         entry.kind = "aicore";
@@ -988,13 +1017,16 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   EmitDeferredCompletionAdapterDeclaration();
   EmitUrmaTransferAdapterDeclarations();
+  for (const auto& [symbol, signature] : scalar_access_declarations_) {
+    stream_ << "  func.func private @" << symbol << signature << "\n";
+  }
   for (const auto& helper : vf_helpers_) {
     if (helper.kind == "aicore") continue;
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
           << "Reserved VF helper/adapter symbol: " << func->name_;
     }
-    EmitVFAdapter(helper);
+    if (helper.kind != "scalar") EmitVFAdapter(helper);
   }
 
   stream_ << "}\n";

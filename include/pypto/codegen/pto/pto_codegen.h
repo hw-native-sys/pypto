@@ -84,7 +84,7 @@ std::vector<ir::VarPtr> CollectTensorShapeDynVars(const ir::FunctionPtr& func);
 /// caller retains storage handles for PTOAS sync; the separate VPTO helper
 /// receives UB/GM pointers. Effects conservatively cover the entire storage.
 struct VFHelper {
-  /// Artifact kind: "vf", "simt", or "aicore" for a whole VPTO kernel body.
+  /// "vf", "simt", "aicore" (whole native entry), or "scalar" (native device access).
   std::string kind = "vf";
   std::string symbol;
   std::string adapter_symbol;
@@ -916,6 +916,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Check if the current function is an AIC (Cube) function
    */
   [[nodiscard]] bool IsAICFunction() const;
+  std::string RegisterScalarAccess(const std::string& bits, bool load);
   [[nodiscard]] bool IsNativeDeviceEntry() const { return native_device_entry_; }
 
   /**
@@ -975,6 +976,7 @@ class PTOCodegen : public CodegenBase {
   std::string squeeze_pointer_type_;
   // A native AICore entry is compiled with VPTO and called by the runtime ABI wrapper.
   bool native_device_entry_ = false;
+  std::map<std::string, std::string> scalar_access_declarations_;
   bool separate_vf_ = false;
   bool supported_vf_entries_ = false;
   std::vector<VFHelper> vf_helpers_;

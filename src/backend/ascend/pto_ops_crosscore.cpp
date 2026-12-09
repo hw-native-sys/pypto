@@ -980,12 +980,16 @@ void RegisterCrossCoreOps(Backend& backend, AscendPtoTarget pto_target,
   });
 
   reg("system.reserve_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+    CHECK_SPAN(!AsPto(codegen).IsNativeDeviceEntry(), op->span_)
+        << "Cross-core peer buffers require pto_backend='emitc' to plan both entries together";
     pto_ops_detail::EmitPeerReserve(op, AsPto(codegen));
     return std::string("");
   });
 
   reg("system.import_peer_buffer", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     auto& codegen = AsPto(codegen_base);
+    CHECK_SPAN(!codegen.IsNativeDeviceEntry(), op->span_)
+        << "Cross-core peer buffers require pto_backend='emitc' to plan both entries together";
     INTERNAL_CHECK_SPAN(op->args_.size() == 0, op->span_)
         << "import_peer_buffer takes no arguments, got " << op->args_.size();
 

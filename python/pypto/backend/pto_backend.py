@@ -2346,10 +2346,10 @@ class _CodegenUnit:
 
     def runtime_sources(self) -> dict[str, list[str]]:
         paths = {
-            h.symbol: f"vpto/{self.name}/{h.symbol}.{'ll' if h.kind == 'aicore' else 'pto'}"
+            h.symbol: f"vpto/{self.name}/{h.symbol}.{'ll' if h.kind in ('aicore', 'scalar') else 'pto'}"
             for h in self.helpers
         }
-        return {name: [paths[symbol] for symbol in symbols] for name, symbols in self.entry_helpers.items()}
+        return {f.name: [paths[symbol] for symbol in self.entry_helpers.get(f.name, [])] for f in self.funcs}
 
 
 @dataclass
@@ -2362,42 +2362,87 @@ class _EmitResult:
     error: Exception | None = None
 
 
-def _emit_native_entry(
+def _emit_native_llvm(
     files: dict[str, str],
     unit: _CodegenUnit,
-    func: _ir_core.Function,
+    helper: _codegen_core.VFHelper,
+    symbol: str,
     output_dir: str,
     memory_planner: _passes.MemoryPlanner,
     sync_strategy: _passes.AutoSyncStrategy,
     dump_passes: bool,
-    group_uses_spmd: bool,
 ) -> None:
-    """Lower the entire entry and link it behind the same dispatch wrapper as other tasks."""
     from pypto.runtime import _vpto  # noqa: PLC0415
 
-    stem = f"vpto/{unit.name}/{func.name}"
+    stem = f"vpto/{unit.name}/{helper.symbol}"
     path = Path(output_dir, stem + ".pto")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(files[stem + ".pto"])
     llvm = path.with_suffix(".ll")
     flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy)
     if dump_passes:
-        dump_dir = Path(output_dir, "ptoas_passes", unit.name, func.name).resolve()
+        dump_dir = Path(output_dir, "ptoas_passes", unit.name, helper.symbol).resolve()
         dump_dir.mkdir(parents=True, exist_ok=True)
-        # VPTO's threaded pass manager supports per-operation IR tree dumps.
         flags.extend(["--mlir-print-ir-after-all", f"--mlir-print-ir-tree-dir={dump_dir}"])
     _run_ptoas(str(path), str(llvm), ptoas_flags=[*flags, _vpto.LLVM_IR_FLAG])
-    core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
-    symbol = f"{func.name}_mix_{core}"
-    files[stem + ".ll"] = _vpto.device_callable_llvm(llvm.read_text(), symbol)
-    llvm.write_text(files[stem + ".ll"])
-    files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
-        func,
-        "",
-        native_symbol=symbol,
-        group_uses_spmd=group_uses_spmd,
-        uses_reg_saturation=func.name in unit.entry_uses_reg_saturation,
-    )
+    body = _vpto.device_callable_llvm(llvm.read_text(), symbol, scalar_access=helper.kind == "scalar")
+    if helper.kind == "aicore" and not unit.allow_reg_spill:
+        body = _vpto.LLVM_REG_SPILL_DENY_MARKER + "\n" + body
+    files[stem + ".ll"] = body
+    llvm.write_text(body)
+
+
+def _emit_native_artifacts(
+    files: dict[str, str],
+    unit: _CodegenUnit,
+    native_entries: dict[str, _codegen_core.VFHelper],
+    output_dir: str,
+    memory_planner: _passes.MemoryPlanner,
+    sync_strategy: _passes.AutoSyncStrategy,
+    dump_ptoas_passes: bool,
+    group_uses_spmd: bool,
+    skip_ptoas: bool,
+) -> None:
+    if skip_ptoas:
+        for func in unit.funcs:
+            if func.name in native_entries:
+                path = _get_kernel_output_path(func, "pto")
+                if unit.is_group and len(unit.funcs) == 1:
+                    path = f"kernels/{unit.name}.pto"
+                files[path] = native_entries[func.name].source
+        return
+    for helper in (h for h in unit.helpers if h.kind == "scalar"):
+        _emit_native_llvm(
+            files,
+            unit,
+            helper,
+            helper.adapter_symbol,
+            output_dir,
+            memory_planner,
+            sync_strategy,
+            dump_ptoas_passes,
+        )
+    for func in unit.funcs:
+        if func.name in native_entries:
+            core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
+            symbol = f"{func.name}_mix_{core}"
+            _emit_native_llvm(
+                files,
+                unit,
+                native_entries[func.name],
+                symbol,
+                output_dir,
+                memory_planner,
+                sync_strategy,
+                dump_ptoas_passes,
+            )
+            files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
+                func,
+                "",
+                native_symbol=symbol,
+                group_uses_spmd=group_uses_spmd,
+                uses_reg_saturation=func.name in unit.entry_uses_reg_saturation,
+            )
 
 
 def _emit_unit(
@@ -2416,8 +2461,8 @@ def _emit_unit(
     local_files: dict[str, str] = {}
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
-    native_entries = {h.symbol for h in unit.helpers if h.kind == "aicore"}
-    helpers = [h for h in unit.helpers if h.kind != "aicore"]
+    native_entries = {h.symbol: h for h in unit.helpers if h.kind == "aicore"}
+    helpers = [h for h in unit.helpers if h.kind in ("vf", "simt")]
     for helper in unit.helpers:
         policy = (
             f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
@@ -2426,6 +2471,7 @@ def _emit_unit(
         )
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
     if helpers:
+        helper_symbols = {h.symbol for h in helpers}
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
         )
@@ -2434,7 +2480,9 @@ def _emit_unit(
                 {
                     "schema_version": 5,
                     "entry_helpers": {
-                        name: deps for name, deps in unit.entry_helpers.items() if name not in native_entries
+                        name: [symbol for symbol in deps if symbol in helper_symbols]
+                        for name, deps in unit.entry_helpers.items()
+                        if name not in native_entries
                     },
                     "target": "a5",
                     "core_type": "aiv",
@@ -2489,18 +2537,17 @@ def _emit_unit(
             _check_ptoas_version(ptoas_bin)
         ordinary = [func for func in unit.funcs if func.name not in native_entries]
         group_uses_spmd = unit.is_group and any(_uses_spmd_block_ops(f) for f in unit.funcs)
-        for func in unit.funcs:
-            if func.name in native_entries:
-                _emit_native_entry(
-                    local_files,
-                    unit,
-                    func,
-                    output_dir,
-                    memory_planner,
-                    sync_strategy,
-                    dump_ptoas_passes,
-                    group_uses_spmd,
-                )
+        _emit_native_artifacts(
+            local_files,
+            unit,
+            native_entries,
+            output_dir,
+            memory_planner,
+            sync_strategy,
+            dump_ptoas_passes,
+            group_uses_spmd,
+            skip_ptoas,
+        )
         if unit.is_group and ordinary:
             _emit_group_output(
                 local_files,
@@ -3046,28 +3093,37 @@ def _generate_pto_bundle(
         generator = _codegen_core.PTOCodegen()
         generator.set_scalar_offset_program(program)
     emit_tile_addr = memory_planner != _passes.MemoryPlanner.PTOAS
-    if skip_ptoas:
-        return (
-            generator.generate(program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc),
-            (),
-            {},
-        )
-    if uses_native_fp4_mx(program):
+    if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
         program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc
     )
+    if skip_ptoas:
+        # A compilation with multiple backends exports one PTO module per
+        # target. Keep the existing combined VF/SIMT listing for diagnostics.
+        if not bundle.helpers:
+            return bundle.caller_source, (), {}
+        if all(h.kind in ("vf", "simt") for h in bundle.helpers):
+            return (
+                generator.generate(program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc),
+                (),
+                {},
+            )
+        return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
     if bundle.helpers:
         entries = [f for f in program.functions.values() if _ir_core.is_incore_type(f.func_type)]
-        if is_group:
-            if any(h.kind == "simt" for h in bundle.helpers):
-                raise ValueError("SIMT execution does not yet support grouped functions")
-            if len(entries) != 2 or {f.func_type for f in entries} != {
-                _ir_core.FunctionType.AIC,
-                _ir_core.FunctionType.AIV,
-            }:
-                raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
+        if is_group and any(h.kind == "simt" for h in bundle.helpers):
+            raise ValueError("SIMT execution does not yet support grouped functions")
         if any(h.kind == "vf" for h in bundle.helpers):
+            if is_group and (
+                len(entries) != 2
+                or {f.func_type for f in entries}
+                != {
+                    _ir_core.FunctionType.AIC,
+                    _ir_core.FunctionType.AIV,
+                }
+            ):
+                raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
             if not is_group and len(entries) != 1:
                 raise ValueError("VF execution does not yet support ungrouped peer functions")
             if memory_planner != _passes.MemoryPlanner.PYPTO:

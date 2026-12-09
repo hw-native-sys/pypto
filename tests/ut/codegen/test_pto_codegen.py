@@ -1079,6 +1079,7 @@ def test_native_scalar_device_integer_widths(core, width, signed, tmp_path):
 class Width:
     @pl.function(type=pl.FunctionType.{core})
     def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
+        pl.func_attr({{"pto_backend": "vpto"}})
         value = pl.scalar.ld_dev(flags, i)
         pl.scalar.st_dev(flags, 0, value)
 """)
@@ -1098,6 +1099,7 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
 
     @pl.function(type=core)
     def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
         while pl.scalar.ld_dev(flags, 0) == 0 and pl.get_block_idx() == 0:
             pl.scalar.st_dev(out, 1, 42)
 
@@ -1120,6 +1122,7 @@ def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
 
     @pl.function(type=pl.FunctionType.AIV)
     def poll_view(flags: pl.Tensor[[8], pl.INT32]):
+        pl.func_attr({"pto_backend": "vpto"})
         i = 0
         while pl.scalar.ld_dev(pl.tensor.view(flags, [8 - i], offsets=[i]), 0) == 0:
             i = (i + 1) % 8
@@ -1142,6 +1145,7 @@ def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
         payload: pl.Tensor[[1, 32], pl.FP32],
         out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
     ):
+        pl.func_attr({"pto_backend": "vpto"})
         ready = pl.scalar.ld_dev(flag, 0)
         while ready == 0:
             ready = pl.scalar.ld_dev(flag, 0)
@@ -1161,6 +1165,7 @@ def test_scalar_device_poll_break_exits_before_next_load(tmp_path):
 
     @pl.function(type=pl.FunctionType.AIV)
     def poll_bounded(flags: pl.Tensor[[8], pl.INT32]):
+        pl.func_attr({"pto_backend": "vpto"})
         i = 0
         while pl.scalar.ld_dev(flags, i) == 0:
             i = i + 1

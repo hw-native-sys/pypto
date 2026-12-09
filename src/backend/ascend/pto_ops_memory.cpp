@@ -1025,29 +1025,39 @@ static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, cons
     address = cg.NewTemp();
     cg.Emit(address + " = pto.castptr " + base + " : !pto.ptr<" + type + "> -> " + pointer);
   }
+  const bool load = value.empty();
+  const auto loaded = load && type != bits ? cg.NewTemp() : result;
+  if (!load && type != bits) {
+    auto converted = cg.NewTemp();
+    cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
+    value = converted;
+  }
   const auto operand = address + "[" + offset + "] : " + pointer + ", index";
-  if (value.empty()) {
-    const auto loaded = type == bits ? result : cg.NewTemp();
+  if (!cg.IsNativeDeviceEntry()) {
+    const auto symbol = cg.RegisterScalarAccess(bits, load);
+    const auto args = address + ", " + offset;
+    const auto params = pointer + ", index";
+    if (load) {
+      cg.Emit(loaded + " = func.call @" + symbol + "(" + args + ") : (" + params + ") -> " + bits);
+    } else {
+      cg.Emit("func.call @" + symbol + "(" + args + ", " + value + ") : (" + params + ", " + bits +
+              ") -> ()");
+    }
+  } else if (load) {
     cg.Emit(loaded + " = pto.ld_dev " + operand + " -> " + bits);
-    // PTOAS 0.80/0.81 model ld_dev as a plain memory read and can erase an
-    // otherwise effect-free polling loop. Consume the sample in a compiler
-    // barrier. Bisheng accepts an i64 scalar constraint and emits no instruction.
+    // PTOAS 0.80/0.81 model ld_dev as a plain read. Keep each polling sample
+    // observable to the compiler. Bisheng emits no instruction for the barrier.
     auto sample = loaded;
     if (dtype.GetBit() < 64) {
       sample = cg.NewTemp();
       cg.Emit(sample + " = arith.extui " + loaded + " : " + bits + " to i64");
     }
-    cg.Emit("llvm.inline_asm has_side_effects \"\", \"l,~{memory}\" " + sample + " : (i64) -> ()");
-    if (type != bits) {
-      cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
-    }
+    cg.Emit(R"(llvm.inline_asm has_side_effects "", "l,~{memory}" )" + sample + " : (i64) -> ()");
   } else {
-    if (type != bits) {
-      const auto converted = cg.NewTemp();
-      cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
-      value = converted;
-    }
     cg.Emit("pto.st_dev " + value + ", " + operand + ", " + bits);
+  }
+  if (load && type != bits) {
+    cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
   }
 }
 

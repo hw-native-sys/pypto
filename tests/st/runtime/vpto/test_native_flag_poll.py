@@ -10,12 +10,12 @@
 """Cross-core release/acquire handshake through the persistent A5 task ABI."""
 
 import os
+import sys
 from pathlib import Path
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
 from pypto.backend import BackendType
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 
@@ -23,12 +23,13 @@ pytestmark = pytest.mark.platforms("a5", reason="Native scalar GM accesses requi
 
 
 def _compile_poll(core, directory):
-    @pl.function(type=core)
+    @pl.jit.incore(level=core)
     def poll(
         flags: pl.InOut[pl.Tensor[[3], pl.INT32]],
         result: pl.Out[pl.Tensor[[2], pl.INT32]],
         payload: pl.Scalar[pl.INT32],
     ) -> tuple[pl.Tensor[[3], pl.INT32], pl.Tensor[[2], pl.INT32]]:
+        pl.func_attr({"pto_backend": "vpto"})
         if pl.get_block_idx() == 0:
             # The consumer takes its first sample before allowing the producer to publish.
             entered = pl.scalar.ld_dev(flags, 2)
@@ -57,7 +58,7 @@ def _compile_poll(core, directory):
                 pl.scalar.st_dev(result, 1, -1)
         return flags, result
 
-    @pl.function(type=pl.FunctionType.Orchestration)
+    @pl.jit
     def main(
         flags: pl.InOut[pl.Tensor[[3], pl.INT32]],
         result: pl.Out[pl.Tensor[[2], pl.INT32]],
@@ -67,17 +68,16 @@ def _compile_poll(core, directory):
             flags, result = poll(flags, result, payload)
         return flags, result
 
-    program = ir.Program([poll, main], "Handshake", ir.Span.unknown())
-    return ir.compile(
-        program,
-        output_dir=str(directory),
-        dump_passes=False,
-        backend_type=BackendType.Ascend950,
-        execution_mode=ExecutionMode.ONBOARD,
+    return main.compile(
+        config=RunConfig(
+            backend_type=BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            save_kernels_dir=str(directory),
+        )
     )
 
 
-@pytest.mark.parametrize("core", [pl.FunctionType.AIC, pl.FunctionType.AIV])
+@pytest.mark.parametrize("core", [pl.Level.AIC, pl.Level.AIV])
 def test_persistent_scalar_flag_poll(core, tmp_path):
     if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
         pytest.skip("Set PYPTO_RUN_VPTO_ONBOARD=1 and PYPTO_VPTO_DEVICE_ID to run on A5")
@@ -101,3 +101,7 @@ def _run_handshake(compiled, device_id):
             handle(flags, result, payload)
             assert result.tolist() == [0, payload]
             assert flags.tolist() == [1, payload, 1]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
