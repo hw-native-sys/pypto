@@ -257,7 +257,7 @@ def test_fp8_identity_reshape_preserves_narrowed_valid_rows():
 
     def tensor_body(ib, inputs):
         value = ib.let("value", tensor_ops.cast(inputs[0], dtype))
-        return ib.let("result", tensor_ops.reshape(value, shape, valid_shape=valid))
+        return ib.let("result", tensor_ops.reshape(value, [64, 32], valid_shape=[32, 32]))
 
     def tile_body(ib, inputs):
         value = ib.let("value", tile_ops.cast(inputs[0], dtype))
