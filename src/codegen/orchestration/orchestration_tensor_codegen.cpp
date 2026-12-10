@@ -303,7 +303,7 @@ std::vector<size_t> OrchestrationStmtCodegen::CollectOutIndices(const FunctionPt
 }
 
 // Return-position -> callee param-index map, read straight off the callee's
-// ReturnStmt or external-return contract (pointer identity), memoized per callee.
+// ReturnStmt or the writable tensor slots of an extern signature, memoized per callee.
 // Pipeline IR satisfies IRProperty::ReturnParamsExplicit, making this a lookup
 // rather than an analysis. An ambiguous extern declaration raises here: it must
 // never enter the legacy positional fallback for non-external open IR.
@@ -679,23 +679,7 @@ bool OrchestrationStmtCodegen::IsSubmitCall(const CallPtr& call) {
 /// ``task_<idx>_outs.task_id()`` and registered in ``manual_task_id_map_``
 /// so a downstream ``deps=[tid]`` resolves to it.
 ///
-/// For the Out/InOut tuple elements, the aliasing target depends on which
-/// coverage region the callee param falls in (see Submit::args_ in
-/// include/pypto/ir/expr.h) — *caller-allocated* (in Submit's original,
-/// non-ctx args) or *runtime-allocated* (callee param index >= original
-/// arg count):
-///   - Caller-allocated (param_idx < original arg count): alias to
-///     ``call->args_[param_idx]`` — the original tensor variable the user
-///     passed in. The runtime's ``TaskOutputTensors`` stores only
-///     ``add_output`` entries (see runtime/.../types.h — "Only
-///     runtime-created outputs are stored here"), so ``add_inout`` /
-///     in-args ``add_output(Tensor&)`` slots do **not** appear in
-///     ``task_<idx>_outs`` and ``get_ref`` would skip past them or assert.
-///   - Runtime-allocated (param_idx >= original arg count): alias to
-///     ``task_<idx>_outs.get_ref(runtime_out_pos)`` where
-///     ``runtime_out_pos = param_idx - original_arg_count`` because
-///     ``BuildTaskParams`` appends one synth ``add_output`` per callee Out
-///     before the materialized CommCtx suffix, in callee param order.
+/// Each tensor result aliases the argument supplied for its returned parameter.
 void OrchestrationStmtCodegen::GenerateSubmitReturnAliases(const CallPtr& call, int task_idx,
                                                            const Var* result_var) {
   auto tuple_key_it = tuple_var_to_key_.find(result_var);
@@ -711,12 +695,6 @@ void OrchestrationStmtCodegen::GenerateSubmitReturnAliases(const CallPtr& call, 
   FunctionPtr callee = program_->GetFunction(call->op_->name_);
   INTERNAL_CHECK_SPAN(callee != nullptr, call->span_)
       << "Internal error: submit callee '" << call->op_->name_ << "' not found";
-  const size_t ctx_count = CountTrailingCommCtxParams(callee);
-  INTERNAL_CHECK_SPAN(call->args_.size() >= ctx_count, call->span_)
-      << "Submit to '" << call->op_->name_ << "' has " << call->args_.size()
-      << " args, fewer than the materialized CommCtx suffix size " << ctx_count << ".";
-  const size_t original_arg_count = call->args_.size() - ctx_count;
-
   // Prefer the precise return-position -> callee param map (handles an InOut
   // param written in place but not returned — issue #1573). Fall back to the
   // direction-based tail heuristic when the map is not fully trustworthy
@@ -776,28 +754,11 @@ void OrchestrationStmtCodegen::GenerateSubmitReturnAliases(const CallPtr& call, 
     }
     if (!effective_uses_.count(elem.var)) continue;
     size_t param_idx = *param_idx_opt;
-    INTERNAL_CHECK_SPAN(param_idx < callee->params_.size(), call->span_)
+    INTERNAL_CHECK_SPAN(param_idx < call->args_.size(), call->span_)
         << "Internal error: resolved param_idx " << param_idx << " out of range for " << call->op_->name_
-        << " (has " << callee->params_.size() << " params)";
+        << " (has " << call->args_.size() << " arguments)";
     std::string elem_name = ReserveVarEmitName(elem.var);
-    if (param_idx < original_arg_count) {
-      // Caller-allocated: the param was passed positionally as an arg.
-      // Alias to the arg's emit name — runtime tracks producer via the
-      // submitted task, but TaskOutputTensors does NOT contain this slot.
-      EmitTensorAlias(elem.var, elem_name, call, param_idx);
-    } else {
-      // Runtime-allocated: BuildTaskParams synthesised an add_output for
-      // this param at runtime output position (param_idx - original_arg_count).
-      RecordTensorAllocation(elem_name);
-      size_t runtime_out_pos = param_idx - original_arg_count;
-      std::string source =
-          "task_" + std::to_string(task_idx) + "_outs.get_ref(" + std::to_string(runtime_out_pos) + ")";
-      if (IsMutableTensorNameInCurrentScope(elem_name)) {
-        EmitIndentedLine(elem_name + " = " + source + ";");
-      } else {
-        EmitIndentedLine("const Tensor& " + elem_name + " = " + source + ";");
-      }
-    }
+    EmitTensorAlias(elem.var, elem_name, call, param_idx);
   }
 }
 

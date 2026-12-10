@@ -34,10 +34,8 @@ Binding uses the original signature before adding output parameters. Tensor
 parameters also map to their actual arguments, so private wrapper outputs acquired
 from richer child signatures can safely use expressions such as `tensor.dim(x, 0)`.
 Each materialized output is then bound to its new storage before instantiating later
-output and result types. This also covers omitted original Out parameters, without
-recursively substituting inside caller expressions. Calls that
-need no output storage keep their existing arguments and caller-coordinate result
-types; runtime-allocated Submit outputs remain omitted. Each Spmd/Group forwarding
+output and result types. Calls that need no new storage keep their arguments and
+caller-coordinate result types. Each Spmd/Group forwarding
 layer uses its own caller coordinates. Richer signatures retain their
 existing lowering path and dedup identity guards.
 
@@ -208,8 +206,7 @@ parameters for the storage needed at that call site, and forwards them to the
 callee. Separate calls receive separate storage. No `tensor.create` is inserted
 inside a wrapper, and internal outputs do not extend its logical return tuple.
 
-For a `Submit`, any pre-existing omitted-Out gap is filled before inserting new
-outputs, including when the callee gained no new output. New outputs precede
+For both `Call` and `Submit`, new outputs precede
 trailing communication contexts. Argument-position attributes are adjusted and
 the Submit's TaskId result is preserved.
 

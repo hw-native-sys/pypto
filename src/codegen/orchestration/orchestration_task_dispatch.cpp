@@ -254,15 +254,6 @@ std::set<const Var*> OrchestrationStmtCodegen::CollectDumpVarSet(const CallPtr& 
   return out;
 }
 
-size_t OrchestrationStmtCodegen::CountTrailingCommCtxParams(const FunctionPtr& callee_func) const {
-  size_t ctx_count = 0;
-  while (ctx_count < callee_func->params_.size() &&
-         IsA<CommCtxType>(callee_func->params_[callee_func->params_.size() - 1 - ctx_count]->GetType())) {
-    ++ctx_count;
-  }
-  return ctx_count;
-}
-
 /// Return the ``ParamEntry::value`` strings to pass to ``Arg::dump(...)``.
 /// An entry is selected when its arg's Var was marked via ``kAttrDumpVars``
 /// (``p.dump``, set by VarPtr identity in the param builders). Scalar entries
@@ -294,48 +285,6 @@ void OrchestrationStmtCodegen::EmitSelectiveDumpCall(const std::string& task_var
   }
   oss << ");";
   EmitIndentedLine(oss.str());
-}
-
-/// For a Submit's Out param at callee position `param_idx` that is *not*
-/// passed in Submit::args_, emit a TensorCreateInfo declaration the runtime
-/// can use to allocate the output, and return the ParamEntry that consumes
-/// it via `add_output(<ci>)`. The runtime's TaskOutputTensors exposes
-/// allocated outputs via `get_ref(i)` in add_output / add_inout order, so
-/// this entry's runtime position is determined by where it lands in the
-/// caller's `params` vector relative to other tensor entries.
-OrchestrationStmtCodegen::ParamEntry OrchestrationStmtCodegen::EmitSubmitSynthOutputEntry(
-    const FunctionPtr& callee_func, size_t param_idx) {
-  const auto& param = callee_func->params_[param_idx];
-  auto tensor_ty = As<TensorType>(param->GetType());
-  INTERNAL_CHECK_SPAN(tensor_ty, param->span_)
-      << "Submit synthesised output for callee '" << callee_func->name_ << "' param[" << param_idx
-      << "] must have TensorType, got " << param->GetType()->TypeName();
-  const size_t ndim = tensor_ty->shape_.size();
-  std::string ci_var = "params_t" + std::to_string(task_counter_) + "_synth_out_" + std::to_string(param_idx);
-  {
-    std::ostringstream shapes;
-    shapes << "uint32_t " << ci_var << "_shapes[" << ndim << "] = {";
-    for (size_t i = 0; i < ndim; ++i) {
-      if (i > 0) shapes << ", ";
-      std::string dim_str = GenerateExprString(tensor_ty->shape_[i]);
-      if (!As<ConstInt>(tensor_ty->shape_[i])) {
-        dim_str = "static_cast<uint32_t>(" + dim_str + ")";
-      }
-      shapes << dim_str;
-    }
-    shapes << "};";
-    EmitIndentedLine(shapes.str());
-  }
-
-  // This CI is synthesised for a callee Out param the caller never passed (a
-  // runtime-allocated output). Its buffer arrives uninitialised: the runtime
-  // dropped TensorCreateInfo's create-info fill, so no orchestration-side
-  // pre-fill exists on any tensor.create path either. A kernel that reads
-  // before writing must be ordered after a seeding kernel.
-  EmitIndentedLine("TensorCreateInfo " + ci_var + "(" + ci_var + "_shapes, " + std::to_string(ndim) + ", " +
-                   GetRuntimeDataTypeString(tensor_ty->dtype_) + ");");
-
-  return {ArgDirection::Output, ci_var};
 }
 
 // Map an IR ArgDirection to the runtime ArgDirection enum name used by the
@@ -386,28 +335,17 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
       << " but args size " << call->args_.size()
       << ". DeriveCallDirections must run before orchestration codegen.";
 
-  // Args use positional identity mapping against the callee param list
-  // (args_[i] ↔ params_[i]) in both kinds. The difference is *coverage*:
-  //   - Call: args_.size() == params_.size() (full coverage).
-  //   - Submit: args_.size() <= params_.size(). NOT a plain prefix once
-  //     MaterializeDistTensorCtx has run: args_ is the caller-supplied
-  //     prefix *plus* the trailing CommCtx suffix, whose params grew
-  //     alongside the call site. The gap between them — callee params
-  //     [original_arg_count .. original_param_count) below — is the
-  //     runtime-allocated outputs, which must be Out; no arg is passed, so
-  //     we synth an add_output(TensorCreateInfo) entry for each, in callee
-  //     param order, before emitting the CommCtx args. That ordering is
-  //     what makes GenerateSubmitReturnAliases' get_ref(param_idx -
-  //     original_arg_count) correct.
-  // Canonical statement: Submit::args_ in include/pypto/ir/expr.h; see also
-  // `.claude/rules/pass-submit-awareness.md` §5.
+  INTERNAL_CHECK_SPAN(call->args_.size() == callee_func->params_.size(), call->span_)
+      << "Call to '" << callee_name << "' has " << call->args_.size() << " args but callee declares "
+      << callee_func->params_.size() << " parameters.";
+
   // Selective dump (``pl.dump_tag`` / ``dumps=``):
   // ``kAttrDumpVars`` lists the arg Vars to mark via ``Arg::dump``. Match by
   // VarPtr identity against each arg — never by name.
   std::set<const Var*> dump_var_set = CollectDumpVarSet(call);
 
   params.reserve(callee_func->params_.size());
-  auto push_call_arg = [&](size_t arg_idx) {
+  for (size_t arg_idx = 0; arg_idx < call->args_.size(); ++arg_idx) {
     params.push_back(BuildOneArgParam(call, callee_name, call_arg_directions, arg_idx));
     // Graph arguments retain their value category: to_u64(float_var) is an
     // rvalue and would declare a changing float static instead of dynamic.
@@ -422,42 +360,6 @@ std::vector<OrchestrationStmtCodegen::ParamEntry> OrchestrationStmtCodegen::Buil
         params.back().dump = dump_var_set.count(v.get()) > 0;
       }
     }
-  };
-  if (IsSubmitCall(call)) {
-    INTERNAL_CHECK_SPAN(call->args_.size() <= callee_func->params_.size(), call->span_)
-        << "Submit to '" << callee_name << "' has args_ size " << call->args_.size()
-        << " but callee has only " << callee_func->params_.size() << " params.";
-    const size_t ctx_count = CountTrailingCommCtxParams(callee_func);
-    INTERNAL_CHECK_SPAN(call->args_.size() >= ctx_count, call->span_)
-        << "Submit to '" << callee_name << "' has " << call->args_.size()
-        << " args, fewer than the materialized CommCtx suffix size " << ctx_count << ".";
-    const size_t original_arg_count = call->args_.size() - ctx_count;
-    const size_t original_param_count = callee_func->params_.size() - ctx_count;
-    for (size_t arg_idx = 0; arg_idx < original_arg_count; ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-    for (size_t param_idx = original_arg_count; param_idx < original_param_count; ++param_idx) {
-      INTERNAL_CHECK_SPAN(callee_func->param_directions_[param_idx] == ParamDirection::Out,
-                          callee_func->params_[param_idx]->span_)
-          << "Submit to '" << callee_name << "' missing positional arg for callee param[" << param_idx
-          << "] which is declared " << ParamDirectionToString(callee_func->param_directions_[param_idx])
-          << " (only Out params may be runtime-allocated).";
-      params.push_back(EmitSubmitSynthOutputEntry(callee_func, param_idx));
-    }
-    for (size_t arg_idx = original_arg_count; arg_idx < call->args_.size(); ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-  } else {
-    for (size_t arg_idx = 0; arg_idx < call->args_.size(); ++arg_idx) {
-      push_call_arg(arg_idx);
-    }
-    // Plain Call: full coverage required (args.size() == callee params).
-    // The trivial `params.size() == call->args_.size()` invariant holds by
-    // construction; the meaningful invariant is callee-side coverage.
-    INTERNAL_CHECK_SPAN(call->args_.size() == callee_func->params_.size(), call->span_)
-        << "Call to '" << callee_name << "' has " << call->args_.size() << " args but callee declares "
-        << callee_func->params_.size()
-        << " params (Call requires full coverage; only Submit may be a prefix).";
   }
 
   // New PTOParam API: tensors must precede scalars (see check_add_tensor_capacity() in types.h)
@@ -1086,10 +988,6 @@ void OrchestrationStmtCodegen::CheckWrapperNeedsNoContiguityGuard(const Function
 /// whose return type is not ``void``, and the runtime already turns every
 /// later ``submit_task`` / scope boundary into a no-op once a fatal is
 /// latched, so the guarded submit below never launches.
-///
-/// ``call->args_[i]`` binds ``callee_func->params_[i]`` for every tensor
-/// argument: a Call has full coverage, and a Submit's caller-supplied args are
-/// the leading region (its gap and CommCtx suffix carry no tensor operands).
 ///
 /// Backstop for caller-supplied operands; see kAttrRequireContiguousOperands.
 std::vector<std::string> OrchestrationStmtCodegen::BuildContiguityGuardLines(const CallPtr& call,

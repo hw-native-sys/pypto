@@ -675,9 +675,7 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
   }
 
   /// A kernel's result at @p result_index is the argument bound to the parameter
-  /// the kernel writes back there, or a fresh allocation when a submit leaves
-  /// that parameter to the runtime; anything else (not a kernel, a non-writeback
-  /// result, a submit's trailing TaskId) is not proven.
+  /// the kernel writes back there. A TaskId or an unproven result has no source.
   [[nodiscard]] std::optional<ExprPtr> ReturnedArgument(const OpPtr& op, const std::vector<ExprPtr>& args,
                                                         size_t result_index) {
     auto gvar = As<GlobalVar>(op);
@@ -690,13 +688,8 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     const auto& returned = it->second;
     if (result_index >= returned.size()) return std::nullopt;
     const auto& param = returned[result_index];
-    if (!param) return std::nullopt;
-    // args[i] binds params[i]: a Submit has no CommCtx suffix before
-    // MaterializeDistTensorCtx. A param past `args` is an Out the runtime
-    // allocates from TensorCreateInfo(shapes, ndim, dtype), packed like a
-    // tensor.create; the caller's per-value packed check still rejects a
-    // non-packed type.
-    return *param < args.size() ? args[*param] : ExprPtr(nullptr);
+    if (!param || *param >= args.size()) return std::nullopt;
+    return args[*param];
   }
 
   /// The source index of the body as written, built on the first collective so

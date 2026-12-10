@@ -24,7 +24,7 @@ and the bug only surfaces inside `pl.manual_scope` bodies.
 | Semantics | Synchronous function call | Asynchronous task launch |
 | Where it appears | Anywhere | Inside `manual_scope` bodies |
 | Return type | Callee's declared return | `Tuple[<callee return>..., Scalar[TASK_ID]]` |
-| `args_` vs callee `params_` | Identity, full coverage: `args_.size() == params_.size()` | Identity, *bounded*: `args_.size() <= params_.size()` (see rule 5) |
+| `args_` vs callee `params_` | Identity, full coverage: `args_.size() == params_.size()` | Identity, full coverage: `args_.size() == params_.size()` |
 | Has `deps` | No | First-class `deps_` field — TaskId `Var`s / `Array`s |
 | Use-def chain | `args_` only | `args_` **and** `deps_` |
 | Python syntax | `out = self.foo(...)` | `out, tid = pl.submit(self.foo, ...)` |
@@ -99,64 +99,11 @@ before comparing against the callee's declared signature.
 
 ### 5. When matching `args_` against callee `params_`
 
-**Canonical statement: `Submit::args_` in `include/pypto/ir/expr.h`.** Read it
-there — this is the pass-author summary, not a second source of truth.
-
-`Call` maps by identity (`args_[i]` ↔ `params_[i]`) with full coverage.
-`Submit` has **bounded** coverage (`args_.size() <= params_.size()`), and
-identity holds only over the leading caller-supplied args. With
-`gap = params_.size() - args_.size()` and `ctx` = number of trailing
-`CommCtxType` params, a Submit's args split into three regions:
-
-| Callee param indices | In `args_`? | Notes |
-| -------------------- | ----------- | ----- |
-| `[0, args_.size() - ctx)` | Yes, at `args_[i]` | **Any** direction — In / InOut / **and Out** |
-| `[args_.size() - ctx, params_.size() - ctx)` | No — the gap | Runtime-allocated; must be declared `Out` |
-| `[params_.size() - ctx, params_.size())` | Yes, at `args_[i - gap]` | CommCtx suffix; `MaterializeDistTensorCtx` grows signature and call site together |
-
-Easy to get wrong:
-
-- **Caller-allocated `Out` params are NOT excluded from `args_`.** Coverage is
-  bounded, not direction-filtered.
-- **`args_[i] ↔ params_[i]` breaks once `gap > 0` and `ctx > 0` coexist.** For
-  params `[x, omitted_out, ctx]` the args are `[x, ctx]`, so `args_[1]` binds
-  `params_[2]`, and indexing `param_directions_` by arg index is wrong.
-  `DeriveCallDirections` is safe only by ordering: it runs before
-  `MaterializeDistTensorCtx` makes `ctx` non-zero. Verify this in the pass docs and manager when changing either pass.
-- **The parser can represent a gap.** At `pipeline_input`, `SignatureContractValid`
-  rejects an omitted argument for a resolved, non-exempt callee. Standalone
-  passes and codegen can still receive legacy IR with a gap. Both
-  `ConvertTensorToTileOps` and `InjectGMPipeBuffer` forward the arguments they append.
-
-This does **not** change the return shape (rule 4): an appended `Out` param
-mirrors an existing declared return, so caller- and runtime-allocated params
-surface through the *same* return-tuple elements — only the alias target differs.
-
-**Orchestration codegen:** `TaskOutputTensors` holds only runtime-created
-outputs, so aliasing a tuple-return element must dispatch on region —
-caller-supplied → the arg's emit name; runtime-allocated →
-`task_<n>_outs.get_ref(param_idx - (args_.size() - ctx))`. Details on
-`Submit::args_`.
-
-A pass that hard-codes `args_.size() == params_.size()` silently bails on
-Submit and leaves attrs empty. Use a kind-aware bound:
-
-```cpp
-// ❌ Wrong for Submit — bails whenever the callee has uncovered params
-if (call->args_.size() != callee->params_.size()) return call;
-
-// ✅ Relax the size check for Submit, keep it exact for Call.
-const bool size_ok = is_submit ? (call->args_.size() <= callee->params_.size())
-                               : (call->args_.size() == callee->params_.size());
-if (!size_ok) return call;
-// Valid only while gap == 0 or ctx == 0; after MaterializeDistTensorCtx a
-// pass must map suffix args by `i + gap`.
-for (size_t i = 0; i < call->args_.size(); ++i) { auto dir = callee->param_directions_[i]; ... }
-```
-
-Route gap params through `add_output`, not args-indexed code. A
-`SubmitToCallView`-style adapter does **not** fix this: `args_` is copied
-through unchanged.
+Both kinds supply every callee parameter positionally, including writable tensor
+buffers and trailing communication contexts. When a pass inserts a parameter,
+insert its argument at the same position in every call and submit. Orchestration
+codegen aliases returned tensors to those arguments and binds the task ID separately.
+See `Submit::args_` in `include/pypto/ir/expr.h`.
 
 ### 6. Verifier hooks
 
@@ -187,7 +134,7 @@ Before merging a new or updated pass that touches calls, verify:
 - [ ] If the pass collects variable uses, `Submit::deps_` is included
 - [ ] If the pass rewrites or clones calls, Submit-ness is preserved
 - [ ] If the pass examines call return types, the `TASK_ID` suffix on `Submit` is accounted for
-- [ ] If the pass matches `args_` against callee `params_`, it allows the Submit coverage bound (size_ok = `args_.size() <= params_.size()`, not `==`) and does not assume Out params are absent from `args_`
+- [ ] Signature rewrites keep every argument aligned with its parameter for both Call and Submit
 - [ ] If the pass produces a structural invariant, the verifier covers `Submit` too
 - [ ] Tests cover at least one `pl.manual_scope` / `pl.submit` case if the pass is reachable from there
 

@@ -119,8 +119,7 @@ parameters and allocates it in the outer caller, even when the Group does not
 return it. Existing complete-parameter writebacks reuse their original storage.
 This also covers reordered `Call`/`Submit` tuple results, direct `pair[i]`
 arguments, and projections through local tuple aliases or nested tuples.
-`pl.no_dep` uses the same mapping. Submit's omitted-output gap and trailing
-communication contexts are respected. Callee summaries are shared for one
+`pl.no_dep` uses the same positional mapping. Callee summaries are shared for one
 normalization run and then discarded. Views and slices are not treated as
 complete-parameter aliases; a result with no caller-visible carrier is diagnosed
 instead of producing a free variable. Device-computed scalar returns require an

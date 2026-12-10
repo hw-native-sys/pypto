@@ -1553,42 +1553,7 @@ class TestDerivePreservesExplicit:
 # Derive pass: Submit (pl.submit) call-like nodes
 # ---------------------------------------------------------------------------
 #
-# These cases exercise the dedicated VisitExpr_(SubmitPtr) handler
-# (derive_call_directions_pass.cpp:341). They are built with raw ``ir.*``
-# builders rather than the ``@pl.program`` DSL because the DSL frontend
-# rejects a ``pl.submit`` whose positional args are a strict *prefix* of the
-# callee signature ("Function 'stage1' expects 2 argument(s), got 1") — the
-# runtime-allocated tail Out form is synthesised by an internal IR builder
-# (e.g. ConvertTensorToTileOps appends the Out param at the tail), never
-# written by hand in the DSL. So both Before and Expected are assembled
-# directly as ``ir.Submit`` nodes.
-#
-# Key semantic facts derived from the pass / the pass-submit-awareness rule:
-#   * The handler PRESERVES Submit-ness (pass-submit-awareness.md rule 3):
-#     After carries an ``ir.Submit`` with ``arg_directions`` added to its
-#     attrs — never a lowered plain ``ir.Call``. The TASK_ID-augmented
-#     return tuple and ``deps_`` stay first-class on the rewritten Submit.
-#   * Submit.args_ is a positional *prefix* of callee->params_. The size guard
-#     is relaxed to ``args.size() <= params.size()`` for Submit
-#     (derive_call_directions_pass.cpp:404-407), so only the caller-supplied
-#     prefix args receive an ArgDirection. Tail callee Out params
-#     (runtime-allocated outputs, materialised via the Submit return tuple)
-#     are NOT in args_ and therefore get NO direction — the derived
-#     ``arg_directions`` vector length equals ``len(args)``, not
-#     ``len(callee params)``.
-#   * Submit.deps_ is a typed field, not an attr: a Submit never stores a
-#     ``manual_dep_edges`` attr and plain GlobalVar Calls never carry one
-#     (ManualDepsOnSubmitOnly invariant), so the only attr the pass adds is
-#     ``arg_directions``. Downstream consumers that need a Call-shaped view
-#     funnel through ``SubmitToCallView``.
-
-
 _SUBMIT_SPAN = ir.Span.unknown()
-
-
-def _t256():
-    """Shared [16, 256] FP32 tensor type for the Submit cases."""
-    return ir.TensorType([16, 256], DataType.FP32)
 
 
 def _t64():
@@ -1612,159 +1577,6 @@ class TestDeriveSubmit:
     the rewritten Submit; downstream consumers funnel through
     ``SubmitToCallView`` where they need the Call-shaped view.
     """
-
-    def test_submit_runtime_allocated_tail_out(self):
-        """A ``pl.submit`` whose only declared-Out callee param is a
-        runtime-allocated *tail* output.
-
-        Callee ``stage1(x: In, scratch: Out)`` is submitted with a single
-        positional arg ``a`` — ``scratch`` is NOT passed (it is the
-        runtime-allocated tail Out, materialised as a return-tuple element).
-        The pass KEEPS the Submit and derives directions only for the prefix
-        args: ``x`` is callee In + tensor -> ``Input``. ``scratch`` gets no slot
-        in the vector, so ``arg_directions == [Input]`` (length 1, matching
-        ``args``), not length 2. This is the args-side dual of the Submit
-        return-type asymmetry — the canonical FOCUS scenario.
-        """
-        span = _SUBMIT_SPAN
-
-        def build_stage1():
-            x = ir.Var("x", _t256(), span)
-            scratch = ir.Var("scratch", _t256(), span)
-            return ir.Function(
-                "stage1",
-                [(x, ir.ParamDirection.In), (scratch, ir.ParamDirection.Out)],
-                [_t256()],
-                ir.ReturnStmt([scratch], span),
-                span,
-                ir.FunctionType.InCore,
-            )
-
-        # scratch IS the callee's single return, not an extra return slot.
-        submit_ret = ir.TupleType([_t256(), ir.ScalarType(DataType.TASK_ID)])
-
-        # --- Before: pl.submit(self.stage1, a) with prefix args [a] ---
-        a = ir.Var("a", _t256(), span)
-        res = ir.Var("res", submit_ret, span)
-        submit = ir.Submit(ir.GlobalVar("stage1"), [a], [], submit_ret, span)
-        before_main = ir.Function(
-            "main",
-            [(a, ir.ParamDirection.In)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res, submit, span), ir.ReturnStmt([res], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Before = ir.Program([build_stage1(), before_main], "submit_runtime_out", span)
-
-        # --- Expected: Submit preserved, arg_directions=[Input] (prefix only) ---
-        a2 = ir.Var("a", _t256(), span)
-        res2 = ir.Var("res", submit_ret, span)
-        submit_after = ir.Submit(
-            ir.GlobalVar("stage1"),
-            [a2],
-            [],
-            {},
-            {"arg_directions": [ir.ArgDirection.Input]},
-            submit_ret,
-            span,
-        )
-        exp_main = ir.Function(
-            "main",
-            [(a2, ir.ParamDirection.In)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res2, submit_after, span), ir.ReturnStmt([res2], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Expected = ir.Program([build_stage1(), exp_main], "submit_runtime_out", span)
-
-        ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
-        After = passes.derive_call_directions()(Before)
-        ir.assert_structural_equal(After, pl.parse_program(ir.python_print(After)))
-        ir.assert_structural_equal(After, Expected)
-
-    def test_submit_caller_allocated_out_plus_runtime_tail_out(self):
-        """A ``pl.submit`` mixing a caller-allocated Out arg with a
-        runtime-allocated tail Out.
-
-        Callee ``stage1(x: In, out: Out, scratch: Out)`` is submitted with
-        ``[a, dst]`` — ``scratch`` is the runtime-allocated tail Out (index 2,
-        not passed). Derivation over the 2-arg prefix:
-          * ``x``  -> ``Input`` (callee In + tensor).
-          * ``dst`` -> ``OutputExisting``: callee Out, rooted at ``main``'s
-            param ``dst``, single call (no R-seq: no sequential ancestor; no
-            R-prior: first writer; no R-enclosing: ``dst`` declared Out, not
-            InOut). So it stays at the OutputExisting default.
-        The tail ``scratch`` gets no slot, so ``arg_directions ==
-        [Input, OutputExisting]`` (length 2). Confirms the prefix invariant
-        holds even when a real caller-allocated Out is present in the prefix.
-        """
-        span = _SUBMIT_SPAN
-
-        def build_stage1():
-            x = ir.Var("x", _t256(), span)
-            out = ir.Var("out", _t256(), span)
-            scratch = ir.Var("scratch", _t256(), span)
-            return ir.Function(
-                "stage1",
-                [
-                    (x, ir.ParamDirection.In),
-                    (out, ir.ParamDirection.Out),
-                    (scratch, ir.ParamDirection.Out),
-                ],
-                [_t256()],
-                ir.ReturnStmt([scratch], span),
-                span,
-                ir.FunctionType.InCore,
-            )
-
-        # Only scratch is returned; caller-allocated dst is an argument, not
-        # another logical return. Allocation ownership does not add results.
-        submit_ret = ir.TupleType([_t256(), ir.ScalarType(DataType.TASK_ID)])
-
-        # --- Before: pl.submit(self.stage1, a, dst) — prefix args [a, dst] ---
-        a = ir.Var("a", _t256(), span)
-        dst = ir.Var("dst", _t256(), span)
-        res = ir.Var("res", submit_ret, span)
-        submit = ir.Submit(ir.GlobalVar("stage1"), [a, dst], [], submit_ret, span)
-        before_main = ir.Function(
-            "main",
-            [(a, ir.ParamDirection.In), (dst, ir.ParamDirection.Out)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res, submit, span), ir.ReturnStmt([res], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Before = ir.Program([build_stage1(), before_main], "submit_caller_runtime_out", span)
-
-        # --- Expected: Submit preserved, arg_directions=[Input, OutputExisting] ---
-        a2 = ir.Var("a", _t256(), span)
-        dst2 = ir.Var("dst", _t256(), span)
-        res2 = ir.Var("res", submit_ret, span)
-        submit_after = ir.Submit(
-            ir.GlobalVar("stage1"),
-            [a2, dst2],
-            [],
-            {},
-            {"arg_directions": [ir.ArgDirection.Input, ir.ArgDirection.OutputExisting]},
-            submit_ret,
-            span,
-        )
-        exp_main = ir.Function(
-            "main",
-            [(a2, ir.ParamDirection.In), (dst2, ir.ParamDirection.Out)],
-            [submit_ret],
-            ir.SeqStmts([ir.AssignStmt(res2, submit_after, span), ir.ReturnStmt([res2], span)], span),
-            span,
-            ir.FunctionType.Orchestration,
-        )
-        Expected = ir.Program([build_stage1(), exp_main], "submit_caller_runtime_out", span)
-
-        ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
-        After = passes.derive_call_directions()(Before)
-        ir.assert_structural_equal(After, pl.parse_program(ir.python_print(After)))
-        ir.assert_structural_equal(After, Expected)
 
     def test_submit_with_deps_preserves_submit_with_arg_directions(self):
         """A ``pl.submit(..., deps=[t])`` keeps its dep edge AND the Submit kind
@@ -1852,8 +1664,7 @@ class TestDeriveSpmdSubmit:
     Lowering to a plain Call would fold the launch spec into attrs and leave a
     Tuple-annotated plain call that cannot survive print -> reparse. Runs under
     the repo conftest's default roundtrip instrument, so ``pl.spmd_submit(...)``
-    also round-trips after the pass (sibling roundtrip-asymmetry tests in
-    ``TestDeriveSubmit`` cover the prefix-args case that does not).
+    also round-trips after the pass.
     """
 
     def test_spmd_submit_launch_spec_and_deps_survive_with_derived_directions(self):

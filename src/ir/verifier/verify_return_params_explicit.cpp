@@ -54,11 +54,6 @@ class ReturnParamsExplicitVerifierImpl : public PropertyVerifier {
         }
         continue;
       }
-      if (func->HasAttr(kAttrExternalReturnParams)) {
-        diagnostics.emplace_back(DiagnosticSeverity::Error, "ReturnParamsExplicit", 0,
-                                 "Only external kernels may declare external returned parameters",
-                                 func->span_);
-      }
       // All normalized tensor callees, including CHIP orchestration, expose
       // return identities before allocation metadata is assigned.
       const bool applies = IsInCoreType(func->func_type_) || func->func_type_ == FunctionType::Group ||

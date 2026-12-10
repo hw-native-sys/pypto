@@ -49,12 +49,9 @@ this pass, orchestration codegen can map tuple element indices to output
 parameters with a direct `out_indices[i]` lookup, without tracing through
 `tile.store` / `ForStmt` yield chains.
 
-External AIC/AIV declarations have no `ReturnStmt`. Their ordered parameter
-references in `external_return_params` provide the same return identity contract;
-both lineage tracing and structural lookups validate it. A declaration without
-this attribute must return all writable parameters in declaration order, with
-matching count and tensor types. Ambiguous contracts are rejected. Wrapper
-returns reached through an extern call are canonicalized by the same Step A0.
+Non-void external AIC/AIV declarations return all InOut tensors followed by all Out tensors.
+Lineage tracing and structural lookups validate each slot's dtype and shape.
+Step A0 also canonicalizes wrapper returns reached through an extern call.
 See [external kernels](../language/04-external-kernels.md#returned-tensor-identities).
 
 ## Overview
@@ -121,8 +118,7 @@ two delivered-value slots. With that signature, a packed tuple keeps one ordinar
 Only that outer tuple is expanded; nested tuple elements remain whole. Functions
 without declared return types retain the existing inferred return map. Return
 order and duplicate parameter identities are preserved. A `Submit` completion
-handle retains an unknown slot, and omitted runtime outputs never alias a caller
-argument. Unknown values retain their positions: `None` means that a complete
+handle retains an unknown slot. Unknown values retain their positions: `None` means that a complete
 parameter identity is unproven, not that storage is definitely fresh. Changed
 views and newly allocated buffers can both produce `None`. A Group/Spmd wrapper
 without an explicit return currently keeps tuple elements unknown: its ordinary

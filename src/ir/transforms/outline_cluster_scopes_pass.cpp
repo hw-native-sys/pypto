@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <memory>
@@ -176,7 +175,7 @@ class LaunchSpecStamper : public IRMutator {
   ExprPtr VisitExpr_(const CallPtr& op) override {
     auto visited = IRMutator::VisitExpr_(op);
     auto call = As<Call>(visited);
-    auto resolved = Resolve(call, call ? call->args_ : std::vector<ExprPtr>{});
+    auto resolved = Resolve(call);
     if (!resolved) return visited;
     auto attrs = WithLiftedDumpVars(call->attrs_, call->op_->name_, call->args_);
     attrs.emplace_back(kAttrCoreNum, resolved->first);
@@ -188,7 +187,7 @@ class LaunchSpecStamper : public IRMutator {
   ExprPtr VisitExpr_(const SubmitPtr& op) override {
     auto visited = IRMutator::VisitExpr_(op);
     auto submit = As<Submit>(visited);
-    auto resolved = Resolve(submit, submit ? submit->args_ : std::vector<ExprPtr>{});
+    auto resolved = Resolve(submit);
     if (!resolved) return visited;
     auto attrs = WithLiftedDumpVars(submit->attrs_, submit->op_->name_, submit->args_);
     return std::make_shared<const Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
@@ -201,17 +200,16 @@ class LaunchSpecStamper : public IRMutator {
   /// Shared Call/Submit prologue: does this dispatch target an unwrapped Group,
   /// and if so what is its launch spec in THIS caller's Var space?
   template <typename NodePtr>
-  [[nodiscard]] std::optional<std::pair<ExprPtr, bool>> Resolve(const NodePtr& node,
-                                                                const std::vector<ExprPtr>& args) const {
+  [[nodiscard]] std::optional<std::pair<ExprPtr, bool>> Resolve(const NodePtr& node) const {
     if (!node || !node->op_) return std::nullopt;
     auto it = specs_.find(node->op_->name_);
     if (it == specs_.end()) return std::nullopt;
-    return std::make_pair(ToCallerScope(it->second, args), it->second.sync_start);
+    return std::make_pair(ToCallerScope(it->second, node->args_), it->second.sync_start);
   }
 
   /// Merge the unwrapped scope's dump Vars into ``attrs``' ``kAttrDumpVars``,
   /// translated into the caller's Var space through the dispatch's positional
-  /// args (``params_[i] <-> args_[i]``, bounded by the arg count as below). An
+  /// args (``params_[i] <-> args_[i]``). An
   /// entry the Group does not take as a param was bound inside the cluster and
   /// has no dispatch arg to mark, so it is skipped — the same rule the scope
   /// outliner applies to a dump Var the scope never captured.
@@ -224,7 +222,7 @@ class LaunchSpecStamper : public IRMutator {
                                   "attached; its dump Vars cannot be translated into caller scope";
     std::unordered_map<const Var*, size_t> param_index;
     const auto& params = spec.group->params_;
-    for (size_t i = 0; i < std::min(params.size(), args.size()); ++i) {
+    for (size_t i = 0; i < params.size(); ++i) {
       if (params[i]) param_index.emplace(params[i].get(), i);
     }
     std::vector<VarPtr> merged;
@@ -248,9 +246,7 @@ class LaunchSpecStamper : public IRMutator {
   }
 
   /// Rewrite the callee-scoped ``core_num`` into the caller's Var space via the
-  /// dispatch's positional args. ``Submit::args_`` need not cover every entry
-  /// of ``params_`` (see Submit::args_ in include/pypto/ir/expr.h), so bound
-  /// the zip by the arg count.
+  /// dispatch's positional args.
   [[nodiscard]] static ExprPtr ToCallerScope(const SpmdLaunchSpec& spec, const std::vector<ExprPtr>& args) {
     // Every entry in specs_ is built with its Group attached. Falling back to
     // the un-translated expression here would silently re-introduce the very
@@ -260,8 +256,8 @@ class LaunchSpecStamper : public IRMutator {
                                   "attached; core_num cannot be translated into caller scope";
     const auto& params = spec.group->params_;
     std::unordered_map<const Var*, ExprPtr> param_to_arg;
-    const size_t n = std::min(params.size(), args.size());
-    for (size_t i = 0; i < n; ++i) {
+    INTERNAL_CHECK(params.size() == args.size()) << "Group launch must supply every parameter";
+    for (size_t i = 0; i < params.size(); ++i) {
       if (params[i] && args[i]) param_to_arg.emplace(params[i].get(), args[i]);
     }
     // No mapping to apply — a param-less Group, or a constant core_num that

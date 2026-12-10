@@ -122,14 +122,10 @@ one rank from a packed `[ranks, batch, width]` table preserves a dense
 `[batch, width]` block with row pitch `width`. A cropped or shifted inner axis,
 or a derived window whose inherited pitch changes at another caller or loop
 backedge, still requires static stride specialization.
-A layout-only declaration is still a storage contract: runtime-allocated ND outputs
-cannot satisfy a DN formal, even when it declares no stride.
 Loop-carried and branch-merged tensors must agree on physical strides at every
 yield, including when the AIV call is inside the loop. Returning an `Out` or
-`InOut` argument forwards its caller-side strides to subsequent consumers;
-`Submit` retains its allocated-output gap, context suffix, and task ID. Runtime-allocated
-outputs contribute packed strides to consensus, retaining known strides even when a
-leading extent is dynamic; mixing them with incompatible pitched outputs is rejected. Conditional arms use independent incoming bindings, including
+`InOut` argument forwards its caller-side strides to subsequent consumers.
+Conditional arms use independent incoming bindings, including
 before SSA conversion, and merge updates to incoming bindings for subsequent uses.
 Branch-local definitions escape only through explicit yields, keeping nested joins linear.
 Pass the full parent and use parent-relative indices when different calls need

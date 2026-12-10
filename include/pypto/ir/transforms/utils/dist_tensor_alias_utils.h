@@ -86,10 +86,7 @@ struct FunctionCtxPlan {
 ///
 /// `Call` and `Submit` share one result-position map: a `Submit`'s type is
 /// `TupleType([*<callee returns>, Scalar[TASK_ID]])`, so the trailing TASK_ID
-/// simply falls off the end of the returned vector.  Positions that write back
-/// a *runtime-allocated* Out param — one the caller never passed, per the
-/// `Submit` args-prefix invariant (`pass-submit-awareness.md` rule 5) — have no
-/// caller-side argument and resolve to null.
+/// simply falls off the end of the returned vector.
 ///
 /// @param lookup_arg_ctx resolves the ctx of one caller-side argument
 /// @return one entry per callee return position (null = unresolved)

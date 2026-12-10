@@ -407,13 +407,13 @@ ir.compile(program, disabled_diagnostics=disabled)
    `InOut` 张量，再列出所有 `Out` 张量，各组内保持声明顺序。单个元组注解按其顶层元素划分返回槽位。
    每个槽位须与对应参数具有相同的张量种类、dtype 和秩，且每一维的大小都能证明相等。此检查只比较签名中的类型。
 3. **任务实参（`SubmitOmittedOut`）。** 调用 `pl.submit` 或 `pl.spmd_submit` 时传入全部形参对应的实参。
-   需要临时输出时显式分配。在分布式 IR 中，省略的输出位于编译器补入的尾部 `CommCtx` 实参之前。
+   解析器检查实参数量；规则 1007 也检查直接构造的 IR。
 
 ```python
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# Omitting out here raises SubmitOmittedOut (1007).
+# 显式传入临时输出。
 ```
 
 把 `out` 放在 `x` 前会触发 `ParamDirectionOrder`（1005）。返回签名只声明 `out` 会触发

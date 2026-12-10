@@ -207,8 +207,6 @@ class InParamWriteFinder : public IRVisitor {
     if (!gvar || !program_) return;
     auto callee = program_->GetFunction(gvar->name_);
     if (!callee) return;
-    // Submit carries a positional prefix of the callee's parameters; both kinds
-    // map args_[i] to params_[i] identically over the args they do carry.
     for (size_t i = 0; i < call->args_.size() && i < callee->param_directions_.size(); ++i) {
       if (callee->param_directions_[i] == ParamDirection::In) continue;
       if (auto var = AsVarLike(call->args_[i])) {

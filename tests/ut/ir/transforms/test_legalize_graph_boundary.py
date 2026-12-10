@@ -2125,62 +2125,6 @@ class Expected:
         assert _tensor_param_names(layer) == ["a", "w", "c", "wl"]
         assert "pl.tensor.slice" not in python_print(layer), python_print(layer)
 
-    def test_a_view_of_a_prefix_submit_result_moves_out_with_it(self):
-        """Keep writeback provenance for a legacy submit with an omitted Out.
-
-        Stage 2A accepts a caller-supplied prefix. The returned `w` still
-        identifies the boundary tensor written by the callee. Losing that
-        mapping would freeze the dynamic view at the first invocation's window.
-        """
-
-        @pl.program
-        class Before:
-            @pl.function(type=pl.FunctionType.InCore)
-            def kernel(
-                self,
-                a: pl.Tensor[[512, 128], pl.FP32],
-                w: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
-                scratch: pl.Out[pl.Tensor[[512, 128], pl.FP32]],
-            ) -> tuple[pl.Tensor[[512, 128], pl.FP32], pl.Tensor[[512, 128], pl.FP32]]:
-                t: pl.Tile[[128, 128], pl.FP32] = pl.load(
-                    a, [0, 0], [128, 128], target_memory=pl.MemorySpace.Vec
-                )
-                scratch = pl.store(t, [0, 0], scratch)
-                w = pl.store(t, [0, 0], w)
-                return w, scratch
-
-            @pl.function(type=pl.FunctionType.Graph)
-            def layer(
-                self,
-                a: pl.Tensor[[512, 128], pl.FP32],
-                w: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-                n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                with pl.manual_scope():
-                    # `scratch` omitted — the runtime allocates it.
-                    (w, _kernel_scratch), _tid = pl.submit(self.kernel, a, w)
-                wl: pl.Tensor[[128, 128], pl.FP32] = pl.tensor.slice(w, [128, 128], [n, 0])
-                with pl.at(level=pl.Level.CORE_GROUP):
-                    t: pl.Tile[[128, 128], pl.FP32] = pl.load(wl, [0, 0], [128, 128])
-                    pl.store(t, [0, 0], c)
-                return c
-
-            @pl.function
-            def main(
-                self,
-                a: pl.Tensor[[512, 128], pl.FP32],
-                w: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
-                c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-                n: pl.Scalar[pl.INDEX],
-            ) -> pl.Tensor[[128, 128], pl.FP32]:
-                c = self.layer(a, w, c, n)
-                return c
-
-        layer = _graph_func(_legalize_outlined(Before), "layer")
-        assert _tensor_param_names(layer) == ["a", "w", "c", "wl"]
-        assert "pl.tensor.slice" not in python_print(layer), python_print(layer)
-
     def test_a_rebound_view_with_a_moving_window_is_rejected(self):
         """Seeing through the rebind also restores the *check*, not just the hoist.
 
@@ -2464,19 +2408,10 @@ class Expected:
             _legalize_outlined(Before)
 
     @pytest.mark.parametrize("ctx_count", [0, 1, 2])
-    @pytest.mark.parametrize("omit_output", [False, True])
     @pytest.mark.parametrize("return_input", [False, True])
     @pytest.mark.parametrize("assign_projection", [False, True])
-    def test_submit_return_provenance_skips_runtime_output_gap(
-        self, ctx_count, omit_output, return_input, assign_projection
-    ):
-        """A materialized ctx suffix cannot stand in for a runtime-created Out.
-
-        Build the post-MaterializeDistTensorCtx IR directly: the callee has
-        [input, output, *ctxs], while an omitted-output Submit passes
-        [input, *ctxs]. Both direct and assigned tuple projections must reject
-        output provenance but retain the caller-supplied input/Out provenance.
-        """
+    def test_submit_return_provenance_with_context_suffix(self, ctx_count, return_input, assign_projection):
+        """Both direct and assigned projections retain their positional tensor provenance."""
         span = ir.Span.unknown()
         tensor_type = ir.TensorType([4], ir.DataType.FP32)
         ctx_type = ir.CommCtxType.get()
@@ -2494,7 +2429,7 @@ class Expected:
         graph_source = ir.Var("source", tensor_type, span)
         graph_output = ir.Var("output", tensor_type, span)
         graph_ctxs = [ir.Var(f"ctx_{i}", ctx_type, span) for i in range(ctx_count)]
-        args = [graph_source, *([] if omit_output else [graph_output]), *graph_ctxs]
+        args = [graph_source, graph_output, *graph_ctxs]
         pair_type = ir.TupleType([tensor_type, tensor_type, ir.ScalarType(ir.DataType.TASK_ID)])
         pair = ir.Var("pair", pair_type, span)
         launch = ir.Submit(ir.GlobalVar("stage"), args, [], pair_type, span)
@@ -2508,14 +2443,10 @@ class Expected:
         graph = ir.Function(
             "layer", args, [tensor_type], ir.SeqStmts(statements, span), span, ir.FunctionType.Graph
         )
-        before = ir.Program([stage, graph], "submit_gap", span)
+        before = ir.Program([stage, graph], "submit_with_context", span)
 
         with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-            if omit_output and not return_input:
-                with pytest.raises(ValueError, match="returns a value it computed"):
-                    passes.legalize_graph_boundary()(before)
-            else:
-                ir.assert_structural_equal(passes.legalize_graph_boundary()(before), before)
+            ir.assert_structural_equal(passes.legalize_graph_boundary()(before), before)
 
     def test_launch_in_a_loop_counts_per_iteration(self):
         """A lexical count would wave 2000 launches past the runtime's 1024 limit."""

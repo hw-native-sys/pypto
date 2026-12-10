@@ -19,14 +19,12 @@ call lowers to a single MixedKernels submit.
 import importlib.util
 import json
 import re
-from contextlib import nullcontext
 from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import passes
 from pypto._external_source import EXTERNAL_INCLUDE_DIRS_ATTR
 from pypto.backend import BackendType
 from pypto.backend.pto_backend import generate
@@ -537,9 +535,11 @@ def test_legacy_multi_output_extern_used_for_side_effects(tmp_path, core_type, b
         fill(y, z)
         return y, z
 
-    # Legacy kernels such as qkv_quant write several buffers and callers do
-    # not capture their inferred return. Full-contract checks must not turn
-    # the historical first-Out inference into an explicit partial contract.
+    if bare_return:
+        with pytest.raises(ValueError, match="1 results for 2 Out/InOut"):
+            _specialize(entry, torch.empty(16, dtype=torch.int8), torch.empty(1))
+        return
+    # All writes remain visible to a caller that ignores the return value.
     config, program = _generate_external_config(
         entry, (torch.empty(16, dtype=torch.int8), torch.empty(1)), tmp_path
     )
@@ -834,8 +834,6 @@ def test_extern_return_buffer_identities(
         if core_type == "mixed"
         else f"source={str(cpp)!r}"
     )
-    # Complete annotations must validate against the explicit return aliases,
-    # not force the signature-only all-output convention onto this declaration.
     tensor_type = "pl.Tensor[[1, 32], pl.FP32]" if complete_annotation else "pl.Tensor"
     result_type = tensor_type if len(returned) == 1 else f"tuple[{', '.join(tensor_type for _ in returned)}]"
     producer_call = f"{', '.join(returned)} = producer(first, second, third)"
@@ -877,14 +875,12 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
     )
     module = _load_jit_module(module_path)
     generated = tmp_path / "generated"
-    # Subset and reordered cases cover legacy external_return_params until its removal.
-    ctx = (
-        nullcontext()
-        if returned == ("first", "second", "third")
-        else passes.PassContext([], verification_level=passes.VerificationLevel.NONE)
-    )
-    with ctx:
-        module.entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    config = RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated))
+    if returned != ("first", "second", "third"):
+        with pytest.raises(ValueError, match="must return all writable tensor parameters"):
+            module.entry.compile(config=config)
+        return
+    module.entry.compile(config=config)
     orchestration = (generated / "orchestration" / "entry.cpp").read_text()
     actual = re.findall(r"params_t\d+\.add_input\((\w+)\);", orchestration)
     assert actual == list(consumed), orchestration
@@ -905,10 +901,8 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
     ],
     ids=["nd", "nz", "mx-a", "mx-b"],
 )
-def test_extern_single_readonly_return_keeps_input_identity(
-    tmp_path, ascend_backend, shape, dtype, layout, complete_annotation
-):
-    """An explicit return names its parameter even when the kernel has no Out slots."""
+def test_extern_rejects_readonly_return(tmp_path, ascend_backend, shape, dtype, layout, complete_annotation):
+    """Returning a read-only parameter is invalid even when its tensor descriptor matches."""
     cpp = _write_kernel(tmp_path)
     if complete_annotation:
 
@@ -932,35 +926,30 @@ def test_extern_single_readonly_return_keeps_input_identity(
         return output
 
     generated = tmp_path / "generated"
-    # Layout passes replace parameter Vars; the extern's return reference must
-    # follow those replacements all the way through orchestration emission.
-    # Legacy external_return_params may return a read-only input.
-    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+    with pytest.raises(ValueError, match="must return all writable tensor parameters"):
         entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
-    code = (generated / "orchestration" / "entry.cpp").read_text()
-    assert "params_t1.add_input(ext_value);" in code
 
 
 @pytest.mark.parametrize(
     ("annotation", "error"),
     [
-        ("tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[16], pl.INT8]]", None),
-        ("tuple[pl.Tensor[[16], pl.INT8], pl.Tensor[[1], pl.FP32]]", "parameter 'second'"),
-        ("pl.Tensor[[1], pl.FP32]", "1 results for 2 explicitly returned"),
+        ("tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[16], pl.INT8]]", "parameter 'first'"),
+        ("tuple[pl.Tensor[[16], pl.INT8], pl.Tensor[[1], pl.FP32]]", None),
+        ("pl.Tensor[[1], pl.FP32]", "1 results for 2 Out/InOut"),
     ],
 )
 def test_extern_explicit_return_annotation_matches_named_parameters(tmp_path, annotation, error):
-    """Validate heterogeneous aliases in return order after combining #3249 and #3251."""
+    """Distinct tensor types make an annotation order mismatch observable."""
     cpp = _write_kernel(tmp_path)
     module_path = tmp_path / "annotated_aliases.py"
     module_path.write_text(
         f"""import pypto.language as pl
 @pl.jit.extern(core_type="aiv", source={str(cpp)!r})
 def pair(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]) -> {annotation}:
-    return second, first
+    return first, second
 @pl.jit
 def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
-    second, first = pair(first, second)
+    first, second = pair(first, second)
     return first, second
 """
     )
@@ -970,14 +959,12 @@ def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
         with pytest.raises(ValueError, match=error):
             _specialize(entry, *args)
     else:
-        # The valid annotation here follows a legacy reversed external_return_params mapping.
-        with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
-            entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+        entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
 
 
 @pytest.mark.parametrize("core_type", ["aiv", "aic", "mixed"])
 @pytest.mark.parametrize("keyword_args", [False, True])
-@pytest.mark.parametrize("case", ["reordered", "readonly-scratch", "subset", "repeated"])
+@pytest.mark.parametrize("case", ["canonical", "reordered", "readonly-scratch", "subset", "repeated"])
 def test_extern_return_metadata_reaches_incore_consumer(tmp_path, core_type, keyword_args, case):
     """Returned aliases must carry their own shape/dtype into downstream specialization."""
     cpp = _write_kernel(tmp_path)
@@ -987,6 +974,7 @@ def test_extern_return_metadata_reaches_incore_consumer(tmp_path, core_type, key
         else f"source={str(cpp)!r}"
     )
     returned = {
+        "canonical": ("first", "second"),
         "reordered": ("second", "first"),
         "readonly-scratch": ("second",),
         "subset": ("second",),
@@ -1042,18 +1030,19 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
     expected = {"first": ir.TensorType([16, 32], pl.INT8), "second": ir.TensorType([32, 32], pl.FP32)}
     buffers = {"first": first, "second": second}
     args = (first, second, *(torch.empty_like(buffers[name]) for name in returned))
+    if case != "canonical":
+        with pytest.raises(ValueError, match="must return all writable tensor parameters"):
+            _specialize(entry, *args)
+        return
     program = pl.parse(_specialize(entry, *args))
     assert isinstance(program, ir.Program)
-    # A positional Out/InOut guess gives result0 the INT8 scratch buffer's
-    # metadata. Equal-shaped outputs would hide this even when buffers are right.
+    # Distinct buffer types make result-slot mixups visible to downstream kernels.
     for i, name in enumerate(returned):
         fn = program.get_function(f"consume{i}")
         assert fn is not None
         ir.assert_structural_equal(fn.params[0].type, expected[name])
         ir.assert_structural_equal(fn.params[0].type, fn.params[1].type)
-    # Retain downstream specialization coverage for these legacy external_return_params mappings.
-    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
-        entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+    entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
 
 
 @pytest.mark.parametrize(

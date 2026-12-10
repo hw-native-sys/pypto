@@ -542,14 +542,6 @@ _ACCEPTED = {
         _INP,
         _FILL_KERNEL,
     ),
-    # An Out param the submit leaves to the runtime is a fresh packed allocation.
-    "submit_runtime_allocated_out": (
-        """        with pl.manual_scope():
-            x, tid = pl.submit(self.fill, inp)
-""",
-        _INP,
-        _FILL_KERNEL,
-    ),
 }
 
 

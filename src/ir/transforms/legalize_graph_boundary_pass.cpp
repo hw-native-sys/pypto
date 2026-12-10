@@ -706,12 +706,6 @@ class DerivedScalarCollector : public IRVisitor {
     const auto& returned_param = ret_map[return_position];
     if (!returned_param.has_value()) return;
 
-    // Not an arity check. A `Submit` legally omits a runtime-allocated `Out`
-    // tail, and its caller-supplied prefix still maps positionally; demanding
-    // full arity would drop provenance for every one of those and leave the
-    // silent-window bug this guard exists to close. Null here means the
-    // parameter genuinely has no caller argument — the runtime creates it, so
-    // there is no boundary root to inherit.
     auto source = AsVarLike(transform_utils::CallerSuppliedArg(call, callee, *returned_param));
     const Var* root = source ? RootBoundaryTensor(source) : nullptr;
     if (root == nullptr) return;
@@ -1802,9 +1796,6 @@ class GraphCallSiteChecker : public IRVisitor {
   }
 
   void CheckArity(const std::vector<ExprPtr>& args, const FunctionPtr& callee, const Span& span) const {
-    // A Submit may normally pass a prefix of the callee's parameters, letting
-    // the runtime allocate the tail Out params. A Graph accepts Out parameters
-    // only with caller-supplied storage, so every parameter must be supplied.
     CHECK_SPAN(args.size() == callee->params_.size(), span)
         << "Graph function '" << callee->name_ << "' is called from '" << caller_->name_ << "' with "
         << args.size() << " argument(s) but declares " << callee->params_.size()

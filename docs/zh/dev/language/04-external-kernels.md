@@ -124,15 +124,9 @@ def entry(a: pl.Tensor, y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
     return y, z
 ```
 
-拆包后的输出也可以传给后续 JIT kernel。裸的 `tuple[pl.Tensor, pl.Tensor]` 无法为
-仅签名声明提供完整返回类型。已有的单输出 stub 在未提供完整返回类型注解时，仍可从
-第一个 `pl.Out` 参数推断返回类型。显式 `-> None` 声明没有公开返回值，编译器仍在内部跟踪
-对 `pl.Out` 和 `pl.InOut` 缓冲区的写入。
-
-对于仅签名 stub，完整的显式返回类型注解必须按声明顺序匹配**全部** `pl.Out` 和 `pl.InOut` 参数，
-包括每个输出特化后的形状和数据类型。仅靠类型无法确定重排或部分输出的身份。
-若 stub 通过单条 return 语句列出参数名，则按返回顺序对这些参数校验注解，
-也支持只读别名（见下文）。不兼容的声明会在特化时报错。多个返回值应使用 Python `tuple[...]`（或
+每个返回张量的描述符来自对应的可写实参。完整注解必须与该实参的形状和 dtype 匹配。
+裸 `pl.Tensor` 表示单个结果；Python 元组中的裸张量类型由同一位置的实参推导。
+显式 `-> None` 声明零个公开结果，编译器仍在内部跟踪写入。多个返回值请使用 Python `tuple[...]`（或
 `typing.Tuple[...]`）。单元素声明（如 `tuple[pl.Tensor[[16, 32], pl.FP32]]`）
 返回一个扁平 Tensor 值，可直接传给后续 kernel。`pl.Tuple[...]` 表示单个元组值（tuple-valued result），无法映射到
 各个张量输出缓冲区，因此 extern 不支持这种返回类型。
@@ -140,7 +134,7 @@ def entry(a: pl.Tensor, y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
 `pl.Out`/`pl.InOut` 参数时有效。显式 `return ()` 即使存在输出参数也可声明零个别名。
 `pl.Tuple[()]` 和旧式 `pl.Tuple([...])`
 仍表示单个 tuple 值，因此不支持。
-该校验不适用于缺失或裸返回注解的旧有推断路径。仅通过副作用写入多个缓冲区的 kernel
+仅通过副作用写入多个缓冲区的 kernel
 仍可省略返回类型注解。
 
 对于无法通过入口源码相对引用找到的头文件，使用 `include_dirs=[...]`。与 `source`
@@ -168,35 +162,16 @@ Python stub 未变，kernel 变更也会触发重新编译。
 
 ## 返回 Tensor 的身份
 
-extern 的返回值是传入原生 kernel 的 Tensor 参数的别名（alias）。返回子集或调整
-返回顺序时，用一条 return 语句明确列出参数名：
+非 void 的 extern 返回全部可写张量参数。先列出 InOut 张量，再列出 Out 张量，各组内保持声明顺序。
+每个返回值的 dtype 和逻辑形状都必须与对应形参一致。
 
 ```python
 @pl.jit.extern(core_type="aiv", source="kernels/producer.cpp")
-def producer(
-    first: pl.Out[pl.Tensor],
-    second: pl.Out[pl.Tensor],
-    third: pl.Out[pl.Tensor],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    return second, third
+def producer(state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]) -> tuple[pl.Tensor, pl.Tensor]:
+    return state, out
 ```
 
-这条 return 用于声明别名，不会作为 kernel 计算在 Python 中执行。JIT 将参数引用
-保存在函数属性 `external_return_params` 中，保证删除未使用的返回值或提取 SPMD
-wrapper 后，后续消费者仍然读取正确的输出 buffer。重复返回同一个参数也会保留。
-调用方特化下游 kernel 时，形状、数据类型和布局的传播也遵循这些别名，
-包括带有可写临时参数的 extern 返回只读参数的情况。
-返回计算表达式、局部变量或通过控制流选择返回值的写法会被拒绝。
-
-在原始 `@pl.function` IR 中，可用函数体开头的
-`pl.func_attr({"external_return_params": [second, third]})` 声明相同映射，后面接 `...`。
-每个引用必须指向该函数自己的参数，并与相应返回类型的 dtype 和逻辑形状一致。
-这些引用会随 SSA 重命名、内存初始化、打印及序列化正确传递。
-
-若没有该属性，原始 extern 声明按参数声明顺序返回**全部** `Out`/`InOut` 参数，
-返回数量和 Tensor 类型必须匹配。有歧义的签名会被拒绝，避免按位置猜测返回身份。
-JIT 对只有签名的单返回值声明仍使用已有的首个 `Out` 默认值，并显式记录该映射；
-需要返回其他参数时，请明确写出 return。
+return 语句列出原生 kernel 更新的缓冲区。在原始 `@pl.function` IR 中，空函数体声明的参数方向和返回类型即可确定这些别名。
 
 ## 编译器行为
 

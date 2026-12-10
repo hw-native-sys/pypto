@@ -56,14 +56,11 @@ def _calls_in(stmt):
     return calls
 
 
-@pytest.mark.parametrize("caller_out_count", [0, 1, 2])
 @pytest.mark.parametrize("return_both", [False, True])
-def test_submit_return_slots_follow_callee_not_output_allocation(caller_out_count, return_both):
-    """Caller- and runtime-allocated Out params share the declared return slots."""
+def test_submit_return_slots_follow_callee_signature(return_both):
     returns = "tuple[pl.Tensor[[32], pl.FP32], pl.Tensor[[64], pl.FP32]]"
     if not return_both:
         returns = "pl.Tensor[[64], pl.FP32]"
-    args = ", ".join(["x", "dst", "buf"][: caller_out_count + 1])
     original = pl.parse_program(f"""
 @pl.program
 class P:
@@ -76,7 +73,7 @@ class P:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x: pl.Tensor[[64], pl.FP32],
              dst: pl.Out[pl.Tensor[[32], pl.FP32]], buf: pl.Out[pl.Tensor[[64], pl.FP32]]):
-        res = pl.submit(self.kernel, {args})
+        res = pl.submit(self.kernel, x, dst, buf)
         return res
 """)
     function = original.get_function("main")
@@ -86,13 +83,13 @@ class P:
     if return_both:
         expected_results.insert(0, ir.TensorType([32], pl.FP32))
     ir.assert_structural_equal(submit.type, ir.TupleType([*expected_results, ir.ScalarType(pl.TASK_ID)]))
-    assert len(submit.args) == caller_out_count + 1
+    assert len(submit.args) == 3
     restored = pl.parse_program(ir.python_print(original))
     ir.assert_structural_equal(original, restored)
     assert ir.structural_hash(original) == ir.structural_hash(restored)
 
 
-def test_submit_rejects_counting_runtime_out_as_an_extra_result():
+def test_submit_rejects_counting_out_as_an_extra_result():
     with pytest.raises(ParserTypeError, match="unpacks 2 result value.*returns 1"):
         pl.parse_program("""
 @pl.program
@@ -104,7 +101,8 @@ class P:
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x: pl.Tensor[[64], pl.FP32]):
-        (scratch, duplicate), tid = pl.submit(self.kernel, x)
+        scratch = pl.create_tensor([64], dtype=pl.FP32)
+        (scratch, duplicate), tid = pl.submit(self.kernel, x, scratch)
 """)
 
 

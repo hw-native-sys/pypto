@@ -271,13 +271,13 @@ def test_packed_fp4_calls_reject_format_relabeling(type_class, formal_dtype, act
     "dispatch",
     [
         "self.sink(x, out)",
-        "_tid = pl.submit(self.sink, x)",
-        "_tid = pl.spmd_submit(self.sink, x, core_num=1)",
+        "_tid = pl.submit(self.sink, x, out)",
+        "_tid = pl.spmd_submit(self.sink, x, out, core_num=1)",
     ],
 )
 @pytest.mark.parametrize("actual_dtype", ["FP4E2M1X2", "UINT8", "INT8"])
 def test_void_packed_fp4_dispatch_checks_format_before_lowering(dispatch, actual_dtype):
-    """Void dispatches validate formats even when runtime-allocated outputs are omitted."""
+    """Void dispatches validate formats across all launch forms."""
     source = f"""
 @pl.program
 class P:

@@ -1669,12 +1669,12 @@ class SliceInputStridesOptimizer {
     }
 
     void VisitExpr_(const CallPtr& op) override {
-      AnalyzeCall(op->op_, op->args_, op->span_, false);
+      AnalyzeCall(op->op_, op->args_, op->span_);
       IRVisitor::VisitExpr_(op);
     }
 
     void VisitExpr_(const SubmitPtr& op) override {
-      AnalyzeCall(op->op_, op->args_, op->span_, true);
+      AnalyzeCall(op->op_, op->args_, op->span_);
       IRVisitor::VisitExpr_(op);
     }
 
@@ -2172,30 +2172,19 @@ class SliceInputStridesOptimizer {
       if (found == functions_.end()) return {};
       const auto& callee = found->second;
       if (!kernel_names_.count(callee->name_)) {
-        AnalyzeCall(call->op_, call->args_, expr->span_, As<Submit>(expr) != nullptr);
+        AnalyzeCall(call->op_, call->args_, expr->span_);
       }
       auto returned = returned_storage_.find(callee->name_);
       const auto return_values = returned == returned_storage_.end() ? ValueGroups{} : returned->second;
       auto [mapping, inserted] = return_params_.try_emplace(callee.get());
       if (inserted) mapping->second = return_lineage::ReturnedParamIndices(callee, program_);
       const auto param_indices = mapping->second;
-      // CallerSuppliedArg's prefix contract, computed once for all results.
-      // Submit may leave runtime-allocated Out slots before the CommCtx suffix.
-      const auto ctx = transform_utils::TrailingCommCtxParamCount(callee);
-      const auto supplied = call->args_.size() >= ctx && call->args_.size() <= callee->params_.size()
-                                ? call->args_.size() - ctx
-                                : 0;
       std::vector<Storage> results;
       for (size_t i = 0; i < callee->return_types_.size(); ++i) {
         auto value = i < return_values.size() ? return_values[i] : TypeStorage(callee->return_types_[i]);
         if (i < param_indices.size()) {
           const auto& param = param_indices[i];
-          if (param) {
-            if (auto storage =
-                    ArgumentStorage(callee, call->args_, supplied, *param, As<Submit>(expr) != nullptr)) {
-              value = *storage;
-            }
-          }
+          if (param && *param < call->args_.size()) value = ResolveStorage(call->args_[*param]);
         }
         results.push_back(std::move(value));
       }
@@ -2334,30 +2323,11 @@ class SliceInputStridesOptimizer {
       return info;
     }
 
-    std::optional<Storage> ArgumentStorage(const FunctionPtr& callee, const std::vector<ExprPtr>& args,
-                                           size_t supplied, size_t index, bool submit) {
-      if (index < supplied) return ResolveStorage(args[index]);
-      if (!submit || callee->param_directions_[index] != ParamDirection::Out) return std::nullopt;
-      auto tensor = AsTensorTypeLike(callee->params_[index]->GetType());
-      if (!tensor) return TypeStorage(callee->params_[index]->GetType());
-      // Synthesized outputs allocate shape/dtype only, hence packed row-major
-      // storage regardless of an explicit view on the formal parameter.
-      Storage value;
-      value.packed_nd = true;
-      value.strides = tensor_view_semantics::BuildLogicalStridesFromLayout(tensor->shape_, TensorLayout::ND);
-      if (tensor->tensor_view_ &&
-          (!tensor->tensor_view_->stride.empty() || tensor->tensor_view_->layout != TensorLayout::ND)) {
-        value.origin = SliceOrigin::Window;
-      }
-      return value;
-    }
-
     using CallBindings = std::unordered_map<const Var*, ExprPtr>;
 
-    static CallBindings StrideCallBindings(const Function& callee, const std::vector<ExprPtr>& args,
-                                           size_t supplied) {
+    static CallBindings StrideCallBindings(const Function& callee, const std::vector<ExprPtr>& args) {
       CallBindings bindings;
-      for (size_t i = 0; i < supplied; ++i) {
+      for (size_t i = 0; i < args.size(); ++i) {
         const auto& param = callee.params_[i];
         if (As<ScalarType>(param->GetType())) {
           bindings[param.get()] = args[i];
@@ -2379,22 +2349,20 @@ class SliceInputStridesOptimizer {
       return bindings;
     }
 
-    void AnalyzeCall(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span, bool submit) {
+    void AnalyzeCall(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span) {
       if (!As<GlobalVar>(op)) return;
       auto found = functions_.find(op->name_);
       if (found == functions_.end()) return;
       const auto& callee = found->second;
       const auto& params = callee->params_;
-      const auto ctx = transform_utils::TrailingCommCtxParamCount(callee);
-      const auto supplied = args.size() >= ctx && args.size() <= params.size() ? args.size() - ctx : 0;
+      INTERNAL_CHECK_SPAN(args.size() == params.size(), span) << "Invalid call argument count";
       if (!kernel_names_.count(callee->name_)) {
         auto& bindings = caller_bindings_[callee->name_];
-        for (size_t i = 0; i < params.size() - ctx; ++i) {
-          auto value = ArgumentStorage(callee, args, supplied, i, submit);
-          if (!value) continue;
-          if (callee->func_type_ == FunctionType::Graph && value->packed_nd) {
+        for (size_t i = 0; i < params.size(); ++i) {
+          auto value = ResolveStorage(args[i]);
+          if (callee->func_type_ == FunctionType::Graph && value.packed_nd) {
             const auto formal = AsTensorTypeLike(params[i]->GetType());
-            const auto actual = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
+            const auto actual = AsTensorTypeLike(args[i]->GetType());
             const auto declared = TypeStorage(params[i]->GetType());
             auto shapes_compatible = [&]() {
               if (!formal || !actual || formal->shape_.size() != actual->shape_.size()) return false;
@@ -2415,38 +2383,36 @@ class SliceInputStridesOptimizer {
             // symbolic formal dim to a concrete or caller-local actual dim).
             // A packed allocation of a mismatched static width cannot
             // establish the formal's pitch, including at a later call site.
-            value->packed_nd =
+            value.packed_nd =
                 formal && actual && declared.packed_nd &&
-                (AreExprVectorsEqual(value->strides, declared.strides) ||
-                 (AreExprVectorsEqual(value->strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                          actual->shape_, TensorLayout::ND)) &&
+                (AreExprVectorsEqual(value.strides, declared.strides) ||
+                 (AreExprVectorsEqual(value.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                                                         actual->shape_, TensorLayout::ND)) &&
                   shapes_compatible()));
           }
-          auto [binding, inserted] = bindings.emplace(i, *value);
+          auto [binding, inserted] = bindings.emplace(i, value);
           if (inserted) {
-            binding->second = SeedStorage(*value, span);
+            binding->second = SeedStorage(value, span);
           } else {
-            binding->second = MergeStorage(binding->second, *value, span, true);
+            binding->second = MergeStorage(binding->second, value, span, true);
           }
         }
         AnalyzeFunction(callee);
         return;
       }
       // InCore output strides belong to the assemble rewrite. Explicit AIV
-      // kernels also participate for InOut and runtime-allocated Out slots.
+      // kernels also participate for InOut and Out slots.
       const bool incore = callee->func_type_ == FunctionType::InCore;
       std::optional<CallBindings> stride_bindings;
-      for (size_t i = 0; i < params.size() - ctx; ++i) {
+      for (size_t i = 0; i < params.size(); ++i) {
         if (incore && callee->param_directions_[i] != ParamDirection::In) continue;
-        auto tensor = AsTensorTypeLike(i < supplied ? args[i]->GetType() : params[i]->GetType());
+        auto tensor = AsTensorTypeLike(args[i]->GetType());
         if (!tensor) continue;
         // Blocked layouts have their own legalization; their logical strides
         // are not affine physical strides at this point in the pipeline.
         const auto layout = tensor->tensor_view_ ? tensor->tensor_view_->layout : TensorLayout::ND;
         if (layout != TensorLayout::ND && layout != TensorLayout::DN) continue;
-        auto value = ArgumentStorage(callee, args, supplied, i, submit);
-        if (!value) continue;
-        auto info = *value;
+        auto info = ResolveStorage(args[i]);
         const auto formal = AsTensorTypeLike(params[i]->GetType());
         if (incore && formal && formal->tensor_view_ && info.origin == SliceOrigin::Window &&
             !info.constraint && info.layout == formal->tensor_view_->layout &&
@@ -2460,7 +2426,7 @@ class SliceInputStridesOptimizer {
             const auto pitch = As<ConstInt>(info.strides[axis]);
             const auto extent = As<ConstInt>(tensor->shape_[axis]);
             if (As<ConstInt>(stride) || !pitch || (extent && extent->value_ == 1)) continue;
-            if (!stride_bindings) stride_bindings = StrideCallBindings(*callee, args, supplied);
+            if (!stride_bindings) stride_bindings = StrideCallBindings(*callee, args);
             const auto bound =
                 arith::TryEvaluateIntConstant(transform_utils::Substitute(stride, *stride_bindings));
             CHECK_SPAN(!bound || *bound == pitch->value_, span)
@@ -2810,8 +2776,6 @@ class SliceInputStridesOptimizer {
           mutator.AddSubstitution(func->params_[i].get(), new_params[i]);
         }
       }
-      // The common function visitor also remaps reference-valued attributes,
-      // including external_return_params, through the same substitutions.
       func = mutator.VisitFunction(func);
     }
   }

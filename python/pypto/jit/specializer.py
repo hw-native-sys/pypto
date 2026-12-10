@@ -56,7 +56,6 @@ from pypto._function_attrs import (
     EXTERNAL_BINARY_POLICY_ATTR,
     EXTERNAL_PREFLIGHT_SOURCE_ATTR,
     EXTERNAL_PREFLIGHT_SYMBOL_ATTR,
-    EXTERNAL_RETURN_PARAMS_ATTR,
     EXTERNAL_RUNTIME_ATTR,
 )
 from pypto.language.typing.array import Array as _LangArray
@@ -1567,20 +1566,6 @@ def _render_folded_return_annotation(
     return None
 
 
-def _legacy_inout_return_params(
-    definition: ast.FunctionDef, inout_params: list[str], namespace: Mapping[str, Any]
-) -> list[str] | None:
-    """Expose the first buffer of a legacy InOut-only stub with a bare Tensor result."""
-    if not inout_params or definition.returns is None:
-        return None
-    annotation = _eval_annotation(ast.unparse(definition.returns), namespace)
-    if isinstance(annotation, str):
-        annotation = _eval_annotation(annotation, namespace)
-    # Unannotated void stubs keep their updates hidden. Complete return types
-    # and explicit aliases go through the normal return-contract validation.
-    return [inout_params[0]] if annotation is _LangTensor else None
-
-
 def _extern_parameter_annotation(parameter: str, function_name: str) -> tuple[str, str]:
     """Reject incomplete parameters before parsing an external return contract."""
     name, separator, annotation = parameter.partition(": ")
@@ -1597,7 +1582,7 @@ def _extern_return_type(
     ctx: SpecializeContext,
     ann_globals: dict[str, Any],
     params: list[str],
-    returned_params: list[str] | None,
+    writable_types: list[str],
 ) -> str | None:
     """Specialize the snapshot, retaining the ordinary inference fallback for bare types."""
     if "return" in ctx.eager_tile_annotations.sources:
@@ -1613,26 +1598,43 @@ def _extern_return_type(
             else ast.unparse(original)
         )
         normalized = _normalize_extern_return_calls(ast.parse(spelling, mode="eval").body, ann_globals)
-        ctx.annotation_dynvars.update(
-            _tile_annotation_dynvars(_eval_annotation(ast.unparse(normalized), ann_globals))
-        )
+        annotation = _eval_annotation(ast.unparse(normalized), ann_globals)
+        ctx.annotation_dynvars.update(_tile_annotation_dynvars(annotation))
+        if result is None and annotation is None and not _is_none_return_annotation(original):
+            raise ValueError(f"Extern '{definition.name}' has an unresolved return annotation: {spelling}")
+        if result is None and annotation is not None:
+            # A bare Tensor gets its descriptor from its writable parameter. For
+            # mixed tuples, still validate every fully specified sibling slot.
+            elements = _tuple_annotation_elements(annotation)
+            if elements is None and annotation is _LangTensor:
+                elements = (annotation,)
+            if elements is not None:
+                if len(elements) != len(writable_types):
+                    raise ValueError(
+                        f"Extern '{definition.name}' declares {len(elements)} results for "
+                        f"{len(writable_types)} Out/InOut parameters"
+                    )
+                types = [
+                    actual if element is _LangTensor else _extern_annotation_source(element)
+                    for element, actual in zip(elements, writable_types, strict=True)
+                ]
+                if any(t is None for t in types):
+                    raise ValueError(f"Extern '{definition.name}' must return writable tensor parameters")
+                slots = cast(list[str], types)
+                result = slots[0] if len(slots) == 1 else f"tuple[{', '.join(slots) or '()'}]"
+            elif annotation not in (tuple,) and get_origin(annotation) is not tuple:
+                raise ValueError(f"Extern '{definition.name}' must return writable tensor parameters")
     if result is not None:
-        _validate_extern_return_mapping(ctx, params, f" -> {result}", returned_params)
+        _validate_extern_return_mapping(ctx, params, f" -> {result}")
     return result
 
 
-def _validate_extern_return_mapping(
-    ctx: SpecializeContext, params: list[str], ret_ann: str, returned_params: list[str] | None
-) -> None:
+def _validate_extern_return_mapping(ctx: SpecializeContext, params: list[str], ret_ann: str) -> None:
     """Reject declarations the header-only output-buffer ABI cannot represent.
 
-    An explicit return identifies aliases, including subsets and permutations.
-    Without one, types alone cannot encode those identities, so use all Out/InOut
-    parameters in declaration order. Validate types against the selected aliases.
+    Each result must match the corresponding writable tensor.
     Use the parser's resolver for tuple semantics and symbolic dimensions.
     """
-    if not ret_ann:
-        return
     # Imported here so ``pypto.language`` can pull in this module without
     # dragging the parser package along (see tests/ut/language/test_dialect_isolation.py).
     from pypto.language.parser.expr_evaluator import ExprEvaluator  # noqa: PLC0415
@@ -1643,15 +1645,11 @@ def _validate_extern_return_mapping(
     signature = ast.parse(f"def kernel({', '.join(params)}){ret_ann}: pass").body[0]
     assert isinstance(signature, ast.FunctionDef) and signature.returns is not None
     outputs: list[tuple[str, _ir.Type]] = []
-    param_types: dict[str, _ir.Type] = {}
     for arg in signature.args.args:
         assert arg.annotation is not None
         typ, direction = resolver.resolve_param_type(arg.annotation)
-        param_types[arg.arg] = typ
         if direction in (_ir.ParamDirection.Out, _ir.ParamDirection.InOut):
             outputs.append((arg.arg, typ))
-    if returned_params is not None:
-        outputs = [(name, param_types[name]) for name in returned_params]
     resolved = resolver.resolve_type(signature.returns)
     returns = resolved if isinstance(resolved, list) else [resolved]
     if any(isinstance(typ, _ir.TupleType) for typ in returns):
@@ -1660,22 +1658,12 @@ def _validate_extern_return_mapping(
             "which cannot alias tensor output parameters; use Python tuple[...] for multiple results"
         )
     if len(returns) != len(outputs):
-        if returned_params is not None:
-            raise ValueError(
-                f"Extern '{ctx.source_def_name}' declares {len(returns)} results for "
-                f"{len(outputs)} explicitly returned tensor parameters"
-            )
         raise ValueError(
             f"Extern '{ctx.source_def_name}' declares {len(returns)} results for {len(outputs)} Out/InOut "
             "parameters; return every output exactly once in parameter declaration order"
         )
     for index, (actual, (name, expected)) in enumerate(zip(returns, outputs, strict=True)):
         if not _ir.structural_equal(actual, expected):
-            if returned_params is not None:
-                raise ValueError(
-                    f"Extern '{ctx.source_def_name}' result {index} must match "
-                    f"explicitly returned tensor parameter '{name}'"
-                )
             raise ValueError(
                 f"Extern '{ctx.source_def_name}' result {index} must match output parameter '{name}' "
                 "in declaration order; return reordering or incompatible output types are unsupported"
@@ -1830,8 +1818,7 @@ def _infer_return_type(  # noqa: PLR0913
       ``name`` is a tensor-typed param.
     - ``return f(...)``     -> a fully resolved explicit contract, otherwise
       ``None`` so the ordinary call can infer its result type.
-    - A void return -> ``None``. On fallthrough, only an eligible CHIP entry
-      or legacy extern can infer its first ``Out`` as a result.
+    - A void return -> ``None``. On fallthrough, an eligible CHIP entry may infer its ``Out`` as a result.
     - No tensor-typed params -> ``None``.
 
     Falls back to the first ``Out`` param's tensor type as a last resort —
@@ -2579,7 +2566,6 @@ class Specializer:
                 tensor_params,
                 out_params,
                 inout_params,
-                distributed_params,
                 ann_globals,
                 params,
                 all_param_names,
@@ -2725,30 +2711,37 @@ class Specializer:
         tensor_params: list[str],
         out_params: list[str],
         inout_params: list[str],
-        distributed_params: set[str],
         ann_globals: dict[str, Any],
         params: list[str],
         all_param_names: list[str],
     ) -> list[str]:
         """Validate public aliases, then render all internal tensor updates."""
         parameter_annotations = [_extern_parameter_annotation(p, ctx.func_name) for p in params]
-        returned_params = self._external_return_params(func_def, tensor_params, out_params, None)
-        # A signature-only extern has no Return node. Preserve its complete
-        # declaration before the legacy first-Out fallback can erase outputs.
-        ret_type = _extern_return_type(func_def, ctx, ann_globals, params, returned_params)
-        ret_type = ret_type or _infer_return_type(
-            func_def, ctx.tensor_meta, out_params, distributed_params, ctx.py_globals
-        )
-        returned_params = self._external_return_params(func_def, tensor_params, out_params, ret_type)
-        if ret_type is None and returned_params is None:
-            returned_params = _legacy_inout_return_params(func_def, inout_params, ann_globals)
+        writable = [*inout_params, *out_params]
+        returned_params = self._extern_body_returns(func_def, tensor_params)
+        if returned_params and returned_params != writable:
+            raise ValueError(
+                f"Extern '{func_def.name}' must return all writable tensor parameters in "
+                f"[InOut..., Out...] order: expected {writable}, got {returned_params}"
+            )
+        bare_types = {
+            name: annotation.split("[", 1)[1][:-1]
+            if annotation.startswith(("pl.Out[", "pl.InOut["))
+            else annotation
+            for name, annotation in parameter_annotations
+        }
+        ret_type = _extern_return_type(func_def, ctx, ann_globals, params, [bare_types[p] for p in writable])
         indices = {name: index for index, name in enumerate(all_param_names)}
-        writable = set(out_params + inout_params)
-        public = (
-            returned_params
-            if returned_params is not None
-            else ([name for name in all_param_names if name in writable] if ret_type else [])
-        )
+        if returned_params == [] and ret_type and ret_type != "tuple[()]":
+            raise ValueError(
+                f"Extern '{func_def.name}' declares tensor results but its return statement is empty"
+            )
+        if returned_params is not None:
+            public = returned_params
+        elif _is_none_return_annotation(func_def.returns):
+            public = []
+        else:
+            public = writable if ret_type or out_params else []
         if ctx.external_contract is not None:
             if tuple(all_param_names) != tuple(p.name for p in ctx.external_contract.parameters):
                 raise ValueError(
@@ -2760,6 +2753,18 @@ class Specializer:
                 raise ValueError(
                     f"Extern '{ctx.source_def_name}' contract public returns differ from its declaration; "
                     "declare the same returned tensor parameters so caller metadata stays consistent"
+                )
+            # Provider effects determine the directions of the emitted IR parameters.
+            # A readonly public alias would have no writable slot in that declaration.
+            written = tuple(
+                i
+                for direction in (_ir.ParamDirection.InOut, _ir.ParamDirection.Out)
+                for i, effective in enumerate(plan.parameter_directions)
+                if effective == direction
+            )
+            if plan.result_parameters != written:
+                raise ValueError(
+                    f"Extern '{func_def.name}' contract results must match its writable parameters"
                 )
         else:
             plan = plan_results(
@@ -2788,18 +2793,14 @@ class Specializer:
         )
         # The native ABI still receives the original parameters. Only the
         # compiler-visible results expand to include every tensor update.
-        bare_types: list[str] = []
-        for index, (name, annotation) in enumerate(parameter_annotations):
-            if annotation.startswith(("pl.Out[", "pl.InOut[")):
-                annotation = annotation[annotation.index("[") + 1 : -1]
-            bare_types.append(annotation)
+        for index, (name, annotation) in enumerate(bare_types.items()):
             direction = plan.parameter_directions[index]
             params[index] = (
                 f"{name}: {annotation}"
                 if direction == _ir.ParamDirection.In
                 else f"{name}: pl.{direction.name}[{annotation}]"
             )
-        result_types = [bare_types[index] for index in plan.result_parameters]
+        result_types = [bare_types[all_param_names[index]] for index in plan.result_parameters]
         internal_type = (
             result_types[0]
             if len(result_types) == 1
@@ -2824,11 +2825,9 @@ class Specializer:
         )
 
     @staticmethod
-    def _external_return_params(
+    def _extern_body_returns(
         func_def: ast.FunctionDef,
         tensor_params: list[str],
-        out_params: list[str],
-        ret_type: str | None,
     ) -> list[str] | None:
         """Preserve explicit extern result identities before discarding its body.
 
@@ -2863,10 +2862,6 @@ class Specializer:
             ):
                 raise ValueError(f"Extern '{func_def.name}' can only return tensor parameters")
             return [cast(ast.Name, element).id for element in elements]
-        # Retain the existing JIT single-result default explicitly. Multi-result
-        # signature-only declarations use the IR's all-writable-params contract.
-        if ret_type and out_params and not ret_type.startswith("tuple["):
-            return [out_params[0]]
         return None
 
     def _render_external(
@@ -2875,7 +2870,7 @@ class Specializer:
         params: list[str],
         ret_ann: str,
         all_param_names: list[str],
-        returned_params: list[str] | None,
+        returned_params: list[str],
     ) -> list[str]:
         """Render an external C++ kernel declaration as @pl.function source lines.
 
@@ -2888,12 +2883,6 @@ class Specializer:
         sig_params = ", ".join(params)
         call_args = ", ".join(all_param_names)
         header = f"def {name}(self, {sig_params}){ret_ann}:"
-
-        result_contract = (
-            [f"    pl.func_attr({{{EXTERNAL_RETURN_PARAMS_ATTR!r}: [{', '.join(returned_params)}]}})"]
-            if returned_params is not None
-            else []
-        )
 
         def _member(
             member_name: str,
@@ -2929,7 +2918,6 @@ class Specializer:
                     else []
                 ),
                 *preflight,
-                *result_contract,
                 "    ...",
             ]
 
@@ -2957,21 +2945,10 @@ class Specializer:
         )
         lines.append("@pl.function(type=pl.FunctionType.Group)")
         lines.append(header)
-        # Both lanes keep their write effects. Known return aliases use the
-        # wrapper parameters directly; otherwise capture the AIC result as in
-        # the @pl.program group route. Void members remain uncaptured.
-        if ret_ann and ret_ann != " -> tuple[()]":
-            # The wrapper has an ordinary body, so expose its return aliases
-            # directly rather than attaching native-only contract attributes.
-            # Both member calls still carry their explicit write effects.
-            capture = "" if returned_params is not None else "_r = "
-            lines.append(f"    {capture}self.{name}_aic({call_args})")
-            lines.append(f"    self.{name}_aiv({call_args})")
-            returned = ", ".join(returned_params) if returned_params is not None else "_r"
-            lines.append(f"    return {returned}")
-        else:
-            lines.append(f"    self.{name}_aic({call_args})")
-            lines.append(f"    self.{name}_aiv({call_args})")
+        lines.append(f"    self.{name}_aic({call_args})")
+        lines.append(f"    self.{name}_aiv({call_args})")
+        if returned_params:
+            lines.append(f"    return {', '.join(returned_params)}")
         return lines
 
     def _build_decorator(self, ctx: SpecializeContext) -> str:

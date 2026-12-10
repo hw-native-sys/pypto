@@ -369,11 +369,9 @@ class BufferEngineCollector : public IRVisitor {
       auto callee = program_->GetFunction(global->name_);
       auto plan = plans_.find(global->name_);
       if (!callee || plan == plans_.end()) return;
-      // Before context suffixes are appended, Submit supplies an ordinary
-      // parameter prefix; omitted runtime-owned outputs have no actual buffer.
+      INTERNAL_CHECK_SPAN(args.size() == callee->params_.size(), span) << "Invalid call argument count";
       const auto wrapper = ccu_wrappers_.find(global->name_);
       for (size_t index : plan->second.dist_param_indices) {
-        if (index >= args.size()) continue;
         if (const auto* actual = Resolve(args[index])) {
           callers_[callee->params_[index].get()].push_back(actual);
           // The signal window shares the communicator even though the native
