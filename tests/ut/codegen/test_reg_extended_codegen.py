@@ -629,7 +629,16 @@ def _compile_native_register_source(source, tmp_path, *flags):
     output = tmp_path / "native_register.vpto"
     path.write_text(source)
     result = subprocess.run(
-        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "--emit-vpto", *flags, "-o", str(output)],
+        [
+            compiler,
+            str(path),
+            "--pto-arch=a5",
+            "--pto-level=level3",
+            "--emit-vpto",
+            *flags,
+            "-o",
+            str(output),
+        ],
         capture_output=True,
         text=True,
         timeout=120,
@@ -901,6 +910,7 @@ def kernel(n: pl.Scalar[pl.INT32], sentinel: pl.Scalar[pl.FP32]):
     bundle = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False)
     source = bundle.helpers[0].source
     assert source.startswith("// pypto.reg_auto_sync: false")
+    # Automatic insertion could supply a missing barrier and hide a regression in the explicit sequence.
     lowered = _compile_native_register_source(source, tmp_path, "--enable-vecscope-mem-bar=false")
     expected = [
         "pto.vscatter",
