@@ -9,12 +9,17 @@
 
 """Explicit logical lanes must select data independently of the physical AIV.
 
-Compile and materialize goldens before borrowing a card. Each case transfers
-twelve distinct tiles through a four-slot ring. Swapping the V2C lane must
-swap output row halves. The A5 local-UB C2V path binds the current physical
-slot, so its explicit pop lane matches the physical AIV. No cross-UB remap is
-assumed. All comparisons use independent, exact integer-valued goldens.
+The split-1 cases transfer twelve distinct tiles through a four-slot ring.
+Swapping the V2C lane swaps the output row halves. The A5 local-UB C2V pop
+uses its physical AIV. The A5 GM Tile cases swap the C2V reader instead,
+checking each physical AIV's odd row or column band over six transfers.
+
+The #3268 F run on PyPTO base a6d0fbc59, PTOAS 0.80, PTO-ISA b226bae3
+and CANN 9.3.0 matched all six GM goldens exactly on A5. The three generic
+split-0 cases in test_cross_core.py also passed with rtol=atol=1e-5.
 """
+
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -184,6 +189,73 @@ def _case(kind, direction):
     *(_case(kind, direction) for kind in ("dynamic", "static") for direction in ("push", "pop")),
 )
 def test_explicit_aiv_lane(case_run):
+    case_run.assert_passed()
+
+
+_GM_DIM = 16
+_GM_FRAMES = 6
+_GM_KERNEL = Path(__file__).parent / "kernels" / "odd_gm_c2v.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_GM_KERNEL, aiv_source=_GM_KERNEL, dual_aiv_dispatch=True)
+def _odd_gm_pipe(
+    tagged: pl.Tensor,
+    identity: pl.Tensor,
+    ring: pl.InOut[pl.Tensor],
+    out: pl.InOut[pl.Tensor],
+    frames: pl.Scalar[pl.INDEX],
+    split: pl.Scalar[pl.INDEX],
+    pop_mode: pl.Scalar[pl.INDEX],
+) -> None: ...
+
+
+def _odd_gm_case(split, pop_mode):
+    """Probe the A5 PTO-ISA GM Tile transport via JIT's mixed external-kernel ABI.
+
+    The PyPTO Tile initializer on A5 selects SRAM. This kernel explicitly
+    selects DIR_C2V_GM with a local UB consumer and a two-slot GM ring.
+    """
+
+    @pl.jit
+    def main(
+        tagged: pl.Tensor[[_GM_FRAMES * _GM_DIM, _GM_DIM], pl.FP16],
+        identity: pl.Tensor[[_GM_DIM, _GM_DIM], pl.FP16],
+        out: pl.InOut[pl.Tensor[[_GM_FRAMES * 2 * _GM_DIM, _GM_DIM], pl.FP32]],
+    ):
+        ring = pl.create_tensor([2 * _GM_DIM * _GM_DIM], dtype=pl.FP32)
+        _odd_gm_pipe(tagged, identity, ring, out, _GM_FRAMES, split, pop_mode)
+        return out
+
+    tagged = torch.arange(1, 1 + _GM_FRAMES * _GM_DIM**2, dtype=torch.float16).reshape(-1, _GM_DIM)
+    initial = torch.full((_GM_FRAMES * 2 * _GM_DIM, _GM_DIM), -1.0)
+
+    def golden(tensors):
+        products = tensors["tagged"].float() @ tensors["identity"].float()
+        frames = products.reshape(_GM_FRAMES, _GM_DIM, _GM_DIM)
+        expected = initial.clone().reshape(_GM_FRAMES, 2, _GM_DIM, _GM_DIM)
+        axis = 0 if split == 3 else 1
+        for i, frame in enumerate(frames):
+            bands = frame.narrow(axis, 0, _GM_DIM - 1).tensor_split(2, dim=axis)
+            for physical, band in enumerate(reversed(bands) if pop_mode == 2 else bands):
+                expected[i, physical, : band.size(0), : band.size(1)] = band
+        return expected.reshape_as(initial)
+
+    lane = ("implicit", "explicit", "swapped")[pop_mode]
+    return st.case(
+        main,
+        tagged,
+        torch.eye(_GM_DIM, dtype=torch.float16),
+        initial,
+        name=f"odd_gm_c2v_split{split}_{lane}",
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
+
+
+@pytest.mark.platforms("a5", reason="Exercises the A5 GM Tile FIFO with two physical AIV consumers")
+@st.cases(*(_odd_gm_case(split, pop_mode) for split in (3, 4) for pop_mode in range(3)))
+def test_odd_gm_c2v_lane(case_run):
     case_run.assert_passed()
 
 
