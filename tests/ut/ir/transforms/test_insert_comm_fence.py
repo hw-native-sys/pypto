@@ -2820,3 +2820,53 @@ def test_entry_and_syncall_markers_around_opaque_body(ascend_backend, kind):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def pure_tile_kernel(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def superseded_by_second_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_back_edge_consumer(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+                pl.system.syncall()
+                pl.system.cacheinvalid(comm_acquire=True)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def pure_tile_kernel(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def superseded_by_second_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_back_edge_consumer(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+                pl.system.syncall()
+                pl.system.cacheinvalid()
+
+    _assert_comm_equal(Before, Expected)
