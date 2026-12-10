@@ -65,6 +65,23 @@ def reg_type(expr: ir.Expr) -> ir.RegType:
     return expr.type
 
 
+def test_mask_prefix_sum_returns_int32_vector():
+    result = reg_type(call("mask_prefix_sum", [mask()]))
+    assert result.dtype == DataType.INT32
+    assert result.lanes == 64
+    assert result.kind == ir.RegKind.VecReg
+
+
+def test_mask_prefix_sum_rejects_wrong_lane_count():
+    with pytest.raises(ValueError, match="64-lane mask"):
+        call("mask_prefix_sum", [mask(128)])
+
+
+def test_mask_prefix_sum_rejects_vector_input():
+    with pytest.raises(ValueError, match="Expected MaskReg"):
+        call("mask_prefix_sum", [vec(dtype=DataType.INT32)])
+
+
 @pytest.mark.parametrize(
     "src,dst,attrs",
     [

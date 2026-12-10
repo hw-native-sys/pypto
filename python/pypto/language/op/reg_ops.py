@@ -298,6 +298,15 @@ def mask_not(value: Reg | ir.Expr) -> Reg:
     return Reg(_call("mask_not", [_expr(value)]))
 
 
+def mask_prefix_sum(mask: Reg | ir.Expr) -> Reg:
+    """Count true lanes strictly before each lane of a 64-lane predicate mask.
+
+    Returns a 64-lane INT32 register. Every lane receives a count, including
+    lanes whose predicate is false. Use inside an A5 AIV register scope.
+    """
+    return Reg(_call("mask_prefix_sum", [_expr(mask)]))
+
+
 def _unary(name: str, value: Reg | ir.Expr, mask: Reg | ir.Expr | None, pmode: str) -> Reg:
     args = [_expr(value)]
     if mask is not None:

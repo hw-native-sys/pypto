@@ -263,6 +263,11 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
 | `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
+| `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
+
+`mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位为
+`[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
+掩码最后一位不计入任何输出 lane。该操作也支持含 squeeze-store 流的 RegScope。
 
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
@@ -651,7 +656,7 @@ squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze �
 
 squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
 使用物理寄存器 codegen。当前支持连续的完整 256 字节 load/store、
-标量广播、索引生成、位重解释、比较、选择、mask 生成与逻辑运算及 squeeze；
+标量广播、索引生成、位重解释、比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数；
 其他操作和非完整寄存器形状会明确报错。验证器会拒绝含流的 scope 内的 `reg.add`。
 不含流的 scope 继续使用 VMI lowering，
 纯 `squeeze` 也走此路径。后续 PTOAS 提供流式 VMI 后，可以保持用户接口不变。

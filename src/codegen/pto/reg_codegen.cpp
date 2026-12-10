@@ -365,6 +365,13 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + value(args[2]) +
          ", \"" + GetStringKwarg(call->kwargs_, "predicate", "") + "\" : " + type(args[0]) + ", " +
          type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
+  } else if (IsOp(call, "reg.mask_prefix_sum")) {
+    // Physical VUSQZ has a tied vector operand. Match VMI lowering's zero seed.
+    auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
+    auto seed = NewNamedTemp("prefix_seed");
+    Emit(seed + " = pto.vbr " + zero + " : i32 -> " + result_type);
+    Emit(name + " = \"pto.vusqz\"(" + seed + ", " + value(args[0]) + ") : (" + result_type + ", " +
+         type(args[0]) + ") -> " + result_type);
   } else if (IsOp(call, "reg.squeeze")) {
     Emit(name + " = pto.vsqz " + value(args[0]) + ", " + value(args[1]) + " : " + type(args[0]) + ", " +
          type(args[1]) + " -> " + result_type);
@@ -756,7 +763,14 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   }
   auto name = NewNamedTemp(result->name_hint_);
   auto type = GetRegTypeString(ir::As<ir::RegType>(validated->GetType()));
-  if (ir::IsOp(call, "reg.axpy") || ir::IsOp(call, "reg.lrelu")) {
+  if (ir::IsOp(call, "reg.mask_prefix_sum")) {
+    // PTOAS requires a signless result for active_prefix_index. Reinterpret
+    // it so PyPTO INT32 consumers receive their usual signed register type.
+    const std::string signless_type = "!pto.vmi.vreg<64xi32>";
+    auto signless = NewNamedTemp("prefix_signless");
+    Emit(signless + " = \"" + spec->emitter + "\"(" + operands + ") : (" + types + ") -> " + signless_type);
+    Emit(name + " = pto.vmi.vinterpret_cast " + signless + " : " + signless_type + " -> " + type);
+  } else if (ir::IsOp(call, "reg.axpy") || ir::IsOp(call, "reg.lrelu")) {
     // These scalar-float VMI schemas provide only MLIR's generic assembly form.
     Emit(name + " = \"" + spec->emitter + "\"(" + operands + ")" + attrs + " : (" + types + ") -> " + type);
   } else {

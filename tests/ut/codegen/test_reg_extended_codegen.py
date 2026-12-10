@@ -25,6 +25,7 @@ from pypto.runtime._vpto import ptoas_flags_for_source
 
 SPAN = ir.Span.unknown()
 CASES = [
+    ("mask_prefix_sum", "INT32", "y = pl.reg.mask_prefix_sum(m)"),
     *[("div", dtype, "y = pl.reg.div(x, x, m)") for dtype in ("INT16", "UINT16", "INT32", "UINT32")],
     ("expdif", "FP32", "y = pl.reg.expdif(x, x, m)"),
     ("expdif", "FP16", "y = pl.reg.expdif(x, x, m)"),
@@ -108,7 +109,10 @@ def frontend(name, dtype, statement, tensor_io=False):
         lines.append("        y = pl.reg.select(carry, y, x)")
     if "second" in statement:
         lines.append("        dst = pl.reg.store(dst, offset=64, value=second, mask=m)")
-    if name != "scatter":
+    if name == "mask_prefix_sum":
+        # Store the counts for false lanes as well.
+        lines.append("        out = pl.reg.store(dst, value=y)")
+    elif name != "scatter":
         lines.append("        out = pl.reg.store(dst, value=y, mask=m)")
     lines.append(
         "    _stored = pl.tile.store(out, [0, 0], output)"
@@ -136,8 +140,12 @@ def test_roundtrip_and_codegen(name, dtype, statement):
     ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
     source = codegen.PTOCodegen().generate(lower(function), emit_source_loc=False)
     # Tuple projections must not duplicate the hardware operation.
-    assert source.count(f"pto.vmi.v{name}") == 1
-    line = next(line for line in source.splitlines() if f"pto.vmi.v{name}" in line)
+    opcode = "pto.vmi.active_prefix_index" if name == "mask_prefix_sum" else f"pto.vmi.v{name}"
+    assert source.count(opcode) == 1
+    line = next(line for line in source.splitlines() if opcode in line)
+    if name == "mask_prefix_sum":
+        assert line.endswith("(!pto.vmi.mask<64xpred>) -> !pto.vmi.vreg<64xi32>")
+        assert "!pto.vmi.vreg<64xi32> -> !pto.vmi.vreg<64xsi32>" in source
     if "second" in statement or "carry" in statement:
         assert "," in line.split(" = ", 1)[0]
         assert "," in line.split(" -> ", 1)[1]
@@ -389,7 +397,8 @@ def test_extended_ops_survive_default_pipeline(name, dtype, statement, tmp_path)
             skip_ptoas=True,
         )
     generated = (tmp_path / "kernels/aiv/kernel.pto").read_text()
-    assert f"pto.vmi.v{name}" in generated
+    opcode = "pto.vmi.active_prefix_index" if name == "mask_prefix_sum" else f"pto.vmi.v{name}"
+    assert opcode in generated
 
 
 @pytest.mark.ptoas_compile
@@ -421,6 +430,45 @@ def test_extended_vf_helpers_compile_to_llvm(name, dtype, statement, tmp_path):
         check=False,
     )
     assert result.returncode == 0, result.stderr
+    if name == "mask_prefix_sum":
+        llvm = (tmp_path / "helper.ll").read_text()
+        assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+
+
+@pytest.mark.ptoas_compile
+def test_mask_prefix_sum_compiles_in_squeeze_store_scope(tmp_path):
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    dst = pl.tile.full([64], pl.UINT32, 0)
+    with pl.reg_scope():
+        mask = pl.reg.active_mask(17, lanes=64)
+        prefix = pl.reg.mask_prefix_sum(mask)
+        values = pl.reg.interpret_cast(prefix, dtype=pl.UINT32)
+        state = pl.reg.squeeze_store_init(dst)
+        state = pl.reg.squeeze_store_step(state, dst, values, mask)
+        written = pl.reg.squeeze_store_flush(state, dst)
+    consumer = pl.tile.add(written, written)
+""")
+    artifact = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False)
+    path = tmp_path / "squeeze_prefix.pto"
+    source = artifact.helpers[0].source
+    path.write_text(source)
+    output = tmp_path / "squeeze_prefix.ll"
+    result = subprocess.run(
+        [compiler, str(path), *ptoas_flags_for_source(source, emit_llvm=True), "-o", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    llvm = output.read_text()
+    assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+    assert "@llvm.hivm.vstur" in llvm
 
 
 @pytest.mark.ptoas_compile

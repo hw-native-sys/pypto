@@ -844,6 +844,19 @@ static bool RegisterGenerators() {
 }
 static const bool generators_registered = RegisterGenerators();
 
+REGISTER_OP("reg.mask_prefix_sum")
+    .set_op_category("RegOp")
+    .set_description("Exclusive prefix count of a 64-lane predicate mask")
+    .set_reg_op("pto.vmi.active_prefix_index")
+    .add_argument("mask", "64-lane MaskReg")
+    .no_arg_writes()
+    .f_deduce_type([](const Args& args, const Kwargs&) -> TypePtr {
+      CHECK(args.size() == 1) << "reg.mask_prefix_sum expects one mask";
+      auto mask = Register(args[0], RegKind::MaskReg);
+      CHECK_SPAN(mask->GetShape() == 64, args[0]->span_) << "reg.mask_prefix_sum requires a 64-lane mask";
+      return std::make_shared<RegType>(mask->GetShape(), DataType::INT32, RegKind::VecReg);
+    });
+
 REGISTER_OP("reg.compare")
     .set_op_category("RegOp")
     .set_description("Seeded register comparison")

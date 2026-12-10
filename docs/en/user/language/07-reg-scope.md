@@ -397,6 +397,11 @@ Use an INT16 Scalar for a scalar shift amount.
 | `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
+| `mask_prefix_sum(mask)` | Count true mask lanes strictly before each lane of a 64-lane predicate | INT32 VecReg, 64 lanes | BOOL |
+
+`mask_prefix_sum` writes a count for every lane, including false lanes. A
+mask starting with `[true, false, true, true]` produces `[0, 1, 1, 2]` in
+the first four lanes. The operation also works in squeeze-store RegScopes.
 
 `predicate` is required. Integer and floating-point inputs accept `"eq"`, `"ne"`,
 `"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype
