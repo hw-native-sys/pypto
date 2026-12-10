@@ -83,7 +83,7 @@ plugins:
           build: true
           nav_translations:
             Home: 首页
-            Environment setup: 环境准备
+            Installation and containers: 安装与容器
             Getting Started: 入门教程
             Programming Guide: 编程指南
             PyPTO Language API: PyPTO 语言 API
@@ -187,9 +187,6 @@ nav:
   - Home: en/index.md
   - Getting Started:
       - en/user/index.md
-      - Environment setup:
-          - en/user/01-installation.md
-          - en/user/04-dev-container.md
       - en/user/first-test.md
   - Programming Guide:
       - en/user/execution-models.md
@@ -290,6 +287,9 @@ nav:
       - en/api/distributed.md
   - Reference:
       - en/reference/index.md
+      - Installation and containers:
+          - en/user/01-installation.md
+          - en/user/04-dev-container.md
       - PTO ISA:
           - en/reference/pto-isa/index.md
           - en/reference/pto-isa/00-cluster_architecture.md
