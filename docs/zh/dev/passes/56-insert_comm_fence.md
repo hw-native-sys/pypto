@@ -51,7 +51,7 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
 
 | 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
-| --- | --- |
+| -------------------- | ------------------------- |
 | 没有写入，或所有写入均已发布 | 无 |
 | DMA 或 FIXPIPE 写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
 | 标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |

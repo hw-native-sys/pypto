@@ -65,7 +65,7 @@ Both hard and soft barriers can hand GM data from one core to another.
 The same rules apply to AIV-only, AIC-only and mixed participants.
 
 | Writes reaching the barrier | Markers immediately before `syncall` |
-| --- | --- |
+| --------------------------- | ------------------------------------ |
 | None, or all writes already published | None |
 | DMA or FIXPIPE stores, including pushes to a GM-backed pipe | `system.fence()` |
 | Scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
