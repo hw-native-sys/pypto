@@ -448,17 +448,19 @@ dispatcher/compiler 集成。
 `tests/st/runtime/kernel/test_torch_eager.py` 新增 eager 数值执行 ST，覆盖单次调用、
 八次具有数据依赖的连续调用，以及 Torch NPU/PyPTO 交错调用。三种场景均覆盖默认和
 非默认 stream，在 A2/A3 和 A5 上测试 HBG，在 A2/A3 上还测试 TMR。
-task queue 模式 0 和 1 在独立解释器中执行，以隔离进程执行模式。
+每个 task queue 模式（0 或 1）、runtime 与 stream 类型的组合启动一个独立解释器。
+同一组合的三种场景共用解释器，各自创建输入和输出。
 CI 使用单独的 pytest 步骤，确保父进程尚未初始化设备。
-所有结果在最后一次 stream 同步后与 CPU 参考值比较，连续调用和交错调用之间不插入
-同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
+每种场景结束时同步一次 stream，再与 CPU 参考值比较。场景内的连续调用和交错调用之间
+不插入同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
 
 ```bash
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-A2/A3 的 24 个或 A5 的 12 个执行用例需要真实 NPU、`torch_npu` 和可选的 `pypto._torch_npu` adapter。缺少
+A2/A3 的 24 个场景（8 个进程）或 A5 的 12 个场景（4 个进程）需要真实 NPU、
+`torch_npu` 和可选的 `pypto._torch_npu` adapter。缺少
 这些依赖或指定 `--codegen-only` 时跳过。另有两个 codegen 冒烟用例，分别为两种
 runtime 完整编译测试 kernel，但不验证设备执行。执行用例被跳过时，CI 通过不能
 证明 eager 数值执行正确。

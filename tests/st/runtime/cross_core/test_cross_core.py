@@ -33,6 +33,7 @@ from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto import ir
 from pypto.pypto_core.passes import MemoryPlanner
+from pypto.runtime import RunConfig
 
 M = 32
 K = 64
@@ -1190,6 +1191,40 @@ def _assert_scope_rebind_hints(scope_rebind_run, policy, explicit_default):
     assert "TSTORE<pto::TStoreL2Hint" not in cpp, "scope policies govern reads only"
 
 
+def _rebind_input() -> torch.Tensor:
+    return (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
+
+
+def _rebind_marks(planner, *, replay_on_sim: bool):
+    marks = [pytest.mark.compile(memory_planner=planner)]
+    if replay_on_sim:
+        # The simulator replays this input in the first item's fork. On the
+        # board both inputs must go through the harness's device allocation.
+        marks.append(pytest.mark.platforms("a5", reason="Second input replayed by the paired A5sim case"))
+    return marks
+
+
+def _replay_rebind_on_sim(scope_rebind_run, config: RunConfig, *, control: int, factor: int) -> None:
+    """Change only the runtime INT32 tensor and check a fresh output against its own golden."""
+    if config.platform != "a5sim" or config.codegen_only:
+        return
+    case_run, work_dir = scope_rebind_run
+    compiled = ir.CompiledProgram.from_dir(
+        work_dir, backend_type=config.backend_type, execution_mode=config.execution_mode
+    )
+    x = _rebind_input()
+    expected = x * factor
+    out = torch.full_like(x, float("nan"))
+    compiled(x, torch.tensor([control], dtype=torch.int32), out, config=config)
+    torch.testing.assert_close(
+        out,
+        expected,
+        rtol=0,
+        atol=0,
+        msg=lambda detail: f"{case_run.case.name} replay with control={control}: {detail}",
+    )
+
+
 def _scope_conditional_rebind_case(policy, planner, take_then):
     @pl.jit
     def scoped_conditional_rebind(
@@ -1215,11 +1250,7 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
     case = st.case(
         scoped_conditional_rebind,
         inputs={
-            "x": st.tensor(
-                (32, 32),
-                torch.float32,
-                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
-            ),
+            "x": st.tensor((32, 32), torch.float32, init=_rebind_input),
             "flags": st.tensor(
                 (1,), torch.int32, init=lambda: torch.tensor([int(take_then)], dtype=torch.int32)
             ),
@@ -1230,7 +1261,7 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, case, id=name, marks=pytest.mark.compile(memory_planner=planner))
+    return pytest.param(policy, case, id=name, marks=_rebind_marks(planner, replay_on_sim=take_then))
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1247,9 +1278,11 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
         for take_then in (False, True)
     ],
 )
-def test_scope_cache_policy_survives_conditional_gm_rebinding(_cache_case_run, policy):
+def test_scope_cache_policy_survives_conditional_gm_rebinding(_cache_case_run, policy, test_config):
     """Both runtime branches retain the selected read mode after their GM merge."""
     _assert_scope_rebind_hints(_cache_case_run, policy, False)
+    # The harness already checked the else branch (6*x). Reuse its kernel for then (4*x).
+    _replay_rebind_on_sim(_cache_case_run, test_config, control=1, factor=4)
 
 
 def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps):
@@ -1300,11 +1333,7 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
     case = st.case(
         scoped_loop_rebind,
         inputs={
-            "x": st.tensor(
-                (32, 32),
-                torch.float32,
-                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
-            ),
+            "x": st.tensor((32, 32), torch.float32, init=_rebind_input),
             "counts": st.tensor((1,), torch.int32, init=lambda: torch.tensor([steps], dtype=torch.int32)),
             "out": st.full((32, 32), float("nan"), torch.float32),
         },
@@ -1318,7 +1347,7 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
         explicit_default,
         case,
         id=name,
-        marks=pytest.mark.compile(memory_planner=planner),
+        marks=_rebind_marks(planner, replay_on_sim=steps == 2),
     )
 
 
@@ -1338,9 +1367,11 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
         for steps in (0, 2)
     ],
 )
-def test_scope_cache_policy_survives_loop_results(_cache_case_run, policy, explicit_default):
+def test_scope_cache_policy_survives_loop_results(_cache_case_run, policy, explicit_default, test_config):
     """Check zero/multiple iterations and ISA hints after for/while GM results."""
     _assert_scope_rebind_hints(_cache_case_run, policy, explicit_default)
+    # Zero iterations yield 4*x. Each iteration adds x before the final doubling.
+    _replay_rebind_on_sim(_cache_case_run, test_config, control=2, factor=8)
 
 
 def _acc_store_cache_case(policy, planner, quantized, with_relu):

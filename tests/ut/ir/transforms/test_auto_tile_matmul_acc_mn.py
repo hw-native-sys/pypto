@@ -18,6 +18,7 @@ two retiled programs differ only in that reduction statement.
 """
 
 import re
+from functools import lru_cache
 
 import pypto.language as pl
 import pytest
@@ -27,6 +28,7 @@ from pypto.backend import BackendType
 from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _run_ptoas
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
+from pypto.language.parser import text_parser
 from pypto.pypto_core import codegen
 
 _TILE_STORE_OP = ir.get_op("tile.store").name
@@ -1463,6 +1465,23 @@ class _CanonicalMadOperands(ir.IRVisitor):
         super().visit_call(op)
 
 
+@pytest.fixture
+def reuse_roundtrip_parse(monkeypatch):
+    """Reuse only identical roundtrip text within one pipeline test."""
+    parse = text_parser.parse
+    cached_parse = lru_cache(maxsize=1)(parse)
+
+    def parse_roundtrip(code, filename="<string>", source_map=None):
+        # Many passes leave the unrolled loop unchanged. Keep printing, comparing
+        # and hashing every pass, but parse identical consecutive DSL only once.
+        if filename == "<roundtrip>" and source_map is None:
+            return cached_parse(code, filename=filename)
+        return parse(code, filename=filename, source_map=source_map)
+
+    monkeypatch.setattr(text_parser, "parse", parse_roundtrip)
+
+
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 @pytest.mark.parametrize(
     "planner,dbc",
     [
@@ -1509,13 +1528,13 @@ def test_canonical_selected_k_survives_boundaries_and_native_codegen(
     assert "pto.tmatmul" in mlir
     native_ks = {int(k) for k in re.findall(r"!pto.tile_buf<loc=left,[^>]*cols=(\d+)", mlir)}
     assert native_ks == expected_ks
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
-    source = tmp_path / "canonical_selected_k.pto"
-    output = tmp_path / "canonical_selected_k.cpp"
-    source.write_text(mlir)
-    _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
-    assert output.is_file()
+    # Host runs still validate the full pipeline and generated K dimensions.
+    if find_ptoas_binary() is not None:
+        source = tmp_path / "canonical_selected_k.pto"
+        output = tmp_path / "canonical_selected_k.cpp"
+        source.write_text(mlir)
+        _run_ptoas(str(source), str(output), ["--pto-arch=a2", "--pto-level=level3", "--enable-insert-sync"])
+        assert output.is_file()
 
 
 def test_k_only_canonical_fold_preserves_declared_accumulator_slots():
@@ -1623,6 +1642,7 @@ def test_k_only_canonical_fold_preserves_declared_operand_slots(planner, operand
     ir.assert_structural_equal(after, before)
 
 
+@pytest.mark.usefixtures("reuse_roundtrip_parse")
 def test_ptoas_canonical_boundary_keeps_compatible_legacy_schedule(tmp_path):
     """Retain PTOAS's working schedule instead of its known 76-KiB Left overflow."""
     _backend.reset_for_testing()

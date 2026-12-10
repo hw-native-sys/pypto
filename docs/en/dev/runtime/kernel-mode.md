@@ -564,11 +564,12 @@ test-only dispatcher/compiler integration without a real kernel executor.
 `tests/st/runtime/kernel/test_torch_eager.py` adds numerical eager execution STs
 for a single call, eight dependent calls, and alternating Torch NPU/PyPTO calls.
 Each scenario runs on default and non-default streams with HBG on A2/A3 and
-A5 and with TMR on A2/A3. Task queue modes 0 and 1 run in fresh interpreters
-to isolate process execution modes. CI uses a
-separate pytest invocation so the parent has not initialized the device. Outputs are
-checked against CPU references after one final stream synchronization; no
-synchronization separates the dependent or interleaved calls. NaN-initialized
+A5 and with TMR on A2/A3. Each combination of task queue mode (0 or 1),
+runtime and stream kind starts a fresh interpreter. The three scenarios share
+that interpreter and use fresh inputs and outputs. CI runs these tests in a
+separate pytest invocation so the parent has not initialized the device.
+Each scenario synchronizes its stream once before checking CPU references.
+No synchronization separates the dependent or interleaved calls. NaN-initialized
 output buffers and changing runtime scalars detect missing or stale writes.
 
 ```bash
@@ -576,7 +577,8 @@ python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --d
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-The 24 A2/A3 or 12 A5 execution cases require a real NPU, `torch_npu`, and the optional
+The 24 A2/A3 scenarios (8 processes) or 12 A5 scenarios (4 processes)
+require a real NPU, `torch_npu`, and the optional
 `pypto._torch_npu` adapter. They skip when these prerequisites are absent or
 `--codegen-only` is selected. Two separate codegen smoke cases compile the test
 kernel for both runtimes without claiming to validate device execution. A green
