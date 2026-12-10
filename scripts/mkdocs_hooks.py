@@ -27,6 +27,8 @@ import posixpath
 import re
 from typing import Any
 
+from mkdocs.structure.nav import Navigation
+
 # Matches inline markdown links and images: `[label](target)` / `![alt](target)`,
 # with an optional `"title"` after the target. Group 3 is the target.
 _LINK = re.compile(r'(!?)\[([^\]]*)\]\(([^)\s]+)((?:\s+"[^"]*")?)\)')
@@ -147,3 +149,11 @@ def on_page_markdown(markdown: str, page: Any, config: Any, files: Any) -> str:
 
     markdown = _LINK.sub(rewrite_link, markdown)
     return _REF_DEF.sub(rewrite_ref_def, markdown)
+
+
+def on_page_context(context: dict, page: Any, config: Any, nav: Navigation) -> dict:
+    """Render the sidebar from the current top-level section, including on mobile."""
+    if page.ancestors:
+        section = page.ancestors[-1]
+        context["nav"] = Navigation(section.children, nav.pages)
+    return context
