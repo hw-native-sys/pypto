@@ -557,10 +557,51 @@ bool AppendAcquire(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& follow
   return true;
 }
 
+// Base mutator for passes that only rewrite statements (never expressions,
+// loop headers, or types). Skipping expression and IterArg traversal keeps
+// every rewrite strictly O(N) even across deeply nested scalar-carried loops.
+class StmtOnlyMutator : public IRMutator {
+ protected:
+  using IRMutator::VisitExpr_;
+  using IRMutator::VisitStmt_;
+  ExprPtr VisitExpr(const ExprPtr& expr) override { return expr; }
+  ExprPtr VisitExpr_(const IterArgPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const InlineStmtPtr& op) override { return op; }
+
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    auto then_body = VisitControlFlowBody(op->then_body_);
+    auto else_body = op->else_body_ ? VisitControlFlowBody(op->else_body_) : op->else_body_;
+    if (then_body == op->then_body_ && else_body == op->else_body_) {
+      return op;
+    }
+    auto result = MutableCopy(op);
+    result->then_body_ = std::move(then_body);
+    result->else_body_ = std::move(else_body);
+    return result;
+  }
+
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto body = VisitControlFlowBody(op->body_);
+    return body == op->body_ ? op : op->WithBody(std::move(body));
+  }
+
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    if (!body) {
+      return body;
+    }
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
+    return stmts == body->stmts_ ? body : body->WithStmts(stmts);
+  }
+};
+
 // A completed GET or cross-core barrier can leave stale payload in the local D-cache.
 // Coalesce pending whole-cache acquires across barriers and GET destinations. A cached payload access
 // consumes it. No work is due on task return: a later kernel owns its own entry acquire.
-class InsertPayloadAcquires : public IRMutator {
+class InsertPayloadAcquires : public StmtOnlyMutator {
  public:
   InsertPayloadAcquires(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
                         SimtCacheSummary& simt_summary)
@@ -586,7 +627,7 @@ class InsertPayloadAcquires : public IRMutator {
   // IRMutator dispatches children directly to typed handlers. Wrap the
   // rewritten statement at that hook, including bare branch/loop bodies.
 #define WRAP_ACQUIRE(Node) \
-  StmtPtr VisitStmt_(const Node##Ptr& op) override { return Wrap(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitStmt_(const Node##Ptr& op) override { return Wrap(op, StmtOnlyMutator::VisitStmt_(op)); }
   WRAP_ACQUIRE(AssignStmt)
   WRAP_ACQUIRE(EvalStmt)
   WRAP_ACQUIRE(ReturnStmt)
@@ -607,7 +648,9 @@ class InsertPayloadAcquires : public IRMutator {
   WRAP_ACQUIRE(InlineStmt)
 #undef WRAP_ACQUIRE
 
-  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override { return Wrap(op, IRMutator::VisitLoopStmt_(op)); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return Wrap(op, StmtOnlyMutator::VisitLoopStmt_(op));
+  }
 
   StmtPtr Wrap(const StmtPtr& stmt, const StmtPtr& body) const {
     const bool before = before_.count(stmt.get()) != 0;
@@ -983,7 +1026,7 @@ class GmWrites : public OperandVisitor {
 // The normal pipeline has already flattened nested calls. For standalone IR,
 // evaluate writing syncall operands before the release. Preserve evaluation
 // order and let the usual communication pass see each newly exposed write.
-class MaterializeSyncAllOperands : public IRMutator {
+class MaterializeSyncAllOperands : public StmtOnlyMutator {
  public:
   MaterializeSyncAllOperands(const ProgramPtr& program, bool gm_pipe)
       : program_(program), gm_pipe_(gm_pipe) {}
@@ -1016,7 +1059,7 @@ class MaterializeSyncAllOperands : public IRMutator {
 
 // A syncall publishes all writes reaching it, including via a loop back edge.
 // Missing flow denotes an unreachable edge, distinct from a reachable clean edge.
-class InsertSyncAllPublishes : public IRMutator {
+class InsertSyncAllPublishes : public StmtOnlyMutator {
  public:
   InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
 
