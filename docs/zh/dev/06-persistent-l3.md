@@ -103,8 +103,8 @@ buffer index。配对的隐藏 ctx 位于后缀，占三个 uint64 槽，依次�
 8 字节 owner ID、domain ID 和 generation。这些 scalar 由 HOST 回调原有的 `TaskArgs` 传递。普通 tensor 和保留 Python 类型的 scalar 仍按名称供 HOST 切片和控制流使用。
 每次运行通过当前 orchestrator 查询各个不同的 ref，按成员取命名 buffer 和设备 ctx，
 每个 CHIP 派发为各个不同的域追加一个排序 buffer。HOST 编排从命名 buffer 的起点传递分布式窗口。
-共用同一域的提交会等待前一次
-使用完成。释放域和关闭 worker 也会等已接受的调用完成。冷加载时由调用方重新建立
+共用同一域的提交可以占用两个派发帧，即使两次都写同一个窗口。Simpler 按提交顺序执行设备访问。
+释放域时会拒绝新使用，并在该域已接受的派发完成后回收排序 buffer。关闭 worker 会等待所有已接受的派发。冷加载时由调用方重新建立
 资源，并传入对应窗口。
 
 等待被中断时，worker 会继续持有该任务的参数和通信域。如果底层取消操作无法确认任务已经结束，worker 会保留这些资源，直到原生 worker 成功关闭。
