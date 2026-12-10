@@ -19,9 +19,6 @@ Prepare and launch (requires the optional ``PYPTO_BUILD_TORCH_NPU=ON`` adapter):
     torchrun --standalone --nproc_per_node=2 \\
         examples/distributed/gloo_shmem_collectives.py -p a2a3
 
-Pass ``--runtime host_build_graph`` to both stages to prepare and run the HBG
-runtime; the default is ``tensormap_and_ringbuffer``.
-
 Windows are ``symm_mem.empty`` / ``rendezvous``. Chip kernels run in-process
 through the existing ``pypto.torch.init()`` KERNEL worker so TSTORE/TPUT see the same SHMEM GVA that
 ``rendezvous().buffer_ptrs`` published (L3 fork children do not inherit those
@@ -201,10 +198,10 @@ def collective_kernels() -> tuple[tuple[JITFunction, int], ...]:
     )
 
 
-def prepare(artifact_dir: Path, runtime: str = "tensormap_and_ringbuffer") -> None:
+def prepare(artifact_dir: Path) -> None:
     """Populate the ordinary KERNEL JIT cache without initializing a device."""
     configure_cache(CacheConfig(enabled=True, root=artifact_dir))
-    config = KernelConfig("a2a3", runtime, 0)
+    config = KernelConfig("a2a3", "tensormap_and_ringbuffer", 0)
     meta = torch.empty((1, SIZE), dtype=TORCH_DTYPE)
     for kernel, count in collective_kernels():
         artifact, _, _ = kernel._resolve_compiled(
@@ -223,18 +220,12 @@ def _log(msg: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--platform", choices=("a2a3",), default="a2a3")
-    parser.add_argument(
-        "--runtime",
-        choices=("tensormap_and_ringbuffer", "host_build_graph"),
-        default="tensormap_and_ringbuffer",
-        help="KERNEL runtime to prepare or run (default: tensormap_and_ringbuffer)",
-    )
     parser.add_argument("--iterations", type=int, default=3)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--artifacts", type=Path, default=Path("build/gloo-shmem-eager"))
     args = parser.parse_args()
     if args.prepare_only:
-        prepare(args.artifacts, args.runtime)
+        prepare(args.artifacts)
         return 0
     platform = args.platform
     if args.iterations < 1:
@@ -265,7 +256,7 @@ def main() -> int:
     import pypto.torch  # noqa: PLC0415
     from pypto.runtime.kernel.context import get_process_kernel_state  # noqa: PLC0415
 
-    pypto.torch.init(device=local_rank, platform=platform, runtime=args.runtime)
+    pypto.torch.init(device=local_rank, platform=platform)
     state = get_process_kernel_state()
 
     window = acquire_gloo_shmem_window(
