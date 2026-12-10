@@ -152,21 +152,24 @@ int main() {{
 """
     )
     binary = tmp_path / "probe"
-    # pypto-toolchain bundle g++-15 + host Ubuntu /usr/bin/ld
-    # (--as-needed --no-copy-dt-needed-entries) drops indirect libgcc_s.so.1
-    # for standalone executables referencing _Unwind_Resume@@GCC_3.0;
-    # -shared-libgcc links -lgcc_s directly.
+    # pypto-toolchain bundle g++-15 ships a libgcc_s.so linker script wrapping
+    # libgcc_s.so.1 in AS_NEEDED, so host Ubuntu /usr/bin/ld drops -lgcc_s after
+    # libstdc++.so.6 loads it transitively and rejects direct _Unwind_Resume
+    # references ("DSO missing from command line"). Link libgcc_s.so.1 directly
+    # after the translation unit with --no-as-needed.
     result = subprocess.run(
         [
             compiler,
             "-std=c++23",
             "-pthread",
-            "-shared-libgcc",
             "-D__CPU_SIM",
             "-DPTO_CPU_SIM_TARGET_A5",
             "-D__DAV_CUBE__",
             f"-I{include_dir}",
             str(source),
+            "-Wl,--no-as-needed",
+            "-l:libgcc_s.so.1",
+            "-Wl,--as-needed",
             "-o",
             str(binary),
         ],

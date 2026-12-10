@@ -268,6 +268,14 @@ runs:
           echo "PTOAS_CACHE_DIR=$CI_CACHE_ROOT/ptoas"
           echo "UV_CACHE_DIR=$CI_CACHE_ROOT/uv"
         } >> "$GITHUB_ENV"
+        # Steer per-job compiler, assembler, and pytest temporaries onto the
+        # runner's workspace disk instead of the host-shared tmpfs /tmp (which
+        # can exhaust its 1M-inode cap across concurrent jobs). GitHub Actions
+        # wipes RUNNER_TEMP automatically when each job finishes.
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/pypto-tmp" >> "$GITHUB_ENV"
+        fi
         echo "runner config OK (checked: CI_CACHE_ROOT $required)"
         # Identity and storage of the host we landed on, made visible in every log:
         # these jobs run on a pool of self-hosted runners that are not necessarily
@@ -354,6 +362,10 @@ runs:
           echo "_PYPTO_CONDA_ROOT=$CONDA_ROOT"
           echo "_PYPTO_CONDA_ENV=$CONDA_ENV"
         } > activate.sh
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
+        fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
           echo "_PYPTO_CANN_ROOT=$CANN_ROOT" >> activate.sh
         fi
@@ -366,6 +378,10 @@ runs:
         # the source at a wrong/absent path. BASH_SOURCE is snapshot-independent.
         _PYPTO_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
+        if [ -n "${_PYPTO_TMPDIR:-}" ]; then
+          mkdir -p "$_PYPTO_TMPDIR"
+          export TMPDIR="$_PYPTO_TMPDIR"
+        fi
         EOF
         # The codegen job needs no Ascend env, so only device jobs source set_env.sh.
         if [ "$NEEDS_DEVICE" = "true" ]; then
@@ -450,6 +466,10 @@ runs:
         # were: activate.sh is also sourced by task-submit children, whose env
         # snapshot is truncated and carries neither GITHUB_ENV nor this value.
         echo "_PYPTO_TOOLCHAIN=$PYPTO_TOOLCHAIN" > activate.sh
+        if [ -n "${RUNNER_TEMP:-}" ]; then
+          mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
+        fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
           echo "_PYPTO_CANN_ROOT=$CANN_ROOT" >> activate.sh
         fi
@@ -491,6 +511,10 @@ runs:
         # env snapshot may not carry the workspace path.
         _PYPTO_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
+        if [ -n "${_PYPTO_TMPDIR:-}" ]; then
+          mkdir -p "$_PYPTO_TMPDIR"
+          export TMPDIR="$_PYPTO_TMPDIR"
+        fi
         # Put the venv's own site-packages at the FRONT of PYTHONPATH.
         #
         # CANN's set_env.sh (sourced above on device jobs) prepends its

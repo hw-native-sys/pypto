@@ -390,3 +390,7 @@ def test_end_to_end_grouped_progress_single_and_xdist(tmp_path: Path, xdist_args
     assert "FAILED tests/ut/beta/test_beta.py::test_failing" in stdout[short_idx:]
     assert "ERROR tests/ut/beta/test_beta.py::test_setup_error" in stdout[short_idx:]
     assert "1 failed, 3 passed, 1 skipped, 1 error" in stdout
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

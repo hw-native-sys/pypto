@@ -488,6 +488,24 @@ jobs:
       - name: Test unit and lint tests
         run: |
           source activate.sh
+          # Keep unit tests independent of unpinned runner-local assemblers
+          # (e.g. ~/.local/bin/ptoas on shared self-hosted hosts), including
+          # tests that temporarily unset PTOAS_ROOT to exercise PATH fallback.
+          PTOAS_ROOT="$(mktemp -d "$RUNNER_TEMP/pypto-ut-no-ptoas.XXXXXX")"
+          export PTOAS_ROOT
+          _ut_path=""
+          _ut_rest="$PATH"
+          while [ -n "$_ut_rest" ]; do
+            _ut_dir="${_ut_rest%%:*}"
+            if [ "$_ut_dir" = "$_ut_rest" ]; then _ut_rest=""; else _ut_rest="${_ut_rest#*:}"; fi
+            case "$_ut_dir" in
+              ""|/bin|/usr/bin|/usr/local/bin|"${_PYPTO_TOOLCHAIN:-}"/*) ;;
+              *) [ -x "$_ut_dir/ptoas" ] && continue ;;
+            esac
+            [ -n "$_ut_dir" ] && _ut_path="${_ut_path:+${_ut_path}:}${_ut_dir}"
+          done
+          export PATH="$_ut_path"
+          unset _ut_path _ut_rest _ut_dir
           python -m pytest tests/ut tests/lint -n 32 -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
 
   docs-examples:

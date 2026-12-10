@@ -180,5 +180,52 @@ def test_bundle_activate_sanitizes_ld_library_path(raw: str | None, expected: st
         assert result.stdout == f"SET:{expected}\n"
 
 
+def test_setup_ci_job_exports_per_job_tmpdir() -> None:
+    action = (ROOT / ".github/actions/setup-ci-job/action.yml").read_text()
+    assert 'echo "TMPDIR=$RUNNER_TEMP/pypto-tmp" >> "$GITHUB_ENV"' in action
+    assert action.count('echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh') == 2
+    assert action.count('export TMPDIR="$_PYPTO_TMPDIR"') == 2
+
+
+def test_unit_tests_step_isolates_stray_runner_ptoas(tmp_path: Path) -> None:
+    workflow = (ROOT / ".github/workflows/ci-full.yml").read_text()
+    start = workflow.index('          PTOAS_ROOT="$(mktemp -d "$RUNNER_TEMP/pypto-ut-no-ptoas.XXXXXX")"')
+    end = workflow.index("          python -m pytest tests/ut tests/lint", start)
+    snippet = textwrap.dedent(workflow[start:end])
+
+    stray = tmp_path / "home-local-bin"
+    stray.mkdir()
+    (stray / "ptoas").write_text("#!/bin/sh\necho 'ptoas 0.58'\n")
+    (stray / "ptoas").chmod(0o755)
+    bundle = tmp_path / "toolchain/bin"
+    bundle.mkdir(parents=True)
+    runner_temp = tmp_path / "runner-temp"
+    runner_temp.mkdir()
+
+    env = os.environ.copy()
+    env["RUNNER_TEMP"] = str(runner_temp)
+    env["_PYPTO_TOOLCHAIN"] = str(tmp_path / "toolchain")
+    env["PATH"] = f"{bundle}:{stray}:/usr/bin:/bin"
+    probe = (
+        snippet
+        + '\n[ -d "$PTOAS_ROOT" ]\n'
+        + "if command -v ptoas >/dev/null 2>&1; then exit 1; fi\n"
+        + 'printf "%s\\n" "$PATH"\n'
+    )
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    cleaned_entries = result.stdout.strip().split(":")
+    assert str(bundle) in cleaned_entries
+    assert str(stray) not in cleaned_entries
+    assert "/usr/bin" in cleaned_entries
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
