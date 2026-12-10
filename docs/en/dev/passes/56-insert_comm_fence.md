@@ -37,7 +37,11 @@ and the body has no new GET wait or early exit. The pass conservatively treats
 scalar cached payload accesses as possible aliases of any GET destination.
 
 On A5 `HOST_BUILD_GRAPH` each kernel that may use its scalar D-cache also
-issues a whole-GM invalidate at entry. An ordinary tile DMA copy needs no entry invalidate.
+issues a whole-GM invalidate at entry. The pass reuses an unconditional whole-GM
+invalidate after a pure preamble such as a scalar cast, block-index lookup or
+`tile.arange` initialization. It removes `comm_acquire=True` from a reused marker.
+Control flow, GM accesses, synchronization and opaque calls end the preamble.
+An ordinary tile DMA copy needs no entry invalidate.
 
 Both cache markers are the **same** `system.cacheinvalid` op, in two forms
 distinguished by arity:
@@ -54,6 +58,30 @@ GM cache maintenance is unnecessary. Explicit and release markers remain untagge
 
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
+
+## Cross-core publication at `system.syncall`
+
+Both hard and soft barriers can hand GM data from one core to another.
+The same rules apply to AIV-only, AIC-only and mixed participants.
+
+| Writes reaching the barrier | Markers immediately before `syncall` |
+| --- | --- |
+| None, or all writes already published | None |
+| DMA or FIXPIPE stores, including pushes to a GM-backed pipe | `system.fence()` |
+| Scalar GM writes or possible opaque GM writes | `system.cacheinvalid()` followed by `system.fence()` |
+
+The pass joins the strongest outstanding requirement across branches, loop back
+edges and exits. An untagged whole-GM invalidate cleans pending scalar writes.
+A GM fence then completes publication. A region invalidate or an elidable acquire
+cannot establish that all dirty lines have been cleaned.
+
+After the barrier, the first cached payload access on each path requires an
+untagged whole-GM invalidate. This includes a partial scalar write, which can
+preserve stale bytes from the same cache line. Repeated barriers can share the
+acquire. Tile-only consumers need no cache maintenance. The soft barrier manages
+its private counter with atomics on A5 and with device loads and single-line
+maintenance on A2/A3. Evaluating a scalar operand such as `used_cores` can still
+consume an earlier acquire.
 
 ## Gather PUT source publication
 
@@ -169,7 +197,7 @@ follows, and it rewrites device-kernel signatures rather than reordering stateme
 `Graph`), so the InCore IR
 this pass sees is exactly what codegen lowers.
 
-## Which writes the pass marks
+## Writes marked for cross-rank signals
 
 | Case | cacheinvalid | fence |
 | ---- | ------------ | ----- |
@@ -180,9 +208,8 @@ this pass sees is exactly what codegen lowers.
 | `pld.tile.put` / `pld.tensor.put` (peer-offset DMA write) | none (DMA bypasses scalar D-cache) | **pass** |
 | `Submit`, or a call to an unregistered user function (no single addressable region) | pass (whole-GM, no args) | pass |
 
-A `remote_load` (result is a tile, no GM write) and a `tile.store` / `tensor.write`
-/ `get` whose destination is a plain `Tensor` rather than a window-bound
-`DistributedTensor` are **not** publishing writes — no marker at all.
+A `remote_load` returns a tile. Stores and GETs into a plain `Tensor` participate
+in cross-core publication when a later `syncall` can expose the write to other cores.
 
 ## Publication and signal-wait traversal
 

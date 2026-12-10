@@ -29,7 +29,9 @@ pass 在分支汇合、循环回边及退出处合并待处理状态。如果能
 每次迭代都访问缓存，并且循环体内没有新的 GET 等待或提前退出，就可以在循环前统一执行一次缓存失效。
 pass 保守地把经过标量缓存的数据访问视为可能与 GET 目的区重叠。
 A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在入口插入一条全 GM 缓存失效指令。
-纯 tile DMA 拷贝无需入口维护。
+当入口只有标量类型转换、读取核索引或 `tile.arange` 初始化等纯计算时，pass 复用紧随其后、
+无条件执行的全 GM 缓存失效，并移除其中的 `comm_acquire=True`。遇到控制流、GM 访存、同步或
+不透明调用即停止查找。纯 tile DMA 拷贝无需入口维护。
 
 两处缓存标记都是**同一个** `system.cacheinvalid` op，按参数个数分两种形态：
 
@@ -43,6 +45,24 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
+
+## 在 `system.syncall` 处跨核发布数据
+
+硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
+
+| 到达屏障时的写入状态 | 紧邻 `syncall` 之前的标记 |
+| --- | --- |
+| 没有写入，或所有写入均已发布 | 无 |
+| DMA 或 FIXPIPE 写入，包括向 GM 支持的管道推送数据 | `system.fence()` |
+| 标量 GM 写入，或不透明操作可能写入了 GM | `system.cacheinvalid()` 后接 `system.fence()` |
+
+pass 在分支汇合、循环回边和退出边上取最强的待发布要求。无标签的全 GM 缓存失效会写回待发布的
+标量写入，之后的 GM 栅栏完成发布。区域失效或可消除的 acquire 无法保证已写回所有脏缓存行。
+
+屏障之后，各路径首次访问缓存数据前需要一次无标签的全 GM 缓存失效。部分标量写也需要维护，
+因为同一缓存行内未覆盖的字节可能仍是旧值。多次屏障可以共用一次失效。仅通过 tile 读取数据则无需维护。
+软屏障在 A5 上使用原子操作，在 A2/A3 上通过设备加载和单缓存行维护来管理自己的计数器。
+计算 `used_cores` 等标量实参时仍有可能消费先前待处理的 acquire。
 
 ## Gather PUT 源数据的发布
 
@@ -137,7 +157,7 @@ op 无操作数、无依赖边，若更早插入可能被挪离其 notify/wait�
 保持相邻。它之前的 pass 只改动编排体（`Orchestration` 与 `Graph`），因此本 pass 看到的 InCore IR 正是
 codegen 最终降级的 IR。
 
-## 本 pass 标记哪些写
+## 跨 rank 信号需要标记的写入
 
 | 情形 | cacheinvalid | fence |
 | ---- | ------------ | ----- |
@@ -148,8 +168,8 @@ codegen 最终降级的 IR。
 | `pld.tile.put` / `pld.tensor.put`（peer 偏移 DMA 写） | 无（DMA 绕过标量 D-cache） | **pass** |
 | `Submit`,或对未注册用户函数的调用（没有单一可寻址区域） | pass（全 GM,无参） | pass |
 
-`remote_load`（结果是 tile、不写 GM），以及目标是普通 `Tensor` 而非 window-bound
-`DistributedTensor` 的 `tile.store` / `tensor.write` / `get`，**不是**发布写 —— 完全不插标记。
+`remote_load` 返回一个 tile。写入普通 `Tensor` 的 store 或 GET 在后续 `syncall`
+可能使其他核观察到该写入时参与跨核发布。
 
 ## 发布和信号等待的结构遍历
 

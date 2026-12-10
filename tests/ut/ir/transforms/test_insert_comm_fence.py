@@ -1412,5 +1412,314 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
         ir.assert_structural_equal(passes.insert_comm_fence()(Before), Expected)
 
 
+# These cases compare the complete body, including empty stretches between
+# markers. A second pass must preserve the same IR in every case.
+def _check_comm_body(
+    before, expected, *, function_type="AIV", runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+):
+    def program(body):
+        return pl.parse_program(
+            f"""
+@pl.program
+class Kernel:
+    @pl.function(type=pl.FunctionType.{function_type})
+    def main(self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32],
+             n: pl.Scalar[pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]):
+{indent(body, " " * 8)}
+"""
+        )
+
+    with passes.PassContext([], runtime=runtime):
+        after = passes.insert_comm_fence()(program(before))
+        ir.assert_structural_equal(after, program(expected))
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+_CLEAN = "pl.system.cacheinvalid()"
+_FENCE = "pl.system.fence()"
+_RELEASE = f"{_CLEAN}\n{_FENCE}"
+_SYNC = "pl.system.syncall(core_type=pl.KernelType.AIV)"
+_READ = "value = pl.read(data, [0, 0])"
+_WRITE = "pl.write(data, [0, 1], n)"
+_LOAD = "tile = pl.load(data, [0, 0], [1, 64])"
+_STORE = "pl.store(tile, [0, 0], data)"
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("tagged", [False, True])
+@pytest.mark.parametrize(
+    "preamble",
+    [
+        "source_row = pl.cast(0, pl.INT32)",
+        "worker = pl.tile.get_block_idx()\nlanes = pl.tile.arange(0, [1, 64], dtype=pl.INT32)",
+        "size = pl.tensor.dim(data, 1)\nrow = pl.cast(size + 1, pl.INT32)",
+    ],
+)
+def test_entry_reuses_whole_gm_acquire_after_preamble(ascend_backend, tagged, preamble):
+    marker = "pl.system.cacheinvalid(comm_acquire=True)" if tagged else _CLEAN
+    _check_comm_body(
+        f"{preamble}\n{marker}\n{_READ}",
+        f"{preamble}\n{_CLEAN}\n{_READ}",
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    )
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        _LOAD,
+        f"tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)\n{_STORE}",
+        _READ,
+        _WRITE,
+        "row = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)",
+        _FENCE,
+        "pl.system.barrier(pipe=pl.PipeType.ALL)",
+        "pl.system.cacheinvalid(data, [1, 64], [0, 0])",
+        _SYNC,
+        f"if n > 0:\n    {_CLEAN}",
+        f"for i in pl.range(n):\n    {_CLEAN}",
+        f"for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):\n    {_CLEAN}",
+        "ctx = pld.get_comm_ctx(remote)",
+        "pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)",
+    ],
+)
+def test_entry_stops_at_first_effect_or_control_flow(ascend_backend, boundary):
+    before = f"row = pl.cast(0, pl.INT32)\n{boundary}\n{_CLEAN}\n{_READ}"
+    _check_comm_body(before, f"{_CLEAN}\n{before}", runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+@pytest.mark.parametrize("mode", ["HARD", "SOFT"])
+@pytest.mark.parametrize("core_type", ["AIV", "AIC", "MIX"])
+def test_syncall_scalar_publication_and_partial_write_acquire(mode, core_type):
+    args = ", gm_workspace=ws, used_cores=4" if mode == "SOFT" else ""
+    barrier = f"pl.system.syncall(mode=pl.SyncAllMode.{mode}, core_type=pl.KernelType.{core_type}{args})"
+    before = f"if n == 0:\n    {_WRITE}\n{barrier}\n{_LOAD}\n{_WRITE}\n{_READ}"
+    expected = f"if n == 0:\n    {_WRITE}\n{_RELEASE}\n{barrier}\n{_LOAD}\n{_CLEAN}\n{_WRITE}\n{_READ}"
+    _check_comm_body(before, expected, function_type="InCore" if core_type == "MIX" else core_type)
+
+
+@pytest.mark.parametrize("space", [None, "Vec", "Acc"])
+@pytest.mark.parametrize("manual_fence", [False, True])
+def test_syncall_tile_store_uses_one_fence(space, manual_fence):
+    kwarg = f", target_memory=pl.MemorySpace.{space}" if space else ""
+    store = f"tile = pl.tile.create([1, 64], dtype=pl.INT32{kwarg})\n{_STORE}"
+    barrier = _SYNC.replace("AIV", "AIC") if space == "Acc" else _SYNC
+    tail = f"{barrier}\n{barrier}"
+    manual = f"{_FENCE}\n" if manual_fence else ""
+    _check_comm_body(
+        f"{store}\n{manual}{tail}",
+        f"{store}\n{_FENCE}\n{tail}",
+        function_type="AIC" if space == "Acc" else "AIV",
+    )
+
+
+@pytest.mark.parametrize(
+    "manual, missing",
+    [
+        (_RELEASE, ""),
+        (_CLEAN, _FENCE),
+        (f"{_CLEAN}\n{_LOAD}", _FENCE),
+        (_FENCE, _RELEASE),
+        ("pl.system.cacheinvalid(comm_acquire=True)", _RELEASE),
+        (f"pl.system.cacheinvalid(data, [1, 64], [0, 0])\n{_FENCE}", _RELEASE),
+    ],
+)
+def test_syncall_reuses_manual_markers(manual, missing):
+    before = f"{_WRITE}\n{manual}\n{_SYNC}\n{_CLEAN}\n{_READ}"
+    expected = before.replace(_SYNC, f"{missing}\n{_SYNC}") if missing else before
+    _check_comm_body(before, expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("writes", [False, True])
+def test_soft_syncall_mte_loop_has_no_cache_maintenance(ascend_backend, writes):
+    barrier = "pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=n)"
+    work = f"{_LOAD}\n{_STORE}" if writes else _LOAD
+    body = f"{barrier}\n{work}"
+    expected = f"{_FENCE}\n{body}" if writes else body
+    _check_comm_body(
+        f"for i in pl.range(n):\n{indent(body, '    ')}",
+        f"for i in pl.range(n):\n{indent(expected, '    ')}",
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    )
+
+
+def test_syncall_joins_distinct_write_channels():
+    branch = f"{_LOAD}\nif n > 0:\n    {_STORE}\nelse:\n    {_WRITE}"
+    _check_comm_body(f"{branch}\n{_SYNC}", f"{branch}\n{_RELEASE}\n{_SYNC}")
+
+
+@pytest.mark.parametrize("exit_stmt", ["break", "continue", "return"])
+def test_syncall_publish_on_loop_edges(exit_stmt):
+    # A continue can reach either barrier. A break reaches only the outer
+    # barrier, and a return reaches neither.
+    body = f"{_SYNC}\nif n > 1:\n    {_WRITE}\n    {exit_stmt}"
+    inner = f"{_RELEASE}\n{_SYNC}" if exit_stmt == "continue" else _SYNC
+    expected_body = f"{inner}\nif n > 1:\n    {_CLEAN}\n    {_WRITE}\n    {exit_stmt}"
+    outer = _SYNC if exit_stmt == "return" else f"{_RELEASE}\n{_SYNC}"
+    _check_comm_body(
+        f"for i in pl.range(n):\n{indent(body, '    ')}\n{_SYNC}",
+        f"for i in pl.range(n):\n{indent(expected_body, '    ')}\n{outer}",
+    )
+
+
+def test_syncall_while_acquires_before_condition_on_both_back_edges():
+    loop = "while pl.read(data, [0, 0]) > 0:"
+    _check_comm_body(
+        f"{loop}\n    {_SYNC}\n    if n > 0:\n        continue",
+        f"{loop}\n    {_SYNC}\n    if n > 0:\n        {_CLEAN}\n        continue\n    {_CLEAN}",
+    )
+
+
+@pytest.mark.parametrize("bound,hoist", [("4", True), ("n", False)])
+def test_syncall_acquire_at_guaranteed_consumer(bound, hoist):
+    loop = f"for i in pl.range({bound}):"
+    expected = f"{_CLEAN}\n{loop}\n    {_READ}" if hoist else f"{loop}\n    {_CLEAN}\n    {_READ}"
+    _check_comm_body(f"{_SYNC}\n{loop}\n    {_READ}", f"{_SYNC}\n{expected}")
+
+
+def test_syncall_acquire_reuses_manual_invalidate_inside_positive_trip_loop():
+    before = f"{_SYNC}\nfor i in pl.range(4):\n    {_CLEAN}\n{_READ}"
+    _check_comm_body(before, before)
+
+
+def test_syncall_reads_soft_participant_count_before_starting_next_acquire():
+    soft = "pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=pl.read(data, [0, 0]))"
+    _check_comm_body(f"{_SYNC}\n{soft}\n{_READ}", f"{_SYNC}\n{_CLEAN}\n{soft}\n{_CLEAN}\n{_READ}")
+
+
+def test_syncall_acquire_before_branch_yield():
+    result = "value = pl.yield_(pl.read(data, [0, 0]))"
+    branch = f"{_SYNC}\nif n > 0:\n    {result}\nelse:\n    value = pl.yield_(n)"
+    _check_comm_body(branch, branch.replace(result, f"{_CLEAN}\n    {result}"))
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        "pld.tile.remote_store(tile, target=remote, peer=1, offsets=[0, 0])",
+        "pld.tile.put(remote, 1, data, tile)",
+        "pld.tensor.put(remote, 1, data)",
+        "pld.tile.get(data, 1, remote, tile)",
+        "pld.tensor.get(data, 1, remote)",
+    ],
+)
+def test_syncall_publishes_distributed_dma_once(transfer):
+    setup = f"{_LOAD}\n{transfer}"
+    _check_comm_body(f"{setup}\n{_SYNC}", f"{setup}\n{_FENCE}\n{_SYNC}")
+
+
+@pytest.mark.parametrize(
+    "ascend_backend,gm_pipe",
+    [(backend.BackendType.Ascend910, True), (backend.BackendType.Ascend950, False)],
+    indirect=["ascend_backend"],
+)
+@pytest.mark.parametrize("direction", ["aic", "aiv"])
+def test_syncall_publishes_gm_backed_pipe_push(ascend_backend, gm_pipe, direction):
+    source_space, core = ("Acc", "AIC") if direction == "aiv" else ("Vec", "AIV")
+    push = (
+        f"tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.{source_space})\n"
+        f"pl.tile.tpush_to_{direction}(tile, split=0)"
+    )
+    barrier = "pl.system.syncall(core_type=pl.KernelType.MIX)"
+    expected = f"{push}\n{_FENCE}\n{barrier}" if gm_pipe else f"{push}\n{barrier}"
+    _check_comm_body(f"{push}\n{barrier}", expected, function_type=core)
+
+
+def test_syncall_skippable_scope_preserves_pending_write():
+    scope = "for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):"
+    before = f"{_WRITE}\n{scope}\n    {_CLEAN}\n    {_FENCE}\n{_SYNC}"
+    _check_comm_body(before, before.replace(_SYNC, f"{_RELEASE}\n{_SYNC}"))
+
+
+def test_syncall_reg_scope_with_only_ub_writes():
+    region = (
+        "tile = pl.tile.create([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)\n"
+        "with pl.reg_scope():\n"
+        "    vec = pl.reg.load(tile, lanes=64)\n    out = pl.reg.store(tile, value=vec)"
+    )
+    before = f"{_SYNC}\n{region}\n{_SYNC}"
+    _check_comm_body(before, before)
+
+
+def test_syncall_evaluates_writing_operand_before_release():
+    source = """
+@pl.program
+class Kernel:
+    @pl.function(type=pl.FunctionType.AIV)
+    def count(self, ws: pl.Tensor[[16], pl.INT32]) -> pl.Scalar[pl.INT32]:
+        return pl.read(ws, [0])
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, ws: pl.Tensor[[16], pl.INT32]):
+"""
+    sync = "pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores="
+    # The caller cannot rely on count being read-only. Its call must execute
+    # before the clean and fence, even when the pass runs before FlattenCallExpr.
+    before = f"{_SYNC}\n{sync}self.count(ws))"
+    expected = f"{_SYNC}\n{_CLEAN}\nused = self.count(ws)\n{_RELEASE}\n{sync}used)"
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        after = passes.insert_comm_fence()(pl.parse_program(source + indent(before, " " * 8)))
+        ir.assert_structural_equal(after, pl.parse_program(source + indent(expected, " " * 8)))
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+@pytest.mark.parametrize("gm", [False, True])
+def test_syncall_simt_launch_checks_writable_storage(gm):
+    storage = "pl.Tensor[[8, 8], pl.FP32]" if gm else "pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]"
+    source = f"""
+@pl.program
+class Kernel:
+    @pl.function(type=pl.FunctionType.SIMT)
+    def update(self, dst: pl.InOut[{storage}]):
+        pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def main(self, dst: {storage}):
+        updated = pl.simt.launch(self.update, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
+"""
+    before = pl.parse_program(source + indent(_SYNC, " " * 8))
+    expected_tail = f"{_RELEASE}\n{_SYNC}" if gm else _SYNC
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        after = passes.insert_comm_fence()(before)
+        ir.assert_structural_equal(after, pl.parse_program(source + indent(expected_tail, " " * 8)))
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("kind", ["inline", "submit"])
+def test_entry_and_syncall_markers_around_opaque_body(ascend_backend, kind):
+    span = ir.Span.unknown()
+    if kind == "inline":
+        opaque = ir.InlineStmt("update_payload()", ir.InlineLanguage.Python, span)
+    else:
+        submit = ir.Submit(ir.GlobalVar("update_payload"), [], [], ir.ScalarType(pl.TASK_ID), span)
+        opaque = ir.EvalStmt(submit, span)
+
+    def sync():
+        return ir.EvalStmt(pl.system.syncall(), span)
+
+    def clean():
+        return ir.EvalStmt(pl.system.cacheinvalid(), span)
+
+    def fence():
+        return ir.EvalStmt(pl.system.fence(), span)
+
+    def program(stmts):
+        kernel = ir.Function("kernel", [], [], ir.SeqStmts(stmts, span), span, ir.FunctionType.AIV)
+        return ir.Program([kernel], "Kernel", span)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        after = passes.insert_comm_fence()(program([opaque, clean(), fence()]))
+        ir.assert_structural_equal(after, program([clean(), opaque, clean(), fence()]))
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+        after = passes.insert_comm_fence()(program([sync(), opaque, sync()]))
+        ir.assert_structural_equal(after, program([sync(), clean(), opaque, clean(), fence(), sync()]))
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
