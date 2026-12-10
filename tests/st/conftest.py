@@ -113,9 +113,14 @@ def setup_simpler_dependency(request):
     if request.config.getoption("--codegen-only"):
         return
 
-    for path in [get_simpler_python_path(), get_simpler_scripts_path()]:
-        if path.exists() and str(path) not in sys.path:
-            sys.path.insert(0, str(path))
+    # CPU preparation imports the installed Simpler when available. Keep that
+    # package first here too: its installation path is part of the JIT key.
+    python_path = get_simpler_python_path()
+    if python_path.is_dir() and str(python_path) not in sys.path:
+        sys.path.append(str(python_path))
+    scripts_path = get_simpler_scripts_path()
+    if scripts_path.is_dir() and str(scripts_path) not in sys.path:
+        sys.path.insert(0, str(scripts_path))
 
 
 def _get_opt(config: Any, name: str, default: Any = None) -> Any:
