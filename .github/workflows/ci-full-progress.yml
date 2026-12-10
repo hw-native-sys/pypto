@@ -7,9 +7,12 @@ on:
         description: Existing full CI run to monitor (does not rerun tests)
         type: string
         required: true
+      attempt:
+        description: Requested PR attempt if the rerun is still being queued
+        type: string
   workflow_run:
     # CI covers full runs created before the lint/full workflow split.
-    workflows: [CI, CI Full]
+    workflows: [CI, CI Full, CI Full PR]
     types: [in_progress, completed]
 
 permissions: {}
@@ -19,7 +22,10 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'workflow_dispatch' &&
-       github.event.workflow_run.head_branch == 'main')
+       github.event.workflow_run.head_branch == 'main') ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.path == '.github/workflows/ci-full-pr.yml' &&
+       github.event.workflow_run.run_attempt > 1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -27,6 +33,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: read
     steps:
       - name: Checkout trusted progress router
         uses: actions/checkout@v4
@@ -64,7 +71,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - name: Mirror full-test jobs onto the PR
+      - name: Monitor full CI for the PR
         id: monitor
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,32 @@
+name: CI Full PR
+run-name: >-
+  CI full PR #${{ github.event.pull_request.number }}
+  @${{ github.event.pull_request.head.sha }} merge:${{ github.sha }}
+
+on:
+  pull_request:
+    branches: [ "main" ]
+
+permissions:
+  actions: read
+  contents: read
+  packages: read
+  pull-requests: read
+  statuses: read
+cache-mode: read
+
+jobs:
+  revision:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Record the revision available to /ci full
+        run: echo "PR merge \`$GITHUB_SHA\` is available to \`/ci full\`." >> "$GITHUB_STEP_SUMMARY"
+
+  # A native rerun retains the fork permissions, event and workflow revision.
+  # The command binds this run ID before requesting the next attempt. The
+  # reusable workflow checks that binding before scheduling the device jobs.
+  full:
+    needs: revision
+    if: github.run_attempt > 1
+    uses: ./.github/workflows/ci-full.yml

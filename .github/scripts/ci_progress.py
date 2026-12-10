@@ -207,23 +207,24 @@ def monitor(repo: str, event: dict[str, Any]) -> None:
             pr = control.pull(repo, number)
             # Job results describe this tested head even when main advances.
             # The independent ci/full publisher decides merge eligibility.
-            if pr["head"]["sha"] != head:
+            if pr["head"]["sha"] != head or control.newer_status_exists(repo, number, head, run):
                 return
-            if control.newer_status_exists(repo, number, head, run):
-                return
-            if statuses is None:
-                existing = control.pages(f"repos/{repo}/commits/{head}/status", "statuses")
-                statuses = latest_statuses(existing)
-                # A newer projection also invalidates a stale REST snapshot.
-                # Never overwrite it or create a competing older record.
-                if any(
-                    (published := STATUS_SOURCE.fullmatch(item.get("description") or ""))
-                    and int(published[1]) == run["id"]
-                    and int(published[2]) > run["run_attempt"]
-                    for item in statuses.values()
-                ):
-                    return
-            synced = sync_jobs(repo, head, run, statuses, max_writes=max_writes)
+            # GitHub already attaches the PR workflow's jobs and their log
+            # links to the PR. Only legacy main dispatches need status mirrors.
+            synced = True
+            if run["path"] != control.PR_WORKFLOW:
+                if statuses is None:
+                    existing = control.pages(f"repos/{repo}/commits/{head}/status", "statuses")
+                    statuses = latest_statuses(existing)
+                    # Never overwrite a newer projection with a stale REST snapshot.
+                    if any(
+                        (published := STATUS_SOURCE.fullmatch(item.get("description") or ""))
+                        and int(published[1]) == run["id"]
+                        and int(published[2]) > run["run_attempt"]
+                        for item in statuses.values()
+                    ):
+                        return
+                synced = sync_jobs(repo, head, run, statuses, max_writes=max_writes)
             if run["status"] == "completed" and synced:
                 return
             errors = 0
@@ -242,6 +243,25 @@ def monitor(repo: str, event: dict[str, Any]) -> None:
 
 def route(repo: str, event: dict[str, Any]) -> None:
     """Resolve a trusted PR/head key before entering the progress writer queue."""
+    inputs: dict[str, str] = event.get("inputs") or {}
+    if requested := inputs.get("attempt"):
+        run_id = inputs.get("run_id", "")
+        if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (requested, run_id)):
+            raise ValueError("Expected positive run and attempt IDs")
+        # The command starts this observer before requesting the rerun. Allow
+        # for API propagation and transient errors inside the binding's grace period.
+        for _ in range(0, control.RERUN_WAIT_SECONDS, 5):
+            try:
+                run = control.api(f"repos/{repo}/actions/runs/{run_id}")
+                if run["path"] != control.PR_WORKFLOW:
+                    raise ValueError("An explicit attempt requires a CI Full PR run")
+                if run["run_attempt"] >= int(requested):
+                    break
+            except subprocess.CalledProcessError:
+                control.report("Waiting for the requested PR attempt to become readable.")
+            time.sleep(5)
+        else:
+            raise ValueError("The requested CI Full PR attempt has not appeared yet")
     for attempt in range(5):
         try:
             control.route(repo, event)
