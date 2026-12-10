@@ -621,7 +621,7 @@ def kernel({params}):
     assert "pto.vmi." not in lowered
 
 
-def _compile_native_register_source(source, tmp_path):
+def _compile_native_register_source(source, tmp_path, *flags):
     compiler = find_ptoas_binary()
     if compiler is None:
         pytest.skip("PTOAS is unavailable")
@@ -629,7 +629,7 @@ def _compile_native_register_source(source, tmp_path):
     output = tmp_path / "native_register.vpto"
     path.write_text(source)
     result = subprocess.run(
-        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "--emit-vpto", "-o", str(output)],
+        [compiler, str(path), "--pto-arch=a5", "--pto-level=level3", "--emit-vpto", *flags, "-o", str(output)],
         capture_output=True,
         text=True,
         timeout=120,
@@ -870,3 +870,46 @@ def test_compact_scale_packing_and_float_payload_interleave(kind, tmp_path):
     else:
         assert lowered.count('"DINTLV_B16"') == 1
         assert lowered.count("pto.vcvt") == 4
+
+
+@pytest.mark.ptoas_compile
+def test_masked_remap_scatter_update_gather(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(n: pl.Scalar[pl.INT32], sentinel: pl.Scalar[pl.FP32]):
+    table = pl.tile.full([128], pl.FP32, 0)
+    dst = pl.tile.full([64], pl.FP32, 0)
+    with pl.reg_scope(auto_sync=False):
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+        limit = pl.reg.broadcast(n, lanes=64, dtype=pl.INT32)
+        full = pl.reg.full_mask(lanes=64)
+        query_mask = pl.reg.compare(lanes, limit, full, predicate="lt")
+        index_mask = pl.reg.compare(lanes, limit, full, predicate="ge")
+        query_offsets = pl.reg.index_gen(16, lanes=64, dtype=pl.UINT32)
+        index_offsets = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        neg_inf = pl.reg.broadcast(sentinel, lanes=64, dtype=pl.FP32)
+        values = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        cleared = pl.reg.scatter(table, query_offsets, neg_inf, query_mask)
+        pl.reg.mem_bar("VST_VST")
+        updated = pl.reg.scatter(cleared, index_offsets, values, index_mask)
+        pl.reg.mem_bar("VST_VLD")
+        result = pl.reg.gather(updated, query_offsets, query_mask)
+        pl.reg.mem_bar("VLD_VST")
+        out = pl.reg.store(dst, value=result)
+    consumer = pl.tile.add(out, out)
+""")
+    bundle = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False)
+    source = bundle.helpers[0].source
+    assert source.startswith("// pypto.reg_auto_sync: false")
+    lowered = _compile_native_register_source(source, tmp_path, "--enable-vecscope-mem-bar=false")
+    expected = [
+        "pto.vscatter",
+        'pto.mem_bar "VST_VST"',
+        "pto.vscatter",
+        'pto.mem_bar "VST_VLD"',
+        "pto.vgather2_bc",
+        'pto.mem_bar "VLD_VST"',
+    ]
+    offset = 0
+    for instruction in expected:
+        offset = lowered.index(instruction, offset) + len(instruction)

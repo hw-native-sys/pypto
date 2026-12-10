@@ -144,6 +144,20 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
+FP32 remap 可以直接串接两次 masked scatter 返回的 Tile 别名。PTOAS v0.80 按结果位宽选择 gather 指令，B16 使用 `vgather2`，B32 使用 `vgather2_bc`。`reg.gather` 的非活动 lane 为零。
+
+```python
+with pl.reg_scope(auto_sync=False):
+    # query_offsets, index_offsets: UINT32 VecRegs
+    cleared = pl.reg.scatter(table, query_offsets, neg_inf, query_mask)
+    pl.reg.mem_bar("VST_VST")
+    updated = pl.reg.scatter(cleared, index_offsets, values, index_mask)
+    pl.reg.mem_bar("VST_VLD")
+    result = pl.reg.gather(updated, query_offsets, query_mask)
+    pl.reg.mem_bar("VLD_VST")
+    out = pl.reg.store(dst, value=result)
+```
+
 `VV_ALL` 对所有向量访存排序。若依赖只涉及特定访存流水，选择相应的屏障类型，
 使独立访问仍可重叠执行。
 

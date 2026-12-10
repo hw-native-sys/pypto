@@ -193,6 +193,20 @@ with pl.reg_scope(auto_sync=False):
     tile = pl.reg.store(tile, value=x)
 ```
 
+For an FP32 remap, chain the Tile aliases returned by the two masked scatters. PTOAS v0.80 selects the gather instruction by result width: B16 uses `vgather2` and B32 uses `vgather2_bc`. Inactive lanes of `reg.gather` are zero.
+
+```python
+with pl.reg_scope(auto_sync=False):
+    # query_offsets, index_offsets: UINT32 VecRegs
+    cleared = pl.reg.scatter(table, query_offsets, neg_inf, query_mask)
+    pl.reg.mem_bar("VST_VST")
+    updated = pl.reg.scatter(cleared, index_offsets, values, index_mask)
+    pl.reg.mem_bar("VST_VLD")
+    result = pl.reg.gather(updated, query_offsets, query_mask)
+    pl.reg.mem_bar("VLD_VST")
+    out = pl.reg.store(dst, value=result)
+```
+
 `VV_ALL` orders all vector memory accesses. Use the access-specific kind
 when a narrower dependency is sufficient, so independent accesses can overlap.
 
