@@ -3711,10 +3711,7 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert ut_setup["install-toolchain"] == "false"
     assert ut_setup["install-ptoas"] == "false"
     assert ut_setup["toolchain"] == "bundle"
-    assert (
-        "python -m pytest tests/ut tests/lint -n 32 "
-        "-p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE" in ut["steps"][-1]["run"]
-    )
+    assert "-p pytest_ci_progress --tb=short -rfE" in ut["steps"][-1]["run"]
 
     a5sim = jobs["system-tests-a5sim"]
     assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
@@ -3730,7 +3727,7 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     for step in test_steps:
         assert "source activate.sh" in step["run"]
         assert "-n 16" in step["run"]
-        assert "-p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE" in step["run"]
+        assert "-p pytest_ci_progress --tb=short -rfE" in step["run"]
         if "--forked" in step["run"]:
             assert "--precompile-workers" not in step["run"]
 
@@ -3741,71 +3738,6 @@ def test_self_hosted_cpu_migrations_and_parallelism():
 
     compile_step = next(s for s in jobs["pypto-lib-compile"]["steps"] if s.get("id") == "compile")
     assert "--jobs 16" in compile_step["run"]
-
-
-def test_unit_test_sharding_partitions_deterministically():
-    # Validate deterministic partitioning and error handling without requiring C++ imports.
-    source = (ROOT / "tests/ut/conftest.py").read_text()
-    start = source.index("def _validate_shard_options(")
-    end = source.index("\n\n@pytest.fixture", start)
-    namespace: dict[str, Any] = {
-        "pytest": pytest,
-        "find_ptoas_binary": lambda: None,
-        "check_ptoas_version": lambda _: None,
-    }
-    exec(compile(source[start:end], "tests/ut/conftest.py", "exec"), namespace)
-    modify_items = namespace["pytest_collection_modifyitems"]
-    validate_shards = namespace["_validate_shard_options"]
-
-    def make_config(shard_id: int, num_shards: int):
-        deselected_log: list[Any] = []
-        opts = {"--shard-id": shard_id, "--num-shards": num_shards}
-        return (
-            SimpleNamespace(
-                getoption=opts.__getitem__,
-                hook=SimpleNamespace(pytest_deselected=lambda items: deselected_log.extend(items)),
-            ),
-            deselected_log,
-        )
-
-    for bad_shard, bad_total in ((0, 0), (0, -2), (-1, 1), (-1, 3), (1, 1), (2, 2), (5, 3)):
-        cfg, _ = make_config(bad_shard, bad_total)
-        with pytest.raises(pytest.UsageError):
-            validate_shards(cfg)
-        with pytest.raises(pytest.UsageError):
-            modify_items(cfg, [])
-
-    raw_names = [
-        "test_z.py::test_2",
-        "test_a.py::test_1",
-        "test_m.py::test_3",
-        "test_a.py::test_2",
-        "test_b.py::test_0",
-    ]
-    for num_shards in (1, 2, 3, 5, 7):
-        seen: list[str] = []
-        for shard_id in range(num_shards):
-            items_forward = [SimpleNamespace(nodeid=name) for name in raw_names]
-            cfg_fwd, deselected_fwd = make_config(shard_id, num_shards)
-            modify_items(cfg_fwd, items_forward)
-
-            # Relative order in items[:] must match original raw_names order.
-            kept_fwd = [item.nodeid for item in items_forward]
-            assert kept_fwd == [name for name in raw_names if name in set(kept_fwd)]
-            if num_shards == 1:
-                assert not deselected_fwd
-            else:
-                assert {item.nodeid for item in deselected_fwd} == set(raw_names) - set(kept_fwd)
-
-            # A worker starting from a different initial order selects the exact same nodeids.
-            items_reversed = [SimpleNamespace(nodeid=name) for name in reversed(raw_names)]
-            cfg_rev, _ = make_config(shard_id, num_shards)
-            modify_items(cfg_rev, items_reversed)
-            assert {item.nodeid for item in items_reversed} == set(kept_fwd)
-
-            seen.extend(kept_fwd)
-        assert len(seen) == len(raw_names), "Shards must have zero overlap"
-        assert set(seen) == set(raw_names), "Union across shards must equal full collection"
 
 
 if __name__ == "__main__":

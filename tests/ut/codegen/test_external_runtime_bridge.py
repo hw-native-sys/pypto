@@ -141,16 +141,6 @@ def _compile_run(
     path.write_text(source)
     args = _runtime_include_args(Path(__file__).resolve().parents[3], runtime_name=runtime_name, arch="a5")
     binary = path.with_suffix("")
-    # pypto-toolchain bundle g++-15 ships a libgcc_s.so linker script wrapping
-    # libgcc_s.so.1 in AS_NEEDED, so host Ubuntu /usr/bin/ld drops -lgcc_s after
-    # libstdc++.so.6 loads it transitively and rejects direct _Unwind_Resume
-    # references ("DSO missing from command line"). Link libgcc_s.so.1 directly
-    # after the translation unit with --no-as-needed.
-    post_link_flags = (
-        ["-Wl,--no-as-needed", "-l:libgcc_s.so.1", "-Wl,--as-needed"]
-        if "clang" not in Path(compiler).name
-        else []
-    )
     result = subprocess.run(
         [
             compiler,
@@ -159,7 +149,6 @@ def _compile_run(
             *(f"-I{p}" for p in includes),
             *args,
             str(path),
-            *post_link_flags,
             "-o",
             str(binary),
         ],

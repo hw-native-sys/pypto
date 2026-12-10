@@ -9,7 +9,6 @@
 
 """Exercise container maintenance without downloading packages or using an NPU."""
 
-import contextlib
 import hashlib
 import json
 import os
@@ -18,8 +17,6 @@ import shutil
 import subprocess
 import sys
 import tarfile
-import tempfile
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -48,8 +45,9 @@ def run(script: Path, env: dict[str, str], *args: str) -> subprocess.CompletedPr
     return subprocess.run(["bash", str(script), *args], env=env, text=True, capture_output=True, check=False)
 
 
-def _make_container(root: Path) -> dict[str, str]:
-    """Build fake curl/uv programs and an isolated installation prefix under ``root``."""
+@pytest.fixture
+def container(tmp_path: Path) -> dict[str, str]:
+    """Provide fake curl/uv programs and an isolated installation prefix."""
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(("PYPTO_", "PTOAS_", "GIT_CONFIG_", "ASCEND_")) or key in {
@@ -57,22 +55,22 @@ def _make_container(root: Path) -> dict[str, str]:
             "UV_VERSION",
         }:
             del env[key]
-    home = root / "home"
-    source = root / "source"
-    commands = root / "commands"
+    home = tmp_path / "home"
+    source = tmp_path / "source"
+    commands = tmp_path / "commands"
     commands.mkdir()
     pin = source / "toolchain/versions.env"
     pin.parent.mkdir(parents=True)
     checksum = hashlib.sha256(b"wheel").hexdigest()
     pin.write_text(f"PTOAS_VERSION=v0.65\nPTOAS_SHA256_AARCH64={checksum}\nPTOAS_SHA256_X86_64={checksum}\n")
     env.update(
-        ASCEND_TOOLKIT_ROOT=str(root / "missing-toolkit"),
+        ASCEND_TOOLKIT_ROOT=str(tmp_path / "missing-toolkit"),
         PYPTO_HOME=str(home),
         PYPTO_SRC=str(source),
-        PYPTO_LIB_SRC=str(root / "missing-lib"),
+        PYPTO_LIB_SRC=str(tmp_path / "missing-lib"),
         PTOAS_ROOT=str(home / "ptoas"),
         PATH=f"{commands}:{env['PATH']}",
-        CALLS=str(root / "calls"),
+        CALLS=str(tmp_path / "calls"),
     )
     fake_venv(home / "venv")
     executable(
@@ -99,51 +97,6 @@ def _make_container(root: Path) -> dict[str, str]:
         "fi",
     )
     return env
-
-
-@pytest.fixture
-def container(tmp_path: Path) -> dict[str, str]:
-    """Provide fake curl/uv programs and an isolated installation prefix."""
-    return _make_container(tmp_path)
-
-
-@contextlib.contextmanager
-def _rootful_tmpdir() -> Iterator[Path]:
-    """Allocate a test-private traversable temp dir outside pytest's shared basetemp.
-
-    When running as root on a multi-runner CI host, pytest's ``tmp_path`` lives under
-    ``/tmp/pytest-of-root``, which concurrent root pytest processes reset to ``0700``.
-    Prefer ``/tmp`` directly (mode ``1777``) when available so non-root UID 10001 can
-    always traverse the path without mutating shared parent directories; fall back to
-    default ``TMPDIR`` if ``/tmp`` has no free space/inodes.
-    """
-    base_dir: str | None = "/tmp" if Path("/tmp").is_dir() else None
-    try:
-        cm = tempfile.TemporaryDirectory(prefix="pypto-dev-rootful-", dir=base_dir)
-    except OSError:
-        cm = tempfile.TemporaryDirectory(prefix="pypto-dev-rootful-")
-    with cm as tmpdir:
-        root = Path(tmpdir)
-        root.chmod(0o711)
-        if os.getuid() == 0 and root.parent != Path("/tmp"):
-            for parent in root.parents:
-                if parent in (Path("/"), Path("/tmp")) or parent.name.startswith("pytest-of-"):
-                    break
-                parent.chmod(parent.stat().st_mode | 0o111)
-        yield root
-
-
-@pytest.fixture
-def rootful_tmp_path() -> Iterator[Path]:
-    """Provide a test-private traversable temp dir outside pytest's shared basetemp."""
-    with _rootful_tmpdir() as root:
-        yield root
-
-
-def test_rootful_tmp_path_is_isolated_from_pytest_basetemp(tmp_path: Path, rootful_tmp_path: Path) -> None:
-    assert not rootful_tmp_path.is_relative_to(tmp_path.parent)
-    assert not any(parent.name.startswith("pytest-of-") for parent in rootful_tmp_path.parents)
-    assert rootful_tmp_path.stat().st_mode & 0o777 == 0o711
 
 
 @pytest.mark.parametrize("script", ["pypto-setup.sh", "pypto-install-ptoas.sh"])
@@ -421,15 +374,20 @@ def test_setup_does_not_fall_back_when_pinned_uv_download_fails(container: dict[
 
 
 @pytest.mark.parametrize("shared_symlink", [False, True])
-def test_setup_shares_uv_from_root_private_home(rootful_tmp_path: Path, shared_symlink: bool) -> None:
+def test_setup_shares_uv_from_root_private_home(
+    container: dict[str, str], tmp_path: Path, shared_symlink: bool
+) -> None:
     if os.getuid() != 0:
         pytest.skip("requires a rootful container to reproduce a root-private uv executable")
-    container = _make_container(rootful_tmp_path)
     source = Path(container["PYPTO_SRC"])
     (source / "build-constraints.txt").write_text("nanobind==2.15.0\n")
+    for parent in source.parents:
+        if parent == Path("/tmp"):
+            break
+        parent.chmod(parent.stat().st_mode | 0o111)
     for path in [source, *source.rglob("*")]:
         os.chown(path, 10001, 10001)
-    private = rootful_tmp_path / "private-home"
+    private = tmp_path / "private-home"
     private.mkdir(mode=0o700)
     private_uv = private / "uv"
     commands = Path(container["PATH"].split(":")[0])
@@ -902,107 +860,103 @@ def test_build_respects_requested_jobs_and_machine_limit(
 
 
 @pytest.fixture
-def runtime_wheel_environment(tmp_path: Path, rootful: bool) -> Iterator[dict[str, str]]:
+def runtime_wheel_environment(container: dict[str, str], rootful: bool) -> dict[str, str]:
     """Provision real uv/Python tools accessible to the runtime wheel builder."""
     if rootful and os.getuid() != 0:
         pytest.skip("requires a rootful container for the numeric-owner wheel-build regression")
     uv = shutil.which("uv")
     if uv is None:
         pytest.skip("uv is required for the offline wheel-cache regression")
-    with contextlib.ExitStack() as stack:
-        if rootful:
-            # Allocate a test-private temp dir outside pytest's shared /tmp/pytest-of-root
-            # so concurrent root pytest processes cannot reset parent permissions to 0700.
-            root = stack.enter_context(_rootful_tmpdir())
+    home = Path(container["PYPTO_HOME"])
+    container["VIRTUAL_ENV_DISABLE_PROMPT"] = "1"
+    container["PYTHONPATH"] = ""
+    commands = Path(container["PATH"].split(":")[0])
+    private = home / "private-tools"
+    if rootful:
+        # Reproduce an installation below root's mode-0700 private HOME even
+        # when the runner happens to provide a globally accessible uv.
+        private.mkdir(mode=0o700)
+        shutil.copyfile(Path(uv).resolve(), private / "uv")
+        (private / "uv").chmod(0o755)
+        uv = str(private / "uv")
+    shared_uv = commands / "uv-real"
+    shutil.copyfile(Path(uv).resolve(), shared_uv)
+    shared_uv.chmod(0o755)
+    executable(commands / "uv", f'exec "{shared_uv}" --offline --no-config "$@"')
+    python = sys.executable
+
+    def probe_owner_python(candidate: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "setpriv",
+                "--reuid=10001",
+                "--regid=10001",
+                "--clear-groups",
+                "env",
+                candidate,
+                "-I",
+                "-c",
+                "import os, sysconfig, zipfile; assert os.getuid() == 10001",
+            ],
+            env=container,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    if rootful:
+        # The test runner's Python may live below root's private HOME. Probe
+        # candidate interpreters as the numeric owner before creating its venv.
+        for parent in home.parents:
+            if parent == Path("/tmp"):
+                break
+            parent.chmod(parent.stat().st_mode | 0o111)
+        private_python = private / "python"
+        private_python.symlink_to(sys.executable)
+        candidates = [
+            str(private_python),
+            sys.executable,
+            shutil.which("python3"),
+            "/usr/bin/python3",
+            "/usr/local/bin/python3",
+        ]
+        probes = []
+        for candidate in dict.fromkeys(candidates):
+            if candidate is None:
+                continue
+            probe = probe_owner_python(candidate)
+            probes.append(probe)
+            if probe.returncode == 0:
+                python = candidate
+                break
         else:
-            root = tmp_path
-        container = _make_container(root)
-        home = Path(container["PYPTO_HOME"])
-        container["VIRTUAL_ENV_DISABLE_PROMPT"] = "1"
-        container["PYTHONPATH"] = ""
-        commands = Path(container["PATH"].split(":")[0])
-        private = home / "private-tools"
-        if rootful:
-            # Reproduce an installation below root's mode-0700 private HOME even
-            # when the runner happens to provide a globally accessible uv.
-            private.mkdir(mode=0o700)
-            shutil.copyfile(Path(uv).resolve(), private / "uv")
-            (private / "uv").chmod(0o755)
-            uv = str(private / "uv")
-        shared_uv = commands / "uv-real"
-        shutil.copyfile(Path(uv).resolve(), shared_uv)
-        shared_uv.chmod(0o755)
-        executable(commands / "uv", f'exec "{shared_uv}" --offline --no-config "$@"')
-        python = sys.executable
-
-        def probe_owner_python(candidate: str) -> subprocess.CompletedProcess[str]:
-            return subprocess.run(
-                [
-                    "setpriv",
-                    "--reuid=10001",
-                    "--regid=10001",
-                    "--clear-groups",
-                    "env",
-                    candidate,
-                    "-I",
-                    "-c",
-                    "import os, sysconfig, zipfile; assert os.getuid() == 10001",
-                ],
-                env=container,
-                text=True,
-                capture_output=True,
-                check=False,
+            pytest.fail(
+                "No Python executable is runnable by UID 10001: " + "\n".join(p.stderr for p in probes)
             )
-
-        if rootful:
-            # The test runner's Python may live below root's private HOME. Probe
-            # candidate interpreters as the numeric owner before creating its venv.
-            private_python = private / "python"
-            private_python.symlink_to(sys.executable)
-            candidates = [
-                str(private_python),
-                sys.executable,
-                shutil.which("python3"),
-                "/usr/bin/python3",
-                "/usr/local/bin/python3",
-            ]
-            probes = []
-            for candidate in dict.fromkeys(candidates):
-                if candidate is None:
-                    continue
-                probe = probe_owner_python(candidate)
-                probes.append(probe)
-                if probe.returncode == 0:
-                    python = candidate
-                    break
-            else:
-                pytest.fail(
-                    "No Python executable is runnable by UID 10001: " + "\n".join(p.stderr for p in probes)
-                )
-            assert probes[0].returncode != 0
-        shutil.rmtree(home / "venv")
-        for prefix in [home / "venv", Path(container["PTOAS_ROOT"])]:
-            created = subprocess.run(
-                [
-                    str(shared_uv),
-                    "venv",
-                    "--offline",
-                    "--no-config",
-                    "--no-python-downloads",
-                    "--python",
-                    python,
-                    str(prefix),
-                ],
-                env=container,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-            assert created.returncode == 0, created.stderr
-        if rootful:
-            probe = probe_owner_python(str(home / "venv/bin/python"))
-            assert probe.returncode == 0, probe.stderr
-        yield container
+        assert probes[0].returncode != 0
+    shutil.rmtree(home / "venv")
+    for prefix in [home / "venv", Path(container["PTOAS_ROOT"])]:
+        created = subprocess.run(
+            [
+                str(shared_uv),
+                "venv",
+                "--offline",
+                "--no-config",
+                "--no-python-downloads",
+                "--python",
+                python,
+                str(prefix),
+            ],
+            env=container,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert created.returncode == 0, created.stderr
+    if rootful:
+        probe = probe_owner_python(str(home / "venv/bin/python"))
+        assert probe.returncode == 0, probe.stderr
+    return container
 
 
 @pytest.mark.parametrize("rootful", [False, True])
@@ -1060,6 +1014,10 @@ def test_build_reinstalls_runtime_source_edits(
     if rootful:
         # The image environment remains root-owned. Only the bind-mounted
         # checkout belongs to the host's numeric user, absent from /etc/passwd.
+        for parent in source.parents:
+            if parent == Path("/tmp"):
+                break
+            parent.chmod(parent.stat().st_mode | 0o111)
         for path in [source, *source.rglob("*")]:
             os.chown(path, 10001, 10001)
     for revision in ["original", "edited-without-metadata-change"]:

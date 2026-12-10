@@ -274,6 +274,8 @@ runs:
         # wipes RUNNER_TEMP automatically when each job finishes.
         if [ -n "${RUNNER_TEMP:-}" ]; then
           mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
           echo "TMPDIR=$RUNNER_TEMP/pypto-tmp" >> "$GITHUB_ENV"
         fi
         echo "runner config OK (checked: CI_CACHE_ROOT $required)"
@@ -364,6 +366,8 @@ runs:
         } > activate.sh
         if [ -n "${RUNNER_TEMP:-}" ]; then
           mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
           echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
         fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
@@ -380,6 +384,7 @@ runs:
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
         if [ -n "${_PYPTO_TMPDIR:-}" ]; then
           mkdir -p "$_PYPTO_TMPDIR"
+          chmod 1777 "$_PYPTO_TMPDIR" 2>/dev/null || true
           export TMPDIR="$_PYPTO_TMPDIR"
         fi
         EOF
@@ -462,12 +467,69 @@ runs:
         uv venv --python python3.10 venv
         echo "PYPTO_USE_UV=true" >> "$GITHUB_ENV"
 
+        # Build an ELF linker shim in venv/bin/ld so standalone C++ binaries
+        # compiled by the bundle's g++-15 against a host /usr/bin/ld
+        # (--as-needed --no-copy-dt-needed-entries) resolve libgcc_s.so.1
+        # (_Unwind_Resume@@GCC_3.0), emit PT_GNU_EH_FRAME, and embed DT_RUNPATH
+        # to the bundle's GCC runtime directory instead of loading the host OS's
+        # older libgcc_s.so.1 at run time. Compiled as a native ELF image so
+        # PyPTO's JIT toolchain inventory ELF checks accept it transparently.
+        real_ld="$(command -v ld)"
+        gcc_libgcc="$(g++-15 -print-file-name=libgcc_s.so.1)"
+        gcc_libdir="$(dirname "$(realpath "$gcc_libgcc")")"
+        ld_shim_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-ld-shim.XXXXXX")"
+        cat > "$ld_shim_dir/ld_shim.c" <<'CEOF'
+        #include <stdbool.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+
+        int main(int argc, char **argv) {
+          bool inject = (argc > 1);
+          for (int i = 1; i < argc; ++i) {
+            const char *a = argv[i];
+            if (strcmp(a, "-v") == 0 || strcmp(a, "-V") == 0 ||
+                strcmp(a, "--version") == 0 || strcmp(a, "--help") == 0 ||
+                strcmp(a, "-r") == 0 || strcmp(a, "-i") == 0 ||
+                strcmp(a, "--relocatable") == 0 || strcmp(a, "-static") == 0) {
+              inject = false;
+              break;
+            }
+          }
+          if (!inject) {
+            argv[0] = REAL_LD;
+            execv(REAL_LD, argv);
+            return 127;
+          }
+          char **out = calloc((size_t)argc + 6, sizeof(char *));
+          if (!out) return 127;
+          int k = 0;
+          out[k++] = REAL_LD;
+          out[k++] = "--eh-frame-hdr";
+          out[k++] = "-rpath";
+          out[k++] = GCC_LIBDIR;
+          out[k++] = "--copy-dt-needed-entries";
+          for (int i = 1; i < argc; ++i) {
+            out[k++] = argv[i];
+          }
+          out[k] = NULL;
+          execv(REAL_LD, out);
+          return 127;
+        }
+        CEOF
+        gcc-15 -O2 -DREAL_LD="\"$real_ld\"" -DGCC_LIBDIR="\"$gcc_libdir\"" \
+          "$ld_shim_dir/ld_shim.c" -o venv/bin/ld
+        rm -rf "$ld_shim_dir"
+
         # PYPTO_TOOLCHAIN is written in as a literal, exactly as the conda roots
         # were: activate.sh is also sourced by task-submit children, whose env
         # snapshot is truncated and carries neither GITHUB_ENV nor this value.
         echo "_PYPTO_TOOLCHAIN=$PYPTO_TOOLCHAIN" > activate.sh
+        echo "_PYPTO_GCC_LIBDIR=$gcc_libdir" >> activate.sh
         if [ -n "${RUNNER_TEMP:-}" ]; then
           mkdir -p "$RUNNER_TEMP/pypto-tmp"
+          chmod a+x "$RUNNER_TEMP" 2>/dev/null || true
+          chmod 1777 "$RUNNER_TEMP/pypto-tmp"
           echo "_PYPTO_TMPDIR=$RUNNER_TEMP/pypto-tmp" >> activate.sh
         fi
         if [ "$NEEDS_DEVICE" = "true" ]; then
@@ -483,6 +545,9 @@ runs:
         fi
         cat >> activate.sh <<'EOF'
         source "$_PYPTO_TOOLCHAIN/activate.sh"
+        if [ -n "${_PYPTO_GCC_LIBDIR:-}" ] && [ -d "$_PYPTO_GCC_LIBDIR" ]; then
+          LD_LIBRARY_PATH="$_PYPTO_GCC_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
         # Strip empty colon-separated entries (leading, trailing, or repeated
         # colons) left behind by the bundle's activate.sh when LD_LIBRARY_PATH
         # was originally unset (e.g. device-free CPU jobs). POSIX ld.so
@@ -513,6 +578,7 @@ runs:
         source "$_PYPTO_ENV_DIR/venv/bin/activate"
         if [ -n "${_PYPTO_TMPDIR:-}" ]; then
           mkdir -p "$_PYPTO_TMPDIR"
+          chmod 1777 "$_PYPTO_TMPDIR" 2>/dev/null || true
           export TMPDIR="$_PYPTO_TMPDIR"
         fi
         # Put the venv's own site-packages at the FRONT of PYTHONPATH.
@@ -587,7 +653,17 @@ runs:
             echo "::error::this ccache ignores CCACHE_NAMESPACE (needs >= 4.8)"
             echo "ccache: $(command -v ccache) $(ccache --version | head -1)"
             exit 1
-          fi )
+          fi
+          probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/pypto-eh-probe.XXXXXX")"
+          printf '%s\n' 'int main() { try { throw "probe"; } catch (const char *m) { return m[0] == '\''p'\'' ? 0 : 1; } return 2; }' > "$probe_dir/probe.cpp"
+          if ! g++-15 -std=c++17 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || ! "$probe_dir/probe"; then
+            echo "::error::g++-15 standalone C++ link/exception unwinding self-test failed"
+            g++-15 -v -std=c++17 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || true
+            ldd "$probe_dir/probe" || true
+            rm -rf "$probe_dir"
+            exit 1
+          fi
+          rm -rf "$probe_dir" )
         echo "toolchain: $(source activate.sh >/dev/null 2>&1; g++-15 -dumpversion) / $(source activate.sh >/dev/null 2>&1; python3.10 -V 2>&1)"
 
     - name: Install ptoas (local cache)
@@ -925,7 +1001,7 @@ runs:
         # an unchanged pin. Key on what was actually resolved rather than on the
         # file that asks for it, and both holes close at once.
         build_inputs_id="$(printf '%s' "$build_inputs" | sha256sum | cut -c1-12)"
-        cache_epoch=1
+        cache_epoch=2
         cache_ready=true
         mkdir -p "$wheel_cache" 2>/dev/null || cache_ready=false
         # Guarded, not bare: an unresolvable tree must turn the cache off, not

@@ -506,7 +506,8 @@ jobs:
           done
           export PATH="$_ut_path"
           unset _ut_path _ut_rest _ut_dir
-          python -m pytest tests/ut tests/lint -n 32 -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
+          python -m pytest tests/ut tests/lint -n 32 -p pytest_ci_progress --tb=short -rfE
 
   docs-examples:
     # The user manual's runnable code blocks, on the path examples-tests cannot
@@ -1977,27 +1978,79 @@ jobs:
         # fail this step instead of skipping the native compilation assertions.
         run: |
           source activate.sh
+          # Exported PTOAS LLVM IR uses LLVM 15+ opaque pointers (`ptr`). Prefer a
+          # modern host clang >= 15 when present; on older distro hosts whose
+          # /usr/bin/clang predates opaque pointers (e.g. HCE 2.0 LLVM 12), mirror
+          # the former container image (no clang on PATH) so optional host-clang
+          # execution skips cleanly rather than failing to parse `ptr`.
+          export PATH="$(python - <<'PY'
+          import glob, os, shutil, subprocess, tempfile
+          ir = "define void @f(ptr %p) {\n  ret void\n}\n"
+          def supports_opaque_ptr(exe: str) -> bool:
+              with tempfile.NamedTemporaryFile(suffix=".so") as out:
+                  res = subprocess.run(
+                      [exe, "-x", "ir", "-", "-shared", "-fPIC", "-o", out.name],
+                      input=ir, text=True, capture_output=True, check=False,
+                  )
+              return res.returncode == 0
+          cur = shutil.which("clang")
+          if cur and supports_opaque_ptr(cur):
+              print(os.environ["PATH"])
+              raise SystemExit(0)
+          candidates = [shutil.which(f"clang-{v}") for v in range(21, 14, -1)]
+          for tidy in ("clang-tidy-18", "clang-tidy"):
+              found = shutil.which(tidy)
+              if found:
+                  candidates.append(os.path.join(os.path.dirname(os.path.realpath(found)), "clang"))
+          for pat in ("/usr/lib/llvm-*/bin/clang", "/usr/local/*llvm*/bin/clang", "/opt/*llvm*/bin/clang"):
+              candidates.extend(sorted(glob.glob(pat), reverse=True))
+          conda = os.environ.get("CONDA_ROOT", "")
+          if conda:
+              candidates.extend([os.path.join(conda, "bin/clang"), *glob.glob(os.path.join(conda, "envs/*/bin/clang"))])
+          for cand in candidates:
+              if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) and supports_opaque_ptr(cand):
+                  dst = os.path.join(os.environ["VIRTUAL_ENV"], "bin", "clang")
+                  if os.path.lexists(dst):
+                      os.unlink(dst)
+                  os.symlink(cand, dst)
+                  print(os.environ["PATH"])
+                  raise SystemExit(0)
+          if not cur:
+              print(os.environ["PATH"])
+              raise SystemExit(0)
+          bad_real = os.path.realpath(os.path.dirname(cur))
+          shim_dir = tempfile.mkdtemp(prefix="pypto-no-legacy-clang-", dir=os.environ.get("RUNNER_TEMP") or None)
+          for entry in os.listdir(bad_real):
+              if entry != "clang":
+                  os.symlink(os.path.join(bad_real, entry), os.path.join(shim_dir, entry))
+          parts = [shim_dir if p and os.path.realpath(p) == bad_real else p for p in os.environ["PATH"].split(":")]
+          print(":".join(dict.fromkeys(p for p in parts if p)))
+          PY
+          )"
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
+            -p pytest_ci_progress --tb=short -rfE
 
       - name: Test CPU simulator target admission
         # The unit-test job lacks Simpler. Require both optional prerequisites
         # here so all four architecture/core cases run instead of skipping.
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -c "import simpler_setup"
           g++-15 --version
           python -m pytest tests/ut/runtime/test_cpu_sim_target.py -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
+            -p pytest_ci_progress --tb=short -rfE
 
       - name: Test fillpad_inplace numerical correctness with PTOAS
         # The default ST planner is PYPTO. Select PTOAS explicitly to exercise
         # shared views and compare both valid and padded rows with the golden.
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest tests/st/runtime/ops/test_fillpad_inplace.py \
             --memory-planner=ptoas --platform=a2a3sim,a5sim -n 16 --forked \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
+            -p pytest_ci_progress --tb=short -rfE
 
       - name: Test A5 system tests (simulator)
         # TestMscatter is deselected: the a5 simulator compiles incore kernels
@@ -2006,6 +2059,7 @@ jobs:
         # submodule is bumped past simpler #806. Re-enable once that lands.
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest \
             tests/st/runtime/ops/test_assemble.py \
             tests/st/runtime/ops/test_gather.py \
@@ -2017,29 +2071,32 @@ jobs:
             tests/st/runtime/ops/test_tri.py \
             tests/st/runtime/framework_and_models/test_qwen3_decode_scope3_mixed.py \
             tests/st/runtime/control_flow/test_dyn_orch_shape.py::TestDynOrchShapeOperations::test_dyn_orch_paged_attention \
-            -n 16 -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE \
+            -n 16 -p pytest_ci_progress --tb=short -rfE \
             --platform=a5sim --forked -k "not TestMscatter"
 
       - name: Test cast scratch planning and A2A3 numerical results
         # This job installs PTOAS, so the codegen matrix also assembles both backends.
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest tests/ut/codegen/test_ptoas_planner_views.py -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE -k "tcvt_"
+            -p pytest_ci_progress --tb=short -rfE -k "tcvt_"
           python -m pytest tests/st/runtime/ops/test_cast_saturation.py -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a2a3sim
+            -p pytest_ci_progress --tb=short -rfE --forked --platform=a2a3sim
 
       - name: Test A5 cross-core system tests (simulator)
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a5sim
+            -p pytest_ci_progress --tb=short -rfE --forked --platform=a5sim
 
       - name: Test A2A3 cross-core system tests (simulator)
         run: |
           source activate.sh
+          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
           python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
-            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a2a3sim
+            -p pytest_ci_progress --tb=short -rfE --forked --platform=a2a3sim
 
   # Always run after all tests, including failed/skipped dependencies. A skipped
   # job counts as success to GitHub rulesets, so only this explicit validation

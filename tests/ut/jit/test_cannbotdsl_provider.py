@@ -831,26 +831,8 @@ def _compile_call(
         # CANN 9.3 C API headers also include the SDK version header. Match compile_task.
         includes.extend(header.parents[3] / "include" for header in headers)
         flags += ["-c", "-x", "cce", "--cce-aicore-only", "--cce-aicore-arch=dav-c310-vec"]
-    # pypto-toolchain bundle g++-15 ships a libgcc_s.so linker script wrapping
-    # libgcc_s.so.1 in AS_NEEDED, so host Ubuntu /usr/bin/ld drops -lgcc_s after
-    # libstdc++.so.6 loads it transitively and rejects direct _Unwind_Resume
-    # references ("DSO missing from command line"). Link libgcc_s.so.1 directly
-    # after the translation unit with --no-as-needed.
-    post_link_flags = (
-        ["-Wl,--no-as-needed", "-l:libgcc_s.so.1", "-Wl,--as-needed"]
-        if (not device and "clang" not in Path(compiler).name)
-        else []
-    )
     result = subprocess.run(
-        [
-            compiler,
-            *flags,
-            *(f"-I{path}" for path in includes),
-            str(source),
-            *post_link_flags,
-            "-o",
-            str(output),
-        ],
+        [compiler, *flags, *(f"-I{path}" for path in includes), str(source), "-o", str(output)],
         capture_output=True,
         text=True,
         check=False,
