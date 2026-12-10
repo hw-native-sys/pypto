@@ -25,6 +25,7 @@ import pytest
 from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
 from pypto.runtime._device_image import validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
+from pypto.runtime._vpto import device_callable_llvm
 from pypto.runtime.elf_parser import extract_text_section
 
 
@@ -1169,8 +1170,6 @@ def test_actual_compilation_inherits_runtime_injection(compiler_module, monkeypa
 
 
 def test_native_vpto_abi_preserves_other_function_annotations():
-    from pypto.runtime._vpto import device_callable_llvm  # noqa: PLC0415
-
     text = (
         "!hivm.annotations = !{!1, !2, !3, !4}\n"
         '!1 = !{ptr @body_mix_aiv, !"kernel", i32 1}\n'
