@@ -557,6 +557,7 @@ def allgather(
     signal: Expr,
     *,
     engine: CommEngine = CommEngine.Default,
+    core_num: int = 1,
     span: Span | None = None,
 ) -> Call:
     """Build a ``pld.tensor.allgather(input, target, signal)`` Call.
@@ -574,20 +575,26 @@ def allgather(
 
     **HOST builtin:** distinct input/target windows; lowered to
     ``builtin.tensor.allgather`` per chip (in-kernel TPUT push + barrier).
+    ``core_num`` is the number of AIV blocks used by a HOST builtin
+    allgather (the HOST multi-core path, mirroring broadcast / reduce_scatter but
+    with per-destination-slice partition); InCore calls must keep this
+    at 1.
 
     ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 source path for 2..64 ranks.
 
     Args:
         engine: ``CommEngine.Default`` or ``CommEngine.CCU``.
+        core_num: HOST builtin AIV block count (default 1).
         local_data: This rank's single chunk — Tensor [1, SIZE] (InCore) or
             [1, SIZE] DistributedTensor staging window (HOST).
         target: DistributedTensor [NR, SIZE] result window (window-as-result).
         signal: Window-bound INT32 barrier tensor.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
-    return _ir_core.create_op_call(
-        "pld.tensor.allgather", [local_data, target, signal], _allgather_engine_kwargs(engine), actual_span
-    )
+    kwargs = _allgather_engine_kwargs(engine)
+    if int(core_num) != 1:
+        kwargs["core_num"] = int(core_num)
+    return _ir_core.create_op_call("pld.tensor.allgather", [local_data, target, signal], kwargs, actual_span)
 
 
 def reduce_scatter(
@@ -626,6 +633,7 @@ def all_to_all(
     target: Expr,
     signal: Expr,
     *,
+    core_num: int = 1,
     span: Span | None = None,
 ) -> Call:
     """Build a ``pld.tensor.all_to_all(...)`` Call.
@@ -634,10 +642,15 @@ def all_to_all(
     [NR, SIZE] target (window-as-result), INT32 barrier signal.  Lowered by
     LowerCompositeOps into a 2-phase push decomposition (push via
     ``pld.tensor.put`` / TPUT → barrier → return target).
+
+    ``core_num`` is the number of AIV blocks used by a HOST builtin all_to_all
+    (mirroring broadcast / reduce_scatter with
+    per-destination-slice partition); InCore calls must keep this at 1.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     _args: list[Expr] = [input, target, signal]
-    return _ir_core.create_op_call("pld.tensor.all_to_all", _args, {}, actual_span)
+    kwargs: dict[str, int] = {"core_num": int(core_num)} if int(core_num) != 1 else {}
+    return _ir_core.create_op_call("pld.tensor.all_to_all", _args, kwargs, actual_span)
 
 
 def all_to_all_v(

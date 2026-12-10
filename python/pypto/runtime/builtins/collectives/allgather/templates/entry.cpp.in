@@ -30,6 +30,11 @@ void submit_allgather_kernel(const ChipTaskArgs &orch_args) {
   params.add_scalar(orch_args.scalar(0));  // nranks
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
+  // core_num follows the context block (
+  // broadcast / reduce_scatter).
+  int32_t core_num = static_cast<int32_t>(orch_args.scalar(3));
+  params.launch_spec.{{launch_core_count_method}}(core_num);
+  params.launch_spec.set_require_sync_start(true);
   rt_submit_aiv_task(0, params);
 }
 
@@ -41,7 +46,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     const ChipTaskArgs &orch_args) {
   (void)orch_args;
   return OrchestrationConfig{
-      .expected_arg_count = 6,
+      .expected_arg_count = 7,
   };
 }
 

@@ -666,7 +666,8 @@ grid 避免了这两个问题 —— `require_sync_start` 让所有 block 一起
 默认引擎沿用 HOST/InCore 实现。详见 [CCU 降低与执行](passes/44-lower_l2_tensor_collectives.md#ccu-allgather)。
 
 ```text
-pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default) -> DistributedTensorType(target)
+pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Default,
+                     core_num: int = 1) -> DistributedTensorType(target)
 ```
 
 从每个 rank 收集一个 `[1, SIZE]` 本地分块到窗口绑定的 `target` 并返回它——即**窗口即结果**
@@ -676,8 +677,27 @@ pld.tensor.allgather(local_data, target, signal, *, engine=pld.CommEngine.Defaul
 ```text
 local_data : Tensor[[1, SIZE]]                 -- 本 rank 的分块
  target    : DistributedTensor[[NR, SIZE]]     -- 聚合结果
- signal    : DistributedTensor[[NR, 1]] INT32
+ signal    : DistributedTensor[[NR] | [NR, signal_stride]] INT32
 ```
+
+在 HOST 路径上，signal 可以是 rank-1 `[NR]`（仅当 `core_num == 1`）或 rank-2
+`[NR, signal_stride]`（第二维为常量且 `signal_stride >= core_num`）；InCore 路径
+要求 `[NR, 1]`。
+
+对于 HOST 调用，`core_num` 选择 allgather builtin 使用的 AIV block 数
+（HOST 多核 launch）。与 broadcast / reduce_scatter 的 block 按
+data-row 的 tile 范围分区不同，allgather 的 block 按**目的端 peer 范围**
+分区：`active_blocks = min(block_num, signal_stride)` 中的 block `b` 拥有
+peers `[b * NR / active_blocks, (b + 1) * NR / active_blocks)`，仅向其切片内
+的对端推送本 rank 的分块。当 `NR % active_blocks != 0` 时切片大小可以不等，
+"包含自身（HCCL identity）" 的 push 自然归属于含有 `my_rank` 的切片所对应的
+block。barrier 采用对称 per-block 拓扑：block `b` 在每个对端的 lane `[r, b]`
+发布，并在本地 `[peer, b]` 上等待每个对端；跨 blocks `0..active_blocks-1`
+的聚合证明"每个 rank 的每个 block 均已完成"——保证了每个对端都已收到每个
+rank 的分块。`core_num` 必须是
+正的编译期 int，且不超过所配置 backend 的 AIV 核数。InCore 调用必须保持
+`core_num == 1`；位于多 block `pl.spmd` launch 中的 InCore collective 会被
+`LowerCompositeOps` 在编译期拒绝。
 
 **形状约定。** 推导器按结构（而非编译期常量）比较 `target.shape[1]` 与
 `local_data.shape[1]`，因此两侧共享的符号是可接受的——运行时分块宽度亦然。轨道的
@@ -694,14 +714,16 @@ local_data : Tensor[[1, SIZE]]                 -- 本 rank 的分块
 **类型约定。** 推导器由两条执行路径共用，因此接受两者所需的形式：`local_data`
 可以是普通 `Tensor` **或** `DistributedTensor`（HOST builtin 经 `[1, SIZE]` 的
 `DistributedTensor` 暂存窗口提交；InCore 传入普通分块）；`target` 必须是窗口绑定的
-`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 可以是 **`[NR]` 或 `[NR, 1]`**
-的 INT32；且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程
-数据竞争。
+`DistributedTensor`，形状 `[NR, SIZE]`；`signal` 必须是 INT32，形状为 **`[NR]`**
+或 **`[NR, signal_stride]`**（`signal_stride` 为正整型常量）——上文所述的路径限制仍然生效
+（HOST 的 rank-2 形状需 `signal_stride >= core_num`；InCore 固定要求 `[NR, 1]`）；
+且 `local_data` 与 `target` 必须是不同缓冲区——让二者别名会造成跨进程数据竞争。
 
 InCore 下降在一点上比推导器更严格：其屏障按 rank 索引一格，因此要求 `signal`
 为二维 `[NR, 1]`（`ValidateMeshSignalShape`）。所以 `[NR, 1]` 同时满足两条路径，
 而一维 `[NR]` 仅适用于 HOST。为 ring `allreduce` 设计的信号（`[2*(NR-1), NR]`）
-在两条路径上都不能与本集合通信算子共用，应给它独立的窗口。
+在 InCore 路径上不能与本集合通信算子共用；在 HOST 路径上也不能共用当 `NR != 2`；
+在 `NR = 2` 时该形状等于 `[NR, 2]`，HOST 仅在 `core_num <= 2` 时接受。
 
 ### `pld.tensor.reduce_scatter`
 

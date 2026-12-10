@@ -72,8 +72,8 @@ pld.system.world_size()` loop.
 Each generated builtin call carries the collective-specific args and kwarg
 attributes from the source `pld.tensor.*` call.  Window-bound INOUT tensors
 are threaded through as-is; scalar kwarg values (`op`, `root`, `dtype`, and the
-`core_num` of allreduce, broadcast, and reduce_scatter) are forwarded to the
-builtin. `all_to_all_v`'s
+`core_num` of allreduce, broadcast, reduce_scatter, allgather, and all_to_all)
+are forwarded to the builtin. `all_to_all_v`'s
 `MAX_RECV` is not a lowering-time attribute: the HOST kernel derives it at
 entry as `target.shape[0] / nranks` (the runtime comm-domain size), so no
 per-`MAX_RECV` codegen variant mangling is needed and the block layout stays
@@ -147,6 +147,20 @@ allreduce: an over-subscribed launch is rejected before it can be admitted and
 hang. InCore calls must keep `core_num == 1`; an InCore collective inside a
 multi-block `pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
 Use the HOST `core_num` path or the managed CHIP/L2 rail for multi-core.
+
+`pld.tensor.allgather` and `pld.tensor.all_to_all` add the same
+`core_num` HOST-builtin knob with a different **partition axis**. Where
+broadcast / reduce_scatter blocks partition the data-row tile range, allgather /
+all_to_all blocks partition the **destination peer range**: block `b` of
+`active_blocks = min(block_num, signal_stride)` owns peers
+`[b * NR / active_blocks, (b + 1) * NR / active_blocks)` and pushes to only
+those peers. Slices may be of unequal size when `NR % active_blocks != 0`, with
+self-push owned by whichever slice contains `my_rank`. The barrier is
+symmetric per-block: block `b` publishes on every peer's lane
+`[r, b]` and waits on local `[peer, b]`; the aggregate across blocks
+`0..active_blocks-1` proves every rank's every block has completed, so
+every peer has received every rank's chunk. Signal-shape and InCore
+restrictions are the same as the other multicore host collectives.
 
 Ring allreduce (`mode="ring"`) uses a rank-2 signal shaped
 `[2 * (NR - 1) + 1, NR]`, whose `shape[0]` must equal `2 * (NR - 1) + 1` when both
