@@ -1,5 +1,4 @@
 ---
-template: pypto-home.html
 hide:
   - navigation
   - toc
@@ -40,7 +39,7 @@ def add(a: pl.Tensor,
     return out
 ```
 
-[运行第一个 kernel →](user/02-quickstart.md)
+[运行第一个 kernel →](user/first-test.md)
 
 </div>
 </div>
@@ -54,7 +53,7 @@ def add(a: pl.Tensor,
 
 ### 入门教程
 
-从环境搭建到第一个 kernel，完成算子编写、编译运行与结果验证。
+准备运行环境，在模拟器上运行向量加法测试并验证结果。
 
 [开始学习 →](user/index.md)
 
@@ -83,7 +82,7 @@ def add(a: pl.Tensor,
 </div>
 </div>
 
-## 选择编程接口
+## API指南
 
 <div class="home-interface-grid" markdown="1">
 
