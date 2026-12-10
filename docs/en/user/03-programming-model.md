@@ -4,7 +4,7 @@ The abstractions behind a PyPTO program: three levels of description, a compilat
 pipeline that lowers between them, and the memory hierarchy they are all describing.
 
 > **Prerequisites:** you have compiled the tensor-level examples in
-> [Quickstart](02-quickstart.md). This page explains what they were doing, and introduces
+> [Writing tensor-level kernels](02-quickstart.md). This page explains what they were doing, and introduces
 > the tile level the quickstart deliberately left out.
 
 ## Concept
@@ -100,7 +100,7 @@ The three levels, and where each appears above:
 `pl.at` is the Block-level knob you meet first, and `@pl.jit.incore` is why this example
 does not need it: an `.incore` function is already placed on a core. A single-function
 kernel has no sub-function to carry that placement, so it opens the scope inline with
-`with pl.at(level=pl.Level.CORE_GROUP):` — see [Quickstart](02-quickstart.md).
+`with pl.at(level=pl.Level.CORE_GROUP):` — see [Writing tensor-level kernels](02-quickstart.md).
 
 The quickstart stays entirely at tensor level — `out = pl.add(a, b)`, with no `pl.load` in
 sight — so `square_tensor` above is the shape you already know. `square_tile` is the step
@@ -300,7 +300,7 @@ kernels and cross-core pipelines exist as concepts; see
 ## See Also
 
 - [Control Flow](../dev/language/01-statements.md) — loop forms and hardware-loop requirements.
-- [Quickstart](02-quickstart.md) — the examples this page explains.
+- [Writing tensor-level kernels](02-quickstart.md) — the examples this page explains.
 - [Language Guide](language/index.md) — the full surface: types, functions, control flow, memory, scopes and tasks, directives.
 - [Passes](../dev/passes/index.md) — every pass in the pipeline, in execution order.
 - [IR Overview](../dev/ir/00-overview.md) — the IR's structure and design principles.

@@ -324,7 +324,7 @@ exporting them in a shell does nothing.
 
 ## See Also
 
-- [Quickstart](02-quickstart.md) — your first kernels, once the import works.
+- [Quickstart](first-test.md) — run the vector addition test in your configured environment.
 - [Programming Model](03-programming-model.md) — the abstractions those kernels are built from.
 - [PTO Project Ecosystem](../dev/00-ecosystem.md) — how PyPTO, PTOAS, pto-isa, and the runtime relate.
 - [Runtime documentation](https://hw-native-sys.github.io/simpler/) — installing and operating the runtime that executes compiled programs.

@@ -8,7 +8,7 @@ Keeping data resident on a worker, dispatching explicitly, measuring, and runnin
 distributed programs.
 
 > **This page is in transition.** Its introductory material moved to
-> [Quickstart](02-quickstart.md). What remains is device-execution and runtime
+> [Writing tensor-level kernels](02-quickstart.md). What remains is device-execution and runtime
 > material, which will move again once the `execution/`, `performance/`, and
 > `distributed/` chapters land:
 >
@@ -20,7 +20,7 @@ distributed programs.
 >
 > Nothing here is deprecated — only the address is temporary.
 >
-> **Prerequisites:** [Quickstart](02-quickstart.md), and a machine with a device or a
+> **Prerequisites:** [Writing tensor-level kernels](02-quickstart.md), and a machine with a device or a
 > simulator platform. Unlike the quickstart, the examples below dispatch to hardware.
 
 ## Reusing weights on the worker (DeviceTensor)
@@ -590,7 +590,7 @@ with DistributedWorker([prefill_c, decode_c]) as rt:    # one worker, one fork
 
 ## See Also
 
-- [Quickstart](02-quickstart.md) — writing and compiling the kernels dispatched here.
+- [Writing tensor-level kernels](02-quickstart.md) — writing and compiling the kernels dispatched here.
 - [Programming Model](03-programming-model.md) — why the runtime, not statement order, decides execution order.
 - [Runtime DFX](../dev/03-runtime-dfx.md) — the diagnostic flags behind the timing and profiling shown here.
 - [Per-Task Ring Sizing](../dev/05-runtime-ring-sizing.md) — tuning the runtime's per-task rings.

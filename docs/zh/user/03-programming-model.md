@@ -2,7 +2,7 @@
 
 一个 PyPTO 程序背后的抽象：三个描述层次、在它们之间下降的编译流水，以及它们共同描述的内存层次。
 
-> **前置**：你已经编译过[快速上手](02-quickstart.md)里那些张量级示例。本页解释它们到底在做
+> **前置**：你已经编译过[编写张量级 kernel](02-quickstart.md)里那些张量级示例。本页解释它们到底在做
 > 什么，并引入快速上手刻意留白的 tile 级。
 
 ## Concept
@@ -89,7 +89,7 @@ kernels/aiv/square_tile.cpp
 
 `pl.at` 是你最先遇到的 Block 级旋钮，而本例不需要它的原因正是 `@pl.jit.incore`：`.incore`
 函数本身就已经被放在核上了。单函数 kernel 没有子函数来承载这个放置，所以要用
-`with pl.at(level=pl.Level.CORE_GROUP):` 就地开作用域 —— 见[快速上手](02-quickstart.md)。
+`with pl.at(level=pl.Level.CORE_GROUP):` 就地开作用域 —— 见[编写张量级 kernel](02-quickstart.md)。
 
 快速上手完全停留在张量级 —— `out = pl.add(a, b)`，一个 `pl.load` 都不出现 —— 所以上面的
 `square_tensor` 就是你已经熟悉的那个样子，`square_tile` 才是往下走的那一步。Block 级用于指明
@@ -269,7 +269,7 @@ def mm(
 ## See Also
 
 - [控制流](../dev/language/01-statements.md) —— 循环形式及硬件循环要求。
-- [快速上手](02-quickstart.md) —— 本页所解释的那些例子。
+- [编写张量级 kernel](02-quickstart.md) —— 本页所解释的那些例子。
 - [语言指南](language/index.md) —— 完整表面：类型、函数、控制流、内存、作用域与任务、编译期指令。
 - [Passes](../dev/passes/index.md) —— 流水线中的每个 pass，按执行顺序编号。
 - [IR 概览](../dev/ir/00-overview.md) —— IR 的结构与设计原则。

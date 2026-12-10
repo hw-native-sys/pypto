@@ -3,7 +3,7 @@
 The `pypto.language` surface, one topic per page: what you can write, what each
 construct means, and where it fails.
 
-> **Prerequisites:** [Quickstart](../02-quickstart.md) and
+> **Prerequisites:** [Writing tensor-level kernels](../02-quickstart.md) and
 > [Programming Model](../03-programming-model.md). This chapter assumes you have compiled
 > something and know the difference between the control plane and the execution plane.
 

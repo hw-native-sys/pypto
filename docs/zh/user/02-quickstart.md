@@ -1,4 +1,4 @@
-# 快速上手
+# 编写张量级 kernel
 
 > **旧 Python 接口示例：** 本页为兼容现有用法保留 `platform=` 调用，
 > 这些调用会发出 `DeprecationWarning`；新代码应使用 `backend_type` 和

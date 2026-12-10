@@ -813,7 +813,7 @@ When reporting the problem, attach the host's `version.info`, `npu-smi info`, th
 
 - [Installation](01-installation.md) — the from-source path, and what an install does and
   does not give you.
-- [Quickstart](02-quickstart.md) — your first kernels, once you have an environment.
+- [Quickstart](first-test.md) — run the vector addition test in your configured environment.
 - [PTO Project Ecosystem](../dev/00-ecosystem.md) — how PyPTO, PTOAS, pto-isa, and the
   runtime relate, and why their versions move together.
 - [Runtime documentation](https://hw-native-sys.github.io/simpler/) — installing and

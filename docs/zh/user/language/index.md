@@ -2,7 +2,7 @@
 
 `pypto.language` 的完整表面，一页一个主题：你能写什么、每个构造是什么意思、它在什么地方会失败。
 
-> **前置**：[快速上手](../02-quickstart.md) 与 [编程模型](../03-programming-model.md)。本章假设你已经编译过东西，并且分得清控制面（control plane）与执行面（execution plane）。
+> **前置**：[编写张量级 kernel](../02-quickstart.md) 与 [编程模型](../03-programming-model.md)。本章假设你已经编译过东西，并且分得清控制面（control plane）与执行面（execution plane）。
 
 ## 本章是什么
 

@@ -303,7 +303,7 @@ python -m pytest tests/ut/core/test_error.py -v            # 单个文件
 
 ## See Also
 
-- [快速上手](02-quickstart.md) —— 导入能跑通之后，写你的第一个 kernel。
+- [快速上手](first-test.md) —— 在配置好的环境中运行向量加法测试。
 - [编程模型](03-programming-model.md) —— 这些 kernel 所依赖的抽象。
 - [PTO 项目生态](../dev/00-ecosystem.md) —— PyPTO、PTOAS、pto-isa 与运行时的关系。
 - [运行时文档](https://hw-native-sys.github.io/simpler/) —— 安装与操作执行已编译程序的运行时。

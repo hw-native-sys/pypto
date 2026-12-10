@@ -569,6 +569,6 @@ deps of a `@pl.jit` entry and spliced at the call site.
 
 - [Control Flow](02-control-flow.md) — loops and conditionals inside these bodies.
 - [Scopes and Placement](04-scopes.md) — `pl.at` and the other placement scopes.
-- [Quickstart](../02-quickstart.md) — the same decorators in a worked example.
+- [Writing tensor-level kernels](../02-quickstart.md) — the same decorators in a worked example.
 - [InlineFunctions](../../dev/passes/02-inline_functions.md) — how `Inline` bodies are spliced.
 - [Integrating Hand-Written C++ Kernels](../../dev/language/04-external-kernels.md) — calling external kernels.

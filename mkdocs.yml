@@ -44,6 +44,16 @@ validation:
     not_found: warn
 
 theme:
+  features:
+    - navigation.sections
+    - navigation.indexes
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - content.action.edit
+    - search.suggest
+    - search.highlight
+    - toc.follow
   custom_dir: .site-theme/docs-theme/overrides
   language: en
 
@@ -73,6 +83,7 @@ plugins:
           build: true
           nav_translations:
             Home: 首页
+            Environment setup: 环境准备
             Getting Started: 入门教程
             Programming Guide: 编程指南
             PyPTO Language API: PyPTO 语言 API
@@ -176,11 +187,13 @@ nav:
   - Home: en/index.md
   - Getting Started:
       - en/user/index.md
-      - en/user/01-installation.md
-      - en/user/04-dev-container.md
-      - en/user/02-quickstart.md
+      - Environment setup:
+          - en/user/01-installation.md
+          - en/user/04-dev-container.md
+      - en/user/first-test.md
   - Programming Guide:
       - en/user/execution-models.md
+      - en/user/02-quickstart.md
       - en/user/03-programming-model.md
       - Tutorials:
           - en/user/tutorials/index.md

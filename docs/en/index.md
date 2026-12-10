@@ -1,5 +1,4 @@
 ---
-template: pypto-home.html
 hide:
   - navigation
   - toc
@@ -40,7 +39,7 @@ def add(a: pl.Tensor,
     return out
 ```
 
-[Run your first kernel →](user/02-quickstart.md)
+[Run your first kernel →](user/first-test.md)
 
 </div>
 </div>
@@ -54,7 +53,7 @@ def add(a: pl.Tensor,
 
 ### Getting started
 
-Set up the environment, write your first kernel, compile and verify its result.
+Prepare the environment and run a vector addition test on the simulator.
 
 [Start learning →](user/index.md)
 
@@ -83,7 +82,7 @@ Look up DSL syntax, types, control flow, execution scopes and operators.
 </div>
 </div>
 
-## Choose a programming interface
+## API Guide
 
 <div class="home-interface-grid" markdown="1">
 

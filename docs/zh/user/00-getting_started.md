@@ -6,7 +6,7 @@
 
 数据常驻 worker、显式派发、性能测量，以及分布式程序的运行。
 
-> **本页处于过渡状态。** 其入门部分已迁至 [快速上手](02-quickstart.md)。这里保留的是设备执行
+> **本页处于过渡状态。** 其入门部分已迁至 [编写张量级 kernel](02-quickstart.md)。这里保留的是设备执行
 > 与运行时内容，待 `execution/`、`performance/`、`distributed/` 三章落地后会再次搬迁：
 >
 > | 小节 | 去向 |
@@ -17,7 +17,7 @@
 >
 > 这里的内容都没有废弃，只是地址是临时的。
 >
-> **前置**：[快速上手](02-quickstart.md)，以及一台有设备或模拟器平台的机器。与快速上手不同，
+> **前置**：[编写张量级 kernel](02-quickstart.md)，以及一台有设备或模拟器平台的机器。与编写张量级 kernel不同，
 > 下面的例子会真正派发到硬件。
 
 ## 在 worker 上复用权重（DeviceTensor）
@@ -523,7 +523,7 @@ with DistributedWorker([prefill_c, decode_c]) as rt:    # 一个 worker,一次 f
 
 ## 另请参阅
 
-- [快速上手](02-quickstart.md) —— 编写并编译在这里派发的那些 kernel。
+- [编写张量级 kernel](02-quickstart.md) —— 编写并编译在这里派发的那些 kernel。
 - [编程模型](03-programming-model.md) —— 为什么决定执行顺序的是运行时而不是语句顺序。
 - [运行时 DFX](../dev/03-runtime-dfx.md) —— 本页计时与性能分析背后的诊断开关。
 - [逐任务 Ring Sizing](../dev/05-runtime-ring-sizing.md) —— 调整运行时的逐任务环形缓冲区。

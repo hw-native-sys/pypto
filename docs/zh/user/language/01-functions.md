@@ -452,6 +452,6 @@ ir.compile(program, output_dir="build/out", backend_type=BackendType.Ascend910)
 
 - [控制流](02-control-flow.md) —— 这些函数体里的循环与条件。
 - [作用域与放置](04-scopes.md) —— `pl.at` 与其余放置作用域。
-- [快速上手](../02-quickstart.md) —— 同样的装饰器在一个完整例子里的用法。
+- [编写张量级 kernel](../02-quickstart.md) —— 同样的装饰器在一个完整例子里的用法。
 - [InlineFunctions](../../dev/passes/02-inline_functions.md) —— `Inline` 体如何被拼接。
 - [集成手写 C++ Kernel](../../dev/language/04-external-kernels.md) —— 调用外部 kernel。
