@@ -2229,22 +2229,31 @@ def _group_memory_planner(
     return default
 
 
-def _emit_group_output(  # noqa: PLR0913
+@dataclass(frozen=True)
+class _PTOASOptions:
+    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT
+    dump_passes: bool = False
+
+
+_DEFAULT_PTOAS_OPTIONS = _PTOASOptions()
+
+
+def _emit_group_output(
     result_files: dict[str, str],
     group_name: str,
     members: list[_ir_core.Function],
     pto_code: str,
     output_dir: str,
     skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
+    ptoas: _PTOASOptions = _DEFAULT_PTOAS_OPTIONS,
     *,
     group_uses_spmd: bool = False,
     entry_reg_saturation_vf_adapters: dict[str, tuple[str, ...]] | None = None,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
-    memory_planner = _group_memory_planner(members, memory_planner)
+    memory_planner = _group_memory_planner(members, ptoas.memory_planner)
+    sync_strategy = ptoas.sync_strategy
     member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
     buffer_id_sync = any(member_buffer_id_sync)
     if buffer_id_sync and not all(member_buffer_id_sync):
@@ -2259,7 +2268,7 @@ def _emit_group_output(  # noqa: PLR0913
         result_files[os.path.join("kernels", f"{group_name}.pto")] = pto_code
         return
 
-    if dump_ptoas_passes:
+    if ptoas.dump_passes:
         ptoas_cpp = _compile_pto_module(
             pto_code,
             group_name,
@@ -2449,9 +2458,7 @@ def _emit_unit(
     unit: _CodegenUnit,
     output_dir: str,
     skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    ptoas: _PTOASOptions = _DEFAULT_PTOAS_OPTIONS,
 ) -> _EmitResult:
     """Run ptoas + wrapper generation for one codegen unit.
 
@@ -2472,7 +2479,7 @@ def _emit_unit(
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
     if helpers:
         helper_symbols = {h.symbol for h in helpers}
-        uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
+        uses_bufids = ptoas.sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
         )
         local_files[f"vpto/{unit.name}/manifest.json"] = (
@@ -2542,9 +2549,9 @@ def _emit_unit(
             unit,
             native_entries,
             output_dir,
-            memory_planner,
-            sync_strategy,
-            dump_ptoas_passes,
+            ptoas.memory_planner,
+            ptoas.sync_strategy,
+            ptoas.dump_passes,
             group_uses_spmd,
             skip_ptoas,
         )
@@ -2556,11 +2563,9 @@ def _emit_unit(
                 unit.pto_code,
                 output_dir,
                 skip_ptoas,
-                memory_planner,
-                dump_ptoas_passes,
+                ptoas,
                 group_uses_spmd=group_uses_spmd,
                 entry_reg_saturation_vf_adapters=entry_adapters,
-                sync_strategy=sync_strategy,
             )
         elif ordinary:
             _emit_single_function_output(
@@ -2569,11 +2574,11 @@ def _emit_unit(
                 unit.pto_code,
                 output_dir,
                 skip_ptoas,
-                memory_planner,
-                dump_ptoas_passes,
+                ptoas.memory_planner,
+                ptoas.dump_passes,
                 uses_reg_saturation=unit.funcs[0].name in unit.entry_uses_reg_saturation,
                 reg_saturation_vf_adapters=entry_adapters.get(unit.funcs[0].name, ()),
-                sync_strategy=sync_strategy,
+                sync_strategy=ptoas.sync_strategy,
             )
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
@@ -2616,38 +2621,18 @@ def _run_ptoas_phase(
     prof: CompileProfiler | None,
     result_files: dict[str, str],
     errors: list[tuple[str, Exception]],
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    ptoas: _PTOASOptions,
 ) -> None:
     """Phase 2: run ptoas for all codegen units, sequentially or in parallel."""
     max_workers = _get_max_workers()
 
     if max_workers == 1 or len(units) <= 1:
         for unit in units:
-            result = _emit_unit(
-                unit,
-                output_dir,
-                skip_ptoas,
-                memory_planner=memory_planner,
-                sync_strategy=sync_strategy,
-                dump_ptoas_passes=dump_ptoas_passes,
-            )
+            result = _emit_unit(unit, output_dir, skip_ptoas, ptoas)
             _collect_emit_result(result, unit, prof, result_files, errors)
     else:
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [
-                executor.submit(
-                    _emit_unit,
-                    unit,
-                    output_dir,
-                    skip_ptoas,
-                    memory_planner,
-                    dump_ptoas_passes,
-                    sync_strategy,
-                )
-                for unit in units
-            ]
+            futures = [executor.submit(_emit_unit, unit, output_dir, skip_ptoas, ptoas) for unit in units]
             for unit, future in zip(units, futures):
                 result = future.result()  # exceptions caught inside _emit_unit
                 _collect_emit_result(result, unit, prof, result_files, errors)
@@ -2675,13 +2660,6 @@ def multi_chip_orch_names(transformed_program: _ir_core.Program) -> list[str]:
         if f.func_type == _ir_core.FunctionType.Orchestration
     ]
     return orch_names if len(orch_names) > 1 else []
-
-
-@dataclass(frozen=True)
-class _PTOASOptions:
-    memory_planner: _passes.MemoryPlanner
-    sync_strategy: _passes.AutoSyncStrategy
-    dump_passes: bool
 
 
 def generate(
@@ -3342,17 +3320,7 @@ def _generate_single_chip(
     # Each _emit_unit call runs the ptoas subprocess and generates the
     # kernel wrapper.  These are data-independent and subprocess-heavy, so
     # a thread pool gives real parallelism (subprocess.run releases the GIL).
-    _run_ptoas_phase(
-        units,
-        output_dir,
-        skip_ptoas,
-        prof,
-        result_files,
-        errors,
-        memory_planner=ptoas.memory_planner,
-        sync_strategy=ptoas.sync_strategy,
-        dump_ptoas_passes=ptoas.dump_passes,
-    )
+    _run_ptoas_phase(units, output_dir, skip_ptoas, prof, result_files, errors, ptoas)
 
     # Orchestration + config
     builtin_sources: list[_codegen_core.BuiltinSourceSpec] = []

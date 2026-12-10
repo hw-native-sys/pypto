@@ -358,7 +358,7 @@ def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, 
             "module {}",
             str(tmp_path),
             False,
-            sync_strategy=passes.AutoSyncStrategy.BUFID,
+            ptoas=pto_backend._PTOASOptions(sync_strategy=passes.AutoSyncStrategy.BUFID),
         )
         unit = "group"
     else:
@@ -380,8 +380,8 @@ def test_parallel_ptoas_workers_receive_policy_without_context(tmp_path, monkeyp
     seen = []
     monkeypatch.setattr(pto_backend, "_get_max_workers", lambda: workers)
 
-    def emit(unit, output_dir, skip, memory_planner, dump_ptoas_passes, sync_strategy):
-        seen.append(sync_strategy)
+    def emit(unit, output_dir, skip, ptoas):
+        seen.append(ptoas.sync_strategy)
         return pto_backend._EmitResult(
             name=unit.name, files={}, ptoas_record=StageRecord(name="ptoas", start=0.0, end=1.0)
         )
@@ -390,9 +390,8 @@ def test_parallel_ptoas_workers_receive_policy_without_context(tmp_path, monkeyp
     units: Any = [
         SimpleNamespace(name=name, stage_record=StageRecord(name=name, start=0.0)) for name in ["a", "b"]
     ]
-    pto_backend._run_ptoas_phase(
-        units, str(tmp_path), False, None, {}, [], sync_strategy=passes.AutoSyncStrategy.BUFID
-    )
+    ptoas = pto_backend._PTOASOptions(sync_strategy=passes.AutoSyncStrategy.BUFID)
+    pto_backend._run_ptoas_phase(units, str(tmp_path), False, None, {}, [], ptoas)
     assert seen == [passes.AutoSyncStrategy.BUFID, passes.AutoSyncStrategy.BUFID]
 
 

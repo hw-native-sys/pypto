@@ -768,7 +768,8 @@ def test_native_entry_pass_dumps(tmp_path):
         helpers=tuple(bundle.helpers),
         entry_helpers=bundle.entry_helpers,
     )
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, dump_ptoas_passes=True)
+    ptoas = pto_backend._PTOASOptions(dump_passes=True)
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, ptoas=ptoas)
     assert result.error is None, result.error
     assert list((tmp_path / "ptoas_passes" / "Publish" / "publish").rglob("*.mlir"))
 
