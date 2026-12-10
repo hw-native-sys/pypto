@@ -475,8 +475,16 @@ runs:
         # older libgcc_s.so.1 at run time. Compiled as a native ELF image so
         # PyPTO's JIT toolchain inventory ELF checks accept it transparently.
         real_ld="$(command -v ld)"
-        gcc_libgcc="$(g++-15 -print-file-name=libgcc_s.so.1)"
-        gcc_libdir="$(dirname "$(realpath "$gcc_libgcc")")"
+        gcc_stdcxx="$(g++-15 -print-file-name=libstdc++.so)"
+        gcc_libdir="$(dirname "$(realpath "$gcc_stdcxx")")"
+        toolchain_real="$(realpath "$PYPTO_TOOLCHAIN")"
+        case "$gcc_libdir" in
+          "$toolchain_real"/*) ;;
+          *)
+            echo "::error::g++-15 libstdc++.so resolved outside bundle ($gcc_libdir vs $toolchain_real)"
+            exit 1
+            ;;
+        esac
         ld_shim_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-ld-shim.XXXXXX")"
         cat > "$ld_shim_dir/ld_shim.c" <<'CEOF'
         #include <stdbool.h>
@@ -655,10 +663,10 @@ runs:
             exit 1
           fi
           probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/pypto-eh-probe.XXXXXX")"
-          printf '%s\n' 'int main() { try { throw "probe"; } catch (const char *m) { return m[0] == '\''p'\'' ? 0 : 1; } return 2; }' > "$probe_dir/probe.cpp"
-          if ! g++-15 -std=c++17 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || ! "$probe_dir/probe"; then
-            echo "::error::g++-15 standalone C++ link/exception unwinding self-test failed"
-            g++-15 -v -std=c++17 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || true
+          printf '%s\n' '#include <format>' '#include <string>' 'int main() { std::string s = std::format("{}", "probe"); try { throw s.c_str(); } catch (const char *m) { return m[0] == '\''p'\'' ? 0 : 1; } return 2; }' > "$probe_dir/probe.cpp"
+          if ! g++-15 -std=c++23 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || ! "$probe_dir/probe"; then
+            echo "::error::g++-15 standalone C++23 link/exception/GLIBCXX self-test failed"
+            g++-15 -v -std=c++23 "$probe_dir/probe.cpp" -o "$probe_dir/probe" || true
             ldd "$probe_dir/probe" || true
             rm -rf "$probe_dir"
             exit 1
@@ -1001,7 +1009,7 @@ runs:
         # an unchanged pin. Key on what was actually resolved rather than on the
         # file that asks for it, and both holes close at once.
         build_inputs_id="$(printf '%s' "$build_inputs" | sha256sum | cut -c1-12)"
-        cache_epoch=2
+        cache_epoch=3
         cache_ready=true
         mkdir -p "$wheel_cache" 2>/dev/null || cache_ready=false
         # Guarded, not bare: an unresolvable tree must turn the cache off, not
