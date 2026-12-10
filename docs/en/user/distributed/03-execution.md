@@ -107,7 +107,9 @@ with compiled.prepare() as rt:
     second.result()
 ```
 
-Overlapping dispatches require distinct mutable input and output buffers. Do
+External `DomainTensor` windows can be shared across submissions on the same worker,
+including consecutive writes. Simpler executes these runs in submission order.
+Other mutable input and output buffers must be distinct across overlapping dispatches. Do
 not modify or release those buffers before the corresponding `result()`
 returns. Read-only resident weights may be shared. Closing the worker drains
 all accepted handles in FIFO order. Diagnostic two-pass swimlane capture stays

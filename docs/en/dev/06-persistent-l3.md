@@ -125,8 +125,10 @@ invocation the HOST entry resolves each distinct ref through the active
 orchestrator, materializes each member's named buffer and device context, and
 attaches one ordering buffer per distinct domain to a CHIP dispatch.
 HOST orchestration passes distributed windows from the start of their named buffer.
-Submissions sharing a domain wait for the previous use to complete. Release
-and worker close also drain accepted uses. Cold reload requires callers to
+Submissions sharing a domain can occupy both dispatch frames, including when both
+write the same window. Simpler orders device accesses in submission order. Domain
+release rejects new uses and drains its accepted dispatches before freeing the ordering
+buffers. Worker close drains all accepted dispatches. Cold reload requires callers to
 create the runtime resources and supply the windows again.
 
 An interrupted wait keeps the dispatch arguments and its domain alive. If native cancellation cannot confirm completion, the worker retains them until native teardown succeeds.

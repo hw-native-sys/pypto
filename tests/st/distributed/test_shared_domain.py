@@ -302,6 +302,7 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
     count = 64 if remote else 65
     out = torch.zeros((2 if remote else 4, 1, count), dtype=torch.uint8).share_memory_()
     src = tables[2].clone().share_memory_()
+    first_src = src.bitwise_not().share_memory_()
     pair_out = torch.zeros((4, 2, 64), dtype=torch.uint8).share_memory_()
     order = tuple(range(n)) if remote else tuple(reversed(range(n)))
     sources = {
@@ -350,6 +351,9 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
             # of the Device window happens through the separately compiled writer.
             with worker.create_comm_domain(members=order, buffers=[specs[1]]) as device_domain:
                 device_b = device_domain.tensor("b")
+                # Both writers target the same field. The subsequent reader must
+                # see the second payload even with no host wait between writers.
+                worker.submit(writer, first_src, device_b)
                 worker.submit(writer, src, device_b)
                 worker.submit(reader, a, 1, device_b, out).result()
                 assert torch.equal(out[:n], src[:n])
@@ -359,6 +363,7 @@ def run_prebuilt(root, devices, *, remote=False, persistent=False):
                 assert torch.equal(pair_out[:n, 0], tables[0][:n, 0, :64])
                 assert torch.equal(pair_out[:n, 1], src[:n, 0, :64])
                 assert device_b.domain_ref != b.domain_ref
+            worker.submit(writer, first_src, b)
             write = worker.submit(writer, src, b)
             read = worker.submit(reader, b, 1, b, out)
             domain.release()  # Finish all accepted work without a user-side wait.

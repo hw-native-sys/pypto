@@ -3607,7 +3607,7 @@ class DistributedWorker(Worker):
                         param_infos, args, self, state["window_requirements"]
                     )
                     frame.external_domains = domains
-                    # Frame-local ordering buffers, distinct from the user-named tensors.
+                    # Simpler scopes dependencies on these shared per-rank tokens to each run.
                     tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
                     pass_state = {**state, "entry_args": entry_args}
                 for info, arg in zip(param_infos, args, strict=True):
@@ -3735,7 +3735,7 @@ class DistributedWorker(Worker):
         """Drain registered runs and release all worker-owned resources."""
         # Serialize the admission transition with submit() and prevent two
         # callers from running teardown concurrently.
-        with self._domain_gate, self._dispatch_submit_mu:
+        with self._dispatch_submit_mu:
             if self._close_complete or self._closing:
                 return
             self._w.check_exports_retired()
@@ -3785,7 +3785,7 @@ class DistributedWorker(Worker):
                 for handle in list(self._handles):
                     handle._mark_closed()
                 self._handles.clear()
-            with self._domain_gate:
+            with self._dispatch_submit_mu:
                 if not any(frame.abandoned for frame in self._dispatch_frames):
                     first_error = self._free_external_domains(first_error)
             first_error = self._close_native_worker(first_error)
@@ -3813,7 +3813,7 @@ class DistributedWorker(Worker):
             if any(frame.abandoned for frame in self._dispatch_frames):
                 return first_error
         else:
-            with self._domain_gate:
+            with self._dispatch_submit_mu:
                 # Native teardown reclaimed abandoned run buffers. Drop their Python references
                 # without issuing per-run cleanup commands to a closed worker.
                 for frame in self._dispatch_frames:
@@ -3860,31 +3860,25 @@ class DistributedWorker(Worker):
 
         Args:
             compiled: A program registered when this worker was constructed.
-            *args: In-place program arguments. Mutable arguments must not be
-                reused or modified until the returned handle completes.
+            *args: In-place program arguments. External domain windows may be
+                reused across submissions. Other mutable arguments must remain
+                exclusive to the dispatch until its handle completes.
             config: Optional per-dispatch runtime configuration.
 
         Returns:
             A handle that owns the dispatch lifetime and cached outcome.
         """
-        with self._domain_gate:
-            owners = {value._owner for value in args if isinstance(value, DomainTensor)}
-            self._wait_domain_uses(owners)
-            with self._dispatch_submit_mu:
-                return self._submit_compiled(compiled, *args, config=config)
+        # Serialize publication of PyPTO's frames. Simpler orders device execution
+        # across runs, including reads and writes to the same external window.
+        with self._dispatch_submit_mu:
+            return self._submit_compiled(compiled, *args, config=config)
 
-    def _wait_domain_uses(self, owners: set[CommDomain]) -> None:
-        if not owners:
-            return
-        for handle in self._domain_handles(owners):
-            handle.result()
-
-    def _domain_handles(self, owners: set[CommDomain]) -> list[DistributedRunHandle]:
+    def _domain_handles(self, domain: CommDomain) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
             return [
                 frame.handle
                 for frame in self._dispatch_frames
-                if frame.handle is not None and owners.intersection(frame.external_domains)
+                if frame.handle is not None and domain in frame.external_domains
             ]
 
     def create_comm_domain(
@@ -3897,7 +3891,7 @@ class DistributedWorker(Worker):
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
     ) -> CommDomain:
         """Create and synchronously initialize a retained, worker-owned communication domain."""
-        with self._domain_gate:
+        with self._dispatch_submit_mu:
             self._require_open("create_comm_domain")
             if self._closing:
                 raise RuntimeError("cannot create a communication domain while worker is closing")
@@ -3909,10 +3903,7 @@ class DistributedWorker(Worker):
             )
 
     def _init_external_domains(self) -> None:
-        # This gate serializes control operations and submission admission. Completion
-        # callbacks use only _dispatch_cv and never need the control gate.
         self._dispatch_submit_mu = threading.Lock()
-        self._domain_gate = threading.RLock()
         self._external_domains: dict[Any, CommDomain] = {}
         self._external_cleanup: set[CommDomain] = set()
         self._next_external_domain = 0
@@ -3935,19 +3926,29 @@ class DistributedWorker(Worker):
         return first_error
 
     def _release_external_domain(self, domain: CommDomain) -> None:
-        with self._domain_gate:
+        with self._dispatch_submit_mu:
             if domain._state is DomainState.RELEASED:
                 return
             domain._state = DomainState.CLOSING
+            # Snapshot fully published handles while closing admission for this
+            # domain. Unrelated submissions can use the other frame while we wait.
+            handles = self._domain_handles(domain)
+
+        first_error: BaseException | None = None
+        for handle in handles:
             try:
-                self._wait_domain_uses({domain})
-            except BaseException:
-                if not self._domain_handles({domain}):
-                    domain._free()
-                    self._external_domains.pop(domain.ref, None)
-                raise
-            domain._free()
-            self._external_domains.pop(domain.ref, None)
+                handle.result()
+            except Exception as exc:  # Drain other users even when one run failed.
+                first_error = self._remember_close_error(first_error, exc)
+
+        with self._dispatch_submit_mu:
+            # A concurrent release or close may already have reclaimed the tokens.
+            # A frame with unconfirmed native completion still owns them.
+            if self._external_domains.get(domain.ref) is domain and not self._domain_handles(domain):
+                domain._free()
+                self._external_domains.pop(domain.ref)
+        if first_error is not None:
+            raise first_error
 
     def run(
         self,

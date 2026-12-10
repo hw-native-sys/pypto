@@ -5127,8 +5127,7 @@ def test_persistent_domain_identity_includes_source_and_workspace():
     assert len({device, host, urma}) == 3
 
 
-@pytest.fixture
-def external_window_worker(patched_setup, tmp_path):
+def _external_window_domain(worker, domain_id):
     from pypto.runtime.comm_domain import (  # noqa: PLC0415
         CommDomain,
         DomainBufferSpec,
@@ -5136,9 +5135,22 @@ def external_window_worker(patched_setup, tmp_path):
         build_domain_layout,
     )
 
-    compiled = _fake_compiled(
-        [_ParamInfo("a", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)], []
-    )
+    slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
+    domain = CommDomain(worker, (0,), slots, "device", ())
+    domain._native = MagicMock(freed=False)
+    domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
+    domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=domain_id, generation=1)
+    domain._state = DomainState.LIVE
+    domain._tokens[0] = MagicMock()
+    worker._external_domains[domain.ref] = domain
+    return domain
+
+
+@pytest.fixture
+def external_window_worker(patched_setup, tmp_path, request):
+    direction = getattr(request, "param", ParamDirection.In)
+    param = _ParamInfo("a", direction, (4,), DataType.FP32, "ND", is_distributed=True)
+    compiled = _fake_compiled([param], [])
     compiled.output_dir = tmp_path
     compiled.platform = "a2a3"
     entry, _ = patched_setup["load_entry"].return_value
@@ -5147,15 +5159,72 @@ def external_window_worker(patched_setup, tmp_path):
     patched_setup["worker"]._abandoned_run_handles = []
     patched_setup["worker"]._hierarchical_start_cv = threading.Condition()
     with DistributedWorker(compiled) as worker:
-        slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
-        domain = CommDomain(worker, (0,), slots, "device", ())
-        domain._native = MagicMock(freed=False)
-        domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
-        domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=10, generation=1)
-        domain._state = DomainState.LIVE
-        domain._tokens[0] = MagicMock()
-        worker._external_domains[domain.ref] = domain
-        yield worker, compiled, domain
+        yield worker, compiled, _external_window_domain(worker, 10)
+
+
+@pytest.mark.parametrize("external_window_worker", [ParamDirection.In, ParamDirection.InOut], indirect=True)
+def test_submit_reuses_external_domain_while_first_run_is_active(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [native, _ImmediateNativeHandle()]
+    table = domain.tensor("table")
+    first = worker.submit(compiled, table)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            second = pool.submit(worker.submit, compiled, table).result(timeout=2)
+            assert not native.result_started.is_set()
+            assert first._frame is not second._frame
+            for handle in (first, second):
+                assert handle._frame is not None
+                assert handle._frame.tensors[".domain_tokens"][domain.ref] is domain._tokens
+        finally:
+            native.complete()
+    domain.release()
+    assert first.done and second.done
+
+
+def test_releasing_domain_only_blocks_its_own_submissions(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    other = _external_window_domain(worker, 11)
+    table = domain.tensor("table")
+    native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [native, _ImmediateNativeHandle()]
+    worker.submit(compiled, table)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        release = pool.submit(domain.release)
+        try:
+            assert native.result_started.wait(timeout=2)
+            with pytest.raises(RuntimeError, match="closing"):
+                pool.submit(worker.submit, compiled, table).result(timeout=2)
+            other_submit = pool.submit(worker.submit, compiled, other.tensor("table"))
+            other_submit.result(timeout=2).result()
+            assert not release.done()
+            patched_setup["worker"].release_buffer.assert_not_called()
+        finally:
+            native.complete()
+        release.result(timeout=2)
+    domain._native.release.assert_called_once()
+    patched_setup["worker"].release_buffer.assert_called_once()
+
+
+def test_external_release_drains_other_users_after_a_failed_run(patched_setup, external_window_worker):
+    worker, compiled, domain = external_window_worker
+    failed, pending = _ControlledNativeHandle(), _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [failed, pending]
+    table = domain.tensor("table")
+    worker.submit(compiled, table)
+    failed.complete(RuntimeError("first run failed"))
+    worker.submit(compiled, table)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        release = pool.submit(domain.release)
+        try:
+            assert pending.result_started.wait(timeout=2)
+            patched_setup["worker"].release_buffer.assert_not_called()
+        finally:
+            pending.complete()
+        with pytest.raises(RuntimeError, match="first run failed"):
+            release.result(timeout=2)
+    patched_setup["worker"].release_buffer.assert_called_once()
 
 
 def test_external_release_fences_interrupted_submission(patched_setup, external_window_worker):
