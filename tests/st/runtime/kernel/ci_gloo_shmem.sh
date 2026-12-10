@@ -12,7 +12,7 @@
 # device grant comes from the task queue. The generated activate.sh sets up
 # CANN, the toolchain bundle, PTOAS bindings and the job's Python environment.
 set -eu
-exec env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+exec env -i HOME="$HOME" USER="$(id -un)" PATH=/usr/bin:/bin LANG=C.UTF-8 \
     PTOAS_ROOT="$PWD/ptoas-bin" TASK_DEVICE="${TASK_DEVICE:-}" \
     bash -ec '
         source ./activate.sh

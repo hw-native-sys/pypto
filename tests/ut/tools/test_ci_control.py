@@ -949,13 +949,14 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
     )
     # Observe the inputs the actual prepare and run commands receive.
     (checkout / suite / "run_gloo_shmem_st.sh").write_text(
-        'printf "%s\\n" "$2" "$PTOAS_ROOT" "$PYTHONPATH" "$LD_LIBRARY_PATH" "${TASK_DEVICE:-}" > "$1.log"\n'
+        'printf "%s\\n" "$2" "$PTOAS_ROOT" "$PYTHONPATH" "$LD_LIBRARY_PATH" '
+        '"$USER" "${TASK_DEVICE:-}" > "$1.log"\n'
     )
     for name, body in {
         "cmake": "exit 0",
         "task-submit": (
             "while [[ $1 != --run ]]; do shift; done\n"
-            "export TASK_DEVICE=3,5 PYTHONPATH=/queue/python LD_LIBRARY_PATH=/queue/lib\n"
+            "export TASK_DEVICE=3,5 USER=queue-shell PYTHONPATH=/queue/python LD_LIBRARY_PATH=/queue/lib\n"
             'exec bash -ec "$2"'
         ),
     }.items():
@@ -975,6 +976,7 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
         "LD_LIBRARY_PATH": "/parent/lib",
     }
     env.pop("TASK_DEVICE", None)
+    env.pop("USER", None)
     subprocess.run(["bash", "-ec", command], cwd=checkout, env=env, check=True)
     prepare = (checkout / "prepare.log").read_text().splitlines()
     run = (checkout / "run.log").read_text().splitlines()
@@ -984,6 +986,7 @@ def test_shmem_ci_phases_share_compilation_environment(tmp_path):
         str(checkout / "ptoas-bin"),
         str(checkout / "python"),
         f"{tmp_path}/shmem-checkout/install/shmem/lib:{checkout}/lib",
+        subprocess.check_output(["id", "-un"], text=True).strip(),
     ]
     assert prepare[-1] == ""
     assert run[-1] == "3,5"
