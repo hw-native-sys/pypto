@@ -210,7 +210,7 @@ def route_review(repo: str, pr: dict) -> bool:
             return True
         token = os.environ.get("AI_REVIEW_RERUN_TOKEN")
         if not token:
-            report("No rerun token configured; starting a standalone Neon review of the current PR head.")
+            report("No rerun token configured; starting a standalone Gemini review of the current PR head.")
             return False
         # The rerun endpoint returns an empty 201 response, not JSON. Use a
         # dedicated token so workflow-trigger suppression cannot swallow the run.

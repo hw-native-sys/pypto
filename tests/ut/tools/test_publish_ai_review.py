@@ -139,7 +139,7 @@ def test_inline_findings(publisher, review_file, api, located_review, side, line
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     posted = api["posted"][0]
     assert posted["commit_id"] == HEAD and posted["event"] == "COMMENT"
-    expected = f"{publisher.GEMINI_MARKER}\n**Neon Review**\n\n### {finding['title']}\n\n{finding['body']}"
+    expected = f"{publisher.GEMINI_MARKER}\n**Gemini Review**\n\n### {finding['title']}\n\n{finding['body']}"
     assert posted["comments"] == [{**location, "body": expected}]
     assert finding["body"] not in posted["body"]
 
@@ -285,25 +285,28 @@ def test_patch_coordinates(publisher, patch, expected):
         (HEAD, None, "github-actions[bot]", False),
     ],
 )
+@pytest.mark.parametrize("heading", ["Neon Review", "Gemini Review"])
 def test_inline_rerun_deduplication(
-    publisher, review_file, api, located_review, previous_head, original_head, author, duplicate
+    publisher, review_file, api, located_review, previous_head, original_head, author, duplicate, heading
 ):
     """Only identical workflow comments on the same commit suppress a new thread."""
-    located_review({"path": "src/example.cpp", "line": 21, "side": "RIGHT"})
-    publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
-    comment = api["posted"][0]["comments"][0]
+    location = {"path": "src/example.cpp", "line": 21, "side": "RIGHT"}
+    finding = located_review(location)
+    text = f"### {finding['title']}\n\n{finding['body']}"
     api["comments"] = [
         {
-            **comment,
+            **location,
+            "body": f"{publisher.GEMINI_MARKER}\n**{heading}**\n\n{text}",
             "commit_id": previous_head,
             "original_commit_id": original_head,
             "user": {"login": author},
         }
     ]
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
-    assert bool(api["posted"][1].get("comments")) is not duplicate
+    (posted,) = api["posted"]
+    assert bool(posted.get("comments")) is not duplicate
     if duplicate:
-        assert "src/example.cpp:21 (RIGHT)" in api["posted"][1]["body"]
+        assert "src/example.cpp:21 (RIGHT)" in posted["body"]
 
 
 def test_inline_result_skipped_after_push(publisher, review_file, api, located_review):
@@ -355,7 +358,7 @@ def test_single_validated_gemini_pass_approves_the_reviewed_commit(publisher, re
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", enabled=True)
     (review,) = api["posted"]
     assert review["event"] == "APPROVE" and review["commit_id"] == HEAD
-    assert review["body"].startswith("<!-- pypto-gemini-review -->\n## Neon Review")
+    assert review["body"].startswith("<!-- pypto-gemini-review -->\n## Gemini Review")
     assert "codex" not in review["body"].lower()
     assert "Review verdict: `pass`" in review["body"]
 
@@ -517,7 +520,7 @@ def test_gemini_escapes_feedback_on_reviewed_commit(publisher, api, review_file)
     publisher.publish(review_file, "owner/repo", "12", HEAD, BASE, "main", True)
     (review,) = api["posted"]
     assert review["event"] == "COMMENT" and review["commit_id"] == HEAD
-    assert "## Neon Review" in review["body"]
+    assert "## Gemini Review" in review["body"]
     assert "a &lt; b\n&lt;/pre&gt;&lt;img" in review["body"]
     assert not api["dismissed"]
 
@@ -983,10 +986,10 @@ def test_ordinary_prs_create_only_review_checks(workflow):
         "workflow_call": None,
     }
     jobs = workflow["jobs"]
-    assert workflow["name"] == "Neon Review"
+    assert workflow["name"] == "Gemini Review"
     assert {job.get("name", key) for key, job in jobs.items()} == {
         "prepare",
-        "neon-review",
+        "gemini-review",
         "publish",
     }
     assert "needs" not in jobs["prepare"]
@@ -996,6 +999,7 @@ def test_ordinary_prs_create_only_review_checks(workflow):
 
 def test_retarget_entry_requires_revocation_before_calling_review():
     retarget_workflow = load_workflow("neon-review-retarget")
+    assert retarget_workflow["name"] == "Gemini Review Retarget"
     assert retarget_workflow["on"] == {"pull_request_target": {"types": ["edited"]}}
     call = retarget_workflow["jobs"]["review"]
     assert call["needs"] == "invalidate"
@@ -1246,7 +1250,7 @@ def test_thread_reference_requires_matching_file(
     assert ("#discussion_r123" in posted["body"]) == links
     assert bool(posted.get("comments")) == (location and not links)
     if not location:
-        assert "## Neon Review" in posted["body"]
+        assert "## Gemini Review" in posted["body"]
 
 
 @pytest.mark.parametrize("reference", [True, 0, -1, "123"])
@@ -1308,6 +1312,7 @@ def test_comment_trigger_and_session_isolation(workflow):
 def test_close_cleanup_is_independent_of_review_eligibility():
     """Every close reaches trusted cleanup even with reviews disabled or the PR in draft."""
     workflow = load_workflow("neon-review-cleanup")
+    assert workflow["name"] == "Gemini Review Cleanup"
     assert workflow["on"] == {"pull_request_target": {"types": ["closed"]}}
     assert set(workflow["jobs"]) == {"gemini-cleanup-sessions"}
     job = workflow["jobs"]["gemini-cleanup-sessions"]
@@ -1327,6 +1332,7 @@ def test_close_cleanup_is_independent_of_review_eligibility():
 
 def test_auth_maintenance_only_runs_on_schedule_or_dispatch():
     workflow = load_workflow("neon-review-auth-maintenance")
+    assert workflow["name"] == "Gemini Review Auth Maintenance"
     assert set(workflow["on"]) == {"schedule", "workflow_dispatch"}
     assert set(workflow["jobs"]) == {"gemini-auth-maintenance"}
     job = workflow["jobs"]["gemini-auth-maintenance"]

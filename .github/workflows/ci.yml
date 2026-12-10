@@ -32,6 +32,11 @@ jobs:
       checkout_sha: ${{ steps.target.outputs.checkout_sha }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
       docs_changed: ${{ steps.classify.outputs.docs_changed }}
+      run_core: ${{ steps.classify.outputs.run_core }}
+      run_project_tests: ${{ steps.classify.outputs.run_project_tests }}
+      run_examples: ${{ steps.classify.outputs.run_examples }}
+      qwen_weights_changed: ${{ steps.classify.outputs.qwen_weights_changed }}
+      run_unit_tests: ${{ steps.classify.outputs.run_unit_tests }}
       ptoas_version_changed: ${{ steps.classify.outputs.ptoas_version_changed }}
     steps:
       - name: Checkout CI controller
@@ -41,7 +46,9 @@ jobs:
           # already exist on main; repository variables may be absent on forks.
           # PR workflow edits themselves still require runner-policy controls.
           ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.workflow_sha }}
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            tests/docs
           persist-credentials: false
       - name: Validate and pin the test revision
         id: target
@@ -56,173 +63,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.inputs.pr_number || github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.inputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.inputs.head_sha || github.event.pull_request.head.sha }}
+          TEST_MERGE_SHA: ${{ steps.target.outputs.checkout_sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
           REPO: ${{ github.repository }}
+          PYTHONPATH: tests/docs
         run: |
-          set -euo pipefail
-
-          # Only a pull request has a well-defined "files this change touches"
-          # list; everything else runs the full pipeline.
-          if [ -z "$PR_NUMBER" ]; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "docs_changed=true" >> "$GITHUB_OUTPUT"
-            # `ptoas_version_changed` gates the serving guard, which is opt-in
-            # on cost rather than conservative on correctness: the pin only
-            # ever moves through a pull request, so a push to main re-running
-            # it would buy no signal. workflow_dispatch stays true so the guard
-            # can be forced by hand.
-            if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
-              echo "ptoas_version_changed=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "ptoas_version_changed=false" >> "$GITHUB_OUTPUT"
-            fi
-            echo "event '$EVENT_NAME' is not a pull request -> full pipeline"
-            exit 0
+          if [[ "$EVENT_NAME" == 'pull_request' ]]; then
+            # Use the base GitHub actually merged into, including for old-base lint.
+            PR_BASE_SHA=$(gh api "repos/$REPO/git/commits/$TEST_MERGE_SHA" | jq -er --arg head "$PR_HEAD_SHA" '
+              .parents | select(length == 2 and .[1].sha == $head) | .[0].sha
+            ') || PR_BASE_SHA=''
+          fi
+          if [[ "$EVENT_NAME" != 'pull_request' || -f .github/scripts/ci_paths.py ]]; then
+            exec python .github/scripts/ci_paths.py
           fi
 
-          # Every failure below writes docs_only=false and exits 0 rather than
-          # letting the step die. A *failed* `changes` job would skip every job
-          # that needs it (the promised conservative path is the FULL pipeline,
-          # not a skip), and for the matrix `unit-tests` a skip is worse still --
-          # see the note on that job.
-          fail_open() {
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"
-            echo "docs_changed=true" >> "$GITHUB_OUTPUT"
-            # Also open for the serving guard: an unreadable file list cannot
-            # prove the pin did not move, and a toolchain bump reaching serving
-            # unguarded is worth more than the cards a spurious run costs.
-            echo "ptoas_version_changed=true" >> "$GITHUB_OUTPUT"
-            echo "$1 -> full pipeline"
-            exit 0
-          }
-
-          # Classify the immutable revisions selected by prepare. The mutable
-          # pulls/{number}/files endpoint can describe another head after a push.
-          if [[ ! "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
-            [[ ! "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            fail_open 'missing or invalid pinned comparison revisions'
-          fi
-          if ! comparison="$(gh api "repos/$REPO/compare/$PR_BASE_SHA...$PR_HEAD_SHA?per_page=1")"; then
-            fail_open 'pinned comparison request failed'
-          fi
-          if ! expected="$(jq -er '.files | if type == "array" then length else error("missing files") end' \
-                               <<< "$comparison")"; then
-            fail_open 'pinned comparison did not return a file list'
-          fi
-
-          if [ "$expected" -eq 0 ]; then
-            fail_open 'pinned comparison file list is empty'
-          fi
-
-          ptoas_version_changed=false
-          # Compare returns files only on page one, capped at 300 even when the
-          # commits are paginated. An incomplete list cannot determine which
-          # build or docs checks to skip, so keep both enabled and compare the
-          # PTOAS pin directly at the two revisions.
-          if [ "$expected" -ge 300 ]; then
-            echo "compare file list is capped at 300, skipping path allowlist and checking toolchain/versions.env directly"
-            docs_only=false
-            docs_changed=true
-            versions_env_changed=true
-          else
-            # Keep BOTH names: renaming src/foo.cpp to docs/foo.md still removes
-            # a build-relevant path. TSV escaping keeps unusual filenames on one
-            # row without interpreting repository-controlled text as shell code.
-            if ! files="$(jq -er '.files[] | [.filename, (.previous_filename // "")] | @tsv' \
-                              <<< "$comparison")"; then
-              fail_open 'pinned comparison files could not be decoded'
-            fi
-
-            # Allowlist. Every entry must be incapable of affecting a build or a
-            # test result:
-            #   docs/**    the documentation tree, including docs/requirements.txt
-            #              (only the docs.yml toolchain reads it)
-            #   **/*.md    prose anywhere -- README, .claude/ rules, docs pages.
-            #
-            # `docs_only` means "no build, no device tests". It does NOT mean the
-            # change is inert: the user manual carries runnable code blocks that
-            # `tests/docs/run_doc_examples.py` extracts and executes, so a doc edit
-            # can break a real check. `docs_changed` below gates the `docs-examples`
-            # job, which runs those blocks on the paths this fast path skips.
-            # The markdown lint scripts (check_docs_nav / check_docs_en_zh_parity)
-            # run in `pre-commit`, which stays ungated.
-            #   mkdocs.yml site config, consumed only by docs.yml
-            # `case` globs are not path-aware, so `*.md` matches at any depth.
-            # One full pass, no early exit: `docs_only` and `docs_changed` are
-            # independent questions, and short-circuiting on the first
-            # non-documentation path would answer the second by file order alone.
-            # `ptoas_version_changed` is a third, independent question: did this
-            # PR change the pinned PTOAS_VERSION value? The version-file path is
-            # only a cheap first filter: below, the assignment is compared at the
-            # PR base and head so comments and wheel-sha updates do not consume
-            # cards for the serving guards.
+          # PR lint can still use a trusted base predating ci_paths.py. Its only
+          # scheduling input is docs_only. Preserve the original clang-tidy exemption.
+          set -o pipefail
+          docs_only=false
+          if [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$TEST_MERGE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+             gh api "repos/$REPO/compare/$PR_BASE_SHA...$TEST_MERGE_SHA?per_page=1" | jq -e '
+               def doc: type == "string" and (startswith("docs/") or endswith(".md") or . == "mkdocs.yml");
+               .files | type == "array" and length > 0 and length < 300 and
+               all(.[]; (.filename | doc) and
+                   (if .status == "renamed" or .previous_filename != null then .previous_filename | doc else true end))
+             ' > /dev/null; then
             docs_only=true
-            docs_changed=false
-            versions_env_changed=false
-            while IFS="$(printf '\t')" read -r new_path old_path; do
-              for f in "$new_path" "$old_path"; do
-                [ -n "$f" ] || continue
-                case "$f" in
-                  docs/*) docs_changed=true ;;
-                esac
-                case "$f" in
-                  toolchain/versions.env)
-                    versions_env_changed=true
-                    ;;
-                esac
-                case "$f" in
-                  docs/*|*.md|mkdocs.yml) ;;
-                  *)
-                    if [ "$docs_only" = 'true' ]; then
-                      echo "non-documentation change: $f -> full pipeline"
-                    fi
-                    docs_only=false
-                    ;;
-                esac
-              done
-            done <<< "$files"
-          fi
-
-          if [ "$versions_env_changed" = 'true' ]; then
-            read_ptoas_version() {
-              gh api -H 'Accept: application/vnd.github.raw+json' \
-                "repos/$REPO/contents/toolchain/versions.env?ref=$1" |
-                sed -nE 's/^PTOAS_VERSION=([^[:space:]]+)$/\1/p'
-            }
-
-            is_single_version() {
-              [ -n "$1" ] && [ "$(printf '%s\n' "$1" | wc -l)" -eq 1 ]
-            }
-
-            if ! base_ptoas_version="$(read_ptoas_version "$PR_BASE_SHA")" ||
-              ! head_ptoas_version="$(read_ptoas_version "$PR_HEAD_SHA")" ||
-              ! is_single_version "$base_ptoas_version" ||
-              ! is_single_version "$head_ptoas_version"; then
-              fail_open 'PTOAS_VERSION could not be read exactly once at both PR revisions'
-            fi
-
-            if [ "$base_ptoas_version" != "$head_ptoas_version" ]; then
-              ptoas_version_changed=true
-              echo "PTOAS_VERSION changed: $base_ptoas_version -> $head_ptoas_version; serving guard enabled"
-            else
-              echo "PTOAS_VERSION unchanged ($head_ptoas_version); serving guard disabled"
-            fi
-          fi
-
-          # Explicit full means core tests actually execute, even for docs-only
-          # PRs. Keep docs_changed/ptoas_version_changed independently computed.
-          if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
-            docs_only=false
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
-          echo "docs_changed=$docs_changed" >> "$GITHUB_OUTPUT"
-          echo "ptoas_version_changed=$ptoas_version_changed" >> "$GITHUB_OUTPUT"
-          if [ "$docs_only" = 'true' ]; then
-            echo "all $expected changed paths are documentation:"
-            printf '%s\n' "$files" | cut -f1 | sed 's/^/  /'
-          fi
 
   toolchain:
     needs: changes

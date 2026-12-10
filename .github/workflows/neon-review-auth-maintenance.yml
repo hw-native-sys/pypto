@@ -1,4 +1,4 @@
-name: Neon Review Auth Maintenance
+name: Gemini Review Auth Maintenance
 
 on:
   schedule:

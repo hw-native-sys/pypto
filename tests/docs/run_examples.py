@@ -37,33 +37,15 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from example_paths import A5_COMPILE_ONLY_SCRIPTS, TEACHING_DIRS, is_simulator_example
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 _TIMEOUT_SECONDS = 1800
 _FAILURE_TAIL_LINES = 25
 
-#: Topics whose examples run with default arguments.
-_TEACHING_DIRS = ("basics", "kernels", "orchestration")
-
 #: The default rank pair every distributed example is run at.
 _DEFAULT_RANKS = ("-d", "0,1")
-
-#: Files outside the simulator ladder: a TorchNPU SHMEM example and its helpers.
-_DISTRIBUTED_NON_SIMULATOR_SCRIPTS = {
-    "gloo_shmem_collectives.py",
-    "gloo_shmem_utils.py",
-}
-
-#: A5 examples that default to compile-only on the CPU.
-_A5_COMPILE_ONLY_SCRIPTS = (
-    "01_register_add_mul.py",
-    "02_simt_compaction.py",
-    "03_simt_row_update.py",
-    "04_simt_strided_copy.py",
-    "05_simt_atomic_histogram.py",
-    "06_simt_scalar_conversion.py",
-    "10_register_softmax.py",
-)
 
 #: Distributed invocations beyond the default-mode P=2 pass above. Every mode
 #: and rank count the walkthroughs document has to be CI-validated too, or the
@@ -111,7 +93,7 @@ def _ladder_scripts(directory: str) -> list[Path]:
     root = REPO_ROOT / "examples" / directory
     if not root.is_dir():
         raise FileNotFoundError(f"No such example ladder: {root}")
-    return sorted(p for p in root.glob("*.py") if p.name != "__init__.py")
+    return sorted(p for p in root.glob("*.py") if is_simulator_example(p.relative_to(REPO_ROOT).as_posix()))
 
 
 def invocations(platform: str) -> list[list[str]]:
@@ -130,8 +112,6 @@ def invocations(platform: str) -> list[list[str]]:
 
     # Discover new simulator steps automatically.
     for script in _ladder_scripts("distributed"):
-        if script.name in _DISTRIBUTED_NON_SIMULATOR_SCRIPTS:
-            continue
         out.append([script.relative_to(REPO_ROOT).as_posix(), *sim, *_DEFAULT_RANKS])
     for name, extra in _DISTRIBUTED_EXTRAS:
         script = REPO_ROOT / "examples" / "distributed" / name
@@ -139,11 +119,11 @@ def invocations(platform: str) -> list[list[str]]:
             raise FileNotFoundError(f"Documented invocation names a missing example: {script}")
         out.append([script.relative_to(REPO_ROOT).as_posix(), *sim, *extra])
 
-    for directory in _TEACHING_DIRS:
+    for directory in TEACHING_DIRS:
         for script in _ladder_scripts(directory):
             out.append([script.relative_to(REPO_ROOT).as_posix()])
 
-    for name in _A5_COMPILE_ONLY_SCRIPTS:
+    for name in A5_COMPILE_ONLY_SCRIPTS:
         script = REPO_ROOT / "examples" / "a5" / name
         if not script.is_file():
             raise FileNotFoundError(f"Missing A5 compile-only example: {script}")

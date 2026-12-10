@@ -22,6 +22,8 @@ from typing import Any, cast
 from urllib.parse import quote
 
 GEMINI_MARKER = "<!-- pypto-gemini-review -->"
+REVIEW_TITLE = "Gemini Review"
+INLINE_HEADER = f"{GEMINI_MARKER}\n**{REVIEW_TITLE}**\n\n"
 # Read the retired marker only to withdraw approvals issued before the cutover.
 PRIOR_APPROVAL_MARKERS = (GEMINI_MARKER, "<!-- pypto-codex-review -->")
 TRIGGER_SCOPES = ("mainline_dsl", "common_edge", "changed_public_api", "raw_ir_or_synthetic")
@@ -51,7 +53,7 @@ class ReviewFormatError(ValueError):
 
 
 def is_review_workflow(path: object, *, include_previous_names: bool = False) -> bool:
-    """Recognize Neon entry points. Old names are valid only for reclaiming Gemini resources."""
+    """Recognize Gemini Review entry points. Retired paths are valid only for reclaiming resources."""
     if not isinstance(path, str):
         return False
     workflow = path.partition("@")[0]
@@ -282,12 +284,13 @@ def render_findings(
         if item.get("status") == "renamed" and isinstance(item.get("previous_filename"), str)
     }
     anchors = {path: patch_lines(item.get("patch", "")) for path, item in by_path.items()}
+    # Match the finding below either heading so a rerun can reuse a pre-rename comment.
     seen = {
-        (item["path"], item.get("line"), item.get("side"), item["body"])
+        (item["path"], item.get("line"), item.get("side"), item["body"].partition("\n\n")[2])
         for item in previous
         if (item.get("user") or {}).get("login") == "github-actions[bot]"
         and item.get("original_commit_id") == head
-        and (item.get("body") or "").startswith(GEMINI_MARKER)
+        and (item.get("body") or "").startswith((INLINE_HEADER, f"{GEMINI_MARKER}\n**Neon Review**\n\n"))
     }
     summary = ""
     comments = []
@@ -308,8 +311,8 @@ def render_findings(
             continue
         if location:
             path, line, side = location["path"], location["line"], location["side"]
-            body = f"{GEMINI_MARKER}\n**Neon Review**\n\n{text}"
-            key = (path, line, side, body)
+            body = f"{INLINE_HEADER}{text}"
+            key = (path, line, side, text)
             if (side, line) in anchors.get(path, set()):
                 if key in seen:
                     summary += f"\n\n{summary_finding(finding)}"
@@ -491,7 +494,7 @@ def publish(
             approve = False
             findings_body, comments = render_findings(repo, endpoint, head, None, review["findings"])
     body = (
-        f"{GEMINI_MARKER}\n## Neon Review\n\nReviewed `{head}` against base `{base}`. "
+        f"{GEMINI_MARKER}\n## {REVIEW_TITLE}\n\nReviewed `{head}` against base `{base}`. "
         f"Review verdict: `{review['verdict']}`.\n\n"
         f"<pre>{html.escape(review['summary'], quote=False)}</pre>{findings_body}"
     )
