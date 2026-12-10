@@ -170,14 +170,15 @@ def test_dfx_to_cli_empty_for_default():
     assert test_runner._dfx_to_cli(DfxOptions()) == []
 
 
-def test_dfx_to_cli_emits_only_enabled_flags():
-    dfx = DfxOptions(enable_chip_swimlane=True, enable_dump_args=2, enable_pmu=5, enable_dep_gen=True)
+@pytest.mark.parametrize("mode,level", [("partial", 1), ("hybrid", 2), ("full", 3)])
+def test_dfx_to_cli_emits_only_enabled_flags(mode, level):
+    dfx = DfxOptions(enable_chip_swimlane=True, enable_dump_args=mode, enable_pmu=5, enable_dep_gen=True)
     argv = test_runner._dfx_to_cli(dfx)
     assert argv == [
         "--enable-chip-swimlane",
         "4",
         "--dump-args",
-        "2",
+        str(level),
         "--enable-pmu",
         "5",
         "--enable-dep-gen",

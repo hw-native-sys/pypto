@@ -25,8 +25,30 @@ from pypto.runtime.runner import (
     ExecutionMode,
     RunConfig,
     RunOptions,
+    _collect_dfx_artifacts,
     _execute_compiled,
 )
+
+_DUMP_LEVEL_CASES = [
+    (0, 0),
+    (1, 1),
+    (2, 2),
+    (3, 3),
+    (False, 0),
+    (True, 1),
+    ("off", 0),
+    ("partial", 1),
+    ("hybrid", 2),
+    ("full", 3),
+    (" HyBrId ", 2),
+]
+_INVALID_DUMP_LEVELS = [
+    (-1, ValueError),
+    (4, ValueError),
+    ("invalid", ValueError),
+    ("2", ValueError),
+    (1.5, TypeError),
+]
 
 
 class TestRunConfigPlatformResolution:
@@ -100,23 +122,30 @@ class TestRunConfigDfxFlags:
         assert cfg.enable_pmu == 4
         assert cfg.save_kernels is True
 
-    def test_dump_args_level_enables_dfx(self):
-        # enable_dump_args is a level: 0=off, 1=partial, 2=full. Any
-        # positive level enables DFX and forces save_kernels (artefact dir).
-        off = RunConfig(platform="a5", enable_dump_args=0)
-        assert off.any_dfx_enabled() is False
-        for level in (1, 2):
-            cfg = RunConfig(platform="a5", enable_dump_args=level)
-            assert cfg.enable_dump_args == level
-            assert cfg.any_dfx_enabled() is True
-            assert cfg.save_kernels is True
+    @pytest.mark.parametrize("value,expected", _DUMP_LEVEL_CASES)
+    def test_normalized_dump_args(self, value, expected):
+        config = RunConfig(enable_dump_args=value)
+        options = DfxOptions(enable_dump_args=value)
+        assert type(config.enable_dump_args) is type(options.enable_dump_args) is int
+        assert config.enable_dump_args == options.enable_dump_args == expected
+        assert config.any_dfx_enabled() == options.any() == config.save_kernels == bool(expected)
 
-    def test_dump_args_bool_maps_to_level(self):
-        # Back-compat: True is the partial level (1), False is off (0). bool is
-        # an int subtype so `> 0` truthiness and pass-through to CallConfig hold.
-        assert RunConfig(platform="a5", enable_dump_args=True).enable_dump_args == 1
-        assert RunConfig(platform="a5", enable_dump_args=False).enable_dump_args == 0
-        assert RunConfig(platform="a5", enable_dump_args=True).any_dfx_enabled() is True
+    @pytest.mark.parametrize("level", [0, 1, 2, 3])
+    def test_dump_viewer_hint_requires_enabled_manifest(self, level, tmp_path, capsys):
+        options = DfxOptions(enable_dump_args=level)
+        _collect_dfx_artifacts(tmp_path, "a5", options)
+        assert not capsys.readouterr().out
+        dump_dir = tmp_path / "args_dump"
+        dump_dir.mkdir()
+        (dump_dir / "args_dump.json").touch()
+        _collect_dfx_artifacts(tmp_path, "a5", options)
+        assert ("simpler_setup.tools.dump_viewer" in capsys.readouterr().out) == bool(level)
+
+    @pytest.mark.parametrize("factory", [RunConfig, DfxOptions])
+    @pytest.mark.parametrize("value,error", _INVALID_DUMP_LEVELS)
+    def test_rejects_invalid_dump_args(self, factory, value, error):
+        with pytest.raises(error, match="enable_dump_args"):
+            factory(enable_dump_args=value)
 
     def test_chip_swimlane_level_is_reachable(self):
         # Regression (issue #2385): every collection level the runtime supports
@@ -1151,7 +1180,17 @@ class TestExecuteOnDeviceDfxValidation:
             assert worker.run.called
             assert worker.close.called
 
-    def test_public_option_maps_to_simpler_chip_field(self, tmp_path):
+    @pytest.mark.parametrize("value,error", _INVALID_DUMP_LEVELS)
+    def test_rejects_invalid_dump_args_before_prefix_check(self, value, error):
+        from pypto.runtime.device_runner import _execute_on_device  # noqa: PLC0415
+
+        with pytest.raises(error, match="enable_dump_args must be"):
+            _execute_on_device(
+                MagicMock(), MagicMock(), "a5sim", "host_build_graph", 0, enable_dump_args=value
+            )
+
+    @pytest.mark.parametrize("value,expected", _DUMP_LEVEL_CASES)
+    def test_public_options_map_to_simpler_fields(self, tmp_path, value, expected):
         """The compatibility option must populate Simpler's renamed member."""
         from pypto.runtime import device_runner  # noqa: PLC0415
 
@@ -1165,12 +1204,14 @@ class TestExecuteOnDeviceDfxValidation:
                     runtime_name="tensormap_and_ringbuffer",
                     device_id=0,
                     output_prefix=str(tmp_path),
+                    enable_dump_args=value,
                     enable_chip_swimlane=True,
                 )
 
         call_config = worker.init.call_args.kwargs["prewarm_config"]
         # Simpler maps bool True to its full chip-swimlane collection level.
         assert call_config.enable_chip_swimlane == 4
+        assert call_config.enable_dump_args == expected
 
 
 @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])

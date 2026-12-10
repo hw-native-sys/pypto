@@ -60,7 +60,7 @@ pytest tests/st/runtime/ --platform a2a3 --enable-chip-swimlane --enable-dep-gen
 | ----------------- | ----------- | ----------------------------- | ---------- |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane` (= `4`) / `--chip-swimlane-level N` | `chip_swimlane_records.json` | PyPTO Toolkit; `merged_swimlane_*.json` is produced automatically onboard |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `deps.json` | `python -m simpler_setup.tools.deps_viewer` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]` (bare = `1`) | `args_dump/` | `python -m simpler_setup.tools.dump_viewer` |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]` (bare = `1`) | `args_dump/` | `python -m simpler_setup.tools.dump_viewer` |
 | `enable_pmu: int` | `--enable-pmu [N]` (bare = `2`) | `pmu.csv` | Any CSV reader |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `scope_stats/scope_stats.jsonl` | `python runtime/simpler_setup/tools/scope_stats_plot.py` |
 
@@ -120,9 +120,32 @@ Consequences worth internalising:
 
 ### Args dump: mark the tensors, do not take everything
 
-`enable_dump_args` is a level: `0` off, `1` partial, `2` full.
+Set `enable_dump_args` to `0/off`, `1/partial`, `2/hybrid`, or `3/full`.
+In Python, `False` selects off and `True` selects partial.
 
-**Prefer partial.** Level `2` writes every binding of every task; on a large workload that
+If you used `enable_dump_args=2` or `--dump-args 2` for full dumps, switch to
+`3` or `"full"`. Level `2` (`"hybrid"`) now records metadata for every task
+argument and writes payloads only for tagged tensors.
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+**Prefer partial.** Level `3` writes every binding of every task. On a large workload that
 saturates the host-side dump collector (~42 MB/s drain) and the AICPU gets killed by the
 STARS op-execute timeout — a 1 GB KV-cache binding fills the queue far faster than it
 drains.
@@ -208,7 +231,7 @@ inside one dispatch directory.
 | **Wall-clock is much worse than expected** | Swimlane onboard ran the workload twice | Measure in a separate plain run |
 | **No `merged_swimlane_*.json`** | Simulator platform | Expected — `*sim` emits records only |
 | **Lanes are anonymous `task(rXtY)`** | The graph pass failed, so there is no `deps.json` | Diagnose it from the logged warning — adding `--enable-dep-gen` reruns nothing, since that pass already runs on its own |
-| **AICPU killed mid-run, STARS timeout** | `enable_dump_args=2` on a large workload | Drop to level `1` and `pl.dump_tag` the tensors you need |
+| **AICPU killed mid-run, STARS timeout** | `enable_dump_args=3` on a large workload | Drop to level `1` and `pl.dump_tag` the tensors you need |
 | **A tagged tensor never appears in the dump** | Tag is tracked by Var identity and the value was rebound or transformed | Tag the value the kernel actually receives |
 | **`deps_viewer --format html` hangs** | Graphviz `dot` on a huge graph | `--engine sfdp` (O(N log N), scales to 10k+ nodes) |
 | **`DeprecationWarning` about `enable_l2_swimlane`** | Former spelling | Rename to `enable_chip_swimlane`; same values, same semantics |

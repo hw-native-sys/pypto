@@ -810,7 +810,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     enable_sdma: bool = False,
     output_prefix: str | None = None,
     enable_chip_swimlane: int | bool = 0,
-    enable_dump_args: int = 0,
+    enable_dump_args: int | bool | str = 0,
     enable_pmu: int = 0,
     enable_dep_gen: bool = False,
     enable_scope_stats: bool = False,
@@ -857,9 +857,9 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             the full level (``4``), matching the runtime harness's bare
             ``--enable-chip-swimlane``.
         enable_dump_args: Per-task argument dump level into
-            ``<output_prefix>/args_dump/``. ``0`` off; ``1`` partial
-            (only ``pl.dump_tag`` / ``dumps=`` marked tensors); ``2`` full
-            (every task). Mirrors ``--dump-args``.
+            ``<output_prefix>/args_dump/``. 0/off disables dumping, 1/partial dumps tagged
+            tensors, 2/hybrid also records metadata for every task argument, and 3/full dumps
+            all task inputs and outputs. Mirrors ``--dump-args``.
         enable_pmu: AICore PMU event type. ``0`` disables; ``>0`` selects
             an event type (``2`` = PIPE_UTILIZATION, ``4`` = MEMORY).
             Mirrors ``--enable-pmu N``.
@@ -896,12 +896,13 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             f"L3 execution is not yet exposed at the pypto user-API layer."
         )
 
-    from .runner import _normalize_swimlane_level  # noqa: PLC0415
+    from .runner import _normalize_dump_args_level, _normalize_swimlane_level  # noqa: PLC0415
 
     # Validate the level here too, so both entry points reject an out-of-range
     # request identically instead of letting the CallConfig setter clamp it.
     enable_chip_swimlane = _normalize_swimlane_level(enable_chip_swimlane, "enable_chip_swimlane")
 
+    enable_dump_args = _normalize_dump_args_level(enable_dump_args)
     any_dfx = (
         enable_chip_swimlane > 0
         or enable_dump_args > 0
@@ -926,7 +927,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     # CallConfig nanobind setters: ``enable_chip_swimlane`` accepts a bool or
     # level, while ``enable_dep_gen`` takes `bool`; ``enable_pmu`` is a raw
     # ``int32_t`` (0 disabled, >0 event type); ``enable_dump_args`` is a dump
-    # level (0 off, 1 partial, 2 full) whose setter also accepts a bool
+    # level (0 off, 1 partial, 2 hybrid, 3 full) whose setter also accepts a bool
     # (True→1 partial, False→0).
     cfg.enable_chip_swimlane = enable_chip_swimlane
     cfg.enable_dump_args = enable_dump_args

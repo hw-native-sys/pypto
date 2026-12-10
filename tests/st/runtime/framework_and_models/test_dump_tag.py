@@ -190,6 +190,14 @@ class TestDumpTagCorrectness:
         )
 
 
+def _check_two_stage_dump(entries: list[dict], level: int | bool | str) -> None:
+    """Both stages have tensor arguments, but only the first stage has dump tags."""
+    manifest_tasks = {entry["task_id"] for entry in entries}
+    payload_tasks = {entry["task_id"] for entry in entries if entry["bin_size"] > 0}
+    assert len(manifest_tasks) == (1 if level == 1 else 2), manifest_tasks
+    assert len(payload_tasks) == (2 if level == 3 else 1), payload_tasks
+
+
 class TestDumpTagManifest:
     """Manifest validation — only runs when ``--dump-args`` is enabled."""
 
@@ -250,28 +258,10 @@ class TestDumpTagManifest:
             f"decode_elements returned {len(elements)} elements, expected {min(numel, 16)}"
         )
 
-    def test_only_tagged_kernel_dumps(self, dump_manifest):
-        """Selective dump must drop kernel2 entirely.
-
-        The tagged values (``a`` and the ``intermediate`` produced by kernel1)
-        ride on each consuming call's ``dump_vars`` by Var identity, so kernel1
-        (``add_inline``) dumps both. Kernel2 (``mul_inline``) consumes the
-        value rebound after kernel1 (a distinct Var from the tagged
-        ``intermediate``) and writes ``c`` — neither is tagged, so codegen
-        emits no ``params_t1.dump`` call. The manifest must therefore contain
-        entries from a single task (one ``task_id``) only.
-
-        The runtime manifest identifies each kernel dispatch by ``task_id``
-        (``(ring_id << 32) | local_id``); ``func_id`` / ``subtask_id`` are
-        runtime-internal and not surfaced per entry. One ``task_id`` per
-        dispatch makes it the right discriminator for "single kernel".
-        """
+    def test_dump_tag_selection(self, dump_manifest, test_config):
+        # Kernel2 consumes a rebound intermediate and writes an untagged output.
         entries, manifest_path, _ = dump_manifest
-        task_ids = {e["task_id"] for e in entries}
-        assert len(task_ids) == 1, (
-            f"{manifest_path}: selective dump should retain entries from a single kernel, "
-            f"found {len(task_ids)} task_ids={sorted(task_ids)}"
-        )
+        _check_two_stage_dump(entries, test_config.enable_dump_args)
         # Both tagged values must appear, which shows up as two distinct roles:
         # ``a`` is read by kernel1 (input) and ``intermediate`` is written by it.
         # ``intermediate`` is reported ``output`` because its only use inside
@@ -434,22 +424,8 @@ def submit_dumps_manifest(submit_dumps_manifest_file: Path) -> list[dict]:
 class TestSubmitDumpsManifest:
     """Manifest validation for ``dumps=`` — only runs when ``--dump-args`` is enabled."""
 
-    def test_only_dumped_submit_appears(self, submit_dumps_manifest):
-        """Selective dump must drop stage2 entirely.
-
-        Only stage1 carries ``dumps=[x, scratch]``; stage2 has no ``dumps=``,
-        so codegen emits no ``.dump(...)`` for it. The manifest must therefore
-        contain entries from a single task (one ``task_id``, stage1) only — the
-        submit analogue of ``test_only_tagged_kernel_dumps`` above. The runtime
-        identifies each dispatch by ``task_id``; ``func_id`` / ``subtask_id``
-        are runtime-internal and not surfaced per manifest entry.
-        """
-        entries = submit_dumps_manifest
-        task_ids = {e["task_id"] for e in entries}
-        assert len(task_ids) == 1, (
-            f"selective dump should retain entries from a single submitted kernel, "
-            f"found {len(task_ids)} task_ids={sorted(task_ids)}"
-        )
+    def test_submit_dump_selection(self, submit_dumps_manifest, test_config):
+        _check_two_stage_dump(submit_dumps_manifest, test_config.enable_dump_args)
 
     def test_dumped_roles_cover_input_and_inout(self, submit_dumps_manifest):
         """``dumps=[x, scratch]`` dumps one input (x) and one inout (scratch) slot."""

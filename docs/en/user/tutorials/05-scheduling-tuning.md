@@ -143,7 +143,8 @@ Two flags in the same family, for correctness rather than speed:
 - **`enable_dump_args=1`** dumps only the tensors you marked with `pl.dump_tag(t)` (or
   `pl.submit(..., dumps=[...])`), into `<work_dir>/dfx_outputs/args_dump/`. Inspect with
   `python -m simpler_setup.tools.dump_viewer`.
-- **`enable_dump_args=2`** dumps every task's inputs and outputs.
+- **`enable_dump_args=2`** also records metadata for every task argument.
+- **`enable_dump_args=3`** dumps every task's inputs and outputs.
 
 > **Fatal pitfall:** a full dump on a large workload can saturate the host-side collector
 > (~42 MB/s drain) and get the AICPU killed by a STARS op-execute timeout. Prefer level 1

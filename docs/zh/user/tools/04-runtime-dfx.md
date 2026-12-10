@@ -55,7 +55,7 @@ pytest tests/st/runtime/ --platform a2a3 --enable-chip-swimlane --enable-dep-gen
 | ---------------- | ----------- | ----------------------- | ---------- |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane`（= `4`）/ `--chip-swimlane-level N` | `chip_swimlane_records.json` | PyPTO Toolkit；板上会自动产出 `merged_swimlane_*.json` |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `deps.json` | `python -m simpler_setup.tools.deps_viewer` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]`（裸写 = `1`） | `args_dump/` | `python -m simpler_setup.tools.dump_viewer` |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]`（裸写 = `1`） | `args_dump/` | `python -m simpler_setup.tools.dump_viewer` |
 | `enable_pmu: int` | `--enable-pmu [N]`（裸写 = `2`） | `pmu.csv` | 任意 CSV 阅读器 |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `scope_stats/scope_stats.jsonl` | `python runtime/simpler_setup/tools/scope_stats_plot.py` |
 
@@ -95,9 +95,31 @@ converter 需要把每任务时序与一张**只有 `deps.json` 才带**的任�
 
 ### 参数 dump：标记要看的张量，不要全量拿
 
-`enable_dump_args` 是等级：`0` 关，`1` 部分，`2` 全量。
+`enable_dump_args` 可设为 `0/off`、`1/partial`、`2/hybrid` 或 `3/full`。
+Python 中 `False` 表示关闭，`True` 表示部分采集。
 
-**优先用部分。** 等级 `2` 会写下每个任务的每一个 binding；在大 workload 上这会打满 host 侧的 dump 收集器（约 42 MB/s 排空速率），AICPU 随后被 STARS op-execute 超时杀掉 —— 一个 1 GB 的 KV-cache binding 填队列的速度远快于排空。
+如果此前用 `enable_dump_args=2` 或 `--dump-args 2` 进行全量 dump，请改用 `3` 或 `"full"`。
+级别 `2`（`"hybrid"`）现在会记录所有任务参数的元数据，只写入已标记张量的数据。
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+**优先用部分。** 等级 `3` 会写下每个任务的每一个 binding；在大 workload 上这会打满 host 侧的 dump 收集器（约 42 MB/s 排空速率），AICPU 随后被 STARS op-execute 超时杀掉 —— 一个 1 GB 的 KV-cache binding 填队列的速度远快于排空。
 
 部分 dump 只采集你标记的东西，通过两个与 `deps=` 完全对称的面：
 
@@ -170,7 +192,7 @@ L3 按每次派发给前缀加命名空间，因为一块芯片在一次 host �
 | **墙钟时间比预期差很多** | 板上泳道把 workload 跑了两遍 | 用单独一次干净运行来测 |
 | **没有 `merged_swimlane_*.json`** | 仿真器平台 | 符合预期 —— `*sim` 只产出 records |
 | **泳道全是匿名的 `task(rXtY)`** | 抓图那遍失败了，没有 `deps.json` | 从日志里那条警告去定位 —— 加 `--enable-dep-gen` 不会重跑任何东西，那一遍本来就会自己跑 |
-| **AICPU 中途被杀，STARS 超时** | 大 workload 上开了 `enable_dump_args=2` | 降到等级 `1`，并用 `pl.dump_tag` 标记需要的张量 |
+| **AICPU 中途被杀，STARS 超时** | 大 workload 上开了 `enable_dump_args=3` | 降到等级 `1`，并用 `pl.dump_tag` 标记需要的张量 |
 | **打了标的张量没出现在 dump 里** | 标记按 Var 身份追踪，而该值被重新绑定或变换过 | 给 kernel 实际收到的那个值打标 |
 | **`deps_viewer --format html` 卡住** | 超大图上跑 Graphviz `dot` | 换 `--engine sfdp`（O(N log N)，可扩展到 1 万+ 节点） |
 | **`enable_l2_swimlane` 的 `DeprecationWarning`** | 旧拼写 | 改名为 `enable_chip_swimlane`；取值与语义不变 |

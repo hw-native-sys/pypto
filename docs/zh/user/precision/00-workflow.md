@@ -31,7 +31,7 @@
 | 4 | IR 语义 | `pypto.debug.torch_codegen` |
 | 4 | 逐 pass 校验 | `CompiledProgram.validate_ir` |
 | 4 | IR 结构 | `ir.compile(dump_passes=PassDumpLevel.EXPLICIT)` |
-| 5 | 运行期数据 | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args=1\|2)` |
+| 5 | 运行期数据 | `pl.dump_tag(t)` / `dumps=[t]` + `RunConfig(enable_dump_args="partial")` |
 
 ## 第 1 步：golden 对吗
 
@@ -158,9 +158,9 @@ pl.dump_tag(t)       # 标记你关心的张量
 cfg = RunConfig(platform="a2a3sim", enable_dump_args=1)
 ```
 
-等级 `1` 只 dump 被标记的张量；等级 `2` dump 每个任务的全部输入输出。用 `python -m simpler_setup.tools.dump_viewer` 查看。
+等级 `1` 只 dump 被标记的张量；等级 `2` 还会记录所有任务参数的元数据，等级 `3` dump 每个任务的全部输入输出。用 `python -m simpler_setup.tools.dump_viewer` 查看。
 
-> **致命陷阱：** 在大负载上做全量 dump（`enable_dump_args=2`）会把主机侧收集器打满（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。优先用等级 `1` 加上对具体张量的 `pl.dump_tag`。
+> **致命陷阱：** 在大负载上做全量 dump（`enable_dump_args=3`）会把主机侧收集器打满（约 42 MB/s 的排空速率），并让 AICPU 被 STARS op-execute 超时杀掉。优先用等级 `1` 加上对具体张量的 `pl.dump_tag`。
 
 ### 当结果每次运行都不一样
 

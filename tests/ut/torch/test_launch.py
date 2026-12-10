@@ -33,8 +33,11 @@ from examples.distributed.gloo_shmem_utils import run_eager_kernel
 
 @pytest.fixture
 def prepared(eager_env, tmp_path):
-    env = eager_env
-    env.init()
+    return _prepare(eager_env, tmp_path)
+
+
+def _prepare(env, tmp_path, **options):
+    env.init(**options)
     params = (
         ParamInfo("x", ParamDirection.In, (16, 16), DataType.FP32),
         ParamInfo("step", ParamDirection.In, None, DataType.INT32),
@@ -51,8 +54,8 @@ def prepared(eager_env, tmp_path):
     )
     artifact = CompiledArtifact(tmp_path, "a2a3", meta)
     # These are state/interop tests. Real JIT compilation has separate coverage.
-    artifact._chip_callable, artifact._runtime_name = object(), "tensormap_and_ringbuffer"
     config = env.state.require_config()
+    artifact._chip_callable, artifact._runtime_name = object(), config.runtime
     signature = interop.CallSignature(params, return_aliases=(2,), platform="a2a3")
     return artifact, config, signature
 
@@ -64,6 +67,47 @@ def _invoke(env, prepared, *, x=None, out=None):
     frame = signature.describe_call((x, -2, out))
     assert launch.invoke(artifact, frame, config) is out
     return frame
+
+
+def test_eager_dfx_destinations(eager_env, tmp_path):
+    prepared = _prepare(eager_env, tmp_path, enable_dump_args="full", output_dir=tmp_path)
+    for _ in range(2):
+        _invoke(eager_env, prepared)
+    eager_env.run_queue()
+    configs = [e[3] for e in eager_env.events if isinstance(e, tuple) and e[0] == "submit"]
+    dirs = [tmp_path / "run_000001", tmp_path / "run_000002"]
+    assert [cfg.output_prefix for cfg in configs] == [str(path) for path in dirs]
+    assert all(path.is_dir() for path in dirs)
+    eager_env.state.close()
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize(
+    "family,value",
+    [
+        ("enable_chip_swimlane", 1),
+        ("enable_dump_args", 1),
+        ("enable_pmu", 1),
+        ("enable_dep_gen", True),
+        ("enable_scope_stats", True),
+    ],
+)
+def test_capture_rejects_diagnostics_before_admission(eager_env, tmp_path, runtime, family, value):
+    prepared = _prepare(eager_env, tmp_path, runtime=runtime, output_dir=tmp_path, **{family: value})
+    eager_env.capture = 42
+    with pytest.raises(ValueError, match="diagnostics disabled"):
+        _invoke(eager_env, prepared)
+    assert not list(tmp_path.glob("run_*")) and not list(tmp_path.glob("capture_*"))
+    assert not eager_env.queue
+    assert "register" not in eager_env.events and "prepare" not in eager_env.events
+    assert eager_env.state.state is KernelState.READY
+
+    eager_env.capture = False
+    _invoke(eager_env, prepared)
+    eager_env.run_queue()
+    assert len(eager_env.runs) == 1
+    assert eager_env.state.state is KernelState.READY
+    eager_env.state.close()
 
 
 @pytest.mark.parametrize("queued", [False, True])

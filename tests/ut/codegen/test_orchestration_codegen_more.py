@@ -1769,7 +1769,7 @@ int main() {{
     def test_no_dump_tag_emits_no_toggle_or_dump(self):
         """Without any ``pl.dump_tag`` no ``.dump(...)`` calls are emitted. The
         runtime's ``CallConfig::enable_dump_args`` level then drives the dump
-        behaviour: level 2 (full) dumps every tensor of every task; level 1
+        behaviour: level 3 (full) dumps every tensor of every task; level 1
         (partial) dumps only ``.dump(...)``-marked tensors (here: none).
         """
         backend.reset_for_testing()

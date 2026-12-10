@@ -73,7 +73,14 @@ def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framewor
         ({"runtime": "missing"}, ValueError),
         ({"aicpu_thread_num": 1}, ValueError),
         ({"enable_dep_gen": 1}, TypeError),
-        ({"enable_chip_swimlane": True}, ValueError),
+        ({"enable_dump_args": -1}, ValueError),
+        ({"enable_dump_args": 4}, ValueError),
+        ({"enable_dump_args": "unknown"}, ValueError),
+        ({"enable_dump_args": 1.5}, TypeError),
+        ({"enable_pmu": True}, TypeError),
+        ({"enable_pmu": 0.5}, TypeError),
+        ({"enable_pmu": -1}, ValueError),
+        ({"enable_scope_stats": 1}, TypeError),
         ({"ring_heap": (1, 2)}, ValueError),
         ({"workspace_budget_bytes": True}, ValueError),
         ({"workspace_budget_bytes": 1023}, ValueError),
@@ -84,6 +91,39 @@ def test_invalid_config_does_not_claim_mode(kernel_env, framework, options, erro
         init(**options)
     assert not kernel_env.calls.workers and _execution_mode._gate.mode is None
     init()
+    kernel_env.state.close()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"enable_chip_swimlane": True},
+        {"enable_dump_args": "hybrid"},
+        {"enable_pmu": 2},
+        {"enable_dep_gen": True},
+        {"enable_scope_stats": True},
+    ],
+)
+def test_each_family_requires_output_dir(kernel_env, framework, options):
+    with pytest.raises(ValueError, match="DFX requires output_dir"):
+        init(**options)
+    assert not kernel_env.calls.workers
+
+
+@pytest.mark.parametrize("value,level", [(True, 1), ("hybrid", 2), (3, 3)])
+def test_dfx_configuration_identity(kernel_env, framework, tmp_path, value, level):
+    init(enable_dump_args=value, enable_pmu=2, enable_scope_stats=True, output_dir=tmp_path)
+    init(enable_dump_args=level, enable_pmu=2, enable_scope_stats=True, output_dir=tmp_path)
+    config = kernel_env.state.require_config()
+    assert config.enable_dump_args == level and config.enable_pmu == 2 and config.enable_scope_stats
+    assert len(kernel_env.calls.inits) == 1
+    with pytest.raises(ValueError, match="configuration conflict"):
+        init(
+            enable_dump_args=(2 if level == 3 else 3),
+            enable_pmu=2,
+            enable_scope_stats=True,
+            output_dir=tmp_path,
+        )
     kernel_env.state.close()
 
 
@@ -148,7 +188,8 @@ import pypto.torch
 from pypto.runtime.kernel import context, pending, session
 from pypto.torch import execution, launch, shutdown
 assert pypto.torch.__all__ == ['init']
-assert session.KernelConfig('a2a3', 'host_build_graph', 0).device_id == 0
+config = session.KernelConfig('a2a3', 'host_build_graph', 0, enable_dump_args='full', output_dir='.')
+assert config.enable_dump_args == 3
 assert context.get_process_kernel_state().state is context.KernelState.UNINITIALIZED
 """)
     assert result.returncode == 0, result.stderr

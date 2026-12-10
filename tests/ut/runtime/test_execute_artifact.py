@@ -114,6 +114,34 @@ def test_dfx_flags_parsed_into_dfx_opts(tmp_path):
     )
 
 
+@pytest.mark.parametrize(
+    "args,expected",
+    [
+        ([], 1),
+        (["0"], 0),
+        (["1"], 1),
+        (["2"], 2),
+        (["3"], 3),
+        (["off"], 0),
+        (["partial"], 1),
+        (["HyBrId"], 2),
+        (["full"], 3),
+    ],
+)
+def test_dump_args_cli(tmp_path, args, expected):
+    with patch.object(execute_artifact, "execute_artifact_dir") as run:
+        assert main(_argv(tmp_path, "--dump-args", *args)) == 0
+    assert run.call_args.kwargs["dfx"].enable_dump_args == expected
+
+
+@pytest.mark.parametrize("value", ["invalid", "4"])
+def test_dump_args_cli_error(tmp_path, capsys, value):
+    with pytest.raises(SystemExit) as error:
+        main(_argv(tmp_path, "--dump-args", value))
+    assert error.value.code == 2
+    assert "off/partial/hybrid/full" in capsys.readouterr().err
+
+
 def test_plain_run_has_default_dfx(tmp_path):
     with patch.object(execute_artifact, "execute_artifact_dir") as run:
         main(_argv(tmp_path))

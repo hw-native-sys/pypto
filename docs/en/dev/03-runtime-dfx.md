@@ -16,7 +16,7 @@ covered under [Deprecated aliases](#deprecated-aliases).
 | `RunConfig` field | pytest flag | `CallConfig` member | Artefact under `dfx_outputs/` | Post-run converter |
 | ----------------- | ----------- | ------------------- | ----------------------------- | ------------------ |
 | `enable_chip_swimlane: int` | `--enable-chip-swimlane` (= `4`) / `--chip-swimlane-level N` | `enable_chip_swimlane` (`0` off .. `4` full) | `chip_swimlane_records.json` | `swimlane_converter` → `merged_swimlane_*.json` |
-| `enable_dump_args: int` | `--dump-args [LEVEL]` (bare = `1`) | `enable_dump_args` (`0` off, `1` partial, `2` full) | `args_dump/{args_dump.json,bin}` | `dump_viewer` (manual) |
+| `enable_dump_args: int \| bool \| str` | `--dump-args [LEVEL]` (bare = `1`) | `enable_dump_args` (`0/off`, `1/partial`, `2/hybrid`, `3/full`) | `args_dump/{args_dump.json,args.bin}` | `dump_viewer` (manual) |
 | `enable_pmu: int` | `--enable-pmu [N]` (bare = `2`) | `enable_pmu` (`0` off, `>0` event type) | `pmu.csv` | — |
 | `enable_dep_gen: bool` | `--enable-dep-gen` | `enable_dep_gen` | `deps.json` | `deps_viewer` (manual) |
 | `enable_scope_stats: bool` | `--enable-scope-stats` | `enable_scope_stats` | `scope_stats/scope_stats.jsonl` | `scope_stats_plot` (manual) |
@@ -200,9 +200,34 @@ pytest tests/st/runtime/ \
 
 ## Selective tensor dump
 
-`enable_dump_args` is a **level** (`0`=off, `1`=partial, `2`=full;
-`True`→`1`, `False`→`0`). Level `2` writes every binding of every task to
-`args_dump/`. On large workloads that can saturate the host-side dump
+Python and the CLI accept four dump levels. `0`/`off` disables dumping,
+`1`/`partial` dumps only tagged tensors, `2`/`hybrid` adds metadata for every task argument,
+and `3`/`full` writes every task's inputs and outputs to `args_dump/`.
+Mode names are case-insensitive. Python also accepts `False` (0) and `True` (1).
+
+If you used `enable_dump_args=2` or `--dump-args 2` for full dumps, switch to
+`3` or `"full"`. Level `2` (`"hybrid"`) now records metadata for every task
+argument and writes payloads only for tagged tensors.
+
+```python
+from pypto.backend import BackendType
+from pypto.runtime import ExecutionMode, RunConfig
+
+config = RunConfig(
+    backend_type=BackendType.Ascend910,
+    execution_mode=ExecutionMode.ONBOARD,
+    enable_dump_args="full",
+)
+```
+
+```bash
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args full
+pytest tests/st/runtime/framework_and_models/test_dump_tag.py \
+    -k test_dump_tag_selection --platform a2a3 --dump-args hybrid
+```
+
+On large workloads full dumps can saturate the host-side dump
 collector (~42 MB/s drain) and the AICPU will be killed by the STARS
 op-execute timeout — large bindings such as a 1 GB KV-cache fill the
 queue faster than it drains. Run **partial** dump (level `1`) and mark the
@@ -243,9 +268,8 @@ no `dumps=` surface; use `pl.dump_tag` to mark its inputs, or submit it with
 `pl.submit(..., dumps=[...])`. Both surfaces feed the same `dump_vars` attr on
 the consuming Call / `Submit`, tracked by **Var identity** — never by name. It
 rides through SSA, inlining, and codegen the same way `Submit::deps_` does,
-so no fuzzy name matching and no false positives. The marks only take effect
-under partial dump (`enable_dump_args == 1`); they are inert when dump is off
-(`0`) and irrelevant under full dump (`2`), which captures every binding.
+so no fuzzy name matching and no false positives. Partial and hybrid modes both use these marks to select tensors.
+Hybrid mode records untagged inputs and outputs in the manifest, with payload bytes only for tagged tensors.
 
 `pl.dump_tag` is also accepted inside an Inline helper
 (`@pl.jit.inline` / `FunctionType.Inline`), and works for both kernel-call
