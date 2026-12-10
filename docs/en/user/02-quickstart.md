@@ -1,4 +1,4 @@
-# Quickstart
+# Writing tensor-level kernels
 
 > **Legacy Python API examples:** `platform=` calls on this page are retained for
 > compatibility. They emit `DeprecationWarning`; new code should use
