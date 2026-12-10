@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""CI-only pytest plugin for incremental grouped progress bars and immediate failure output."""
+"""CI-only pytest plugin emitting a single-entry monotonically advancing group progress bar."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from typing import Any, cast
 
 import pytest
 
-_BAR_WIDTH, _HEARTBEAT_SEC, _STEP_PCT, _MIN_STEP_ITEMS = 20, 15.0, 25, 20
+_BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
 
 
 def _group_name(nodeid: str) -> str:
@@ -34,11 +34,28 @@ def _group_name(nodeid: str) -> str:
     return parts[0] if len(parts) >= 2 else "."
 
 
+def _counts_str(cnt: Counter[str]) -> str:
+    parts = [f"pass={cnt['pass']}", f"fail={cnt['fail']}"] + ([f"err={cnt['err']}"] if cnt["err"] else [])
+    return " ".join(parts + [f"skip={cnt['skip']}"] + [f"{k}={cnt[k]}" for k in ("xfail", "xpass") if cnt[k]])
+
+
+def _bar_pct(done: int, total: int) -> tuple[str, int]:
+    eff = max(total, done)
+    if eff <= 0 or done >= eff:
+        pct, fill = 100, _BAR_WIDTH
+    elif done <= 0:
+        pct, fill = 0, 0
+    else:
+        pct, fill = min(99, max(1, (done * 100) // eff)), (done * _BAR_WIDTH) // eff
+    f_ch, e_ch = ("\u2588", "\u2591") if "utf" in (sys.stdout.encoding or "utf-8").lower() else ("#", "-")
+    return f"[{f_ch * fill}{e_ch * (_BAR_WIDTH - fill)}]", pct
+
+
 @dataclass
 class _Group:
     name: str
     total: int = 0
-    next_pct: int = 100
+    reported: bool = False
     outcomes: dict[str, str] = field(default_factory=lambda: dict[str, str]())
     finished: set[str] = field(default_factory=lambda: set[str]())
     start: float | None = None
@@ -55,7 +72,7 @@ class _CIProgressPlugin:
     def __init__(self, config: pytest.Config) -> None:
         self._config, self._groups = config, dict[str, _Group]()
         self._recorded = self._in_summary = False
-        self._total = 0
+        self._total = self._done_groups = 0
         self._start = self._last_emit = time.monotonic()
 
     def _emit(self, line: str, *, red: bool = False) -> None:
@@ -68,17 +85,12 @@ class _CIProgressPlugin:
             sys.stdout.write(line + "\n")
             sys.stdout.flush()
 
-    def _line(self, name: str, done: int, total: int, cnt: Counter[str], elapsed: float, pfx: str) -> str:
+    def _summary_line(self, name: str, done: int, total: int, cnt: Counter[str], elapsed: float) -> str:
         eff = max(total, done)
-        pct = 100 if eff <= 0 else min(100, (done * 100) // eff)
-        fill = _BAR_WIDTH if eff <= 0 else (min(max(done, 0), eff) * _BAR_WIDTH) // eff
-        f_ch, e_ch = ("\u2588", "\u2591") if "utf" in (sys.stdout.encoding or "utf-8").lower() else ("#", "-")
+        bar, pct = _bar_pct(done, eff)
         nw, cw = max(14, *(len(n) for n in self._groups)), max(4, len(str(max(self._total, eff))))
-        parts = [f"pass={cnt['pass']}", f"fail={cnt['fail']}"] + ([f"err={cnt['err']}"] if cnt["err"] else [])
-        parts += [f"skip={cnt['skip']}"] + [f"{k}={cnt[k]}" for k in ("xfail", "xpass") if cnt[k]]
         return (
-            f"{pfx}{name:<{nw}} [{f_ch * fill}{e_ch * (_BAR_WIDTH - fill)}] {pct:3d}% "
-            f"({done:>{cw}}/{eff:>{cw}})  {' '.join(parts)}  ({elapsed:.1f}s)"
+            f"  {name:<{nw}} {bar} {pct:3d}% ({done:>{cw}}/{eff:>{cw}})  {_counts_str(cnt)}  ({elapsed:.1f}s)"
         )
 
     def _record_ids(self, nodeids: Sequence[str]) -> None:
@@ -89,8 +101,6 @@ class _CIProgressPlugin:
             gname = _group_name(nid)
             self._groups.setdefault(gname, _Group(gname)).total += 1
             self._total += 1
-        for grp in self._groups.values():
-            grp.next_pct = _STEP_PCT if grp.total >= _MIN_STEP_ITEMS else 100
         self._last_emit = time.monotonic()
 
     @pytest.hookimpl(trylast=True)
@@ -136,17 +146,26 @@ class _CIProgressPlugin:
             grp.outcomes[nid] = state
         grp.finished.add(nid)
         grp.end, done = now, len(grp.finished)
-        if grp.total > 0 and (pct := min(100, (done * 100) // grp.total)) >= grp.next_pct:
-            while grp.next_pct <= pct:
-                grp.next_pct += _STEP_PCT
-            self._emit(self._line(gname, done, grp.total, grp.counts(), grp.elapsed(now), "[group] "))
+        num_g = max(1, len(self._groups))
+        gw, nw = len(str(num_g)), max(14, *(len(n) for n in self._groups))
+        tot_done = sum(len(g.finished) for g in self._groups.values())
+        if not grp.reported and grp.total > 0 and done >= grp.total:
+            grp.reported = True
+            self._done_groups += 1
+            bar, pct = _bar_pct(tot_done, self._total)
+            self._emit(
+                f"[{self._done_groups:>{gw}}/{num_g:>{gw}}] {bar} {pct:3d}%  "
+                f"{gname:<{nw}}  {_counts_str(grp.counts())}  ({grp.elapsed(now):.1f}s)"
+            )
             self._last_emit = now
-        elif (now - self._last_emit) >= _HEARTBEAT_SEC:
-            tot = sum(len(g.finished) for g in self._groups.values())
-            if tot < self._total:
-                agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
-                self._emit(self._line("TOTAL", tot, self._total, agg, now - self._start, "[total] "))
-                self._last_emit = now
+        elif (now - self._last_emit) >= _HEARTBEAT_SEC and tot_done < self._total:
+            bar, pct = _bar_pct(tot_done, self._total)
+            agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
+            self._emit(
+                f"[{'.' * gw}/{num_g:>{gw}}] {bar} {pct:3d}%  "
+                f"{'running...':<{nw}}  {_counts_str(agg)}  ({now - self._start:.1f}s)"
+            )
+            self._last_emit = now
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_terminal_summary(
@@ -159,9 +178,9 @@ class _CIProgressPlugin:
             for g in sorted(self._groups.values(), key=lambda x: x.name):
                 done, cnt = max(len(g.finished), len(g.outcomes)), g.counts()
                 tot_done, tot_items, agg = tot_done + done, tot_items + max(g.total, done), agg + cnt
-                terminalreporter.write_line(self._line(g.name, done, g.total, cnt, g.elapsed(now), "  "))
+                terminalreporter.write_line(self._summary_line(g.name, done, g.total, cnt, g.elapsed(now)))
             elapsed = max(0.0, now - self._start)
-            terminalreporter.write_line(self._line("TOTAL", tot_done, tot_items, agg, elapsed, "  "))
+            terminalreporter.write_line(self._summary_line("TOTAL", tot_done, tot_items, agg, elapsed))
         return (yield)
 
 
