@@ -329,6 +329,52 @@ def test_extern_distributed_tuple_alias_preserves_result_kinds(tmp_path, postpon
     assert all(isinstance(typ, ir.DistributedTensorType) for typ in pair_ir.return_types)
 
 
+@pytest.mark.parametrize(
+    ("params", "annotation", "expected_kinds"),
+    [
+        ("x: pl.Out[pld.DistributedTensor]", "pld.DistributedTensor", (ir.DistributedTensorType,)),
+        ("x: pl.InOut[pld.DistributedTensor]", "pld.DistributedTensor", (ir.DistributedTensorType,)),
+        (
+            "x: pl.Out[pld.DistributedTensor], y: pl.Out[pld.DistributedTensor]",
+            "tuple[pld.DistributedTensor, pld.DistributedTensor]",
+            (ir.DistributedTensorType, ir.DistributedTensorType),
+        ),
+        (
+            "x: pl.Out[pl.Tensor], y: pl.Out[pld.DistributedTensor]",
+            "tuple[pl.Tensor, pld.DistributedTensor]",
+            (ir.TensorType, ir.DistributedTensorType),
+        ),
+        ("x: pl.Out[pl.Tensor]", "pld.DistributedTensor", None),
+        ("x: pl.Out[pld.DistributedTensor]", "pl.Tensor", None),
+    ],
+)
+def test_extern_bare_tensor_return_kinds(tmp_path, params, annotation, expected_kinds):
+    _write_kernel(tmp_path)
+    names = "x, y" if ", y:" in params else "x"
+    module_path = tmp_path / "bare_tensor_stub.py"
+    module_path.write_text(
+        "import pypto.language as pl\n"
+        "import pypto.language.distributed as pld\n"
+        "@pl.jit.extern(core_type='aiv', source='ext.cpp')\n"
+        f"def kernel({params}) -> {annotation}: ...\n"
+        "@pl.jit\n"
+        f"def entry({params}):\n"
+        f"    {names} = kernel({names})\n"
+        f"    return {names}\n"
+    )
+    entry = _load_jit_module(module_path).entry
+    args = (torch.empty(16, dtype=torch.int8), torch.empty(1)) if names == "x, y" else (torch.empty(16),)
+    if expected_kinds is None:
+        with pytest.raises(ValueError, match="must return writable tensor parameters"):
+            _specialize(entry, *args)
+        return
+    _, program = _generate_external_config(entry, args, tmp_path)
+    for name in ("kernel", "entry"):
+        function = program.get_function(name)
+        assert function is not None
+        assert tuple(type(typ) for typ in function.return_types) == expected_kinds
+
+
 @pytest.mark.parametrize("postponed", [False, True])
 @pytest.mark.parametrize("tuple_value", [False, True])
 def test_extern_constexpr_constructor_return(tmp_path, postponed, tuple_value):
@@ -498,9 +544,8 @@ def test_extern_empty_tuple_contract(tmp_path, tuple_name, alias, postponed, cor
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     args = (torch.empty(16),)
-    if tuple_name == "pl.Tuple" or output:
-        message = "single tuple-valued result" if tuple_name == "pl.Tuple" else "0 results for 1 Out/InOut"
-        with pytest.raises(ValueError, match=message):
+    if tuple_name == "pl.Tuple":
+        with pytest.raises(ValueError, match="single tuple-valued result"):
             _specialize(module.entry, *args)
     else:
         config, program = _generate_external_config(module.entry, args, tmp_path)
@@ -508,8 +553,55 @@ def test_extern_empty_tuple_contract(tmp_path, tuple_name, alias, postponed, cor
         for name in names:
             function = program.get_function(name)
             assert function is not None
-            assert len(function.return_types) == 0
+            assert len(function.return_types) == int(output)
         assert "ext.cpp" in config
+
+
+@pytest.mark.parametrize("annotation", ["tuple[()]", "typing.Tuple[()]"])
+@pytest.mark.parametrize("body", ["return ()", "..."])
+def test_extern_empty_public_tuple_preserves_writes(tmp_path, annotation, body):
+    _write_kernel(tmp_path)
+    module_path = tmp_path / "empty_public_stub.py"
+    module_path.write_text(
+        "import typing\n"
+        "import pypto.language as pl\n"
+        "@pl.jit.extern(core_type='aiv', source='ext.cpp')\n"
+        f"def kernel(x: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]) -> {annotation}: {body}\n"
+        "@pl.jit\n"
+        "def entry(x: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):\n"
+        "    kernel(x, out)\n"
+        "    return x, out\n"
+        "@pl.jit\n"
+        "def assign_result(x: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):\n"
+        "    result = kernel(x, out)\n"
+        "    return result\n"
+    )
+    module = _load_jit_module(module_path)
+    args = (torch.empty(16, dtype=torch.int8), torch.empty(1))
+    _, program = _generate_external_config(module.entry, args, tmp_path)
+    kernel = program.get_function("kernel")
+    assert kernel is not None
+    assert kernel.param_directions == [ir.ParamDirection.InOut, ir.ParamDirection.Out]
+    assert len(kernel.return_types) == 2
+    ir.assert_structural_equal(kernel.return_types[0], ir.TensorType([16], pl.INT8))
+    ir.assert_structural_equal(kernel.return_types[1], ir.TensorType([1], pl.FP32))
+    with pytest.raises(ValueError, match="void external call has no public value to assign"):
+        _specialize(module.assign_result, *args)
+
+
+def test_extern_empty_public_tuple_rejects_returned_parameter(tmp_path):
+    cpp = _write_kernel(tmp_path)
+
+    @pl.jit.extern(core_type="aiv", source=cpp)
+    def kernel(out: pl.Out[pl.Tensor]) -> tuple[()]:
+        return out
+
+    @pl.jit
+    def entry(out: pl.Out[pl.Tensor]):
+        kernel(out)
+
+    with pytest.raises(ValueError, match=r"declares 0 results \(tuple\[\(\)\]\) but returns \['out'\]"):
+        _specialize(entry, torch.empty(16))
 
 
 @pytest.mark.parametrize("core_type", ["aic", "aiv", "mixed"])

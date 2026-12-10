@@ -1605,26 +1605,36 @@ def _extern_return_type(
         if result is None and annotation is not None:
             # A bare Tensor gets its descriptor from its writable parameter. For
             # mixed tuples, still validate every fully specified sibling slot.
+            distributed_tensor = importlib.import_module(
+                "pypto.language.distributed.typing"
+            ).DistributedTensor
             elements = _tuple_annotation_elements(annotation)
-            if elements is None and annotation is _LangTensor:
+            if elements is None and annotation in (_LangTensor, distributed_tensor):
                 elements = (annotation,)
-            if elements is not None:
+            if elements == ():
+                result = "tuple[()]"
+            elif elements is not None:
                 if len(elements) != len(writable_types):
                     raise ValueError(
                         f"Extern '{definition.name}' declares {len(elements)} results for "
                         f"{len(writable_types)} Out/InOut parameters"
                     )
                 types = [
-                    actual if element is _LangTensor else _extern_annotation_source(element)
+                    actual
+                    if (
+                        (element is _LangTensor and not actual.startswith("pld.DistributedTensor"))
+                        or (element is distributed_tensor and actual.startswith("pld.DistributedTensor"))
+                    )
+                    else _extern_annotation_source(element)
                     for element, actual in zip(elements, writable_types, strict=True)
                 ]
                 if any(t is None for t in types):
                     raise ValueError(f"Extern '{definition.name}' must return writable tensor parameters")
                 slots = cast(list[str], types)
-                result = slots[0] if len(slots) == 1 else f"tuple[{', '.join(slots) or '()'}]"
+                result = slots[0] if len(slots) == 1 else f"tuple[{', '.join(slots)}]"
             elif annotation not in (tuple,) and get_origin(annotation) is not tuple:
                 raise ValueError(f"Extern '{definition.name}' must return writable tensor parameters")
-    if result is not None:
+    if result is not None and result != "tuple[()]":
         _validate_extern_return_mapping(ctx, params, f" -> {result}")
     return result
 
@@ -2732,13 +2742,17 @@ class Specializer:
         }
         ret_type = _extern_return_type(func_def, ctx, ann_globals, params, [bare_types[p] for p in writable])
         indices = {name: index for index, name in enumerate(all_param_names)}
+        if returned_params and ret_type == "tuple[()]":
+            raise ValueError(
+                f"Extern '{func_def.name}' declares 0 results (tuple[()]) but returns {returned_params}"
+            )
         if returned_params == [] and ret_type and ret_type != "tuple[()]":
             raise ValueError(
                 f"Extern '{func_def.name}' declares tensor results but its return statement is empty"
             )
         if returned_params is not None:
             public = returned_params
-        elif _is_none_return_annotation(func_def.returns):
+        elif _is_none_return_annotation(func_def.returns) or ret_type == "tuple[()]":
             public = []
         else:
             public = writable if ret_type or out_params else []
