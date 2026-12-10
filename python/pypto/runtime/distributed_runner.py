@@ -36,6 +36,8 @@ from typing import TYPE_CHECKING, Any, BinaryIO, cast
 import numpy as np
 import torch
 
+from pypto.pypto_core.ir import ParamDirection
+
 from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
@@ -119,6 +121,7 @@ class _DispatchFrame:
 
     slot_id: int
     external_domains: tuple[CommDomain, ...] = ()
+    written_external_domains: tuple[CommDomain, ...] = ()
     in_use: bool = False
     tensors: dict[str, Any] = field(default_factory=dict[str, Any])
     keepalive: list[Any] = field(default_factory=list[Any])
@@ -128,6 +131,7 @@ class _DispatchFrame:
 
     def clear(self) -> None:
         self.external_domains = ()
+        self.written_external_domains = ()
         self.tensors.clear()
         self.keepalive.clear()
         self.cleanup.clear()
@@ -3607,8 +3611,17 @@ class DistributedWorker(Worker):
                         param_infos, args, self, state["window_requirements"]
                     )
                     frame.external_domains = domains
+                    frame.written_external_domains = tuple(
+                        dict.fromkeys(
+                            arg._owner
+                            for info, arg in zip(param_infos, args, strict=True)
+                            if isinstance(arg, DomainTensor) and info.direction != ParamDirection.In
+                        )
+                    )
                     # Frame-local ordering buffers, distinct from the user-named tensors.
-                    tensors[".domain_tokens"] = {domain.ref: domain._tokens for domain in domains}
+                    tensors[".domain_tokens"] = {
+                        domain.ref: domain._tokens_for_frame(frame.slot_id) for domain in domains
+                    }
                     pass_state = {**state, "entry_args": entry_args}
                 for info, arg in zip(param_infos, args, strict=True):
                     if isinstance(arg, DomainTensor):
@@ -3868,10 +3881,32 @@ class DistributedWorker(Worker):
             A handle that owns the dispatch lifetime and cached outcome.
         """
         with self._domain_gate:
-            owners = {value._owner for value in args if isinstance(value, DomainTensor)}
-            self._wait_domain_uses(owners)
+            readonly_owners, written_owners = self._classify_domain_args(compiled, args)
+            self._wait_domain_uses(written_owners)
+            self._wait_domain_writes(readonly_owners)
             with self._dispatch_submit_mu:
                 return self._submit_compiled(compiled, *args, config=config)
+
+    def _classify_domain_args(
+        self, compiled: DistributedCompiledProgram, args: tuple[Any, ...]
+    ) -> tuple[set[CommDomain], set[CommDomain]]:
+        state = self._states.get(compiled)
+        if state is None or len(args) != len(state["param_infos"]):
+            written = {value._owner for value in args if isinstance(value, DomainTensor)}
+            return set(), written
+        readonly: set[CommDomain] = set()
+        written: set[CommDomain] = set()
+        frame_count = len(self._dispatch_frames)
+        for info, value in zip(state["param_infos"], args, strict=True):
+            if not isinstance(value, DomainTensor):
+                continue
+            owner = value._owner
+            if info.direction == ParamDirection.In and len(owner._frame_tokens) >= frame_count:
+                readonly.add(owner)
+            else:
+                written.add(owner)
+        readonly.difference_update(written)
+        return readonly, written
 
     def _wait_domain_uses(self, owners: set[CommDomain]) -> None:
         if not owners:
@@ -3879,12 +3914,23 @@ class DistributedWorker(Worker):
         for handle in self._domain_handles(owners):
             handle.result()
 
-    def _domain_handles(self, owners: set[CommDomain]) -> list[DistributedRunHandle]:
+    def _wait_domain_writes(self, owners: set[CommDomain]) -> None:
+        if not owners:
+            return
+        for handle in self._domain_handles(owners, written_only=True):
+            handle.result()
+
+    def _domain_handles(
+        self, owners: set[CommDomain], *, written_only: bool = False
+    ) -> list[DistributedRunHandle]:
         with self._dispatch_cv:
             return [
                 frame.handle
                 for frame in self._dispatch_frames
-                if frame.handle is not None and owners.intersection(frame.external_domains)
+                if frame.handle is not None
+                and owners.intersection(
+                    frame.written_external_domains if written_only else frame.external_domains
+                )
             ]
 
     def create_comm_domain(

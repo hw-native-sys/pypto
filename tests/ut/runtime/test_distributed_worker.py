@@ -5289,6 +5289,137 @@ def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup,
     patched_setup["worker"].release_buffer.assert_called_once()
 
 
+def test_readonly_external_domain_overlaps_across_frames_with_distinct_tokens(patched_setup, tmp_path):
+    from pypto.runtime.comm_domain import (  # noqa: PLC0415
+        CommDomain,
+        DomainBufferSpec,
+        DomainState,
+        build_domain_layout,
+    )
+
+    compiled = _fake_compiled(
+        [_ParamInfo("a", ParamDirection.In, (4,), DataType.FP32, "ND", is_distributed=True)], []
+    )
+    compiled.output_dir = tmp_path
+    compiled.platform = "a2a3"
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {0: (True, (), None)}
+    patched_setup["worker"]._accepted_run_handles = set()
+    patched_setup["worker"]._abandoned_run_handles = []
+    patched_setup["worker"]._hierarchical_start_cv = threading.Condition()
+
+    natives = [_ControlledNativeHandle(), _ControlledNativeHandle()]
+    captured_token_maps: list[dict[int, Any]] = []
+
+    def record_submit(_worker, _entry_fn, tensors, *_args, **_kwargs):
+        captured_token_maps.append(tensors[".domain_tokens"][domain.ref])
+        return natives[len(captured_token_maps) - 1]
+
+    patched_setup["submit_dispatch"].side_effect = record_submit
+    with DistributedWorker(compiled) as worker:
+        slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
+        domain = CommDomain(worker, (0,), slots, "device", ())
+        domain._native = MagicMock(freed=False)
+        domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
+        domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=10, generation=1)
+        domain._state = DomainState.LIVE
+        domain._frame_tokens = [{0: MagicMock()}, {0: MagicMock()}]
+        domain._tokens = domain._frame_tokens[0]
+        worker._external_domains[domain.ref] = domain
+
+        table = domain.tensor("table")
+        first = worker.submit(compiled, table)
+        second = worker.submit(compiled, table)
+        assert not first.done
+        assert not second.done
+        assert len(captured_token_maps) == 2
+        assert captured_token_maps[0] is domain._frame_tokens[0]
+        assert captured_token_maps[1] is domain._frame_tokens[1]
+        assert captured_token_maps[0][0] is not captured_token_maps[1][0]
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            release = pool.submit(domain.release)
+            try:
+                assert natives[0].result_started.wait(timeout=2)
+                domain._native.release.assert_not_called()
+                natives[0].complete()
+                assert natives[1].result_started.wait(timeout=2)
+                domain._native.release.assert_not_called()
+            finally:
+                natives[0].complete()
+                natives[1].complete()
+            release.result(timeout=2)
+        domain._native.release.assert_called_once()
+        assert patched_setup["worker"].release_buffer.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("first_dir", "second_dir"),
+    [
+        (ParamDirection.In, ParamDirection.InOut),
+        (ParamDirection.In, ParamDirection.Out),
+        (ParamDirection.InOut, ParamDirection.In),
+        (ParamDirection.Out, ParamDirection.In),
+        (ParamDirection.InOut, ParamDirection.InOut),
+    ],
+    ids=["read-then-inout", "read-then-out", "inout-then-read", "out-then-read", "inout-then-inout"],
+)
+def test_writable_external_domain_fences_concurrent_uses(patched_setup, tmp_path, first_dir, second_dir):
+    from pypto.runtime.comm_domain import (  # noqa: PLC0415
+        CommDomain,
+        DomainBufferSpec,
+        DomainState,
+        build_domain_layout,
+    )
+
+    first_prog = _fake_compiled(
+        [_ParamInfo("a", first_dir, (4,), DataType.FP32, "ND", is_distributed=True)], []
+    )
+    second_prog = _fake_compiled(
+        [_ParamInfo("a", second_dir, (4,), DataType.FP32, "ND", is_distributed=True)], []
+    )
+    for prog in (first_prog, second_prog):
+        prog.output_dir = tmp_path
+        prog.platform = "a2a3"
+    entry, _ = patched_setup["load_entry"].return_value
+    entry._window_requirements = {0: (True, (), None)}
+    patched_setup["worker"]._accepted_run_handles = set()
+    patched_setup["worker"]._abandoned_run_handles = []
+    patched_setup["worker"]._hierarchical_start_cv = threading.Condition()
+
+    first_native = _ControlledNativeHandle()
+    second_native = _ControlledNativeHandle()
+    patched_setup["submit_dispatch"].side_effect = [first_native, second_native]
+    with DistributedWorker([first_prog, second_prog]) as worker:
+        slots, _ = build_domain_layout([DomainBufferSpec("table", (4,), DataType.FP32)])
+        domain = CommDomain(worker, (0,), slots, "device", ())
+        domain._native = MagicMock(freed=False)
+        domain._native.release.side_effect = lambda: setattr(domain._native, "freed", True)
+        domain._ref = MagicMock(owner_instance_id=b"instance", domain_id=11, generation=1)
+        domain._state = DomainState.LIVE
+        domain._frame_tokens = [{0: MagicMock()}, {0: MagicMock()}]
+        domain._tokens = domain._frame_tokens[0]
+        worker._external_domains[domain.ref] = domain
+
+        table = domain.tensor("table")
+        first_handle = worker.submit(first_prog, table)
+        assert patched_setup["submit_dispatch"].call_count == 1
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            second_submit = pool.submit(worker.submit, second_prog, table)
+            try:
+                assert first_native.result_started.wait(timeout=2)
+                assert patched_setup["submit_dispatch"].call_count == 1
+                assert not second_submit.done()
+            finally:
+                first_native.complete()
+            second_handle = second_submit.result(timeout=2)
+        assert first_handle.done
+        assert patched_setup["submit_dispatch"].call_count == 2
+        second_native.complete()
+        second_handle.result(timeout=2)
+        domain.release()
+
+
 @pytest.mark.parametrize(
     ("options", "error_type", "message"),
     [

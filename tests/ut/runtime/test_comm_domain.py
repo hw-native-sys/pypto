@@ -125,5 +125,56 @@ def test_cleanup_debt_keeps_tokens_until_native_free_is_confirmed():
     worker._w.release_buffer.assert_called_once_with(token)
 
 
+def test_allocate_external_domain_allocates_and_releases_per_frame_tokens():
+    CommDomainRef = pytest.importorskip("simpler.comm_domain").CommDomainRef
+
+    worker = MagicMock()
+    worker.dc.device_ids = [0, 1]
+    worker._dispatch_frames = [SimpleNamespace(slot_id=0), SimpleNamespace(slot_id=1)]
+    worker._external_domains = {}
+    worker._next_external_domain = 0
+    created_tokens = [object() for _ in range(4)]
+    worker._w.create_buffer.side_effect = created_tokens
+
+    native = MagicMock(freed=False)
+    native.ref = CommDomainRef(b"instance", 7, 1)
+    native.release.side_effect = lambda: setattr(native, "freed", True)
+    orch = MagicMock()
+    orch.allocate_domain.return_value = native
+    worker._w.submit.side_effect = lambda cb: (cb(orch, None, None), MagicMock())[1]
+
+    specs = [DomainBufferSpec("table", (4,), DataType.FP32)]
+    domain = allocate_external_domain(worker, [0, 1], specs, "device", (), None)
+
+    assert len(domain._frame_tokens) == 2
+    assert domain._tokens_for_frame(0) is domain._tokens
+    assert domain._tokens_for_frame(0) is not domain._tokens_for_frame(1)
+    assert set(domain._tokens_for_frame(0).values()).isdisjoint(domain._tokens_for_frame(1).values())
+
+    domain._free()
+    released = [call.args[0] for call in worker._w.release_buffer.call_args_list]
+    assert len(released) == 4
+    assert set(released) == set(created_tokens)
+    assert not domain._frame_tokens
+    assert not domain._tokens
+
+
+def test_partial_per_frame_token_allocation_cleans_up_created_buffers():
+    worker = MagicMock()
+    worker.dc.device_ids = [0, 1]
+    worker._dispatch_frames = [SimpleNamespace(slot_id=0), SimpleNamespace(slot_id=1)]
+    worker._external_domains = {}
+    worker._next_external_domain = 0
+    first, second, third = object(), object(), object()
+    worker._w.create_buffer.side_effect = [first, second, third, RuntimeError("oom")]
+
+    specs = [DomainBufferSpec("table", (4,), DataType.FP32)]
+    with pytest.raises(RuntimeError, match="oom"):
+        allocate_external_domain(worker, [0, 1], specs, "device", (), None)
+
+    released = [call.args[0] for call in worker._w.release_buffer.call_args_list]
+    assert released == [first, second, third]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

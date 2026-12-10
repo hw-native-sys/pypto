@@ -156,6 +156,7 @@ class CommDomain:
         self._views = {s.name: DomainTensor._from_slot(self, i) for i, s in enumerate(self._buffers)}
         self._memory_source = memory_source
         self._engines = engines
+        self._frame_tokens: list[dict[int, Any]] = []
         self._tokens: dict[int, Any] = {}
         self._native: Any = None
         self._creation_run: Any = None
@@ -179,6 +180,11 @@ class CommDomain:
     def tensor(self, name: str) -> DomainTensor:
         self._require_live()
         return self._views[name]
+
+    def _tokens_for_frame(self, slot_id: int) -> dict[int, Any]:
+        if slot_id < len(self._frame_tokens):
+            return self._frame_tokens[slot_id]
+        return self._tokens
 
     def _require_live(self) -> None:
         if self._state is not DomainState.LIVE:
@@ -213,9 +219,13 @@ class CommDomain:
                 self._native.release()
                 if not self._native.freed:
                     raise RuntimeError("communication domain release has not completed")
-            for rank, token in list(self._tokens.items()):
-                self._worker._w.release_buffer(token)
-                del self._tokens[rank]
+            token_maps = self._frame_tokens if self._frame_tokens else [self._tokens]
+            for token_map in token_maps:
+                for rank, token in list(token_map.items()):
+                    self._worker._w.release_buffer(token)
+                    del token_map[rank]
+            self._frame_tokens.clear()
+            self._tokens.clear()
         except BaseException:
             self._state = DomainState.CLEANUP_FAILED
             raise
@@ -227,6 +237,9 @@ class CommDomain:
         if self._native is not None and not self._native.freed:
             raise RuntimeError("worker closed without confirming external domain reclamation")
         self._creation_run = None
+        for token_map in self._frame_tokens:
+            token_map.clear()
+        self._frame_tokens.clear()
         self._tokens.clear()
         self._state = DomainState.RELEASED
 
@@ -287,8 +300,13 @@ def allocate_external_domain(
         domain._ref = domain._native.ref
 
     try:
-        for member in ordered:
-            domain._tokens[member] = worker._w.create_buffer(64)
+        frame_count = max(len(getattr(worker, "_dispatch_frames", ())), 1)
+        for _ in range(frame_count):
+            frame_tokens: dict[int, Any] = {}
+            domain._frame_tokens.append(frame_tokens)
+            for member in ordered:
+                frame_tokens[member] = worker._w.create_buffer(64)
+        domain._tokens = domain._frame_tokens[0]
         before = worker._accepted_native_handles()
         try:
             domain._creation_run = worker._w.submit(create)
