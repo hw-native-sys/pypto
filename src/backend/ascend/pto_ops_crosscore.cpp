@@ -336,7 +336,7 @@ static std::string MakeTpushCodegenPTO(const char* target, const CallPtr& op,
         << "C2V epilogue producer must push an FP32 Acc tile";
   }
 
-  const int split = op->GetKwarg<int>("split", -1);
+  const int split = op->GetKwarg<int>("split", buffer_push ? 0 : -1);
   CHECK(ir::IsValidSplitCode(split))
       << op_name
       << " requires 'split' attribute (0=none, 1=up-down, 2=left-right, 3=up-down/odd, "

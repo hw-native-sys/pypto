@@ -160,6 +160,27 @@ def test_fifo_wrap_selects_both_device_functions(planner, enabled):
         assert (op in ir.python_print(endpoint)) == expected
 
 
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_peer_push_defaults_to_no_split():
+    class OmitPushSplit(ir.IRMutator):
+        def visit_call(self, op):
+            if op.op.name == ir.get_op("buffer.peer_push").name:
+                kwargs = dict(op.kwargs)
+                assert kwargs.pop("split") == 0
+                return ir.Call(op.op, op.args, kwargs, op.attrs, op.type, op.span)
+            return super().visit_call(op)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(C2VReceiveWrap)
+    members = _build_group_mapping(lowered)[0]["paired"]
+    assert all(fn.ir_stage == ir.FunctionIRStage.Buffer for fn in members)
+    explicit = ir.Program(members, "paired", lowered.span)
+    implicit = OmitPushSplit().visit_program(explicit)
+    expected = codegen.PTOCodegen().generate(explicit, emit_source_loc=False)
+    assert "pto.tpush_to_aiv" in expected
+    assert codegen.PTOCodegen().generate(implicit, emit_source_loc=False) == expected
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.usefixtures("ascend_backend")
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
