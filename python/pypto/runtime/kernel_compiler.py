@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
 
 from . import _device_image, _stack_usage, _vpto
@@ -435,8 +436,6 @@ class KernelCompiler:
                 llvm = directory / f"vpto_{index}.ll"
                 header = _vpto.device_callable_header(source_text)
                 if header:
-                    from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags  # noqa: PLC0415
-
                     flags = tuple(resolve_buffer_id_flags(ptoas, snapshot_path, list(flags)))
                     if header.dump:
                         source = Path(path).resolve()
