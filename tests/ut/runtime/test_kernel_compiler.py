@@ -747,8 +747,10 @@ def test_real_cannbotdsl_runtime_bridge_compile(compiler_module, tmp_path, dynam
 @pytest.mark.parametrize("platform,core", [("a5sim", "aiv"), ("a2a3", "aiv"), ("a5", "aic")])
 def test_vpto_rejects_unsupported_targets(compiler_module, tmp_path, platform, core):
     compiler = compiler_module.KernelCompiler(platform)
+    helper = tmp_path / "helper.pto"
+    helper.write_text("module {}")
     with pytest.raises(ValueError, match="VPTO helpers require"):
-        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=["helper.pto"])
+        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=[str(helper)])
 
 
 @pytest.mark.parametrize("helper_kind", ["vf", "simt_intrinsics", "simt_asm"])

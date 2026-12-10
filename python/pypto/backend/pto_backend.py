@@ -2354,10 +2354,7 @@ class _CodegenUnit:
     allow_reg_spill: bool = True
 
     def runtime_sources(self) -> dict[str, list[str]]:
-        paths = {
-            h.symbol: f"vpto/{self.name}/{h.symbol}.{'ll' if h.kind in ('aicore', 'scalar') else 'pto'}"
-            for h in self.helpers
-        }
+        paths = {h.symbol: f"vpto/{self.name}/{h.symbol}.pto" for h in self.helpers}
         return {f.name: [paths[symbol] for symbol in self.entry_helpers.get(f.name, [])] for f in self.funcs}
 
 
@@ -2371,87 +2368,37 @@ class _EmitResult:
     error: Exception | None = None
 
 
-def _emit_native_llvm(
-    files: dict[str, str],
-    unit: _CodegenUnit,
-    helper: _codegen_core.VFHelper,
-    symbol: str,
-    output_dir: str,
-    memory_planner: _passes.MemoryPlanner,
-    sync_strategy: _passes.AutoSyncStrategy,
-    dump_passes: bool,
+def _emit_device_callables(
+    files: dict[str, str], unit: _CodegenUnit, ptoas: _PTOASOptions, group_uses_spmd: bool, skip_ptoas: bool
 ) -> None:
-    from pypto.runtime import _vpto  # noqa: PLC0415
-
-    stem = f"vpto/{unit.name}/{helper.symbol}"
-    path = Path(output_dir, stem + ".pto")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(files[stem + ".pto"])
-    llvm = path.with_suffix(".ll")
-    flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy)
-    if dump_passes:
-        dump_dir = Path(output_dir, "ptoas_passes", unit.name, helper.symbol).resolve()
-        dump_dir.mkdir(parents=True, exist_ok=True)
-        flags.extend(["--mlir-print-ir-after-all", f"--mlir-print-ir-tree-dir={dump_dir}"])
-    _run_ptoas(str(path), str(llvm), ptoas_flags=[*flags, _vpto.LLVM_IR_FLAG])
-    body = _vpto.device_callable_llvm(llvm.read_text(), symbol, scalar_access=helper.kind == "scalar")
-    if helper.kind == "aicore" and not unit.allow_reg_spill:
-        body = _vpto.LLVM_REG_SPILL_DENY_MARKER + "\n" + body
-    files[stem + ".ll"] = body
-    llvm.write_text(body)
-
-
-def _emit_native_artifacts(
-    files: dict[str, str],
-    unit: _CodegenUnit,
-    native_entries: dict[str, _codegen_core.VFHelper],
-    output_dir: str,
-    memory_planner: _passes.MemoryPlanner,
-    sync_strategy: _passes.AutoSyncStrategy,
-    dump_ptoas_passes: bool,
-    group_uses_spmd: bool,
-    skip_ptoas: bool,
-) -> None:
-    if skip_ptoas:
-        for func in unit.funcs:
-            if func.name in native_entries:
+    for helper in unit.helpers:
+        if helper.kind not in ("aicore", "scalar"):
+            continue
+        symbol = helper.adapter_symbol
+        if helper.kind == "aicore":
+            func = next(f for f in unit.funcs if f.name == helper.symbol)
+            core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
+            symbol = f"{func.name}_mix_{core}"
+            if skip_ptoas:
                 path = _get_kernel_output_path(func, "pto")
                 if unit.is_group and len(unit.funcs) == 1:
                     path = f"kernels/{unit.name}.pto"
-                files[path] = native_entries[func.name].source
-        return
-    for helper in (h for h in unit.helpers if h.kind == "scalar"):
-        _emit_native_llvm(
-            files,
-            unit,
-            helper,
-            helper.adapter_symbol,
-            output_dir,
-            memory_planner,
-            sync_strategy,
-            dump_ptoas_passes,
-        )
-    for func in unit.funcs:
-        if func.name in native_entries:
-            core = "aic" if func.func_type == _ir_core.FunctionType.AIC else "aiv"
-            symbol = f"{func.name}_mix_{core}"
-            _emit_native_llvm(
-                files,
-                unit,
-                native_entries[func.name],
-                symbol,
-                output_dir,
-                memory_planner,
-                sync_strategy,
-                dump_ptoas_passes,
-            )
-            files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
-                func,
-                "",
-                native_symbol=symbol,
-                group_uses_spmd=group_uses_spmd,
-                uses_reg_saturation=func.name in unit.entry_uses_reg_saturation,
-            )
+                files[path] = helper.source
+            else:
+                files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
+                    func,
+                    "",
+                    native_symbol=symbol,
+                    group_uses_spmd=group_uses_spmd,
+                    uses_reg_saturation=func.name in unit.entry_uses_reg_saturation,
+                )
+        level = "level2" if ptoas.memory_planner == _passes.MemoryPlanner.PTOAS else "level3"
+        dump = "dump" if ptoas.dump_passes else "quiet"
+        sync = sync_flag(ptoas.sync_strategy)
+        header = f"// pypto.device_callable: {helper.kind} {symbol} {level} {sync} {dump}\n"
+        if helper.kind == "aicore" and not unit.allow_reg_spill:
+            header += "// pypto.reg_spill: deny\n"
+        files[f"vpto/{unit.name}/{helper.symbol}.pto"] = header + helper.source
 
 
 def _emit_unit(
@@ -2537,24 +2484,14 @@ def _emit_unit(
                         f"{entry}: mixed reg.convert and BF16 -> FP16 cast require a VF adapter"
                     )
                 entry_adapters[entry] = adapters
-        if unit.helpers and not skip_ptoas:
+        if helpers and not skip_ptoas:
             ptoas_bin = _find_ptoas_binary()
             if ptoas_bin is None:
                 raise RuntimeError("VF/SIMT adapter compilation requires PTOAS; set PTOAS_ROOT.")
             _check_ptoas_version(ptoas_bin)
         ordinary = [func for func in unit.funcs if func.name not in native_entries]
         group_uses_spmd = unit.is_group and any(_uses_spmd_block_ops(f) for f in unit.funcs)
-        _emit_native_artifacts(
-            local_files,
-            unit,
-            native_entries,
-            output_dir,
-            ptoas.memory_planner,
-            ptoas.sync_strategy,
-            ptoas.dump_passes,
-            group_uses_spmd,
-            skip_ptoas,
-        )
+        _emit_device_callables(local_files, unit, ptoas, group_uses_spmd, skip_ptoas)
         if unit.is_group and ordinary:
             _emit_group_output(
                 local_files,

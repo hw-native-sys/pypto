@@ -12,7 +12,7 @@
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 from . import _device_image
 
@@ -81,6 +81,28 @@ def snapshot_sources(sources: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(Path(source).read_text() for source in sources)
 
 
+class DeviceCallable(NamedTuple):
+    kind: str
+    symbol: str
+    level: str
+    sync_flag: str
+    dump: bool
+
+
+def device_callable_header(source: str) -> DeviceCallable | None:
+    header = source.partition("\n")[0]
+    if not header.startswith("// pypto.device_callable:"):
+        return None
+    match = re.fullmatch(
+        r"// pypto.device_callable: (aicore|scalar) ([a-zA-Z_][a-zA-Z_0-9]*) "
+        r"(level[23]) (--enable-insert-sync|--enable-bufid_sync) (dump|quiet)",
+        header,
+    )
+    if match is None:
+        raise ValueError(f"Invalid device callable header {header!r}")
+    return DeviceCallable(match[1], match[2], match[3], match[4], match[5] == "dump")
+
+
 def ptoas_flags_for_source(source_text: str, *, emit_llvm: bool = False) -> tuple[str, ...]:
     """Select the helper's synchronization policy and output mode.
 
@@ -88,6 +110,9 @@ def ptoas_flags_for_source(source_text: str, *, emit_llvm: bool = False) -> tupl
     Reject misplaced or malformed markers rather than silently compiling a
     manual helper with a different synchronization policy.
     """
+    native = device_callable_header(source_text)
+    if native:
+        return ("--pto-arch=a5", native.sync_flag, f"--pto-level={native.level}", LLVM_IR_FLAG)
     markers: list[str] = []
     in_header = True
     for line in source_text.splitlines():
@@ -207,16 +232,30 @@ def source_paths(value: object) -> tuple[str, ...]:
 
 def native_device_flags(core_type: str, source: str) -> tuple[str, ...]:
     arch = "dav-c310-cube" if core_type == "aic" else "dav-c310-vec"
-    spill = (REG_SPILL_GUARD_FLAG,) if source.startswith(LLVM_REG_SPILL_DENY_MARKER + "\n") else ()
+    spill = (
+        (REG_SPILL_GUARD_FLAG,)
+        if (LLVM_REG_SPILL_DENY_MARKER in source.splitlines() or REG_SPILL_DENY_MARKER in source.splitlines())
+        else ()
+    )
     return (f"--cce-aicore-arch={arch}", *DEVICE_FLAGS[1:], *spill)
 
 
-def validate_target(platform: str, core_type: str, sources: tuple[str, ...] = ()) -> None:
+def validate_target(
+    platform: str, core_type: str, sources: tuple[str, ...] = (), snapshot: tuple[str, ...] | None = None
+) -> None:
     """LLVM device functions can link on either core. VF/SIMT PTO requires AIV."""
-    if sources and all(Path(path).suffix == ".ll" for path in sources):
-        if platform != "a5" or core_type not in ("aic", "aiv"):
-            raise ValueError(f"A native VPTO kernel requires A5 AIC/AIV, got {platform}/{core_type}")
-    elif platform != "a5" or core_type != "aiv":
+    if (
+        platform == "a5"
+        and core_type == "aic"
+        and sources
+        and all(
+            Path(path).suffix == ".ll"
+            or device_callable_header(snapshot[i] if snapshot is not None else Path(path).read_text())
+            for i, path in enumerate(sources)
+        )
+    ):
+        return
+    if platform != "a5" or core_type != "aiv":
         raise ValueError(
             f"VPTO helpers require platform='a5' and core_type='aiv', got {platform!r}/{core_type!r}. "
             "The a5sim platform is CPU simulation and cannot execute VPTO device objects."

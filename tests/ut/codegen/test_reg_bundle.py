@@ -615,8 +615,8 @@ def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
         core = "aic" if name == "cube" else "aiv"
         assert len(sources) == (1 if name == "cube" else 2)
         for path in sources:
-            assert path.endswith(f"_{core}.ll")
-            assert "call void @llvm.hivm.SET.CTRL" not in files[path]
+            assert path.endswith(f"_{core}.pto")
+            assert files[path].startswith("// pypto.device_callable: scalar ")
             assert f"_mix_{core}(" in files[f"kernels/{core}/{name}.cpp"]
 
 
@@ -631,10 +631,11 @@ def test_scalar_access_preserves_manual_vf_policy(tmp_path):
 
     unit, files = _emit_access_bundle([vector], tmp_path)
     sources = unit.runtime_sources()["vector"]
-    (vf,) = [path for path in sources if path.endswith(".pto")]
+    (vf,) = [path for path in sources if "// pypto.reg_auto_sync:" in files[path]]
     assert "// pypto.reg_spill: deny" in files[vf] and "// pypto.reg_auto_sync: false" in files[vf]
     assert 'pto.mem_bar "VST_VLD"' in files[vf]
-    assert sum(path.endswith(".ll") for path in sources) == 2
+    assert all(path.endswith(".pto") for path in sources)
+    assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
 
 
 @pytest.mark.ptoas_compile
@@ -704,7 +705,7 @@ def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
     program = passes.materialize_dist_tensor_ctx()(ir.Program([transfer], "Transfer", SPAN))
     unit, files = _emit_access_bundle([program.get_function("transfer")], tmp_path)
     [leaf] = unit.runtime_sources()["transfer"]
-    assert "llvm.hivm.LD.DEV" in files[leaf]
+    assert "pto.ld_dev" in files[leaf]
     wrapper = files["kernels/aiv/transfer.cpp"]
     for adapter in ("pypto_register_counter_completion", "pypto_urma_put_async_f32"):
         assert f"func.call @{adapter}" in unit.pto_code
@@ -743,8 +744,8 @@ def test_single_aiv_group_with_native_access(tmp_path):
 
     unit, files = _emit_access_bundle([vector], tmp_path, group=True)
     [body] = unit.runtime_sources()["vector"]
-    assert "llvm.hivm.LD.DEV" in files[body] and "llvm.hivm.ST.DEV" in files[body]
-    assert files[body].startswith("; pypto.reg_spill: deny\n")
+    assert "pto.ld_dev" in files[body] and "pto.st_dev" in files[body]
+    assert "// pypto.reg_spill: deny" in files[body].splitlines()
     assert ' __asm__("vector_mix_aiv")' in files["kernels/aiv/vector.cpp"]
 
 
@@ -771,6 +772,16 @@ def test_native_entry_pass_dumps(tmp_path):
     ptoas = pto_backend._PTOASOptions(dump_passes=True)
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, ptoas=ptoas)
     assert result.error is None, result.error
+    if not shutil.which("bisheng"):
+        pytest.skip("Bisheng is unavailable")
+    pytest.importorskip("simpler_setup")
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    [name] = unit.runtime_sources()["publish"]
+    source = tmp_path / name
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(result.files[name])
+    KernelCompiler("a5")._compile_vpto_helpers((str(source),), tmp_path)
     assert list((tmp_path / "ptoas_passes" / "Publish" / "publish").rglob("*.mlir"))
 
 
@@ -801,10 +812,10 @@ def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
     assert result.error is None, result.error
     deps = unit.runtime_sources()
-    assert deps["cube"] == ["vpto/Mixed/cube.ll"]
+    assert deps["cube"] == ["vpto/Mixed/cube.pto"]
     assert len(deps["register_kernel"]) == 1 and deps["register_kernel"][0].endswith(".pto")
-    assert "!hivm.annotations = !{}" in result.files[deps["cube"][0]]
-    assert "llvm.hivm.LD.DEV" in result.files[deps["cube"][0]]
+    assert result.files[deps["cube"][0]].startswith("// pypto.device_callable: aicore cube_mix_aic ")
+    assert "pto.ld_dev" in result.files[deps["cube"][0]]
     assert ' __asm__("cube_mix_aic")' in result.files["kernels/aic/cube.cpp"]
     assert "__pypto_native_body" not in result.files["kernels/aiv/register_kernel.cpp"]
 
