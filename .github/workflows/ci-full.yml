@@ -1984,17 +1984,34 @@ jobs:
           # the former container image (no clang on PATH) so optional host-clang
           # execution skips cleanly rather than failing to parse `ptr`.
           export PATH="$(python - <<'PY'
-          import glob, os, shutil, subprocess, tempfile
-          ir = "define void @f(ptr %p) {\n  ret void\n}\n"
-          def supports_opaque_ptr(exe: str) -> bool:
-              with tempfile.NamedTemporaryFile(suffix=".so") as out:
+          import ctypes, glob, os, shlex, shutil, subprocess, tempfile
+          from pathlib import Path
+          ir = (
+              "define void @f(ptr %p) {\n"
+              "  %v = load i32, ptr %p\n"
+              "  store i32 %v, ptr %p\n"
+              "  ret void\n"
+              "}\n"
+          )
+          def works_end_to_end(exe: str) -> bool:
+              with tempfile.TemporaryDirectory() as td:
+                  ll, so = os.path.join(td, "p.ll"), os.path.join(td, "p.so")
+                  Path(ll).write_text(ir)
                   res = subprocess.run(
-                      [exe, "-x", "ir", "-", "-shared", "-fPIC", "-o", out.name],
-                      input=ir, text=True, capture_output=True, check=False,
+                      [exe, "-shared", "-fPIC", "-O2", ll, "-o", so],
+                      text=True, capture_output=True, check=False,
                   )
-              return res.returncode == 0
+                  if res.returncode != 0:
+                      return False
+                  try:
+                      fn = ctypes.CDLL(so).f
+                      val = ctypes.c_int32(42)
+                      fn(ctypes.byref(val))
+                      return val.value == 42
+                  except OSError:
+                      return False
           cur = shutil.which("clang")
-          if cur and supports_opaque_ptr(cur):
+          if cur and works_end_to_end(cur):
               print(os.environ["PATH"])
               raise SystemExit(0)
           candidates = [shutil.which(f"clang-{v}") for v in range(21, 14, -1)]
@@ -2007,14 +2024,16 @@ jobs:
           conda = os.environ.get("CONDA_ROOT", "")
           if conda:
               candidates.extend([os.path.join(conda, "bin/clang"), *glob.glob(os.path.join(conda, "envs/*/bin/clang"))])
-          for cand in candidates:
-              if cand and os.path.isfile(cand) and os.access(cand, os.X_OK) and supports_opaque_ptr(cand):
-                  dst = os.path.join(os.environ["VIRTUAL_ENV"], "bin", "clang")
-                  if os.path.lexists(dst):
-                      os.unlink(dst)
-                  os.symlink(cand, dst)
-                  print(os.environ["PATH"])
-                  raise SystemExit(0)
+          for cand in dict.fromkeys(candidates):
+              if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+                  wrap_dir = tempfile.mkdtemp(prefix="pypto-clang-wrap-", dir=os.environ.get("RUNNER_TEMP") or None)
+                  wrap = os.path.join(wrap_dir, "clang")
+                  Path(wrap).write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(cand)} "$@"\n')
+                  os.chmod(wrap, 0o755)
+                  if works_end_to_end(wrap):
+                      print(f"{wrap_dir}:{os.environ['PATH']}")
+                      raise SystemExit(0)
+                  shutil.rmtree(wrap_dir, ignore_errors=True)
           if not cur:
               print(os.environ["PATH"])
               raise SystemExit(0)
