@@ -159,14 +159,8 @@ void BuildCallGraphFromFunctions(const std::vector<FunctionPtr>& functions,
             callers[gv->name_].insert(func->name_);
           }
         }
-        if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-          walk(for_stmt->body_->stmts_->stmts_);
-        } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-          walk(if_stmt->then_body_->stmts_->stmts_);
-          const auto& else_body = if_stmt->else_body_;
-          if (!else_body->IsEmpty()) walk(else_body->stmts_->stmts_);
-        } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-          walk(while_stmt->body_->stmts_->stmts_);
+        if (auto control = As<ControlFlowStmt>(stmt)) {
+          control->ForEachBody([&](const ControlFlowBodyPtr& body) { walk(body->stmts_->stmts_); });
         } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
           walk(FlattenBody(scope->body_));
         }
@@ -205,6 +199,21 @@ ExprPtr WithScratchOperand(const std::shared_ptr<const CallLike>& call, const Va
     }
   }
   return updated;
+}
+
+template <typename RewriteBody>
+StmtPtr RewriteControlFlowBodiesIfChanged(const ControlFlowStmtPtr& control, RewriteBody&& rewrite_body) {
+  std::vector<ControlFlowBodyPtr> rewritten_bodies;
+  bool body_changed = false;
+  control->ForEachBody([&](const ControlFlowBodyPtr& region) {
+    auto new_region = rewrite_body(region);
+    body_changed |= new_region != region;
+    rewritten_bodies.push_back(std::move(new_region));
+  });
+  // MapBodies rebuilds unconditionally, so wait until a body has changed.
+  if (!body_changed) return control;
+  auto next = rewritten_bodies.begin();
+  return control->MapBodies([&](const ControlFlowBodyPtr&) { return std::move(*next++); });
 }
 
 /// Forward @p gm_param to every call/submit of a function in @p modified_funcs.
@@ -260,40 +269,10 @@ StmtPtr RewriteCallsForGMBuffer(const StmtPtr& body, const std::unordered_set<st
         continue;
       }
     }
-    // Control-flow and scope statements: recurse into the body, and rebuild
-    // the node only when that body changed.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = rewrite_body(for_stmt->body_);
-      if (nb != for_stmt->body_) {
-        auto new_for = MutableCopy(for_stmt);
-        new_for->body_ = nb;
-        new_stmts.push_back(new_for);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = rewrite_body(if_stmt->then_body_);
-      auto ne = rewrite_body(if_stmt->else_body_);
-      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
-        auto new_if = MutableCopy(if_stmt);
-        new_if->then_body_ = nt;
-        new_if->else_body_ = ne;
-        new_stmts.push_back(new_if);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = rewrite_body(while_stmt->body_);
-      if (nb != while_stmt->body_) {
-        auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = nb;
-        new_stmts.push_back(new_while);
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      auto rewritten = RewriteControlFlowBodiesIfChanged(control, rewrite_body);
+      any_changed |= rewritten != stmt;
+      new_stmts.push_back(std::move(rewritten));
     } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto nb = RewriteCallsForGMBuffer(scope->body_, modified_funcs, gm_param, prepend);
       if (nb != scope->body_) {
@@ -395,40 +374,10 @@ StmtPtr RewriteCallsWithPerCallGMBuffer(const StmtPtr& body,
         continue;
       }
     }
-    // Control-flow and scope statements: recurse into the body, and rebuild
-    // the node only when that body changed.
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      auto nb = rewrite_body(for_stmt->body_);
-      if (nb != for_stmt->body_) {
-        auto new_for = MutableCopy(for_stmt);
-        new_for->body_ = nb;
-        new_stmts.push_back(std::move(new_for));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      auto nt = rewrite_body(if_stmt->then_body_);
-      auto ne = rewrite_body(if_stmt->else_body_);
-      if (nt != if_stmt->then_body_ || ne != if_stmt->else_body_) {
-        auto new_if = MutableCopy(if_stmt);
-        new_if->then_body_ = nt;
-        new_if->else_body_ = ne;
-        new_stmts.push_back(std::move(new_if));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto nb = rewrite_body(while_stmt->body_);
-      if (nb != while_stmt->body_) {
-        auto new_while = MutableCopy(while_stmt);
-        new_while->body_ = nb;
-        new_stmts.push_back(std::move(new_while));
-        any_changed = true;
-      } else {
-        new_stmts.push_back(stmt);
-      }
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      auto rewritten = RewriteControlFlowBodiesIfChanged(control, rewrite_body);
+      any_changed |= rewritten != stmt;
+      new_stmts.push_back(std::move(rewritten));
     } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       auto nb = RewriteCallsWithPerCallGMBuffer(scope->body_, modified_funcs, scratch, span, counter);
       if (nb != scope->body_) {

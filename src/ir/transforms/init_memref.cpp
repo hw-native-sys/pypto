@@ -369,13 +369,9 @@ class PrivateScratchAnalysis : public IRVisitor {
   }
   void VisitVarLike_(const VarPtr& var) override { other_uses_.insert(var.get()); }
   void VisitExpr_(const IterArgPtr& argument) override { other_uses_.insert(argument.get()); }
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
-  }
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
  private:
@@ -1576,14 +1572,8 @@ class HasMemRefsVerifier : public IRVisitor {
     tuple_results_.Copy(op, op->initValue_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
-    TrackLoopResults(op->return_vars_, op->iter_args_);
-    tuple_results_.JoinLoop(op->return_vars_, op->iter_args_, op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    IRVisitor::VisitLoopStmt_(op);
     TrackLoopResults(op->return_vars_, op->iter_args_);
     tuple_results_.JoinLoop(op->return_vars_, op->iter_args_, op->body_);
   }

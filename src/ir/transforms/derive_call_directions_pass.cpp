@@ -286,10 +286,8 @@ class PriorWriterCollector {
     if (!stmt || work_remaining_ == 0) return;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) AnalyzeScope(child);
-    } else if (auto for_stmt = As<ForStmt>(stmt)) {
-      AnalyzeScope(for_stmt->body_->stmts_);
-    } else if (auto while_stmt = As<WhileStmt>(stmt)) {
-      AnalyzeScope(while_stmt->body_->stmts_);
+    } else if (auto loop = As<LoopStmt>(stmt)) {
+      AnalyzeScope(loop->body_->stmts_);
     } else if (auto if_stmt = As<IfStmt>(stmt)) {
       AnalyzeIf(if_stmt);
     } else if (auto scope = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
@@ -375,22 +373,16 @@ class CallDirectionMutator : public IRMutator {
         enclosing_param_dir_by_root_(enclosing_param_dir_by_root) {}
 
  protected:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    bool is_sequential = op->kind_ != ForKind::Parallel;
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto for_stmt = As<ForStmt>(op);
+    const bool is_sequential = !for_stmt || for_stmt->kind_ != ForKind::Parallel;
     if (is_sequential) {
       ++sequential_depth_;
     }
-    auto out = IRMutator::VisitStmt_(op);
+    auto out = IRMutator::VisitLoopStmt_(op);
     if (is_sequential) {
       --sequential_depth_;
     }
-    return out;
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    ++sequential_depth_;
-    auto out = IRMutator::VisitStmt_(op);
-    --sequential_depth_;
     return out;
   }
 

@@ -16,7 +16,6 @@
 #include <numeric>
 #include <optional>
 #include <string>
-#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -224,7 +223,7 @@ class BufferKernelSupport : public IRVisitor {
   void VisitStmt(const StmtPtr& stmt) override {
     if (!supported) return;
     if (!As<SeqStmts>(stmt) && !As<AssignStmt>(stmt) && !As<EvalStmt>(stmt) && !As<ReturnStmt>(stmt) &&
-        !As<IfStmt>(stmt) && !As<ForStmt>(stmt) && !As<WhileStmt>(stmt)) {
+        !As<ControlFlowStmt>(stmt)) {
       supported = false;
       return;
     }
@@ -421,21 +420,17 @@ class BufferKernelSupport : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& loop) override {
-    supported &= GetScalarDtype(loop->loop_var_) == DataType::INDEX;
-    for (const auto& bound : {loop->start_, loop->stop_, loop->step_}) {
-      VisitExpr(bound);
-      const auto dtype = GetScalarDtype(bound);
-      supported &= dtype == DataType::INDEX || dtype.IsSignedInt();
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    if (auto for_stmt = As<ForStmt>(loop)) {
+      supported &= GetScalarDtype(for_stmt->loop_var_) == DataType::INDEX;
+      for (const auto& bound : {for_stmt->start_, for_stmt->stop_, for_stmt->step_}) {
+        VisitExpr(bound);
+        const auto dtype = GetScalarDtype(bound);
+        supported &= dtype == DataType::INDEX || dtype.IsSignedInt();
+      }
+      const auto step = transform_utils::EvalConstInt(for_stmt->step_);
+      supported &= step && *step > 0;
     }
-    const auto step = transform_utils::EvalConstInt(loop->step_);
-    supported &= step && *step > 0;
-    loop_slots_.emplace_back();
-    CheckLoop(loop);
-    loop_slots_.pop_back();
-  }
-
-  void VisitStmt_(const WhileStmtPtr& loop) override {
     loop_slots_.emplace_back();
     CheckLoop(loop);
     loop_slots_.pop_back();
@@ -808,8 +803,7 @@ class BufferKernelSupport : public IRVisitor {
     region_ = outer;
   }
 
-  template <typename LoopPtr>
-  void CheckLoop(const LoopPtr& loop) {
+  void CheckLoop(const LoopStmtPtr& loop) {
     if (!supported || loop->iter_args_.size() != loop->return_vars_.size()) {
       supported = false;
       return;
@@ -833,7 +827,7 @@ class BufferKernelSupport : public IRVisitor {
         AliasMap(argument->GetType()).emplace(argument.get(), alias);
       }
     }
-    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) VisitExpr(loop->condition_);
+    if (auto while_stmt = As<WhileStmt>(loop)) VisitExpr(while_stmt->condition_);
     Region region(loop->return_vars_);
     CheckRegion(loop->body_, region);
     for (size_t i = 0; supported && i < loop->iter_args_.size(); ++i) {

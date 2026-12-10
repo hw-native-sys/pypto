@@ -98,6 +98,13 @@ class CcuFinder : public IRVisitor {
   explicit CcuFinder(FunctionPtr func) : func_(std::move(func)) {}
   bool found = false;
 
+  void VisitStmt(const StmtPtr& op) override {
+    const bool nested = IsA<ControlFlowStmt>(op);
+    depth_ += nested;
+    IRVisitor::VisitStmt(op);
+    depth_ -= nested;
+  }
+
  protected:
   void VisitExpr_(const CallPtr& call) override {
     if (IsCcuAllGather(call)) {
@@ -114,17 +121,8 @@ class CcuFinder : public IRVisitor {
         << "CCU collective direct-op Submit is unsupported; submit a CHIP callable instead";
     IRVisitor::VisitExpr_(submit);
   }
-  void VisitStmt_(const ForStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const IfStmtPtr& op) override { Nested(op); }
 
  private:
-  template <typename T>
-  void Nested(const T& op) {
-    ++depth_;
-    IRVisitor::VisitStmt_(op);
-    --depth_;
-  }
   FunctionPtr func_;
   int depth_ = 0;
 };

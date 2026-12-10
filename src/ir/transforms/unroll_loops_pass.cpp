@@ -111,32 +111,26 @@ class BranchSlotIndex : public IRVisitor {
     for (const auto& var : op->return_vars_) VisitExpr(var);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    if (op->kind_ == ForKind::Unroll) {
-      indices_.insert(op->loop_var_.get());
-      IRVisitor::VisitStmt_(op);
-      return;
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    if (auto for_stmt = As<ForStmt>(loop)) {
+      if (for_stmt->kind_ == ForKind::Unroll) {
+        indices_.insert(for_stmt->loop_var_.get());
+        IRVisitor::VisitLoopStmt_(loop);
+        return;
+      }
+      VisitExpr(for_stmt->loop_var_);
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(loop)) {
+      VisitExpr(while_stmt->condition_);
     }
-    VisitExpr(op->loop_var_);
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    VisitRuntimeLoop(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    VisitExpr(op->condition_);
-    VisitRuntimeLoop(op);
-  }
-
- private:
-  template <typename LoopPtr>
-  void VisitRuntimeLoop(const LoopPtr& loop) {
     for (const auto& arg : loop->iter_args_) VisitExpr(arg);
     VisitScope(loop->body_);
     for (const auto& var : loop->return_vars_) VisitExpr(var);
   }
 
+ private:
   void VisitScope(const ControlFlowBodyPtr& body) {
     auto outer = scope_;
     scope_ = body->stmts_.get();

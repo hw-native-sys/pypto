@@ -514,35 +514,28 @@ std::vector<StmtPtr> BuildNoSplitLane1ReplayStmts(const std::vector<StmtPtr>& st
       continue;
     }
 
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
+    if (auto loop = As<LoopStmt>(stmt)) {
       auto loop_replacements = replacements;
-      auto new_iter_args = RebuildLane1LoopIterArgs(for_stmt->iter_args_, replacements, loop_replacements);
-      auto new_return_vars = RebuildLane1LoopReturnVars(for_stmt->return_vars_, new_iter_args, replacements);
-      auto new_body_stmts = BuildNoSplitLane1ReplayStmts(for_stmt->body_->stmts_->stmts_, loop_replacements);
-      auto new_for = MutableCopy(for_stmt);
-      new_for->start_ = SubstituteExprIfNeeded(for_stmt->start_, replacements);
-      new_for->stop_ = SubstituteExprIfNeeded(for_stmt->stop_, replacements);
-      new_for->step_ = SubstituteExprIfNeeded(for_stmt->step_, replacements);
-      new_for->iter_args_ = std::move(new_iter_args);
-      new_for->body_ = RebuildReplayBody(for_stmt->body_, std::move(new_body_stmts), loop_replacements);
-      new_for->return_vars_ = std::move(new_return_vars);
-      result.push_back(new_for);
-      continue;
-    }
+      auto new_iter_args = RebuildLane1LoopIterArgs(loop->iter_args_, replacements, loop_replacements);
+      auto new_return_vars = RebuildLane1LoopReturnVars(loop->return_vars_, new_iter_args, replacements);
+      auto new_body_stmts = BuildNoSplitLane1ReplayStmts(loop->body_->stmts_->stmts_, loop_replacements);
 
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      auto loop_replacements = replacements;
-      auto new_iter_args = RebuildLane1LoopIterArgs(while_stmt->iter_args_, replacements, loop_replacements);
-      auto new_return_vars =
-          RebuildLane1LoopReturnVars(while_stmt->return_vars_, new_iter_args, replacements);
-      auto new_body_stmts =
-          BuildNoSplitLane1ReplayStmts(while_stmt->body_->stmts_->stmts_, loop_replacements);
-      auto new_while = MutableCopy(while_stmt);
-      new_while->condition_ = SubstituteExprIfNeeded(while_stmt->condition_, loop_replacements);
-      new_while->iter_args_ = std::move(new_iter_args);
-      new_while->body_ = RebuildReplayBody(while_stmt->body_, std::move(new_body_stmts), loop_replacements);
-      new_while->return_vars_ = std::move(new_return_vars);
-      result.push_back(new_while);
+      std::shared_ptr<LoopStmt> replay;
+      if (auto for_stmt = As<ForStmt>(loop)) {
+        auto new_for = MutableCopy(for_stmt);
+        new_for->start_ = SubstituteExprIfNeeded(for_stmt->start_, replacements);
+        new_for->stop_ = SubstituteExprIfNeeded(for_stmt->stop_, replacements);
+        new_for->step_ = SubstituteExprIfNeeded(for_stmt->step_, replacements);
+        replay = std::move(new_for);
+      } else {
+        auto new_while = MutableCopy(As<WhileStmt>(loop));
+        new_while->condition_ = SubstituteExprIfNeeded(new_while->condition_, loop_replacements);
+        replay = std::move(new_while);
+      }
+      replay->iter_args_ = std::move(new_iter_args);
+      replay->body_ = RebuildReplayBody(loop->body_, std::move(new_body_stmts), loop_replacements);
+      replay->return_vars_ = std::move(new_return_vars);
+      result.push_back(std::move(replay));
       continue;
     }
 

@@ -156,8 +156,11 @@ class MxScaleAddrInserter : public IRMutator {
     return result;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return VisitLoop(op, op->body_); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return VisitLoop(op, op->body_); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto new_body = RewriteBody(op->body_);
+    ClearBindings();
+    return new_body == op->body_ ? op : op->WithBody(std::move(new_body));
+  }
 
  private:
   struct Binding {
@@ -244,16 +247,6 @@ class MxScaleAddrInserter : public IRMutator {
       return {{1, 2}, {3, 4}};
     }
     return {};
-  }
-
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
-    auto new_body = RewriteBody(body);
-    ClearBindings();
-    if (new_body.get() == body.get()) return op;
-    auto result = MutableCopy(op);
-    result->body_ = std::move(new_body);
-    return result;
   }
 
   StmtPtr InsertBindingsForMxMatmul(std::vector<StmtPtr>& new_stmts, const AssignStmtPtr& assign,

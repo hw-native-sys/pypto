@@ -550,22 +550,14 @@ class DispatchAnalyzer : public IRVisitor {
                    const std::unordered_map<const Var*, ExprPtr>& var_defs)
       : view_to_window_(view_to_window), chip_orchs_(chip_orchs), var_defs_(var_defs) {}
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    for_stack_.push_back(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto for_stmt = As<ForStmt>(op);
+    if (for_stmt) for_stack_.push_back(for_stmt);
+    // Both loop kinds repeat. Only for loops supply a device induction variable.
     ++repeating_scope_depth_;
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     --repeating_scope_depth_;
-    for_stack_.pop_back();
-  }
-
-  // WhileStmt carries no device-descriptor role (unlike ForStmt, which
-  // for_stack_ tracks for ResolveDeviceDescriptor), but it must still count
-  // toward repeating_scope_depth_ so the all_to_all_v loop-use guard in
-  // AnalyzeCollective rejects a call nested in a while loop too.
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    ++repeating_scope_depth_;
-    IRVisitor::VisitStmt_(op);
-    --repeating_scope_depth_;
+    if (for_stmt) for_stack_.pop_back();
   }
 
   const std::unordered_map<const Var*, size_t>* external_params = nullptr;

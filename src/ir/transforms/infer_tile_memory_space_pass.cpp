@@ -143,16 +143,11 @@ class DemandCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    RecordCarryEdges(op->iter_args_);
-    IRVisitor::VisitStmt_(op);
-  }
-
   /// A `pl.while_` carry is the same construct as a `pl.range` carry -- same
   /// iter_args_ / return_vars_ / body_ shape -- so it needs the same edge.
-  void VisitStmt_(const WhileStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     RecordCarryEdges(op->iter_args_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   /// Propagate demand backward through OutputMemoryInheritsInput() ops.
@@ -368,20 +363,14 @@ class TileMemorySpaceAnalyzer : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    SeedIterArgsFromInit(op->iter_args_);
-    IRVisitor::VisitStmt_(op);
-    BackPropagateCarries(op->iter_args_, op->return_vars_, op->body_);
-  }
-
   /// A `pl.while_` carry is the same construct as a `pl.range` carry -- same
   /// iter_args_ / return_vars_ / body_ shape -- so it needs the same seeding and
   /// back-propagation. Without them a while-carried tile reaches Phase 2 absent
   /// from var_memory_, so its constraint check is skipped, no tile.move is
   /// queued, and the operand keeps whatever space (or none) it arrived with.
-  void VisitStmt_(const WhileStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     SeedIterArgsFromInit(op->iter_args_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     BackPropagateCarries(op->iter_args_, op->return_vars_, op->body_);
   }
 
@@ -1141,10 +1130,6 @@ class TileMemorySpaceMutator : public IRMutator {
     return result;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RewriteLoop(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RewriteLoop(op); }
-
  private:
   static ExprPtr PlaceYield(ExprPtr value, MemorySpace target, bool different_pad,
                             std::vector<StmtPtr>& stmts, const Span& span) {
@@ -1199,27 +1184,26 @@ class TileMemorySpaceMutator : public IRMutator {
                                       tile->memory_space_);
   }
 
-  template <typename Loop>
-  StmtPtr RewriteLoop(const std::shared_ptr<const Loop>& op) {
-    auto rewritten = IRMutator::VisitStmt_(op);
-    auto loop = As<Loop>(rewritten);
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto rewritten = IRMutator::VisitLoopStmt_(op);
+    auto loop = rewritten && rewritten->GetKind() == op->GetKind() ? As<LoopStmt>(rewritten) : nullptr;
     INTERNAL_CHECK_SPAN(loop, op->span_) << "Loop rewrite changed the statement kind";
     INTERNAL_CHECK_SPAN(loop->return_vars_.size() <= loop->iter_args_.size(), op->span_)
         << "Loop has more results than iter_args";
-    auto result = MutableCopy(loop);
+    auto return_vars = loop->return_vars_;
     bool changed = false;
     // Use the carry, not just the final yield: a zero-trip loop returns its init.
     // The base visitor has already rewritten each carry before visiting the body.
-    for (size_t i = 0; i < result->return_vars_.size(); ++i) {
-      const auto& var = result->return_vars_[i];
-      auto type = InheritTileLayout(var->GetType(), result->iter_args_[i]->GetType());
+    for (size_t i = 0; i < return_vars.size(); ++i) {
+      const auto& var = return_vars[i];
+      auto type = InheritTileLayout(var->GetType(), loop->iter_args_[i]->GetType());
       if (type.get() == var->GetType().get()) continue;
       auto new_var = std::make_shared<Var>(var->name_hint_, std::move(type), var->span_);
       var_cache_[op->return_vars_[i]] = new_var;
-      result->return_vars_[i] = std::move(new_var);
+      return_vars[i] = std::move(new_var);
       changed = true;
     }
-    return changed ? result : rewritten;
+    return changed ? loop->WithLoopState(loop->iter_args_, loop->body_, std::move(return_vars)) : rewritten;
   }
 
   const std::map<VarPtr, MemorySpace>& var_memory_;

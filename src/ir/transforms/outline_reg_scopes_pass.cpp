@@ -255,16 +255,10 @@ class Outliner : public IRMutator {
     available_.insert(stmt->var_.get());
     return result;
   }
-  StmtPtr VisitStmt_(const ForStmtPtr& stmt) override {
-    available_.insert(stmt->loop_var_.get());
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& stmt) override {
+    if (auto for_stmt = As<ForStmt>(stmt)) available_.insert(for_stmt->loop_var_.get());
     for (const auto& arg : stmt->iter_args_) available_.insert(arg.get());
-    auto result = IRMutator::VisitStmt_(stmt);
-    for (const auto& var : stmt->return_vars_) available_.insert(var.get());
-    return result;
-  }
-  StmtPtr VisitStmt_(const WhileStmtPtr& stmt) override {
-    for (const auto& arg : stmt->iter_args_) available_.insert(arg.get());
-    auto result = IRMutator::VisitStmt_(stmt);
+    auto result = IRMutator::VisitLoopStmt_(stmt);
     for (const auto& var : stmt->return_vars_) available_.insert(var.get());
     return result;
   }

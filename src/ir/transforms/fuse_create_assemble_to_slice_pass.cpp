@@ -169,14 +169,9 @@ class FuseCreateAssembleMutator : public IRMutator {
     return IRMutator::VisitStmt_(op);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto result = IRMutator::VisitLoopStmt_(op);
     return StripPassThroughIterArgs(result);
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
-    return StripPassThroughWhileIterArgs(result);
   }
 
  private:
@@ -225,22 +220,22 @@ class FuseCreateAssembleMutator : public IRMutator {
     return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, assign->span_);
   }
 
-  // After mutation, a for loop's yield may pass an iter_arg through unchanged
+  // After mutation, a loop's yield may pass an iter_arg through unchanged
   // (yield(iter_arg) instead of yield(new_value)). This happens when the
   // assemble that produced the new value was eliminated. Strip such iter_args
   // from the loop since they carry no state.
   StmtPtr StripPassThroughIterArgs(const StmtPtr& stmt) {
-    auto for_stmt = As<ForStmt>(stmt);
-    if (!for_stmt || for_stmt->iter_args_.empty()) return stmt;
+    auto loop = As<LoopStmt>(stmt);
+    if (!loop || loop->iter_args_.empty()) return stmt;
 
-    auto yield = for_stmt->body_;
-    if (!yield || yield->yield_values_.size() != for_stmt->iter_args_.size()) return stmt;
+    auto yield = loop->body_;
+    if (!yield || yield->yield_values_.size() != loop->iter_args_.size()) return stmt;
 
-    std::vector<bool> is_pass_through(for_stmt->iter_args_.size(), false);
+    std::vector<bool> is_pass_through(loop->iter_args_.size(), false);
     bool any = false;
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       auto yielded = AsVarLike(yield->yield_values_[i]);
-      if (yielded && yielded.get() == for_stmt->iter_args_[i].get()) {
+      if (yielded && yielded.get() == loop->iter_args_[i].get()) {
         is_pass_through[i] = true;
         any = true;
       }
@@ -251,72 +246,23 @@ class FuseCreateAssembleMutator : public IRMutator {
     std::vector<VarPtr> new_return_vars;
     std::vector<ExprPtr> new_yield_values;
     std::unordered_map<const Var*, ExprPtr> body_subst;
-    for (size_t i = 0; i < for_stmt->iter_args_.size(); ++i) {
+    for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       if (is_pass_through[i]) {
-        var_remap_[for_stmt->return_vars_[i].get()] = for_stmt->iter_args_[i]->initValue_;
-        body_subst[for_stmt->iter_args_[i].get()] = for_stmt->iter_args_[i]->initValue_;
+        var_remap_[loop->return_vars_[i].get()] = loop->iter_args_[i]->initValue_;
+        body_subst[loop->iter_args_[i].get()] = loop->iter_args_[i]->initValue_;
         continue;
       }
-      new_iter_args.push_back(for_stmt->iter_args_[i]);
-      new_return_vars.push_back(for_stmt->return_vars_[i]);
+      new_iter_args.push_back(loop->iter_args_[i]);
+      new_return_vars.push_back(loop->return_vars_[i]);
       new_yield_values.push_back(yield->yield_values_[i]);
     }
 
-    auto new_body = for_stmt->body_->WithYieldValues(std::move(new_yield_values));
+    auto new_body = loop->body_->WithYieldValues(std::move(new_yield_values));
     if (!body_subst.empty()) {
       new_body = transform_utils::Substitute(new_body, body_subst);
     }
 
-    auto new_for = MutableCopy(for_stmt);
-    new_for->iter_args_ = std::move(new_iter_args);
-    new_for->body_ = std::move(new_body);
-    new_for->return_vars_ = std::move(new_return_vars);
-    return new_for;
-  }
-
-  StmtPtr StripPassThroughWhileIterArgs(const StmtPtr& stmt) {
-    auto while_stmt = As<WhileStmt>(stmt);
-    if (!while_stmt || while_stmt->iter_args_.empty()) return stmt;
-
-    auto yield = while_stmt->body_;
-    if (!yield || yield->yield_values_.size() != while_stmt->iter_args_.size()) return stmt;
-
-    std::vector<bool> is_pass_through(while_stmt->iter_args_.size(), false);
-    bool any = false;
-    for (size_t i = 0; i < while_stmt->iter_args_.size(); ++i) {
-      auto yielded = AsVarLike(yield->yield_values_[i]);
-      if (yielded && yielded.get() == while_stmt->iter_args_[i].get()) {
-        is_pass_through[i] = true;
-        any = true;
-      }
-    }
-    if (!any) return stmt;
-
-    std::vector<IterArgPtr> new_iter_args;
-    std::vector<VarPtr> new_return_vars;
-    std::vector<ExprPtr> new_yield_values;
-    std::unordered_map<const Var*, ExprPtr> body_subst;
-    for (size_t i = 0; i < while_stmt->iter_args_.size(); ++i) {
-      if (is_pass_through[i]) {
-        var_remap_[while_stmt->return_vars_[i].get()] = while_stmt->iter_args_[i]->initValue_;
-        body_subst[while_stmt->iter_args_[i].get()] = while_stmt->iter_args_[i]->initValue_;
-        continue;
-      }
-      new_iter_args.push_back(while_stmt->iter_args_[i]);
-      new_return_vars.push_back(while_stmt->return_vars_[i]);
-      new_yield_values.push_back(yield->yield_values_[i]);
-    }
-
-    auto new_body = while_stmt->body_->WithYieldValues(std::move(new_yield_values));
-    if (!body_subst.empty()) {
-      new_body = transform_utils::Substitute(new_body, body_subst);
-    }
-
-    auto new_while = MutableCopy(while_stmt);
-    new_while->iter_args_ = std::move(new_iter_args);
-    new_while->body_ = std::move(new_body);
-    new_while->return_vars_ = std::move(new_return_vars);
-    return new_while;
+    return loop->WithLoopState(std::move(new_iter_args), std::move(new_body), std::move(new_return_vars));
   }
 
   [[nodiscard]] const Var* ResolveVar(const Var* var) const {

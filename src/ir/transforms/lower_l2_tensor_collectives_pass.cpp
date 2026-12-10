@@ -288,14 +288,9 @@ class ValueSourceIndex : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     AddLoop(op->iter_args_, op->return_vars_, op->body_, op->span_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    AddLoop(op->iter_args_, op->return_vars_, op->body_, op->span_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
  private:

@@ -255,15 +255,11 @@ class FunctionSplitFactScanner : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    facts_.local_defs.insert(op->loop_var_.get());
-    RecordLoopDefs(op);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    RecordLoopDefs(op);
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) facts_.local_defs.insert(for_stmt->loop_var_.get());
+    for (const auto& var : op->iter_args_) facts_.local_defs.insert(var.get());
+    for (const auto& var : op->return_vars_) facts_.local_defs.insert(var.get());
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -279,12 +275,6 @@ class FunctionSplitFactScanner : public IRVisitor {
   [[nodiscard]] const FunctionSplitFacts& facts() const { return facts_; }
 
  private:
-  template <typename T>
-  void RecordLoopDefs(const std::shared_ptr<const T>& op) {
-    for (const auto& var : op->iter_args_) facts_.local_defs.insert(var.get());
-    for (const auto& var : op->return_vars_) facts_.local_defs.insert(var.get());
-  }
-
   /// Classify one boundary op into its transport class, for check (k).
   ///
   /// Keyed on the op's OWN ``split`` kwarg rather than on the enclosing
