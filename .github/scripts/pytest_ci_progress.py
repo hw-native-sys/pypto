@@ -11,11 +11,11 @@
 from __future__ import annotations
 
 import sys
-import time
 from collections import Counter
 from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from time import monotonic as _monotonic
 from typing import Any, cast
 
 import pytest
@@ -73,7 +73,7 @@ class _CIProgressPlugin:
         self._config, self._groups = config, dict[str, _Group]()
         self._recorded = self._in_summary = False
         self._total = self._done_groups = 0
-        self._start = self._last_emit = time.monotonic()
+        self._start = self._last_emit = _monotonic()
 
     def _emit(self, line: str, *, red: bool = False) -> None:
         tr: Any = self._config.pluginmanager.getplugin("terminalreporter")
@@ -101,7 +101,7 @@ class _CIProgressPlugin:
             gname = _group_name(nid)
             self._groups.setdefault(gname, _Group(gname)).total += 1
             self._total += 1
-        self._last_emit = time.monotonic()
+        self._last_emit = _monotonic()
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]) -> None:
@@ -122,7 +122,7 @@ class _CIProgressPlugin:
         return res
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        now, nid, gname = time.monotonic(), report.nodeid, _group_name(report.nodeid)
+        now, nid, gname = _monotonic(), report.nodeid, _group_name(report.nodeid)
         grp = self._groups.setdefault(gname, _Group(gname))
         grp.start = now if grp.start is None else grp.start
         if report.when in ("setup", "call"):
@@ -173,7 +173,7 @@ class _CIProgressPlugin:
     ) -> Generator[None, Any, Any]:
         self._in_summary = True
         if self._groups:
-            now, agg, tot_done, tot_items = time.monotonic(), Counter[str](), 0, 0
+            now, agg, tot_done, tot_items = _monotonic(), Counter[str](), 0, 0
             terminalreporter.write_sep("=", "grouped test progress summary")
             for g in sorted(self._groups.values(), key=lambda x: x.name):
                 done, cnt = max(len(g.finished), len(g.outcomes)), g.counts()
