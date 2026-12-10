@@ -11,6 +11,7 @@
 
 #include <cassert>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "pypto/core/dtype.h"
@@ -19,20 +20,19 @@
 #include "pypto/ir/function.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/ir_property.h"
 #include "pypto/ir/type.h"
-#include "pypto/ir/verifier/diagnostic_check_registry.h"
+#include "pypto/ir/verifier/property_verifier_registry.h"
 
 int main() {
   namespace ir = pypto::ir;
-  const ir::DiagnosticCheckSet checks{ir::DiagnosticCheck::ParamDirectionOrder,
-                                      ir::DiagnosticCheck::ReturnWritableContract,
-                                      ir::DiagnosticCheck::SubmitOmittedOut};
-  const auto& registry = ir::DiagnosticCheckRegistry::GetInstance();
+  const auto property = ir::IRProperty::SignatureContractValid;
+  const auto& registry = ir::PropertyVerifierRegistry::GetInstance();
+  const auto verifier = registry.GetVerifier(property);
+  assert(verifier && verifier->GetName() == "SignatureContractValid");
   std::vector<pypto::Diagnostic> empty;
-  for (auto check : checks.ToVector()) {
-    registry.GetVerifier(check)->Verify(nullptr, empty);
-  }
+  verifier->Verify(nullptr, empty);
   assert(empty.empty());
 
   // Python constructs external declarations with an empty SeqStmts. Native
@@ -48,9 +48,25 @@ int main() {
       std::vector<ir::ParamDirection>{ir::ParamDirection::Out, ir::ParamDirection::InOut,
                                       ir::ParamDirection::In},
       std::vector<ir::TypePtr>{scalar}, nullptr, span, ir::FunctionType::AIV);
-  const auto program = std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{decl}, "prog", span);
-  const auto diagnostics = registry.RunChecks(checks, ir::DiagnosticPhase::PrePipeline, program);
-  assert(diagnostics.size() == 2);
+  // A null formal has no name. A submit omitting it must identify it by index.
+  const auto result = std::make_shared<ir::TupleType>(
+      std::vector<ir::TypePtr>{scalar, std::make_shared<ir::ScalarType>(pypto::DataType::TASK_ID)});
+  const auto submit = std::make_shared<ir::Submit>(std::make_shared<ir::GlobalVar>("external"),
+                                                   std::vector<ir::ExprPtr>{params[0]},
+                                                   std::vector<ir::ExprPtr>{}, result, span);
+  const auto caller = std::make_shared<ir::Function>(
+      "main", std::vector<ir::VarPtr>{params[0]}, std::vector<ir::ParamDirection>{ir::ParamDirection::Out},
+      std::vector<ir::TypePtr>{}, std::make_shared<ir::EvalStmt>(submit, span), span,
+      ir::FunctionType::Orchestration);
+  const auto program =
+      std::make_shared<ir::Program>(std::vector<ir::FunctionPtr>{decl, caller}, "prog", span);
+  const auto diagnostics = registry.VerifyProperties({property}, program);
+  assert(diagnostics.size() == 3);
+  for (const auto& diagnostic : diagnostics) {
+    assert(diagnostic.severity == pypto::DiagnosticSeverity::Error);
+  }
   assert(diagnostics[0].error_code == 1005);
   assert(diagnostics[1].error_code == 1006);
+  assert(diagnostics[2].error_code == 1007);
+  assert(diagnostics[2].message.find("omitting parameter at index 1, 'src'.") != std::string::npos);
 }

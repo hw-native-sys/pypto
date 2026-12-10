@@ -127,8 +127,10 @@ Graph 函数仍然写入调用方提供的张量，不能向调用方返回新�
 传给 `pl.submit` 或 `pl.spmd_submit` 的 JIT 依赖也会被发现；callee 的 constexpr
 参数参与特化，`deps` 等提交元数据仍保留在提交操作上。
 
-**已弃用：** 省略尾部 `Out` 张量会触发 `SubmitOmittedOut` 告警。请用 `pl.create_tensor(...)` 分配临时输出并传入全部实参。
-旧式首次提交仍可从完整注解推导所省略输出的形状和 dtype，其中 constexpr 使用本次调用的绑定值。JIT 优先使用特化后的返回值元数据，并用完整注解补充无法推导的槽位。
+`pl.submit` 和 `pl.spmd_submit` 必须传入全部实参，包括尾部的 `Out` 张量。
+需要临时输出时，请用 `pl.create_tensor(...)` 分配并显式传入。省略输出会在降级前触发编译错误 `SubmitOmittedOut`（1007）。
+
+JIT 优先使用特化后的返回值元数据，并用完整注解补充无法推导的槽位。
 真正无返回值的 callee 不会额外产生张量结果。Submit 在 callee 各结果后追加一个 TaskId。
 单变量 tuple 绑定及常量投影会保留张量元数据，也支持直接作为调用实参的投影；
 TaskId 槽位不会被当成张量。
@@ -144,9 +146,13 @@ import pypto.language.distributed as pld
 def reduce_step(local, peer, out): ...
 
 @pl.jit
-def chip_orch(inp: pl.Tensor, out: pl.Out[pl.Tensor],
-              data: pl.InOut[pld.DistributedTensor], peer: pl.Scalar[pl.INT32]):
-    return reduce_step(inp, peer, out)      # auto-discovered sub-function
+def chip_orch(
+    inp: pl.Tensor,
+    data: pl.InOut[pld.DistributedTensor],
+    out: pl.Out[pl.Tensor],
+    peer: pl.Scalar[pl.INT32],
+):
+    reduce_step(inp, peer, out)      # auto-discovered sub-function
 
 @pl.jit.host
 def host_orch(
@@ -156,7 +162,7 @@ def host_orch(
     data_buf = pld.alloc_window_buffer(256 * pl.FP32.get_byte())
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, 256], dtype=pl.FP32)
-        chip_orch(inputs[r], outputs[r], data, (r + 1) % pld.world_size(), device=r)
+        chip_orch(inputs[r], data, outputs[r], (r + 1) % pld.world_size(), device=r)
     return outputs
 ```
 
@@ -206,9 +212,11 @@ def entry(x: pl.Tensor[[1, 8], pl.FP32], out: pl.Out[pl.Tensor[[1, 8], pl.FP32]]
 设备 kernel（`@pl.jit.incore`）不能分配内存，所以它只能用第二种写法 —— `pl.create_tensor`
 属于控制平面。`@pl.jit.inline` helper 会被拼接进调用方，两种写法都可以用。
 
-CHIP 入口（`@pl.jit`）省略返回类型注解且没有 `return` 语句时，会隐式返回第一个
-`pl.Out` 参数（如有）。要让入口不返回值，可以写 `-> None`、单独的 `return`
-或 `return None`。Host、in-core、graph、opaque 和 inline 函数执行到末尾时不返回值。
+CHIP 入口（`@pl.jit`）省略返回类型注解且没有 `return` 语句时，只有恰好一个
+`pl.Out` 参数且没有 `pl.InOut` 参数才会隐式返回该 `pl.Out` 参数。具有多个可写参数的
+CHIP 入口与 Host、in-core、graph、opaque 和 inline 函数一样，执行到末尾时不返回值。
+要让只有一个 `Out` 参数的 CHIP 入口不返回值，可以写 `-> None`、单独的 `return`
+或 `return None`。
 
 NZ 张量的完整一维视图也能保留可推断的元数据。例如，对于
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`，`w_flat = pl.reshape(w, [131072])`
@@ -342,7 +350,8 @@ def normalize(x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
 张量参数（包括分布式张量）按 `In -> InOut -> Out` 排列，未标注方向的张量默认为 `In`。标量参数可放在任意位置。
 即使写入了输出，函数也可以返回 `None`。若返回非空，每个可写张量须对应一个槽位，先列出 `InOut` 参数，
 再列出 `Out` 参数，各组内保持声明顺序。每个槽位的张量种类、dtype、秩和各维大小均须匹配。
-此约定适用于除 `Inline`、`SIMT` 和 `VF` 以外的函数签名。
+除 `Inline`、`SIMT` 和 `VF` 的签名外，参数顺序错误（`ParamDirectionOrder`，1005）或返回签名不匹配
+（`ReturnWritableContract`，1006）都会在降级前导致编译失败。
 
 ```python
 @pl.jit.incore

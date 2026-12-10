@@ -478,7 +478,8 @@ ir.compile(program, disabled_diagnostics=disabled)
 
 These rules apply to ordinary and distributed functions, including HOST/CHIP functions and
 declaration-only external kernels. `Inline`, `SIMT`, and `VF` signatures are exempt.
-The checks run at `PrePipeline` and emit warnings. Legacy programs retain their existing compilation behavior.
+The compiler verifies `IRProperty::SignatureContractValid` at `pipeline_input`. A violation stops compilation
+before the first pass, even when `disabled_diagnostics` disables all warnings.
 
 1. **Parameter order (`ParamDirectionOrder`).** Group ordinary and distributed tensors in
    `In -> InOut -> Out` order. Scalars may appear anywhere. Other types, including `CommCtx`, do not participate.
@@ -495,17 +496,11 @@ The checks run at `PrePipeline` and emit warnings. Legacy programs retain their 
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# Deprecated: (state, out), tid = pl.submit(self.kernel, x, state)
+# Omitting out here raises SubmitOmittedOut (1007).
 ```
 
-Putting `out` before `x` triggers the order warning. Declaring only `out` as the return triggers the
-count warning. This example suppresses the submit warning for one compilation.
-
-```python
-disabled = passes.DiagnosticCheckSet()
-disabled.insert(passes.DiagnosticCheck.SubmitOmittedOut)
-ir.compile(program, disabled_diagnostics=disabled)
-```
+Putting `out` before `x` raises `ParamDirectionOrder` (1005). Declaring only `out` as the return
+raises `ReturnWritableContract` (1006) because the return must also include `state`.
 
 ## How a `@pl.program` Class Is Located
 

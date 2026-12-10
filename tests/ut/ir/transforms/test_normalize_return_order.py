@@ -1035,7 +1035,8 @@ class {{name}}:
                 r: pl.Tensor[[64], pl.FP32] = pl.store(t, [0], out_a)
                 return r
 
-        After = _run_normalize(Before)
+        # Exercise return mapping on intermediate IR with an unreturned InOut.
+        After = _run_normalize_direct(Before)
         values, params = self._return_values(After, "kernel")
         # The single return binds to out_a (index 1), not to the unreturned
         # InOut param at index 0.

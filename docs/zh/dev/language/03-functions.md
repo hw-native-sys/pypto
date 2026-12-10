@@ -397,7 +397,7 @@ ir.compile(program, disabled_diagnostics=disabled)
 #### 函数签名、返回值与任务提交约定
 
 这些规则适用于普通函数和分布式函数，包括 HOST/CHIP 函数和仅有声明的外部 kernel。
-`Inline`、`SIMT`、`VF` 的签名豁免。检查在 `PrePipeline` 阶段发出告警，已有程序保持原有的编译行为。
+`Inline`、`SIMT`、`VF` 的签名豁免。编译器在 `pipeline_input` 阶段验证 `IRProperty::SignatureContractValid`。即使用 `disabled_diagnostics` 关闭全部告警，违反约定仍会在首个 Pass 前导致编译失败。
 
 1. **参数顺序（`ParamDirectionOrder`）。** 普通张量和分布式张量按 `In -> InOut -> Out` 排列。
    标量可以出现在任意位置。`CommCtx` 等其他类型不参与排序。
@@ -411,16 +411,11 @@ ir.compile(program, disabled_diagnostics=disabled)
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# Deprecated: (state, out), tid = pl.submit(self.kernel, x, state)
+# Omitting out here raises SubmitOmittedOut (1007).
 ```
 
-把 `out` 放在 `x` 前会触发顺序告警，返回签名只声明 `out` 会触发数量告警。下例在一次编译中单独关闭提交告警。
-
-```python
-disabled = passes.DiagnosticCheckSet()
-disabled.insert(passes.DiagnosticCheck.SubmitOmittedOut)
-ir.compile(program, disabled_diagnostics=disabled)
-```
+把 `out` 放在 `x` 前会触发 `ParamDirectionOrder`（1005）。返回签名只声明 `out` 会触发
+`ReturnWritableContract`（1006），因为非空返回还须包含 `state`。
 
 ## `@pl.program` 如何定位类定义
 

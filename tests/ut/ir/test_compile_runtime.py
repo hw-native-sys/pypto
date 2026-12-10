@@ -225,7 +225,9 @@ def test_kernel_rejects_implicit_output_but_program_compiles(tmp_path):
                 out = pl.add(a, a)
             return out
 
-    ir_compile(FreshOutput, output_dir=str(tmp_path / "program"), skip_ptoas=True)
+    # The legacy program ABI can allocate this computed output during lowering.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        ir_compile(FreshOutput, output_dir=str(tmp_path / "program"), skip_ptoas=True)
     with pytest.raises(ValueError, match="explicit Out/InOut"):
         _compile_artifact(
             FreshOutput,

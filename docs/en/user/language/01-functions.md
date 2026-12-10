@@ -163,12 +163,12 @@ the entry's body — call them by name. Functions passed to `pl.submit` or
 `pl.spmd_submit` are discovered too; callee constexpr arguments specialize the
 function, while `deps` and other dispatch metadata remain on the submission.
 
-**Deprecated:** Omitting trailing `Out` tensors emits the `SubmitOmittedOut` warning.
-Allocate temporary outputs with `pl.create_tensor(...)` and pass all arguments.
-Legacy first submissions can still infer an omitted output's shape and dtype
-from its complete annotation, including call-owned constexpr values. JIT uses the specialized
-result metadata and fills unavailable slots from complete annotations. A genuinely void callee contributes no tensor result. Submit appends one TaskId
-after the callee values. Tensor metadata follows single-variable tuple bindings
+Pass every argument to `pl.submit` and `pl.spmd_submit`, including trailing `Out` tensors.
+For a temporary output, allocate it with `pl.create_tensor(...)` and pass it explicitly.
+Omitting an output raises the compiler error `SubmitOmittedOut` (1007) before lowering.
+
+JIT uses the specialized result metadata and fills unavailable slots from complete annotations.
+A genuinely void callee contributes no tensor result. Submit appends one TaskId after the callee values. Tensor metadata follows single-variable tuple bindings
 and constant projections, including projections used directly as call arguments;
 the TaskId slot is never treated as a tensor.
 The name you call is resolved in the entry's own
@@ -192,9 +192,13 @@ import pypto.language.distributed as pld
 def reduce_step(local, peer, out): ...
 
 @pl.jit
-def chip_orch(inp: pl.Tensor, out: pl.Out[pl.Tensor],
-              data: pl.InOut[pld.DistributedTensor], peer: pl.Scalar[pl.INT32]):
-    return reduce_step(inp, peer, out)      # auto-discovered sub-function
+def chip_orch(
+    inp: pl.Tensor,
+    data: pl.InOut[pld.DistributedTensor],
+    out: pl.Out[pl.Tensor],
+    peer: pl.Scalar[pl.INT32],
+):
+    reduce_step(inp, peer, out)      # auto-discovered sub-function
 
 @pl.jit.host
 def host_orch(
@@ -204,7 +208,7 @@ def host_orch(
     data_buf = pld.alloc_window_buffer(256 * pl.FP32.get_byte())
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, 256], dtype=pl.FP32)
-        chip_orch(inputs[r], outputs[r], data, (r + 1) % pld.world_size(), device=r)
+        chip_orch(inputs[r], data, outputs[r], (r + 1) % pld.world_size(), device=r)
     return outputs
 ```
 
@@ -261,9 +265,11 @@ A device kernel (`@pl.jit.incore`) cannot allocate, so it always takes the secon
 the caller, so either form is available to it.
 
 A CHIP entry (`@pl.jit`) with an omitted return annotation and no `return`
-statement implicitly returns its first `pl.Out` parameter, if present. Write
-`-> None`, a bare `return`, or `return None` for a void entry. Host, in-core,
-graph, opaque, and inline functions return zero values when they fall through.
+statement implicitly returns its `pl.Out` parameter when it has exactly one `pl.Out`
+and no `pl.InOut` parameters. CHIP entries with multiple writable parameters return
+zero values when they fall through, as do host, in-core, graph, opaque, and inline
+functions. To make a single-`Out` CHIP entry void, write `-> None`, a bare
+`return`, or `return None`.
 
 A complete one-dimensional view of an NZ tensor also keeps inferable metadata. For
 `w: pl.Tensor[[256, 512], pl.INT8, pl.NZ]`, `w_flat = pl.reshape(w, [131072])`
@@ -430,8 +436,9 @@ List tensor parameters (including distributed tensors) in `In -> InOut -> Out` o
 default to `In`. Scalar parameters can appear anywhere. A function may return `None`, even when it
 writes outputs. If it returns values, provide one slot for every writable tensor, first the `InOut`
 parameters and then the `Out` parameters, in declaration order within each group. Match each slot's
-tensor kind, dtype, rank, and dimension sizes. These conventions apply to all signatures except
-`Inline`, `SIMT`, and `VF`.
+tensor kind, dtype, rank, and dimension sizes. Except for `Inline`, `SIMT`, and `VF` signatures, the compiler
+rejects a parameter out of order (`ParamDirectionOrder`, 1005) or a mismatched return signature
+(`ReturnWritableContract`, 1006) before lowering.
 
 ```python
 @pl.jit.incore

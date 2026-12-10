@@ -143,6 +143,8 @@ std::string IRPropertyToString(IRProperty prop) {
       return "RuntimeScopeLifetimeValid";
     case IRProperty::BackendCapabilitiesValid:
       return "BackendCapabilitiesValid";
+    case IRProperty::SignatureContractValid:
+      return "SignatureContractValid";
     default:
       return "Unknown";
   }
@@ -215,7 +217,8 @@ const IRPropertySet& GetVerifiedProperties() {
                                    IRProperty::AtomicAddDtypeValid,
                                    IRProperty::AccStorePhaseValid,
                                    IRProperty::ClosedTypeSymbols,
-                                   IRProperty::AsyncHandleProvenance};
+                                   IRProperty::AsyncHandleProvenance,
+                                   IRProperty::SignatureContractValid};
   return props;
 }
 

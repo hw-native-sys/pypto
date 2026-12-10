@@ -19,7 +19,7 @@ import re
 import pypto.language as pl
 import pytest
 import torch
-from pypto import backend, ir
+from pypto import backend, ir, passes
 from pypto.backend import BackendType, pto_backend
 from pypto.ir import OptimizationStrategy, PassManager
 
@@ -106,7 +106,9 @@ def test_group_computed_tensor_output_full_codegen(tmp_path):
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             return self.mixed(p, q, weight, out)
 
-    after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
+    # Exercise the legacy computed producer return inside a group.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Before)
     group = after.get_function("mixed")
     main = after.get_function("main")
     producer = after.get_function("producer")

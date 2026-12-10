@@ -19,12 +19,14 @@ call lowers to a single MixedKernels submit.
 import importlib.util
 import json
 import re
+from contextlib import nullcontext
 from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
+from pypto import passes
 from pypto._external_source import EXTERNAL_INCLUDE_DIRS_ATTR
 from pypto.backend import BackendType
 from pypto.backend.pto_backend import generate
@@ -875,7 +877,14 @@ def entry(output: pl.Out[pl.Tensor[[1, 32], pl.FP32]]):
     )
     module = _load_jit_module(module_path)
     generated = tmp_path / "generated"
-    module.entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    # Subset and reordered cases cover legacy external_return_params until its removal.
+    ctx = (
+        nullcontext()
+        if returned == ("first", "second", "third")
+        else passes.PassContext([], verification_level=passes.VerificationLevel.NONE)
+    )
+    with ctx:
+        module.entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
     orchestration = (generated / "orchestration" / "entry.cpp").read_text()
     actual = re.findall(r"params_t\d+\.add_input\((\w+)\);", orchestration)
     assert actual == list(consumed), orchestration
@@ -925,7 +934,9 @@ def test_extern_single_readonly_return_keeps_input_identity(
     generated = tmp_path / "generated"
     # Layout passes replace parameter Vars; the extern's return reference must
     # follow those replacements all the way through orchestration emission.
-    entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
+    # Legacy external_return_params may return a read-only input.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        entry.compile(config=RunConfig(backend_type=ascend_backend, save_kernels_dir=str(generated)))
     code = (generated / "orchestration" / "entry.cpp").read_text()
     assert "params_t1.add_input(ext_value);" in code
 
@@ -959,7 +970,9 @@ def entry(first: pl.Out[pl.Tensor], second: pl.Out[pl.Tensor]):
         with pytest.raises(ValueError, match=error):
             _specialize(entry, *args)
     else:
-        entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+        # The valid annotation here follows a legacy reversed external_return_params mapping.
+        with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+            entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
 
 
 @pytest.mark.parametrize("core_type", ["aiv", "aic", "mixed"])
@@ -1038,7 +1051,9 @@ def entry(first_sample: pl.Tensor, second_sample: pl.Tensor, {outputs}):
         assert fn is not None
         ir.assert_structural_equal(fn.params[0].type, expected[name])
         ir.assert_structural_equal(fn.params[0].type, fn.params[1].type)
-    entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
+    # Retain downstream specialization coverage for these legacy external_return_params mappings.
+    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
+        entry.compile(*args, config=RunConfig(save_kernels_dir=str(tmp_path / "generated")))
 
 
 @pytest.mark.parametrize(

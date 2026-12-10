@@ -24,12 +24,12 @@ Severity is independent of phase. A `Warning` may run at `PrePipeline`; a `PerfH
 
 The release default for `PYPTO_LOG_LEVEL` is `INFO`, so the `[perf_hint] N hints …` summary (or, without a report instrument, the full `[perf_hint PH…] …` lines) reaches the console out of the box. Override with `PYPTO_LOG_LEVEL=warn` to mute perf hints on stderr. When a report instrument is present the per-hint detail still lands in `perf_hints.log` regardless of log level (the file output is independent); without one there is no file, so muting stderr drops perf hints entirely.
 
-## Function contract warnings
+## Function contract errors
 
-At `PrePipeline`, `ParamDirectionOrder` (1005) checks tensor parameter order,
-`ReturnWritableContract` (1006) checks return count and slot types, and `SubmitOmittedOut` (1007)
-identifies incomplete task submissions. All three default to `Warning` and can be suppressed
-individually through `disabled_diagnostics`. See the [verifier reference](99-verifier.md#signature-and-submit-warnings).
+At `pipeline_input`, `IRProperty::SignatureContractValid` reports
+`ParamDirectionOrder` (1005), `ReturnWritableContract` (1006), and `SubmitOmittedOut` (1007) as errors.
+They stop compilation even when all advisory diagnostics are disabled.
+See the [verifier reference](99-verifier.md#signature-contract-errors).
 
 ## How a check fires
 

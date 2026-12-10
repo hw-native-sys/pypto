@@ -255,8 +255,10 @@ def test_single_lhs_submit_projection_keeps_tensor_metadata():
     assert len(_submissions(entry.specialize(torch.empty(16, 32), torch.empty(16, 32)))) == 2
 
 
-def _assert_codegen_artifacts(entry, samples, tmp_path):
-    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+def _assert_codegen_artifacts(entry, samples, tmp_path, *, verification_level=passes.VerificationLevel.BASIC):
+    with passes.PassContext(
+        [], verification_level=verification_level, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH
+    ):
         compiled = entry.compile(
             *samples,
             config=RunConfig(
@@ -482,7 +484,10 @@ def test_first_submission_allocates_typed_omitted_output(tmp_path, monkeypatch):
         value, done = pl.submit(kernel, x)
         return value
 
-    _assert_codegen_artifacts(entry, [torch.empty(16, 32)], tmp_path)
+    # Exercise codegen for a legacy submit whose omitted output is inferred from its annotation.
+    _assert_codegen_artifacts(
+        entry, [torch.empty(16, 32)], tmp_path, verification_level=passes.VerificationLevel.NONE
+    )
 
 
 def test_submitted_unannotated_store_expression_returns_tensor(tmp_path, monkeypatch):
@@ -599,7 +604,10 @@ def test_first_omitted_output_uses_call_owned_constexpr_shape(tmp_path, monkeypa
         if param.name_hint == "out"
     ]
     assert outputs and all(ir.structural_equal(typ, ir.TensorType([16, 32], pl.FP32)) for typ in outputs)
-    _assert_codegen_artifacts(entry, [torch.empty(16, 32)], tmp_path)
+    # Compile the legacy omitted-Out submit after checking its specialized output type.
+    _assert_codegen_artifacts(
+        entry, [torch.empty(16, 32)], tmp_path, verification_level=passes.VerificationLevel.NONE
+    )
 
 
 def test_omitted_output_uses_eager_factory_capture_even_when_global_resolves():

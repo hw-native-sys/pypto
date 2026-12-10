@@ -257,12 +257,17 @@ ProgramPtr PassPipeline::Run(const ProgramPtr& program) const {
     EmitDiagnostics(diags, "pipeline_input");
   }
 
-  // Verify structural invariants at pipeline start
   if (should_verify) {
-    auto structural = GetStructuralProperties().Intersection(GetVerifiedProperties());
-    if (!structural.Empty()) {
-      pass::VerifyProperties(structural, current, "pipeline_input");
-      verified = verified.Union(structural);
+    const auto& automatic = GetVerifiedProperties();
+    auto input_properties = GetStructuralProperties().Intersection(automatic);
+    // Lowering may synthesize parameters and returns outside the source signature contract.
+    // Check the authored signatures before the first pass can rewrite them.
+    if (automatic.Contains(IRProperty::SignatureContractValid)) {
+      input_properties.Insert(IRProperty::SignatureContractValid);
+    }
+    if (!input_properties.Empty()) {
+      pass::VerifyProperties(input_properties, current, "pipeline_input");
+      verified = input_properties;
     }
   }
 

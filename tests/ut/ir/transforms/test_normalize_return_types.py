@@ -109,7 +109,10 @@ def test_whole_tuple_uses_preserve_logical_return_order(use):
 @pytest.mark.parametrize("planner", list(passes.MemoryPlanner))
 def test_default_pipeline_preserves_heterogeneous_output_identity(ascend_backend, enabled, planner):
     before = _program(rows=8)
-    with passes.PassContext([], enable_buffer_ir=enabled, memory_planner=planner):
+    # Feed reversed, heterogeneous returns into NormalizeReturnOrder and check their identity after lowering.
+    with passes.PassContext(
+        [], verification_level=passes.VerificationLevel.NONE, enable_buffer_ir=enabled, memory_planner=planner
+    ):
         after = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(before)
     kernel = after.get_function("kernel")
     assert kernel is not None

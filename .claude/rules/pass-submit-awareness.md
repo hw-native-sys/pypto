@@ -123,11 +123,10 @@ Easy to get wrong:
   `params_[2]`, and indexing `param_directions_` by arg index is wrong.
   `DeriveCallDirections` is safe only by ordering: it runs before
   `MaterializeDistTensorCtx` makes `ctx` non-zero. Verify this in the pass docs and manager when changing either pass.
-- **The gap comes from user source, not a pass.** `pl.submit(self.kernel, x)`
-  against a kernel declaring a trailing `pl.Out` parses fine and carries the
-  gap through the pipeline, so bailing on `!=` mishandles ordinary DSL input.
-  (No pass opens it: `ConvertTensorToTileOps` and `InjectGMPipeBuffer` both
-  forward the arg they append.)
+- **The parser can represent a gap.** At `pipeline_input`, `SignatureContractValid`
+  rejects an omitted argument for a resolved, non-exempt callee. Standalone
+  passes and codegen can still receive legacy IR with a gap. Both
+  `ConvertTensorToTileOps` and `InjectGMPipeBuffer` forward the arguments they append.
 
 This does **not** change the return shape (rule 4): an appended `Out` param
 mirrors an existing declared return, so caller- and runtime-allocated params

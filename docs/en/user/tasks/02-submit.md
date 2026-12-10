@@ -105,7 +105,7 @@ optional keyword. The callee **must** be written `self.<kernel>` — any other e
 parse error.
 
 Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
-`pl.create_tensor(...)`. Omitting trailing `Out` parameters is deprecated and triggers `SubmitOmittedOut`.
+`pl.create_tensor(...)`. Omitting a trailing `Out` parameter stops compilation before lowering with `SubmitOmittedOut` (1007).
 
 The unpacking shapes that work:
 
@@ -127,7 +127,7 @@ single producer TaskId, so the whole fan-out is named as one dependency.
 a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
 
-The same explicit-output rule and `SubmitOmittedOut` warning apply to `pl.spmd_submit`.
+Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises `SubmitOmittedOut` (1007).
 
 `core_num` is a **required keyword** — the positional slots belong to the kernel.
 `sync_start` (default `False`) requires all blocks to launch atomically. `deps=`,

@@ -15,7 +15,7 @@
 
 - **可插拔规则系统**：可通过自定义验证规则进行扩展
 - **基于属性的验证**：选择性属性集——精确验证所需内容
-- **结构性属性 (Structural Properties)**：TypeChecked、RegScopeValid、BreakContinueValid、NoRedundantBlocks、UseAfterDef、OutParamNotShadowed、NoNestedInCore、InOutUseValid、PipelineLoopValid、ArrayNotEscaped、ManualDepsOnSubmitOnly、AtomicAddDtypeValid、NoScalarKernelReturn 和 AssignTypeSymmetry 由 `VerificationInstrument` 在每个 Pass 执行前后验证；在流水线启动时，`PassPipeline` 仅验证与 `GetVerifiedProperties()` 共有的轻量子集
+- **结构性属性 (Structural Properties)**：TypeChecked、SimtValid、RegScopeValid、HardwareLoopContractValid、BreakContinueValid、NoRedundantBlocks、UseAfterDef、OutParamNotShadowed、NoNestedInCore、InOutUseValid、PipelineLoopValid、ArrayNotEscaped、ManualDepsOnSubmitOnly、AtomicAddDtypeValid、NoScalarKernelReturn 和 AssignTypeSymmetry 由 `VerificationInstrument` 在每个 Pass 执行前后验证；在流水线启动时，`PassPipeline` 验证轻量结构性属性子集和 `SignatureContractValid`
 - **双重验证模式**：收集诊断信息或在首个错误时抛出异常
 - **Pass 集成**：可作为优化流水线中的 Pass 使用
 - **全面的诊断信息**：收集所有问题及源码位置
@@ -29,7 +29,7 @@
 | **结构性** | TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly, AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry | 始终为真。由 `VerificationInstrument` 在每个 Pass 执行前后验证；与 `GetVerifiedProperties()` 共有的子集还会在流水线启动时验证。不在 PassProperties 中声明。 |
 | **流水线** | SSAForm, NoNestedCalls, HasMemRefs, ... | 由 Pass 产生/失效。按 Pass 声明的契约验证。 |
 
-`GetStructuralProperties()` 返回 `{TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly, AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry}`。这些由 `VerificationInstrument` **在每个 Pass 执行前后验证**。在**流水线启动时**，`PassPipeline::Run()` 仅额外验证与 `GetVerifiedProperties()` 共有的轻量子集（`GetStructuralProperties().Intersection(GetVerifiedProperties())`）——因此例如 `ArrayNotEscaped` 会在每个 Pass 前后验证，但不会在流水线启动时验证。由于没有 Pass 在 `required`/`produced`/`invalidated` 中声明它们，`VerificationInstrument` 将它们与 Pass 声明的属性合并，确保没有 Pass 破坏这些基本不变量。
+`GetStructuralProperties()` 返回 `{TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly, AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry}`。这些由 `VerificationInstrument` **在每个 Pass 执行前后验证**。在**流水线启动时**，`PassPipeline::Run()` 验证 `SignatureContractValid` 以及与 `GetVerifiedProperties()` 共有的轻量结构性属性子集（`GetStructuralProperties().Intersection(GetVerifiedProperties())`）——因此例如 `ArrayNotEscaped` 会在每个 Pass 前后验证，但不会在流水线启动时验证。由于没有 Pass 在 `required`/`produced`/`invalidated` 中声明它们，`VerificationInstrument` 将它们与 Pass 声明的属性合并，确保没有 Pass 破坏这些基本不变量。
 
 ### 验证规则系统
 
@@ -102,19 +102,21 @@
 | **AtomicAddDtypeValid** | AtomicAddDtypeValid | 原子加支持 FP32、FP16、INT32、INT16 和 INT8。A2/A3 的所有受检写入均支持 BF16。A5 的本地 `tile.store` 及降低为 store 的 `tensor.assemble` 支持 BF16，包括 FIXPIPE 转换。A5 分布式 `put` 和 `remote_store` 保留独立的 BF16 限制。校验器复用后端本地与远程能力规则，并在流水线入口报告源代码位置。 |
 | **AccStorePhaseValid** | AccStorePhaseValid | 校验 A2/A3 和 A5 unit flag 的双向配对协议。每个带 `acc_phase=pl.AccPhase.Final` 的 `tile.matmul`、`tile.matmul_acc`、`tile.gemv`、`tile.gemv_acc` 或 `tile.gemv_bias`，都必须由带 `st_phase=pl.STPhase.Final` 的 GM `tile.store`、整块 Acc 到 Mat 的 `tile.move` 或 A5 对端直写 `tile.tpush_to_aiv` 对同一个 SSA 值（允许普通 SSA 别名）恰好消费一次；反向地，每个 final store 也必须有一个仍未消费的 final 生产者。普通 SSA 别名可以转发该结果。带 `st_phase=pl.STPhase.Partial` 的中间写回可以检查 flag，检查后 flag 仍保持置位，直到配对的 Final store 将其清除。验证器会拒绝 view、copy、继续累加等其他用法。配对必须位于同一个直线控制流区域：分支或循环体内部完整配对是合法的，但 obligation 不得跨越 if/loop/scope 边界，否则单边分支或零次循环会使 flag 状态取决于执行路径。生产者 final 下降为 check-and-set，store final 下降为 check-and-clear；漏掉 store 会遗留置位并让后续生产者卡住，缺少生产者的 final store 则会永久等待从未置位的 flag。该属性**由** `InlineFunctions` **产生**并列入 `GetVerifiedProperties()`，因此 `PassPipeline` 会在 Inline helper 展开后立即校验；这样 helper 返回的 final accumulator 值可以由调用方存储，同时保留带源码 Span 的诊断。默认 `PassManager` 还会在 `MaterializeSemanticAliases` 之后和最终 TileIR 边界显式重复执行该校验。即使关闭自动属性校验，这些显式安全检查也会执行。后期检查复用规范化后的 Acc MemRef 和 `MemRef::MayAlias()`，拒绝通过旧别名或重叠窗口访问尚未排空的存储，同时保持静态不重叠 slot 的独立性；符号偏移遵循公共设施的保守别名策略。自定义流水线也应在存储合法化和最终存储改写之后执行该校验。**修复方式**：绑定 final accumulator 的结果，并在同一直线区域内用 `pl.store(result, ..., st_phase=pl.STPhase.Final)` 排空同一个值。 |
 | **NoScalarKernelReturn** | NoScalarKernelReturn | 任何 device 函数（InCore / AIC / AIV / Group / Spmd）都不得声明标量返回值——检查会递归进入 `TupleType`，因为 `-> pl.Tuple[...]` 标注只占 `return_types_` 的**一个**条目，而元组元素同样没有载体。这些函数类型的含义就是"一次可派发的任务"，而运行时的两条任务参数通道是分离的——`Arg::add_scalar` 只把标量按值传**入**，`TaskOutputTensors` 只返回 ChipTensor——因此这种返回值根本没有载体。Orchestration codegen 曾为它生成未定义标识符，后来又生成静默错误的 `= 0`（issue #631）。检查落在**声明**而非调用点：`Opaque` 父函数要到 `OutlineIncoreScopes` 才被提升为 `Orchestration`，按调用点检查会漏掉该 pass 之前写出的每一处派发。`Scalar[TASK_ID]` 同样被拒绝：调度句柄是追加在**调用**的 tuple 类型尾部、并由调用点从 `task_<n>_outs.task_id()` 绑定的，因此声明里带一个 TaskId 同样没有载体——而且会被误读：orchestration codegen 的 `IsSubmitCall` 判据正是「TupleType 的最后一个元素是 `Scalar[TASK_ID]`」，对这样的被调函数的一次普通调用会被当成任务派发来下降。核内的标量辅助函数应写成 `FunctionType::Inline`，由 `InlineFunctions` 在 codegen 之前展开。列入 **`GetStructuralProperties()`**，且不由任何 Pass 产生：这里不依赖任何下降结果，因此用户写出的非法签名在流水线入口即被拒绝，任何合成出该形态的 Pass 也会在自己的边界被抓住。`OutlineIncoreScopes` 通过把调用方可计算的标量外提出作用域体来维持该不变量（参见 [08-outline_incore_scopes.md](10-outline_incore_scopes.md)）。**修复方式**：把该值写入一个 `[1]` 的 tensor 输出，在派发之后用 `pl.tensor.read(t, [0])` 读回。 |
+| **SignatureContractValid** | SignatureContractValid | 在 `pipeline_input` 检查张量参数顺序、可写参数对应的返回槽位和任务提交实参。详见[签名约定错误](#签名约定错误)。 |
 
-### 签名与任务提交告警
+### 签名约定错误
 
-以下三个检查在 `PrePipeline` 阶段运行，严重级别均为 `Warning`。检查范围包括外部函数声明及分布式 HOST/CHIP 函数。
+`PassPipeline` 仅在 `pipeline_input` 验证 `IRProperty::SignatureContractValid`，因为后续降级可能生成遵循不同参数和返回值约定的函数。
+违反约定会抛出 `VerificationError`。检查范围包括普通函数、外部函数声明及分布式 HOST/CHIP 函数。
 `Inline`、`SIMT` 和 `VF` 的签名豁免。
 
 | 检查 | 触发条件 |
 | ---- | -------- |
 | `ParamDirectionOrder` (1005) | 按 `In -> InOut -> Out` 检查普通张量和分布式张量，只报告第一个方向逆序的张量。跳过标量和其他非张量参数。 |
 | `ReturnWritableContract` (1006) | 非空返回须按 `[InOut..., Out...]` 对应全部可写张量。单个元组按顶层元素计数。数量不匹配时只报告一次，数量匹配时逐槽检查张量种类、dtype、秩以及每一维的大小是否可证明相等。 |
-| `SubmitOmittedOut` (1007) | 任意函数体中的提交指向已解析且未豁免的函数，但实参数少于形参数。告警列出尾部 `CommCtx` 后缀之前省略的参数。 |
+| `SubmitOmittedOut` (1007) | 任意函数体中的提交指向已解析且未豁免的函数，但实参数少于形参数。错误信息列出尾部 `CommCtx` 后缀之前省略的参数。 |
 
-将对应的 `passes.DiagnosticCheck` 成员加入 `DiagnosticCheckSet`，再通过 `disabled_diagnostics` 传入即可单独关闭某项检查。详见[函数约定](../language/03-functions.md#函数签名返回值与任务提交约定)。
+`disabled_diagnostics` 无法关闭这些错误。详见[函数约定](../language/03-functions.md#函数签名返回值与任务提交约定)。
 
 ### InParamWritten
 
@@ -401,7 +403,7 @@ Buffer IR 选项。
 | ---- | ------ | ---- |
 | `GetStructuralProperties()` | `{TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, InOutUseValid, PipelineLoopValid, ArrayNotEscaped, ManualDepsOnSubmitOnly, AtomicAddDtypeValid, NoScalarKernelReturn, AssignTypeSymmetry}` | 由 `VerificationInstrument` 在每个 Pass 执行前后验证的不变量（与 `GetVerifiedProperties()` 共有的子集还会在流水线启动时验证） |
 | `GetDefaultVerifyProperties()` | `{SSAForm, TypeChecked, SimtValid, RegScopeValid, HardwareLoopContractValid, NoNestedCalls, BreakContinueValid, NoRedundantBlocks, UseAfterDef, OutParamNotShadowed, NoNestedInCore, TileTypeCoherence, ArrayNotEscaped, AsyncHandleProvenance, RuntimeScopeLifetimeValid}` | `run_verifier()` 的默认属性集 |
-| `GetVerifiedProperties()` | `{SSAForm, TypeChecked, SimtValid, SimtOutputsMaterialized, SimtSpecialized, RegScopeValid, HardwareLoopContractValid, InlineFunctionsEliminated, MixedKernelExpanded, AllocatedMemoryAddr, BreakContinueValid, NoRedundantBlocks, InOutUseValid, CallDirectionsResolved, ManualDepsOnSubmitOnly, ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D, HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized, GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid, AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance}` | `PassPipeline` 自动验证的轻量级属性集 |
+| `GetVerifiedProperties()` | `{SSAForm, TypeChecked, SimtValid, SimtOutputsMaterialized, SimtSpecialized, RegScopeValid, HardwareLoopContractValid, InlineFunctionsEliminated, MixedKernelExpanded, AllocatedMemoryAddr, BreakContinueValid, NoRedundantBlocks, InOutUseValid, CallDirectionsResolved, ManualDepsOnSubmitOnly, ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D, HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized, GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid, AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance, SignatureContractValid}` | `PassPipeline` 自动验证的轻量级属性集 |
 
 ### RunVerifier Pass 工厂
 

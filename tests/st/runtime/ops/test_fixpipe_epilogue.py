@@ -798,8 +798,8 @@ def test_constant_scaled_assemble(case_run):
 def _insert_before_tail_store(
     x: pl.Tensor[[32, 32], pl.INT8],
     eye: pl.Tensor[[32, 32], pl.INT8],
-    out: pl.Out[pl.Tensor[[32, 32], pl.INT32]],
     raw: pl.InOut[pl.Tensor[[32, 32], pl.INT32]],
+    out: pl.Out[pl.Tensor[[32, 32], pl.INT32]],
 ):
     with pl.at(level=pl.Level.CORE_GROUP):
         a = pl.tile.load(x, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
@@ -814,7 +814,7 @@ def _insert_before_tail_store(
             pl.tile.store(observed, [0, 0], out)
             tail = pl.tile.set_validshape(acc, 16, 32)
             pl.tile.store(tail, [0, 0], raw)
-    return out, raw
+    return raw, out
 
 
 def _insert_then_store_golden(inputs):
@@ -829,8 +829,8 @@ def _insert_then_store_golden(inputs):
         _insert_before_tail_store,
         2 * (torch.arange(1024).reshape(32, 32) % 63 - 31).to(torch.int8),
         torch.eye(32).to(torch.int8),
-        torch.zeros(32, 32, dtype=torch.int32),
         torch.full((32, 32), -999, dtype=torch.int32),
+        torch.zeros(32, 32, dtype=torch.int32),
         name="assemble_before_tail_store",
         golden=_insert_then_store_golden,
         atol=0,
