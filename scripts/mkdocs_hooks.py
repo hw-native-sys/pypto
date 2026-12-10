@@ -25,8 +25,10 @@ See https://www.mkdocs.org/user-guide/configuration/#hooks for the hook protocol
 import os
 import posixpath
 import re
+from copy import copy
 from typing import Any
 
+from jinja2 import ChoiceLoader, DictLoader, Environment, PrefixLoader
 from mkdocs.structure.nav import Navigation
 
 # Matches inline markdown links and images: `[label](target)` / `![alt](target)`,
@@ -155,5 +157,28 @@ def on_page_context(context: dict, page: Any, config: Any, nav: Navigation) -> d
     """Render the sidebar from the current top-level section, including on mobile."""
     if page.ancestors:
         section = page.ancestors[-1]
-        context["nav"] = Navigation(section.children, nav.pages)
+        module_nav = copy(nav)
+        module_nav.items = section.children
+        context["nav"] = module_nav
     return context
+
+
+def on_env(env: Environment, **kwargs: Any) -> Environment:
+    """Place a locale-relative docs home link beside the header's project menu."""
+    shared = env.loader
+    header_links = """
+        {% if nav and nav.homepage %}
+          <a class="pypto-docs-home" href="{{ nav.homepage.url | url }}">
+            {{ '首页' if lang.t('language').startswith('zh') else 'Home' }}
+          </a>
+        {% endif %}
+        {% include "shared/partials/project-switcher.html" %}
+    """
+    env.loader = ChoiceLoader(
+        [
+            DictLoader({"partials/project-switcher.html": header_links}),
+            PrefixLoader({"shared": shared}),
+            shared,
+        ]
+    )
+    return env
