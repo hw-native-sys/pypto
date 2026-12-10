@@ -446,7 +446,13 @@ def resolve_persistent(
         compiled = build(output_dir=str(directory))
         with time_stage("build_ns"):
             try:
-                package_generated_sources(directory, kind, sdk_roots=target.sdk_roots)
+                package_generated_sources(
+                    directory,
+                    kind,
+                    sdk_roots=target.sdk_roots,
+                    platform=target.platform,
+                    runtime_name=target.runtime_name,
+                )
             except UnsupportedArtifactInput as exc:
                 raise _PrivateBuild(compiled, str(exc)) from exc
             # Mutable sources may change while compilation or a competing

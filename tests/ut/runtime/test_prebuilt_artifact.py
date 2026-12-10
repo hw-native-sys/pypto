@@ -679,6 +679,156 @@ def test_sdk_directory_must_exist_inside_identified_root(cann_root):
     assert resolve_sdk_include_dir("cann", ".") == str(cann_root)
 
 
+@pytest.mark.parametrize("layout", ["wheel", "source"])
+@pytest.mark.parametrize("with_target", [True, False], ids=["target-scoped", "standalone"])
+def test_implicit_simpler_runtime_quoted_includes_are_not_copied(tmp_path, monkeypatch, layout, with_target):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    if layout == "wheel":
+        setup_root = tmp_path / "site-packages/simpler_setup"
+        runtime_root = setup_root / "_assets"
+    else:
+        runtime_root = tmp_path / "runtime"
+        setup_root = runtime_root / "simpler_setup"
+
+    _write(setup_root / "__init__.py", "")
+    _write(setup_root / "incore/pipe_sync.h", '#include "internal_missing.h"\n')
+    rt_dir = runtime_root / "src/a2a3/runtime/tensormap_and_ringbuffer"
+    _write(rt_dir / "runtime/tensor.h", '#include "task_interface/tensor.h"\n#include "missing_impl.h"\n')
+    _write(rt_dir / "common/intrinsic.h", '#include "common/dma_workspace.h"\n')
+    monkeypatch.setitem(
+        sys.modules, "simpler_setup", SimpleNamespace(__file__=str(setup_root / "__init__.py"))
+    )
+
+    if with_target:
+        fake_compiler = SimpleNamespace(
+            project_root=runtime_root,
+            get_incore_include_dirs=lambda: [str(setup_root / "incore")],
+            get_kernel_include_dirs=lambda name: [str(rt_dir / "runtime"), str(rt_dir / "common")],
+        )
+        monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: fake_compiler)
+
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(
+        source,
+        '#include "tensor.h"\n#include "intrinsic.h"\n#include "pipe_sync.h"\n#include "local_helper.h"\n',
+    )
+    _write(tmp_path / "workspace/local_helper.h", "// local helper\n")
+    artifact = tmp_path / "artifact"
+    kernel = {"source": str(source), "extra_include_dirs": []}
+
+    if with_target:
+        _package_external(
+            artifact,
+            kernel,
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+    else:
+        _package_external(artifact, kernel, 0, sdk_roots={})
+
+    packaged = sorted(p.name for p in artifact.rglob("*") if p.is_file())
+    assert packaged == ["kernel.cpp", "local_helper.h"]
+    assert kernel["extra_include_dirs"] == []
+
+
+def test_implicit_runtime_include_precedence_and_containment(tmp_path, monkeypatch):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    runtime_root = tmp_path / "runtime"
+    setup_root = runtime_root / "simpler_setup"
+    _write(setup_root / "__init__.py", "")
+    rt_inc = runtime_root / "src/a2a3/runtime/tensormap_and_ringbuffer/runtime"
+    _write(rt_inc / "tensor.h", '#include "internal_only.h"\n')
+    monkeypatch.setitem(
+        sys.modules, "simpler_setup", SimpleNamespace(__file__=str(setup_root / "__init__.py"))
+    )
+    fake_compiler = SimpleNamespace(
+        project_root=runtime_root,
+        get_incore_include_dirs=lambda: [],
+        get_kernel_include_dirs=lambda name: [str(rt_inc)],
+    )
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: fake_compiler)
+
+    # 1. Implicit Simpler include shadows extra_include_dirs (matching KernelCompiler.compile_incore).
+    shadow_dir = tmp_path / "extra_shadow"
+    _write(shadow_dir / "tensor.h", '#include "must_not_visit.h"\n')
+    source = tmp_path / "work1/kernel.cpp"
+    _write(source, '#include "tensor.h"\n')
+    artifact1 = tmp_path / "artifact1"
+    _package_external(
+        artifact1,
+        {"source": str(source), "extra_include_dirs": [str(shadow_dir)]},
+        0,
+        sdk_roots={},
+        platform="a2a3",
+        runtime_name="tensormap_and_ringbuffer",
+    )
+    assert not list(artifact1.rglob("tensor.h"))
+
+    # 2. Local sibling next to source still wins over implicit Simpler include for quoted #include.
+    source2 = tmp_path / "work2/kernel.cpp"
+    _write(source2, '#include "tensor.h"\n')
+    _write(source2.parent / "tensor.h", "// local sibling\n")
+    artifact2 = tmp_path / "artifact2"
+    _package_external(
+        artifact2,
+        {"source": str(source2), "extra_include_dirs": []},
+        0,
+        sdk_roots={},
+        platform="a2a3",
+        runtime_name="tensormap_and_ringbuffer",
+    )
+    assert (artifact2 / "extern/0/tensor.h").read_text() == "// local sibling\n"
+
+    # 3. Escaping symlink inside implicit Simpler include dir fails closed.
+    outside = tmp_path / "outside.h"
+    _write(outside, "// outside runtime\n")
+    (rt_inc / "escaped.h").symlink_to(outside)
+    source3 = tmp_path / "work3/kernel.cpp"
+    _write(source3, '#include "escaped.h"\n')
+    with pytest.raises(UnsupportedArtifactInput, match="Extern include escapes the SDK directory"):
+        _package_external(
+            tmp_path / "artifact3",
+            {"source": str(source3), "extra_include_dirs": []},
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+
+    # 4. Truly missing quoted include still fails closed.
+    source4 = tmp_path / "work4/kernel.cpp"
+    _write(source4, '#include "does_not_exist.h"\n')
+    with pytest.raises(UnsupportedArtifactInput, match="Unresolved local extern include"):
+        _package_external(
+            tmp_path / "artifact4",
+            {"source": str(source4), "extra_include_dirs": []},
+            0,
+            sdk_roots={},
+            platform="a2a3",
+            runtime_name="tensormap_and_ringbuffer",
+        )
+
+
+def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_path, monkeypatch):
+    from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
+
+    monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    assert implicit_extern_include_dirs() == ()
+    assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
+
+    isa_root = tmp_path / "pto-isa"
+    (isa_root / "include/pto").mkdir(parents=True)
+    dirs = implicit_extern_include_dirs(sdk_roots={"pto_isa": SdkRoot(isa_root.resolve(), "rev1")})
+    assert dirs == (
+        ((isa_root / "include").resolve(), isa_root.resolve()),
+        ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+    )
+
+
 def test_sdk_discovery_prefers_selected_compiler_and_bounds_path_lookup(cann_root, monkeypatch):
     ccec = cann_root / "tools/bisheng_compiler/bin/ccec"
     _write(ccec, "")
