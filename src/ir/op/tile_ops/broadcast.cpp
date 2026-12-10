@@ -46,7 +46,8 @@ static bool IsTRowExpandAddDataType(DataType dtype) {
 
 TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
                                 const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                const std::string& op_name) {
+                                const std::string& op_name,
+                                bool allow_divisor_superset = false) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -92,7 +93,7 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name
         << " requires matching row dimensions, but got tile rows=" << tile_rows_const->value_
         << " and row_vec rows=" << row_rows_const->value_;
-  } else if (op_name == "tile.row_expand_div") {
+  } else if (allow_divisor_superset) {
     CHECK(ProveValidExtentLessEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
         << "The operator " << op_name
         << " requires divisor valid rows to cover dividend valid rows, but got tile valid_shape "
@@ -319,7 +320,7 @@ REGISTER_OP("tile.row_expand_div")
     .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_div");
+      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_div", /*allow_divisor_superset=*/true);
     });
 
 REGISTER_OP("tile.row_expand_mul")

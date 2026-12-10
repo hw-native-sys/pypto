@@ -230,6 +230,10 @@ TypePtr DeduceTileOpElementwiseBinaryType(const std::vector<ExprPtr>& args,
                                   << FormatShape(tile_type1->shape_) << " and "
                                   << FormatShape(tile_type2->shape_);
 
+  // Reject only provable valid_shape mismatches on identically shaped operands:
+  // unknown equality stays accepted for symbolic/dynamic extents, and differing
+  // physical shapes stay governed by BroadcastShapes above (unlike the stricter
+  // tile.div proof policy above).
   if (require_matching_valid_shape && PhysicalShapesEqual(tile_type1->shape_, tile_type2->shape_)) {
     const auto valid_shape1 = GetValidShape(tile_type1);
     const auto valid_shape2 = GetValidShape(tile_type2);

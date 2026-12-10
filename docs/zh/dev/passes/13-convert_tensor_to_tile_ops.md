@@ -692,8 +692,11 @@ for k0 in pl.pipeline(0, K, K_TILE, stage=2):
 compact 模式。例如单 fractal 块的 `[16, N]` 分配可以按物理行步长写回 7 个有效行。见
 [#3475](https://github.com/hw-native-sys/pypto/issues/3475)。
 
-对于其他携带值修复，行步长一致时跳过改写，已收窄种子的 compact 元数据需要与 yield 对齐
-的情况除外。修复要求在循环前声明初值的位置可以引用收窄后的有效范围。
+显式 `if/else` 分支的 matmul 携带值在行步长一致时（例如 `[16, N]` 累加器）同样保留乘积
+收窄后的有效 M/N，因为 `tmatmul.acc` 与循环后的 `tstore` 在两个轴上都会消费携带值的
+`valid_shape`。与谓词循环在行步长一致时沿用初值 compact 模式不同，显式分支会将初值的
+compact 元数据与 yield 对齐，以保持 `if` 与 `for` 的类型一致。修复同样要求在循环前声明
+初值的位置可以引用收窄后的有效范围。
 
 ## 实现
 
