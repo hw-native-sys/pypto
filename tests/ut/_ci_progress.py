@@ -19,7 +19,7 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -194,6 +194,11 @@ def _select_bar_chars(stream: Any = None) -> tuple[str, str]:
     return _UNICODE_FILLED, _UNICODE_EMPTY
 
 
+def _get_config_option(config: pytest.Config, name: str, default: Any = None) -> Any:
+    """Read a pytest option safely across pytest 7.0 (``Notset`` stub) and pytest 8/9."""
+    return cast(Any, config).getoption(name, default=default)
+
+
 class _CIGroupedProgressPlugin:
     """Controller-side pytest plugin for compact grouped progress and real-time failures."""
 
@@ -207,7 +212,7 @@ class _CIGroupedProgressPlugin:
         self._config = config
         self._clock = clock
         self._heartbeat_interval = (
-            float(config.getoption("--ci-progress-heartbeat", default=_DEFAULT_HEARTBEAT_SECONDS))
+            float(_get_config_option(config, "--ci-progress-heartbeat", _DEFAULT_HEARTBEAT_SECONDS))
             if heartbeat_interval is None
             else heartbeat_interval
         )
@@ -490,9 +495,9 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     """Enable the grouped progress reporter on the controller when requested."""
-    if not config.getoption("--ci-grouped-progress", default=False):
+    if not _get_config_option(config, "--ci-grouped-progress", False):
         return
-    if config.getoption("collectonly", default=False):
+    if _get_config_option(config, "collectonly", False):
         return
     if hasattr(config, "workerinput"):
         # xdist workers send reports to the controller; only the controller renders output.
