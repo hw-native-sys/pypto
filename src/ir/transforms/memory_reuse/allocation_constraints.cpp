@@ -526,16 +526,10 @@ class ScratchRetirementCollector : public IRVisitor {
     for (const auto& value : op->value_) VisitUse(value, Use::Reject);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     const int previous = EnterLoop();
-    VisitAttributes(op->attrs_);
-    IRVisitor::VisitStmt_(op);
-    current_loop_ = previous;
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    const int previous = EnterLoop();
-    IRVisitor::VisitStmt_(op);
+    if (auto for_stmt = As<ForStmt>(op)) VisitAttributes(for_stmt->attrs_);
+    IRVisitor::VisitLoopStmt_(op);
     current_loop_ = previous;
   }
 
@@ -701,19 +695,14 @@ class WrittenWorkspaceCollector : public IRVisitor {
   // Only these two repeat a body once MemoryReuse runs: `pl.pipeline` is
   // lowered to a loop by LowerPipelineToSlots / LowerPipelineLoops (passes
   // 30-31), well before this pass.
-  void VisitStmt_(const ForStmtPtr& op) override {
-    const bool software_pipeline = op->HasAttr(kSoftwarePipelineSlotsAttr);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const auto for_stmt = As<ForStmt>(op);
+    const bool software_pipeline = for_stmt && for_stmt->HasAttr(kSoftwarePipelineSlotsAttr);
     if (software_pipeline) ++software_pipeline_depth_;
     ++loop_depth_;
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     --loop_depth_;
     if (software_pipeline) --software_pipeline_depth_;
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    ++loop_depth_;
-    IRVisitor::VisitStmt_(op);
-    --loop_depth_;
   }
 
   std::unordered_set<const Var*> TakeVars() { return std::move(workspaces_); }

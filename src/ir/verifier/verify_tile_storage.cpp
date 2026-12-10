@@ -78,23 +78,22 @@ class TileStorageVisitor : public IRVisitor {
   // exactly once at the loop boundary, not recursively at every body use.
   void VisitExpr_(const IterArgPtr& var) override { VisitVarLike_(var); }
 
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     CheckLoop(loop->iter_args_, loop->return_vars_, loop->body_, loop->span_);
-    VisitExpr(loop->loop_var_);
-    VisitExpr(loop->start_);
-    VisitExpr(loop->stop_);
-    VisitExpr(loop->step_);
-    VisitControlFlowBody(loop->body_);
-    for (const auto& [key, value] : loop->attrs_) {
-      (void)key;
-      ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
+    auto for_stmt = As<ForStmt>(loop);
+    if (for_stmt) {
+      VisitExpr(for_stmt->loop_var_);
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(loop)) {
+      VisitExpr(while_stmt->condition_);
     }
-  }
-
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    CheckLoop(loop->iter_args_, loop->return_vars_, loop->body_, loop->span_);
-    VisitExpr(loop->condition_);
     VisitControlFlowBody(loop->body_);
+    if (!for_stmt) return;
+    for (const auto& attr : for_stmt->attrs_) {
+      ForEachAttrExpr(attr.second, [this](const ExprPtr& expr) { VisitExpr(expr); });
+    }
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {

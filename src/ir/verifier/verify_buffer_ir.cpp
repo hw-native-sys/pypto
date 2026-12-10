@@ -397,22 +397,20 @@ class BufferIRVisitor : public IRVisitor {
     VisitValues(op->return_vars_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    CheckNoBufferValues(op->iter_args_, "For iter_args");
-    CheckNoBufferValues(op->return_vars_, "For return_vars");
-    CheckNoBufferValue(op->loop_var_, "For loop variable");
-    CheckNoBufferValue(op->start_, "For start");
-    CheckNoBufferValue(op->stop_, "For stop");
-    CheckNoBufferValue(op->step_, "For step");
-    CheckAttrs(op->attrs_, "For attribute");
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    CheckNoBufferValues(op->iter_args_, "While iter_args");
-    CheckNoBufferValues(op->return_vars_, "While return_vars");
-    CheckNoBufferValue(op->condition_, "While condition");
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto for_stmt = As<ForStmt>(op);
+    CheckNoBufferValues(op->iter_args_, for_stmt ? "For iter_args" : "While iter_args");
+    CheckNoBufferValues(op->return_vars_, for_stmt ? "For return_vars" : "While return_vars");
+    if (for_stmt) {
+      CheckNoBufferValue(for_stmt->loop_var_, "For loop variable");
+      CheckNoBufferValue(for_stmt->start_, "For start");
+      CheckNoBufferValue(for_stmt->stop_, "For stop");
+      CheckNoBufferValue(for_stmt->step_, "For step");
+      CheckAttrs(for_stmt->attrs_, "For attribute");
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      CheckNoBufferValue(while_stmt->condition_, "While condition");
+    }
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {

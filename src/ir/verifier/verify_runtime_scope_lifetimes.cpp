@@ -90,8 +90,7 @@ class LifetimeChecker : public IRVisitor {
   // An IterArg use does not re-evaluate its seed. Check it once at loop entry.
   void VisitExpr_(const IterArgPtr& arg) override { VisitVarLike_(arg); }
 
-  template <typename Loop>
-  void CheckLoop(const Loop& loop) {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     for (size_t i = 0; i < loop->iter_args_.size(); ++i) {
       const auto& arg = loop->iter_args_[i];
       VisitExpr(arg->initValue_);
@@ -103,11 +102,8 @@ class LifetimeChecker : public IRVisitor {
         if (i < loop->return_vars_.size()) owners_[loop->return_vars_[i].get()] = owner;
       }
     }
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
-
-  void VisitStmt_(const ForStmtPtr& op) override { CheckLoop(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { CheckLoop(op); }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     VisitExpr(op->value_);

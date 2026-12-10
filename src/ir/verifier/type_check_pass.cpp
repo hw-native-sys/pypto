@@ -116,8 +116,7 @@ class TypeChecker : public IRVisitor {
   void VisitExpr_(const CallPtr& op) override;
   void VisitExpr_(const SubmitPtr& op) override;
   void VisitStmt_(const ReturnStmtPtr& op) override;
-  void VisitStmt_(const ForStmtPtr& op) override;
-  void VisitStmt_(const WhileStmtPtr& op) override;
+  void VisitLoopStmt_(const LoopStmtPtr& op) override;
   void VisitStmt_(const IfStmtPtr& op) override;
 
   [[nodiscard]] const std::vector<Diagnostic>& GetDiagnostics() const { return diagnostics_; }
@@ -357,7 +356,7 @@ void AsyncHandleChecker::VisitStmt(const StmtPtr& stmt) {
   // The direct statement children of an if are its arms, and of a loop its body.
   // Other statement containers (e.g. SeqStmts) preserve the current region.
   auto parent = std::exchange(statement_, stmt);
-  const bool loop_body = IsA<ForStmt>(parent) || IsA<WhileStmt>(parent);
+  const bool loop_body = IsA<LoopStmt>(parent);
   if (!parent || loop_body || IsA<IfStmt>(parent)) {
     // Return can leave all ancestors. Break and continue leave only regions inside the innermost loop.
     Region region{
@@ -933,20 +932,26 @@ void TypeChecker::CheckIsBoolCondition(const ExprPtr& expr, const std::string& c
   }
 }
 
-void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
+void TypeChecker::VisitLoopStmt_(const LoopStmtPtr& op) {
   if (!op) return;
 
-  // Check start, stop, step must be ScalarType
-  if (op->start_ && op->start_->GetType()) {
-    CheckIsScalarType(op->start_, "ForStmt start", op->span_);
-  }
-  if (op->stop_ && op->stop_->GetType()) {
-    CheckIsScalarType(op->stop_, "ForStmt stop", op->span_);
-  }
-  if (op->step_ && op->step_->GetType()) {
-    CheckIsScalarType(op->step_, "ForStmt step", op->span_);
+  if (auto for_stmt = As<ForStmt>(op)) {
+    if (for_stmt->start_ && for_stmt->start_->GetType()) {
+      CheckIsScalarType(for_stmt->start_, "ForStmt start", op->span_);
+    }
+    if (for_stmt->stop_ && for_stmt->stop_->GetType()) {
+      CheckIsScalarType(for_stmt->stop_, "ForStmt stop", op->span_);
+    }
+    if (for_stmt->step_ && for_stmt->step_->GetType()) {
+      CheckIsScalarType(for_stmt->step_, "ForStmt step", op->span_);
+    }
+  } else if (auto while_stmt = As<WhileStmt>(op);
+             while_stmt && while_stmt->condition_ && while_stmt->condition_->GetType()) {
+    CheckIsScalarType(while_stmt->condition_, "WhileStmt condition", op->span_);
+    CheckIsBoolCondition(while_stmt->condition_, "WhileStmt condition", op->span_);
   }
 
+  const auto loop_name = op->TypeName();
   // Check type consistency between iter_args initValue, yield values, and return_vars
   if (!op->iter_args_.empty()) {
     const auto& body = op->body_;
@@ -959,8 +964,8 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
 
       if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
         std::ostringstream msg;
-        msg << "ForStmt size mismatch: iter_args=" << num_iter_args << ", yield values=" << num_yield_values
-            << ", return_vars=" << num_return_vars;
+        msg << loop_name << " size mismatch: iter_args=" << num_iter_args
+            << ", yield values=" << num_yield_values << ", return_vars=" << num_return_vars;
         RecordError(typecheck::ErrorType::SIZE_MISMATCH, msg.str(), op->span_);
       } else {
         // Check type consistency for each index
@@ -979,15 +984,15 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
           if (!init_type || !declared_type || !yield_type || !return_type) continue;
 
           // Check every edge of the loop-carried type contract.
-          CheckTypeEquality(init_type, declared_type, "ForStmt",
+          CheckTypeEquality(init_type, declared_type, loop_name,
                             "iter_arg[" + std::to_string(i) + "] initValue",
                             "declared iter_arg[" + std::to_string(i) + "]", op->span_);
 
-          CheckTypeEquality(declared_type, yield_type, "ForStmt",
+          CheckTypeEquality(declared_type, yield_type, loop_name,
                             "declared iter_arg[" + std::to_string(i) + "]",
                             "yield value[" + std::to_string(i) + "]", op->span_);
 
-          CheckTypeEquality(yield_type, return_type, "ForStmt", "yield value[" + std::to_string(i) + "]",
+          CheckTypeEquality(yield_type, return_type, loop_name, "yield value[" + std::to_string(i) + "]",
                             "return_var[" + std::to_string(i) + "]", op->span_);
         }
       }
@@ -995,67 +1000,7 @@ void TypeChecker::VisitStmt_(const ForStmtPtr& op) {
   }
 
   // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
-}
-
-void TypeChecker::VisitStmt_(const WhileStmtPtr& op) {
-  if (!op) return;
-
-  // Check condition must be ScalarType with BOOL dtype
-  if (op->condition_ && op->condition_->GetType()) {
-    CheckIsScalarType(op->condition_, "WhileStmt condition", op->span_);
-    CheckIsBoolCondition(op->condition_, "WhileStmt condition", op->span_);
-  }
-
-  // Check type consistency between iter_args initValue, yield values, and return_vars
-  if (!op->iter_args_.empty()) {
-    const auto& body = op->body_;
-
-    if (body) {
-      // Check that all three vectors have the same size
-      size_t num_iter_args = op->iter_args_.size();
-      size_t num_yield_values = body->yield_values_.size();
-      size_t num_return_vars = op->return_vars_.size();
-
-      if (num_iter_args != num_yield_values || num_iter_args != num_return_vars) {
-        std::ostringstream msg;
-        msg << "WhileStmt size mismatch: iter_args=" << num_iter_args << ", yield values=" << num_yield_values
-            << ", return_vars=" << num_return_vars;
-        RecordError(typecheck::ErrorType::SIZE_MISMATCH, msg.str(), op->span_);
-      } else {
-        // Check type consistency for each index
-        for (size_t i = 0; i < num_iter_args; ++i) {
-          const auto& iter_arg = op->iter_args_[i];
-          const auto& yield_value = body->yield_values_[i];
-          const auto& return_var = op->return_vars_[i];
-
-          if (!iter_arg || !iter_arg->initValue_ || !yield_value || !return_var) continue;
-
-          auto init_type = iter_arg->initValue_->GetType();
-          auto declared_type = iter_arg->GetType();
-          auto yield_type = yield_value->GetType();
-          auto return_type = return_var->GetType();
-
-          if (!init_type || !declared_type || !yield_type || !return_type) continue;
-
-          // Check every edge of the loop-carried type contract.
-          CheckTypeEquality(init_type, declared_type, "WhileStmt",
-                            "iter_arg[" + std::to_string(i) + "] initValue",
-                            "declared iter_arg[" + std::to_string(i) + "]", op->span_);
-
-          CheckTypeEquality(declared_type, yield_type, "WhileStmt",
-                            "declared iter_arg[" + std::to_string(i) + "]",
-                            "yield value[" + std::to_string(i) + "]", op->span_);
-
-          CheckTypeEquality(yield_type, return_type, "WhileStmt", "yield value[" + std::to_string(i) + "]",
-                            "return_var[" + std::to_string(i) + "]", op->span_);
-        }
-      }
-    }
-  }
-
-  // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
+  IRVisitor::VisitLoopStmt_(op);
 }
 
 void TypeChecker::VisitStmt_(const IfStmtPtr& op) {

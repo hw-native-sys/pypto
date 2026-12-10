@@ -180,15 +180,8 @@ class IterArgReuseOptimizer {
     const std::unordered_map<std::string, AnalysisResult>& results() const { return results_; }
 
    protected:
-    void VisitStmt_(const ForStmtPtr& op) override {
-      IRVisitor::VisitStmt_(op);  // Recurse into body first
-      if (!op->iter_args_.empty()) {
-        AnalyzeLoop(op->iter_args_, op->body_);
-      }
-    }
-
-    void VisitStmt_(const WhileStmtPtr& op) override {
-      IRVisitor::VisitStmt_(op);
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
+      IRVisitor::VisitLoopStmt_(op);  // Recurse into body first
       if (!op->iter_args_.empty()) {
         AnalyzeLoop(op->iter_args_, op->body_);
       }
@@ -377,17 +370,11 @@ class IterArgReuseOptimizer {
       if (!return_stmt) return_stmt = op;
       IRVisitor::VisitStmt_(op);
     }
-    void VisitStmt_(const ForStmtPtr& op) override {
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
       for (size_t i = 0; i < op->return_vars_.size() && i < op->iter_args_.size(); ++i) {
         return_var_to_init[op->return_vars_[i].get()] = op->iter_args_[i]->initValue_;
       }
-      IRVisitor::VisitStmt_(op);
-    }
-    void VisitStmt_(const WhileStmtPtr& op) override {
-      for (size_t i = 0; i < op->return_vars_.size() && i < op->iter_args_.size(); ++i) {
-        return_var_to_init[op->return_vars_[i].get()] = op->iter_args_[i]->initValue_;
-      }
-      IRVisitor::VisitStmt_(op);
+      IRVisitor::VisitLoopStmt_(op);
     }
   };
 
@@ -486,18 +473,14 @@ class IterArgReuseOptimizer {
       }
     }
 
-    void VisitStmt_(const ForStmtPtr& op) override {
-      VisitExpr(op->start_);
-      VisitExpr(op->stop_);
-      VisitExpr(op->step_);
-      for (const auto& ia : op->iter_args_) {
-        if (ia->initValue_) VisitExpr(ia->initValue_);
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
+      if (auto for_stmt = As<ForStmt>(op)) {
+        VisitExpr(for_stmt->start_);
+        VisitExpr(for_stmt->stop_);
+        VisitExpr(for_stmt->step_);
+      } else if (auto while_stmt = As<WhileStmt>(op)) {
+        VisitExpr(while_stmt->condition_);
       }
-      VisitControlFlowBody(op->body_);
-    }
-
-    void VisitStmt_(const WhileStmtPtr& op) override {
-      VisitExpr(op->condition_);
       for (const auto& ia : op->iter_args_) {
         if (ia->initValue_) VisitExpr(ia->initValue_);
       }
@@ -542,16 +525,10 @@ class IterArgReuseOptimizer {
         : incore_names_(incore_names), body_index_(body_index), out_(out) {}
 
    protected:
-    void VisitStmt_(const ForStmtPtr& op) override {
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
       bool prev = inside_iter_loop_;
       if (!op->iter_args_.empty()) inside_iter_loop_ = true;
-      IRVisitor::VisitStmt_(op);
-      inside_iter_loop_ = prev;
-    }
-    void VisitStmt_(const WhileStmtPtr& op) override {
-      bool prev = inside_iter_loop_;
-      if (!op->iter_args_.empty()) inside_iter_loop_ = true;
-      IRVisitor::VisitStmt_(op);
+      IRVisitor::VisitLoopStmt_(op);
       inside_iter_loop_ = prev;
     }
     void VisitStmt_(const AssignStmtPtr& op) override {
@@ -1756,15 +1733,9 @@ class SliceInputStridesOptimizer {
       IRVisitor::VisitStmt_(op);
     }
 
-    void VisitStmt_(const ForStmtPtr& op) override {
+    void VisitLoopStmt_(const LoopStmtPtr& op) override {
       auto initial = SeedLoop(op->iter_args_, op->span_);
-      IRVisitor::VisitStmt_(op);
-      FinishLoop(initial, op->body_, op->return_vars_);
-    }
-
-    void VisitStmt_(const WhileStmtPtr& op) override {
-      auto initial = SeedLoop(op->iter_args_, op->span_);
-      IRVisitor::VisitStmt_(op);
+      IRVisitor::VisitLoopStmt_(op);
       FinishLoop(initial, op->body_, op->return_vars_);
     }
 
@@ -2399,12 +2370,23 @@ class SliceInputStridesOptimizer {
       return rewritten;
     }
 
-    StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-      return RefineLoopResults(op, As<ForStmt>(IRMutator::VisitStmt_(op)));
-    }
-
-    StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-      return RefineLoopResults(op, As<WhileStmt>(IRMutator::VisitStmt_(op)));
+    StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+      auto rewritten = As<LoopStmt>(IRMutator::VisitLoopStmt_(op));
+      // The base visitor rewrites the body once using the refined IterArgs.
+      // Inspect the rewritten backedge without revisiting nested loops.
+      const auto& body = rewritten->body_;
+      auto return_vars = rewritten->return_vars_;
+      for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+        const auto& old_type = op->iter_args_[i]->GetType();
+        const auto& new_type = rewritten->iter_args_[i]->GetType();
+        if (structural_equal(old_type, new_type)) continue;
+        CHECK_SPAN(StorageTypesMatch(new_type, body->yield_values_[i]->GetType()), body->yield_span_)
+            << "AIV loop yield disagrees with its initializer after physical stride refinement";
+        if (i < op->return_vars_.size() && structural_equal(op->return_vars_[i]->GetType(), old_type)) {
+          return_vars[i] = RefineResult(op->return_vars_[i], return_vars[i], new_type);
+        }
+      }
+      return rewritten->WithLoopState(rewritten->iter_args_, body, std::move(return_vars));
     }
 
     StmtPtr VisitStmt_(const IfStmtPtr& op) override {
@@ -2498,28 +2480,6 @@ class SliceInputStridesOptimizer {
       if (structural_equal(rewritten->GetType(), type)) return rewritten;
       auto result = std::make_shared<Var>(original->name_hint_, type, original->span_);
       subs_[original.get()] = result;
-      return result;
-    }
-
-    template <typename Loop>
-    StmtPtr RefineLoopResults(const std::shared_ptr<const Loop>& original,
-                              const std::shared_ptr<const Loop>& rewritten) {
-      // The base visitor rewrites the body once using the refined IterArgs.
-      // Inspect the rewritten backedge without revisiting nested loops.
-      const auto& body = rewritten->body_;
-      auto result = MutableCopy(rewritten);
-      for (size_t i = 0; i < original->iter_args_.size(); ++i) {
-        const auto& old_type = original->iter_args_[i]->GetType();
-        const auto& new_type = rewritten->iter_args_[i]->GetType();
-        if (structural_equal(old_type, new_type)) continue;
-        CHECK_SPAN(StorageTypesMatch(new_type, body->yield_values_[i]->GetType()), body->yield_span_)
-            << "AIV loop yield disagrees with its initializer after physical stride refinement";
-        if (i < original->return_vars_.size() &&
-            structural_equal(original->return_vars_[i]->GetType(), old_type)) {
-          result->return_vars_[i] =
-              RefineResult(original->return_vars_[i], result->return_vars_[i], new_type);
-        }
-      }
       return result;
     }
 

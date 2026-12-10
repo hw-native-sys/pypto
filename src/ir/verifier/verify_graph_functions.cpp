@@ -533,19 +533,17 @@ class GraphBodyChecker : public IRVisitor {
     if (call && IsAllocation(call) && batched_.count(op.get()) == 0) AddNodes(1, 1);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    const auto [minimum, maximum] = CountSubtree([&] { IRVisitor::VisitStmt_(op); });
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const auto [minimum, maximum] = CountSubtree([&] { IRVisitor::VisitLoopStmt_(op); });
     if (maximum == 0) return;
-    auto trips = StaticTripCount(op);
-    if (!trips.has_value()) {
-      Report("launches tasks inside a loop whose trip count is not a compile-time constant.", op->span_);
-      return;
-    }
-    AddNodes(SatMul(minimum, *trips), SatMul(maximum, *trips));
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (CountSubtree([&] { IRVisitor::VisitStmt_(op); }).second != 0) {
+    if (auto for_stmt = As<ForStmt>(op)) {
+      auto trips = StaticTripCount(for_stmt);
+      if (!trips.has_value()) {
+        Report("launches tasks inside a loop whose trip count is not a compile-time constant.", op->span_);
+        return;
+      }
+      AddNodes(SatMul(minimum, *trips), SatMul(maximum, *trips));
+    } else {
       Report("launches tasks inside a while loop, whose iteration count is a runtime value.", op->span_);
     }
   }

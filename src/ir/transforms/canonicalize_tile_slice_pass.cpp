@@ -666,7 +666,7 @@ class SliceCollector : public IRVisitor {
   }
 
   /// Loop-carried windows, forward edge: bind an `IterArg` to the window its
-  /// *initializer* names.  `IRVisitor::VisitStmt_(ForStmtPtr/WhileStmtPtr)`
+  /// *initializer* names.  `IRVisitor::VisitLoopStmt_`
   /// visits `iter_args_` before `body_`, so this fires before any in-body use of
   /// the carried Var — which is exactly the confirmed defect (a window hoisted
   /// out of the K loop).
@@ -678,18 +678,12 @@ class SliceCollector : public IRVisitor {
 
   /// The loop's two remaining edges, both resolvable only once the body has been
   /// visited and every in-body definition is in `windows`.
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
-    IRVisitor::VisitStmt_(op);
-    ResolveLoopEdges(op->iter_args_, op->body_, op->return_vars_, RunsAtLeastTwice(op));
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    IRVisitor::VisitStmt_(op);
-    // A `while` trip count is not statically known, so the back edge cannot be
-    // proven to execute; only the exit edge is resolved.
-    ResolveLoopEdges(op->iter_args_, op->body_, op->return_vars_, /*back_edge_taken=*/false);
+    IRVisitor::VisitLoopStmt_(op);
+    // A while trip count cannot prove that the back edge executes.
+    auto for_stmt = As<ForStmt>(op);
+    ResolveLoopEdges(op->iter_args_, op->body_, op->return_vars_, for_stmt && RunsAtLeastTwice(for_stmt));
   }
 
   /// An if-merge names a single window only when *both* arms yield that same
@@ -1023,22 +1017,15 @@ class SliceStorageAnalysis : public IRVisitor {
     for (const auto& value : op->yield_values_) VisitExpr(value);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
     RecordLoopEdges(op->iter_args_, op->body_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    RecordLoopEdges(op->iter_args_, op->body_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     if (!op) return;
-    RecordMergeEdges(op->then_body_, op->return_vars_);
-    if (op->HasElse()) RecordMergeEdges(op->else_body_, op->return_vars_);
+    op->ForEachBody([&](const ControlFlowBodyPtr& body) { RecordMergeEdges(body, op->return_vars_); });
     IRVisitor::VisitStmt_(op);
   }
 
@@ -1266,9 +1253,6 @@ class RowWiseCoefficientMutator : public IRMutator {
     return SeqStmts::Flatten(std::move(copies), assign->span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return MaterializeCoefficientLoopInits(op); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return MaterializeCoefficientLoopInits(op); }
-
  private:
   /// A coefficient subview can have a parent's row pitch or a different native
   /// valid-shape template. Copy the scale and optional offset into aligned column tiles so
@@ -1322,8 +1306,7 @@ class RowWiseCoefficientMutator : public IRMutator {
   /// Vec TEXTRACT instruction (which requires ND); a scalar copy is legal.
   /// Remap the IterArg, not the initializer, because the original initializer
   /// may still be independently used by the body.
-  template <typename LoopStmtPtr>
-  StmtPtr MaterializeCoefficientLoopInits(const LoopStmtPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> copies;
     for (const auto& carry : op->iter_args_) {
       if (!coefficient_chain_.count(carry.get())) continue;
@@ -1350,7 +1333,7 @@ class RowWiseCoefficientMutator : public IRMutator {
       var_remap_[carry.get()] =
           std::make_shared<IterArg>(carry->name_hint_, materialized->GetType(), materialized, carry->span_);
     }
-    auto loop = IRMutator::VisitStmt_(op);
+    auto loop = IRMutator::VisitLoopStmt_(op);
     if (copies.empty()) return loop;
     copies.push_back(loop);
     return SeqStmts::Flatten(std::move(copies), op->span_);
@@ -1552,10 +1535,6 @@ class CanonicalizeMutator : public IRMutator {
     // A deferred Vec copy feeding a yield still belongs to the trailing split region.
     return transform_utils::AppendInTrailingScope(yield->WithYieldValues(std::move(new_values)), extracts);
   }
-
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return MaterializeLoopInitsAndVisit(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return MaterializeLoopInitsAndVisit(op); }
 
  private:
   struct MaterializedCall {
@@ -1905,8 +1884,7 @@ class CanonicalizeMutator : public IRMutator {
   /// Materialize unaligned slice initializers before a loop and substitute the
   /// fresh aligned buffers through that loop's IterArgs.  Yield operand handling
   /// above performs the same conversion for values carried to later iterations.
-  template <typename LoopStmtPtr>
-  StmtPtr MaterializeLoopInitsAndVisit(const LoopStmtPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> extracts;
     std::vector<const Expr*> remapped_sources;
     for (const auto& iter_arg : op->iter_args_) {
@@ -1919,7 +1897,7 @@ class CanonicalizeMutator : public IRMutator {
       remapped_sources.push_back(init.get());
     }
 
-    auto new_loop = IRMutator::VisitStmt_(op);
+    auto new_loop = IRMutator::VisitLoopStmt_(op);
     for (const auto* source : remapped_sources) var_remap_.erase(source);
     if (extracts.empty()) return new_loop;
     extracts.push_back(new_loop);

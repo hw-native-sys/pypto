@@ -256,29 +256,25 @@ class RegionChecker : public IRVisitor {
         }
       }
     }
-    const auto previous = yield_region_;
-    yield_region_ = region_;
-    if (collecting_) {
-      owners_.emplace(op->loop_var_.get(), region_);
-      for (const auto& arg : op->iter_args_) RecordControlFlowValue(arg);
-      for (const auto& var : op->return_vars_) RecordControlFlowValue(var);
-    }
-    IRVisitor::VisitStmt_(op);
+    if (collecting_) owners_.emplace(op->loop_var_.get(), region_);
+    VisitLoopStmt_(op);
     if (hardware_loop) --hardware_loop_depth_;
     empty_hardware_loop_ = previous_empty;
-    yield_region_ = previous;
   }
   void VisitStmt_(const WhileStmtPtr& op) override {
     // Check lexical containment, including while nested under if/for. The
     // two ownership walks must report this unsupported statement only once.
     if (collecting_ && region_) Error("WhileStmt is not supported inside RegScope", op->span_);
+    VisitLoopStmt_(op);
+  }
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     const auto previous = yield_region_;
     yield_region_ = region_;
     if (collecting_) {
       for (const auto& arg : op->iter_args_) RecordControlFlowValue(arg);
       for (const auto& var : op->return_vars_) RecordControlFlowValue(var);
     }
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     yield_region_ = previous;
   }
   void VisitControlFlowBody(const ControlFlowBodyPtr& op) override {

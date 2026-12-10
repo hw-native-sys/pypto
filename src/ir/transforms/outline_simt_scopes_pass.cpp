@@ -72,14 +72,9 @@ class RegionIndex : public IRVisitor {
     }
     IRVisitor::VisitStmt_(stmt);
   }
-  void VisitStmt_(const ForStmtPtr& stmt) override {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     const auto begin = next_binding_;
-    IRVisitor::VisitStmt_(stmt);
-    loop_ranges_[stmt.get()] = {begin, next_binding_};
-  }
-  void VisitStmt_(const WhileStmtPtr& stmt) override {
-    const auto begin = next_binding_;
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
     loop_ranges_[stmt.get()] = {begin, next_binding_};
   }
   void VisitStmt_(const SimtScopeStmtPtr& scope) override {
@@ -104,17 +99,10 @@ class RegionIndex : public IRVisitor {
 
 class RegionControlChecker : public IRVisitor {
  protected:
-  void VisitStmt_(const ForStmtPtr& stmt) override {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     ++loop_depth_;
     ++yield_depth_;
-    IRVisitor::VisitStmt_(stmt);
-    --yield_depth_;
-    --loop_depth_;
-  }
-  void VisitStmt_(const WhileStmtPtr& stmt) override {
-    ++loop_depth_;
-    ++yield_depth_;
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
     --yield_depth_;
     --loop_depth_;
   }
@@ -197,20 +185,14 @@ class StoragePermissions : public IRVisitor {
     UniteSource(stmt->var_, stmt->value_);
   }
 
-  void VisitStmt_(const ForStmtPtr& stmt) override {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     Carries(stmt->iter_args_, stmt->return_vars_);
-    IRVisitor::VisitStmt_(stmt);
-    YieldRoots(stmt->body_, stmt->return_vars_);
-  }
-  void VisitStmt_(const WhileStmtPtr& stmt) override {
-    Carries(stmt->iter_args_, stmt->return_vars_);
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
     YieldRoots(stmt->body_, stmt->return_vars_);
   }
   void VisitStmt_(const IfStmtPtr& stmt) override {
     IRVisitor::VisitStmt_(stmt);
-    YieldRoots(stmt->then_body_, stmt->return_vars_);
-    if (stmt->HasElse()) YieldRoots(stmt->else_body_, stmt->return_vars_);
+    stmt->ForEachBody([&](const ControlFlowBodyPtr& body) { YieldRoots(body, stmt->return_vars_); });
   }
 
  private:
@@ -363,8 +345,6 @@ class ScopeOutliner : public IRMutator {
     bindings_ = JoinBindings(incoming, then_bindings, bindings_);
     return result;
   }
-  StmtPtr VisitStmt_(const ForStmtPtr& stmt) override { return VisitLoop(stmt); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& stmt) override { return VisitLoop(stmt); }
   StmtPtr VisitStmt_(const RegScopeStmtPtr& scope) override {
     ++reg_depth_;
     auto result = IRMutator::VisitStmt_(scope);
@@ -514,8 +494,7 @@ class ScopeOutliner : public IRMutator {
     node->right = JoinBindings(incoming ? incoming->right : nullptr, left->right, right->right);
     return node;
   }
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& stmt) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     std::vector<bool> seed_initialized;
     for (const auto& arg : stmt->iter_args_) {
       seed_initialized.push_back(InitializedExpression(arg->initValue_));
@@ -536,7 +515,7 @@ class ScopeOutliner : public IRMutator {
       storage->loop_carry = true;
       carries.push_back(std::move(storage));
     }
-    auto result = IRMutator::VisitStmt_(stmt);
+    auto result = IRMutator::VisitLoopStmt_(stmt);
     const auto& yield = stmt->body_;
     // Evaluate every backedge before checking requirements: a later yield may
     // consume an earlier carry's proof (including through a Tile expression).

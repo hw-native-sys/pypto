@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/ir/kind_traits.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
@@ -52,15 +53,10 @@ class BreakContinueVerifier : public IRVisitor {
   explicit BreakContinueVerifier(std::vector<Diagnostic>& diagnostics) : diagnostics_(diagnostics) {}
 
  protected:
-  void VisitStmt_(const ForStmtPtr& op) override {
-    loop_kind_stack_.push_back(op->kind_);
-    IRVisitor::VisitStmt_(op);
-    loop_kind_stack_.pop_back();
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    loop_kind_stack_.push_back(ForKind::Sequential);
-    IRVisitor::VisitStmt_(op);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto for_stmt = As<ForStmt>(op);
+    loop_kind_stack_.push_back(for_stmt ? for_stmt->kind_ : ForKind::Sequential);
+    IRVisitor::VisitLoopStmt_(op);
     loop_kind_stack_.pop_back();
   }
 

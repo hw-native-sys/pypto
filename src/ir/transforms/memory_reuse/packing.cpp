@@ -158,14 +158,9 @@ class PipelineOriginCollector : public IRVisitor {
   // must not re-expand the initializer chains of enclosing loops.
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
 
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
  private:

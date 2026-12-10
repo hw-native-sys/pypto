@@ -100,8 +100,7 @@ class NoNestedCallVerifier : public IRVisitor {
   void VisitExpr_(const SubmitPtr& op) override;
   [[nodiscard]] bool ShouldVisitScopeAttr(const std::string& key) const override;
   void VisitStmt_(const IfStmtPtr& op) override;
-  void VisitStmt_(const ForStmtPtr& op) override;
-  void VisitStmt_(const WhileStmtPtr& op) override;
+  void VisitLoopStmt_(const LoopStmtPtr& op) override;
 
  private:
   std::vector<Diagnostic>& diagnostics_;
@@ -223,48 +222,39 @@ void NoNestedCallVerifier::VisitStmt_(const IfStmtPtr& op) {
   IRVisitor::VisitStmt_(op);
 }
 
-void NoNestedCallVerifier::VisitStmt_(const ForStmtPtr& op) {
+void NoNestedCallVerifier::VisitLoopStmt_(const LoopStmtPtr& op) {
   if (!op) return;
 
-  // Check if range expressions are calls
-  if (As<Call>(op->start_)) {
-    RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
-                "For loop start expression cannot be a call expression", op->start_->span_);
-  }
-  if (As<Call>(op->stop_)) {
-    RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
-                "For loop stop expression cannot be a call expression", op->stop_->span_);
-  }
-  if (As<Call>(op->step_)) {
-    RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
-                "For loop step expression cannot be a call expression", op->step_->span_);
-  }
-
-  // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
-}
-
-void NoNestedCallVerifier::VisitStmt_(const WhileStmtPtr& op) {
-  if (!op) return;
-
-  if (preserve_while_conditions_) {
-    // FlattenCallExpr preserves the entire SIMT condition for per-iteration
-    // evaluation in scf.while's before region. Only that expression is exempt:
-    // loop bodies (including nested loops) retain the three-address contract.
-    for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
-    VisitControlFlowBody(op->body_);
-    for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
-    return;
+  if (auto for_stmt = As<ForStmt>(op)) {
+    if (As<Call>(for_stmt->start_)) {
+      RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
+                  "For loop start expression cannot be a call expression", for_stmt->start_->span_);
+    }
+    if (As<Call>(for_stmt->stop_)) {
+      RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
+                  "For loop stop expression cannot be a call expression", for_stmt->stop_->span_);
+    }
+    if (As<Call>(for_stmt->step_)) {
+      RecordError(nested_call::ErrorType::CALL_IN_FOR_RANGE,
+                  "For loop step expression cannot be a call expression", for_stmt->step_->span_);
+    }
+  } else if (auto while_stmt = As<WhileStmt>(op)) {
+    if (preserve_while_conditions_) {
+      // FlattenCallExpr preserves the entire SIMT condition for per-iteration
+      // evaluation in scf.while's before region. Only that expression is exempt:
+      // loop bodies (including nested loops) retain the three-address contract.
+      for (const auto& iter_arg : op->iter_args_) VisitExpr(iter_arg);
+      VisitControlFlowBody(op->body_);
+      for (const auto& return_var : op->return_vars_) VisitExpr(return_var);
+      return;
+    }
+    if (As<Call>(while_stmt->condition_)) {
+      RecordError(nested_call::ErrorType::CALL_IN_WHILE_CONDITION,
+                  "While loop condition cannot be a call expression", while_stmt->condition_->span_);
+    }
   }
 
-  // Check if condition is a call
-  if (As<Call>(op->condition_)) {
-    RecordError(nested_call::ErrorType::CALL_IN_WHILE_CONDITION,
-                "While loop condition cannot be a call expression", op->condition_->span_);
-  }
-
-  // Continue with default traversal
-  IRVisitor::VisitStmt_(op);
+  IRVisitor::VisitLoopStmt_(op);
 }
 
 }  // namespace

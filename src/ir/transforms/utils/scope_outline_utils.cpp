@@ -261,20 +261,16 @@ class ParamReadCollector : public IRVisitor {
     VisitExpr(op->value_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    // ``loop_var_``, ``iter_args_`` and ``return_vars_`` are definitions at the
-    // loop header; only the bounds and the iter-arg inits are reads.
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    for (const auto& iter_arg : op->iter_args_) {
-      if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    // The induction variable, carries and results are definitions. Visit only
+    // the bounds or condition, carry initializers, and body as reads.
+    if (auto for_stmt = As<ForStmt>(op)) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      VisitExpr(while_stmt->condition_);
     }
-    VisitControlFlowBody(op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    VisitExpr(op->condition_);
     for (const auto& iter_arg : op->iter_args_) {
       if (iter_arg && iter_arg->initValue_) VisitExpr(iter_arg->initValue_);
     }
@@ -747,27 +743,22 @@ class UpwardExposedUseCollector : public IRVisitor {
     Define(op->var_);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     // iter_arg init values are evaluated in the enclosing scope.
     for (const auto& ia : op->iter_args_) {
       if (ia->initValue_) VisitExpr(ia->initValue_);
     }
-    Define(op->loop_var_);
+    auto for_stmt = As<ForStmt>(op);
+    if (for_stmt) Define(for_stmt->loop_var_);
     for (const auto& rv : op->return_vars_) Define(rv);
     for (const auto& ia : op->iter_args_) Define(ia);
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    VisitControlFlowBody(op->body_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    for (const auto& ia : op->iter_args_) {
-      if (ia->initValue_) VisitExpr(ia->initValue_);
+    if (for_stmt) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      VisitExpr(while_stmt->condition_);
     }
-    for (const auto& rv : op->return_vars_) Define(rv);
-    for (const auto& ia : op->iter_args_) Define(ia);
-    VisitExpr(op->condition_);
     VisitControlFlowBody(op->body_);
   }
 

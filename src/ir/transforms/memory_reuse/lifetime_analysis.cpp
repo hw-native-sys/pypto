@@ -275,12 +275,7 @@ class LifetimeAnalyzer : public IRVisitor {
     }
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    ProcessLoopBody(op->iter_args_, op->body_);
-    RegisterReturnVars(op->iter_args_, op->return_vars_);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     ProcessLoopBody(op->iter_args_, op->body_);
     RegisterReturnVars(op->iter_args_, op->return_vars_);
   }
