@@ -69,6 +69,10 @@ class CacheStats:
     binary_builds: int = 0
     lookup_ns: int = 0
     build_ns: int = 0
+    preparation_requests: int = 0
+    preparation_hits: int = 0
+    preparation_builds: int = 0
+    preparation_bypasses: int = 0
 
 
 _lock = threading.Lock()

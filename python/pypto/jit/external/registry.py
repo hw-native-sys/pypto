@@ -12,8 +12,13 @@
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from threading import RLock
 
+from pypto._cache_config import CacheConfig
+from pypto._identity import ToolchainIdentity
+
+from .cache import prepare_cached
 from .contracts import KernelRequest, PreparedKernel
 from .identity import _hash, preparation_key
 from .protocols import CapturedInputs, CapturingKernelProvider
@@ -64,8 +69,30 @@ class CapturedKernel:
         """Return no reusable identity when the provider cannot capture all inputs."""
         return preparation_key(self.request, self.inputs.identity)
 
-    def prepare(self) -> PreparedKernel:
-        """Prepare afresh; persistent reuse belongs to the existing artifact store."""
+    def prepare(
+        self,
+        *,
+        cache_config: CacheConfig | None = None,
+        platform: str | None = None,
+        runtime_name: str | None = None,
+        toolchain: ToolchainIdentity | None = None,
+        bridge_identity: str | tuple[str, ...] | None = None,
+        force_rebuild: bool = False,
+        private_root: Path | None = None,
+    ) -> PreparedKernel:
+        """Prepare owned bytes under the effective cache policy."""
+        return prepare_cached(
+            self,
+            cache_config=cache_config,
+            platform=platform,
+            runtime_name=runtime_name,
+            toolchain=toolchain,
+            bridge_identity=bridge_identity,
+            force_rebuild=force_rebuild,
+            private_root=private_root,
+        )
+
+    def _prepare_uncached(self) -> PreparedKernel:
         prepared = self._provider.prepare(self.inputs, self.request)
         validate_prepared(prepared)
         # Dataclass equality would treat constant True, 1 and 1.0 as equal.

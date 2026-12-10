@@ -18,10 +18,11 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from pypto.jit._source import cache_in_snapshot
 
-from .protocols import ExternalJITBinding
+from .protocols import ContentIdentifiedJITBinding, ExternalJITBinding, supports_content_cache
 from .validation import ContractError
 
 if TYPE_CHECKING:
+    from pypto.backend.external_bridge import ExternalTask
     from pypto.jit.decorator import JITFunction
     from pypto.jit.specializer import SpecializeContext
     from pypto.pypto_core.passes import RuntimeKind
@@ -62,12 +63,36 @@ class _OwnedBinding:
         self, context: "SpecializeContext", platform: str, runtime: "RuntimeKind", output_dir: str
     ) -> None:
         self.binding.prepare(context, platform, runtime, output_dir)
+        self._set_source(context)
+
+    @staticmethod
+    def _set_source(context: "SpecializeContext") -> None:
         # Metadata is now normalized and validated. Classify inferred tensors
         # for the ordinary extern emitter; scalar dtypes already live in context.
         parameters = [
             f"{name}: pl.Tensor" if name in context.tensor_meta else name for name in context.param_names
         ]
         context.source = f"def native_kernel({', '.join(parameters)}):\n    ...\n"
+
+
+@dataclass(frozen=True)
+class _OwnedContentBinding(_OwnedBinding):
+    binding: ContentIdentifiedJITBinding
+
+    def supports_content_cache(self) -> bool:
+        return supports_content_cache(self.binding)
+
+    def prepare_task(
+        self, context: "SpecializeContext", platform: str, runtime: "RuntimeKind"
+    ) -> "ExternalTask":
+        return self.binding.prepare_task(context, platform, runtime)
+
+    def attach_task(self, context: "SpecializeContext", task: "ExternalTask", output_dir: str) -> None:
+        self.binding.attach_task(context, task, output_dir)
+        self._set_source(context)
+
+    def task_identity(self, task: "ExternalTask") -> tuple[Any, ...]:
+        return self.binding.task_identity(task)
 
 
 def _providers() -> tuple[JITProvider, ...]:
@@ -118,7 +143,11 @@ def _discover(identity: _Identity) -> "JITFunction | None":
         namespace["native_kernel"],
         func_type="extern",
         external_core_type="mixed",
-        external_binding=_OwnedBinding(declaration.binding, directory),
+        external_binding=(
+            _OwnedContentBinding(declaration.binding, directory)
+            if supports_content_cache(declaration.binding)
+            else _OwnedBinding(declaration.binding, directory)
+        ),
     )
 
 

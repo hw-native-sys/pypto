@@ -11,11 +11,12 @@
 """Provider boundaries for direct preparation and immutable input capture."""
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard
 
 from .contracts import KernelRequest, PreparationIdentity, PreparedKernel
 
 if TYPE_CHECKING:
+    from pypto.backend.external_bridge import ExternalTask
     from pypto.jit.specializer import SpecializeContext
     from pypto.pypto_core.passes import RuntimeKind
 
@@ -31,6 +32,25 @@ class ExternalJITBinding(Protocol):
     def prepare(
         self, context: "SpecializeContext", platform: str, runtime: "RuntimeKind", output_dir: str
     ) -> None: ...
+
+
+class ContentIdentifiedJITBinding(ExternalJITBinding, Protocol):
+    """Export immutable task content before lookup and attach it only on generation."""
+
+    def prepare_task(
+        self, context: "SpecializeContext", platform: str, runtime: "RuntimeKind"
+    ) -> "ExternalTask": ...
+
+    def attach_task(self, context: "SpecializeContext", task: "ExternalTask", output_dir: str) -> None: ...
+
+    def task_identity(self, task: "ExternalTask") -> tuple[Any, ...]: ...
+
+
+def supports_content_cache(binding: ExternalJITBinding) -> TypeGuard[ContentIdentifiedJITBinding]:
+    supported = getattr(binding, "supports_content_cache", None)
+    return all(
+        callable(getattr(binding, name, None)) for name in ("prepare_task", "attach_task", "task_identity")
+    ) and (supported is None or (callable(supported) and supported() is True))
 
 
 @dataclass(frozen=True)

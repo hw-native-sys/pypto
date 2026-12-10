@@ -92,6 +92,7 @@ from ._signature_variants import build_contexts as _build_signature_contexts
 from ._source import cache_in_snapshot, capture_namespaces
 from ._toolchain import SdkRoot, classify_include_dir, identified_sdk_roots
 from .cache import CacheKey, compute_source_hash, make_cache_key
+from .external.protocols import supports_content_cache
 from .specializer import (
     DynDim,
     SpecializeContext,
@@ -106,7 +107,8 @@ from .specializer import (
 )
 
 if TYPE_CHECKING:
-    from pypto.jit.external.protocols import ExternalJITBinding
+    from pypto.backend.external_bridge import ExternalTask
+    from pypto.jit.external.protocols import ContentIdentifiedJITBinding, ExternalJITBinding
     from pypto.runtime.kernel.session import KernelConfig
 
 # ---------------------------------------------------------------------------
@@ -148,7 +150,9 @@ def _ptoas_available() -> bool:
     return find_ptoas_binary() is not None
 
 
-def _request_source_hash(source_hash: str, constexpr_records: Sequence[tuple[Any, ...]]) -> str:
+def _request_source_hash(
+    source_hash: str, constexpr_records: Sequence[tuple[Any, ...]], external_identities: tuple[Any, ...] = ()
+) -> str:
     """Fold this request's constexpr bindings into the function's source hash.
 
     A ``pl.constexpr`` argument reaches the generated program exactly as a
@@ -169,11 +173,14 @@ def _request_source_hash(source_hash: str, constexpr_records: Sequence[tuple[Any
         source_hash: The function's own hash, from ``JITFunction._get_source_hash``
         constexpr_records: ``(index, module, qualname, param, folded text)`` per
             resolved constexpr binding, in a deterministic order
+        external_identities: Indexed identities of verified external task variants.
 
     Returns:
-        ``source_hash`` unchanged when there are no constexpr bindings, so a
+        ``source_hash`` unchanged when there are no constexpr or external bindings, so a
         kernel without them keeps the identity it had before they existed
     """
+    if external_identities:
+        source_hash = digest_record((source_hash, external_identities))
     if not constexpr_records:
         return source_hash
     return compute_source_hash([source_hash, json.dumps(list(constexpr_records), separators=(",", ":"))])
@@ -431,8 +438,11 @@ def _python_source(func: Any) -> str:
 def _wrapper_call_wiring(
     functions: "Sequence[JITFunction]", bindings: Sequence[Sequence[_call_binding.DepBinding]]
 ) -> tuple[tuple[int, str, int], ...]:
-    """Fingerprint distinct wrappers of one callable without serializing IDs."""
-    if len({id(function._func) for function in functions}) == len(functions):
+    """Identify which wrapper each call name resolves to without serializing IDs."""
+    # Discovered declarations may have identical signatures. Rebinding one alias
+    # can change its target while preserving the list/order of verified exports.
+    distinct_callables = len({id(fn._func) for fn in functions}) == len(functions)
+    if distinct_callables and all(fn._external_binding is None for fn in functions):
         return ()
     positions = {id(function): index for index, function in enumerate(functions)}
     return tuple(
@@ -1250,6 +1260,9 @@ class JITFunction:
             if _preflight is not None:
                 _preflight(parsed, ordered_args)
 
+        contexts: list[SpecializeContext] | None = None
+        prepared_tasks: dict[int, tuple[ContentIdentifiedJITBinding, ExternalTask]] = {}
+
         def build(**overrides: Any) -> Any:
             record_stats(generation_builds=1)
             with time_stage("build_ns"):
@@ -1261,6 +1274,11 @@ class JITFunction:
                     pl,
                     **(compile_kwargs | overrides),
                     **(
+                        {"_contexts": contexts, "_prepared_tasks": prepared_tasks}
+                        if contexts is not None
+                        else {}
+                    ),
+                    **(
                         {
                             "_contract": _contract,
                             "_preflight": preflight,
@@ -1270,13 +1288,36 @@ class JITFunction:
                     ),
                 )
 
-        # Direct providers retain live inputs without a complete capture identity.
-        # Neither an L1 hit nor a persistent artifact may skip preparation.
-        if bypass_cache or any(f._external_binding is not None for f in [self, *self._get_dep_graph()[0]]):
-            if _lookup_only:
-                raise RuntimeError("Kernel capture cannot request recompilation; prepare outside capture")
+        bindings = [
+            binding for f in [self, *self._get_deps()] if (binding := f._external_binding) is not None
+        ]
+        if _lookup_only and (bypass_cache or bindings):
+            raise RuntimeError("Kernel capture cannot request recompilation; prepare outside capture")
+        if bypass_cache or not all(supports_content_cache(binding) for binding in bindings):
             record_stats(forced_rebuilds=1)
             return build(), ordered_args, run_config
+
+        # Even an L1 hit must identify the live DSL export. Retain each variant
+        # so generation consumes exactly the bytes used to select its cache key.
+        if bindings:
+            contexts = self._build_contexts(
+                specialization.tensor_meta,
+                specialization.scalar_dtypes,
+                specialization.constexpr_values,
+                specialization.per_func_dyn,
+            )
+            for index, ctx in enumerate(contexts):
+                binding = ctx.external_binding
+                if binding is not None:
+                    assert supports_content_cache(binding)
+                    prepared_tasks[index] = (binding, binding.prepare_task(ctx, target_platform, runtime))
+        external_identities = tuple(
+            (idx, binding.task_identity(task)) for idx, (binding, task) in prepared_tasks.items()
+        )
+
+        def persistent_source() -> str:
+            source = self._persistent_source_digest(sdk_roots=sdk_roots)
+            return digest_record((source, external_identities)) if external_identities else source
 
         # Resolved before the key rather than during ``build()``: a dep's
         # compile-time value is part of what gets compiled, so the key has to
@@ -1288,11 +1329,12 @@ class JITFunction:
             # Both parts of the artifact key must use the same SDK identities.
             # The ordinary in-memory source hash recursively reads all includes.
             sdk_roots = identified_sdk_roots()
-            persistent_digest = self._persistent_source_digest(sdk_roots=sdk_roots)
+            persistent_digest = persistent_source()
         key = make_cache_key(
             source_hash=_request_source_hash(
                 persistent_digest or self._get_source_hash(),
                 self._constexpr_identity_records(constexpr_bindings),
+                () if persistent_digest is not None else external_identities,
             ),
             param_names=specialization.param_names,
             tensor_shapes={n: m.static_shape() for n, m in specialization.tensor_meta.items()},
@@ -1331,7 +1373,7 @@ class JITFunction:
                     key,
                     cache_config,
                     build,
-                    self._persistent_source_digest,
+                    persistent_source,
                     target=PersistentTarget(
                         platform=target_platform,
                         runtime_name=runtime_implementation_name(runtime, target_platform),
@@ -1362,7 +1404,8 @@ class JITFunction:
                     _python_source(fn._func),
                     fn._func.__module__,
                     fn._func.__qualname__,
-                    fn._func.__code__.co_filename,
+                    # Discovered declarations live in request-private temporary files.
+                    None if fn._external_binding is not None else fn._func.__code__.co_filename,
                     fn._func.__code__.co_firstlineno,
                     fn._func_type,
                     str(fn._level),
@@ -1730,7 +1773,10 @@ class JITFunction:
 
         contract = ir_compile_kwargs.pop("_contract", None)
         preflight = ir_compile_kwargs.pop("_preflight", None)
-        contexts = self._build_contexts(tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn)
+        contexts = ir_compile_kwargs.pop("_contexts", None)
+        prepared_tasks = ir_compile_kwargs.pop("_prepared_tasks", {})
+        if contexts is None:
+            contexts = self._build_contexts(tensor_meta, scalar_dtypes, constexpr_values, per_func_dyn)
         class_name = f"_jit_{self.__name__}"
         if any(ctx.external_binding is not None for ctx in contexts):
             if ir_compile_kwargs.get("output_dir") is None:
@@ -1739,8 +1785,11 @@ class JITFunction:
                 ir_compile_kwargs["backend_type"], ir_compile_kwargs["execution_mode"]
             )
             runtime = ir_compile_kwargs.get("runtime", _resolve_runtime())
-            for ctx in contexts:
-                if ctx.external_binding is not None:
+            for index, ctx in enumerate(contexts):
+                if index in prepared_tasks:
+                    binding, task = prepared_tasks[index]
+                    binding.attach_task(ctx, task, ir_compile_kwargs["output_dir"])
+                elif ctx.external_binding is not None:
                     ctx.external_binding.prepare(ctx, platform, runtime, ir_compile_kwargs["output_dir"])
         specializer = Specializer(class_name, contexts)
         source = specializer.specialize()

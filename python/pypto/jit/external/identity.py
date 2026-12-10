@@ -48,6 +48,13 @@ def _hash(value: object) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _normalized_request(request: KernelRequest) -> KernelRequest:
+    """Named inputs are unordered. Physical and logical parameter order is significant."""
+    return replace(
+        request, constants=tuple(sorted(request.constants)), options=tuple(sorted(request.options))
+    )
+
+
 def preparation_key(request: KernelRequest, identity: PreparationIdentity) -> str | None:
     """Return no reusable key when source/dependency identity is incomplete.
 
@@ -59,10 +66,7 @@ def preparation_key(request: KernelRequest, identity: PreparationIdentity) -> st
     validate_identity(identity)
     if not identity.complete:
         return None
-    normalized = replace(
-        request, constants=tuple(sorted(request.constants)), options=tuple(sorted(request.options))
-    )
-    return _hash((normalized, identity))
+    return _hash((_normalized_request(request), identity))
 
 
 def prepared_digest(prepared: PreparedKernel) -> str:
@@ -72,11 +76,7 @@ def prepared_digest(prepared: PreparedKernel) -> str:
     and effective build options. This digest alone is not an executable key.
     """
     validate_prepared(prepared)
-    normalized_request = replace(
-        prepared.request,
-        constants=tuple(sorted(prepared.request.constants)),
-        options=tuple(sorted(prepared.request.options)),
-    )
+    normalized_request = _normalized_request(prepared.request)
     artifact = replace(
         prepared.artifact, files=tuple(sorted(prepared.artifact.files, key=lambda file: file.path))
     )

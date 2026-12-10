@@ -68,9 +68,17 @@ def test_config_capture_is_immutable(tmp_path, monkeypatch):
 def test_statistics_are_thread_safe_snapshots():
     before = pypto.cache_stats()
     with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(lambda _: record_stats(requests=1), range(100)))
+        list(
+            pool.map(
+                lambda _: record_stats(requests=1, preparation_requests=1, preparation_builds=1), range(100)
+            )
+        )
     after = pypto.cache_stats()
     assert after.requests - before.requests == 100
+    assert after.preparation_requests - before.preparation_requests == 100
+    assert after.preparation_builds - before.preparation_builds == 100
+    assert after.preparation_hits == before.preparation_hits
+    assert after.preparation_bypasses == before.preparation_bypasses
     assert pypto.cache_stats() == after
     with pytest.raises(FrozenInstanceError):
         setattr(after, "requests", 0)
