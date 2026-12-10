@@ -20,13 +20,17 @@ that dir to ``sys.path`` so this device-free unit test can import it directly.
 
 import importlib
 import json
+import os
 import queue
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
+import yaml
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
@@ -425,6 +429,203 @@ def test_fused_compile_records_sdma_capability(tmp_path, stub_device_runner):
         artifact = test_runner._fused_compile_task(tc, tmp_path, "a2a3", False, False)
 
     assert artifact.enable_sdma is True
+
+
+@pytest.mark.parametrize("raw", ["", "1", "1,01", "4,4", "0,2,7", "-1,2", "a,1", "1,", "0-1"])
+def test_device_workers_reject_invalid_allocation(raw):
+    workers = importlib.import_module("harness.device_workers")
+    with pytest.raises(pytest.UsageError, match="2 distinct device IDs"):
+        workers.allocated_devices(raw, 2)
+
+
+@pytest.fixture
+def fake_device_queue(tmp_path, monkeypatch):
+    """Record allocation arguments and run the requested shell payload using synthetic IDs."""
+    submit_log = tmp_path / "submissions"
+    submit = tmp_path / "task-submit"
+    submit.write_text(
+        "#!/usr/bin/env bash\n"
+        "set -eu\n"
+        'echo "${*:1:9}" >> "$SUBMIT_LOG"\n'
+        'export TASK_DEVICE="$IDS"\n'
+        'exec bash -c "${10}"\n'
+    )
+    submit.chmod(0o755)
+    monkeypatch.setenv("SUBMIT_LOG", str(submit_log))
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONPATH", str(_ST_DIR.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
+    return submit_log
+
+
+@pytest.mark.parametrize(
+    ("ids", "expected_status", "reuse"), [("7,2", 0, False), ("5", 1, False), ("2,7", 0, True)]
+)
+def test_device_workers_submit_once_and_bind_real_xdist_workers(
+    tmp_path, monkeypatch, fake_device_queue, ids, expected_status, reuse
+):
+    """Run the ST plugin and xdist against a fake queue; never open a device."""
+    count = len(ids.split(","))
+    case = tmp_path / "test worker binding.py"
+    case.write_text(
+        "import os\nfrom pathlib import Path\nimport pytest\n"
+        '@pytest.mark.parametrize("item", range(8))\n'
+        "def test_binding(item, device_ids, test_config, worker_id):\n"
+        "    device = int(os.environ['TASK_DEVICE'])\n"
+        "    assert device_ids == [device] and test_config.device_id == device\n"
+        "    Path(worker_id).write_text(str(device))\n"
+        "    assert os.environ['FAIL_ONE'] != '1' or item != 0\n"
+    )
+    # A CPU queue job can expose an empty TASK_DEVICE before requesting cards.
+    monkeypatch.setenv("TASK_DEVICE", ids if reuse else "")
+    monkeypatch.setenv("IDS", ids)
+    monkeypatch.setenv("FAIL_ONE", str(expected_status))
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            f"--device-workers={count}",
+            "--task-queue-timeout=25",
+            "--task-max-time=10",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == expected_status, result.stdout + result.stderr
+    if reuse:
+        assert not fake_device_queue.exists()
+    else:
+        assert fake_device_queue.read_text().splitlines() == [
+            f"--device auto --device-num {count} --timeout 25 --max-time 10 --run"
+        ]
+    assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
+
+
+def test_a5_workflow_runs_both_suites_in_one_allocation(tmp_path, monkeypatch, fake_device_queue):
+    workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
+    job = workflow["jobs"]["onboard-tests-a5"]
+    steps = job["steps"]
+    (onboard,) = [step for step in steps if "--device-workers=" in step.get("run", "")]
+    for prepare in ("prepare", "reg-extended-build"):
+        assert next(i for i, step in enumerate(steps) if step.get("id") == prepare) < steps.index(onboard)
+
+    # Run the workflow body through real pytest/xdist/forked with a tiny mixed suite.
+    (tmp_path / "activate.sh").touch()
+    for name in ("vf", "reg", "cases", "vpto"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "cases/prepared.json").write_text("[]")
+    (tmp_path / "test_ops.py").write_text(
+        "import os\ndef test_operator(test_config):\n"
+        "    assert test_config.device_id == int(os.environ['TASK_DEVICE'])\n"
+    )
+    (tmp_path / "vpto/test_suite.py").write_text(
+        "import os\n"
+        "worker_pid = os.getpid()\n"
+        "def test_persistent(): assert os.getpid() != worker_pid\n"
+        "def test_reg_extended_onboard():\n"
+        "    assert os.getpid() != worker_pid\n"
+        "    assert False, 'injected register failure'\n"
+        "def test_build_only(): assert False, 'unexpected selection'\n"
+    )
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
+    monkeypatch.setenv("TASK_DEVICE", "")
+    monkeypatch.setenv("IDS", "7,2")
+    monkeypatch.setenv("A5_DEVICE_WORKERS", "2")
+    monkeypatch.setenv("A5_TEST_PATHS", "test_ops.py\nvpto")
+    monkeypatch.setenv("A5_TEST_FILTER", job["env"]["A5_TEST_FILTER"])
+    monkeypatch.setenv("OUTPUT", str(tmp_path))
+    # The workflow invokes python by name after sourcing activate.sh.
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    result = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", onboard["run"]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=90,
+    )
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    assert fake_device_queue.read_text().splitlines() == [
+        "--device auto --device-num 2 --timeout 7200 --max-time 3600 --run"
+    ]
+    report = tmp_path / "vf/junit.xml"
+    assert report.read_bytes() == (tmp_path / "reg/junit.xml").read_bytes()
+    cases = {node.attrib["name"]: node.find("failure") for node in ET.parse(report).iter("testcase")}
+    assert set(cases) == {"test_operator", "test_persistent", "test_reg_extended_onboard"}
+    assert cases["test_operator"] is None and cases["test_persistent"] is None
+    failure = cases["test_reg_extended_onboard"]
+    assert failure is not None and "injected register failure" in failure.attrib["message"]
+
+
+@pytest.mark.parametrize("compile_error", [None, "bad kernel"])
+def test_prepare_only_publishes_complete_cases_without_device(tmp_path, monkeypatch, compile_error):
+    case = _planner_case()
+    case.get_platform = lambda: "a5"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a5")
+    artifact = test_runner.CompileArtifact(tmp_path / key, "a5", error=compile_error)
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(test_runner, "_fused_compile_task", return_value=artifact),
+        patch.object(test_runner, "_pool_submitter") as execute,
+    ):
+        try:
+            kwargs = dict(
+                test_cases=[case],
+                cache_dir=tmp_path,
+                session_platform="a5",
+                dump_passes=False,
+                codegen_only=False,
+                pypto_log_level=test_runner.LogLevel.ERROR,
+                compile_workers=1,
+                device_pool=queue.Queue(),
+                execute_mode="prepare-only",
+            )
+            manifest = tmp_path / "prepared.json"
+            if compile_error:
+                with pytest.raises(pytest.UsageError, match=compile_error):
+                    test_runner.start_pipeline(**kwargs)
+                assert not manifest.exists()
+            else:
+                test_runner.start_pipeline(**kwargs)
+                assert json.loads(manifest.read_text()) == [key]
+            execute.assert_not_called()
+        finally:
+            test_runner.shutdown_pipeline()
+
+
+def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
+    case = _planner_case()
+    case.get_platform = lambda: "a5"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a5")
+    work_dir = tmp_path / key
+    work_dir.mkdir()
+    (tmp_path / "prepared.json").write_text(json.dumps([key]))
+    test_runner.configure_prepared_cases(tmp_path, None)
+    runner = test_runner.TestRunner(RunConfig(platform="a5", device_id=7))
+    with (
+        patch.object(execute_artifact, "execute_artifact_dir") as execute,
+        patch.object(test_runner, "validate_persisted_outputs") as validate,
+    ):
+        assert runner.run(case).passed
+        assert execute.call_args.args == (work_dir, "a5", 7)
+        assert execute.call_args.kwargs["validate"] is False
+        validate.assert_called_once_with(work_dir, case.config.rtol, case.config.atol)
+        assert test_runner.artifact_work_dir(case) == work_dir
+        case.get_name = lambda: "missing"
+        missing = runner.run(case)
+        assert not missing.passed and "No prepared artifact" in missing.error
+        assert execute.call_count == 1
 
 
 # ---------------------------------------------------------------------------

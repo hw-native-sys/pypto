@@ -19,16 +19,23 @@ import pytest
 
 
 @pytest.fixture(scope="session")
-def vpto_onboard_session() -> Path | None:
+def vpto_onboard_session(request: pytest.FixtureRequest, device_ids: list[int]) -> Path | None:
     if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
         return None
-    device = int(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    assert device >= 0, "VF acceptance requires an explicit nonnegative device ID"
     output = Path(
         os.environ.get(
             "PYPTO_VPTO_RUNTIME_OUTPUT", Path(__file__).resolve().parents[4] / "build/vpto-onboard"
         )
     ).resolve()
+    if request.config.getoption("--device-workers"):
+        device = device_ids[0]
+        output = output / f"card-{device}"
+        env = pytest.MonkeyPatch()
+        env.setenv("PYPTO_VPTO_DEVICE_ID", str(device))
+        request.addfinalizer(env.undo)
+    else:
+        device = int(os.environ["PYPTO_VPTO_DEVICE_ID"])
+    assert device >= 0, "VF acceptance requires an explicit nonnegative device ID"
     output.mkdir(parents=True, exist_ok=True)
     # Probe in a bounded child so the pytest parent never retains an NPU context.
     probe = subprocess.run(

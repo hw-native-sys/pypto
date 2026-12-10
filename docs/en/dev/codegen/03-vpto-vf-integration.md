@@ -255,14 +255,15 @@ PYPTO_VPTO_TIMEOUT=900 python -m pytest \
   tests/st/runtime/vpto --platform=a5 -k persistent -v
 ```
 
-The per-PR `onboard-tests-a5` job runs this suite in its `vf-tests-a5` step.
-It explicitly enables hardware execution on the card reserved by `task-submit`.
+The `onboard-tests-a5` job runs this suite, operator tests and the prebuilt extended register test in
+one four-card allocation. Four pytest workers share the full test list. Each test runs in a forked
+process on its worker's card. VF tests keep their own persistent Worker lifecycle and per-card diagnostics.
 The suite checks the selected device model through ACL in a bounded child
 process; it does not require `torch_npu`. Acceptance workers explicitly pass
 their source checkout to `check_runtime_pin(checkout_root=...)`, so wheel-based
 CI installs still compare the extension stamp, runtime HEAD and checkout gitlink.
 Unknown revisions and mismatches fail acceptance. Each test invocation gets a fresh
-output directory, and execution is serial with a timeout per child process.
+output directory, and each child process has an execution timeout.
 The source/cache relocation probes also preserve each direct invocation under
 a fresh `run-*` directory, with `build-result.json` pointing to the latest run. Other platforms
 deselect these A5-only tests. The `vf-a5-results` CI artifact retains JUnit

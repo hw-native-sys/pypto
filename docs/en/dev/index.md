@@ -36,6 +36,25 @@ PyPTO programs, start with the [User Manual](../user/index.md).
 | [PTOAS Op Status Matrix](ptoas-op-status.md) | Which public and compatibility PTOAS ops the compiler currently emits |
 | [FP4](fp4.md) | Packed E2M1x2/E1M2x2 types, byte-carrier ABI, and existing E2M1 operator support |
 
+## One system-test worker per device
+
+From an activated checkout, `python -m pytest tests/st/runtime/ops/test_gemv_a5.py --platform=a5 --device-workers=4`
+requests four cards in one `task-submit` allocation. Each xdist worker receives one physical ID
+through `device_ids`, `test_config.device_id` and its own `TASK_DEVICE`. Choose any positive count.
+Inside an existing allocation the same command reuses its cards if the count matches.
+`--task-queue-timeout` and `--task-max-time` set the queue and execution limits in seconds.
+Use this mode for independent single-card tests. Collection and codegen-only runs do not reserve cards.
+
+## A5 onboard CI
+
+`onboard-tests-a5` prepares the discovered mixed-kernel, GEMV and MX cases using
+`--collect-only --precompile-workers=16 --prepared-cases=DIR` before requesting cards.
+This writes the compiled programs, inputs and golden outputs to a fresh directory in the checkout.
+The host also builds the extended register artifacts before requesting devices. One pytest invocation runs the
+operators, persistent VF tests and extended register test with `--prepared-cases=DIR` and `--device-workers=4`.
+All four workers draw from the same test list for the duration of one allocation.
+The HF32 test patches the compiler inside its test body and compiles there.
+
 ## Run A5 distributed CI on demand
 
 On an open PR targeting `main`, post `/ci a5-distributed` as a new conversation

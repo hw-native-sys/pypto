@@ -855,18 +855,22 @@ class TestInlineCaseGuard:
         with pytest.raises(pytest.UsageError, match="needs a reason"):
             conf.marker_skip_reason(item)
 
-    def test_skipif_counts_as_will_not_run(self):
-        """`iter_markers` names it `skipif`; matching only `skip` missed it.
-
-        Registering a case behind either marker now costs a device run, not just
-        a compile, because the submitter runs what the pool holds.
-        """
-        conf = self._conftest()
-        for name in ("skip", "skipif"):
-            item = self._item(f"t.py::test_{name}", [self._marker(name)], swimlane_level=0)
-            assert conf._will_not_run(item), name
-        plain = self._item("t.py::test_plain", [], swimlane_level=0)
-        assert not conf._will_not_run(plain)
+    @pytest.mark.parametrize(
+        ("markers", "skipped"),
+        [
+            ([], False),
+            ([pytest.mark.skip(reason="unconditional")], True),
+            ([pytest.mark.skipif(False, reason="feature present")], False),
+            ([pytest.mark.skipif(True, reason="feature missing")], True),
+            ([pytest.mark.skipif(condition="sys.version_info.major < 3", reason="requires Python 3")], False),
+            ([pytest.mark.skipif(False, reason="first"), pytest.mark.skipif(True, reason="second")], True),
+        ],
+    )
+    def test_discovery_honors_pytest_skip_conditions(self, request, markers, skipped):
+        # Attach after setup so the skipped cases also exercise discovery.
+        for marker in markers:
+            request.node.add_marker(marker)
+        assert self._conftest()._will_not_run(request.node) is skipped
 
     def test_an_unmarked_reason_is_refused(self):
         """A bare `inline_case` reads exactly like a test nobody declared."""

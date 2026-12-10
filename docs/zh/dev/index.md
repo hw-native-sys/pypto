@@ -34,6 +34,22 @@ PyPTO 的构成：IR、pass 流水线、代码生成，以及围绕它们的基�
 | [PTOAS 算子状态矩阵](ptoas-op-status.md) | 编译器当前会发射哪些 PTOAS 公开与兼容算子 |
 | [FP4](fp4.md) | 打包 E2M1x2/E1M2x2 类型、字节载体 ABI 与现有 E2M1 算子支持 |
 
+## 每张卡运行一个系统测试 worker
+
+在已激活环境的工作树中运行 `python -m pytest tests/st/runtime/ops/test_gemv_a5.py --platform=a5 --device-workers=4`，
+框架会通过一次 `task-submit` 申请四张卡。每个 xdist worker 可通过 `device_ids`、`test_config.device_id`
+或自身的 `TASK_DEVICE` 取得分配给它的物理卡号。卡数可以是任意正整数。在已有分配内运行时，卡数一致就会复用。
+`--task-queue-timeout` 和 `--task-max-time` 分别设置排队和执行的秒数。
+此模式适用于各自只需一张卡的测试。只收集用例或只生成代码时不申请卡。
+
+## A5 真机 CI
+
+`onboard-tests-a5` 在申请卡之前用 `--collect-only --precompile-workers=16 --prepared-cases=DIR`
+并行准备能由测试框架发现的 mixed-kernel、GEMV 和 MX 用例，将编译产物、输入和 golden 输出写入
+当前工作树的新目录。扩展寄存器产物也在申请设备前构建。随后一次申请四张卡，在同一次 pytest 调用中通过
+`--prepared-cases=DIR` 和 `--device-workers=4` 执行算子、常驻 VF 和扩展寄存器测试。
+四个 worker 从同一份用例清单领取测试。HF32 用例在测试体内修改编译器行为并编译。
+
 ## 按需运行 A5 分布式 CI
 
 在以 `main` 为目标的开放 PR 中，等当前提交的自动 lint 通过后，在对话区新发一条 `/ci a5-distributed` 评论，

@@ -2014,20 +2014,16 @@ jobs:
       pypto-revision: ${{ needs.changes.outputs.checkout_sha }}
 
   onboard-tests-a5:
-    # A5 (Ascend950) on-board coverage. Formerly `tests-a5`; renamed
-    # because the job also runs ordinary and MX matmul ST on the same
-    # npu-a5 card. The steps share one checkout and install:
-    #   1. mixed-kernel-tests-a5 — cross_core V<->C path on silicon
-    #   2. gemv-tests-a5         — ordinary GEMV across FP8 and wide operands
-    #   3. mx-tests-a5           — ordinary and MX matmul plus on-board quantization
-    #   4. vf-tests-a5           — EmitC adapters + VPTO helpers through persistent Workers
+    # A5 (Ascend950) on-board coverage. Prepare mixed, GEMV and MX harness cases
+    # and build extended register artifacts on the host. All onboard tests
+    # then share one allocation and one pytest-xdist session.
     #
     # Everything else in this workflow exercises the mixed / cross-core path on
     # a2a3 (910) only: `system-tests*` run --platform=a2a3, and
     # `system-tests-a5sim` runs the a5 profile in the SIMULATOR. This job is the
     # first per-PR run of those paths on real A5 silicon.
     #
-    # --- mixed-kernel-tests-a5 ---
+    # Mixed-kernel coverage
     # Scope — cross_core/test_cross_core.py, already validated on the a5 profile
     # elsewhere (it runs on a5sim in the job below), so a red result here means a
     # regression and not an unvalidated combination: V<->C tpush/tpop over all
@@ -2077,7 +2073,7 @@ jobs:
     # --platform=a5 it would compile for 910 and run on A5 silicon. Widen this
     # list once those are made arch-agnostic.
     #
-    # --- mx-tests-a5 ---
+    # MX coverage
     # Scope — tests/st/runtime/ops/test_matmul_mx.py (host-prequant MXFP8/FP4×FP8
     # matmul_mx / matmul_mx_acc), test_quant_mx.py (on-board quant_mx for
     # MX_A_ZZ / MX_B_NN), and test_quantized_matmul_mx.py (GM-staged
@@ -2111,6 +2107,22 @@ jobs:
       run:
         working-directory: a5-checkout
     env:
+      A5_DEVICE_WORKERS: 4
+      A5_TEST_PATHS: |-
+        tests/st/runtime/cross_core/test_cross_core.py
+        tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py
+        tests/st/runtime/ops/test_matmul.py::test_fp32_matmul_clears_inherited_hf32
+        tests/st/runtime/ops/test_rsqrt.py::test_a5_rsqrt_precision_ulp
+        tests/st/runtime/ops/test_gemv_a5.py
+        tests/st/runtime/ops/test_matmul_fp8_mixed.py
+        tests/st/runtime/ops/test_matmul_mx.py
+        tests/st/runtime/ops/test_fp4.py::test_direct_fp4_to_fp8_all_patterns
+        tests/st/runtime/ops/test_quant_mx.py
+        tests/st/runtime/ops/test_quantized_matmul_mx.py
+        tests/st/runtime/vpto
+      # All selected operator tests plus the persistent VF and extended register cases.
+      A5_TEST_FILTER: "not vpto or persistent or test_reg_extended_onboard"
+      OMP_NUM_THREADS: 1
       PTOAS_ROOT: ${{ github.workspace }}/a5-checkout/ptoas-bin
       PTOAS_VERSION: ${{ needs.toolchain.outputs.ptoas_version }}
       PTOAS_SHA256_AARCH64: ${{ needs.toolchain.outputs.ptoas_sha256_aarch64 }}
@@ -2153,135 +2165,68 @@ jobs:
           # bundle and carries no conda env, so this is not optional here.
           toolchain: bundle
 
-      - name: mixed-kernel-tests-a5
-        # The client waits up to 120m total for queueing plus execution, while
-        # --max-time independently caps device execution at 60m. Leave another
-        # five minutes for the client to report a timeout and clean up.
-        timeout-minutes: 125
-        # Mechanism B: one task-submit card session wrapping a single pytest run
-        # (no precompile pipeline), executed in-process on the borrowed card. The
-        # suite is parametrized over the platform ids, so --platform=a5 selects
-        # exactly the a5 variants and deselects the a2a3-marked ones. The FP32
-        # matmul cases verify entry initialization after deliberately enabling HF32.
-        # The rsqrt cases check both API entries against a FP64 ULP reference.
-        # --forked isolates each case's device init, as the daily a5 job does.
-        run: |
-          source activate.sh
-          echo "[device] DEVICE_ID=$DEVICE_ID"
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          task-submit --device "$DEVICE_ID" --timeout 7200 --max-time 3600 \
-            --run "cd $GITHUB_WORKSPACE/a5-checkout && source activate.sh && python -m pytest \
-              tests/st/runtime/cross_core/test_cross_core.py \
-              tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py \
-              tests/st/runtime/ops/test_matmul.py::test_fp32_matmul_clears_inherited_hf32 \
-              tests/st/runtime/ops/test_rsqrt.py::test_a5_rsqrt_precision_ulp \
-              -v --forked --platform=a5 --device=\$TASK_DEVICE"
-
-      - name: gemv-tests-a5
-        timeout-minutes: 35
-        # Prevent pytest-forked workers from inheriting a Torch thread pool
-        # whose threads stay with the parent after fork.
-        run: |
-          source activate.sh
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          task-submit --device "$DEVICE_ID" --timeout 1800 --max-time 900 \
-            --run "cd $GITHUB_WORKSPACE/a5-checkout && source activate.sh && \
-              OMP_NUM_THREADS=1 python -m pytest \
-              tests/st/runtime/ops/test_gemv_a5.py \
-              -v --forked --platform=a5 --device=\$TASK_DEVICE"
-
-      - name: mx-tests-a5
-        # Match the 120m total client wait, 60m device execution cap, and five
-        # extra minutes for reporting and cleanup used by mixed-kernel-tests-a5.
-        timeout-minutes: 125
-        # Same card session shape as mixed-kernel-tests-a5. matmul_mx covers
-        # host-prequant MXFP8 / FP4×FP8; quant_mx covers on-board TQUANT; the
-        # staged case verifies the produced data and scale feed a later matmul.
-        # Use one Torch thread before pytest-forked starts its child processes.
-        run: |
-          source activate.sh
-          echo "[device] DEVICE_ID=$DEVICE_ID"
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          task-submit --device "$DEVICE_ID" --timeout 7200 --max-time 3600 \
-            --run "cd $GITHUB_WORKSPACE/a5-checkout && source activate.sh && \
-              OMP_NUM_THREADS=1 python -m pytest \
-              tests/st/runtime/ops/test_matmul_fp8_mixed.py \
-              tests/st/runtime/ops/test_matmul_mx.py \
-              tests/st/runtime/ops/test_fp4.py::test_direct_fp4_to_fp8_all_patterns \
-              tests/st/runtime/ops/test_quant_mx.py \
-              tests/st/runtime/ops/test_quantized_matmul_mx.py \
-              -v --forked --platform=a5 --device=\$TASK_DEVICE"
-
-      - name: vf-tests-a5
-        id: vf-tests
+      - name: Prepare A5 programs and golden data
+        id: prepare
         shell: bash
-        timeout-minutes: 125
-        # Each acceptance test already isolates its Worker in a bounded child
-        # process. Keep pytest serial and use the card reserved by task-submit.
+        env:
+          PYPTO_TEST_JOBS: 16
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
           source activate.sh
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
           mkdir -p build
-          output=$(mktemp -d "$PWD/build/vpto-ci.XXXXXX")
+          output=$(mktemp -d "$PWD/build/onboard-a5.XXXXXX")
+          mkdir "$output/vf" "$output/reg"
           echo "artifacts=$output" >> "$GITHUB_OUTPUT"
-          task-submit --device "$DEVICE_ID" --timeout 7200 --max-time 3600 \
-            --run "cd '$GITHUB_WORKSPACE/a5-checkout' && source activate.sh && \
-              export PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_DEVICE_ID=\$TASK_DEVICE \
-                PYPTO_VPTO_TIMEOUT=900 PYPTO_SKIP_RUNTIME_PIN_CHECK=0 \
-                PYPTO_VPTO_RUNTIME_OUTPUT='$output' && \
-              python -m pytest tests/st/runtime/vpto --platform=a5 -k persistent -v \
-                --junitxml='$output/junit.xml'" 2>&1 | tee "$output/task-submit.log"
-
-      - name: Upload VF A5 results
-        if: always() && steps.vf-tests.outputs.artifacts != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: vf-a5-results
-          path: ${{ steps.vf-tests.outputs.artifacts }}
-          if-no-files-found: error
-          retention-days: 14
+          mapfile -t cases <<< "$A5_TEST_PATHS"
+          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery --collect-only -q \
+            --prepared-cases="$output/cases" --precompile-workers="$PYPTO_TEST_JOBS"
 
       - name: Build extended register ST artifacts
         id: reg-extended-build
-        shell: bash
-        timeout-minutes: 125
-        # Compile without reserving an NPU. Execution below consumes these
-        # production artifacts and checks all 18 ops across 126 numerical cases.
-        run: |
-          source activate.sh
-          mkdir -p build
-          output=$(mktemp -d "$PWD/build/reg-extended-ci.XXXXXX")
-          echo "artifacts=$output" >> "$GITHUB_OUTPUT"
-          task-submit --no-device --timeout 7200 --max-time 1800 \
-            --run "cd '$GITHUB_WORKSPACE/a5-checkout' && source activate.sh && \
-              export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYPTO_SKIP_RUNTIME_PIN_CHECK=0 && \
-              python tests/st/runtime/vpto/test_reg_extended_onboard.py --build '$output'" \
-            2>&1 | tee "$output/build.log"
-
-      - name: reg-extended-tests-a5
-        shell: bash
-        timeout-minutes: 125
         env:
-          REG_EXTENDED_OUTPUT: ${{ steps.reg-extended-build.outputs.artifacts }}
+          OUTPUT: ${{ steps.prepare.outputs.artifacts }}
+          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+          PYPTO_SKIP_RUNTIME_PIN_CHECK: "0"
+        shell: bash
         run: |
           source activate.sh
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          task-submit --device "$DEVICE_ID" --timeout 7200 --max-time 900 \
-            --run "cd '$GITHUB_WORKSPACE/a5-checkout' && source activate.sh && \
-              export TORCH_DEVICE_BACKEND_AUTOLOAD=0 PYPTO_SKIP_RUNTIME_PIN_CHECK=0 \
-                PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_DEVICE_ID=\$TASK_DEVICE \
-                PYPTO_VPTO_RUNTIME_OUTPUT='$REG_EXTENDED_OUTPUT' && \
-              python -m pytest tests/st/runtime/vpto/test_reg_extended_onboard.py \
-                --platform=a5 --device=\$TASK_DEVICE -v \
-                --junitxml='$REG_EXTENDED_OUTPUT/junit.xml'" \
-            2>&1 | tee "$REG_EXTENDED_OUTPUT/task-submit.log"
+          python tests/st/runtime/vpto/test_reg_extended_onboard.py --build "$OUTPUT/reg" 2>&1 | tee "$OUTPUT/reg/build.log"
+
+      - name: Run A5 onboard tests
+        id: onboard
+        shell: bash
+        env:
+          OUTPUT: ${{ steps.prepare.outputs.artifacts }}
+        timeout-minutes: 125
+        run: |
+          source activate.sh
+          export PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_TIMEOUT=900 PYPTO_SKIP_RUNTIME_PIN_CHECK=0
+          export PYPTO_VPTO_RUNTIME_OUTPUT="$OUTPUT/vf" PYPTO_REG_EXTENDED_ARTIFACTS="$OUTPUT/reg"
+          export TORCH_DEVICE_BACKEND_AUTOLOAD=0
+          mapfile -t cases <<< "$A5_TEST_PATHS"
+          status=0
+          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery -v --forked \
+            --durations=10 --prepared-cases="$OUTPUT/cases" --device-workers="$A5_DEVICE_WORKERS" \
+            --task-queue-timeout=7200 --task-max-time=3600 \
+            --junitxml="$OUTPUT/vf/junit.xml" 2>&1 | tee "$OUTPUT/vf/task-submit.log" "$OUTPUT/reg/task-submit.log" || status=$?
+          if [[ -f $OUTPUT/vf/junit.xml ]]; then cp "$OUTPUT/vf/junit.xml" "$OUTPUT/reg/junit.xml"; fi
+          exit "$status"
+
+      - name: Upload VF A5 results
+        if: always() && (steps.onboard.outcome == 'success' || steps.onboard.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: vf-a5-results
+          path: ${{ steps.prepare.outputs.artifacts }}/vf
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload extended register A5 results
-        if: always() && steps.reg-extended-build.outputs.artifacts != ''
+        if: always() && (steps.reg-extended-build.outcome == 'success' || steps.reg-extended-build.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
           name: reg-extended-a5-results
-          path: ${{ steps.reg-extended-build.outputs.artifacts }}
+          path: ${{ steps.prepare.outputs.artifacts }}/reg
           if-no-files-found: error
           retention-days: 14
 

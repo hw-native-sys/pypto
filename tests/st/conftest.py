@@ -40,6 +40,8 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pytest  # noqa: E402
+from _pytest.skipping import evaluate_skip_marks  # noqa: E402
+from harness import device_workers  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
     get_simpler_python_path,
@@ -50,6 +52,7 @@ from harness.core.test_runner import (  # noqa: E402
     TestRunner,
     _cache_key,
     configure_inline_task_submit,
+    configure_prepared_cases,
     execution_summary_lines,
     set_current_item_platform,
     shutdown_pipeline,
@@ -153,6 +156,13 @@ def pytest_addoption(parser):
         ),
     )
     parser.addoption(
+        "--device-workers",
+        type=int,
+        metavar="N",
+        help="Reserve N cards together via task-submit and run one pytest-xdist worker per card. "
+        "An existing TASK_DEVICE allocation of exactly N cards can also be used.",
+    )
+    parser.addoption(
         "--device-group-size",
         action="store",
         default=0,
@@ -216,6 +226,13 @@ def pytest_addoption(parser):
         help="Number of parallel threads for pre-compilation phase (default: min(32, cpu_count+4))",
     )
     parser.addoption(
+        "--prepared-cases",
+        type=Path,
+        metavar="DIR",
+        help="With --collect-only and --precompile-workers, build cases and golden data into a fresh DIR "
+        "without opening a device. During execution, consume those artifacts from the same checkout.",
+    )
+    parser.addoption(
         "--execute-via-task-submit",
         action="store_true",
         default=False,
@@ -228,7 +245,8 @@ def pytest_addoption(parser):
         action="store",
         default=600,
         type=int,
-        help="Per-case execution cap passed to 'task-submit --max-time' (seconds, default: 600).",
+        help="Execution cap in seconds per case in batch mode, or per allocation with --device-workers "
+        "(default: 600).",
     )
     parser.addoption(
         "--task-queue-timeout",
@@ -410,19 +428,6 @@ def _parse_device_option(raw: str | int) -> list[int]:
     return list(dict.fromkeys(devices))
 
 
-def _resolve_device_id(raw: str | int) -> int:
-    """Return a representative device id for the session ``RunConfig``.
-
-    Per-test device selection happens inside the pipeline execute task
-    (see ``_fused_execute_task`` in ``harness.core.test_runner``), which
-    pulls from a session-wide pool seeded with every id from ``--device``.
-    This value is consulted only by the legacy inline-compile fallback in
-    :meth:`TestRunner._run_inline` when a test case was not discovered at
-    collection time, so the first id is sufficient.
-    """
-    return _parse_device_option(raw)[0]
-
-
 def _parse_platform_filter(raw: str) -> tuple[str, ...]:
     """Parse the comma-separated ``--platform`` value into an ordered tuple.
 
@@ -560,7 +565,7 @@ def _redirect_prog_build_dir(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="session")
-def test_config(request) -> RunConfig:
+def test_config(request, device_ids) -> RunConfig:
     """Session-scoped fixture providing test configuration from CLI options.
 
     Session scope means the config is created once and shared across all tests,
@@ -584,7 +589,7 @@ def test_config(request) -> RunConfig:
 
     return RunConfig(
         platform=fallback_platform,
-        device_id=_resolve_device_id(request.config.getoption("--device")),
+        device_id=device_ids[0],
         save_kernels=save_kernels,
         save_kernels_dir=save_kernels_dir,
         dump_passes=request.config.getoption("--dump-passes"),
@@ -742,6 +747,14 @@ STANDARD_SHAPES = [
 def tensor_shape(request):
     """Parameterized fixture for tensor shapes."""
     return list(request.param)
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_cmdline_main(config: pytest.Config) -> int | None:
+    """Dispatch a grouped hardware run before pytest opens a local test session."""
+    if config.getoption("--device-workers") is not None:
+        return device_workers.run(config, _PROJECT_ROOT)
+    return None
 
 
 # Skip markers
@@ -1358,25 +1371,8 @@ def _inline_case_reason(item: pytest.Item) -> str | None:
 
 
 def _will_not_run(item: pytest.Item) -> bool:
-    """Will *item* be skipped before it can assert on a case?
-
-    Collection-only. ``pytest_runtest_setup`` applies :func:`marker_skip_reason`
-    and nothing else, so this stays a superset used for two decisions here: a
-    case is registered only from items that will run, and only a running item
-    can be reported as undiscovered.
-
-    ``skip`` and ``skipif`` are folded in because the pool now *executes* what it
-    registers -- the device-pool submitter puts every registered case on a card
-    before the item loop starts -- so a case behind either marker would be
-    compiled and run for a test pytest never intends to call. ``skipif``'s
-    condition is not evaluated: treating a conditional skip as "may skip" costs
-    at most a serial inline compile, while guessing the other way costs a device
-    run. ``iter_markers`` reports the two under different names, and matching
-    only ``"skip"`` misses ``skipif`` entirely.
-    """
-    if any(m.name in ("skip", "skipif") for m in item.iter_markers()):
-        return True
-    return marker_skip_reason(item) is not None
+    """Use the same pytest and harness skip conditions during discovery as at setup."""
+    return evaluate_skip_marks(item) is not None or marker_skip_reason(item) is not None
 
 
 def _discover_cases(
@@ -1418,7 +1414,7 @@ def _discover_cases(
         )
         if found or "test_runner" not in getattr(item, "fixturenames", ()):
             continue
-        if _will_not_run(item):
+        if not runs:
             continue
         if _inline_case_reason(item) is not None:
             continue
@@ -1444,6 +1440,43 @@ def _discover_cases(
             f"could read.\n{_undiscovered_report(session.config)}\n"
             "Declare them, or mark one @pytest.mark.inline_case(reason=...)."
         )
+
+
+def _precompile_directory(config: pytest.Config, prepared: Path | None, via_task_submit: bool) -> Path:
+    if prepared is not None:
+        return prepared.resolve()
+    if config.getoption("--save-kernels"):
+        directory = config.getoption("--kernels-dir")
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        path = Path(directory) if directory else _PROJECT_ROOT / "build_output" / f"precompile_{timestamp}"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    # Queue children may have a private /tmp. Put ephemeral artifacts under
+    # the host checkout for those runs and clean them at session finish.
+    base = _PROJECT_ROOT / "build_output" if via_task_submit else None
+    if base is not None:
+        base.mkdir(parents=True, exist_ok=True)
+    path = Path(tempfile.mkdtemp(prefix="pypto_precompile_", dir=base))
+    _temp_precompile_dirs.append(path)
+    return path
+
+
+def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[str, PTOTestCase]) -> bool:
+    """Return True for consumers, which never start compiler or device pools at collection."""
+    if config.getoption("--execute-via-task-submit") or config.getoption("--codegen-only"):
+        raise pytest.UsageError("--prepared-cases requires separate preparation and device execution")
+    workers = config.getoption("--precompile-workers")
+    if config.option.collectonly:
+        if not workers or workers < 1 or not seen:
+            raise pytest.UsageError("Preparing cases requires discovered cases and --precompile-workers >= 1")
+        if directory.exists():
+            raise pytest.UsageError(f"Preparation needs a fresh artifact directory, got {directory}")
+        directory.mkdir(parents=True)
+        return False
+    if workers is not None:
+        raise pytest.UsageError("Pass --precompile-workers only when preparing cases")
+    configure_prepared_cases(directory, _parse_memory_planner(config.getoption("--memory-planner")))
+    return True
 
 
 def pytest_collection_finish(session: pytest.Session) -> None:
@@ -1497,29 +1530,12 @@ def pytest_collection_finish(session: pytest.Session) -> None:
         )
 
     max_workers: int | None = session.config.getoption("--precompile-workers")
-    # Without --precompile-workers the pipeline is skipped entirely; each
-    # test compiles + executes inline inside TestRunner._run_inline().  When
-    # task-submit is still requested, route that inline execute through it too
-    # (the no-pipeline + task-submit matrix cell). This applies whether or not any
-    # case was *statically* discovered — dynamically-created cases still run
-    # inline — so it must precede the ``not seen`` return below.
-    if max_workers is None:
-        if execute_via_task_submit:
-            configure_inline_task_submit(
-                task_max_time=task_max_time,
-                task_queue_timeout=task_queue_timeout,
-                task_submit_device=task_submit_device,
-            )
+    prepared_dir: Path | None = session.config.getoption("--prepared-cases")
+    if prepared_dir is not None and _configure_prepared_run(session.config, prepared_dir, seen):
         return
-
-    # The pre-compile pipeline only has work when cases were statically
-    # discovered; undiscovered suites fall back to the inline path. Those
-    # dynamically-created cases still run through TestRunner._run_inline(), which
-    # must borrow a card via task-submit too — so wire the inline path before
-    # returning, exactly as the ``max_workers is None`` branch does above.
-    # Otherwise a --precompile-workers + --execute-via-task-submit run with only
-    # dynamic cases would execute them in-process on a card-free host.
-    if not seen:
+    # An undiscovered inline case still needs to go through the device queue
+    # when task-submit was requested, even if no compile pool will run.
+    if max_workers is None or not seen:
         if execute_via_task_submit:
             configure_inline_task_submit(
                 task_max_time=task_max_time,
@@ -1537,30 +1553,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     enable_scope_stats: bool = session.config.getoption("--enable-scope-stats")
     analyze_auto_scopes_for_deps: bool = session.config.getoption("--analyze-auto-scopes-for-deps")
 
-    # ── determine cache directory ─────────────────────────────────────────────
-    save_kernels: bool = session.config.getoption("--save-kernels")
-    kernels_dir: str | None = session.config.getoption("--kernels-dir")
-    if save_kernels:
-        if kernels_dir:
-            cache_dir = Path(kernels_dir)
-        else:
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            cache_dir = _PROJECT_ROOT / "build_output" / f"precompile_{timestamp}"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-    elif execute_via_task_submit:
-        # task-submit runs the execute child as a host-level process that must
-        # read this (parent-written) cache_dir.  Put it under the repo's
-        # build_output — a real host path inside the checkout (reclaimed by the
-        # next run's ``actions/checkout`` clean) — rather than /tmp, to avoid
-        # private-tmp / cross-user visibility surprises.  Still a temp dir:
-        # removed at session end (pytest_sessionfinish), so CI disk does not grow.
-        base = _PROJECT_ROOT / "build_output"
-        base.mkdir(parents=True, exist_ok=True)
-        cache_dir = Path(tempfile.mkdtemp(prefix="pypto_precompile_", dir=str(base)))
-        _temp_precompile_dirs.append(cache_dir)
-    else:
-        cache_dir = Path(tempfile.mkdtemp(prefix="pypto_precompile_"))
-        _temp_precompile_dirs.append(cache_dir)
+    cache_dir = _precompile_directory(session.config, prepared_dir, execute_via_task_submit)
 
     # Build the device pool from --device.  N parallel executes max.
     devices = _parse_device_option(session.config.getoption("--device"))
@@ -1568,15 +1561,13 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     for d in devices:
         device_pool.put(d)
 
-    execute_mode = "task-submit" if execute_via_task_submit else "device-pool"
     test_cases = list(seen.values())
-    # In task-submit mode the device runs borrow `task_submit_device` via
-    # task-submit; the local `--device` pool is unused (only in-process sim would
-    # touch it). Show only the device that actually executes, to avoid implying
-    # two different cards are in play.
-    device_info = (
-        f"task_submit_device={task_submit_device}" if execute_via_task_submit else f"devices={devices}"
-    )
+    if prepared_dir is not None:
+        execute_mode, device_info = "prepare-only", f"artifacts={cache_dir}"
+    elif execute_via_task_submit:
+        execute_mode, device_info = "task-submit", f"task_submit_device={task_submit_device}"
+    else:
+        execute_mode, device_info = "device-pool", f"devices={devices}"
     print(
         f"\n[PyPTO] Pipeline: {len(test_cases)} test case(s); "
         f"compile_workers={max_workers}, execute_mode={execute_mode}, {device_info}"
