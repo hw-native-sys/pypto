@@ -8653,24 +8653,24 @@ class TestRegistryDrivenParamDirections:
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, flags: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
-                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.L1_BYPASS) == 0:
-                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.L1_BYPASS)
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
                 payload = pl.full([32], dtype=pl.INT32, value=42)
                 flags[0:32] = payload
                 pl.system.fence()
-                pl.tensor.write(flags, 63, 0, cache=pl.CachePolicy.L1_BYPASS)
+                pl.tensor.write(flags, 63, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
                 return flags
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]]) -> pl.Tensor[[64], pl.INT32]:
-                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.L1_BYPASS) == 0:
-                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.L1_BYPASS)
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
                 payload = pl.tile.full([32], dtype=pl.INT32, value=42)
                 stored = pl.tile.store(payload, [0], flags)
                 pl.system.fence()
-                pl.tensor.write(stored, 63, 0, cache=pl.CachePolicy.L1_BYPASS)
+                pl.tensor.write(stored, 63, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
                 return stored
 
         _assert_convert_equal(Before, Expected)
@@ -8683,11 +8683,13 @@ class TestRegistryDrivenParamDirections:
                 self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]
             ) -> pl.Tensor[[64], pl.INT32]:
                 while (
-                    pl.tensor.read(flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.L1_BYPASS)
+                    pl.tensor.read(
+                        flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.DCACHE_BYPASS
+                    )
                     == 0
                 ):
-                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.L1_BYPASS)
-                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.L1_BYPASS)
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
                 return flags
 
         @pl.program
@@ -8697,11 +8699,13 @@ class TestRegistryDrivenParamDirections:
                 self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]], indices: pl.InOut[pl.Tensor[[1], pl.INT32]]
             ) -> pl.Tensor[[64], pl.INT32]:
                 while (
-                    pl.tensor.read(flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.L1_BYPASS)
+                    pl.tensor.read(
+                        flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.DCACHE_BYPASS
+                    )
                     == 0
                 ):
-                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.L1_BYPASS)
-                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.L1_BYPASS)
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
                 return flags
 
         _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)

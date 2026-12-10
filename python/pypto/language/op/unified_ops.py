@@ -2017,7 +2017,7 @@ def read(
     """Read a scalar value at given indices, dispatched by source type.
 
     Args:
-        cache: DEFAULT or L1_BYPASS for a scalar GM access.
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         src: Source tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the source
@@ -2058,7 +2058,7 @@ def write(
     """Write a scalar value to a tensor or tile at given indices.
 
     Args:
-        cache: DEFAULT or L1_BYPASS for a scalar GM access.
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         dst: Destination tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the destination

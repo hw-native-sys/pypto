@@ -32,30 +32,30 @@ def _compile_poll(core, directory):
         pl.func_attr({"pto_backend": "vpto"})
         if pl.get_block_idx() == 0:
             # The consumer takes its first sample before allowing the producer to publish.
-            entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.L1_BYPASS)
+            entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
             attempts = 0
             while entered == 0 and attempts < 1000000:
-                entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.L1_BYPASS)
+                entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
                 attempts = attempts + 1
             if entered == 1:
-                pl.tensor.write(flags, 1, payload, cache=pl.CachePolicy.L1_BYPASS)
+                pl.tensor.write(flags, 1, payload, cache=pl.CachePolicy.DCACHE_BYPASS)
                 pl.system.fence()
-                pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.L1_BYPASS)
+                pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
         else:
-            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
-            pl.tensor.write(result, 0, ready, cache=pl.CachePolicy.L1_BYPASS)
+            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+            pl.tensor.write(result, 0, ready, cache=pl.CachePolicy.DCACHE_BYPASS)
             pl.system.fence()
-            pl.tensor.write(flags, 2, 1, cache=pl.CachePolicy.L1_BYPASS)
+            pl.tensor.write(flags, 2, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
             retries = 0
             while ready == 0 and retries < 1000000:
-                ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
+                ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
                 retries = retries + 1
             if ready == 1:
                 pl.system.fence()
-                value = pl.tensor.read(flags, 1, cache=pl.CachePolicy.L1_BYPASS)
-                pl.tensor.write(result, 1, value, cache=pl.CachePolicy.L1_BYPASS)
+                value = pl.tensor.read(flags, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                pl.tensor.write(result, 1, value, cache=pl.CachePolicy.DCACHE_BYPASS)
             else:
-                pl.tensor.write(result, 1, -1, cache=pl.CachePolicy.L1_BYPASS)
+                pl.tensor.write(result, 1, -1, cache=pl.CachePolicy.DCACHE_BYPASS)
         return flags, result
 
     @pl.jit

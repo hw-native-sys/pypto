@@ -385,7 +385,7 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   const int cache = GetKwarg<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
   CHECK(IsTileCachePolicy(cache))
       << "The operator " << op_name << " has invalid CachePolicy value " << cache
-      << " for a tile transfer. L1_BYPASS applies only to scalar tensor.read/write";
+      << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
 
   RetargetPackedFp4Geometry(tensor_type->dtype_, source_is_dn ? TileLayout::col_major : TileLayout::row_major,
                             tile_view.blayout, tile_shape, tile_view, args[0]->span_, op_name);
@@ -784,7 +784,7 @@ TypePtr DeduceTileStoreType(const std::vector<ExprPtr>& args,
   const int cache = GetKwarg<int>(kwargs, "cache", 0);
   CHECK(IsTileCachePolicy(cache))
       << "The operator " << op_name << " has invalid CachePolicy value " << cache
-      << " for a tile transfer. L1_BYPASS applies only to scalar tensor.read/write";
+      << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
   CHECK(cache != static_cast<int>(CachePolicy::kNotAllocKeep) &&
         cache != static_cast<int>(CachePolicy::kNotAllocDrop))
       << "tile.store does not support load-only CachePolicy.NOT_ALLOC_KEEP/NOT_ALLOC_DROP";

@@ -122,7 +122,7 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
     case ir::CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
     case ir::CachePolicy::kDefault:
-    case ir::CachePolicy::kL1Bypass:
+    case ir::CachePolicy::kDCacheBypass:
       break;
   }
   INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
@@ -1416,7 +1416,7 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, name)) return;
     backend.RegisterOp(name)
         .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
-          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kL1Bypass) &&
+          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kDCacheBypass) &&
               !backend.RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass) {
             return {OpSupportStatus::Unsupported, "Scalar DCache bypass requires an A5 device kernel"};
           }

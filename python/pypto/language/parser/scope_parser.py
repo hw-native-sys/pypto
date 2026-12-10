@@ -306,9 +306,9 @@ class ScopeParser:
             raise ParserSyntaxError("Expected CachePolicy")
         policy = extract_enum_value(policy_node, CACHE_POLICY_MAP, "CachePolicy", "pl.CachePolicy")
 
-        if policy == ir.CachePolicy.L1_BYPASS:
+        if policy == ir.CachePolicy.DCACHE_BYPASS:
             raise ParserSyntaxError(
-                "CachePolicy.L1_BYPASS applies only to scalar tensor.read/write",
+                "CachePolicy.DCACHE_BYPASS applies only to scalar tensor.read/write",
                 span=self.services.span_tracker.get_span(policy_node),
             )
 

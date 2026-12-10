@@ -32,12 +32,12 @@ using core_affinity::CrossCoreRole;
 
 bool IsDCacheBypassRead(const CallPtr& call) {
   return IsOp(call, "tensor.read") &&
-         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kL1Bypass);
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kDCacheBypass);
 }
 
 bool IsDCacheBypassWrite(const CallPtr& call) {
   return IsOp(call, "tensor.write") &&
-         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kL1Bypass);
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kDCacheBypass);
 }
 
 std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call) {

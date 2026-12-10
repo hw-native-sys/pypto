@@ -445,7 +445,7 @@ class PadValue(enum.Enum):
 class CachePolicy(enum.IntEnum):
     """GM cache policy. Supported modes depend on target and transfer direction.
 
-    L2_BYPASS (legacy BYPASS) is a tile load policy. L1_BYPASS selects the
+    L2_BYPASS (legacy BYPASS) is a tile load policy. DCACHE_BYPASS selects the
     A5 scalar DCache bypass on tensor.read/write. Values are semantic IDs.
     """
 
@@ -458,7 +458,7 @@ class CachePolicy(enum.IntEnum):
     NOT_ALLOC_KEEP = 5
     NOT_ALLOC_CLEAN = 6
     NOT_ALLOC_DROP = 7
-    L1_BYPASS = 8
+    DCACHE_BYPASS = 8
 
 class CompactMode(enum.Enum):
     """Partial-tile compact mode enumeration."""

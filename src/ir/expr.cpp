@@ -164,7 +164,7 @@ bool AreExprVectorsEqual(const std::vector<ExprPtr>& v1, const std::vector<ExprP
 }
 
 bool IsValidCachePolicy(int policy) {
-  return IsTileCachePolicy(policy) || policy == static_cast<int>(CachePolicy::kL1Bypass);
+  return IsTileCachePolicy(policy) || policy == static_cast<int>(CachePolicy::kDCacheBypass);
 }
 
 bool IsTileCachePolicy(int policy) {
@@ -183,8 +183,8 @@ std::string CachePolicyToString(CachePolicy policy) {
       return "default";
     case CachePolicy::kL2Bypass:
       return "l2_bypass";
-    case CachePolicy::kL1Bypass:
-      return "l1_bypass";
+    case CachePolicy::kDCacheBypass:
+      return "dcache_bypass";
     case CachePolicy::kNormalFirstVictim:
       return "normal_first_victim";
     case CachePolicy::kNormalLastVictim:
@@ -206,8 +206,8 @@ CachePolicy StringToCachePolicy(const std::string& str) {
     return CachePolicy::kDefault;
   } else if (str == "bypass" || str == "l2_bypass") {
     return CachePolicy::kL2Bypass;
-  } else if (str == "l1_bypass") {
-    return CachePolicy::kL1Bypass;
+  } else if (str == "dcache_bypass") {
+    return CachePolicy::kDCacheBypass;
   } else if (str == "normal_first_victim") {
     return CachePolicy::kNormalFirstVictim;
   } else if (str == "normal_last_victim") {

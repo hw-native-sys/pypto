@@ -450,7 +450,7 @@ def read(tensor: Tensor, indices: IntLike | Sequence[IntLike], *, cache: CachePo
         tensor: Input tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
-        cache: On A5, CachePolicy.L1_BYPASS bypasses the scalar DCache.
+        cache: On A5, CachePolicy.DCACHE_BYPASS bypasses the scalar DCache.
             DEFAULT uses the ordinary scalar memory instruction.
 
     Returns:
@@ -472,7 +472,7 @@ def write(
         tensor: Destination tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
-        cache: On A5, CachePolicy.L1_BYPASS bypasses the scalar DCache.
+        cache: On A5, CachePolicy.DCACHE_BYPASS bypasses the scalar DCache.
             DEFAULT uses the ordinary scalar memory instruction.
         value: Scalar value to write (DSL Scalar or raw Expr)
 

@@ -208,8 +208,8 @@ OpSupportResult CheckAscendFunctionSupport(const Backend& backend, const ir::Fun
 
 OpSupportResult CheckAscendCachePolicySupport(const Backend& backend, ir::CachePolicy policy, bool store) {
   using Policy = ir::CachePolicy;
-  if (policy == Policy::kL1Bypass) {
-    return Unsupported(backend, "CachePolicy.L1_BYPASS requires a scalar tensor.read or tensor.write");
+  if (policy == Policy::kDCacheBypass) {
+    return Unsupported(backend, "CachePolicy.DCACHE_BYPASS requires a scalar tensor.read or tensor.write");
   }
   if (!ir::IsValidCachePolicy(static_cast<int>(policy))) {
     return Unsupported(backend, "unknown cache policy " + std::to_string(static_cast<unsigned>(policy)));

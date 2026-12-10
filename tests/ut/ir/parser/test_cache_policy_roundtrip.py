@@ -265,8 +265,8 @@ class Alt:
             out: pl.Tensor[[256, 256], pl.FP32] = pl.tensor.assemble(out, c, [0, 0])
         return out
 """
-    with pytest.raises(ParserSyntaxError, match="L1_BYPASS applies only to scalar"):
-        pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.L1_BYPASS"))
+    with pytest.raises(ParserSyntaxError, match="DCACHE_BYPASS applies only to scalar"):
+        pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.DCACHE_BYPASS"))
     prog = pl.parse_program(source)
     assert _program_decls(prog) == [("InCoreScopeStmt", [("b", BYPASS)])]
 

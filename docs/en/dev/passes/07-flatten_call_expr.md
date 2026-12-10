@@ -26,7 +26,7 @@ would change its evaluation frequency and can create an out-of-scope IterArg.
 `NoNestedCalls` exempts this condition only; the loop body is still flattened
 and verified normally.
 
-For a non-SIMT `while` condition containing `pl.tensor.read(..., cache=pl.CachePolicy.L1_BYPASS)`, the pass emits
+For a non-SIMT `while` condition containing `pl.tensor.read(..., cache=pl.CachePolicy.DCACHE_BYPASS)`, the pass emits
 the initial flag check before entry and refreshes it at the end of each iteration
 using the yielded values. The loop carries the resulting predicate. Both checks
 use ordinary assignments, including any calls that compute the flag address.
