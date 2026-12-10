@@ -262,3 +262,19 @@
   .pypto-home .home-doc-card,
   .pypto-home .home-interface-card { transition: none; }
 }
+
+
+.pypto-docs-home {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  min-height: 2rem;
+  padding-inline: .35rem;
+  font-size: .8rem;
+  font-weight: 600;
+}
+
+.pypto-docs-home:hover {
+  color: var(--pypto-accent);
+  text-decoration: underline;
+}
