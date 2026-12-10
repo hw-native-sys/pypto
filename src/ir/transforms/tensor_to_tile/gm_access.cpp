@@ -495,8 +495,6 @@ ParamOrigins LookupOrigins(const Var* var, const AliasOriginMap& origin_map) {
   return it->second;
 }
 
-ParamOrigins CollectReferencedOrigins(const ExprPtr& expr, const AliasOriginMap& origin_map);
-
 /// The argument whose buffer this call's SSA result names, or null when the
 /// result is a fresh value.
 ///
@@ -553,38 +551,25 @@ ParamOrigins GetAliasOrigins(const ExprPtr& expr, const AliasOriginMap& origin_m
   return {};
 }
 
-ParamOrigins CollectReferencedOrigins(const ExprPtr& expr, const AliasOriginMap& origin_map) {
-  if (!expr) return {};
-
+// A read mark is idempotent. Within one alias environment, visit each
+// referenced operand only once, including indices shared by nested reads.
+void MarkReferencedReads(const ExprPtr& expr, const AliasOriginMap& origin_map, std::vector<bool>& has_read,
+                         std::unordered_set<const Expr*>& visited) {
+  if (!expr || !visited.insert(expr.get()).second) return;
   if (auto var = AsVarLike(expr)) {
-    return LookupOrigins(var.get(), origin_map);
-  }
-
-  if (auto tuple = As<MakeTuple>(expr)) {
-    ParamOrigins origins;
-    for (const auto& element : tuple->elements_) {
-      MergeOrigins(origins, CollectReferencedOrigins(element, origin_map));
+    MarkAccess(LookupOrigins(var.get(), origin_map), has_read);
+  } else if (auto tuple = As<MakeTuple>(expr)) {
+    for (const auto& element : tuple->elements_) MarkReferencedReads(element, origin_map, has_read, visited);
+  } else if (auto item = As<TupleGetItemExpr>(expr)) {
+    auto tuple = As<MakeTuple>(item->tuple_);
+    if (tuple && item->index_ >= 0 && static_cast<size_t>(item->index_) < tuple->elements_.size()) {
+      MarkReferencedReads(tuple->elements_[item->index_], origin_map, has_read, visited);
+    } else {
+      MarkReferencedReads(item->tuple_, origin_map, has_read, visited);
     }
-    return origins;
+  } else if (auto call = As<Call>(expr)) {
+    for (const auto& arg : call->args_) MarkReferencedReads(arg, origin_map, has_read, visited);
   }
-
-  if (auto tuple_get = As<TupleGetItemExpr>(expr)) {
-    if (auto tuple = As<MakeTuple>(tuple_get->tuple_)) {
-      if (tuple_get->index_ >= 0 && static_cast<size_t>(tuple_get->index_) < tuple->elements_.size()) {
-        return CollectReferencedOrigins(tuple->elements_[static_cast<size_t>(tuple_get->index_)], origin_map);
-      }
-    }
-    return CollectReferencedOrigins(tuple_get->tuple_, origin_map);
-  }
-
-  auto call = As<Call>(expr);
-  if (!call) return {};
-
-  ParamOrigins origins;
-  for (const auto& arg : call->args_) {
-    MergeOrigins(origins, CollectReferencedOrigins(arg, origin_map));
-  }
-  return origins;
 }
 
 // Descriptor construction has no payload effect, but evaluating its operands
@@ -607,7 +592,7 @@ class OperandCallCollector : public IRVisitor {
 /// operator it did not recognise as a read. That default is why a GM tensor
 /// written only by `tile.mscatter` kept direction `In`.
 ///
-/// Reads resolve through `CollectReferencedOrigins`, since an operand may merely
+/// Reads resolve through `MarkReferencedReads`, since an operand may merely
 /// *mention* a buffer (an offsets tuple built from `tensor.dim`). Writes resolve
 /// through `GetAliasOrigins`, since a destination operand names the buffer
 /// itself. A pure `Write` argument is not marked as a read: a store that lands
@@ -615,7 +600,8 @@ class OperandCallCollector : public IRVisitor {
 void AnalyzeCallAccess(const CallPtr& call, const AliasOriginMap& origin_map, std::vector<bool>& has_read,
                        std::vector<bool>& has_write, std::vector<std::optional<Span>>& dma_store_spans,
                        std::vector<std::optional<Span>>& scalar_store_spans,
-                       std::vector<std::optional<Span>>& simt_store_spans) {
+                       std::vector<std::optional<Span>>& simt_store_spans,
+                       std::unordered_set<const Expr*>& visited) {
   if (!call) return;
 
   // A call to a user function reaches here with a GlobalVar callee and no
@@ -627,7 +613,7 @@ void AnalyzeCallAccess(const CallPtr& call, const AliasOriginMap& origin_map, st
   for (const auto& arg : call->args_) operands.VisitExpr(arg);
   for (const auto& nested : operands.calls) {
     AnalyzeCallAccess(nested, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                      simt_store_spans);
+                      simt_store_spans, visited);
   }
   if (entry && entry->GetExecutionMemoryAccessEvidence() == ExecutionMemoryAccessEvidence::NoAccess) return;
 
@@ -635,7 +621,7 @@ void AnalyzeCallAccess(const CallPtr& call, const AliasOriginMap& origin_map, st
     const auto effect = entry ? entry->GetArgEffect(i, call->kwargs_) : ArgEffect::Read;
 
     if (ArgEffectReads(effect)) {
-      MarkAccess(CollectReferencedOrigins(call->args_[i], origin_map), has_read);
+      MarkReferencedReads(call->args_[i], origin_map, has_read, visited);
     }
     if (!ArgEffectWrites(effect)) continue;
 
@@ -776,10 +762,11 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
                                   std::vector<std::optional<Span>>& scalar_store_spans,
                                   std::vector<std::optional<Span>>& simt_store_spans) {
   if (!stmt) return {};
+  std::unordered_set<const Expr*> visited;
 
   if (auto launch = As<SimtLaunchStmt>(stmt)) {
     for (const auto& argument : launch->args_) {
-      MarkAccess(CollectReferencedOrigins(argument, origin_map), has_read);
+      MarkReferencedReads(argument, origin_map, has_read, visited);
     }
     for (size_t i = 0; i < launch->results_.size(); ++i) {
       if (!AsTensorTypeLike(launch->results_[i]->GetType())) continue;
@@ -798,7 +785,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
   if (auto assign = As<AssignStmt>(stmt)) {
     if (auto call = As<Call>(assign->value_)) {
       AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
+                        simt_store_spans, visited);
     }
 
     if (AsTensorTypeLike(assign->var_->GetType())) {
@@ -811,7 +798,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
   if (auto eval = As<EvalStmt>(stmt)) {
     if (auto call = As<Call>(eval->expr_)) {
       AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
+                        simt_store_spans, visited);
     }
     return {};
   }
@@ -829,7 +816,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
   if (auto if_stmt = As<IfStmt>(stmt)) {
     if (auto cond_call = As<Call>(if_stmt->condition_)) {
       AnalyzeCallAccess(cond_call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
+                        simt_store_spans, visited);
     }
     auto then_map = origin_map;
     auto then_yield = AnalyzeStmtAliases(if_stmt->then_body_, then_map, has_read, has_write, dma_store_spans,
@@ -856,7 +843,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
       for (const auto& bound : {for_stmt->start_, for_stmt->stop_, for_stmt->step_}) {
         if (auto call = As<Call>(bound)) {
           AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                            simt_store_spans);
+                            simt_store_spans, visited);
         }
       }
     }
@@ -872,7 +859,7 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
       condition.VisitExpr(while_stmt->condition_);
       for (const auto& cond_call : condition.calls) {
         AnalyzeCallAccess(cond_call, condition_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                          simt_store_spans);
+                          simt_store_spans, visited);
       }
     }
     for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
