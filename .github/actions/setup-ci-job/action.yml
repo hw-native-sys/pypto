@@ -148,6 +148,14 @@ inputs:
       device jobs rely on the runner's ring env, propagated to the device run).
     required: false
     default: 'false'
+  wheel-build-parallel-level:
+    description: >-
+      CMAKE_BUILD_PARALLEL_LEVEL used only while ensure_slot builds a wheel on a
+      cache miss. ensure_slot holds a per-host flock on
+      $CI_CACHE_ROOT/wheels/.lock-* so at most one wheel build per slot runs per
+      host at a time, allowing higher parallelism than normal job steps.
+    required: false
+    default: '32'
 
 runs:
   using: composite
@@ -693,6 +701,7 @@ runs:
         INSTALL_TOOLCHAIN: ${{ inputs.install-toolchain }}
         PTO_ISA_COMMIT: ${{ inputs.pto-isa-commit }}
         RUNTIME_TARGETS: ${{ inputs.runtime-targets }}
+        WHEEL_BUILD_PARALLEL_LEVEL: ${{ inputs.wheel-build-parallel-level }}
       run: |
         source activate.sh
         rm -rf ./build ./_skbuild ./runtime/build ./runtime/_skbuild
@@ -973,7 +982,8 @@ runs:
             if [ "$2" = "./runtime" ] && [ -n "${RUNTIME_TARGETS:-}" ]; then
               _target_args=(--config-settings "build.targets=${RUNTIME_TARGETS}")
             fi
-            if ! py_build_wheel "$_build" "$2" "${_target_args[@]}"; then
+            if ! CMAKE_BUILD_PARALLEL_LEVEL="${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}" \
+                 py_build_wheel "$_build" "$2" "${_target_args[@]}"; then
               rm -rf "$_build"
               umask "$_old_umask"
               flock -u 9

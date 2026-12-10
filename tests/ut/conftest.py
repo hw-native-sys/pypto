@@ -48,6 +48,28 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         action="store_true",
         help="Fail before running tests if a supported PTOAS compiler is unavailable.",
     )
+    parser.addoption(
+        "--shard-id",
+        type=int,
+        default=0,
+        help="Zero-based shard index to run when partitioning collected unit tests.",
+    )
+    parser.addoption(
+        "--num-shards",
+        type=int,
+        default=1,
+        help="Total number of shards for deterministic unit-test partitioning.",
+    )
+
+
+def _validate_shard_options(config: pytest.Config) -> tuple[int, int]:
+    shard_id: int = config.getoption("--shard-id")
+    num_shards: int = config.getoption("--num-shards")
+    if num_shards < 1:
+        raise pytest.UsageError(f"--num-shards must be >= 1, got {num_shards}.")
+    if not 0 <= shard_id < num_shards:
+        raise pytest.UsageError(f"--shard-id must satisfy 0 <= shard_id < {num_shards}, got {shard_id}.")
+    return shard_id, num_shards
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -56,6 +78,7 @@ def pytest_configure(config: pytest.Config) -> None:
         "markers",
         "ptoas_compile: invokes PTOAS compilation to check generated-code regressions",
     )
+    _validate_shard_options(config)
     if not config.getoption("--require-ptoas"):
         return
     binary = find_ptoas_binary()
@@ -65,6 +88,20 @@ def pytest_configure(config: pytest.Config) -> None:
         check_ptoas_version(binary)
     except RuntimeError as exc:
         raise pytest.UsageError(str(exc)) from exc
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Partition collected tests deterministically by nodeid when sharding is enabled."""
+    shard_id, num_shards = _validate_shard_options(config)
+    if num_shards == 1:
+        return
+    ordered = sorted(items, key=lambda item: item.nodeid)
+    selected_ids = {id(item) for index, item in enumerate(ordered) if index % num_shards == shard_id}
+    selected = [item for item in items if id(item) in selected_ids]
+    deselected = [item for item in items if id(item) not in selected_ids]
+    items[:] = selected
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture
