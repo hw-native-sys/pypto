@@ -14,7 +14,7 @@ on:
         default: false
   workflow_run:
     # CI covers full runs created before the lint/full workflow split.
-    workflows: [CI, CI Full]
+    workflows: [CI, CI Full, CI Full PR]
     types: [requested, in_progress, completed]
 
 permissions: {}
@@ -24,7 +24,10 @@ jobs:
     if: >-
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event.workflow_run.event == 'workflow_dispatch' &&
-       github.event.workflow_run.head_branch == 'main')
+       github.event.workflow_run.head_branch == 'main') ||
+      (github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.path == '.github/workflows/ci-full-pr.yml' &&
+       github.event.workflow_run.run_attempt > 1)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -33,6 +36,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      statuses: read
     steps:
       - name: Checkout trusted status router
         uses: actions/checkout@v4

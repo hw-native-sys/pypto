@@ -36,6 +36,7 @@ def controller(monkeypatch):
     spec.loader.exec_module(module)
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     monkeypatch.delenv("CI_ROUTED_EVENT", raising=False)
+    monkeypatch.delenv("CI_PR_FULL", raising=False)
     monkeypatch.setenv("CI_ROUTED_HEAD", HEAD)
     monkeypatch.setenv("GITHUB_RUN_ID", "900")
     monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
@@ -59,8 +60,30 @@ def pr():
         "created_at": "2026-01-01T00:00:00Z",
         "mergeable": True,
         "merge_commit_sha": MERGE,
-        "head": {"sha": HEAD, "repo": {"id": 2}},
+        "head": {"sha": HEAD, "ref": "feature", "repo": {"id": 2}},
         "base": {"sha": BASE, "ref": "main", "repo": {"id": 1, "full_name": REPO}},
+    }
+
+
+@pytest.fixture
+def pr_run(control):
+    return {
+        "id": 51,
+        "run_number": 7,
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "event": "pull_request",
+        "path": control.PR_WORKFLOW,
+        "workflow_id": 101,
+        "head_branch": "feature",
+        "head_sha": HEAD,
+        "repository": {"full_name": REPO, "id": 1},
+        "head_repository": {"id": 2},
+        "display_title": f"CI full PR #123 @{HEAD} merge:{MERGE}",
+        "referenced_workflows": [
+            {"path": f"{REPO}/{control.WORKFLOW}@{MERGE}", "sha": MERGE, "ref": "refs/pull/123/merge"}
+        ],
     }
 
 
@@ -289,24 +312,31 @@ def test_outdated_branch_blocks_full_and_reports_rebase(
 
 
 @pytest.mark.parametrize("behind", [0, 4, 5, 9, 10, 11, 12])
-def test_manual_pr_full_cannot_bypass_branch_distance(controller, monkeypatch, pr, tmp_path, behind):
+def test_requested_pr_full_rechecks_branch_distance(controller, monkeypatch, pr, tmp_path, behind):
     output_file = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("GITHUB_SHA", BASE)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("CI_PR_FULL", "true")
+    monkeypatch.setenv("GITHUB_SHA", MERGE)
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setattr(controller, "pull", lambda *args: pr)
-    monkeypatch.setattr(controller, "verify_merge", lambda *args: BASE)
+    monkeypatch.setattr(
+        controller,
+        "pr_full_status",
+        lambda *args: {"target_url": f"https://github.com/{REPO}/actions/runs/900/attempts/2"},
+    )
     monkeypatch.setattr(controller, "current_base", lambda repo: BASE)
     lint_checks = []
     monkeypatch.setattr(controller, "matching_lint_run", lambda *args: lint_checks.append(True))
 
     def api(path):
+        if path.endswith(f"/git/commits/{MERGE}"):
+            return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
         assert path == f"repos/{REPO}/compare/{BASE}...{HEAD}?per_page=1"
         return {"behind_by": behind}
 
     monkeypatch.setattr(controller, "api", api)
-    event = {"inputs": {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE}}
+    event = {"pull_request": pr}
     if behind <= 10:
         controller.prepare(REPO, event)
         assert f"checkout_sha={MERGE}\nreuse_lint=true\n" in output_file.read_text()
@@ -326,24 +356,32 @@ def test_stale_pr_base_allows_pinned_full_lifecycle(
     stale = "d" * 40
     tested = stale if snapshot_behind else BASE
     pr["base"]["sha"] = stale
+    # GitHub may refresh refs/pull/N/merge after the PR workflow was created.
+    # Admission checks the live merge; the rerun still tests its original SHA.
+    live_merge = "e" * 40 if snapshot_behind else MERGE
+    pr["merge_commit_sha"] = live_merge
     output_file = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("GITHUB_SHA", BASE)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", MERGE)
+    monkeypatch.setenv("CI_PR_FULL", "true")
     monkeypatch.setattr(controller.time, "sleep", lambda *args: pytest.fail("No merge wait is needed"))
-    run = {
+    run: dict[str, Any] = {
         "id": 50,
         "run_attempt": 1,
         "run_number": 8,
-        "display_title": f"CI full PR #123 @{HEAD} base:{tested}",
+        "display_title": f"CI full PR #123 @{HEAD} merge:{MERGE}",
+        "referenced_workflows": [
+            {"path": f"{REPO}/{controller.WORKFLOW}@{MERGE}", "sha": MERGE, "ref": "refs/pull/123/merge"}
+        ],
         "created_at": "2026-11-05T01:00:00Z",
-        "event": "workflow_dispatch",
-        "path": controller.WORKFLOW,
+        "event": "pull_request",
+        "path": controller.PR_WORKFLOW,
         "workflow_id": 99,
-        "head_branch": "main",
+        "head_branch": "feature",
+        "head_sha": HEAD,
         "repository": {"full_name": REPO, "id": 1},
-        "head_repository": {"id": 1},
+        "head_repository": {"id": 2},
         "status": "completed",
         "conclusion": "success",
     }
@@ -370,12 +408,15 @@ def test_stale_pr_base_allows_pinned_full_lifecycle(
             "merge_base_commit": {"sha": stale},
             "ahead_by": snapshot_behind,
         },
+        f"repos/{REPO}/git/commits/{live_merge}": {"parents": [{"sha": BASE}, {"sha": HEAD}]},
         f"repos/{REPO}/git/commits/{MERGE}": {"parents": [{"sha": tested}, {"sha": HEAD}]},
         f"repos/{REPO}/actions/workflows/ci.yml": {"id": 98},
-        f"repos/{REPO}/actions/workflows/ci-full.yml": {"id": 99},
+        f"repos/{REPO}/actions/workflows/ci-full-pr.yml": {"id": 99},
+        f"repos/{REPO}/actions/workflows/ci-full-pr.yml/runs": {"workflow_runs": [run]},
         f"repos/{REPO}/actions/workflows/ci.yml/runs": {"workflow_runs": [lint]},
         f"repos/{REPO}/actions/runs": {"workflow_runs": []},
         f"repos/{REPO}/commits/{HEAD}/status": {"statuses": statuses},
+        f"repos/{REPO}/commits/{HEAD}/statuses": statuses,
         f"repos/{REPO}/actions/runs/50": run,
         f"repos/{REPO}/actions/runs/40/attempts/1/jobs": {
             "jobs": [
@@ -383,8 +424,12 @@ def test_stale_pr_base_allows_pinned_full_lifecycle(
                 for name in ("changes", "pre-commit", "clang-tidy")
             ]
         },
-        f"repos/{REPO}/actions/runs/50/attempts/1/jobs": {
-            "jobs": [{"name": "full-result", "conclusion": "success"}]
+        f"repos/{REPO}/actions/runs/50/attempts/1/jobs": {"jobs": []},
+        f"repos/{REPO}/actions/runs/50/attempts/2/jobs": {
+            "jobs": [
+                {"name": f"full / {name}", "conclusion": "success"}
+                for name in controller.REQUIRED | {"full-result"}
+            ]
         },
     }
 
@@ -392,7 +437,9 @@ def test_stale_pr_base_allows_pinned_full_lifecycle(
         if payload is not None:
             writes.append((path, payload))
             if path.endswith(f"/statuses/{HEAD}"):
-                statuses[:] = [payload]
+                statuses[:] = [{**payload, "creator": {"login": "github-actions[bot]"}}]
+            elif path.endswith("/rerun"):
+                run["run_attempt"] += 1
             elif path.endswith("/dispatches"):
                 return {"workflow_run_id": 50}
             else:
@@ -405,19 +452,15 @@ def test_stale_pr_base_allows_pinned_full_lifecycle(
     monkeypatch.setattr(controller, "api", api)
     controller.command_route(REPO, event)
     controller.dispatch(REPO, event)
-    inputs = writes[1][1]["inputs"]
-    assert inputs == {
-        "pr_number": "123",
-        "head_sha": HEAD,
-        "base_sha": tested,
-        "merge_sha": MERGE,
-        "request_id": "900-1",
-    }
-    controller.prepare(REPO, {"inputs": inputs})
+    assert writes[2] == (f"repos/{REPO}/actions/runs/50/rerun", {})
+    monkeypatch.setenv("GITHUB_RUN_ID", "50")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    controller.prepare(REPO, {"pull_request": pr})
+    assert f"base_sha={tested}\n" in output_file.read_text()
     assert f"checkout_sha={MERGE}\nreuse_lint=true\n" in output_file.read_text()
     controller.publish(REPO, {"workflow_run": {"id": 50}})
     assert statuses[0]["state"] == "success"
-    assert statuses[0]["target_url"].endswith("/runs/50/attempts/1")
+    assert statuses[0]["target_url"].endswith("/runs/50/attempts/2")
     # A repeat comment must recognize this run despite the old PR base field.
     assert controller.already_running_or_passed(REPO, pr)
     assert pr["base"]["sha"] == stale, "Do not rewrite the lint snapshot"
@@ -436,9 +479,9 @@ def test_old_or_unknown_snapshot_cannot_pass_with_a_fresh_head(
 ):
     live = "d" * 40
     monkeypatch.setattr(controller, "current_base", lambda repo: live)
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("GITHUB_SHA", live)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("CI_PR_FULL", "true")
+    monkeypatch.setenv("GITHUB_SHA", MERGE)
     output_file = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output_file))
     monkeypatch.setattr(controller.time, "sleep", lambda *a: pytest.fail("Reject without polling"))
@@ -459,9 +502,7 @@ def test_old_or_unknown_snapshot_cannot_pass_with_a_fresh_head(
         if stage == "admission":
             controller.dispatch(REPO, event)
         elif stage == "prepare":
-            controller.prepare(
-                REPO, {"inputs": {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE}}
-            )
+            controller.prepare(REPO, {"pull_request": pr})
         else:
             controller.verify_result_freshness(REPO, HEAD, BASE)
     assert not output_file.exists()
@@ -486,30 +527,31 @@ def test_snapshot_reuse_keeps_revision_and_conflict_guards(control, monkeypatch,
         control.verify_merge(REPO, pr, HEAD, pinned, MERGE)
 
 
-@pytest.mark.parametrize("failure", ["", "pending", "dispatch", "bind", "ack", "observer"])
+@pytest.mark.parametrize("failure", ["", "pending", "dispatch", "observer"])
 @pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", "MEMBER", "OWNER"])
-def test_any_commenter_can_dispatch_pinned_fork_pr(control, monkeypatch, event, pr, failure, association):
+def test_any_commenter_can_dispatch_pinned_fork_pr(
+    control, monkeypatch, event, pr, pr_run, failure, association
+):
     event["comment"]["author_association"] = association
     monkeypatch.setattr(control, "matching_lint_run", lambda *args: {"id": 40})
     monkeypatch.setattr(control, "already_running_or_passed", lambda *args: False)
+    monkeypatch.setattr(control, "pr_full_run", lambda *args: pr_run)
     writes = []
     gate = {"state": "success"}
 
     def api(path, payload=None):
         if payload is not None:
             if path.endswith(f"/statuses/{HEAD}"):
-                if failure == "pending" or (failure == "bind" and len(writes) == 2):
+                if failure == "pending":
                     raise subprocess.CalledProcessError(1, ["gh", "api"])
                 gate["state"] = payload["state"]
             else:
                 assert gate["state"] == "pending", "Dispatch must not leave the old success visible"
-                if failure == "dispatch":
+                if failure == "dispatch" and path.endswith("/rerun"):
                     raise subprocess.CalledProcessError(1, ["gh", "api"])
                 if failure == "observer" and "ci-full-progress.yml" in path:
                     raise subprocess.CalledProcessError(1, ["gh", "api"])
             writes.append((path, payload))
-            if path.endswith("/dispatches"):
-                return None if failure == "ack" else {"workflow_run_id": 51}
         elif "/actions/runs?" in path:
             return {"workflow_runs": []}
         elif "/pulls/" in path:
@@ -524,13 +566,13 @@ def test_any_commenter_can_dispatch_pinned_fork_pr(control, monkeypatch, event, 
     # has fields, but identity should depend on its presence rather than contents.
     event["issue"]["pull_request"] = {"url": "unused"}
     if failure:
-        error = ValueError if failure == "ack" else subprocess.CalledProcessError
-        with pytest.raises(error):
+        with pytest.raises(subprocess.CalledProcessError):
             control.dispatch(REPO, event)
         assert gate["state"] == ("success" if failure == "pending" else "pending")
-        assert len(writes) == {"pending": 0, "dispatch": 1, "bind": 2, "ack": 2, "observer": 3}[failure]
-        if failure in {"pending", "dispatch"}:
-            assert all("/dispatches" not in path for path, _ in writes)
+        assert len(writes) == {"pending": 0, "dispatch": 2, "observer": 1}[failure]
+        assert all(not path.endswith("/rerun") for path, _ in writes)
+        if failure == "dispatch":
+            assert writes[-1][0].endswith("/ci-full-progress.yml/dispatches")
         return
     control.dispatch(REPO, event)
     assert writes == [
@@ -539,37 +581,15 @@ def test_any_commenter_can_dispatch_pinned_fork_pr(control, monkeypatch, event, 
             {
                 "context": "ci/full",
                 "state": "pending",
-                "description": "Full CI requested; waiting for dispatch (request 900-1)",
-                "target_url": f"https://github.com/{REPO}/pull/123",
-            },
-        ),
-        (
-            f"repos/{REPO}/actions/workflows/ci-full.yml/dispatches",
-            {
-                "ref": "main",
-                "return_run_details": True,
-                "inputs": {
-                    "pr_number": "123",
-                    "head_sha": HEAD,
-                    "base_sha": BASE,
-                    "merge_sha": MERGE,
-                    "request_id": "900-1",
-                },
-            },
-        ),
-        (
-            f"repos/{REPO}/statuses/{HEAD}",
-            {
-                "context": "ci/full",
-                "state": "pending",
-                "description": "Full CI dispatched; waiting for results",
-                "target_url": f"https://github.com/{REPO}/actions/runs/51/attempts/1",
+                "description": "Full CI requested for the PR workflow",
+                "target_url": f"https://github.com/{REPO}/actions/runs/51/attempts/2",
             },
         ),
         (
             f"repos/{REPO}/actions/workflows/ci-full-progress.yml/dispatches",
-            {"ref": "main", "inputs": {"run_id": "51"}},
+            {"ref": "main", "inputs": {"run_id": "51", "attempt": "2"}},
         ),
+        (f"repos/{REPO}/actions/runs/51/rerun", {}),
     ]
 
 
@@ -875,11 +895,6 @@ def test_workflow_wiring_covers_every_full_job(control):
                     if "sparse-checkout" in options
                     else "needs.changes.outputs.checkout_sha"
                 )
-                if name == "changes":
-                    expected = (
-                        "github.event_name == 'pull_request' && "
-                        "github.event.pull_request.base.sha || github.workflow_sha"
-                    )
                 assert options["ref"] == "${{ " + expected + " }}"
                 assert options["persist-credentials"] is False
             if step.get("uses") == "./.github/actions/setup-ci-job":
@@ -1013,32 +1028,46 @@ def test_merge_wait_does_not_retry_api_access_failures(control, monkeypatch, eve
     assert not merge_clock
 
 
-def test_prepare_full_pins_merge_not_main(control, monkeypatch, tmp_path, pr):
+@pytest.mark.parametrize("attempt,owner", [(1, 900), (2, 901), (2, 900)])
+def test_prepare_full_requires_bound_pr_attempt(control, monkeypatch, tmp_path, pr, attempt, owner):
     target = tmp_path / "outputs"
     monkeypatch.setenv("GITHUB_OUTPUT", str(target))
-    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
-    monkeypatch.setenv("GITHUB_SHA", "e" * 40)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("CI_PR_FULL", "true")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
+    monkeypatch.setenv("GITHUB_SHA", MERGE)
 
     def request(path):
         if path.endswith("/pulls/123"):
             return pr
+        if "/statuses?" in path:
+            return [
+                {
+                    "context": "ci/full",
+                    "creator": {"login": "github-actions[bot]"},
+                    "target_url": f"https://github.com/{REPO}/actions/runs/{owner}/attempts/2",
+                }
+            ]
         assert path.endswith(f"/git/commits/{MERGE}")
         return {"parents": [{"sha": BASE}, {"sha": HEAD}]}
 
     monkeypatch.setattr(control, "api", request)
     monkeypatch.setattr(control, "matching_lint_run", lambda *args: {"id": 40})
-    control.prepare(
-        REPO, {"inputs": {"pr_number": "123", "head_sha": HEAD, "base_sha": BASE, "merge_sha": MERGE}}
-    )
-    assert target.read_text() == f"full=true\ncheckout_sha={MERGE}\nreuse_lint=true\n"
+    if owner != 900 or attempt == 1:
+        with pytest.raises(ValueError, match="no /ci full request"):
+            control.prepare(REPO, {"pull_request": pr})
+        assert not target.exists()
+        return
+    control.prepare(REPO, {"pull_request": pr})
+    assert target.read_text() == f"full=true\ncheckout_sha={MERGE}\nreuse_lint=true\nbase_sha={BASE}\n"
 
 
-def test_manual_full_on_untrusted_branch_is_rejected(control, monkeypatch):
+@pytest.mark.parametrize("ref", ["refs/heads/main", "refs/heads/feature"])
+def test_manual_dispatch_cannot_substitute_its_workflow_for_the_pr(control, monkeypatch, ref):
     monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
-    monkeypatch.setenv("GITHUB_REF", "refs/heads/feature")
+    monkeypatch.setenv("GITHUB_REF", ref)
     monkeypatch.setenv("GITHUB_SHA", MERGE)
-    with pytest.raises(ValueError, match="workflow_dispatch on main"):
+    with pytest.raises(ValueError, match="Request PR full CI with /ci full"):
         control.prepare(REPO, {"inputs": {"pr_number": "123"}})
 
 
@@ -1136,9 +1165,12 @@ def test_new_request_on_another_base_supersedes_old_run(control, publication):
 
 @pytest.mark.parametrize("status", ["queued", "in_progress", "requested", "waiting", "pending", "completed"])
 @pytest.mark.parametrize("branch", ["main", "feature", "release-tag"])
-def test_only_main_unfinished_runs_block_duplicate_dispatch(control, monkeypatch, event, pr, status, branch):
+def test_only_main_unfinished_runs_block_duplicate_dispatch(
+    control, monkeypatch, event, pr, pr_run, status, branch
+):
     monkeypatch.setattr(control, "matching_lint_run", lambda *args: {"id": 40})
     monkeypatch.setattr(control, "already_running_or_passed", lambda *args: False)
+    monkeypatch.setattr(control, "pr_full_run", lambda *args: pr_run)
     queries = []
     writes = []
 
@@ -1168,12 +1200,12 @@ def test_only_main_unfinished_runs_block_duplicate_dispatch(control, monkeypatch
     monkeypatch.setattr(control, "api", request)
     control.dispatch(REPO, event)
     assert len(queries) == 1
-    assert len(writes) == (0 if branch == "main" and status != "completed" else 4)
+    assert len(writes) == (0 if branch == "main" and status != "completed" else 3)
     if writes:
         # An accepted full request also starts its informational progress monitor.
-        assert writes[-1] == {"ref": "main", "inputs": {"run_id": "51"}}
+        assert writes[1] == {"ref": "main", "inputs": {"run_id": "51", "attempt": "2"}}
         assert writes[0]["state"] == "pending"
-        assert writes[1]["ref"] == "main"
+        assert writes[-1] == {}
 
 
 def test_publication_history_is_bounded_by_creation_time(control, monkeypatch):
@@ -1520,21 +1552,133 @@ def test_full_rerun_concurrency_is_scoped_to_original_request():
     assert command["jobs"]["route"]["permissions"] == {"contents": "read", "pull-requests": "read"}
 
 
-def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
+def test_lint_loads_the_controller_from_its_pr_workflow_revision():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
     # PyYAML's YAML 1.1 loader parses the unquoted Actions key "on" as True.
     assert "pull_request" in workflow[True]
     controller = workflow["jobs"]["changes"]["steps"][0]["with"]
-    assert controller["ref"] == (
-        "${{ github.event_name == 'pull_request' && "
-        "github.event.pull_request.base.sha || github.workflow_sha }}"
-    )
+    assert controller["ref"] == "${{ github.workflow_sha }}"
     assert controller["sparse-checkout"] == ".github/scripts"
     assert controller["persist-credentials"] is False
-    # The trusted base may still contain the old flag-based prepare helper.
-    # It must also select lint before this PR merges, without a vars lookup.
-    prepare = workflow["jobs"]["changes"]["steps"][1]
-    assert prepare["env"]["CI_COMMENT_TIERS_ENABLED"] == "true"
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("path", ".github/workflows/ci.yml"),
+        ("event", "workflow_dispatch"),
+        ("head_sha", "d" * 40),
+        ("head_branch", "other-branch"),
+        ("head_repository", {"id": 3}),
+        ("repository", {"full_name": REPO, "id": 3}),
+        ("display_title", f"CI full PR #124 @{HEAD} merge:{MERGE}"),
+    ],
+)
+def test_pr_run_selection_rejects_other_sources(control, monkeypatch, pr, pr_run, field, value):
+    monkeypatch.setattr(control, "pages", lambda *args: [{**pr_run, field: value}])
+    with pytest.raises(ValueError, match="No matching CI Full PR"):
+        control.pr_full_run(REPO, pr)
+
+
+@pytest.mark.parametrize("age,reusable", [(0, True), (120, False)])
+def test_bound_next_attempt_handles_rerun_visibility_lag(control, monkeypatch, pr, pr_run, age, reusable):
+    # GitHub can still return attempt 1 immediately after accepting attempt 2.
+    # An interrupted command before the POST must eventually become retryable.
+    status = {
+        "context": "ci/full",
+        "state": "pending",
+        "creator": {"login": "github-actions[bot]"},
+        "target_url": f"https://github.com/{REPO}/actions/runs/51/attempts/2",
+        "created_at": (datetime.now(timezone.utc) - timedelta(seconds=age)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    monkeypatch.setattr(control, "pages", lambda *args: [status])
+    monkeypatch.setattr(control, "pr_full_status", lambda *args: status)
+    monkeypatch.setattr(control, "api", lambda path: pr_run if path.endswith("/51") else {"id": 101})
+    assert control.already_running_or_passed(REPO, pr) is reusable
+
+
+def test_legacy_publisher_preserves_new_pr_binding(control, monkeypatch, publication, pr_run):
+    old, _, _, writes = publication
+    status = {
+        "id": 71,
+        "context": "ci/full",
+        "state": "pending",
+        "target_url": f"https://github.com/{REPO}/actions/runs/{pr_run['id']}/attempts/2",
+    }
+    original_api = control.api
+
+    def api(path, payload=None):
+        if path.endswith("/runs/51"):
+            return pr_run  # The next attempt may not yet be visible.
+        if path.endswith("/workflows/ci-full-pr.yml"):
+            return {"id": pr_run["workflow_id"]}
+        if "/statuses?" in path:
+            return [{**status, "creator": {"login": "github-actions[bot]"}}]
+        return original_api(path, payload)
+
+    monkeypatch.setattr(control, "api", api)
+    monkeypatch.setattr(control, "pages", lambda *args: [status])
+    control.publish(REPO, {"workflow_run": {"id": old["id"]}})
+    assert not writes
+
+
+@pytest.mark.parametrize(
+    "creator,owner,attempt",
+    [("someone", 51, 2), ("github-actions[bot]", 52, 2), ("github-actions[bot]", 51, 3)],
+)
+def test_unbound_pr_attempt_cannot_join_the_writer_queue(
+    control, monkeypatch, pr_run, creator, owner, attempt
+):
+    pr_run["run_attempt"] = 2
+    event = {
+        "action": "completed",
+        "workflow_run": pr_run,
+        "repository": pr_run["repository"],
+        "workflow": {"id": pr_run["workflow_id"], "path": pr_run["path"]},
+    }
+
+    def api(path):
+        if path.endswith("/attempts/2"):
+            return pr_run
+        assert "/statuses?" in path
+        return [
+            {
+                "context": "ci/full",
+                "creator": {"login": creator},
+                "target_url": f"https://github.com/{REPO}/actions/runs/{owner}/attempts/{attempt}",
+            }
+        ]
+
+    monkeypatch.setattr(control, "api", api)
+    assert control.resolved_event(REPO, event) is None
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("path", f"{REPO}/.github/workflows/ci.yml@{MERGE}"),
+        ("sha", BASE),
+        ("ref", "refs/heads/main"),
+        ("ref", "refs/pull/124/merge"),
+    ],
+)
+def test_passing_jobs_must_have_called_the_pinned_pr_workflow(control, pr_run, field, value):
+    pr_run["referenced_workflows"][0][field] = value
+    assert not control.pr_result_passed(REPO, pr_run)
+
+
+@pytest.mark.parametrize(
+    "job,passes",
+    [
+        ("full / prebuild-wheels (3.11)", True),
+        ("full / new-pr-test", False),
+    ],
+)
+def test_pr_gate_checks_new_jobs_and_advisory_failures(control, monkeypatch, pr_run, job, passes):
+    pr_run.update(run_attempt=2, conclusion="failure")
+    jobs = [{"name": "full / full-result", "conclusion": "success"}, {"name": job, "conclusion": "failure"}]
+    monkeypatch.setattr(control, "pages", lambda path, key: jobs if "/attempts/2/" in path else [])
+    assert control.pr_result_passed(REPO, pr_run) is passes
 
 
 @pytest.mark.parametrize("workflow_name", ["ci.yml", "ci-full.yml"])
@@ -1542,6 +1686,7 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
     "case,event_name,expected",
     [
         ("docs", "pull_request", ("true", "true", "false")),
+        ("docs-full", "pull_request", ("false", "true", "false")),
         ("docs", "workflow_dispatch", ("false", "true", "false")),
         ("mixed", "workflow_dispatch", ("false", "true", "false")),
         ("rename", "pull_request", ("false", "true", "false")),
@@ -1562,8 +1707,8 @@ def test_tiered_pr_controller_uses_trusted_base_without_changing_trigger():
 def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, event_name, expected):
     workflow = yaml.safe_load((ROOT / ".github/workflows" / workflow_name).read_text())
     classify = next(s for s in workflow["jobs"]["changes"]["steps"] if s.get("id") == "classify")
-    assert "inputs.base_sha" in classify["env"]["PR_BASE_SHA"]
-    assert "inputs.head_sha" in classify["env"]["PR_HEAD_SHA"]
+    assert "steps.target.outputs.base_sha" in classify["env"]["PR_BASE_SHA"]
+    assert classify["env"]["PR_HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
     files = [{"filename": "docs/en/example.md"}]
     if case == "mixed":
         files.insert(0, {"filename": "src/example.cpp"})
@@ -1584,6 +1729,7 @@ def test_classification_uses_pinned_comparison(tmp_path, workflow_name, case, ev
         PR_NUMBER="123",
         PR_BASE_SHA=BASE,
         PR_HEAD_SHA=HEAD,
+        FULL="true" if case == "docs-full" or event_name == "workflow_dispatch" else "false",
         REPO=REPO,
         CI_TEST_CALLS=str(calls_file),
         CI_TEST_COMPARISON=json.dumps(comparison),
@@ -1668,41 +1814,30 @@ def test_unbound_request_marker_survives_old_publisher(
     assert not publication[3]
 
 
-@pytest.mark.parametrize("failure", ["bind", "ack", "lost_response"])
 @pytest.mark.parametrize("result", ["success", "failure"])
-def test_accepted_full_recovers_unbound_request(
-    control, monkeypatch, pr, event, publication, failure, result
-):
+def test_legacy_full_recovers_persisted_unbound_request(control, monkeypatch, publication, result):
     run, jobs, _, writes = publication
     run["conclusion"] = jobs[0]["conclusion"] = result
-    gate = {}
+    # Before the PR-native rollout the dispatcher could lose its response
+    # before binding the ID. Historical runs must still settle that marker.
+    run["display_title"] += " request:900-1"
+    gate = {
+        "context": "ci/full",
+        "state": "pending",
+        "description": "Full CI requested; waiting for dispatch (request 900-1)",
+        "target_url": f"https://github.com/{REPO}/pull/123",
+    }
     original_api, original_pages = control.api, control.pages
-    monkeypatch.setattr(control, "validated_request", lambda *args: pr)
-    monkeypatch.setattr(control, "matching_lint_run", lambda *args: {"id": 40})
-    monkeypatch.setattr(control, "already_running_or_passed", lambda *args: False)
-    monkeypatch.setattr(control, "unfinished_request_exists", lambda *args: False)
-    monkeypatch.setattr(control, "verify_merge", lambda *args: BASE)
 
     def api(path, payload=None):
         if payload is not None and path.endswith(f"/statuses/{HEAD}"):
-            if payload["description"] == "Full CI dispatched; waiting for results":
-                assert failure == "bind"
-                raise subprocess.CalledProcessError(1, ["gh", "api"])
             gate.update(payload)
-        if payload is not None and path.endswith("ci-full.yml/dispatches"):
-            run["display_title"] += f" request:{payload['inputs']['request_id']}"
-            if failure == "lost_response":
-                raise subprocess.CalledProcessError(1, ["gh", "api"])
-            return None if failure == "ack" else {"workflow_run_id": 50}
         return original_api(path, payload)
 
     monkeypatch.setattr(control, "api", api)
     monkeypatch.setattr(
         control, "pages", lambda path, key: [gate] if key == "statuses" else original_pages(path, key)
     )
-    with pytest.raises(ValueError if failure == "ack" else subprocess.CalledProcessError):
-        control.dispatch(REPO, event)
-    assert gate["state"] == "pending" and "request 900-1" in gate["description"]
     # Completion and explicit reconciliation use the same publication path.
     control.publish(REPO, {"workflow_run": {"id": 50}})
     assert gate["state"] == result
@@ -2091,6 +2226,7 @@ def lint_run(control, monkeypatch, pr):
         "run_number": 4,
         "run_attempt": 1,
         "status": "completed",
+        "conclusion": "success",
         "display_title": f"CI lint PR #123 @{HEAD} base:{BASE}",
         "event": "pull_request",
         "path": control.LINT_WORKFLOW,
@@ -2129,6 +2265,15 @@ def lint_run(control, monkeypatch, pr):
 
 def test_lint_reuse_accepts_matching_revision(control, pr, lint_run):
     assert control.matching_lint_run(REPO, pr)["id"] == 40
+
+
+@pytest.mark.parametrize("result", ["failure", "cancelled"])
+def test_lint_reuse_checks_jobs_added_by_the_pr(control, pr, lint_run, result):
+    run, _, jobs, _ = lint_run
+    jobs.append({"name": "new PR lint", "status": "completed", "conclusion": result})
+    run["conclusion"] = result
+    with pytest.raises(ValueError, match="PR lint workflow did not pass"):
+        control.matching_lint_run(REPO, pr)
 
 
 @pytest.mark.parametrize(
@@ -2345,32 +2490,35 @@ def test_already_green_requires_verified_full_revision(control, monkeypatch, pr,
 
 
 @pytest.mark.parametrize("state", ["queued", "in_progress", "requested", "waiting", "pending"])
-@pytest.mark.parametrize("attempt", [1, 2])
+@pytest.mark.parametrize("attempt", [2, 3])
 def test_consecutive_comments_honor_bound_run_before_history_indexes_it(
-    control, monkeypatch, pr, event, publication, state, attempt
+    control, monkeypatch, pr, event, pr_run, state, attempt
 ):
-    run, _, _, _ = publication
-    run.update(id=51, run_attempt=attempt, status=state, conclusion=None)
+    run = pr_run
     statuses, writes, history_reads, run_reads = [], [], [], []
     monkeypatch.setattr(control, "validated_request", lambda *args: pr)
     monkeypatch.setattr(control, "matching_lint_run", lambda *args: {"id": 40})
+    monkeypatch.setattr(control, "pr_full_run", lambda *args: run)
 
     def api(path, payload=None):
         if payload is not None:
             writes.append((path, payload))
             if path == f"repos/{REPO}/statuses/{HEAD}":
-                statuses[:] = [payload]
+                statuses[:] = [{**payload, "creator": {"login": "github-actions[bot]"}}]
                 return None
             if path == f"repos/{REPO}/actions/workflows/ci-full-progress.yml/dispatches":
-                assert payload == {"ref": "main", "inputs": {"run_id": "51"}}
+                assert payload == {"ref": "main", "inputs": {"run_id": "51", "attempt": "2"}}
                 return None
-            assert path == f"repos/{REPO}/actions/workflows/ci-full.yml/dispatches"
-            return {"workflow_run_id": 51}
+            assert path == f"repos/{REPO}/actions/runs/51/rerun"
+            run.update(run_attempt=attempt, status=state, conclusion=None)
+            return None
         if path == f"repos/{REPO}/actions/runs/51":
             run_reads.append(path)
             return run
-        if path == f"repos/{REPO}/actions/workflows/ci-full.yml":
-            return {"id": 99}
+        if path == f"repos/{REPO}/actions/workflows/ci-full-pr.yml":
+            return {"id": run["workflow_id"]}
+        if path == f"repos/{REPO}/commits/{HEAD}/statuses?per_page=100&page=1":
+            return statuses
         if path == f"repos/{REPO}/pulls/123":
             return pr
         if path == f"repos/{REPO}/git/commits/{MERGE}":
@@ -2386,10 +2534,10 @@ def test_consecutive_comments_honor_bound_run_before_history_indexes_it(
     monkeypatch.setattr(control, "api", api)
     monkeypatch.setattr(control, "pages", pages)
     control.dispatch(REPO, event)
-    assert len(writes) == 4
-    assert statuses[0]["target_url"].endswith("/runs/51/attempts/1")
+    assert len(writes) == 3
+    assert statuses[0]["target_url"].endswith("/runs/51/attempts/2")
     control.dispatch(REPO, event)
-    assert len(writes) == 4, "The second comment must neither dispatch nor overwrite the binding"
+    assert len(writes) == 3, "The second comment must neither dispatch nor overwrite the binding"
     assert len(history_reads) == 1 and len(run_reads) == 1
 
 
@@ -2733,27 +2881,21 @@ def test_progress_resolution_keeps_api_failure_for_retry(control, monkeypatch, p
         control.resolved_event(REPO, publication_event)
 
 
-def test_full_finalizer_validates_all_main_dispatches_and_only_notifies_for_prs():
+def test_full_finalizer_is_read_only_for_pr_and_main():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
     finalizer = jobs["full-result"]
     assert finalizer["runs-on"] == "ubuntu-latest"
-    assert finalizer["permissions"]["actions"] == "write"
+    assert finalizer["permissions"] == {"contents": "read"}
     assert finalizer["if"] == (
-        "always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'"
+        "always() && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' "
+        "&& github.ref == 'refs/heads/main'))"
     )
     aggregate = next(
         step for step in finalizer["steps"] if step.get("run", "").endswith("ci_control.py aggregate")
     )
     assert "if" not in aggregate
     assert aggregate["env"]["CI_NEEDS"] == "${{ toJSON(needs) }}"
-    notifications = finalizer["steps"][-2:]
-    for step, workflow in zip(notifications, ["ci-full-status.yml", "ci-full-progress.yml"]):
-        assert step["if"] == "always() && inputs.pr_number != ''"
-        assert f"gh workflow run {workflow}" in step["run"]
-        assert "--ref main" in step["run"]
-        assert 'run_id="$GITHUB_RUN_ID"' in step["run"]
-    assert "wait_for_completion=true" in notifications[0]["run"]
-    assert notifications[1]["continue-on-error"] is True
+    assert aggregate is finalizer["steps"][-1]
     status = yaml.safe_load((ROOT / ".github/workflows/ci-full-status.yml").read_text())
     route_steps = status["jobs"]["route"]["steps"]
     assert route_steps[-2]["run"].endswith("ci_control.py route")
@@ -2810,13 +2952,21 @@ def test_split_workflows_create_only_lint_jobs_for_pull_requests(control):
     assert set(lint[True]) == {"pull_request"}
     assert set(lint["jobs"]) == {"changes", "toolchain", "pre-commit", "clang-tidy", "lint-gate"}
     assert full["name"] == "CI Full"
-    assert set(full[True]) == {"push", "workflow_dispatch"}
+    assert set(full[True]) == {"push", "workflow_dispatch", "workflow_call"}
+    entry = yaml.safe_load((ROOT / control.PR_WORKFLOW).read_text())
+    assert set(entry[True]) == {"pull_request"}
+    assert entry["jobs"]["full"]["uses"] == "./.github/workflows/ci-full.yml"
+    assert entry["jobs"]["full"]["if"] == "github.run_attempt > 1"
+    assert entry["cache-mode"] == "read"
+    assert full["env"]["CI_PR_FULL"] == "${{ github.event_name == 'pull_request' }}"
+    assert "CI_PR_FULL" not in lint.get("env", {})
+    assert all(value == "read" for value in entry["permissions"].values())
     assert "pull_request" not in full["run-name"]
     for name, job in lint["jobs"].items():
         assert job == full["jobs"][name], name
     for filename in ("ci-full-progress.yml", "ci-full-status.yml"):
         publisher = yaml.safe_load((ROOT / ".github/workflows" / filename).read_text())
-        assert publisher[True]["workflow_run"]["workflows"] == ["CI", "CI Full"]
+        assert publisher[True]["workflow_run"]["workflows"] == ["CI", "CI Full", "CI Full PR"]
 
 
 def test_generated_lint_workflow_is_current_and_excludes_new_full_jobs(control):
@@ -2829,6 +2979,9 @@ def test_generated_lint_workflow_is_current_and_excludes_new_full_jobs(control):
     source = (ROOT / control.WORKFLOW).read_text()
     expected = (ROOT / control.LINT_WORKFLOW).read_text()
     assert generator.render(source) == expected
+    assert "Run the PR's revised clang-tidy step" in generator.render(
+        source.replace("name: Run clang-tidy", "name: Run the PR's revised clang-tidy step")
+    )
     # A new heavy job in the source must not silently appear on every PR.
     assert generator.render(source + "\n  another-full-test:\n    runs-on: ubuntu-latest\n") == expected
 

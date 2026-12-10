@@ -8,9 +8,9 @@
 # -----------------------------------------------------------------------------------------------------------
 """Authorize comment CI, pin test revisions, and publish a trusted full status.
 
-Only control jobs run this helper. The publisher reads GitHub job metadata, never
-PR files, caches or artifacts. Run titles carry routing data, not authorization:
-workflow identity, event, default branch and the current PR are verified too.
+Preparation and aggregation use the tested workflow revision. The command and
+publisher on main verify GitHub metadata and the request binding without
+executing PR files or downloading test artifacts.
 """
 
 from __future__ import annotations
@@ -28,11 +28,12 @@ from typing import Any
 
 WORKFLOW = ".github/workflows/ci-full.yml"
 LINT_WORKFLOW = ".github/workflows/ci.yml"
-# Old full runs keep their original workflow path during native reruns. They
-# remain eligible for recovery, but new requests always use the full workflow.
+PR_WORKFLOW = ".github/workflows/ci-full-pr.yml"
+# Old main dispatches keep their original workflow path during native reruns.
 FULL_WORKFLOWS = {WORKFLOW, LINT_WORKFLOW}
 FULL_TITLE = re.compile(
-    r"CI full PR #([1-9][0-9]*) @([0-9a-f]{40}) base:([0-9a-f]{40})(?: request:([1-9][0-9]*-[1-9][0-9]*))?"
+    r"CI full PR #([1-9][0-9]*) @([0-9a-f]{40}) "
+    r"(?:base:([0-9a-f]{40})(?: request:([1-9][0-9]*-[1-9][0-9]*))?|merge:([0-9a-f]{40}))"
 )
 LINT_TITLE = re.compile(r"CI lint PR #([1-9][0-9]*) @([0-9a-f]{40}) base:([0-9a-f]{40})")
 UNFINISHED = ("queued", "in_progress", "requested", "waiting", "pending")
@@ -59,6 +60,7 @@ CONDITIONAL = {
 }
 MERGE_WAIT_SECONDS = 60
 MERGE_POLL_SECONDS = 5
+RERUN_WAIT_SECONDS = 60
 REBASE_BEHIND_LIMIT = 10
 
 
@@ -110,7 +112,7 @@ def report(message: str) -> None:
 
 def full_workflow(repo: str, run: dict[str, Any]) -> dict[str, Any]:
     """Verify a current or legacy full workflow, never an arbitrary path or ID."""
-    if run.get("path") not in FULL_WORKFLOWS:
+    if run.get("path") not in FULL_WORKFLOWS | {PR_WORKFLOW}:
         raise UntrustedRunError("Full CI result did not originate from the trusted workflow")
     workflow = api(f"repos/{repo}/actions/workflows/{Path(run['path']).name}")
     if workflow["id"] != run["workflow_id"]:
@@ -130,7 +132,7 @@ def newer_run(candidate: dict[str, Any], run: dict[str, Any]) -> bool:
 
 
 def newer_request_exists(repo: str, number: int, head: str, run: dict[str, Any]) -> bool:
-    """Only main dispatches can supersede a request, including across bases."""
+    """Order historical main dispatches, including across tested bases."""
     path = (
         f"repos/{repo}/actions/runs?event=workflow_dispatch&branch=main"
         f"&created=>={run['created_at']}&per_page=100"
@@ -160,6 +162,10 @@ def newer_request_exists(repo: str, number: int, head: str, run: dict[str, Any])
 
 def newer_status_exists(repo: str, number: int, head: str, run: dict[str, Any]) -> bool:
     """Preserve pending commands or newer writers without searching run history."""
+    if run.get("path") == PR_WORKFLOW:
+        # An automatic PR run cannot claim a gate by choosing a run title or
+        # job name. Only CI Command binds a run ID to this head before rerun.
+        return not owns_pr_attempt(repo, pr_full_status(repo, head), run["id"], run["run_attempt"])
     statuses = pages(f"repos/{repo}/commits/{head}/status", "statuses")
     status = next((status for status in statuses if status["context"] == "ci/full"), None)
     if not status:
@@ -194,6 +200,21 @@ def newer_status_exists(repo: str, number: int, head: str, run: dict[str, Any]) 
         # the status URL alone cannot establish a newer trusted writer.
         candidate_path += f"/attempts/{target[2]}"
     candidate = api(candidate_path)
+    if candidate.get("path") == PR_WORKFLOW:
+        match = FULL_TITLE.fullmatch(candidate.get("display_title") or "")
+        if (
+            match
+            and int(match[1]) == number
+            and match[2] == head
+            and candidate.get("head_sha") == head
+            and candidate.get("event") == "pull_request"
+            and candidate.get("repository", {}).get("id") == run["repository"]["id"]
+            and candidate.get("id") == int(target[1])
+            and (pr_full_status(repo, head) or {}).get("id") == status["id"]
+        ):
+            full_workflow(repo, candidate)
+            return True
+        return False
     if same_run and (
         candidate.get("id") != run["id"]
         or candidate.get("run_attempt") != int(target[2])
@@ -291,6 +312,11 @@ def verify_merge(repo: str, pr: dict[str, Any], head: str, base: str | None, mer
         raise MergePendingError("GitHub has not confirmed PR mergeability yet")
     if pr.get("merge_commit_sha") != merge:
         raise ValueError("merge_sha is not the PR's current test merge; post /ci full again")
+    return verify_snapshot(repo, head, base, merge)
+
+
+def verify_snapshot(repo: str, head: str, base: str | None, merge: str) -> str:
+    """A PR rerun retains its original merge even if GitHub has since refreshed the PR ref."""
     commit = api(f"repos/{repo}/git/commits/{merge}")
     parents = [parent["sha"] for parent in commit["parents"]]
     if len(parents) != 2 or parents[1] != head or (base is not None and parents[0] != base):
@@ -434,6 +460,9 @@ def matching_lint_run(repo: str, pr: dict[str, Any], command: str = "/ci full") 
                 continue
         if result != "success":
             raise ValueError(f"PR lint job {name} did not pass; fix or rerun lint before {command}")
+    # The PR can add lint jobs beyond the required checks above.
+    if run["conclusion"] != "success":
+        raise ValueError(f"PR lint workflow did not pass; fix or rerun lint before {command}")
     report(f"Reusing lint from https://github.com/{repo}/actions/runs/{run['id']}")
     return run
 
@@ -441,7 +470,9 @@ def matching_lint_run(repo: str, pr: dict[str, Any], command: str = "/ci full") 
 def already_running_or_passed(repo: str, pr: dict[str, Any]) -> bool:
     """Honor a verified bound run before consulting eventually indexed history."""
     statuses = pages(f"repos/{repo}/commits/{pr['head']['sha']}/status", "statuses")
-    status = next((item for item in statuses if item["context"] == "ci/full"), {})
+    status = next((item for item in statuses if item["context"] == "ci/full"), None)
+    if status is None:
+        return False
     target = re.fullmatch(
         rf"https://github\.com/{re.escape(repo)}/actions/runs/([1-9][0-9]*)/attempts/([1-9][0-9]*)",
         status.get("target_url") or "",
@@ -450,6 +481,32 @@ def already_running_or_passed(repo: str, pr: dict[str, Any]) -> bool:
         return False
     run = api(f"repos/{repo}/actions/runs/{target[1]}")
     match = FULL_TITLE.fullmatch(run.get("display_title") or "")
+    if run.get("path") == PR_WORKFLOW:
+        if not matches_pr_run(repo, pr, run) or run["id"] != int(target[1]):
+            return False
+        binding = pr_full_status(repo, pr["head"]["sha"])
+        if binding is None or binding.get("target_url") != status["target_url"]:
+            return False
+        full_workflow(repo, run)
+        if int(target[2]) == run["run_attempt"] + 1 and status["state"] == "pending":
+            # The rerun POST may already have succeeded while GET still shows
+            # the previous attempt. A command interrupted before the POST must
+            # also become retryable without administrative intervention.
+            created = datetime.strptime(binding["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            return datetime.now(timezone.utc) - created < timedelta(seconds=RERUN_WAIT_SECONDS)
+        if not owns_pr_attempt(repo, binding, run["id"], run["run_attempt"]):
+            return False
+        if run["status"] in UNFINISHED:
+            return True
+        if status["state"] != "success" or run["run_attempt"] != int(target[2]):
+            return False
+        assert match
+        try:
+            return completed_full_passed(repo, run, match)
+        except ValueError:
+            return False
     if (
         run.get("id") != int(target[1])
         or not match
@@ -481,12 +538,9 @@ def already_running_or_passed(repo: str, pr: dict[str, Any]) -> bool:
     ):
         return False
     try:
-        verify_result_freshness(repo, pr["head"]["sha"], match[3])
+        return completed_full_passed(repo, run, match)
     except ValueError:
         return False
-    jobs = pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-    finalizers = [job for job in jobs if job["name"] == "full-result"]
-    return len(finalizers) == 1 and finalizers[0]["conclusion"] == "success"
 
 
 def is_full_command(event: dict[str, Any]) -> bool:
@@ -580,6 +634,72 @@ def command_route(repo: str, event: dict[str, Any]) -> None:
         output({"key": f"{pr['number']}-{head}", "head": head})
 
 
+def owns_pr_attempt(repo: str, status: dict[str, Any] | None, run_id: int, attempt: int) -> bool:
+    if not status:
+        return False
+    target = re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/actions/runs/{run_id}/attempts/([1-9][0-9]*)",
+        status.get("target_url") or "",
+    )
+    return bool(target and 2 <= int(target[1]) <= attempt)
+
+
+def pr_full_status(repo: str, head: str) -> dict[str, Any] | None:
+    # The combined status omits creator. Individual statuses are newest first;
+    # never skip past another writer's latest entry to find an older binding.
+    for page in range(1, 101):
+        batch: list[dict[str, Any]] = api(
+            f"repos/{repo}/commits/{sha(head)}/statuses?per_page=100&page={page}"
+        )
+        for status in batch:
+            if status["context"] == "ci/full":
+                creator: dict[str, Any] = status.get("creator") or {}
+                return status if creator.get("login") == "github-actions[bot]" else None
+        if len(batch) < 100:
+            return None
+    raise ValueError("Cannot find the full CI binding within the status history limit")
+
+
+def matches_pr_run(repo: str, pr: dict[str, Any], run: dict[str, Any]) -> bool:
+    match = FULL_TITLE.fullmatch(run.get("display_title") or "")
+    repository: dict[str, Any] = run.get("repository") or {}
+    head_repository: dict[str, Any] = run.get("head_repository") or {}
+    return bool(
+        match
+        and match[5]
+        and int(match[1]) == pr["number"]
+        and match[2] == run.get("head_sha") == pr["head"]["sha"]
+        and run.get("event") == "pull_request"
+        and run.get("path") == PR_WORKFLOW
+        and repository.get("full_name") == repo
+        and repository.get("id") == pr["base"]["repo"]["id"]
+        and run.get("head_branch") == pr["head"]["ref"]
+        and pr["head"]["repo"]
+        and head_repository.get("id") == pr["head"]["repo"]["id"]
+    )
+
+
+def pr_full_run(repo: str, pr: dict[str, Any]) -> dict[str, Any]:
+    # The base repository owns fork PR runs. A fork branch name is neither a
+    # dispatchable base-repository ref nor an immutable test revision.
+    path = f"repos/{repo}/actions/workflows/{Path(PR_WORKFLOW).name}/runs"
+    runs = pages(f"{path}?event=pull_request&head_sha={pr['head']['sha']}", "workflow_runs")
+    candidate = max(
+        (r for r in runs if matches_pr_run(repo, pr, r)), key=lambda r: r["run_number"], default=None
+    )
+    if candidate is None:
+        raise ValueError("No matching CI Full PR run; update or reopen the PR and wait for its checks")
+    # Lists can lag native reruns. Derive the next attempt from the live run.
+    run = api(f"repos/{repo}/actions/runs/{candidate['id']}")
+    if run.get("id") != candidate["id"] or not matches_pr_run(repo, pr, run):
+        raise UntrustedRunError("The live CI Full PR run does not match the authorized PR")
+    full_workflow(repo, run)
+    match = FULL_TITLE.fullmatch(run["display_title"])
+    assert match
+    verify_snapshot(repo, match[2], match[3], match[5])
+    return run
+
+
 def dispatch(repo: str, event: dict[str, Any]) -> None:
     pr = validated_request(repo, event)
     if pr is None:
@@ -604,82 +724,58 @@ def dispatch(repo: str, event: dict[str, Any]) -> None:
     if unfinished_request_exists(repo, title, created, cutoff):
         report(f"Full CI for PR #{number} at {head} is already queued or running.")
         return
-    request_id = f"{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-    if not re.fullmatch(r"[1-9][0-9]*-[1-9][0-9]*", request_id):
-        raise ValueError("Expected positive command run and attempt IDs")
-    # Close the old-green window before creating another run. If this write
-    # fails, do not dispatch; if dispatch fails, keep the gate pending for retry.
+    run = pr_full_run(repo, pr)
+    run_id, attempt = run["id"], run["run_attempt"] + 1
+    if run["status"] != "completed":
+        raise ValueError("Wait for the current CI Full PR attempt to finish before posting /ci full")
+    # The run ID is known before the POST. Bind the next attempt first so a
+    # lost response is recoverable and a delayed older event cannot turn green.
+    verify_merge(repo, pull(repo, number), head, None, merge)
     api(
         f"repos/{repo}/statuses/{head}",
         {
             "context": "ci/full",
             "state": "pending",
-            "description": f"Full CI requested; waiting for dispatch (request {request_id})",
-            "target_url": f"https://github.com/{repo}/pull/{number}",
+            "description": "Full CI requested for the PR workflow",
+            "target_url": f"https://github.com/{repo}/actions/runs/{run_id}/attempts/{attempt}",
         },
     )
-    # Dispatch always chooses the trusted workflow on main, never the PR branch.
-    dispatched = api(
-        f"repos/{repo}/actions/workflows/ci-full.yml/dispatches",
-        {
-            "ref": "main",
-            "return_run_details": True,
-            "inputs": {
-                "pr_number": str(number),
-                "head_sha": head,
-                "base_sha": base,
-                "merge_sha": merge,
-                "request_id": request_id,
-            },
-        },
-    )
-    run_id = dispatched.get("workflow_run_id") if isinstance(dispatched, dict) else None
-    if type(run_id) is not int or run_id <= 0:
-        raise ValueError(
-            "Dispatch did not return a valid run ID; an accepted full run can recover its status"
-        )
-    # Bind ownership before releasing the shared queue, even if run-history
-    # searches have not indexed the new run yet. If this fails, the request ID
-    # lets this run's publisher recover the marker while excluding older runs.
-    api(
-        f"repos/{repo}/statuses/{head}",
-        {
-            "context": "ci/full",
-            "state": "pending",
-            "description": "Full CI dispatched; waiting for results",
-            "target_url": f"https://github.com/{repo}/actions/runs/{run_id}/attempts/1",
-        },
-    )
-    # A GITHUB_TOKEN dispatch does not reliably emit downstream workflow_run
-    # events. Start the observer explicitly, after binding this run's ownership.
+    # Arm the observer before the rerun POST: losing an accepted rerun's
+    # response cannot strand a pending status without a completion publisher.
     api(
         f"repos/{repo}/actions/workflows/ci-full-progress.yml/dispatches",
-        {"ref": "main", "inputs": {"run_id": str(run_id)}},
+        {"ref": "main", "inputs": {"run_id": str(run_id), "attempt": str(attempt)}},
     )
-    report(f"Requested full CI for PR #{number} at {head}; tested base {base}; test merge {merge}.")
+    api(f"repos/{repo}/actions/runs/{run_id}/rerun", {})
+    report(f"Requested {run['display_title']} (run {run_id}, attempt {attempt}).")
 
 
 def prepare(repo: str, event: dict[str, Any]) -> None:
     kind = os.environ["GITHUB_EVENT_NAME"]
     inputs: dict[str, str] = event.get("inputs") or {}
-    number = inputs.get("pr_number", "")
-    # Fork PR runs can have an empty vars context. The event alone selects the
-    # tier so missing configuration cannot launch device tests automatically.
-    full = kind != "pull_request"
+    if any(inputs.get(key) for key in ("pr_number", "base_sha", "head_sha", "merge_sha")):
+        raise ValueError("Request PR full CI with /ci full on the pull request")
+    pr_full = kind == "pull_request" and os.environ.get("CI_PR_FULL") == "true"
     checkout = sha(os.environ["GITHUB_SHA"])
-    if number:
-        if kind != "workflow_dispatch" or os.environ["GITHUB_REF"] != "refs/heads/main":
-            raise ValueError("PR full CI must use workflow_dispatch on main")
-        if not re.fullmatch(r"[1-9][0-9]*", number):
-            raise ValueError("Expected a positive PR number")
-        pr = pull(repo, int(number))
-        verify_merge(repo, pr, inputs["head_sha"], inputs["base_sha"], inputs["merge_sha"])
-        verify_branch_freshness(repo, inputs["head_sha"], current_base(repo))
+    outputs = {
+        "full": str(pr_full or kind != "pull_request").lower(),
+        "checkout_sha": checkout,
+        "reuse_lint": str(pr_full).lower(),
+    }
+    if pr_full:
+        snapshot = event["pull_request"]
+        head = sha(snapshot["head"]["sha"])
+        pr = pull(repo, snapshot["number"])
+        if pr["head"]["sha"] != head or pr.get("mergeable") is not True:
+            raise ValueError("PR changed or is no longer mergeable; post /ci full for the current revision")
+        outputs["base_sha"] = verify_snapshot(repo, head, None, checkout)
+        status = pr_full_status(repo, head)
+        if not owns_pr_attempt(
+            repo, status, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"])
+        ):
+            raise ValueError("This PR attempt has no /ci full request")
         matching_lint_run(repo, pr)
-        checkout = inputs["merge_sha"]
-    elif any(inputs.get(key) for key in ("head_sha", "base_sha", "merge_sha")):
-        raise ValueError("PR revision inputs require pr_number")
-    output({"full": str(full).lower(), "checkout_sha": checkout, "reuse_lint": str(bool(number)).lower()})
+    output(outputs)
 
 
 def aggregate(needs: dict[str, Any]) -> None:
@@ -707,17 +803,29 @@ def verified_event_run(repo: str, event: dict[str, Any], *, require_title: bool 
     """Validate event provenance for routing or invalidation, never to pass a gate."""
     try:
         run, workflow, repository = event["workflow_run"], event["workflow"], event["repository"]
+        native = run["path"] == PR_WORKFLOW
+        if native:
+            match = FULL_TITLE.fullmatch(run.get("display_title") or "")
+            origin = (
+                run["event"] == "pull_request"
+                and run["run_attempt"] >= 2
+                and (not require_title or bool(match and match[5] and match[2] == run.get("head_sha")))
+            )
+        else:
+            origin = (
+                run["path"] in FULL_WORKFLOWS
+                and run["event"] == "workflow_dispatch"
+                and run["head_branch"] == "main"
+                and run["head_repository"]["id"] == repository["id"]
+            )
         if (
             event["action"] not in {"requested", "in_progress", "completed"}
-            or workflow["path"] not in FULL_WORKFLOWS
+            or not origin
             or workflow["id"] != run["workflow_id"]
             or run["path"] != workflow["path"]
-            or run["event"] != "workflow_dispatch"
-            or run["head_branch"] != "main"
             or repository["full_name"] != repo
             or run["repository"]["full_name"] != repo
             or run["repository"]["id"] != repository["id"]
-            or run["head_repository"]["id"] != repository["id"]
             or (require_title and not FULL_TITLE.fullmatch(run.get("display_title", "")))
             or any(
                 type(run[key]) is not int or run[key] <= 0
@@ -743,7 +851,8 @@ def resolved_event(
             or os.environ.get("GITHUB_REF") != "refs/heads/main"
         ):
             raise UntrustedRunError("Status reconciliation must run from main")
-        run_id = (event.get("inputs") or {}).get("run_id", "")
+        inputs: dict[str, Any] = event.get("inputs") or {}
+        run_id = inputs.get("run_id", "")
         if not isinstance(run_id, str) or not re.fullmatch(r"[1-9][0-9]*", run_id):
             raise ValueError("Expected a positive workflow run ID")
         run = api(f"repos/{repo}/actions/runs/{run_id}")
@@ -780,6 +889,13 @@ def resolved_event(
             report("Ignoring a main CI run without PR full inputs.")
             return None
         event = resolved
+    if run["path"] == PR_WORKFLOW:
+        verified_event_run(repo, event)
+        match = FULL_TITLE.fullmatch(run["display_title"])
+        assert match
+        if newer_status_exists(repo, int(match[1]), match[2], run):
+            report("Ignoring a PR attempt without the current command binding.")
+            return None
     # Pass only routing identity between trusted jobs. Do not carry commit
     # messages or other bulky repository content in Actions job outputs.
     repository = {key: run["repository"][key] for key in ("id", "full_name")}
@@ -800,6 +916,8 @@ def resolved_event(
     # live lookup fails and publication has only this routed identity available.
     if "created_at" in run:
         identity["created_at"] = run["created_at"]
+    if "head_sha" in run:
+        identity["head_sha"] = run["head_sha"]
     identity.update(repository=repository, head_repository={"id": run["head_repository"]["id"]})
     return {
         "action": event["action"],
@@ -841,19 +959,83 @@ def publication_run(repo: str, event: dict[str, Any]) -> tuple[dict[str, Any], b
         return verified_event_run(repo, event), True
 
 
+def passed_finalizer(repo: str, run: dict[str, Any], name: str) -> bool:
+    jobs = pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
+    finalizers = [job for job in jobs if job["name"] == name]
+    return len(finalizers) == 1 and finalizers[0]["conclusion"] == "success"
+
+
+def pr_result_passed(repo: str, run: dict[str, Any]) -> bool:
+    """Verify the called workflow revision and the result of its aggregate job."""
+    if run.get("status") != "completed" or run.get("conclusion") not in {"success", "failure"}:
+        return False
+    match = FULL_TITLE.fullmatch(run.get("display_title") or "")
+    if not match or not match[5]:
+        return False
+    # Actions records this independently of PR-authored run and job names.
+    # A different PR, main, or a replacement job named full-result is ineligible.
+    referenced: list[dict[str, Any]] = run.get("referenced_workflows") or []
+    if not any(
+        workflow.get("path", "").partition("@")[0] == f"{repo}/{WORKFLOW}"
+        and workflow.get("sha") == match[5]
+        and workflow.get("ref") == f"refs/pull/{match[1]}/merge"
+        for workflow in referenced
+    ):
+        return False
+    if not passed_finalizer(repo, run, "full / full-result"):
+        return False
+    if run["conclusion"] == "success":
+        return True
+    # The PR aggregate validates the job graph from its own revision, including
+    # required/conditional skips. Only wheel warm-up can leave a passing suite
+    # with a failed overall Actions conclusion.
+    failures = {
+        job["name"].partition(" (")[0]
+        for job in effective_jobs(repo, run)
+        if job["conclusion"] not in {"success", "skipped"}
+    }
+    return bool(failures) and failures <= {"full / prebuild-wheels", "full / prebuild-wheels-github"}
+
+
+def completed_full_passed(repo: str, run: dict[str, Any], match: re.Match[str]) -> bool:
+    """Apply the same result and freshness checks for publishing and reuse."""
+    if run["path"] == PR_WORKFLOW:
+        if not pr_result_passed(repo, run):
+            return False
+        verify_snapshot(repo, match[2], None, match[5])
+    else:
+        if run["conclusion"] == "cancelled" or not passed_finalizer(repo, run, "full-result"):
+            return False
+        verify_result_freshness(repo, match[2], match[3])
+    return True
+
+
 def publish(repo: str, event: dict[str, Any]) -> None:
     run, lookup_failed = publication_run(repo, event)
     match = FULL_TITLE.fullmatch(run.get("display_title", ""))
-    if not match or run["event"] != "workflow_dispatch":
+    native = run.get("path") == PR_WORKFLOW
+    if not match or (not native and run["event"] != "workflow_dispatch"):
         return
-    if (
+    if native:
+        # Recheck after acquiring the PR/head writer queue. API errors here
+        # cannot authorize even a failure write against an unrelated PR.
+        if (
+            run["event"] != "pull_request"
+            or not match[5]
+            or run.get("head_sha") != match[2]
+            or run["repository"]["full_name"] != repo
+        ):
+            raise UntrustedRunError("Full CI event does not match the PR workflow revision")
+        if newer_status_exists(repo, int(match[1]), match[2], run):
+            return
+    elif (
         run["path"] not in FULL_WORKFLOWS
         or run["head_branch"] != "main"
         or run["repository"]["full_name"] != repo
         or run["head_repository"]["id"] != run["repository"]["id"]
     ):
         raise ValueError("Full CI result did not originate from the trusted workflow")
-    number, head, base = int(match[1]), match[2], match[3]
+    number, head = int(match[1]), match[2]
     failure_reason = None
     # Live metadata or the validated event identifies the expected origin.
     # Lookup failures and obsolete PR revisions invalidate old green statuses;
@@ -862,7 +1044,7 @@ def publish(repo: str, event: dict[str, Any]) -> None:
         if lookup_failed:
             raise ValueError("Cannot read the live CI attempt; event data cannot prove success")
         full_workflow(repo, run)
-        if newer_status_exists(repo, number, head, run):
+        if not native and newer_status_exists(repo, number, head, run):
             report("Preserving a pending command or a verified newer CI writer.")
             return
         pr = api(f"repos/{repo}/pulls/{number}")
@@ -871,6 +1053,7 @@ def publish(repo: str, event: dict[str, Any]) -> None:
             or pr["head"]["sha"] != head
             or pr["base"]["ref"] != "main"
             or pr["base"]["repo"]["full_name"] != repo
+            or (native and not matches_pr_run(repo, pr, run))
         ):
             # The PR may later return to this SHA (or reopen/retarget). Keep its
             # old success from surviving a failed rerun while it was ineligible.
@@ -878,23 +1061,14 @@ def publish(repo: str, event: dict[str, Any]) -> None:
             raise ValueError("PR no longer targets the tested revision")
         # New requests supersede old runs before their first event arrives.
         # Old native reruns cannot overwrite a newer request's status either.
-        if newer_request_exists(repo, number, head, run):
+        if not native and newer_request_exists(repo, number, head, run):
             report("Ignoring a superseded full CI request.")
             return
         state = "pending"
         if run["status"] == "completed":
             # Use the current attempt's finalizer. Its needs includes successful
             # earlier jobs as well as rerun jobs; never count only the failed subset.
-            jobs = pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-            finalizers = [job for job in jobs if job["name"] == "full-result"]
-            passed = (
-                run["conclusion"] != "cancelled"
-                and len(finalizers) == 1
-                and finalizers[0]["conclusion"] == "success"
-            )
-            state = "success" if passed else "failure"
-            if passed:
-                verify_result_freshness(repo, head, base)
+            state = "success" if completed_full_passed(repo, run, match) else "failure"
     except UntrustedRunError:
         raise
     except (ValueError, subprocess.CalledProcessError) as error:

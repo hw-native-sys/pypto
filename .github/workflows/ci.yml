@@ -21,11 +21,10 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     permissions:
-      # The classifier needs pull-requests: read. On dispatched full runs the
-      # controller comes from trusted main and never executes the PR checkout.
       contents: read
       pull-requests: read
       actions: read
+      statuses: read
     outputs:
       full: ${{ steps.target.outputs.full }}
       reuse_lint: ${{ steps.target.outputs.reuse_lint }}
@@ -37,28 +36,23 @@ jobs:
       - name: Checkout CI controller
         uses: actions/checkout@v4
         with:
-          # PR edits to ci_control.py cannot select the tier. The helper must
-          # already exist on main; repository variables may be absent on forks.
-          # PR workflow edits themselves still require runner-policy controls.
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.workflow_sha }}
+          ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Validate and pin the test revision
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
-          # Older base revisions still use the rollout flag in prepare. Pin
-          # it on until those helpers are retired; never read it from vars.
-          CI_COMMENT_TIERS_ENABLED: 'true'
         run: python .github/scripts/ci_control.py prepare
       - name: Classify changed paths
         id: classify
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ steps.target.outputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ steps.target.outputs.full }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -213,7 +207,7 @@ jobs:
 
           # Explicit full means core tests actually execute, even for docs-only
           # PRs. Keep docs_changed/ptoas_version_changed independently computed.
-          if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
+          if [ "$FULL" = 'true' ]; then
             docs_only=false
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"

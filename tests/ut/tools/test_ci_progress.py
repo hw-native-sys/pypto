@@ -259,12 +259,57 @@ def test_progress_workflow_is_isolated_from_test_code():
     assert job["if"] == "needs.route.outputs.key != ''"
     route = workflow["jobs"]["route"]
     assert "concurrency" not in route
-    assert route["permissions"] == {"contents": "read", "actions": "read"}
+    assert route["permissions"] == {"contents": "read", "actions": "read", "statuses": "read"}
     assert route["steps"][-1]["run"].endswith("ci_progress.py route")
     checkout = job["steps"][0]["with"]
     assert checkout["ref"] == "${{ github.workflow_sha }}"
     assert checkout["sparse-checkout"] == ".github/scripts"
     assert checkout["persist-credentials"] is False
+
+
+def test_explicit_pr_observer_waits_for_requested_attempt(progress, monkeypatch):
+    attempts = iter([None, 1, 2])
+    waits, routed = [], []
+
+    def api(path):
+        assert path == f"repos/{REPO}/actions/runs/51"
+        attempt = next(attempts)
+        if attempt is None:
+            raise subprocess.CalledProcessError(1, ["gh", "api"])
+        return {"path": progress.control.PR_WORKFLOW, "run_attempt": attempt}
+
+    monkeypatch.setattr(progress.control, "api", api)
+    monkeypatch.setattr(progress.time, "sleep", waits.append)
+    monkeypatch.setattr(progress.control, "route", lambda repo, event: routed.append(event))
+    event = {"inputs": {"run_id": "51", "attempt": "2"}}
+    progress.route(REPO, event)
+    assert waits == [5, 5] and routed == [event]
+
+
+def test_pr_jobs_are_visible_natively_without_duplicate_statuses(progress, monkeypatch, event, tmp_path):
+    run = event["workflow_run"]
+    run.update(
+        path=progress.control.PR_WORKFLOW,
+        event="pull_request",
+        run_attempt=2,
+        display_title=f"CI full PR #123 @{HEAD} merge:{'c' * 40}",
+        head_sha=HEAD,
+        status="completed",
+        head_branch="feature",
+        head_repository={"id": 2},
+    )
+    event["workflow"]["path"] = run["path"]
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "out"))
+    monkeypatch.setattr(progress.control, "resolved_event", lambda *args: event)
+    monkeypatch.setattr(
+        progress.control, "api", lambda path: {**run} if path.endswith("/50") else pytest.fail(path)
+    )
+    monkeypatch.setattr(progress.control, "full_workflow", lambda *args: event["workflow"])
+    monkeypatch.setattr(progress.control, "pull", lambda *args: {"head": {"sha": HEAD}})
+    monkeypatch.setattr(progress.control, "newer_status_exists", lambda *args: False)
+    monkeypatch.setattr(progress, "poll_budget", lambda *args: (60, 50))
+    progress.monitor(REPO, event)
+    assert (tmp_path / "out").read_text() == "source_run=50\n"
 
 
 def test_rerun_progress_includes_retained_successful_jobs(progress, monkeypatch, event, harness):

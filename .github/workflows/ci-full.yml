@@ -1,35 +1,16 @@
 name: CI Full
-run-name: >-
-  ${{ github.event_name == 'workflow_dispatch' && inputs.pr_number != ''
-      && format('CI full PR #{0} @{1} base:{2}{3}', inputs.pr_number, inputs.head_sha, inputs.base_sha,
-                inputs.request_id && format(' request:{0}', inputs.request_id) || '')
-      || format('CI {0} {1}', github.event_name, github.ref_name) }}
+run-name: CI ${{ github.event_name }} ${{ github.ref_name }}
 
 on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
-    inputs:
-      pr_number:
-        description: PR number (normally supplied by /ci full; empty tests main)
-        type: string
-        default: ''
-      head_sha:
-        description: Authorized PR head SHA
-        type: string
-        default: ''
-      base_sha:
-        description: Authorized PR base SHA
-        type: string
-        default: ''
-      merge_sha:
-        description: Immutable test merge SHA with base/head parents
-        type: string
-        default: ''
-      request_id:
-        description: CI Command run ID and attempt identifying the pending request
-        type: string
-        default: ''
+  workflow_call:
+
+# The generated ci.yml has its own header and always selects lint. Inside this
+# reusable workflow, a pull_request event is the native full-run caller.
+env:
+  CI_PR_FULL: ${{ github.event_name == 'pull_request' }}
 
 # PR test code never receives Actions/status write credentials. Publishing the
 # merge gate happens in ci-full-status.yml on a fresh GitHub-hosted runner.
@@ -41,22 +22,21 @@ permissions:
 cache-mode: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ inputs.pr_number && format('full-run-{0}', github.run_id) || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('full-run-{0}', github.run_id) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   # ci.yml handles automatic PR lint, including forks without repository variables.
-  # /ci full dispatches trusted main with immutable PR head/base/merge inputs.
-  # Dispatched PR full runs deliberately disable the docs-only exemption for
+  # /ci full calls this workflow from the same PR merge commit as its caller.
+  # Requested PR full runs deliberately disable the docs-only exemption for
   # core tests. docs-examples and the serving guards retain their applicability gates.
   changes:
     runs-on: ubuntu-latest
     permissions:
-      # The classifier needs pull-requests: read. On dispatched full runs the
-      # controller comes from trusted main and never executes the PR checkout.
       contents: read
       pull-requests: read
       actions: read
+      statuses: read
     outputs:
       full: ${{ steps.target.outputs.full }}
       reuse_lint: ${{ steps.target.outputs.reuse_lint }}
@@ -68,28 +48,23 @@ jobs:
       - name: Checkout CI controller
         uses: actions/checkout@v4
         with:
-          # PR edits to ci_control.py cannot select the tier. The helper must
-          # already exist on main; repository variables may be absent on forks.
-          # PR workflow edits themselves still require runner-policy controls.
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.workflow_sha }}
+          ref: ${{ github.workflow_sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Validate and pin the test revision
         id: target
         env:
           GH_TOKEN: ${{ github.token }}
-          # Older base revisions still use the rollout flag in prepare. Pin
-          # it on until those helpers are retired; never read it from vars.
-          CI_COMMENT_TIERS_ENABLED: 'true'
         run: python .github/scripts/ci_control.py prepare
       - name: Classify changed paths
         id: classify
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
-          PR_NUMBER: ${{ inputs.pr_number || github.event.pull_request.number }}
-          PR_BASE_SHA: ${{ inputs.base_sha || github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ inputs.head_sha || github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ steps.target.outputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ steps.target.outputs.full }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
@@ -244,7 +219,7 @@ jobs:
 
           # Explicit full means core tests actually execute, even for docs-only
           # PRs. Keep docs_changed/ptoas_version_changed independently computed.
-          if [ "$EVENT_NAME" = 'workflow_dispatch' ]; then
+          if [ "$FULL" = 'true' ]; then
             docs_only=false
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
@@ -2465,7 +2440,7 @@ jobs:
   # may produce the full-result signal consumed by the trusted status publisher.
   # Manual dispatches on main validate the same outputs without publishing PR statuses.
   full-result:
-    if: always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: always() && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
     needs:
       - changes
       - toolchain
@@ -2491,11 +2466,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      # This fresh hosted job runs trusted control code only. Test jobs retain
-      # read-only tokens; explicit dispatches also run after failed-job reruns.
-      actions: write
     steps:
-      - name: Checkout trusted result validator
+      - name: Checkout result validator
         uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha }}
@@ -2505,19 +2477,3 @@ jobs:
         env:
           CI_NEEDS: ${{ toJSON(needs) }}
         run: python .github/scripts/ci_control.py aggregate
-      - name: Request full status publication
-        if: always() && inputs.pr_number != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh workflow run ci-full-status.yml --repo "$GITHUB_REPOSITORY" --ref main
-          -f run_id="$GITHUB_RUN_ID" -f wait_for_completion=true
-      - name: Reconcile full job checks
-        if: always() && inputs.pr_number != ''
-        # Progress is informational; its dispatch cannot invalidate passing tests.
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh workflow run ci-full-progress.yml --repo "$GITHUB_REPOSITORY" --ref main
-          -f run_id="$GITHUB_RUN_ID"
