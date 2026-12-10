@@ -413,7 +413,7 @@ ir.compile(program, disabled_diagnostics=disabled)
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# 显式传入临时输出。
+# Pass the temporary output explicitly.
 ```
 
 把 `out` 放在 `x` 前会触发 `ParamDirectionOrder`（1005）。返回签名只声明 `out` 会触发

@@ -594,7 +594,7 @@ def test_extern_empty_public_tuple_rejects_returned_parameter(tmp_path):
 
     @pl.jit.extern(core_type="aiv", source=cpp)
     def kernel(out: pl.Out[pl.Tensor]) -> tuple[()]:
-        return out
+        return out  # pyright: ignore[reportReturnType]
 
     @pl.jit
     def entry(out: pl.Out[pl.Tensor]):
