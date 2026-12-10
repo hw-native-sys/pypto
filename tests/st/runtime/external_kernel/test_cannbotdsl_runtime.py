@@ -121,6 +121,7 @@ void cann_chain(const ChipTaskArgs& args) {{
     )
     assert all(images) and orchestration
     import torch  # noqa: PLC0415
+    from simpler.device_memory import DynamicDeviceMemory  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -151,12 +152,16 @@ void cann_chain(const ChipTaskArgs& args) {{
         level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
     )
     buffers = []
+    memory = None
     try:
         handle = worker.register(chip)
         worker.init()
+        memory = worker.device_memory()
+        assert isinstance(memory, DynamicDeviceMemory)
         # Different shapes on successive dynamic runs also check fresh bindings.
         for count in (96, 17, 192) if dynamic else (96, 96, 96):
-            buffers = [worker.malloc(count * 4) for _ in range(4)]
+            for _ in range(4):
+                buffers.append(memory.malloc(count * 4))
             args = TaskArgs()
             for i, buffer in enumerate(buffers):
                 args.add_tensor(
@@ -178,13 +183,16 @@ void cann_chain(const ChipTaskArgs& args) {{
                     actual = torch.empty_like(x)
                     worker.copy_from(actual, buffer)
                     torch.testing.assert_close(actual, x + i, rtol=0, atol=0)
-            for buffer in buffers:
-                worker.free(buffer)
-            buffers = []
+            while buffers:
+                memory.free(buffers[-1])
+                buffers.pop()
     finally:
-        for buffer in buffers:
-            worker.free(buffer)
-        worker.close()
+        try:
+            if isinstance(memory, DynamicDeviceMemory):
+                for buffer in buffers:
+                    memory.free(buffer)
+        finally:
+            worker.close()
 
 
 def _compute_kernels(cb):
@@ -344,6 +352,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
     }[kind]
     images, signatures, orchestration = _compile_compute(tmp_path, entries, specs, flat, kind)
     import torch  # noqa: PLC0415
+    from simpler.device_memory import DynamicDeviceMemory  # noqa: PLC0415
     from simpler.task_interface import (  # noqa: PLC0415
         ArgDirection,
         CallConfig,
@@ -376,14 +385,17 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
         level=2, platform="a5", runtime="tensormap_and_ringbuffer", device_id=test_config.device_id
     )
     buffers = []
+    memory = None
     try:
         handle = worker.register(chip)
         worker.init()
+        memory = worker.device_memory()
+        assert isinstance(memory, DynamicDeviceMemory)
         for spec in specs:
             count = 1
             for extent in spec.shape:
                 count *= extent
-            buffers.append(worker.malloc(count * (2 if spec.dtype == DataType.FP16 else 4)))
+            buffers.append(memory.malloc(count * (2 if spec.dtype == DataType.FP16 else 4)))
         args = TaskArgs()
         for slot, (buffer, spec) in enumerate(zip(buffers, specs)):
             args.add_tensor(
@@ -420,9 +432,12 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
                 worker.copy_from(actual, buffers[slot])
                 torch.testing.assert_close(actual, golden, rtol=0, atol=0)
     finally:
-        for buffer in buffers:
-            worker.free(buffer)
-        worker.close()
+        try:
+            if isinstance(memory, DynamicDeviceMemory):
+                for buffer in buffers:
+                    memory.free(buffer)
+        finally:
+            worker.close()
 
 
 @pl.jit.incore

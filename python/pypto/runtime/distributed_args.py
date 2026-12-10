@@ -27,6 +27,10 @@ def read_host_scalar(tensor: Any, *indices: int) -> int | float | bool:
     """Read caller-provided HOST metadata without transferring or waiting on device storage."""
     import torch  # noqa: PLC0415
 
+    from .staging import _StagedTensor  # noqa: PLC0415
+
+    if isinstance(tensor, _StagedTensor):
+        return tensor._read_host_scalar(indices)
     if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu":
         raise TypeError("HOST tensor.read requires a CPU tensor")
     return tensor[indices].item()

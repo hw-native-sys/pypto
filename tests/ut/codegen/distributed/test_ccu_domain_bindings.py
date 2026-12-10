@@ -841,14 +841,14 @@ def test_loop_revisiting_a_constant_worker_uses_one_handle(tmp_path):
     _compile(_rank_loop_program(fixed_workers=True), tmp_path)
     host = (tmp_path / "orchestration/host_orch.py").read_text()
     assert host.count(".get_or_register_ccu(") == 2
-    calls = [
-        node
-        for node in ast.walk(ast.parse(host))
-        if isinstance(node, ast.keyword) and node.arg == "ccu_bindings"
+    [entry] = [
+        node for node in ast.parse(host).body if isinstance(node, ast.FunctionDef) and node.name == "host"
     ]
+    calls = [node for node in ast.walk(entry) if isinstance(node, ast.keyword) and node.arg == "ccu_bindings"]
     assert len(calls) == 2
     assert all(isinstance(kw.value, ast.List) and len(kw.value.elts) == 1 for kw in calls)
-    assert not any(isinstance(node, (ast.Dict, ast.If)) for node in ast.walk(ast.parse(host)))
+    # Module-level layout metadata is independent of the fixed-worker dispatch.
+    assert not any(isinstance(node, (ast.Dict, ast.If)) for node in ast.walk(entry))
     assert [rank for rank, _, _ in _assert_local_bindings(host)] == [0, 0, 1, 1]
 
 

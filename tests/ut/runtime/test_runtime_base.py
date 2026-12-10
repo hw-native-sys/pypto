@@ -97,6 +97,22 @@ class FakeHandle(Worker):
         return self.buffers[(worker_id, ptr)]
 
 
+def test_view_tensor_ignores_singleton_strides(monkeypatch):
+    worker = FakeHandle()
+    monkeypatch.setattr(worker, "_device_buffers", worker.buffers, raising=False)
+    tensor = worker.alloc_tensor((2, 4), torch.float32)
+
+    source = tensor[:1, :2]
+    assert source.strides == (4, 1)
+    view = worker.view_tensor(source, (1, 2))
+    assert view.data_ptr == source.data_ptr
+    assert view.shape == source.shape
+    assert view.strides == (2, 1)
+
+    with pytest.raises(ValueError, match="contiguous source"):
+        worker.view_tensor(tensor[:, :2], (2, 2))
+
+
 def test_alloc_tensor_without_init_allocates_only():
     h = FakeHandle()
     t = h.alloc_tensor((4,), torch.float32)

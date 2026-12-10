@@ -27,10 +27,11 @@ import warnings
 import weakref
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 import pytest
 import torch
@@ -38,7 +39,17 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import (
+    DeviceTensor,
+    DistributedDeployment,
+    DomainBufferLayout,
+    DomainLayout,
+    MpiDeviceTensor,
+    RemoteChipTarget,
+    StackedDeviceTensor,
+    tensor_arg,
+)
+from pypto.runtime import distributed_runner as dr
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -51,6 +62,7 @@ from pypto.runtime.distributed_runner import (
     DistributedWorker,
     ReadOnlyHostTensor,
     _assemble_chip_callables,
+    _chip_group,
     _ChipCallables,
     _clear_dfx_dispatch_dirs,
     _collect_l3_swimlane,
@@ -59,8 +71,10 @@ from pypto.runtime.distributed_runner import (
     _register_callables,
     _reset_dfx_dispatch_state,
     _submit_chip,
+    _submit_chip_group,
     _submit_dispatch,
     add_chip_tensor_arg,
+    comm_context_arg,
     prepare_rank_column,
     validate_host_domain_runtime,
 )
@@ -187,7 +201,9 @@ def _alloc_by_worker(worker_mock, buffers):
 
 
 def test_exportable_allocation_and_retirement_preserve_distributed_owner(kernel_env, patched_setup):
-    runtime = DistributedWorker(_fake_compiled([], []))
+    compiled = _fake_compiled([], [])
+    compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+    runtime = DistributedWorker(compiled)
     backend = patched_setup["worker"]
     tensor = runtime.alloc_tensor((64,), torch.float32, worker_id=1, exportable=True)
     assert isinstance(tensor, DeviceTensor)
@@ -207,6 +223,32 @@ def test_exportable_allocation_and_retirement_preserve_distributed_owner(kernel_
     assert runtime._closed
     backend.free.assert_called_once_with(tensor.buffer)
     backend.close.assert_called_once()
+
+
+def test_selected_device_memory_retries_free_on_owning_rank(patched_setup, monkeypatch):
+    compiled = _fake_compiled([], [])
+    compiled._distributed_config = DistributedConfig(device_ids=[9, 4])
+    with DistributedWorker(compiled) as runtime:
+        backend = patched_setup["worker"]
+        memory = MagicMock()
+        buffer = _FakeBuffer(0x4000, 256, owner_worker_id=1)
+        memory.malloc.return_value = buffer
+        memory.free.side_effect = [RuntimeError("release failed"), None]
+        select = MagicMock(return_value=memory)
+        monkeypatch.setattr(type(backend), "device_memory", select, raising=False)
+
+        ptr = runtime.malloc(256, worker_id=1)
+        with pytest.raises(RuntimeError, match="release failed"):
+            runtime.free(ptr, worker_id=1)
+        assert runtime._buffer_for_ptr(ptr, worker_id=1) is buffer
+        runtime.free(ptr, worker_id=1)
+
+        assert select.call_count == 3
+        assert all(call.kwargs == {"worker_id": 1} for call in select.call_args_list)
+        memory.malloc.assert_called_once_with(256)
+        assert [call.args for call in memory.free.call_args_list] == [(buffer,), (buffer,)]
+        backend.alloc_child_tensor.assert_not_called()
+        backend.free.assert_not_called()
 
 
 @pytest.fixture
@@ -609,10 +651,14 @@ class TestAsyncDispatchHandle:
         m["submit_dispatch"].side_effect = interrupt_after_acceptance
         rt = DistributedWorker(compiled)
         arg = _resident(rt, (16, 16))
+        pending = []
+        rt._request_local.frames = [pending]
 
         with pytest.raises(KeyboardInterrupt, match="after native acceptance"):
             rt.submit(compiled, arg)
 
+        assert len(pending) == 1
+        assert pending[0] in rt._active_dispatch_handles
         assert len(rt._active_dispatch_handles) == 1
         assert sum(frame.in_use for frame in rt._dispatch_frames) == 1
         closer = threading.Thread(target=rt.close)
@@ -977,6 +1023,31 @@ class TestArenaPrewarm:
         assert m["worker"].init.call_args.kwargs["prewarm_config"] is m["make_call_config"].return_value
         rt.close()
 
+    def test_direct_mpi_uses_init_without_local_prewarm(self, patched_setup, tmp_path):
+        m = patched_setup
+        compiled = _fake_compiled([_param("a", [16, 16])], [])
+        compiled.platform = "a2a3"
+        compiled.output_dir = tmp_path
+
+        class Entry:
+            _pypto_domain_binding_version = 2
+
+            def __call__(self, *, _domain_provider: object = None) -> None:
+                pass
+
+        m["load_entry"].return_value = (Entry(), None)
+        m["worker"]._pypto_rank_to_worker = (0,)
+        m["worker"]._pypto_remote_targets = {0}
+        deployment = DistributedDeployment(local_device_ids=(0,))
+
+        rt = DistributedWorker(compiled, RunConfig(ring_heap=4 * 1024 * 1024), deployment=deployment)
+        try:
+            m["register"].assert_called_once()
+            m["worker"].init.assert_called_once_with()
+            assert m["make_call_config"].call_count == 1
+        finally:
+            rt.close()
+
 
 class TestPerCallValidation:
     def test_accepts_device_tensor_allocated_by_same_worker(self, patched_setup):
@@ -1245,7 +1316,9 @@ class TestDeviceMemoryApi:
         rt.close()
 
     def test_copy_to_with_offset_supports_non_default_worker_id(self, patched_setup):
-        rt = DistributedWorker(_fake_compiled([_param("a", [16, 16])], []))
+        compiled = _fake_compiled([_param("a", [16, 16])], [])
+        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
+        rt = DistributedWorker(compiled)
         ptr = rt.malloc(64, worker_id=1)
         host = (ctypes.c_ubyte * 16)()
         rt.copy_to(ptr, ctypes.addressof(host), 8, dst_offset=8, worker_id=1)
@@ -1421,6 +1494,7 @@ class TestDeviceMemoryApi:
         # A non-default worker_id is supported through alloc_child_tensor and
         # tracked under (worker_id, ptr) for per-worker auto-free.
         compiled = _fake_compiled([_param("a", [16, 16])], [])
+        compiled._distributed_config = DistributedConfig(device_ids=[0, 1])
         rt = DistributedWorker(compiled)
         dev = rt.alloc_tensor((16, 16), torch.float32, worker_id=1)
         assert isinstance(dev, DeviceTensor)
@@ -1441,15 +1515,16 @@ def _compiled_2cards():
 class TestAllocStackedTensor:
     """``alloc_stacked_tensor`` uploads each leading-dim shard to its worker once."""
 
-    def test_identity_uploads_shard_per_worker(self, patched_setup):
+    @pytest.mark.parametrize("axis, shape", [(0, (2, 4, 4)), (1, (4, 2, 4))])
+    def test_identity_uploads_shard_per_worker(self, patched_setup, axis, shape):
         buffers = {0: _FakeBuffer(0xA000, 64), 1: _FakeBuffer(0xB000, 64)}
         _alloc_by_worker(patched_setup["worker"], buffers)
         rt = DistributedWorker(_compiled_2cards())
-        host = torch.arange(2 * 4 * 4, dtype=torch.float32).view(2, 4, 4).share_memory_()
+        host = torch.arange(2 * 4 * 4, dtype=torch.float32).view(shape).share_memory_()
 
-        stacked = rt.alloc_stacked_tensor(host)  # default worker_ids = range(2)
+        stacked = rt.alloc_stacked_tensor(host, shard_axis=axis)
 
-        assert stacked.full_shape == (2, 4, 4)
+        assert stacked.full_shape == shape
         assert stacked.worker_ids == (0, 1)
         assert tuple(s.shape for s in stacked.shards) == ((4, 4), (4, 4))
         worker = patched_setup["worker"]
@@ -2805,6 +2880,7 @@ class TestDfxCounterWiring:
         worker._dfx_dispatch_idx = {}
         state = {"entry_fn": None, "chip_cids": {}, "sub_ids": {}, "device_nums": 1, "window_sources": {}}
 
+        worker._bound_domains = {}
         assert worker._submit_prepared_native(state, {}, None, [], []) == "handle"
         assert seen["dfx_dispatch_idx"] is worker._dfx_dispatch_idx
 
@@ -2818,7 +2894,7 @@ class TestDfxCounterWiring:
 
         class _FakeWorker:
             def submit(self, request):  # noqa: ANN001
-                request(object(), None, None)
+                request(SimpleNamespace(), None, None)
                 return "handle"
 
         monkeypatch.setattr(dr, "_reset_dfx_dispatch_state", _fake_reset)
@@ -4909,6 +4985,9 @@ class TestNamedInheritedHostRanges:
 
         with pytest.raises(ValueError, match="ReadOnlyHostTensor"):
             rt.copy_from(host.data_ptr(), dev.data_ptr, nbytes)
+        with pytest.raises(ValueError, match="ReadOnlyHostTensor"):
+            rt.copy_stacked_from(StackedDeviceTensor([dev], (1, 4, 4), [0]), host.unsqueeze(0))
+        patched_setup["worker"].copy_from.assert_not_called()
         rt.close()
 
     def test_one_allocation_listed_both_ways_is_refused(self, patched_setup):
@@ -4996,7 +5075,9 @@ class TestDeviceMemoryInfo:
         """The id names a logical chip worker, so it must not be remapped on the way down."""
         m = patched_setup
         m["worker"].device_memory_info.return_value = SimpleNamespace(free_bytes=1024, total_bytes=4096)
-        rt = self._worker(patched_setup)
+        compiled = _fake_compiled([_param("a", [16, 16])], [])
+        compiled._distributed_config = DistributedConfig(device_ids=[0, 1, 2, 3])
+        rt = DistributedWorker(compiled)
 
         rt.device_memory_info(3)
 
@@ -5231,6 +5312,11 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     (frame,) = [f for f in worker._dispatch_frames if f.in_use]
     assert frame.abandoned
     assert domain in frame.external_domains
+    owned = SimpleNamespace(name="bound", release=Mock())
+    staging = SimpleNamespace(name="staging", release=Mock())
+    invocation = Mock(domain=staging)
+    worker._owned_domains.update({owned.name: owned, staging.name: staging})
+    worker._unconfirmed_staging.append(invocation)
     native_worker.close.side_effect = RuntimeError("teardown not complete")
     with pytest.raises(RuntimeError, match="teardown not complete"):
         worker.close()
@@ -5238,6 +5324,10 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     cleanup.assert_not_called()
     domain._native.release.assert_not_called()
     native_worker.release_buffer.assert_not_called()
+    owned.release.assert_not_called()
+    staging.release.assert_not_called()
+    assert worker._owned_domains == {"bound": owned, "staging": staging}
+    assert worker._unconfirmed_staging == [invocation]
 
     native_worker.close.side_effect = lambda: setattr(domain._native, "freed", True)
     worker.close()
@@ -5245,6 +5335,10 @@ def test_abandoned_submit_retains_resources_through_close_retry(patched_setup, e
     assert not frame.keepalive
     assert not frame.cleanup
     cleanup.assert_not_called()  # Native whole-worker teardown reclaimed the buffers.
+    owned.release.assert_not_called()
+    staging.release.assert_not_called()
+    assert not worker._owned_domains
+    assert not worker._unconfirmed_staging
 
 
 def test_terminal_failure_retires_frame_before_concurrent_release(patched_setup, external_window_worker):
@@ -5329,6 +5423,108 @@ def test_mpi_tensor_validation_reports_rejected_input(
     allocate.assert_not_called()
 
 
+@pytest.mark.parametrize("ordered_placement", [False, True], ids=["per-host", "ordered"])
+@pytest.mark.parametrize("with_remote", [False, True])
+def test_direct_mpi_deployment_constructs_standalone_worker(monkeypatch, with_remote, ordered_placement):
+    constructor = MagicMock(return_value=SimpleNamespace())
+
+    def worker_with_device_ips(*, device_ips=None, **config):
+        assert "remote_devices" not in config
+        return constructor(device_ips=device_ips, **config)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "simpler.worker",
+        SimpleNamespace(Worker=worker_with_device_ips if ordered_placement else constructor),
+    )
+    local = (4, 5) if with_remote else (4, 5, 6, 7)
+    first_peer, second_peer = "192.0.2.20", "192.0.2.10"
+    deployment = DistributedDeployment(
+        local_device_ids=local,
+        remote_chips=(RemoteChipTarget(first_peer, 6), RemoteChipTarget(second_peer, 7))
+        if with_remote
+        else (),
+        controller_host="192.0.2.1",
+    )
+    worker = _construct_worker(
+        DistributedConfig(), "a2a3", "rt", 0, startup_timeout_s=15, deployment=deployment
+    )
+    if ordered_placement:
+        placement = dict(
+            device_ids=(4, 5, 6, 7),
+            device_ips=(None, None, first_peer, second_peer) if with_remote else (None,) * 4,
+        )
+    else:
+        placement = dict(
+            device_ids=local, remote_devices={first_peer: (6,), second_peer: (7,)} if with_remote else {}
+        )
+    constructor.assert_called_once_with(
+        level=3,
+        controller_host="192.0.2.1",
+        comm_profile="a3-fabric-v1",
+        platform="a2a3",
+        runtime="rt",
+        num_sub_workers=0,
+        enable_sdma=False,
+        startup_timeout_s=15,
+        **placement,
+    )
+    assert worker._pypto_rank_to_worker == (0, 1, 2, 3)
+    assert worker._pypto_remote_targets == {0, 1, 2, 3}
+    orch = SimpleNamespace(_worker=worker)
+    domain = SimpleNamespace(name="subset", workers=(3, 0))
+    assert comm_context_arg(orch, domain, 3) == (domain, 0)
+    with pytest.raises(ValueError, match="not a member"):
+        comm_context_arg(orch, domain, 2)
+
+
+def test_direct_mpi_placement_requires_reachable_controller_for_peer():
+    with pytest.raises(ValueError, match="reachable controller_host"):
+        DistributedDeployment((), (RemoteChipTarget("192.0.2.10", 4),))
+
+
+def test_remote_deployment_rejects_duplicate_card_on_one_host():
+    with pytest.raises(ValueError, match="host/device"):
+        DistributedDeployment(
+            (),
+            (
+                RemoteChipTarget("192.0.2.10", 4),
+                RemoteChipTarget("192.0.2.10", 4),
+            ),
+            controller_host="192.0.2.1",
+        )
+
+
+def test_request_finishes_handles_before_releasing_domain():
+    # A native domain lease must outlive Python result publication, including
+    # failure. This test needs neither a device nor a real Simpler runtime.
+    events = []
+
+    @contextmanager
+    def lease():
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("release")
+
+    domain = SimpleNamespace(name="retained", released=False, request=lease)
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._owned_domains = {domain.name: domain}
+    worker._request_local = threading.local()
+
+    def fail_result():
+        events.append("result")
+        raise RuntimeError("dispatch failed")
+
+    with pytest.raises(RuntimeError, match="dispatch failed"):
+        with worker.request(domain):
+            worker._request_local.frames[-1].append(SimpleNamespace(result=fail_result))
+    assert events == ["enter", "result", "release"]
+    assert worker._request_local.frames == []
+
+
 def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     worker = DistributedWorker.__new__(DistributedWorker)
     worker._closed = False
@@ -5344,8 +5540,8 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     handle = SimpleNamespace(base=0, nbytes=16)
     allocate = MagicMock(return_value=handle)
     release = MagicMock(side_effect=[RuntimeError("allocation is in use"), None])
-    monkeypatch.setattr("pypto.runtime.distributed_runner.allocate_simpler_buffer", allocate)
-    monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
+    monkeypatch.setattr(dr, "allocate_simpler_buffer", allocate)
+    monkeypatch.setattr(dr, "release_simpler_buffer", release)
 
     tensor = worker.alloc_tensor((4,), torch.float32, worker_id=1)
     assert isinstance(tensor, MpiDeviceTensor)
@@ -5358,11 +5554,7 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     worker._require_mpi_tensor(tensor)
     worker.free_tensor(tensor)
     worker.free_tensor(tensor)
-    assert release.call_count == 2
-    assert all(
-        entry.args == (worker._w, handle) and entry.kwargs == {"worker_id": 7}
-        for entry in release.call_args_list
-    )
+    assert release.call_args_list == [call(worker._w, handle, worker_id=7)] * 2
     with pytest.raises(ValueError, match="not a live allocation"):
         worker._require_mpi_tensor(tensor)
 
@@ -5516,6 +5708,199 @@ def test_mpi_stacked_initialization_overlaps_and_close_drains(patched_setup, mon
     assert sorted(call.kwargs["worker_id"] for call in release.call_args_list) == [0, 1]
     assert not rt._mpi_initializing
     assert not rt._mpi_tensors
+
+
+def test_domain_copy_chunks_without_changing_member_or_buffer_offset(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "simpler.global_comm_domain", SimpleNamespace(GLOBAL_DOMAIN_MAX_COPY_BYTES=8)
+    )
+    host = torch.arange(5, dtype=torch.int32)
+    domain = SimpleNamespace(
+        member=lambda rank: SimpleNamespace(buffers={"weights": SimpleNamespace(nbytes=64)})
+    )
+    orch = SimpleNamespace(copy_to_domain=MagicMock())
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._w = SimpleNamespace(run=lambda fn: fn(orch, None, None))
+    worker._copy_domain_buffer(domain, 2, "weights", host, 16, upload=True)
+    calls = orch.copy_to_domain.call_args_list
+    assert [call.args[:2] for call in calls] == [(domain, 2)] * 3
+    assert [call.kwargs["offset"] for call in calls] == [16, 24, 32]
+    assert b"".join(call.args[2] for call in calls) == ctypes.string_at(host.data_ptr(), 20)
+
+
+@pytest.mark.parametrize("with_ccu", [False, True])
+def test_parallel_chip_group_maps_ranks_and_publishes_once(with_ccu):
+    backend = SimpleNamespace(_pypto_rank_to_worker=(0, 1, 7, 11), _pypto_remote_targets=())
+    orch = SimpleNamespace(_worker=backend, submit_next_level_group=MagicMock(return_value="group"))
+    config = SimpleNamespace(output_prefix="")
+    callable_id = object()
+    args = [object(), object()]
+    ccu_bindings = (object(),) if with_ccu else None
+    with _chip_group(orch):
+        _submit_chip(orch, callable_id, args[0], config, 3, ccu_bindings=ccu_bindings)
+        _submit_chip(orch, callable_id, args[1], config, 0)
+        orch.submit_next_level_group.assert_not_called()
+    bindings = {"ccu_bindings": {11: ccu_bindings, 0: ()}} if ccu_bindings is not None else {}
+    orch.submit_next_level_group.assert_called_once_with(
+        callable_id, args, config, workers=[11, 0], **bindings
+    )
+    assert not hasattr(orch, "_pypto_chip_group")
+
+
+@pytest.mark.parametrize("failure", ["construction", "duplicate"])
+def test_parallel_chip_group_rejects_partial_or_duplicate_publication(failure):
+    orch = SimpleNamespace(submit_next_level_group=MagicMock())
+    config = SimpleNamespace(output_prefix="")
+    callable_id = object()
+    with pytest.raises((ValueError, RuntimeError), match="construction|distinct"):
+        with _chip_group(orch):
+            _submit_chip(orch, callable_id, object(), config, 0)
+            if failure == "construction":
+                raise RuntimeError("argument construction failed")
+            _submit_chip(orch, callable_id, object(), config, 0)
+    orch.submit_next_level_group.assert_not_called()
+    assert not hasattr(orch, "_pypto_chip_group")
+
+
+def test_chip_group_validates_remote_arguments_before_publishing(monkeypatch):
+    host = object()
+    monkeypatch.setitem(
+        sys.modules, "simpler.buffer", SimpleNamespace(AddressSpace=SimpleNamespace(HOST=host))
+    )
+    args = SimpleNamespace(
+        tensor_count=lambda: 1,
+        tensor=lambda index: SimpleNamespace(buffer=SimpleNamespace(address_space=host)),
+    )
+    orch = SimpleNamespace(
+        _worker=SimpleNamespace(_pypto_rank_to_worker=(0, 9), _pypto_remote_targets={9}),
+        submit_next_level_group=MagicMock(),
+    )
+    with pytest.raises(ValueError, match="Device-domain"):
+        _submit_chip_group(orch, object(), [object(), args], SimpleNamespace(output_prefix=""), [0, 1])
+    orch.submit_next_level_group.assert_not_called()
+
+
+def test_explicit_sharing_validates_all_layouts_before_binding():
+    first, second = MagicMock(), MagicMock()
+    layout = DomainLayout("comm", (1, 0), 64, (DomainBufferLayout("payload", 4, 64, 0),))
+    first.domain_layouts.return_value = (layout,)
+    second.domain_layouts.return_value = (DomainLayout("comm", (0, 1), 64, layout.buffers),)
+    domain = SimpleNamespace(
+        name="shared",
+        released=False,
+        workers=(7, 0),
+        requested_window_size=128,
+        buffers=(
+            SimpleNamespace(name="payload", nbytes=64),
+            SimpleNamespace(name="__pypto_order", nbytes=64),
+        ),
+    )
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._states = {first: {}, second: {}}
+    worker._world_size = 2
+    worker._rank_to_worker = (0, 7)
+    worker._owned_domains = {domain.name: domain}
+    worker._bound_domains = {}
+    worker._dispatch_submit_mu = threading.Lock()
+    with pytest.raises(ValueError, match="incompatible"):
+        worker.share_domain(domain, ((first, "comm"), (second, "comm")))
+    assert worker._bound_domains == {}
+    second.domain_layouts.return_value = (layout,)
+    worker.share_domain(domain, ((first, "comm"), (second, "comm")))
+    assert worker._bound_domains == {(first, "comm"): domain, (second, "comm"): domain}
+
+
+def test_data_domain_does_not_switch_ordinary_program_to_persistent(patched_setup, monkeypatch):
+    native = patched_setup["worker"]
+    domain = SimpleNamespace(name="resident", released=False, release=Mock())
+    orch = SimpleNamespace(get_or_allocate_domain=Mock(return_value=domain))
+    native.run.side_effect = lambda fn: fn(orch, None, None)
+    task_interface = sys.modules["simpler.task_interface"]
+    monkeypatch.setattr(task_interface, "CommBufferSpec", Mock(), raising=False)
+
+    compiled = _fake_compiled([_param("input", [4])], [])
+    worker = DistributedWorker(compiled, persistent=False)
+    payload = SimpleNamespace(name="input", nbytes=64)
+    assert worker.allocate_domain("resident", window_size=64, buffers=[payload]) is domain
+
+    tensor = DeviceTensor(0x1000, (4,), torch.float32, buffer=_FakeBuffer(0x1000, 64))
+    worker._domain_tensors[id(tensor)] = (tensor, domain, 0)
+    worker.run(compiled, tensor)
+    assert not worker._persistent
+    assert patched_setup["submit_dispatch"].call_args.kwargs["retained_domains"] == ("resident",)
+
+    worker.close()
+    domain.release.assert_called_once_with()
+
+
+@pytest.mark.parametrize("failure", [None, "invalid", "assemble", "dispatch", "publish", "unconfirmed"])
+def test_cpu_staging_releases_only_after_completed_work(monkeypatch, failure):
+    events = []
+    domain = object()
+    program = MagicMock()
+
+    def publish():
+        events.append("publish")
+        if failure == "publish":
+            raise RuntimeError("publish failed")
+
+    invocation = SimpleNamespace(
+        domain=domain,
+        args=(object(),),
+        upload=lambda: events.append("upload"),
+        publish=publish,
+        release=lambda: events.append("free"),
+    )
+    allocate = Mock(return_value=invocation)
+    monkeypatch.setattr("pypto.runtime.distributed_runner._StagedInvocation", allocate)
+    worker = DistributedWorker.__new__(DistributedWorker)
+    worker._closed = False
+    worker._deployment = DistributedDeployment(local_device_ids=(0,))
+    worker._states = {
+        program: {"param_infos": (_param("input", [4]),), "host_indexed_writes": failure == "assemble"}
+    }
+    worker._request_local = threading.local()
+    worker._unconfirmed_staging = []
+    pending = []
+    worker._request_local.frames = [pending]
+
+    @contextmanager
+    def request(handle):
+        assert handle is domain
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    def result():
+        events.append("complete")
+        if failure in {"dispatch", "unconfirmed"}:
+            raise RuntimeError("device execution failed")
+
+    def submit(*args, **kwargs):
+        handle = SimpleNamespace(result=result, _native_fenced=failure != "unconfirmed")
+        pending.append(handle)
+        return handle
+
+    monkeypatch.setattr(worker, "request", request)
+    monkeypatch.setattr(worker, "_submit_with_request", submit)
+    if failure in {"invalid", "assemble"}:
+        error = TypeError if failure == "invalid" else NotImplementedError
+        expected = "expects shape" if failure == "invalid" else "HOST pl.assemble"
+        with pytest.raises(error, match=expected):
+            worker.run(program, torch.ones(3 if failure == "invalid" else 4))
+        allocate.assert_not_called()
+        assert not events
+    elif failure is not None:
+        with pytest.raises(RuntimeError, match="failed"):
+            worker.run(program, torch.ones(4))
+        assert worker._unconfirmed_staging == ([invocation] if failure == "unconfirmed" else [])
+        assert ("free" in events) == (failure != "unconfirmed")
+    else:
+        worker.run(program, torch.ones(4))
+        assert events == ["enter", "upload", "complete", "publish", "exit", "free"]
 
 
 if __name__ == "__main__":
