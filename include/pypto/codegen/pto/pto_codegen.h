@@ -48,6 +48,8 @@ struct ScalarOffsetFacts;
 namespace codegen {
 
 struct TensorParameterView;
+struct TileAllocSpec;
+struct TileStoragePlan;
 
 /**
  * @brief Collect Vars referenced by a tensor-shape expression, in first-seen DFS order.
@@ -434,7 +436,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Get tile_buf type string directly from a TileType
    *
    * Unlike GetTileBufTypeString(memref), this uses the shape/layout from the
-   * provided TileType directly, bypassing the memref_to_tile_type_ lookup.
+   * provided TileType directly, bypassing the storage plan's MemRef lookup.
    * Needed when multiple variables with different shapes share the same MemRef
    * (e.g., reshape input/output).
    */
@@ -1068,14 +1070,10 @@ class PTOCodegen : public CodegenBase {
   void EmitUrmaTransferAdapterDeclarations();
 
   /**
-   * @brief Build variable identity to MemRef mapping from function body
-   */
-  void BuildVarToMemRefMapping(const ir::FunctionPtr& func);
-
-  /**
    * @brief Get the pointer-identity key for a variable
    */
   [[nodiscard]] const ir::Var* GetVarKey(const ir::VarPtr& var) const;
+  void CheckIncoreDataTypeSupport(const DataType& dtype) const;
   void CheckExprVarsBound(const std::vector<ir::ExprPtr>& exprs, const ir::Span& span,
                           const std::string& context) const;
   void BindVarToMlir(const ir::VarPtr& var, const std::string& mlir_name);
@@ -1087,24 +1085,12 @@ class PTOCodegen : public CodegenBase {
    */
   void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
 
-  /**
-   * @brief Bundle of fields needed to emit a `pto.alloc_tile` op.
-   *
-   * `pto.alloc_tile` is always emitted in dynamic form: the type string carries
-   * `v_row=?, v_col=?`, and `valid_row` / `valid_col` operands carry the
-   * actual extent (constant SSA when the IR-level extent is a constant,
-   * runtime SSA otherwise).
-   *
-   * Returned by ComputeAllocTileFields and consumed by EmitAllocTileForVar
-   * (single-statement allocs) and the IfStmt return-tile path
-   * (deferred allocs via AllocNewTileBuf).
-   */
-  struct AllocTileFields {
-    std::string type_str;                           ///< pto.tile_buf<...> type string
-    std::string addr_ssa;                           ///< Optional addr operand SSA value
-    std::string valid_row_ssa;                      ///< valid_row operand SSA value (always emitted)
-    std::string valid_col_ssa;                      ///< valid_col operand SSA value (always emitted)
-    std::shared_ptr<const ir::TileType> tile_type;  ///< Physical configuration of the declaration
+  struct AllocTileOperands {
+    std::string type_str;
+    std::string addr_ssa;
+    std::string valid_row_ssa;
+    std::string valid_col_ssa;
+    ir::TileTypePtr tile_type;
   };
 
   /// One author-declared multi-slot allocation (`pl.MemRef(slots=N)`), lowered to
@@ -1123,23 +1109,9 @@ class PTOCodegen : public CodegenBase {
     uint64_t count = 1;         ///< Slots per backend region, in [2, 16]
   };
 
-  /**
-   * @brief Compute the type string and (addr, valid_row, valid_col) operands
-   *        for a `pto.alloc_tile` op.
-   *
-   * The result is always dynamic (`v_row=?, v_col=?`) and carries explicit
-   * `valid_row` / `valid_col` operands lowered from `tile_type->tile_view_.valid_shape`
-   * when present, falling back to `tile_type->shape_` otherwise. Head-declared
-   * control-flow buffers may request the physical shape so their declaration
-   * does not reference a body-local valid-shape SSA value; codegen restores the
-   * logical valid shape at the control-flow site before the buffer is used.
-   *
-   * @param tile_type Tile type carrying shape/tile_view/memref metadata.
-   * @param use_physical_valid_shape Use `shape_`, ignoring an explicit logical
-   *        `tile_view_.valid_shape`, for the alloc operands.
-   */
-  AllocTileFields ComputeAllocTileFields(const std::shared_ptr<const ir::TileType>& tile_type,
-                                         bool use_physical_valid_shape = false);
+  AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
+  AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
   std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 
@@ -1167,10 +1139,10 @@ class PTOCodegen : public CodegenBase {
    *
    * The head prologue is rendered after the body and prepended, so a handle
    * declared here dominates every use — including uses inside `scf.if` branches
-   * and reads after the region. Returns false (and declares nothing) when the
+   * and reads after the region. Reuses the existing declaration when the
    * handle already has an `alloc_tile` or is a dominating view descriptor.
    */
-  bool DeclareTileBufAtHead(const std::string& ssa_name, const AllocTileFields& fields);
+  void DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec, const ir::Span& span);
 
   /**
    * @brief Emit alloc_tile for dynamically allocated tile buffers (e.g., reshape outputs)
@@ -1246,8 +1218,7 @@ class PTOCodegen : public CodegenBase {
   /// Per-function mutable state that is reset at the start of each GenerateFunction call.
   struct FunctionState {
     bool buffer_ir = false;
-    /// Lowered slot producers require shared alias identity even through split APIs.
-    bool has_software_pipeline_slots = false;
+    std::shared_ptr<const TileStoragePlan> tile_storage_plan;  ///< Prepared only for Tile IR.
     std::ostringstream constants_section;
     std::ostringstream body_section;
     std::string constants_indent;  ///< Fixed indent for constants_section (set once per function)
@@ -1269,8 +1240,6 @@ class PTOCodegen : public CodegenBase {
     /// RegScope pre-scanning uses this provenance when an external alias is
     /// defined before the scope and therefore is outside its statement tree.
     std::map<const ir::Var*, ir::VarPtr> tile_aliases;
-    std::map<const ir::Var*, std::shared_ptr<const ir::TileType>>
-        memref_to_tile_type;  ///< keyed by base_ Ptr
 
     std::map<std::pair<int64_t, uint8_t>, std::string> emitted_numeric_constants;
 
@@ -1301,8 +1270,6 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Seen mutations use emitted descriptor identity, including through aliases.
     std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
-    /// A later textual update can reach an insertion through a loop backedge.
-    std::map<uint8_t, std::optional<bool>> loop_update_emptiness;
     bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
@@ -1368,27 +1335,9 @@ class PTOCodegen : public CodegenBase {
     int temp_counter = 0;
     std::set<std::string> used_ssa_names;
 
-    std::map<const ir::Var*, std::string> memref_to_var_name;  ///< keyed by base_ Ptr
-    std::vector<std::pair<ir::VarPtr, std::shared_ptr<const ir::TileType>>> tile_var_allocs;
     std::set<const ir::Var*> emitted_tile_alloc_vars;
-    /// PTOAS memory-planner mode only (no addr baked): full-MemRef-identity key
-    /// (base+offset+size) -> canonical tile_buf SSA. Variables that resolve to
-    /// the same buffer (e.g. a loop-carried accumulator coalesced by
-    /// MemoryReuse) share one handle so the op writes in place and ptoas
-    /// PlanMemory keeps them one buffer. Views (same base, different
-    /// offset/size) get distinct keys and are never merged.
-    std::map<std::string, std::string> memref_identity_to_mlir;
-    /// MemRef-identity key -> the tile_buf type of the first var bound to it.
-    std::map<std::string, std::string> memref_identity_type;
-    /// MemRef-identity keys whose vars do NOT all share one tile_buf type — e.g.
-    /// a `[1, N]` row-major op result and its `[N, 1]` col-major reshape view,
-    /// which occupy the same bytes. Their shared handle carries exactly one type
-    /// (differently-typed reads become `pto.treshape` views of it), so it must
-    /// never be re-typed to suit another var. `TryGetSharedTileBufHandle` only
-    /// accepts these identities for a dominating tile handle shared by both
-    /// branch yields in the result's known memory space, whose declared type
-    /// matches the requested type.
-    std::set<std::string> memref_identity_mixed_types;
+    /// Original SSA handle of each prepared storage group. A later view may rebind its representative.
+    std::vector<std::string> storage_group_names;
     /// alloc_tile SSA handles already emitted — dedups the alloc when several
     /// vars share one handle (PTOAS in-place aliasing).
     std::set<std::string> emitted_tile_alloc_names;
@@ -1407,7 +1356,6 @@ class PTOCodegen : public CodegenBase {
     ir::VarPtr current_result_var;
     std::string current_result_buf;
     std::shared_ptr<const ir::TileType> current_result_tile_type;
-    std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
     /// Paired L0 data derived from a boxed slice, requiring descriptor-based binding.
     std::set<const ir::Var*> mx_scale_subview_data;
 
@@ -1460,7 +1408,7 @@ class PTOCodegen : public CodegenBase {
 
     void Reset() {
       buffer_ir = false;
-      has_software_pipeline_slots = false;
+      tile_storage_plan.reset();
       constants_section.str("");
       constants_section.clear();
       body_section.str("");
@@ -1476,7 +1424,6 @@ class PTOCodegen : public CodegenBase {
       memref_to_mlir.clear();
       var_to_memref.clear();
       tile_aliases.clear();
-      memref_to_tile_type.clear();
 
       emitted_numeric_constants.clear();
 
@@ -1488,7 +1435,6 @@ class PTOCodegen : public CodegenBase {
       tile_view_names.clear();
       mutable_tile_names.clear();
       descriptor_update_emptiness.clear();
-      loop_update_emptiness.clear();
       inside_repeating_shape_loop = false;
       nz_insert_sources.clear();
       shape_nodes.assign(1, ShapeNode{});
@@ -1507,12 +1453,8 @@ class PTOCodegen : public CodegenBase {
       temp_counter = 0;
       used_ssa_names.clear();
 
-      memref_to_var_name.clear();
-      tile_var_allocs.clear();
       emitted_tile_alloc_vars.clear();
-      memref_identity_to_mlir.clear();
-      memref_identity_type.clear();
-      memref_identity_mixed_types.clear();
+      storage_group_names.clear();
       emitted_tile_alloc_names.clear();
       tile_alloc_scope.clear();
       tile_view_scope.clear();
@@ -1530,7 +1472,6 @@ class PTOCodegen : public CodegenBase {
       current_result_var.reset();
       current_result_buf.clear();
       current_result_tile_type = nullptr;
-      mx_scale_payloads.clear();
       mx_scale_subview_data.clear();
 
       gm_slot_buffer_ssa.clear();
@@ -1643,10 +1584,6 @@ class PTOCodegen : public CodegenBase {
   /// Spell scalar/vector/mask value types carried by SCF iter_args and results.
   /// Tile handles follow the separate mutable-storage control-flow path.
   std::string GetValueCarryTypeString(const ir::TypePtr& type) const;
-  /// MemRef bases owned by Tile parameters, including their derived views.
-  /// Rebuilt per function: preserve caller storage instead of allocating locally.
-  /// Unlike reg_addresses_, this tracks ownership, not emitted pointer SSA names.
-  std::set<const ir::Var*> parameter_backed_tile_bases_;
   void CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args, const ir::Span& span) const;
   std::string GetScalarIterArgTypeString(const std::shared_ptr<const ir::ScalarType>& scalar_type) const;
 };

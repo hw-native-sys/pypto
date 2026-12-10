@@ -179,7 +179,8 @@ Pass AllocateMemoryAddr();
 
 **实现文件**：`src/ir/transforms/allocate_memory_addr_pass.cpp`
 
-- `MemRefCollectorVisitor` 从 TileType 变量中收集唯一的 MemRef
+- `memref_collectors::CollectMemRefsWithSpace` 收集用于地址分配的唯一 MemRef 及其内存空间。
+  在 PTO 代码生成阶段，`PrepareTileStorage` 将地址分配后的 Tile 存储信息记录到 `TileStoragePlan` 中。
 - `AllocateMemoryAddresses` 使用 `MemoryAllocatorPolicy` 在每个内存空间内分配顺序对齐的地址
 - `dsa_adapter::BuildDsaAllocationPlan` 在
   `src/ir/transforms/dsa/allocation_plan.cpp` 中推导保守生命周期和强制 separation

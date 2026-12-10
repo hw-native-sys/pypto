@@ -205,7 +205,9 @@ Pass AllocateMemoryAddr();
 
 **Implementation**: `src/ir/transforms/allocate_memory_addr_pass.cpp`
 
-- `MemRefCollectorVisitor` collects unique MemRefs from TileType variables
+- `memref_collectors::CollectMemRefsWithSpace` collects unique MemRefs and their
+  memory spaces for address assignment. During PTO codegen, `PrepareTileStorage`
+  records the resulting tile storage in a `TileStoragePlan`.
 - `AllocateMemoryAddresses` assigns sequential aligned addresses per memory space using a `MemoryAllocatorPolicy`
 - `dsa_adapter::BuildDsaAllocationPlan` derives conservative lifetimes and
   mandatory separations in `src/ir/transforms/dsa/allocation_plan.cpp`

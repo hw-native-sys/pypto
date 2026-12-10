@@ -215,7 +215,7 @@ class PTOCodegen : public CodegenBase {
 | Component | Purpose |
 | --------- | ------- |
 | `PTOCodegen` | Main visitor class (inherits `CodegenBase`) for IR traversal |
-| `MemRefCollectorVisitor` | Collects MemRef objects and their associated TileType for allocation |
+| `PrepareTileStorage` | Builds a `TileStoragePlan` with MemRef identities, tile allocation specs, and shared storage groups |
 | Helper functions | `DataTypeToMLIRImpl()`, `MemorySpaceToMLIR()` |
 
 ## Python API

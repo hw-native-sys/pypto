@@ -24,12 +24,12 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
-#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_tile_storage_plan.h"
 
 namespace pypto {
 namespace codegen {
@@ -279,7 +279,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
     std::vector<bool> returns_via_scf(op->return_vars_.size(), false);
     std::vector<std::string> scf_return_names;
     std::vector<std::string> scf_return_types;
-    std::vector<std::pair<std::string, AllocTileFields>> deferred_tile_valid_shapes;
+    std::vector<std::pair<std::string, AllocTileOperands>> deferred_tile_valid_shapes;
     const auto then_yield = op->then_body_;
     const auto else_yield = op->else_body_;
 
@@ -335,7 +335,14 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           returns_via_scf[i] = true;
           continue;
         }
-        if (fs_.mx_scale_payloads.count(return_var.get())) {
+        INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, op->span_)
+            << "Internal error: tile phi allocation requires a tile storage plan";
+        const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+        const auto it = phis.find(return_var.get());
+        INTERNAL_CHECK_SPAN(it != phis.end(), op->span_)
+            << "Internal error: missing tile phi allocation plan";
+        const auto& phi = it->second;
+        if (phi.logical_spec.mx_payload_var) {
           // A runtime slot address can depend on values defined around this branch.
           BindVarToMlir(return_var, NewNamedTemp(return_var->name_hint_));
           EmitAllocTileForVar(return_var, tile_type);
@@ -347,18 +354,6 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // cannot be an operand of that head declaration. Declare such a handle
         // with its physical box and restore the logical valid shape here,
         // immediately before the if uses it.
-        AllocTileFields logical_fields = ComputeAllocTileFields(tile_type);
-        bool has_dynamic_valid_shape = false;
-        if (const auto& tile_view = tile_type->tile_view_; tile_view.has_value()) {
-          for (const auto& dim : tile_view->valid_shape) {
-            if (dim && !As<ir::ConstInt>(dim)) {
-              has_dynamic_valid_shape = true;
-              break;
-            }
-          }
-        }
-        AllocTileFields alloc_fields =
-            has_dynamic_valid_shape ? ComputeAllocTileFields(tile_type, true) : logical_fields;
         // Under PTOAS no `addr` is baked, so variables denoting the same buffer
         // must share ONE tile_buf handle — two addr-less allocs are two
         // independent buffers to ptoas PlanMemory. When the phi's MemRef is
@@ -369,14 +364,15 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // fix #1956) while the loop result and every post-if read still resolve
         // to the shared one, which no branch ever wrote.
         std::string ret_name =
-            TryGetSharedTileBufHandle(tile_type, alloc_fields.type_str, then_value, else_value);
+            TryGetSharedTileBufHandle(tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
         const bool reuses_view = !ret_name.empty() && fs_.tile_view_scope.count(ret_name) != 0;
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.
           // Hoist its declaration to the function head unless the body already
           // emitted it before this region.
-          DeclareTileBufAtHead(ret_name, alloc_fields);
+          DeclareTileBufAtHead(ret_name, phi.head_alloc_spec, op->span_);
         } else {
+          const auto alloc_fields = EmitAllocTileOperands(phi.head_alloc_spec, &op->span_);
           ret_name = AllocNewTileBuf(alloc_fields.type_str, return_var->name_hint_, alloc_fields.addr_ssa,
                                      alloc_fields.valid_row_ssa, alloc_fields.valid_col_ssa);
           RegisterTileBufType(ret_name, alloc_fields.type_str, tile_type);
@@ -393,12 +389,12 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // Both arms yield the same dominating view with its validity already
         // established at creation. Resetting a subview's valid shape is illegal
         // in PTOAS and would also mutate a descriptor shared by other users.
-        if (has_dynamic_valid_shape && !reuses_view) {
+        if (phi.has_dynamic_valid_shape && !reuses_view) {
           // The PTOAS planner can reuse an existing allocation for this phi.
           // Its validity reset must participate in NZ insertion alignment too.
           const auto valid_shape = ir::tile_view_semantics::GetEffectiveTileView(*tile_type).valid_shape;
           RecordTileValidShapeUpdate(ret_name, valid_shape.front(), valid_shape.back());
-          deferred_tile_valid_shapes.emplace_back(ret_name, std::move(logical_fields));
+          deferred_tile_valid_shapes.emplace_back(ret_name, EmitTileValidShapeOperands(phi.logical_spec));
         }
       } else if (ir::AsTensorTypeLike(return_var->GetType()) || As<ir::ArrayType>(return_var->GetType())) {
         // Tensors and on-core arrays are mutable references mutated in place
@@ -523,7 +519,14 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // Restore its valid rectangle before passing it out of this arm.
             if (tile_type->memref_ && source_type != result_type &&
                 result_type.find("v_row=?") != std::string::npos) {
-              const auto fields = ComputeAllocTileFields(tile_type);
+              INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, op->span_)
+                  << "Internal error: matrix tile phi requires a tile storage plan";
+              const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+              const auto phi_it = phis.find(op->return_vars_[i].get());
+              INTERNAL_CHECK_SPAN(phi_it != phis.end(), op->span_)
+                  << "Internal error: missing matrix tile phi allocation plan";
+              phi_it->second.logical_spec.CheckDeferredExtents(&op->span_);
+              const auto fields = EmitTileValidShapeOperands(phi_it->second.logical_spec);
               extents.emplace(fields.valid_row_ssa, fields.valid_col_ssa);
             }
             value = EnsureTileView(value, source_type, tile_type,
@@ -636,10 +639,14 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       std::set<const ir::Var*> written_bases;
       for (auto& copy : pending) {
         if (written.count(copy.src) || written_bases.count(base_of(copy.tile))) {
-          auto physical = ComputeAllocTileFields(copy.tile, true);
+          auto physical = EmitTileValidShapeOperands(
+              PlanTileAllocSpec(copy.tile, /*emit_tile_addr=*/false, /*use_physical_valid_shape=*/true,
+                                nullptr, &op->span_, /*validate_extents=*/true));
           auto tmp = AllocNewTileBuf(physical.type_str, "yield_tmp", "", physical.valid_row_ssa,
                                      physical.valid_col_ssa);
-          auto logical = ComputeAllocTileFields(copy.tile);
+          const auto logical = EmitTileValidShapeOperands(
+              PlanTileAllocSpec(copy.tile, /*emit_tile_addr=*/false, /*use_physical_valid_shape=*/false,
+                                nullptr, &op->span_, /*validate_extents=*/false));
           if (logical.valid_row_ssa != physical.valid_row_ssa ||
               logical.valid_col_ssa != physical.valid_col_ssa) {
             Emit("pto.set_validshape " + tmp + ", " + logical.valid_row_ssa + ", " + logical.valid_col_ssa +

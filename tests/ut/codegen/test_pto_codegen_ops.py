@@ -2382,13 +2382,17 @@ class Window:
         mlir = codegen.PTOCodegen().generate(ir.Program([func], "dynamic_shape_tile_read_program", span))
 
         assert "pto.tgetval" in mlir, f"Expected pto.tgetval for tile.read, got:\n{mlir}"
-        assert "arith.muli" in mlir, f"Expected arith.muli for dynamic flat offset, got:\n{mlir}"
         assert "arith.addi" in mlir, f"Expected arith.addi for dynamic flat offset, got:\n{mlir}"
-        assert "%cols_idx = arith.index_cast" in mlir, f"Expected i64 shape dim cast to index, got:\n{mlir}"
-        assert "%cols_idx" in next(
-            (line for line in mlir.splitlines() if "arith.muli" in line and "flat_offset_mul" in line),
-            "",
-        ), f"Expected dynamic stride multiply to use the casted cols index, got:\n{mlir}"
+        # The tile descriptor and flat offset can use separate casts of the same shape argument.
+        ssa = r"%[\w.$-]+"
+        cols_indices = re.findall(rf"({ssa}) = arith\.index_cast %arg2 : i64 to index\b", mlir)
+        row_indices = re.findall(rf"({ssa}) = arith\.index_cast %arg3 : i64 to index\b", mlir)
+        assert cols_indices, f"Expected i64 cols shape dim cast to index, got:\n{mlir}"
+        mul = re.search(rf"%flat_offset_mul[\w.$-]* = arith\.muli ({ssa}), ({ssa}) : index\b", mlir)
+        assert mul, f"Expected arith.muli for dynamic flat offset, got:\n{mlir}"
+        assert mul[1] in row_indices and mul[2] in cols_indices, (
+            f"Expected dynamic stride multiply to use the casted row and cols indices, got:\n{mlir}"
+        )
 
     def test_tile_read_variable_2d_partial(self):
         """2D tile [1, 8], tile.read(t, [0, col]) with variable col -> arith.muli/arith.addi still emitted.

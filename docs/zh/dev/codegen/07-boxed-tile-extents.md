@@ -22,7 +22,7 @@ PTO 以「块」为单位寻址分块 tile，因此*物理*尺寸不是整数个
 'pto.alloc_tile' op expects result boxed tile rows to be a multiple of innerRows (16), but got 100
 ```
 
-在发射点报错则能同时给出 tile、出问题的轴、需要达到的尺寸，以及达到它的方式：
+PyPTO 的错误信息会给出 Tile、出问题的轴、所需尺寸及其调整方法。
 
 ```text
 a Mat tile of physical shape [100, 128] and dtype fp16 must be a whole number of
@@ -30,8 +30,9 @@ a Mat tile of physical shape [100, 128] and dtype fp16 must be a whole number of
 allocate 112 on that axis and declare 100 as the tile's valid_shape ...
 ```
 
-`ComputeAllocTileFields` 是所有分配的唯一收口——逐变量声明、被提升出来的
-`extra_alloc_tiles`、以及控制流路径都经过它——因此校验看到的正是最终发射的内容，不会与之
-漂移。张量层的 `pl.matmul` / `pl.matmul_acc` 不会因 *M 轴*触发它：M 轴已由
+`PrepareTileStorage` 准备 `TileAllocSpec` 结构，并将物理尺寸校验推迟到发射分配指令时。
+发射时，`EmitAllocTileOperands` 通过 `CheckDeferredExtents` 校验物理尺寸。
+直接调用 `PlanTileAllocSpec` 时，默认立即校验物理尺寸。
+张量层的 `pl.matmul` 和 `pl.matmul_acc` 的 *M 轴*由
 [`ConvertTensorToTileOps`](../passes/13-convert_tensor_to_tile_ops.md#cube-operand-m-axis-boxing)
 自动对齐；仍需用户自行保证的是 `K` 与 `N`。
