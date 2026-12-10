@@ -815,22 +815,25 @@ inline std::vector<std::pair<std::string, std::any>> WithManualDepEdgesAttr(
  * @brief Semantic GM cache policy, lowered by backend and transfer direction.
  *
  * A semantic contract the author states, never a hint the compiler invents:
- * ``kBypass`` asserts the kernel streams this tensor with no reuse worth
+ * ``kL2Bypass`` asserts the kernel streams this tensor with no reuse worth
  * caching and, for reads, that nothing writes those bytes while it runs. Mixing a cached
  * write and a bypassing read of the same bytes is a coherency bug, so this is
  * never a default and never inferred.
  */
 enum class CachePolicy : uint8_t {
-  kDefault = 0,  ///< Ordinary cached GM access
-  kBypass = 1,   ///< Streaming access, declared to bypass the cache
+  kDefault = 0,         ///< Ordinary cached GM access
+  kL2Bypass = 1,        ///< Streaming tile read without L2 allocation
+  kBypass = kL2Bypass,  ///< Legacy name for L2 bypass
   kNormalFirstVictim = 2,
   kNormalLastVictim = 3,
   kNormalPersistent = 4,
   kNotAllocKeep = 5,
   kNotAllocClean = 6,
   kNotAllocDrop = 7,
+  kL1Bypass = 8,  ///< A5 scalar GM read/write bypassing the issuing core's DCache
 };
 
+bool IsTileCachePolicy(int policy);
 bool IsValidCachePolicy(int policy);
 bool IsNonAllocatingCachePolicy(CachePolicy policy);
 

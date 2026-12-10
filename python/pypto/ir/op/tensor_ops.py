@@ -219,7 +219,7 @@ def read(
         tensor: Input tensor expression
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
-        cache: Scalar DCache policy (DEFAULT or BYPASS).
+        cache: Scalar DCache policy (DEFAULT or L1_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -254,7 +254,7 @@ def write(
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
         value: Scalar value to write (ScalarType, must match tensor dtype)
-        cache: Scalar DCache policy (DEFAULT or BYPASS).
+        cache: Scalar DCache policy (DEFAULT or L1_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:

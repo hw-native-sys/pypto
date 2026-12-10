@@ -74,7 +74,7 @@ class TestInterleavedIsReported:
             @pl.function
             def main(self, out: pl.Out[pl.Tensor[[N], pl.INT32]]) -> pl.Tensor[[N], pl.INT32]:
                 with pl.spmd(BLOCKS):
-                    pl.write(out, pl.get_block_idx(), 1, cache=pl.CachePolicy.BYPASS)
+                    pl.write(out, pl.get_block_idx(), 1, cache=pl.CachePolicy.L1_BYPASS)
                 return out
 
         assert not _warnings(Prog)

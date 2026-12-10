@@ -75,9 +75,9 @@ def test_scalar_flag_poll_stays_in_native_body_with_reg_scope(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def kernel(flags: pl.InOut[pl.Tensor[[2], pl.INT32]], out: pl.Out[pl.Tensor[[1, 64], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
-        ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
+        ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
         while ready == 0:
-            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
+            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
         dst: pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec, pl.TileView(valid_shape=[1, 64], stride=[64, 1])] = (
             pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
         )
@@ -86,7 +86,7 @@ def test_scalar_flag_poll_stays_in_native_body_with_reg_scope(tmp_path):
             filled = pl.reg.store(dst, value=value)
         pl.store(filled, [0, 0], out)
         pl.system.fence()
-        pl.tensor.write(flags, 1, ready, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flags, 1, ready, cache=pl.CachePolicy.L1_BYPASS)
 
     program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(ir.Program([kernel], "Poll", SPAN))
     bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
@@ -601,13 +601,13 @@ def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
     @pl.function(type=pl.FunctionType.AIC)
     def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
         peer = pl.import_peer_buffer(name="slot", peer_func="vector")
-        pl.tensor.write(flags, 0, peer, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flags, 0, peer, cache=pl.CachePolicy.L1_BYPASS)
 
     @pl.function(type=pl.FunctionType.AIV)
     def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
         base = pl.reserve_buffer(name="slot", size=256, base=256)
-        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
-        pl.tensor.write(flags, 1, observed + base, cache=pl.CachePolicy.BYPASS)
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
+        pl.tensor.write(flags, 1, observed + base, cache=pl.CachePolicy.L1_BYPASS)
 
     unit, files = _emit_access_bundle([cube, vector], tmp_path, group=True)
     assert "pto.reserve_buffer" in unit.pto_code and "peer_func = @vector" in unit.pto_code
@@ -624,10 +624,10 @@ def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
 def test_scalar_access_preserves_manual_vf_policy(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
-        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
         with pl.reg_scope(auto_sync=False):
             pl.reg.mem_bar("VST_VLD")
-        pl.tensor.write(flags, 1, observed, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flags, 1, observed, cache=pl.CachePolicy.L1_BYPASS)
 
     unit, files = _emit_access_bundle([vector], tmp_path)
     sources = unit.runtime_sources()["vector"]
@@ -649,7 +649,7 @@ def test_emitc_scalar_access_with_saturating_register_and_tile_casts(tmp_path):
         dst: pl.Out[pl.Tensor[[1, 64], pl.FP16]],
         ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
     ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
-        sample = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
+        sample = pl.tensor.read(flag, 0, cache=pl.CachePolicy.L1_BYPASS)
         x = pl.load(src, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
         dst = pl.store(pl.cast(x, pl.FP16, saturation_mode="on"), [0, 0], dst)
         buf = pl.tile.create([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
@@ -658,7 +658,7 @@ def test_emitc_scalar_access_with_saturating_register_and_tile_casts(tmp_path):
             result = pl.reg.convert(value, dtype=pl.INT32, rounding="Z", saturate=True)
             buf = pl.reg.store(buf, value=result)
         ints = pl.store(pl.reshape(buf, [1, 64]), [0, 0], ints)
-        pl.tensor.write(flag, 1, sample, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flag, 1, sample, cache=pl.CachePolicy.L1_BYPASS)
         return flag, dst, ints
 
     @pl.jit
@@ -697,7 +697,7 @@ def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
         signal: pld.DistributedTensor[[4], pl.INT32],
         flags: pl.InOut[pl.Tensor[[1], pl.INT32]],
     ):
-        peer = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
+        peer = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
         _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
         pld.system.defer_wait(signal, offsets=[0], expected=peer, cmp=pld.WaitCmp.Ge)
 
@@ -721,8 +721,8 @@ def test_kernel_backend_is_selected_by_function_attribute(diagnostic_only):
 
     @pl.function(type=pl.FunctionType.AIV)
     def ordinary(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
-        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
-        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.BYPASS)
+        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
+        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.L1_BYPASS)
 
     bundle = codegen.PTOCodegen().generate_bundle(
         ir.Program([native, ordinary], "Entries", SPAN), diagnostic_only=diagnostic_only
@@ -738,8 +738,8 @@ def test_single_aiv_group_with_native_access(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
-        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
-        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.BYPASS)
+        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
+        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.L1_BYPASS)
 
     unit, files = _emit_access_bundle([vector], tmp_path, group=True)
     [body] = unit.runtime_sources()["vector"]
@@ -756,7 +756,7 @@ def test_native_entry_pass_dumps(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def publish(flags: pl.InOut[pl.Tensor[[1], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
-        pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.L1_BYPASS)
 
     bundle = codegen.PTOCodegen().generate_bundle(ir.Program([publish], "Publish", SPAN))
     unit = pto_backend._CodegenUnit(
@@ -782,8 +782,8 @@ def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
     @pl.function(type=pl.FunctionType.AIC)
     def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
-        value = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
-        pl.tensor.write(flags, 1, value, cache=pl.CachePolicy.BYPASS)
+        value = pl.tensor.read(flags, 0, cache=pl.CachePolicy.L1_BYPASS)
+        pl.tensor.write(flags, 1, value, cache=pl.CachePolicy.L1_BYPASS)
 
     vector = build_kernel().get_function("register_kernel")
     assert vector is not None

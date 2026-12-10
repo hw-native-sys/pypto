@@ -208,17 +208,20 @@ OpSupportResult CheckAscendFunctionSupport(const Backend& backend, const ir::Fun
 
 OpSupportResult CheckAscendCachePolicySupport(const Backend& backend, ir::CachePolicy policy, bool store) {
   using Policy = ir::CachePolicy;
-  if (static_cast<unsigned>(policy) > static_cast<unsigned>(Policy::kNotAllocDrop)) {
+  if (policy == Policy::kL1Bypass) {
+    return Unsupported(backend, "CachePolicy.L1_BYPASS requires a scalar tensor.read or tensor.write");
+  }
+  if (!ir::IsValidCachePolicy(static_cast<int>(policy))) {
     return Unsupported(backend, "unknown cache policy " + std::to_string(static_cast<unsigned>(policy)));
   }
-  if (policy == Policy::kDefault || (!store && policy == Policy::kBypass)) return Supported();
+  if (policy == Policy::kDefault || (!store && policy == Policy::kL2Bypass)) return Supported();
   if (!backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
     return {OpSupportStatus::Unsupported,
             std::string(store ? "store" : "load") + " cache policy " + ir::CachePolicyToString(policy) +
                 " is only supported on A5; A2/A3 supports load DEFAULT/BYPASS and store DEFAULT"};
   }
   if (store &&
-      (policy == Policy::kBypass || policy == Policy::kNotAllocKeep || policy == Policy::kNotAllocDrop)) {
+      (policy == Policy::kL2Bypass || policy == Policy::kNotAllocKeep || policy == Policy::kNotAllocDrop)) {
     return Unsupported(backend, "store cache policy " + ir::CachePolicyToString(policy));
   }
   return Supported();

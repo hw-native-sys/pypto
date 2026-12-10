@@ -515,7 +515,7 @@ class TestFlattenCallInWhileCondition:
             @pl.function(type=pl.FunctionType.AIV, strict_ssa=True)
             def main(self, flags: pl.Tensor[[8], pl.INT32], start: pl.Scalar[pl.INDEX]):
                 for (i,) in pl.while_(init_values=(start,)):
-                    pl.cond(pl.tensor.read(flags, i, cache=pl.CachePolicy.BYPASS) == pl.const(0, pl.INT32))
+                    pl.cond(pl.tensor.read(flags, i, cache=pl.CachePolicy.L1_BYPASS) == pl.const(0, pl.INT32))
                     next_i = (i + 1) % 8
                     i = pl.yield_(next_i)
 
@@ -523,12 +523,12 @@ class TestFlattenCallInWhileCondition:
         class Expected:
             @pl.function(type=pl.FunctionType.AIV, strict_ssa=True)
             def main(self, flags: pl.Tensor[[8], pl.INT32], start: pl.Scalar[pl.INDEX]):
-                first = pl.tensor.read(flags, start, cache=pl.CachePolicy.BYPASS)
+                first = pl.tensor.read(flags, start, cache=pl.CachePolicy.L1_BYPASS)
                 initial = first == pl.const(0, pl.INT32)
                 for i, poll in pl.while_(init_values=(start, initial)):
                     pl.cond(poll)
                     next_i = (i + 1) % 8
-                    value = pl.tensor.read(flags, next_i, cache=pl.CachePolicy.BYPASS)
+                    value = pl.tensor.read(flags, next_i, cache=pl.CachePolicy.L1_BYPASS)
                     again = value == pl.const(0, pl.INT32)
                     i, poll = pl.yield_(next_i, again)
 

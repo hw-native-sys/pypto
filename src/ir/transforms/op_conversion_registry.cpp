@@ -1141,7 +1141,7 @@ void OpConversionRegistry::RegisterMemoryOps() {
         }
 
         if (As<TileType>(input->GetType())) {
-          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kBypass), span)
+          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kL1Bypass), span)
               << "Scalar DCache bypass requires a GM tensor";
           return ConversionResult{op_reg.Create("tile.read", args, span)};
         }
@@ -1170,7 +1170,7 @@ void OpConversionRegistry::RegisterMemoryOps() {
         }
 
         if (As<TileType>(dest->GetType())) {
-          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kBypass), span)
+          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kL1Bypass), span)
               << "Scalar DCache bypass requires a GM tensor";
           return ConversionResult{op_reg.Create("tile.write", args, span)};
         }

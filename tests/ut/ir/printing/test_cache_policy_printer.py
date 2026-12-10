@@ -31,7 +31,7 @@ import pypto.language as pl
 import pytest
 from pypto import ir
 
-BYPASS_MARKER = "pl.set_cache_policy(b, pl.CachePolicy.BYPASS)"
+BYPASS_MARKER = "pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)"
 
 
 def _at_scope_program():

@@ -103,7 +103,7 @@ def _register_contracts() -> None:
     _register_mx()
 
     _register("pl.quant", "tensor.quant", "tile.quant", requires="ir.row_quant")
-    scalar_cache = {"bypass": "ascend.scalar_dcache_bypass"}
+    scalar_cache = {"l1_bypass": "ascend.scalar_dcache_bypass"}
     _register("pl.read", "tensor.read", "tile.read", params=scalar_cache, aliases=("pl.tensor.read",))
     _register("pl.write", "tensor.write", "tile.write", params=scalar_cache, aliases=("pl.tensor.write",))
     _register("pl.load", "tile.load", params=cache)

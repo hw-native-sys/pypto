@@ -1,8 +1,8 @@
 # GM Cache-Access Policy and L2 Hints
 
-A **declared** policy for how a kernel reads a tensor out of global memory
-(GM). `CachePolicy.BYPASS` says "stream this tensor — do not spend cache on
-it"; `CachePolicy.DEFAULT` is the ordinary cached access every read gets today.
+Use `cache=pl.CachePolicy.L2_BYPASS` to stream a tile from global memory (GM).
+Use `cache=pl.CachePolicy.L1_BYPASS` on an A5 scalar read or write to bypass the core’s DCache.
+Omit `cache` for an ordinary access.
 
 The policy is a *contract the author states*, never a hint the compiler infers.
 It is therefore written explicitly, at one of two granularities, and is carried
@@ -19,10 +19,9 @@ unchanged from the DSL to codegen.
 
 ## Architecture-specific cache policies
 
-`pl.CachePolicy` is the shared enum for both targets. Its eight members use
-semantic IDs rather than raw ISA encodings.
+The enum has nine distinct values. `L2_BYPASS` (value 1, also spelled `BYPASS`) requests a streaming tile read without L2 allocation. `L1_BYPASS` (value 8) selects an A5 scalar GM access that bypasses the issuing core’s L1 data cache (DCache). Use it on an individual `tensor.read` or `tensor.write`.
 
-On A2/A3, only `DEFAULT=0` and `BYPASS=1` are supported. BYPASS adds the
+On A2/A3, only `DEFAULT=0` and `L2_BYPASS=1` are supported. BYPASS adds the
 runtime-provided nocache offset to the load address; no A5 instruction mode is
 selected. Stores support DEFAULT only.
 
@@ -59,7 +58,7 @@ on A2/A3 instead of silently approximating A5 semantics.
 
 ```python
 # A2/A3 uses the runtime nocache address offset.
-streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
+streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
 
 # A5 selects a direction-specific ISA mode.
 retained = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.NORMAL_PERSISTENT)
@@ -101,10 +100,10 @@ path; forced Buffer lowering rejects unsupported transfer policies.
 
 | Surface | Granularity | Written as | Use when |
 | ------- | ----------- | ---------- | -------- |
-| `pl.set_cache_policy(t, policy)` | every read of `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
+| `pl.set_cache_policy(t, policy)` | tile loads from `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
 | `pl.load(..., cache=policy)` | one read | a kwarg on the load | Tile programming — you already name the access |
 | `pl.store(..., cache=policy)` | one write | a kwarg on the store | Explicit A5 store cache control |
-| `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `BYPASS` |
+| `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `L1_BYPASS` |
 
 `pl.slice` / `tensor.slice` deliberately take **no** `cache=` kwarg: a slice
 computes an address descriptor, it moves no data. The policy belongs to the op
@@ -119,7 +118,7 @@ class Demo:
     def main(self, a: pl.Tensor[[256, 128], pl.FP32], b: pl.Tensor[[128, 256], pl.FP32],
              out: pl.Out[pl.Tensor[[256, 256], pl.FP32]]) -> pl.Tensor[[256, 256], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-            pl.set_cache_policy(b, pl.CachePolicy.BYPASS)     # every read of b streams
+            pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)     # every read of b streams
             c: pl.Tensor[[256, 256], pl.FP32] = pl.matmul(a, b, out_dtype=pl.FP32)
             out = pl.assemble(out, c, [0, 0])
         return out
@@ -128,7 +127,7 @@ class Demo:
 ### Per-access kwarg
 
 ```python
-tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
+tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
 ```
 
 ## The contract
@@ -169,7 +168,7 @@ single access back into the cache inside a bypassing scope:
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP):
-    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
     hot = pl.load(b, [0, 0], [32, 32], cache=pl.CachePolicy.DEFAULT)  # cached anyway
     rest = pl.load(b, [32, 0], [32, 32])                              # BYPASS (declared)
 ```
@@ -278,7 +277,7 @@ accepts:
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
     ...
 ```
 
@@ -412,12 +411,12 @@ an error that names both versions.
 
 ## Bypassing the scalar DCache on A5
 
-On scalar GM accesses, `cache=pl.CachePolicy.BYPASS` selects `pto.ld_dev` for a read
+On scalar GM accesses, `cache=pl.CachePolicy.L1_BYPASS` selects `pto.ld_dev` for a read
 and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` selects
-`pto.load` and `pto.store`. The same keyword on a tile transfer controls L2.
+`pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
 
-Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.BYPASS)` reads one GM element
-and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.BYPASS)`
+Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.L1_BYPASS)` reads one GM element
+and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.L1_BYPASS)`
 writes one element and returns a tensor alias of the destination. Both operations
 support signed and unsigned 8-, 16-, 32- and 64-bit integers. Use a single index
 for a rank-one tensor or one coordinate per dimension.
@@ -434,20 +433,20 @@ the flag set to zero and launch the producer and consumer on separate cores.
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.BYPASS)
+    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.L1_BYPASS)
     pl.system.fence()
-    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.BYPASS)
+    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.L1_BYPASS)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
+    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.L1_BYPASS)
     while ready == 0:
-        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.L1_BYPASS)
     pl.system.fence()
-    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.BYPASS)
-    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.BYPASS)
+    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.L1_BYPASS)
+    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.L1_BYPASS)
 ```
 
 The function attribute `pto_backend="vpto"` selects whole-kernel VPTO compilation

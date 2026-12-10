@@ -429,7 +429,7 @@ def set_cache_policy(tensor: Tensor, policy: CachePolicy) -> None:
 
     Example:
         >>> with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-        ...     pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
+        ...     pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
         ...     c = pl.matmul(a, b, out_dtype=pl.FP32)
         ...     out = pl.assemble(out, c, [0, 0])
     """
@@ -450,7 +450,7 @@ def read(tensor: Tensor, indices: IntLike | Sequence[IntLike], *, cache: CachePo
         tensor: Input tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
-        cache: On A5, CachePolicy.BYPASS bypasses the scalar DCache.
+        cache: On A5, CachePolicy.L1_BYPASS bypasses the scalar DCache.
             DEFAULT uses the ordinary scalar memory instruction.
 
     Returns:
@@ -472,7 +472,7 @@ def write(
         tensor: Destination tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
-        cache: On A5, CachePolicy.BYPASS bypasses the scalar DCache.
+        cache: On A5, CachePolicy.L1_BYPASS bypasses the scalar DCache.
             DEFAULT uses the ordinary scalar memory instruction.
         value: Scalar value to write (DSL Scalar or raw Expr)
 

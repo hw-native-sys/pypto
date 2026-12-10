@@ -113,7 +113,7 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
       return "normal_last_victim";
     case ir::CachePolicy::kNormalPersistent:
       return "normal_persistent";
-    case ir::CachePolicy::kBypass:
+    case ir::CachePolicy::kL2Bypass:
       // Preserve existing A5 BYPASS reads without using the A2/A3 offset path.
     case ir::CachePolicy::kNotAllocKeep:
       return "not_alloc_keep";
@@ -122,6 +122,7 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
     case ir::CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
     case ir::CachePolicy::kDefault:
+    case ir::CachePolicy::kL1Bypass:
       break;
   }
   INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
@@ -280,7 +281,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   if (is_mx_load) {
     attrs.push_back("layout = #pto.layout<" + pto_layout + ">");
   }
-  if (policy == ir::CachePolicy::kBypass && !l2_hint) {
+  if (policy == ir::CachePolicy::kL2Bypass && !l2_hint) {
     attrs.emplace_back("cache_policy = #pto.load_cache_policy<l2_bypass>");
   }
 
@@ -299,7 +300,7 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   // A2/A3 BYPASS uses an explicit byte offset after the attribute dict. PTOAS
   // adds it to the source address of this l2_bypass load. A5 uses the ISA hint
   // above and does not enter this address-offset path.
-  if (policy == ir::CachePolicy::kBypass && !l2_hint) {
+  if (policy == ir::CachePolicy::kL2Bypass && !l2_hint) {
     const std::string l2_cache_offset = codegen.GetL2CacheOffsetArgSSA();
     if (!l2_cache_offset.empty()) {
       tload_line << " offset = " << l2_cache_offset << " : i64";
@@ -1415,7 +1416,7 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     if (!ShouldRegister(exclude_ops, name)) return;
     backend.RegisterOp(name)
         .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
-          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kBypass) &&
+          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kL1Bypass) &&
               !backend.RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass) {
             return {OpSupportStatus::Unsupported, "Scalar DCache bypass requires an A5 device kernel"};
           }

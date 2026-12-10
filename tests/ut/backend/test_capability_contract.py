@@ -203,9 +203,9 @@ def test_scalar_dcache_bypass_is_an_a5_tensor_access_option(op):
     for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
         a5 = target == backend.BackendType.Ascend950
         assert caps.is_supported(f"pl.tensor.{op}", target)
-        assert caps.is_supported(f"pl.tensor.{op}", target, param="bypass") == a5
+        assert caps.is_supported(f"pl.tensor.{op}", target, param="l1_bypass") == a5
         assert not _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.DEFAULT))
-        diagnostics = _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.BYPASS))
+        diagnostics = _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.L1_BYPASS))
         assert len(diagnostics) == (0 if a5 else 1)
         if diagnostics:
             assert "DCache bypass requires an A5" in diagnostics[0].message

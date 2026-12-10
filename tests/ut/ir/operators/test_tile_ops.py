@@ -9957,14 +9957,14 @@ def test_matmul_tf32_mode_rejects_unsupported_inputs(namespace, accumulate, mode
             ops.matmul(lhs, rhs, tf32_mode=mode)
 
 
-@pytest.mark.parametrize("policy", [-1, 8, 255, 256])
+@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.L1_BYPASS, 9, 255, 256])
 def test_load_rejects_invalid_cache_policy(policy):
     src = ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
     with pytest.raises(ValueError, match="invalid CachePolicy value"):
         tile.load(src, [0, 0], [32, 32], cache=policy)
 
 
-@pytest.mark.parametrize("policy", [-1, 8, 255, 256])
+@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.L1_BYPASS, 9, 255, 256])
 def test_store_rejects_invalid_cache_policy(policy):
     src = _partial_tile([32, 32], [32, 32])
     dst = ir.Var("dst", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
@@ -9980,7 +9980,7 @@ def test_store_rejects_load_only_cache_policy(policy):
         pl.store(src, [0, 0], dst, cache=policy)
 
 
-@pytest.mark.parametrize("policy", list(pl.CachePolicy))
+@pytest.mark.parametrize("policy", [p for p in pl.CachePolicy if p != pl.CachePolicy.L1_BYPASS])
 def test_dsl_load_preserves_semantic_cache_policy(policy):
     src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
     call = pl.load(src, [0, 0], [32, 32], cache=policy).unwrap()
@@ -9994,7 +9994,7 @@ def test_dsl_load_preserves_semantic_cache_policy(policy):
     [
         p
         for p in list(pl.CachePolicy)
-        if p not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
+        if p not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP, pl.CachePolicy.L1_BYPASS)
     ],
 )
 def test_dsl_store_preserves_semantic_cache_policy(policy):
@@ -10019,14 +10019,16 @@ def test_dsl_cache_rejects_unrelated_enum_types():
 def test_cache_policy_unifies_all_modes_and_keeps_legacy_values():
     assert {policy.name: int(policy) for policy in pl.CachePolicy} == {
         "DEFAULT": 0,
-        "BYPASS": 1,
+        "L2_BYPASS": 1,
         "NORMAL_FIRST_VICTIM": 2,
         "NORMAL_LAST_VICTIM": 3,
         "NORMAL_PERSISTENT": 4,
         "NOT_ALLOC_KEEP": 5,
         "NOT_ALLOC_CLEAN": 6,
         "NOT_ALLOC_DROP": 7,
+        "L1_BYPASS": 8,
     }
+    assert pl.CachePolicy.BYPASS == pl.CachePolicy.L2_BYPASS
     assert not hasattr(pl, "A2A3CachePolicy")
     assert not hasattr(pl, "A5CachePolicy")
     assert not hasattr(pl, "LoadL2Hint")

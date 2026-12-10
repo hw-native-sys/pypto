@@ -31,11 +31,13 @@ namespace op_predicates {
 using core_affinity::CrossCoreRole;
 
 bool IsDCacheBypassRead(const CallPtr& call) {
-  return IsOp(call, "tensor.read") && call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kBypass);
+  return IsOp(call, "tensor.read") &&
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kL1Bypass);
 }
 
 bool IsDCacheBypassWrite(const CallPtr& call) {
-  return IsOp(call, "tensor.write") && call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kBypass);
+  return IsOp(call, "tensor.write") &&
+         call->GetKwarg<int>("cache") == static_cast<int>(CachePolicy::kL1Bypass);
 }
 
 std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call) {

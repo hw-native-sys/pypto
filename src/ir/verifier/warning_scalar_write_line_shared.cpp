@@ -464,8 +464,9 @@ class ScalarWriteVisitor : public IRVisitor {
   void VisitExpr_(const CallPtr& op) override {
     IRVisitor::VisitExpr_(op);
     if (contexts_.empty() || !IsOp(op, "tensor.write") || op_predicates::IsDCacheBypassWrite(op) ||
-        op->args_.size() != 3)
+        op->args_.size() != 3) {
       return;
+    }
 
     auto dst = AsVarLike(op->args_[0]);
     if (!dst || IsScopeLocal(dst.get())) return;  // instance-private buffer

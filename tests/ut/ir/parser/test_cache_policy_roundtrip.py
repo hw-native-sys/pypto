@@ -35,7 +35,11 @@ import pytest
 from pypto import ir
 from pypto.language.parser.diagnostics import ParserSyntaxError
 
-_LOAD_POLICIES = [policy for policy in pl.CachePolicy if int(policy) >= 2]
+_LOAD_POLICIES = [
+    policy
+    for policy in pl.CachePolicy
+    if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+]
 _STORE_POLICIES = [
     policy
     for policy in _LOAD_POLICIES
@@ -261,11 +265,13 @@ class Alt:
             out: pl.Tensor[[256, 256], pl.FP32] = pl.tensor.assemble(out, c, [0, 0])
         return out
 """
+    with pytest.raises(ParserSyntaxError, match="L1_BYPASS applies only to scalar"):
+        pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.L1_BYPASS"))
     prog = pl.parse_program(source)
     assert _program_decls(prog) == [("InCoreScopeStmt", [("b", BYPASS)])]
 
     text = ir.python_print(prog)
-    assert "pl.set_cache_policy(b, pl.CachePolicy.BYPASS)" in text, text
+    assert "pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)" in text, text
     assert "pl.tensor.set_cache_policy(" not in text, text
     assert _program_decls(_reparse(prog)) == _program_decls(prog)
 
@@ -333,10 +339,7 @@ def test_l2_hint_roundtrip(load_hint, store_hint):
             return out
 
     text = ir.python_print(Hinted)
-    if int(load_hint) > 1:
-        assert f"cache=pl.CachePolicy.{load_hint.name}" in text
-    else:
-        assert f"cache={int(load_hint)}" in text
+    assert f"cache=pl.CachePolicy.{load_hint.name}" in text
     assert f"cache=pl.CachePolicy.{store_hint.name}" in text
     ir.assert_structural_equal(Hinted, _reparse(Hinted))
     ir.assert_structural_equal(Hinted, ir.deserialize(ir.serialize(Hinted)))

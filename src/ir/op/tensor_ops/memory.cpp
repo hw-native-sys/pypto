@@ -34,6 +34,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
@@ -44,8 +45,8 @@ static void ValidateScalarCachePolicy(const std::vector<std::pair<std::string, s
                                       DataType dtype, const Span& span) {
   const int policy = GetIntKwarg(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
   if (policy == static_cast<int>(CachePolicy::kDefault)) return;
-  CHECK_SPAN(policy == static_cast<int>(CachePolicy::kBypass), span)
-      << "Scalar tensor access supports CachePolicy.DEFAULT or CachePolicy.BYPASS";
+  CHECK_SPAN(policy == static_cast<int>(CachePolicy::kL1Bypass), span)
+      << "Scalar tensor access supports CachePolicy.DEFAULT or CachePolicy.L1_BYPASS";
   CHECK_SPAN(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8, span)
       << "Scalar DCache bypass requires integer GM elements of 8, 16, 32 or 64 bits";
 }
