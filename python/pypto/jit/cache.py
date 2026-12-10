@@ -14,15 +14,13 @@ Persistent dispatch uses full typed identities and immutable transactions in
 extents do not create unnecessary specializations.
 """
 
-import dataclasses
 import hashlib
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 
-from pypto._target import runtime_implementation_name
 from pypto.pypto_core import DataType
 from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner, RuntimeKind
+from pypto.runtime.jit_cache import TensorCacheInfo, compile_option_identity
+from pypto.runtime.jit_cache import freeze_config_value as _freeze
 
 if TYPE_CHECKING:
     from pypto.ir.pass_manager import OptimizationStrategy
@@ -53,27 +51,6 @@ compiled under an older contract can never be served to a newer request.
 """
 
 
-@dataclass(frozen=True)
-class TensorCacheInfo:
-    """Per-tensor component of a cache key.
-
-    Attributes:
-        name: Parameter name.
-        shape: Shape tuple with None for dynamic dimensions.
-        dtype: DataType of the tensor.
-        layout: Annotated tensor layout, or None when the annotation omits it.
-            Included because a layout may reach the annotation through a
-            closure variable (``L = pl.NZ; ... pl.Tensor[[...], pl.FP32, L]``),
-            leaving the source text — and thus ``source_hash`` — unchanged
-            while the compiled artifact differs.
-    """
-
-    name: str
-    shape: tuple[int | None, ...]
-    dtype: DataType
-    layout: "TensorLayout | None" = None
-
-
 class CacheKey(NamedTuple):
     """Named specialization components, retaining tuple equality and hashing.
 
@@ -87,22 +64,6 @@ class CacheKey(NamedTuple):
     tensor_infos: tuple[TensorCacheInfo, ...]
     dist_config: tuple[Any, ...] | None
     compile_opts: tuple[Any, ...] | None
-
-
-def _freeze(value: Any) -> Any:
-    """Recursively convert a value into a hashable, deterministic form.
-
-    Dataclasses become a tuple of ``(field_name, frozen_value)`` pairs and
-    lists/tuples become tuples, so a ``DistributedConfig`` (which has a mutable
-    ``device_ids`` list and is therefore unhashable) can participate in the
-    cache key. Field-name pairing keeps the key stable and self-describing if
-    new fields are added.
-    """
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return tuple((f.name, _freeze(getattr(value, f.name))) for f in dataclasses.fields(value))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze(v) for v in cast("Sequence[Any]", value))
-    return value
 
 
 def compute_source_hash(sources: list[str]) -> str:
@@ -238,26 +199,25 @@ def make_cache_key(  # noqa: PLR0913 — args are the key's components, one per 
         )
 
     dist_key = _freeze(distributed_config) if distributed_config is not None else None
-    effective_pypto_dbc = enable_pypto_l0c_double_buffer and memory_planner in (
-        None,
-        MemoryPlanner.PYPTO,
+    shared = compile_option_identity(
+        analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
+        emit_source_loc=emit_source_loc,
+        memory_planner=memory_planner,
+        enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
+        runtime=runtime,
+        platform=platform,
+        sync_strategy=sync_strategy,
+        enable_buffer_ir=enable_buffer_ir,
+        enable_software_pipeline=enable_software_pipeline,
+        allow_reg_spill=allow_reg_spill,
     )
+    # Keep the serialized AST tuple byte-for-byte compatible: dep_layouts
+    # historically sits between the planner/dbC fields and runtime identity.
     compile_opts = (
         ("scalar_semantics", SCALAR_SEMANTICS),
-        ("analyze_auto_scopes_for_deps", analyze_auto_scopes_for_deps),
-        ("emit_source_loc", emit_source_loc),
-        ("memory_planner", None if memory_planner is None else str(memory_planner)),
-        ("enable_pypto_l0c_double_buffer", effective_pypto_dbc),
+        *shared[:4],
         ("dep_layouts", dep_layouts),
-        ("runtime", runtime_implementation_name(runtime, platform)),
-        ("sync_strategy", sync_strategy.name.lower()),
-        ("enable_buffer_ir", enable_buffer_ir),
-        ("buffer_ir_version", 16 if enable_buffer_ir else 0),
-        # Tile fallback also changed: native compare gather needs its full scratch
-        # backing, even when Buffer IR is disabled. Invalidate pre-contract kernels.
-        ("gather_compare_scratch_version", 2),
-        ("enable_software_pipeline", enable_software_pipeline),
-        ("allow_reg_spill", allow_reg_spill),
+        *shared[4:],
     )
     return CacheKey(
         source_hash,
