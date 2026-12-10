@@ -27,7 +27,7 @@ from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode
+from pypto.runtime import ExecutionMode, RunConfig
 from pypto.runtime._vpto import ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
@@ -670,8 +670,6 @@ def test_emitc_scalar_access_with_saturating_register_and_tile_casts(tmp_path):
         ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
     ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
         return convert(src, flag, dst, ints)
-
-    from pypto.runtime import RunConfig  # noqa: PLC0415
 
     compiled = main.compile(
         config=RunConfig(
