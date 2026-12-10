@@ -55,10 +55,8 @@ _PROBE = (
     "!Bias = !pto.tile_buf<loc=bias, dtype=f32, rows=1, cols=64, "
     "v_row=1, v_col=64, blayout=row_major, slayout=none_box, fractal=512, pad=0>\n"
     'module attributes {pto.target_arch = "a5"} {\n'
-    "  func.func @native_fp4_mx_probe(%a: !A, %b: !B, %bias: !Bias) "
+    "  func.func @native_fp4_mx_probe(%a: !A, %as: !AS, %b: !B, %bs: !BS, %bias: !Bias) "
     "attributes {pto.kernel_kind = #pto.kernel_kind<cube>} {\n"
-    "    %as = pto.alloc_tile : !AS\n"
-    "    %bs = pto.alloc_tile : !BS\n"
     "    %c = pto.alloc_tile : !C\n"
     "    pto.tmatmul.mx ins(%a, %as, %b, %bs : !A, !AS, !B, !BS) outs(%c : !C)\n"
     "    pto.tmatmul.mx.acc ins(%c, %a, %as, %b, %bs : !C, !A, !AS, !B, !BS) outs(%c : !C)\n"
