@@ -206,7 +206,7 @@ class SimtCacheSummary {
     if (!inserted) {
       return it->second;
     }
-    class BodyScanner : public IRVisitor {
+    class BodyScanner : public OperandVisitor {
      public:
       BodyScanner(const ProgramPtr& program, LocalSummary& out) : program_(program), out_(out) {}
 
@@ -823,10 +823,12 @@ class InsertPayloadAcquires : public IRMutator {
 
   bool MayReachConsumerImpl(const StmtPtr& stmt, bool live_after, bool live_break, bool live_continue) {
     if (IsCacheInvalidAll(stmt)) {
+      const bool is_comm_acquire = GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire");
       if (candidate_untags_.count(stmt.get()) != 0 && live_after) {
         untag_.insert(stmt.get());
+        return false;
       }
-      return false;
+      return is_comm_acquire ? live_after : false;
     }
     if (auto seq = As<SeqStmts>(stmt)) {
       bool live = live_after;
@@ -860,7 +862,7 @@ class InsertPayloadAcquires : public IRMutator {
       if (trips == 0) {
         live = live_after;
       } else {
-        bool body_live = MayReachConsumer(loop->body_, live_after, live_after, false);
+        bool body_live = MayReachConsumer(loop->body_, live_after, live_after, live_after);
         if (trips != 1 && body_live) {
           body_live = MayReachConsumer(loop->body_, true, live_after, true);
         }
@@ -888,7 +890,7 @@ class InsertPayloadAcquires : public IRMutator {
         end_live = after_.count(loop->body_->stmts_.get()) != 0 ? false : head_live;
         (void)MayReachConsumer(loop->body_, end_live, live_after, head_live);
       }
-      return before_.count(stmt.get()) != 0 ? false : head_live;
+      live = head_live;
     } else if (auto scope = As<ScopeStmt>(stmt)) {
       // Lane-predicated scopes may skip the body.
       live = live_after || MayReachConsumer(scope->body_, live_after, live_break, live_continue);

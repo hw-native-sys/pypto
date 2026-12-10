@@ -2818,10 +2818,6 @@ def test_entry_and_syncall_markers_around_opaque_body(ascend_backend, kind):
     )
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
-
-
 @pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
 def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(ascend_backend):
     @pl.program
@@ -2846,6 +2842,30 @@ def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(as
                 pl.system.syncall()
                 pl.system.cacheinvalid(comm_acquire=True)
 
+        @pl.function(type=pl.FunctionType.AIV)
+        def non_candidate_comm_acquire_preserves_liveness(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def for_continue_last_trip_reaches_post_loop_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(1):
+                pl.system.syncall()
+                pl.system.cacheinvalid(comm_acquire=True)
+                continue
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def while_iter_args_init_consumes_comm_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            for (value,) in pl.while_(init_values=(pl.read(data, [0, 0]),)):
+                pl.cond(value > 0)
+                _next = pl.yield_(value - 1)
+
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.AIV)
@@ -2869,4 +2889,32 @@ def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(as
                 pl.system.syncall()
                 pl.system.cacheinvalid()
 
+        @pl.function(type=pl.FunctionType.AIV)
+        def non_candidate_comm_acquire_preserves_liveness(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def for_continue_last_trip_reaches_post_loop_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(1):
+                pl.system.syncall()
+                pl.system.cacheinvalid()
+                continue
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def while_iter_args_init_consumes_comm_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            for (value,) in pl.while_(init_values=(pl.read(data, [0, 0]),)):
+                pl.cond(value > 0)
+                _next = pl.yield_(value - 1)
+
     _assert_comm_equal(Before, Expected)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
