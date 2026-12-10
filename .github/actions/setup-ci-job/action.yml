@@ -463,6 +463,30 @@ runs:
         fi
         cat >> activate.sh <<'EOF'
         source "$_PYPTO_TOOLCHAIN/activate.sh"
+        # Strip empty colon-separated entries (leading, trailing, or repeated
+        # colons) left behind by the bundle's activate.sh when LD_LIBRARY_PATH
+        # was originally unset (e.g. device-free CPU jobs). POSIX ld.so
+        # interprets an empty entry (or an empty string) as the current working
+        # directory, which invalidates PyPTO's JIT build_context across chdir.
+        _PYPTO_LD_CLEAN=""
+        _PYPTO_LD_REST="${LD_LIBRARY_PATH:-}"
+        while [ -n "$_PYPTO_LD_REST" ]; do
+          _PYPTO_LD_ENTRY="${_PYPTO_LD_REST%%:*}"
+          if [ "$_PYPTO_LD_ENTRY" = "$_PYPTO_LD_REST" ]; then
+            _PYPTO_LD_REST=""
+          else
+            _PYPTO_LD_REST="${_PYPTO_LD_REST#*:}"
+          fi
+          if [ -n "$_PYPTO_LD_ENTRY" ]; then
+            _PYPTO_LD_CLEAN="${_PYPTO_LD_CLEAN:+${_PYPTO_LD_CLEAN}:}${_PYPTO_LD_ENTRY}"
+          fi
+        done
+        if [ -n "$_PYPTO_LD_CLEAN" ]; then
+          export LD_LIBRARY_PATH="$_PYPTO_LD_CLEAN"
+        else
+          unset LD_LIBRARY_PATH
+        fi
+        unset _PYPTO_LD_CLEAN _PYPTO_LD_REST _PYPTO_LD_ENTRY
         # BASH_SOURCE, not $GITHUB_WORKSPACE: a task-submit child's truncated
         # env snapshot may not carry the workspace path.
         _PYPTO_ENV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -488,7 +488,7 @@ jobs:
       - name: Test unit and lint tests
         run: |
           source activate.sh
-          python -m pytest tests/ut tests/lint -n 32 -v
+          python -m pytest tests/ut tests/lint -n 32 -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
 
   docs-examples:
     # The user manual's runnable code blocks, on the path examples-tests cannot
@@ -1959,7 +1959,8 @@ jobs:
         # fail this step instead of skipping the native compilation assertions.
         run: |
           source activate.sh
-          python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -n 16 -v
+          python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
 
       - name: Test CPU simulator target admission
         # The unit-test job lacks Simpler. Require both optional prerequisites
@@ -1968,7 +1969,8 @@ jobs:
           source activate.sh
           python -c "import simpler_setup"
           g++-15 --version
-          python -m pytest tests/ut/runtime/test_cpu_sim_target.py -n 16 -v
+          python -m pytest tests/ut/runtime/test_cpu_sim_target.py -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
 
       - name: Test fillpad_inplace numerical correctness with PTOAS
         # The default ST planner is PYPTO. Select PTOAS explicitly to exercise
@@ -1976,7 +1978,8 @@ jobs:
         run: |
           source activate.sh
           python -m pytest tests/st/runtime/ops/test_fillpad_inplace.py \
-            --memory-planner=ptoas --platform=a2a3sim,a5sim -n 16 --forked -v
+            --memory-planner=ptoas --platform=a2a3sim,a5sim -n 16 --forked \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE
 
       - name: Test A5 system tests (simulator)
         # TestMscatter is deselected: the a5 simulator compiles incore kernels
@@ -1996,24 +1999,29 @@ jobs:
             tests/st/runtime/ops/test_tri.py \
             tests/st/runtime/framework_and_models/test_qwen3_decode_scope3_mixed.py \
             tests/st/runtime/control_flow/test_dyn_orch_shape.py::TestDynOrchShapeOperations::test_dyn_orch_paged_attention \
-            -n 16 -v --platform=a5sim --forked -k "not TestMscatter"
+            -n 16 -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE \
+            --platform=a5sim --forked -k "not TestMscatter"
 
       - name: Test cast scratch planning and A2A3 numerical results
         # This job installs PTOAS, so the codegen matrix also assembles both backends.
         run: |
           source activate.sh
-          python -m pytest tests/ut/codegen/test_ptoas_planner_views.py -n 16 -v -k "tcvt_"
-          python -m pytest tests/st/runtime/ops/test_cast_saturation.py -n 16 -v --forked --platform=a2a3sim
+          python -m pytest tests/ut/codegen/test_ptoas_planner_views.py -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE -k "tcvt_"
+          python -m pytest tests/st/runtime/ops/test_cast_saturation.py -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a2a3sim
 
       - name: Test A5 cross-core system tests (simulator)
         run: |
           source activate.sh
-          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 -v --forked --platform=a5sim
+          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a5sim
 
       - name: Test A2A3 cross-core system tests (simulator)
         run: |
           source activate.sh
-          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 -v --forked --platform=a2a3sim
+          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
+            -p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE --forked --platform=a2a3sim
 
   # Always run after all tests, including failed/skipped dependencies. A skipped
   # job counts as success to GitHub rulesets, so only this explicit validation

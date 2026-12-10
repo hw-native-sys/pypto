@@ -141,11 +141,17 @@ def _compile_run(
     path.write_text(source)
     args = _runtime_include_args(Path(__file__).resolve().parents[3], runtime_name=runtime_name, arch="a5")
     binary = path.with_suffix("")
+    # pypto-toolchain bundle g++-15 + host Ubuntu /usr/bin/ld
+    # (--as-needed --no-copy-dt-needed-entries) drops indirect libgcc_s.so.1
+    # for standalone executables referencing _Unwind_Resume@@GCC_3.0;
+    # -shared-libgcc links -lgcc_s directly.
+    link_flags = ["-shared-libgcc"] if "clang" not in Path(compiler).name else []
     result = subprocess.run(
         [
             compiler,
             "-std=c++17",
             "-DNDEBUG",
+            *link_flags,
             *(f"-I{p}" for p in includes),
             *args,
             str(path),

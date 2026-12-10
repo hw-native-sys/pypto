@@ -133,5 +133,52 @@ def test_concurrent_jobs_preserve_each_pinned_wheel(tmp_path: Path, same_pin: bo
     assert not list(cache.rglob(".ptoas-*"))
 
 
+def _bundle_activate_ld_sanitize_script() -> str:
+    action = (ROOT / ".github/actions/setup-ci-job/action.yml").read_text()
+    start = action.index('        _PYPTO_LD_CLEAN=""')
+    end = action.index("        # BASH_SOURCE, not $GITHUB_WORKSPACE:", start)
+    return textwrap.dedent(action[start:end])
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, None),
+        ("", None),
+        (":", None),
+        (":::", None),
+        ("/opt/pypto/lib:", "/opt/pypto/lib"),
+        (":/opt/pypto/lib", "/opt/pypto/lib"),
+        (":/a::/b with space:/c:", "/a:/b with space:/c"),
+        ("/a:/b", "/a:/b"),
+    ],
+)
+def test_bundle_activate_sanitizes_ld_library_path(raw: str | None, expected: str | None) -> None:
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    if raw is not None:
+        env["LD_LIBRARY_PATH"] = raw
+    script = (
+        _bundle_activate_ld_sanitize_script()
+        + '\nif [ "${LD_LIBRARY_PATH+x}" = x ]; then\n'
+        + '  printf "SET:%s\\n" "$LD_LIBRARY_PATH"\n'
+        + "else\n"
+        + '  printf "UNSET\\n"\n'
+        + "fi\n"
+    )
+    result = subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", script],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    if expected is None:
+        assert result.stdout == "UNSET\n"
+    else:
+        assert result.stdout == f"SET:{expected}\n"
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

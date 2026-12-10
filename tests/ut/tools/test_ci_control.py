@@ -3711,7 +3711,10 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert ut_setup["install-toolchain"] == "false"
     assert ut_setup["install-ptoas"] == "false"
     assert ut_setup["toolchain"] == "bundle"
-    assert "python -m pytest tests/ut tests/lint -n 32 -v" in ut["steps"][-1]["run"]
+    assert (
+        "python -m pytest tests/ut tests/lint -n 32 "
+        "-p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE" in ut["steps"][-1]["run"]
+    )
 
     a5sim = jobs["system-tests-a5sim"]
     assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
@@ -3727,6 +3730,7 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     for step in test_steps:
         assert "source activate.sh" in step["run"]
         assert "-n 16" in step["run"]
+        assert "-p tests.ut._ci_progress --ci-grouped-progress --tb=short -rfE" in step["run"]
         if "--forked" in step["run"]:
             assert "--precompile-workers" not in step["run"]
 

@@ -831,6 +831,12 @@ def _compile_call(
         # CANN 9.3 C API headers also include the SDK version header. Match compile_task.
         includes.extend(header.parents[3] / "include" for header in headers)
         flags += ["-c", "-x", "cce", "--cce-aicore-only", "--cce-aicore-arch=dav-c310-vec"]
+    elif "clang" not in Path(compiler).name:
+        # pypto-toolchain bundle g++-15 + host Ubuntu /usr/bin/ld
+        # (--as-needed --no-copy-dt-needed-entries) drops indirect libgcc_s.so.1
+        # for standalone executables referencing _Unwind_Resume@@GCC_3.0;
+        # -shared-libgcc links -lgcc_s directly.
+        flags.append("-shared-libgcc")
     result = subprocess.run(
         [compiler, *flags, *(f"-I{path}" for path in includes), str(source), "-o", str(output)],
         capture_output=True,
