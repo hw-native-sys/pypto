@@ -19,7 +19,6 @@ from pypto.language.op import array_ops as _dsl_array
 from pypto.language.op import mx_ops as _dsl_mx
 from pypto.language.op import prefetch_ops as _dsl_prefetch
 from pypto.language.op import reg_ops as _dsl_reg
-from pypto.language.op import scalar_ops as _dsl_scalar
 from pypto.language.op import simt_ops as _dsl_simt
 from pypto.language.op import system_ops as _dsl_system
 from pypto.language.op import tensor_ops as _dsl_tensor
@@ -111,13 +110,6 @@ class OpParser:
             # positional and printer-emitted keyword spellings equivalent.
             return ir.create_op_call("reg.mem_bar", [], {"kind": kind}, span)
         return self.dispatch_op(_dsl_reg, "pl.reg", name, call)
-
-    def parse_scalar_op(self, name: str, call: ast.Call) -> ir.Expr:
-        if name not in {"ld_dev", "st_dev"}:
-            raise InvalidOperationError(
-                f"Unknown pl.scalar operation: {name}", span=self.services.span_tracker.get_span(call)
-            )
-        return self.dispatch_op(_dsl_scalar, "pl.scalar", name, call)
 
     def parse_simt_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Parse the public and canonical SIMT operation spellings."""
@@ -280,7 +272,6 @@ class OpParser:
             "reg": self.parse_reg_op,
             "simt": self.parse_simt_op,
             "mx": self.parse_mx_op,
-            "scalar": self.parse_scalar_op,
         }
         if len(attrs) == 3 and attrs[0] == "pl" and attrs[1] in scoped_ops:
             return scoped_ops[attrs[1]](attrs[2], call)

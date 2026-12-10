@@ -104,6 +104,7 @@ path; forced Buffer lowering rejects unsupported transfer policies.
 | `pl.set_cache_policy(t, policy)` | every read of `t` in the enclosing scope | a standalone statement at the top level of a `pl.at(...)` / `pl.spmd(...)` body | Tensor programming — the GM reads are implicit (`pl.matmul`, `pl.assemble`, slicing) and there is no load call to annotate |
 | `pl.load(..., cache=policy)` | one read | a kwarg on the load | Tile programming — you already name the access |
 | `pl.store(..., cache=policy)` | one write | a kwarg on the store | Explicit A5 store cache control |
+| `pl.tensor.read/write(..., cache=policy)` | one GM element | a keyword on a scalar access | Read or write through the A5 scalar DCache with `DEFAULT`, or bypass it with `BYPASS` |
 
 `pl.slice` / `tensor.slice` deliberately take **no** `cache=` kwarg: a slice
 computes an address descriptor, it moves no data. The policy belongs to the op
@@ -411,8 +412,12 @@ an error that names both versions.
 
 ## Bypassing the scalar DCache on A5
 
-Inside AIC and AIV kernels, `pl.scalar.ld_dev(tensor, indices)` reads one GM element
-and returns a scalar of the element type. `pl.scalar.st_dev(tensor, indices, value)`
+On scalar GM accesses, `cache=pl.CachePolicy.BYPASS` selects `pto.ld_dev` for a read
+and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` selects
+`pto.load` and `pto.store`. The same keyword on a tile transfer controls L2.
+
+Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.BYPASS)` reads one GM element
+and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.BYPASS)`
 writes one element and returns a tensor alias of the destination. Both operations
 support signed and unsigned 8-, 16-, 32- and 64-bit integers. Use a single index
 for a rank-one tensor or one coordinate per dimension.
@@ -429,20 +434,20 @@ the flag set to zero and launch the producer and consumer on separate cores.
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    pl.scalar.st_dev(payload, 0, 42)
+    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.BYPASS)
     pl.system.fence()
-    pl.scalar.st_dev(flag, 0, 1)
+    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.BYPASS)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    ready = pl.scalar.ld_dev(flag, 0)
+    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
     while ready == 0:
-        ready = pl.scalar.ld_dev(flag, 0)
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
     pl.system.fence()
-    value = pl.scalar.ld_dev(payload, 0)
-    pl.scalar.st_dev(out, 0, value)
+    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.BYPASS)
+    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.BYPASS)
 ```
 
 The function attribute `pto_backend="vpto"` selects whole-kernel VPTO compilation

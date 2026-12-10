@@ -24,6 +24,10 @@ namespace pypto {
 namespace ir {
 namespace op_predicates {
 
+/// Scalar GM accesses explicitly requested to bypass the issuing core's DCache.
+bool IsDCacheBypassRead(const CallPtr& call);
+bool IsDCacheBypassWrite(const CallPtr& call);
+
 /// Whether tile.cast must keep its result disjoint from its source. Widening
 /// casts are unsafe in place on every target. A2/A3 narrowing casts process all
 /// row heads before the tails, so later output rows can overwrite unread input.

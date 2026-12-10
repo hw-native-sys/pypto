@@ -19,7 +19,7 @@ import pypto.language as pl
 from pypto.pypto_core import backend as _backend
 from pypto.pypto_core import ir, passes
 
-from .op import mx_ops, reg_ops, scalar_ops, simt_ops, system_ops, tensor_ops, tile_ops, unified_ops
+from .op import mx_ops, reg_ops, simt_ops, system_ops, tensor_ops, tile_ops, unified_ops
 
 
 class ApiTier(Enum):
@@ -103,8 +103,9 @@ def _register_contracts() -> None:
     _register_mx()
 
     _register("pl.quant", "tensor.quant", "tile.quant", requires="ir.row_quant")
-    _register("pl.scalar.ld_dev", "scalar.ld_dev", gated=True)
-    _register("pl.scalar.st_dev", "scalar.st_dev", gated=True)
+    scalar_cache = {"bypass": "ascend.scalar_dcache_bypass"}
+    _register("pl.read", "tensor.read", "tile.read", params=scalar_cache, aliases=("pl.tensor.read",))
+    _register("pl.write", "tensor.write", "tile.write", params=scalar_cache, aliases=("pl.tensor.write",))
     _register("pl.load", "tile.load", params=cache)
     _register("pl.store", "tile.store", params=cache)
     _register("pl.set_cache_policy", params=cache)
@@ -243,7 +244,7 @@ def get_contract(api_or_name: object) -> ApiContract:
         leaf = module.rsplit(".", 1)[-1].removesuffix("_ops")
         if ".distributed." in module:
             key = f"pld.{leaf}.{name}"
-        elif module in (reg_ops.__name__, scalar_ops.__name__, simt_ops.__name__):
+        elif module in (reg_ops.__name__, simt_ops.__name__):
             key = f"pl.{leaf}.{name}"
         elif isfunction(api_or_name) and api_or_name in _promoted_names:
             key = _promoted_names[api_or_name]

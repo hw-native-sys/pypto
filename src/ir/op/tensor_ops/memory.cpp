@@ -40,6 +40,16 @@
 namespace pypto {
 namespace ir {
 
+static void ValidateScalarCachePolicy(const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                      DataType dtype, const Span& span) {
+  const int policy = GetIntKwarg(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  if (policy == static_cast<int>(CachePolicy::kDefault)) return;
+  CHECK_SPAN(policy == static_cast<int>(CachePolicy::kBypass), span)
+      << "Scalar tensor access supports CachePolicy.DEFAULT or CachePolicy.BYPASS";
+  CHECK_SPAN(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8, span)
+      << "Scalar DCache bypass requires integer GM elements of 8, 16, 32 or 64 bits";
+}
+
 TypePtr DeduceTensorReadType(const std::vector<ExprPtr>& args,
                              const std::vector<std::pair<std::string, std::any>>& kwargs) {
   // tensor.read: Read a scalar value from a tensor at given indices
@@ -58,6 +68,7 @@ TypePtr DeduceTensorReadType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(!tensor_type->tensor_view_ || !IsMxTensorLayout(tensor_type->tensor_view_->layout),
              args[0]->span_)
       << "tensor.read does not support MX-layout tensors";
+  ValidateScalarCachePolicy(kwargs, tensor_type->dtype_, args[0]->span_);
 
   // Second argument must be TupleType (indices)
   auto indices_type = As<TupleType>(args[1]->GetType());
@@ -564,24 +575,10 @@ REGISTER_OP("tensor.read")
     .set_description("Read a scalar value from a tensor at given indices")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .set_attr<int>("cache")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorReadType(args, kwargs);
-    });
-
-REGISTER_OP("scalar.ld_dev")
-    .set_op_category("ScalarOp")
-    .set_description("Read one GM integer on A5, bypassing the scalar DCache")
-    .add_argument("tensor", "Input tensor (TensorType)")
-    .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
-    .set_arg_effect(0, ArgEffect::Read)
-    .f_deduce_type([](const std::vector<ExprPtr>& args,
-                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      auto result = DeduceTensorReadType(args, kwargs);
-      const auto dtype = AsTensorTypeLike(args[0]->GetType())->dtype_;
-      CHECK(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8)
-          << "scalar.ld_dev requires integer GM elements of 8, 16, 32 or 64 bits";
-      return result;
     });
 
 REGISTER_OP("tensor.create")
@@ -899,6 +896,7 @@ TypePtr DeduceTensorWriteType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(!tensor_type->tensor_view_ || !IsMxTensorLayout(tensor_type->tensor_view_->layout),
              args[0]->span_)
       << "tensor.write does not support MX-layout tensors";
+  ValidateScalarCachePolicy(kwargs, tensor_type->dtype_, args[0]->span_);
 
   auto indices_type = As<TupleType>(args[1]->GetType());
   CHECK(indices_type) << "tensor.write requires indices to be TupleType, but got "
@@ -940,30 +938,10 @@ REGISTER_OP("tensor.write")
     // store to the same GM tensor, and rejects a function that mixes them.
     .set_arg_effect(0, ArgEffect::Write)
     .set_write_channel(WriteChannel::Scalar)
+    .set_attr<int>("cache")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorWriteType(args, kwargs);
-    });
-
-REGISTER_OP("scalar.st_dev")
-    .set_op_category("ScalarOp")
-    .set_description("Write one GM integer on A5, bypassing the scalar DCache")
-    .add_argument("tensor", "Destination tensor (TensorType)")
-    .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
-    .add_argument("value", "Value to write (ScalarType)")
-    // Leave the write channel unset: st_dev bypasses the scalar DCache, so
-    // the cached-write/MTE3 conflict check does not apply. Callers must order
-    // payload writes before publishing a ready flag.
-    .set_no_duplicate()
-    .set_arg_effect(0, ArgEffect::Write)
-    .set_output_reuses_input(0)
-    .f_deduce_type([](const std::vector<ExprPtr>& args,
-                      const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      auto result = DeduceTensorWriteType(args, kwargs);
-      const auto dtype = AsTensorTypeLike(args[0]->GetType())->dtype_;
-      CHECK(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8)
-          << "scalar.st_dev requires integer GM elements of 8, 16, 32 or 64 bits";
-      return result;
     });
 
 REGISTER_OP("tensor.alloc")

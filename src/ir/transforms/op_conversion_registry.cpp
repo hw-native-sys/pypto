@@ -1141,10 +1141,9 @@ void OpConversionRegistry::RegisterMemoryOps() {
         }
 
         if (As<TileType>(input->GetType())) {
-          if (kwargs.empty()) {
-            return ConversionResult{op_reg.Create("tile.read", args, span)};
-          }
-          return ConversionResult{op_reg.Create("tile.read", args, kwargs, span)};
+          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kBypass), span)
+              << "Scalar DCache bypass requires a GM tensor";
+          return ConversionResult{op_reg.Create("tile.read", args, span)};
         }
 
         INTERNAL_UNREACHABLE_SPAN(span)
@@ -1171,10 +1170,9 @@ void OpConversionRegistry::RegisterMemoryOps() {
         }
 
         if (As<TileType>(dest->GetType())) {
-          if (kwargs.empty()) {
-            return ConversionResult{op_reg.Create("tile.write", args, span)};
-          }
-          return ConversionResult{op_reg.Create("tile.write", args, kwargs, span)};
+          CHECK_SPAN(GetIntKwarg(kwargs, "cache", 0) != static_cast<int>(CachePolicy::kBypass), span)
+              << "Scalar DCache bypass requires a GM tensor";
+          return ConversionResult{op_reg.Create("tile.write", args, span)};
         }
 
         INTERNAL_UNREACHABLE_SPAN(span)

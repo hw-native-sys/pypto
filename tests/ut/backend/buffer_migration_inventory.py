@@ -340,8 +340,6 @@ MIGRATION_FAMILIES = (
     MigrationFamily(
         "G18: Scalar memory, local arrays and identities",
         (
-            "scalar.ld_dev",
-            "scalar.st_dev",
             "tensor.dim",
             "tensor.read",
             "tensor.write",
@@ -355,7 +353,6 @@ MIGRATION_FAMILIES = (
             "array.get_element",
             "array.update_element",
         ),
-        a5_only=frozenset({"scalar.ld_dev", "scalar.st_dev"}),
     ),
     MigrationFamily(
         "G19: Barriers, cache and core synchronization",

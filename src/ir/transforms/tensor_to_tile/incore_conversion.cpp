@@ -978,7 +978,7 @@ class TensorConversionAnalysis : public IRVisitor {
   void VisitExpr_(const CallPtr& op) override {
     // A peer can publish a payload while this kernel polls a GM flag.
     // Keep payload loads at their consumer across polling and memory fences.
-    if (As<GlobalVar>(op->op_) || IsOp(op, "scalar.ld_dev") || IsOp(op, "system.fence")) {
+    if (As<GlobalVar>(op->op_) || op_predicates::IsDCacheBypassRead(op) || IsOp(op, "system.fence")) {
       blocks_entry_preloads_ = true;
     }
     if (const auto* entry = LookupOpEntry(op->op_)) {
@@ -1219,6 +1219,14 @@ class TensorToTileMutator : public TypePropagatingMutator {
     // Function calls (GlobalVar) pass through — only process op calls
     if (std::dynamic_pointer_cast<const GlobalVar>(call->op_)) {
       LOG_DEBUG << "[TensorToTileMutator] Skipping GlobalVar call: " << call->op_->name_;
+      return HandlePassThroughAssign(op, new_value);
+    }
+
+    // A DCache-bypassing access must keep its GM operand. Preserve the existing
+    // result binding as well: a loop may rebind its carried tensor to a store's alias.
+    if (op_predicates::IsDCacheBypassRead(call) || op_predicates::IsDCacheBypassWrite(call)) {
+      CHECK_SPAN(AsTensorTypeLike(call->args_[0]->GetType()), call->span_)
+          << "Scalar DCache bypass requires a GM tensor";
       return HandlePassThroughAssign(op, new_value);
     }
 

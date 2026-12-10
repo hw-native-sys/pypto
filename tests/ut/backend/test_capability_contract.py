@@ -133,8 +133,6 @@ def test_matrix_and_filters_follow_native_backend():
         }
     assert caps.supported_backends(pl.rsqrt, param="high_precision") == tuple(_TARGETS)
     assert caps.supported_backends(pl.rem, param="high_precision") == tuple(_TARGETS)
-    for fn in (pl.scalar.ld_dev, pl.scalar.st_dev):
-        assert caps.get_contract(fn).name == f"pl.scalar.{fn.__name__}"
     assert caps.get_contract(pl.reg.add).name == "pl.reg.add"
     assert caps.get_contract(pl.simt.load).name == "pl.simt.load"
     assert caps.get_contract(pld.tensor.indexed_all_to_all_v) == caps.get_contract(
@@ -198,6 +196,19 @@ def test_feature_errors_preserve_user_span_and_target(name):
     assert error.span.to_string() == _SPAN.to_string()
     assert error.severity == passes.DiagnosticSeverity.Error
     assert name in error.message and "910" in error.message
+
+
+@pytest.mark.parametrize("op", ["read", "write"])
+def test_scalar_dcache_bypass_is_an_a5_tensor_access_option(op):
+    for target in (backend.BackendType.Ascend910, backend.BackendType.Ascend950):
+        a5 = target == backend.BackendType.Ascend950
+        assert caps.is_supported(f"pl.tensor.{op}", target)
+        assert caps.is_supported(f"pl.tensor.{op}", target, param="bypass") == a5
+        assert not _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.DEFAULT))
+        diagnostics = _check_call(f"tensor.{op}", target, cache=int(pl.CachePolicy.BYPASS))
+        assert len(diagnostics) == (0 if a5 else 1)
+        if diagnostics:
+            assert "DCache bypass requires an A5" in diagnostics[0].message
 
 
 def test_target_specific_parameters_and_device_context():

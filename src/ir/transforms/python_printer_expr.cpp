@@ -1136,7 +1136,8 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
         stream_ << "pld.CommEngine." << CommEngineToString(static_cast<CommEngine>(int_val));
       } else if (key == "acc_phase") {
         stream_ << prefix_ << ".AccPhase." << AccPhaseToString(static_cast<AccPhase>(int_val));
-      } else if (key == "cache" && (int_val > 1 || IsOp(op, "tile.store"))) {
+      } else if (key == "cache" && (int_val > 1 || IsOp(op, "tile.store") || IsOp(op, "tensor.read") ||
+                                    IsOp(op, "tensor.write"))) {
         stream_ << prefix_ << ".CachePolicy."
                 << AttrValueToEnumMember(CachePolicyToString(static_cast<CachePolicy>(int_val)));
       } else if (key == "st_phase") {

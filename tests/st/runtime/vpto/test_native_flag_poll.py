@@ -32,30 +32,30 @@ def _compile_poll(core, directory):
         pl.func_attr({"pto_backend": "vpto"})
         if pl.get_block_idx() == 0:
             # The consumer takes its first sample before allowing the producer to publish.
-            entered = pl.scalar.ld_dev(flags, 2)
+            entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.BYPASS)
             attempts = 0
             while entered == 0 and attempts < 1000000:
-                entered = pl.scalar.ld_dev(flags, 2)
+                entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.BYPASS)
                 attempts = attempts + 1
             if entered == 1:
-                pl.scalar.st_dev(flags, 1, payload)
+                pl.tensor.write(flags, 1, payload, cache=pl.CachePolicy.BYPASS)
                 pl.system.fence()
-                pl.scalar.st_dev(flags, 0, 1)
+                pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.BYPASS)
         else:
-            ready = pl.scalar.ld_dev(flags, 0)
-            pl.scalar.st_dev(result, 0, ready)
+            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
+            pl.tensor.write(result, 0, ready, cache=pl.CachePolicy.BYPASS)
             pl.system.fence()
-            pl.scalar.st_dev(flags, 2, 1)
+            pl.tensor.write(flags, 2, 1, cache=pl.CachePolicy.BYPASS)
             retries = 0
             while ready == 0 and retries < 1000000:
-                ready = pl.scalar.ld_dev(flags, 0)
+                ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS)
                 retries = retries + 1
             if ready == 1:
                 pl.system.fence()
-                value = pl.scalar.ld_dev(flags, 1)
-                pl.scalar.st_dev(result, 1, value)
+                value = pl.tensor.read(flags, 1, cache=pl.CachePolicy.BYPASS)
+                pl.tensor.write(result, 1, value, cache=pl.CachePolicy.BYPASS)
             else:
-                pl.scalar.st_dev(result, 1, -1)
+                pl.tensor.write(result, 1, -1, cache=pl.CachePolicy.BYPASS)
         return flags, result
 
     @pl.jit

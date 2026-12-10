@@ -90,6 +90,7 @@ store 的 phase、atomic、ReLU 和量化参数保持不变。单独调用 PTOAS
 | `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内对 `t` 的每一次读取 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
 | `pl.load(..., cache=policy)` | 单次读取 | load 上的一个 kwarg | Tile 编程 —— 该次访问本来就由你显式写出 |
 | `pl.store(..., cache=policy)` | 单次写入 | store 上的一个 kwarg | 显式配置 A5 store 缓存策略 |
+| `pl.tensor.read/write(..., cache=policy)` | 单个 GM 元素 | 标量访问上的关键字参数 | 在 A5 上用 `DEFAULT` 经过标量 DCache，用 `BYPASS` 绕过它 |
 
 `pl.slice` / `tensor.slice` 刻意**不**提供 `cache=` kwarg：slice 计算的是地址描述符
 （address descriptor），并不搬运数据。策略属于真正发起 GM 读取的那个 op。
@@ -369,8 +370,11 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 
 ## 在 A5 上绕过标量 DCache
 
-在 AIC 和 AIV kernel 中，`pl.scalar.ld_dev(tensor, indices)` 从 GM 读取一个元素，
-返回与元素同类型的标量。`pl.scalar.st_dev(tensor, indices, value)` 写入一个元素，
+标量 GM 访问指定 `cache=pl.CachePolicy.BYPASS` 时，读操作生成 `pto.ld_dev`，写操作生成 `pto.st_dev`。
+省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。块搬运的同名参数控制 L2。
+
+在 AIC 和 AIV kernel 中，`pl.tensor.read(tensor, indices, cache=pl.CachePolicy.BYPASS)` 从 GM 读取一个元素，
+返回与元素同类型的标量。`pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.BYPASS)` 写入一个元素，
 返回与目标张量共享存储的张量。两者都支持 8、16、32、64 位有符号和无符号整数。
 一维张量可直接传单个下标，多维张量按维度传入坐标。
 
@@ -385,20 +389,20 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    pl.scalar.st_dev(payload, 0, 42)
+    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.BYPASS)
     pl.system.fence()
-    pl.scalar.st_dev(flag, 0, 1)
+    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.BYPASS)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
     pl.func_attr({"pto_backend": "vpto"})
-    ready = pl.scalar.ld_dev(flag, 0)
+    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
     while ready == 0:
-        ready = pl.scalar.ld_dev(flag, 0)
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
     pl.system.fence()
-    value = pl.scalar.ld_dev(payload, 0)
-    pl.scalar.st_dev(out, 0, value)
+    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.BYPASS)
+    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.BYPASS)
 ```
 
 函数属性 `pto_backend="vpto"` 为标记的 A5 AIC 或 AIV 入口选择整核 VPTO 编译。外层循环直接使用 `pto.ld_dev` 的返回值。PTOAS 0.80 和 0.81 将整个函数体

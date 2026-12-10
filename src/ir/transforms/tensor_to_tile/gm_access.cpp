@@ -35,6 +35,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
@@ -118,7 +119,7 @@ class StagedScalarUseAnalyzer : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
-    if (IsOp(op, "tensor.write") && op->args_.size() == 3) {
+    if (IsOp(op, "tensor.write") && !op_predicates::IsDCacheBypassWrite(op) && op->args_.size() == 3) {
       auto target = AsVarLike(op->args_[0]);
       auto it = target ? candidate_by_target_.find(target.get()) : candidate_by_target_.end();
       if (it != candidate_by_target_.end()) {
@@ -322,8 +323,8 @@ class ConstantScalarFillLoopCanonicalizer : public IRMutator {
     for (size_t stmt_index = 0; stmt_index < body_stmts.size(); ++stmt_index) {
       auto eval = As<EvalStmt>(body_stmts[stmt_index]);
       auto write = eval ? As<Call>(eval->expr_) : nullptr;
-      if (!write || !IsOp(write, "tensor.write") || write->args_.size() != 3 ||
-          (!As<ConstInt>(write->args_[2]) && !As<ConstFloat>(write->args_[2]))) {
+      if (!write || !IsOp(write, "tensor.write") || op_predicates::IsDCacheBypassWrite(write) ||
+          write->args_.size() != 3 || (!As<ConstInt>(write->args_[2]) && !As<ConstFloat>(write->args_[2]))) {
         return nullptr;
       }
 
@@ -643,6 +644,8 @@ void AnalyzeCallAccess(const CallPtr& call, const AliasOriginMap& origin_map, st
     // Only a GM store participates in the mixed-channel diagnostic below; an
     // operator that writes a tile, an array or a signal slot declares no
     // channel and is skipped.
+    // An ST_DEV publication does not dirty the scalar DCache.
+    if (op_predicates::IsDCacheBypassWrite(call)) continue;
     if (auto channel = entry->GetWriteChannel()) {
       switch (*channel) {
         case WriteChannel::Scalar:

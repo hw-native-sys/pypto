@@ -31,6 +31,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -47,7 +48,7 @@ class PollLoadFinder : public IRVisitor {
   void VisitExpr_(const VarPtr&) override {}
   void VisitExpr_(const IterArgPtr&) override {}
   void VisitExpr_(const CallPtr& call) override {
-    if (IsOp(call, "scalar.ld_dev")) found = true;
+    if (op_predicates::IsDCacheBypassRead(call)) found = true;
     if (!found) IRVisitor::VisitExpr_(call);
   }
 };

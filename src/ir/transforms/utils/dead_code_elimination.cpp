@@ -77,9 +77,9 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
     const auto& registry = OpRegistry::GetInstance();
     auto validated = [&registry](const char* op_name) { return registry.GetOp(op_name)->name_; };
     return std::unordered_set<std::string>{
-        validated("scalar.st_dev"), validated("reg.mem_bar"), validated("tile.tpush_to_aiv"),
-        validated("tile.tpush_to_aic"), validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"),
-        validated("tile.store"), validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
+        validated("reg.mem_bar"), validated("tile.tpush_to_aiv"), validated("tile.tpush_to_aic"),
+        validated("tile.tpop_from_aic"), validated("tile.tpop_from_aiv"), validated("tile.store"),
+        validated("tile.assemble"), validated("tile.tpush_to_aiv_direct"),
         validated("tile.mark_remote_written"), validated("system.tfree_to_aic"),
         validated("system.tfree_to_aiv"), validated("system.reserve_buffer"),
         validated("system.import_peer_buffer"),
@@ -112,6 +112,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   const auto call = As<Call>(value);
   // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
   if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
+  // A peer can observe a flag store even when its result alias is unused.
+  if (op_predicates::IsDCacheBypassWrite(call)) return true;
   // Destination-passing MX loads update the underlying tile even if the alias is unused.
   if (op_predicates::IsMxScaleGather(call)) return true;
   const auto name = GetStmtOpName(stmt);

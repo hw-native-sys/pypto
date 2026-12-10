@@ -69,7 +69,7 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
             vec = pl.move(acc, target_memory=pl.Mem.Vec)
             for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
                 value = pl.tile.read(vec, [0, 0])
-                _published = pl.scalar.st_dev(flag, 0, pl.cast(value, pl.INT32))
+                _published = pl.tensor.write(flag, 0, pl.cast(value, pl.INT32), cache=pl.CachePolicy.BYPASS)
 
     @pl.program
     class Expected:
@@ -95,7 +95,7 @@ def test_unused_scalar_store_alias_survives_mixed_kernel_split():
             ] = pl.tile.tpop_from_aic(split=0)
             value = pl.tile.read(vec, [0, 0])
             pl.system.tfree_to_aic(vec)
-            _published = pl.scalar.st_dev(flag, 0, pl.cast(value, pl.INT32))
+            _published = pl.tensor.write(flag, 0, pl.cast(value, pl.INT32), cache=pl.CachePolicy.BYPASS)
 
         @pl.function(type=pl.FunctionType.Group, attrs={"split_aiv": True})
         def main(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):

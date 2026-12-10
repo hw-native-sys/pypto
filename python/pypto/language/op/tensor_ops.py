@@ -435,13 +435,23 @@ def set_cache_policy(tensor: Tensor, policy: CachePolicy) -> None:
     """
 
 
-def read(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
+def _scalar_cache_policy(cache: CachePolicy | None) -> int | None:
+    if cache is None:
+        return None
+    if type(cache) is not CachePolicy:
+        raise TypeError("Scalar tensor access cache must be a CachePolicy")
+    return int(cache)
+
+
+def read(tensor: Tensor, indices: IntLike | Sequence[IntLike], *, cache: CachePolicy | None = None) -> Scalar:
     """Read a scalar value from a tensor at given indices.
 
     Args:
         tensor: Input tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
+        cache: On A5, CachePolicy.BYPASS bypasses the scalar DCache.
+            DEFAULT uses the ordinary scalar memory instruction.
 
     Returns:
         Scalar wrapping the read operation
@@ -449,17 +459,21 @@ def read(tensor: Tensor, indices: IntLike | Sequence[IntLike]) -> Scalar:
     tensor_expr = tensor.unwrap()
     # Allow a bare IntLike as a flat 1-D index for backwards compatibility
     indices_seq: Sequence[IntLike] = [indices] if not isinstance(indices, Sequence) else indices
-    call_expr = _ir_ops.read(tensor_expr, _normalize_intlike(indices_seq))
+    call_expr = _ir_ops.read(tensor_expr, _normalize_intlike(indices_seq), cache=_scalar_cache_policy(cache))
     return Scalar(expr=call_expr)
 
 
-def write(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: Scalar | Expr) -> Expr:
+def write(
+    tensor: Tensor, indices: IntLike | Sequence[IntLike], value: IntLike, *, cache: CachePolicy | None = None
+) -> Expr:
     """Write a scalar value into a tensor at given indices.
 
     Args:
         tensor: Destination tensor
         indices: A single index expression (for 1-D flat access) or a list of
             index expressions (one per tensor dimension)
+        cache: On A5, CachePolicy.BYPASS bypasses the scalar DCache.
+            DEFAULT uses the ordinary scalar memory instruction.
         value: Scalar value to write (DSL Scalar or raw Expr)
 
     Returns:
@@ -469,7 +483,13 @@ def write(tensor: Tensor, indices: IntLike | Sequence[IntLike], value: Scalar | 
     # Allow a bare IntLike as a flat 1-D index for backwards compatibility
     indices_seq: Sequence[IntLike] = [indices] if not isinstance(indices, Sequence) else indices
     value_expr = value.unwrap() if isinstance(value, Scalar) else value
-    return _ir_ops.write(tensor.unwrap(), _normalize_intlike(indices_seq), value_expr)
+    if isinstance(value_expr, int) or (
+        isinstance(value_expr, _ir_core.ConstInt) and value_expr.dtype == DataType.INDEX
+    ):
+        value_expr = _normalize_scalar_operand(tensor.unwrap(), value_expr, _get_span_or_capture())
+    return _ir_ops.write(
+        tensor.unwrap(), _normalize_intlike(indices_seq), value_expr, cache=_scalar_cache_policy(cache)
+    )
 
 
 def dim(tensor: Tensor, axis: int | _ir_core.ConstInt) -> Scalar:

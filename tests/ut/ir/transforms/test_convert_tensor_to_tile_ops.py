@@ -8653,24 +8653,24 @@ class TestRegistryDrivenParamDirections:
         class Before:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, flags: pl.Tensor[[64], pl.INT32]) -> pl.Tensor[[64], pl.INT32]:
-                while pl.scalar.ld_dev(flags, 63) == 0:
-                    pl.scalar.st_dev(flags, 62, 1)
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.BYPASS)
                 payload = pl.full([32], dtype=pl.INT32, value=42)
                 flags[0:32] = payload
                 pl.system.fence()
-                cleared = pl.scalar.st_dev(flags, 63, 0)
+                cleared = pl.tensor.write(flags, 63, 0, cache=pl.CachePolicy.BYPASS)
                 return cleared
 
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel(self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]]) -> pl.Tensor[[64], pl.INT32]:
-                while pl.scalar.ld_dev(flags, 63) == 0:
-                    pl.scalar.st_dev(flags, 62, 1)
+                while pl.tensor.read(flags, 63, cache=pl.CachePolicy.BYPASS) == 0:
+                    pl.tensor.write(flags, 62, 1, cache=pl.CachePolicy.BYPASS)
                 payload = pl.tile.full([32], dtype=pl.INT32, value=42)
                 stored = pl.tile.store(payload, [0], flags)
                 pl.system.fence()
-                cleared = pl.scalar.st_dev(stored, 63, 0)
+                cleared = pl.tensor.write(stored, 63, 0, cache=pl.CachePolicy.BYPASS)
                 return cleared
 
         _assert_convert_equal(Before, Expected)
@@ -8682,9 +8682,11 @@ class TestRegistryDrivenParamDirections:
             def kernel(
                 self, flags: pl.Tensor[[64], pl.INT32], indices: pl.Tensor[[1], pl.INT32]
             ) -> pl.Tensor[[64], pl.INT32]:
-                while pl.scalar.ld_dev(flags, pl.tensor.read(indices, [0]) + 1) == 0:
-                    flags = pl.scalar.st_dev(flags, 0, 1)
-                    pl.scalar.st_dev(indices, 0, 0)
+                while (
+                    pl.tensor.read(flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.BYPASS) == 0
+                ):
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.BYPASS)
                 return flags
 
         @pl.program
@@ -8693,9 +8695,11 @@ class TestRegistryDrivenParamDirections:
             def kernel(
                 self, flags: pl.InOut[pl.Tensor[[64], pl.INT32]], indices: pl.InOut[pl.Tensor[[1], pl.INT32]]
             ) -> pl.Tensor[[64], pl.INT32]:
-                while pl.scalar.ld_dev(flags, pl.tensor.read(indices, [0]) + 1) == 0:
-                    flags = pl.scalar.st_dev(flags, 0, 1)
-                    pl.scalar.st_dev(indices, 0, 0)
+                while (
+                    pl.tensor.read(flags, pl.tensor.read(indices, [0]) + 1, cache=pl.CachePolicy.BYPASS) == 0
+                ):
+                    flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.BYPASS)
+                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.BYPASS)
                 return flags
 
         _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)

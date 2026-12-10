@@ -1066,6 +1066,45 @@ def _compile_native_llvm(mlir, tmp_path):
     return output.read_text()
 
 
+@pytest.mark.parametrize("op", ["read", "write"])
+@pytest.mark.parametrize(
+    ("dtype", "policy", "message"),
+    [
+        (pl.FP32, pl.CachePolicy.BYPASS, "requires integer GM elements"),
+        (pl.INT32, pl.CachePolicy.NOT_ALLOC_KEEP, "supports CachePolicy.DEFAULT or CachePolicy.BYPASS"),
+    ],
+)
+def test_scalar_cache_policy_rejects_unsupported_access(op, dtype, policy, message):
+    span = ir.Span.unknown()
+    tensor = ir.Var("data", ir.TensorType([1], dtype), span)
+    value = ir.Var("value", ir.ScalarType(dtype), span)
+    with pytest.raises(ValueError, match=message):
+        if op == "read":
+            ir.op.tensor.read(tensor, [0], cache=int(policy))
+        else:
+            ir.op.tensor.write(tensor, [0], value, cache=int(policy))
+
+
+def test_scalar_cache_policy_selects_each_access_in_one_kernel():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def copy(flags: pl.InOut[pl.Tensor[[4], pl.INT32]]):
+        pl.func_attr({"pto_backend": "vpto"})
+        cached = pl.read(flags, 0)
+        pl.tensor.write(flags, 1, cached, cache=pl.CachePolicy.DEFAULT)
+        fresh = pl.tensor.read(flags, 2, cache=pl.CachePolicy.BYPASS)
+        pl.write(flags, 3, fresh, cache=pl.CachePolicy.BYPASS)
+
+    program = ir.Program([copy], "Copy", ir.Span.unknown())
+    text = program.as_python()
+    assert "cache=pl.CachePolicy.BYPASS" in text
+    mlir = _generate_default_mlir(pl.parse_program(text))
+    for instruction in ("pto.load ", "pto.store ", "pto.ld_dev ", "pto.st_dev "):
+        assert mlir.count(instruction) == 1
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("core", ["AIV", "AIC"])
 @pytest.mark.parametrize("width", [8, 16, 32, 64])
@@ -1080,8 +1119,8 @@ class Width:
     @pl.function(type=pl.FunctionType.{core})
     def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
         pl.func_attr({{"pto_backend": "vpto"}})
-        value = pl.scalar.ld_dev(flags, i)
-        pl.scalar.st_dev(flags, 0, value)
+        value = pl.tensor.read(flags, i, cache=pl.CachePolicy.BYPASS)
+        pl.tensor.write(flags, 0, value, cache=pl.CachePolicy.BYPASS)
 """)
     mlir = _generate_default_mlir(program)
     assert "pto.ld_dev" in mlir and "pto.st_dev" in mlir
@@ -1100,8 +1139,8 @@ def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
     @pl.function(type=core)
     def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
         pl.func_attr({"pto_backend": "vpto"})
-        while pl.scalar.ld_dev(flags, 0) == 0 and pl.get_block_idx() == 0:
-            pl.scalar.st_dev(out, 1, 42)
+        while pl.tensor.read(flags, 0, cache=pl.CachePolicy.BYPASS) == 0 and pl.get_block_idx() == 0:
+            pl.tensor.write(out, 1, 42, cache=pl.CachePolicy.BYPASS)
 
     mlir = _generate_default_mlir(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown()))
     loop = mlir.index("scf.while")
@@ -1124,7 +1163,9 @@ def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
     def poll_view(flags: pl.Tensor[[8], pl.INT32]):
         pl.func_attr({"pto_backend": "vpto"})
         i = 0
-        while pl.scalar.ld_dev(pl.tensor.view(flags, [8 - i], offsets=[i]), 0) == 0:
+        while (
+            pl.tensor.read(pl.tensor.view(flags, [8 - i], offsets=[i]), 0, cache=pl.CachePolicy.BYPASS) == 0
+        ):
             i = (i + 1) % 8
 
     mlir = _generate_default_mlir(ir.Program([poll_view], "PollView", ir.Span.unknown()))
@@ -1146,9 +1187,9 @@ def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
         out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
     ):
         pl.func_attr({"pto_backend": "vpto"})
-        ready = pl.scalar.ld_dev(flag, 0)
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
         while ready == 0:
-            ready = pl.scalar.ld_dev(flag, 0)
+            ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.BYPASS)
         pl.system.fence()
         out[0:1, 0:32] = pl.add(payload, payload)
 
@@ -1167,7 +1208,7 @@ def test_scalar_device_poll_break_exits_before_next_load(tmp_path):
     def poll_bounded(flags: pl.Tensor[[8], pl.INT32]):
         pl.func_attr({"pto_backend": "vpto"})
         i = 0
-        while pl.scalar.ld_dev(flags, i) == 0:
+        while pl.tensor.read(flags, i, cache=pl.CachePolicy.BYPASS) == 0:
             i = i + 1
             if i == 8:
                 break
