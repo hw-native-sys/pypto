@@ -1217,6 +1217,31 @@ jobs:
                 tests/st/runtime/kernel/test_torch_interop.py \
                 -v -rs --device=\$TASK_DEVICE --platform=a2a3"
 
+      - name: Checkout CANN SHMEM for the Torch symmetric-memory backend
+        uses: actions/checkout@v4
+        with:
+          repository: hicann/shmem
+          ref: 306f56b98e36ca9fe5da9efb161ededdf3ebba4a # v1.3.5
+          path: shmem-checkout
+          persist-credentials: false
+
+      - name: Test two-rank KERNEL SHMEM (TMR and HBG, eager and graph replay)
+        run: |
+          set -eo pipefail
+          shmem="$GITHUB_WORKSPACE/shmem-checkout"
+          artifacts="$PWD/build/shmem-st-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          suite=tests/st/runtime/kernel/ci_gloo_shmem.sh
+          (
+            source activate.sh
+            cmake -S "$shmem" -B "$shmem/build" -DCMAKE_BUILD_TYPE=Release
+            cmake --build "$shmem/build" --target install --parallel "$CMAKE_BUILD_PARALLEL_LEVEL"
+          )
+          shmem_lib="$shmem/install/shmem/lib"
+          bash "$suite" prepare "$artifacts" "$shmem_lib"
+          printf -v device_cmd 'cd %q && bash %q run %q %q' "$PWD" "$suite" "$artifacts" "$shmem_lib"
+          task-submit --device "${DEVICE_ID:?}" --device-num 2 --timeout 3600 --max-time 1800 \
+            --run "$device_cmd"
+
       - name: Kill orphaned task-submit tasks
         if: always()
         uses: ./.github/actions/kill-orphaned-tasks
