@@ -81,16 +81,26 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
   // A block-aligned coefficient tile can have extra physical rows; the
   // instruction iterates over the matrix's valid rows.
   const auto tile_valid = GetValidShape(tile_type);
+  const auto row_valid = GetValidShape(row_type);
   auto tile_rows_const = As<ConstInt>(tile_shape[tile_shape.size() - 2]);
   auto row_rows_const = As<ConstInt>(row_shape[row_shape.size() - 2]);
 
+  const auto& tile_valid_row = tile_valid[tile_valid.size() - 2];
+  const auto& row_valid_row = row_valid[row_valid.size() - 2];
   if (tile_rows_const && row_rows_const && tile_rows_const->value_ != row_rows_const->value_) {
-    const auto row_valid = GetValidShape(row_type);
-    CHECK(ProveValidExtentEqual(tile_valid[tile_valid.size() - 2], row_valid[row_valid.size() - 2]) ==
-          ProofResult::kTrue)
+    CHECK(ProveValidExtentEqual(tile_valid_row, row_valid_row) == ProofResult::kTrue)
         << "The operator " << op_name
         << " requires matching row dimensions, but got tile rows=" << tile_rows_const->value_
         << " and row_vec rows=" << row_rows_const->value_;
+  } else if (op_name == "tile.row_expand_div") {
+    CHECK(ProveValidExtentLessEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
+        << "The operator " << op_name
+        << " requires divisor valid rows to cover dividend valid rows, but got tile valid_shape "
+        << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
+  } else {
+    CHECK(ProveValidExtentEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
+        << "The operator " << op_name << " requires matching valid row extents, but got tile valid_shape "
+        << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
   }
 
   // Promote data types

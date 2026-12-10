@@ -196,6 +196,36 @@ def single_fractal_block_acc(
 
 
 @pl.jit
+def single_fractal_block_acc_visible_extent(
+    x: pl.Tensor[[BLOCKS * FRACTAL_ROWS, K], pl.INT8],
+    w: pl.Tensor[[BLOCKS, FRACTAL_N_TILE, K], pl.INT8],
+    rows: pl.Tensor[[BLOCKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[BLOCKS * FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32]],
+):
+    """An ND [1, 16, N] accumulator whose runtime row count is computed before the K-loop.
+
+    Because the seed is 3D, ``NarrowTensorMatmulCarries`` leaves it alone and the
+    full-height ``[16, N]`` ``tile.create`` carry reaches ``NarrowAccCarries`` in
+    ``FlattenTileNdTo2D``. Even though ``ceil(v/16)*16 == 16``, narrowing is required
+    so ``tmatmul.acc`` and post-loop ``tstore`` do not advertise ``valid_rows=16`` past
+    the active tail ``v``.
+    """
+    for b in pl.spmd(BLOCKS, name_hint="mm_fractal_vis", allow_early_resolve=True):
+        m0 = b * FRACTAL_ROWS
+        v = pl.min(FRACTAL_ROWS, pl.read(rows, [b, 0]))
+        acc = pl.create_tensor([1, FRACTAL_ROWS, FRACTAL_N_TILE], dtype=pl.INT32)
+        for k0 in pl.pipeline(0, K, FRACTAL_K_TILE, stage=2):
+            xk = pl.slice(x, [FRACTAL_ROWS, FRACTAL_K_TILE], [m0, k0], valid_shape=[v, FRACTAL_K_TILE])
+            wk = w[b : b + 1, 0:FRACTAL_N_TILE, k0 : k0 + FRACTAL_K_TILE]
+            if k0 == 0:
+                acc = pl.matmul(xk, wk, b_trans=True, out_dtype=pl.INT32)
+            else:
+                acc = pl.matmul_acc(acc, xk, wk, b_trans=True)
+        y[m0 : m0 + FRACTAL_ROWS, :] = pl.reshape(acc, [FRACTAL_ROWS, FRACTAL_N_TILE])
+    return y
+
+
+@pl.jit
 def extent_computed_inside_the_loop(
     x: pl.Tensor[[BLOCKS * M_TILE, K], pl.INT8],
     w: pl.Tensor[[N_TILE, K], pl.INT8],
@@ -619,16 +649,12 @@ def test_a_bare_alias_of_the_carry_is_re_typed():
 
 
 def test_single_fractal_block_accumulator_is_left_alone():
-    """`ceil(validRow/16)*16 == Rows` leaves writer and reader agreeing anyway.
+    """A `[16, N]` carry whose row extent is computed inside the loop is declined cleanly.
 
-    A `[16, N]` accumulator packs to its own box whatever its valid rows, so the compact
-    flag cannot change a reader's pitch — the same exemption `AccCompactValid` makes. This
-    is pypto-lib's `qkv_proj_rope` shape, and re-declaring it there was both unnecessary
-    and harmful: its row count is computed inside the loop, so the seed could not name it,
-    and codegen was left with a symbol it could not bind.
-
-    The carry still outlives a narrower yield, which is why this lowers without the
-    verification instrument — that general defect is not what this repair claims.
+    Because `v` is computed inside the loop body, `ExtentsAreVisibleBefore` declines
+    re-declaring the seed before the loop (preventing codegen from referencing an
+    out-of-scope symbol), while `ceil(validRow/16)*16 == Rows` keeps `AccCompactValid`
+    satisfied without a pitch mismatch.
     """
     with passes.PassContext([]):
         after = _lower(single_fractal_block_acc)
@@ -660,6 +686,23 @@ def test_single_fractal_block_accumulator_still_reaches_codegen():
     mlir = codegen.PTOCodegen().generate(device_side)
 
     assert "pto.tstore" in mlir
+
+
+def test_single_fractal_block_accumulator_narrows_when_extent_visible():
+    """A [16, N] branched accumulator narrows when its runtime row extent is visible before the loop."""
+    after = _lower(single_fractal_block_acc_visible_extent)
+    stored = _stored_tile_type(after)
+
+    assert not _is_const(_valid_rows(stored), FRACTAL_ROWS)
+    assert _calls(after, _TILE_SET_VALIDSHAPE_OP)
+    carries = [
+        arg
+        for loop in _loops(after)
+        for arg in loop.iter_args
+        if isinstance(arg.type, ir.TileType) and arg.type.memory_space == ir.MemorySpace.Acc
+    ]
+    assert carries
+    assert all(not _is_const(_valid_rows(arg.type), FRACTAL_ROWS) for arg in carries)
 
 
 def test_extent_computed_inside_the_loop_is_declined_loudly():

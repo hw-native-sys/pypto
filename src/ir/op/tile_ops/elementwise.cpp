@@ -157,7 +157,8 @@ TypePtr DeduceTileOpTileScalarTileType(const std::vector<ExprPtr>& args,
 TypePtr DeduceTileOpElementwiseBinaryType(const std::vector<ExprPtr>& args,
                                           const std::vector<std::pair<std::string, std::any>>& kwargs,
                                           const std::string& op_name, bool require_int = false,
-                                          bool require_tdiv_contract = false) {
+                                          bool require_tdiv_contract = false,
+                                          bool require_matching_valid_shape = true) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -228,6 +229,20 @@ TypePtr DeduceTileOpElementwiseBinaryType(const std::vector<ExprPtr>& args,
   CHECK(broadcast_result.success) << "The operator " << op_name << " requires compatible shapes, but got "
                                   << FormatShape(tile_type1->shape_) << " and "
                                   << FormatShape(tile_type2->shape_);
+
+  if (require_matching_valid_shape && PhysicalShapesEqual(tile_type1->shape_, tile_type2->shape_)) {
+    const auto valid_shape1 = GetValidShape(tile_type1);
+    const auto valid_shape2 = GetValidShape(tile_type2);
+    if (valid_shape1.size() == valid_shape2.size()) {
+      for (size_t i = 0; i < valid_shape1.size(); ++i) {
+        CHECK(ProveValidExtentEqual(valid_shape1[i], valid_shape2[i]) != ProofResult::kFalse)
+            << "The operator " << op_name
+            << " requires matching valid_shape on identically shaped operands, but dimension " << i
+            << " differs; got src0 valid_shape " << FormatShape(valid_shape1) << " and src1 valid_shape "
+            << FormatShape(valid_shape2);
+      }
+    }
+  }
 
   return MakeBroadcastTileType(broadcast_result.shape, *result_dtype, tile_type1);
 }
@@ -696,7 +711,7 @@ REGISTER_OP("tile.part_add")
     .set_output_memory(MemorySpace::Vec)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_add");
+      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_add", false, false, false);
     });
 
 REGISTER_OP("tile.part_mul")
@@ -709,7 +724,7 @@ REGISTER_OP("tile.part_mul")
     .set_output_memory(MemorySpace::Vec)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_mul");
+      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_mul", false, false, false);
     });
 
 REGISTER_OP("tile.part_max")
@@ -722,7 +737,7 @@ REGISTER_OP("tile.part_max")
     .set_output_memory(MemorySpace::Vec)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_max");
+      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_max", false, false, false);
     });
 
 REGISTER_OP("tile.part_min")
@@ -735,7 +750,7 @@ REGISTER_OP("tile.part_min")
     .set_output_memory(MemorySpace::Vec)
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_min");
+      return DeduceTileOpElementwiseBinaryType(args, kwargs, "tile.part_min", false, false, false);
     });
 
 REGISTER_OP("tile.fmod")
