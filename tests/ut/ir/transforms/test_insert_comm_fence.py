@@ -1425,13 +1425,13 @@ def test_entry_reuses_whole_gm_acquire_after_preamble(ascend_backend):
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
         def cast_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _source_row = pl.cast(0, pl.INT32)
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def cast_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _source_row = pl.cast(0, pl.INT32)
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid(comm_acquire=True)
             _value = pl.read(data, [0, 0])
 
@@ -1467,13 +1467,13 @@ def test_entry_reuses_whole_gm_acquire_after_preamble(ascend_backend):
     class Expected:
         @pl.function(type=pl.FunctionType.AIV)
         def cast_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _source_row = pl.cast(0, pl.INT32)
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def cast_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _source_row = pl.cast(0, pl.INT32)
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
@@ -1514,14 +1514,14 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
     class Before:
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_load(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _tile = pl.load(data, [0, 0], [1, 64])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
             pl.store(tile, [0, 0], data)
             pl.system.cacheinvalid()
@@ -1529,56 +1529,56 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _first = pl.read(data, [0, 0])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_write(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.write(data, [0, 1], n)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_nested_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _idx = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_fence(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.fence()
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_barrier(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.barrier(pipe=pl.PipeType.ALL)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_region_cacheinvalid(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid(data, [1, 64], [0, 0])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.syncall(core_type=pl.KernelType.AIV)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_if(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             if n > 0:
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1586,7 +1586,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_for(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _i in pl.range(n):
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1594,7 +1594,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
 
         @pl.function(type=pl.FunctionType.AIV)
         def after_split_aiv(self, data: pl.Tensor[[1, 64], pl.INT32]):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1604,7 +1604,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         def after_get_comm_ctx(
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _ctx = pld.get_comm_ctx(remote)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1613,7 +1613,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         def after_wait(
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1623,7 +1623,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_load(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _tile = pl.load(data, [0, 0], [1, 64])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1631,7 +1631,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_tile_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
             pl.store(tile, [0, 0], data)
             pl.system.cacheinvalid()
@@ -1640,7 +1640,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _first = pl.read(data, [0, 0])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1648,7 +1648,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_scalar_write(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.write(data, [0, 1], n)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1656,7 +1656,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_nested_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _idx = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1664,7 +1664,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_fence(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.fence()
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1672,7 +1672,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_barrier(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.barrier(pipe=pl.PipeType.ALL)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1680,7 +1680,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_region_cacheinvalid(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.cacheinvalid(data, [1, 64], [0, 0])
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1688,7 +1688,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pl.system.syncall(core_type=pl.KernelType.AIV)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1696,7 +1696,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_if(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             if n > 0:
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1705,7 +1705,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_for(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _i in pl.range(n):
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1714,7 +1714,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
         @pl.function(type=pl.FunctionType.AIV)
         def after_split_aiv(self, data: pl.Tensor[[1, 64], pl.INT32]):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
                 pl.system.cacheinvalid()
             pl.system.cacheinvalid()
@@ -1725,7 +1725,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             _ctx = pld.get_comm_ctx(remote)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
@@ -1735,7 +1735,7 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
             self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
         ):
             pl.system.cacheinvalid()
-            _row = pl.cast(0, pl.INT32)
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
             pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
             pl.system.cacheinvalid()
             _value = pl.read(data, [0, 0])
