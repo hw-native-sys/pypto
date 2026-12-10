@@ -2655,6 +2655,35 @@ class Program:
         assert cpp.count(f"{intrinsic}<pto::AccPhase::Final>(") == 2
 
 
+def test_mx_gemm_checks_live_k_against_physical_scale_groups():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            k: pl.Scalar[pl.INDEX],
+            a: pl.Tensor[[16, 128], pl.FP8E4M3FN],
+            a_s: pl.Tensor[[16, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            b: pl.Tensor[[128, 32], pl.FP8E5M2],
+            b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ):
+            lhs = pl.load(a, [0, 0], [16, 128], valid_shape=[16, k])
+            lhs_scale = pl.load(a_s, [0, 0], [16, 4])
+            rhs = pl.load(b, [0, 0], [128, 32], valid_shape=[k, 32])
+            rhs_scale = pl.load(b_s, [0, 0], [4, 32])
+            pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
+
+    mlir = _emit_incore_mlir(Program)
+    before_mad = mlir[: mlir.index("pto.tmatmul.mx ins(")]
+    # k=64 needs two scale groups, while physical K=128 requires four.
+    assert before_mad.count("MAD_MX requires matching physical and valid K scale-group counts") == 2
+    group_counts = re.findall(r"(%\w+) = arith.ceildivui %\w+, %c32_index", before_mad)
+    assert len(group_counts) == 2
+    for count in group_counts:
+        assert f"arith.cmpi eq, %c4_index, {count} : index" in before_mad
+
+
 def test_mx_gemv_bias_window_carries_dynamic_validity():
     # The general dynamic GEMV verifier is a separate PTOAS limitation.
     # Even for that case, every generated subview must describe live validity
@@ -2681,6 +2710,7 @@ def test_mx_gemv_bias_window_carries_dynamic_validity():
             pl.store(c, [0, 0], out)
 
     mlir = _emit_incore_mlir(Program)
+    assert "requires matching physical and valid K scale-group counts" not in mlir
     window = next(line for line in mlir.splitlines() if "gemv_bias_window = pto.subview" in line)
     assert "sizes [1, 64] valid [" in window
     assert "v_col=?" in window.split("->")[1]

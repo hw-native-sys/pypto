@@ -3026,6 +3026,36 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
       EmitCubeGuard(ok, "bias row must cover MAD valid N");
     }
   }
+  if (mx && op->op_->name_.find("tile.matmul_mx") == 0) {
+    // GEMM addresses scales by physical K and consumes them by live K.
+    // GEMV permits a wider physical pitch for its staged operands.
+    auto check_scale_groups = [&](size_t index, size_t axis, const Extent& valid) {
+      const auto tile = As<ir::TileType>(op->args_[index]->GetType());
+      const auto physical = ir::GetMatmulLogicalShape(tile)[axis];
+      const auto fixed = ir::GetConstantDimension(physical);
+      auto groups = [](int64_t k) { return k / 32 + (k % 32 != 0); };
+      if (fixed && valid.value) {
+        CHECK_SPAN(groups(*fixed) == groups(*valid.value), op->span_)
+            << op->op_->name_ << " requires matching physical and valid K scale-group counts";
+        return;
+      }
+      auto group_count = [&](const std::string& k) {
+        const auto result = NewTemp();
+        Emit(result + " = arith.ceildivui " + k + ", " + GetOrEmitConstant(int64_t{32}, DataType::INDEX) +
+             " : index");
+        return result;
+      };
+      const auto physical_groups = fixed ? GetOrEmitConstant(groups(*fixed), DataType::INDEX)
+                                         : group_count(EmitCastToIndex(physical, GetExprAsCode(physical)));
+      const auto valid_groups =
+          valid.value ? GetOrEmitConstant(groups(*valid.value), DataType::INDEX) : group_count(valid.ssa);
+      const auto ok = NewTemp();
+      Emit(ok + " = arith.cmpi eq, " + physical_groups + ", " + valid_groups + " : index");
+      EmitCubeGuard(ok, "MAD_MX requires matching physical and valid K scale-group counts");
+    };
+    check_scale_groups(lhs, 1, a);
+    check_scale_groups(rhs, 0, b);
+  }
   if (!a.value || !b.value) {
     auto equal = NewTemp();
     Emit(equal + " = arith.cmpi eq, " + as_index(a) + ", " + as_index(b) + " : index");
