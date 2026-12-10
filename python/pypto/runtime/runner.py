@@ -385,8 +385,8 @@ class RunConfig:
             dependency analysis for AUTO runtime scopes during compilation.
             Defaults to ``False`` so existing runs keep using TensorMap fallback
             unless this behavior is explicitly requested.
-        sync_strategy: PTOAS auto synchronization policy. None inherits PassContext
-            or defaults to EVENT. BUFID requires Ascend950 (A5).
+        sync_strategy: Default PTOAS synchronization for units without a kernel override.
+            None inherits PassContext or defaults to EVENT. BUFID requires Ascend950 (A5).
         memory_planner: Who plans on-chip buffer memory —
             :attr:`~pypto.pypto_core.passes.MemoryPlanner.PYPTO` (PyPTO runs
             ``MemoryReuse`` + ``AllocateMemoryAddr`` and bakes physical

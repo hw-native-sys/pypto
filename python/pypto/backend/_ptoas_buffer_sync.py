@@ -62,8 +62,8 @@ def _function_tokens(canonical_ir: str) -> list[set[str]]:
         if tokens and re.search(r"(?m)^[ \t]*func\.call @__pypto_c2v_release_\d+\(", body):
             raise ValueError(
                 "VF C2V capture with manual buffer tokens requires "
-                "sync_strategy=passes.AutoSyncStrategy.EVENT and ptoas_buffer_id_sync=False on both peers "
-                "so PTOAS can order the FIFO release"
+                "sync_strategy=passes.AutoSyncStrategy.EVENT on this compilation unit and "
+                "ptoas_buffer_id_sync=False on both peers so PTOAS can order the FIFO release"
             )
         owners.append(tokens)
     return owners
@@ -102,7 +102,7 @@ def resolve_buffer_id_flags(binary: str, path: str | Path, flags: list[str]) -> 
             raise ValueError(
                 "ptoas_buffer_id_sync: this PTOAS cannot skip a function with only dynamic manual "
                 "Buffer-IDs while allocating IDs for its peer. Use a PTOAS with dynamic manual-token "
-                "detection, or recompile with sync_strategy=passes.AutoSyncStrategy.EVENT and "
+                "detection, or recompile this unit with sync_strategy=passes.AutoSyncStrategy.EVENT and "
                 "ptoas_buffer_id_sync=False on both peers."
             )
     return flags

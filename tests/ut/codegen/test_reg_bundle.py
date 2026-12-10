@@ -580,7 +580,7 @@ def test_group_packaging_routes_helpers_by_entry_not_group_name(tmp_path, monkey
     symbols = manifest["entry_helpers"]["register_kernel"]
     assert len(symbols) == 1
     path = f"vpto/mixed_group/{symbols[0]}.pto"
-    assert captured == {"cube": [], "register_kernel": [path]}
+    assert captured == {("mixed_group", "cube"): [], ("mixed_group", "register_kernel"): [path]}
     assert manifest["entry_helpers"]["cube"] == []
     assert path in files and "pto.vmi.vadd" in files[path]
     assert "kernels/aic/cube.cpp" in files and "kernels/aiv/register_kernel.cpp" in files
@@ -621,7 +621,9 @@ def test_fifo_writeback_and_reshape_pass_the_same_receive_to_both_adapters():
         assert helper.parameter_effects == ["readwrite"]
 
 
-def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, manual_tokens=False):
+def _compile_fifo_vf(
+    tmp_path, instruments, strategy, *, buffer_id_sync=False, manual_tokens=False, unit_strategy=None
+):
     if find_ptoas_binary() is None:
         pytest.skip("PTOAS is required to verify FIFO release ordering")
 
@@ -634,6 +636,7 @@ def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, m
             b: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
         ):
+            pl.func_attr({"sync_strategy": unit_strategy})
             peer = pl.import_peer_buffer(name="c2v")
             pl.aic_initialize_pipe(
                 peer, dir_mask=1, slot_size=1024, slot_num=2, ptoas_buffer_id_sync=buffer_id_sync
@@ -670,19 +673,23 @@ def _compile_fifo_vf(tmp_path, instruments, strategy, *, buffer_id_sync=False, m
 
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize(
-    ("strategy", "buffer_id_sync"),
+    ("strategy", "buffer_id_sync", "unit_strategy"),
     [
-        pytest.param(passes.AutoSyncStrategy.EVENT, False, id="event"),
-        pytest.param(passes.AutoSyncStrategy.EVENT, True, id="peer-bufid"),
-        pytest.param(passes.AutoSyncStrategy.BUFID, False, id="global-bufid"),
+        pytest.param(passes.AutoSyncStrategy.EVENT, False, None, id="event"),
+        pytest.param(passes.AutoSyncStrategy.EVENT, True, None, id="peer-bufid"),
+        pytest.param(passes.AutoSyncStrategy.BUFID, False, None, id="global-bufid"),
+        pytest.param(passes.AutoSyncStrategy.BUFID, False, passes.AutoSyncStrategy.EVENT, id="unit-event"),
+        pytest.param(passes.AutoSyncStrategy.EVENT, False, passes.AutoSyncStrategy.BUFID, id="unit-bufid"),
     ],
 )
 @pytest.mark.parametrize("manual_tokens", [False, True], ids=["automatic", "manual"])
 def test_ptoas_orders_store_completion_before_fifo_credit(
-    tmp_path, pass_verification_instruments, strategy, buffer_id_sync, manual_tokens
+    tmp_path, pass_verification_instruments, strategy, buffer_id_sync, unit_strategy, manual_tokens
 ):
     # Buffer-ID insertion skips a caller with manual tokens, so it cannot protect the FIFO credit.
-    uses_bufid = strategy == passes.AutoSyncStrategy.BUFID or buffer_id_sync
+    uses_bufid = (
+        unit_strategy if unit_strategy is not None else strategy
+    ) == passes.AutoSyncStrategy.BUFID or buffer_id_sync
     unsupported = uses_bufid and manual_tokens
     message = r"sync_strategy=passes\.AutoSyncStrategy\.EVENT"
     with pytest.raises(RuntimeError, match=message) if unsupported else nullcontext():
@@ -692,9 +699,13 @@ def test_ptoas_orders_store_completion_before_fifo_credit(
             strategy,
             buffer_id_sync=buffer_id_sync,
             manual_tokens=manual_tokens,
+            unit_strategy=unit_strategy,
         )
     if unsupported:
         return
+
+    manifest = json.loads((tmp_path / "vpto" / "transfer" / "manifest.json").read_text())
+    assert manifest["synchronization"] == ("ptoas-bufid-sync" if uses_bufid else "ptoas-insert-sync")
 
     (wrapper,) = (tmp_path / "kernels/aiv").glob("*.cpp")
     cpp = wrapper.read_text()

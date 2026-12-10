@@ -529,6 +529,12 @@ void IRPythonPrinter::VisitStmt_(const InCoreScopeStmtPtr& op) {
   // count). A plain InCore with neither prints as ``pl.at(level=...)`` with no
   // optimizations list.
   PrintScopeOptimizations(op->split_, op);
+  if (op->HasAttr(kAttrSyncStrategy)) {
+    const auto strategy = op->GetAttr<std::string>(kAttrSyncStrategy);
+    CHECK_SPAN(strategy == "EVENT" || strategy == "BUFID", op->span_)
+        << "sync_strategy must be EVENT or BUFID, got " << strategy;
+    stream_ << ", sync_strategy=" << prefix_ << ".AutoSyncStrategy." << strategy;
+  }
   if (!op->name_hint_.empty()) {
     stream_ << ", name_hint=\"" << op->name_hint_ << "\"";
   }

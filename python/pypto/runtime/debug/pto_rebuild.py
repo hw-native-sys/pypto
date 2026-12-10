@@ -40,7 +40,7 @@ from pypto.backend._ptoas_config import PTOAS_BUFFER_ID_SYNC_MARKER, get_ptoas_t
 from pypto.backend._ptoas_locate import check_ptoas_version as _check_ptoas_version
 from pypto.backend._ptoas_locate import find_ptoas_binary as _ptoas_binary
 from pypto.backend._ptoas_preprocess import preprocess_ptoas_output as _preprocess_ptoas_body
-from pypto.backend._sync_strategy import read_sync_metadata
+from pypto.backend._sync_strategy import read_ptoas_metadata, read_sync_metadata
 
 __all__ = ["rebuild_kernel_cpp_from_pto", "PTOAS_BODY_BEGIN", "PTOAS_BODY_END"]
 
@@ -113,15 +113,15 @@ def _extract_func_names(ptoas_cpp: str) -> list[str]:
     return _PTOAS_FUNC_DEF_RE.findall(ptoas_cpp)
 
 
-def _find_kernel_cpp(base_dir: Path, func_name: str) -> Path | None:
-    """Locate ``kernels/{aic,aiv}/<func_name>.cpp`` under *base_dir*.
+def _find_kernel_cpp(base_dir: Path, func_name: str, unit_dir: str) -> Path | None:
+    """Locate the unit's flat or Group-scoped wrapper under *base_dir*.
 
     *base_dir* is the directory holding the ``kernels/`` tree — the build root
     for a single-chip / L2 build, or a per-rank ``next_levels/{rank}/`` sub-build
     for an L3 program.
     """
     for core in ("aic", "aiv"):
-        candidate = base_dir / "kernels" / core / f"{func_name}.cpp"
+        candidate = base_dir / "kernels" / core / unit_dir / f"{func_name}.cpp"
         if candidate.is_file():
             return candidate
     return None
@@ -174,11 +174,11 @@ def _rebuild_one_dir(scan_dir: Path, rel_root: Path, ptoas_bin: str) -> list[str
             continue
         source_mtime = pto_path.stat().st_mtime
         metadata_path = pto_path.with_suffix(".json")
+        _, group_scoped = read_ptoas_metadata(pto_path, _ptoas_flags(pto_content))
         if metadata_path.exists():
             # Validate even when the PTO is unchanged: corrupt metadata must
             # never be hidden by a fresh C++ build stamp. Metadata edits also
             # invalidate that stamp.
-            read_sync_metadata(pto_path, _ptoas_flags(pto_content))
             source_mtime = max(source_mtime, metadata_path.stat().st_mtime)
 
         if out_cpp.exists() and out_cpp.stat().st_mtime >= source_mtime:
@@ -189,8 +189,11 @@ def _rebuild_one_dir(scan_dir: Path, rel_root: Path, ptoas_bin: str) -> list[str
         raw_cpp = out_cpp.read_text()
         new_body = _preprocess_ptoas_body(raw_cpp)
 
-        for func_name in _extract_func_names(raw_cpp):
-            target = _find_kernel_cpp(scan_dir, func_name)
+        names = _extract_func_names(raw_cpp)
+        # A standalone unit can also define imported peers. Only its entry
+        # owns a wrapper. A Group's name is distinct from every member name.
+        for func_name in [unit_name] if unit_name in names else names:
+            target = _find_kernel_cpp(scan_dir, func_name, unit_name if group_scoped else "")
             if target is None:
                 continue  # ptoas may emit helpers that are not exported kernels
             _splice_body(target, new_body)

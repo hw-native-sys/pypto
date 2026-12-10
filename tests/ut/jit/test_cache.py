@@ -746,6 +746,32 @@ class TestGlobalDependencies:
         monkeypatch.setattr(importlib.import_module("pypto.ir.compile"), "compile", compile_program)
         return programs
 
+    def test_local_sync_policy_specializes_kernel_and_cache(self, compile_programs):
+        def program(policy):
+            @pl.jit.incore
+            def project(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+                pl.func_attr({"sync_strategy": policy})
+                tile = pl.load(x, [0, 0], [16, 16])
+                return pl.store(tile, [0, 0], out)
+
+            @pl.jit
+            def entry(x: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]):
+                return project(x, out)
+
+            return entry
+
+        # Both JIT programs have identical source and compile options. The
+        # captured kernel policy must distinguish both cache identities.
+        event = program(pl.AutoSyncStrategy.EVENT)
+        bufid = program(pl.AutoSyncStrategy.BUFID)
+        assert event._get_source_hash() != bufid._get_source_hash()
+        assert event._persistent_source_digest() != bufid._persistent_source_digest()
+        for entry, name in [(event, "EVENT"), (bufid, "BUFID")]:
+            compiled = entry.compile()
+            assert compiled is entry.compile()
+            assert compiled.get_function("project").attrs["sync_strategy"] == name
+        assert len(compile_programs) == 2
+
     def test_global_change_invalidates_memory_cache(self, compile_programs, monkeypatch):
         kernel = pl.jit(_global_slice)
         first = kernel.compile()

@@ -456,6 +456,11 @@ inline constexpr const char* kAttrSpmdUnwrapped = "spmd_unwrapped";
 // retained through serialization. Absence denotes a low-level pass pipeline.
 inline constexpr const char* kAttrBufferIrSelected = "buffer_ir_selected";
 
+/// PTOAS synchronization override on an InCore scope or kernel. The stored
+/// enum name ("EVENT" or "BUFID") survives outlining. All entries in one PTOAS unit
+/// inherit its declared strategy, falling back to the compile default if none is declared.
+inline constexpr const char* kAttrSyncStrategy = "sync_strategy";
+
 /**
  * @brief Reserved Function attr key marking an AIV kernel that runs on BOTH
  * vector sub-lanes of a mixed kernel.
@@ -670,6 +675,16 @@ class Function : public IRNode {
           << "SIMT helpers return void; launch results name updated storage";
       CHECK_SPAN(!level_ && !role_ && !requires_runtime_binding_, span_)
           << "SIMT helpers cannot carry runtime task level, role, or binding metadata";
+    }
+    if (HasAttr(kAttrSyncStrategy)) {
+      CHECK_SPAN((IsInCoreType(func_type_) || func_type_ == FunctionType::Group) &&
+                     !HasAttr(kAttrExternalSource) && !HasAttr(kAttrBuiltinTemplateDir),
+                 span_)
+          << "sync_strategy requires a PTOAS kernel; put it on an InCore, AIC, AIV or Group function "
+             "or on a pl.at(level=pl.Level.CORE_GROUP) scope";
+      const auto strategy = GetAttr<std::string>(kAttrSyncStrategy);
+      CHECK_SPAN(strategy == "EVENT" || strategy == "BUFID", span_)
+          << "sync_strategy must be EVENT or BUFID, got " << strategy;
     }
     if (IsInCoreType(func_type_) || func_type_ == FunctionType::Group || IsOrchestrationLike(func_type_)) {
       Level derived_level = FunctionTypeToLevel(func_type_);

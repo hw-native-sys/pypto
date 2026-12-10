@@ -203,6 +203,8 @@ void IRPythonPrinter::VisitFunction(const FunctionPtr& func) {
       int split_value = AnyCast<int>(value, "func attr key: " + key);
       auto split_mode = static_cast<SplitMode>(split_value);
       stream_ << prefix_ << ".SplitMode." << SplitModeToPythonString(split_mode);
+    } else if (key == kAttrSyncStrategy) {
+      stream_ << prefix_ << ".AutoSyncStrategy." << AnyCast<std::string>(value, "func attr key: " + key);
     } else {
       PrintAttrValue(value, func->span_);
     }

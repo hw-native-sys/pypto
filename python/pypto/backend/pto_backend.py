@@ -27,7 +27,7 @@ import subprocess
 import sys
 import textwrap
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
@@ -52,6 +52,7 @@ from pypto._function_attrs import (
     EXTERNAL_PREFLIGHT_SOURCE_ATTR,
     EXTERNAL_RUNTIME_ATTR,
     EXTERNAL_SOURCE_ATTR,
+    SYNC_STRATEGY_ATTR,
 )
 from pypto._target import runtime_implementation_name
 from pypto.backend import driver
@@ -1743,8 +1744,9 @@ def _runtime_name_for_codegen(runtime: _passes.RuntimeKind) -> str:
 class _KernelCompileRequirements:
     """Per-member binary requirements retained in the generated runtime config."""
 
-    vpto_sources: dict[str, list[str]] = field(default_factory=dict[str, list[str]])
+    vpto_sources: dict[tuple[str, str], list[str]] = field(default_factory=dict[tuple[str, str], list[str]])
     binary_policy: dict[str, str] = field(default_factory=dict[str, str])
+    scoped_groups: set[str] = field(default_factory=set[str])
 
 
 def _generate_config_file(
@@ -1846,7 +1848,12 @@ def _generate_config_file(
         if ext_source is not None:
             source_expr = repr(ext_source)
         else:
-            source_expr = f'str(_ROOT_DIR / "kernels" / "{ct_str}" / "{name}.cpp")'
+            subdir = (
+                f' / "{registration.compilation_unit}"'
+                if (registration.compilation_unit in compile_requirements.scoped_groups)
+                else ""
+            )
+            source_expr = f'str(_ROOT_DIR / "kernels" / "{ct_str}"{subdir} / "{name}.cpp")'
         entry = (
             f'\t{{"func_id": {func_id}, "name": "{name}", "source": {source_expr}, "core_type": "{ct_str}"'
         )
@@ -1863,7 +1870,7 @@ def _generate_config_file(
                 entry += ', "builtin": True'
             else:
                 entry += f', "code_name": "{name}"'
-        helpers = compile_requirements.vpto_sources.get(name, [])
+        helpers = compile_requirements.vpto_sources.get((registration.compilation_unit, name), [])
         if helpers:
             paths = ", ".join(f"str(_ROOT_DIR / {path!r})" for path in helpers)
             entry += f', "vpto_sources": [{paths}]'
@@ -1911,12 +1918,10 @@ class _CallCollector(_ir_core.IRVisitor):
         super().visit_expr(expr)
 
 
-def _extract_group_member_names(
-    group_func: _ir_core.Function,
-) -> list[str]:
-    """Extract function names called by a Group function from its body."""
+def _called_function_names(func: _ir_core.Function) -> list[str]:
+    """Return the callees referenced by calls and submits in this body."""
     collector = _CallCollector()
-    collector.visit_stmt(group_func.body)
+    collector.visit_stmt(func.body)
     return collector.callee_names
 
 
@@ -1953,26 +1958,33 @@ def _build_group_mapping(
 
     Returns:
         (groups, ungrouped) where groups maps group_name to list of member
-        InCore functions, and ungrouped is a list of InCore functions not
-        belonging to any group.
+        InCore functions, and ungrouped contains the standalone entries,
+        including members also dispatched directly.
     """
     func_by_name: dict[str, _ir_core.Function] = {f.name: f for f in program.functions.values()}
     grouped_names: set[str] = set()
+    directly_dispatched: set[str] = set()
     groups: dict[str, list[_ir_core.Function]] = {}
 
     for func in program.functions.values():
         if func.func_type != _ir_core.FunctionType.Group:
             continue
-        member_names = _extract_group_member_names(func)
+        member_names = _called_function_names(func)
         members = [func_by_name[n] for n in member_names if n in func_by_name]
         if members:
             groups[func.name] = members
             grouped_names.update(n for n in member_names if n in func_by_name)
 
+    # A member called independently also needs a standalone unit with its own policy.
+    if grouped_names:
+        for func in program.functions.values():
+            if _ir_core.is_orchestration_like(func.func_type) or func.func_type == _ir_core.FunctionType.Spmd:
+                directly_dispatched.update(_called_function_names(func))
     ungrouped = [
         f
         for f in program.functions.values()
-        if _ir_core.is_incore_type(f.func_type) and f.name not in grouped_names
+        if _ir_core.is_incore_type(f.func_type)
+        and (f.name not in grouped_names or f.name in directly_dispatched)
     ]
     return groups, ungrouped
 
@@ -2026,11 +2038,12 @@ def _get_ptoas_flags(
 def _get_kernel_output_path(
     func: _ir_core.Function,
     suffix: str,
+    unit_dir: str = "",
 ) -> str:
     """Return the per-core kernel output path for a function."""
     core_type = _codegen_core.infer_function_core_type(func)
     ct_str = "aiv" if core_type == _ir_core.CoreType.VECTOR else "aic"
-    return os.path.join("kernels", ct_str, f"{func.name}.{suffix}")
+    return os.path.join("kernels", ct_str, unit_dir, f"{func.name}.{suffix}")
 
 
 def _external_source_of(func: _ir_core.Function) -> str | None:
@@ -2044,6 +2057,21 @@ def _external_source_of(func: _ir_core.Function) -> str | None:
     instead of generating a kernel.
     """
     return dict(func.attrs).get(EXTERNAL_SOURCE_ATTR)
+
+
+def _is_external_group(group: _ir_core.Function, members: list[_ir_core.Function]) -> bool:
+    """Only an all-external Group can bypass PTOAS and its cross-core protocol generation."""
+    dsl = [m.name for m in members if _external_source_of(m) is None]
+    if len(dsl) == len(members):
+        return False
+    if dsl:
+        raise RuntimeError(
+            f"Group '{group.name}' mixes external and DSL kernels (DSL members: {', '.join(dsl)}). "
+            "A group must be all-external or all-DSL."
+        )
+    if SYNC_STRATEGY_ATTR in group.attrs:
+        raise ValueError(f"External group '{group.name}' has no PTOAS compilation unit for sync_strategy")
+    return True
 
 
 def _external_include_dirs_of(func: _ir_core.Function) -> tuple[str, ...]:
@@ -2097,6 +2125,8 @@ def _compile_pto_module(
     memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
     dump_ptoas_passes: bool = False,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    *,
+    group_scoped_wrappers: bool = False,
 ) -> str:
     """Run PTOAS and return EmitC text; VPTO writes its object beside the PTO."""
     ptoas_dir = os.path.join(output_dir, "ptoas")
@@ -2115,7 +2145,7 @@ def _compile_pto_module(
     if PTOAS_BUFFER_ID_SYNC_MARKER in pto_code.splitlines():
         sync_strategy = _passes.AutoSyncStrategy.BUFID
     flags = _get_ptoas_flags(memory_planner, sync_strategy=sync_strategy)
-    write_sync_metadata(Path(pto_path), sync_strategy, flags)
+    write_sync_metadata(Path(pto_path), sync_strategy, flags, group_scoped_wrappers=group_scoped_wrappers)
     # PTOCodegen stamps the top-level module attribute from structured IR.
     # Do not scan operation spellings: comments and source locations can contain
     # vecscope too. VPTO emits a host-linkable fat object, never C++ source.
@@ -2217,8 +2247,7 @@ def _group_memory_planner(
 
 def _emit_group_output(
     result_files: dict[str, str],
-    group_name: str,
-    members: list[_ir_core.Function],
+    unit: "_CodegenUnit",
     pto_code: str,
     output_dir: str,
     skip_ptoas: bool,
@@ -2229,34 +2258,21 @@ def _emit_group_output(
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> None:
     """Emit output files for one grouped MLIR module."""
+    group_name, members = unit.name, unit.funcs
     memory_planner = _group_memory_planner(members, memory_planner)
-    member_buffer_id_sync = [_requests_buffer_id_sync(func) for func in members]
-    buffer_id_sync = any(member_buffer_id_sync)
-    if buffer_id_sync and not all(member_buffer_id_sync):
-        raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
-    if buffer_id_sync:
-        sync_strategy = _passes.AutoSyncStrategy.BUFID
-        header, newline, body = pto_code.partition("\n")
-        if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
-            raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation")
-        pto_code = f"{header}{newline}{PTOAS_BUFFER_ID_SYNC_MARKER}\n{body}"
     if skip_ptoas:
         result_files[os.path.join("kernels", f"{group_name}.pto")] = pto_code
         return
 
-    if dump_ptoas_passes:
-        ptoas_cpp = _compile_pto_module(
-            pto_code,
-            group_name,
-            output_dir,
-            memory_planner,
-            dump_ptoas_passes=True,
-            sync_strategy=sync_strategy,
-        )
-    else:
-        ptoas_cpp = _compile_pto_module(
-            pto_code, group_name, output_dir, memory_planner, sync_strategy=sync_strategy
-        )
+    ptoas_cpp = _compile_pto_module(
+        pto_code,
+        group_name,
+        output_dir,
+        memory_planner,
+        dump_ptoas_passes=dump_ptoas_passes,
+        sync_strategy=sync_strategy,
+        group_scoped_wrappers=bool(unit.wrapper_subdir),
+    )
     if 'pto.backend = "vpto"' in pto_code.partition("\n")[0]:
         object_path = os.path.join(output_dir, "ptoas", f"{group_name}.o")
         with open(object_path, "rb") as object_file:
@@ -2268,7 +2284,7 @@ def _emit_group_output(
     # sibling declarations that mention Simpler's session type.
     module_urma_adapter = _generate_urma_transfer_adapter(*(f for f in members if _uses_urma_transfer(f)))
     for func in members:
-        result_files[_get_kernel_output_path(func, "cpp")] = _generate_kernel_wrapper(
+        result_files[_get_kernel_output_path(func, "cpp", unit.wrapper_subdir)] = _generate_kernel_wrapper(
             func,
             ptoas_cpp,
             group_uses_spmd=group_uses_spmd,
@@ -2318,6 +2334,8 @@ class _CodegenUnit:
 
     name: str
     pto_code: str  # MLIR from PTOCodegen (Phase 1 output)
+    # Every emitted entry participates in the policy. In a standalone wrapper,
+    # the first is its entry point and the rest are imported pipe peers in the same PTO.
     funcs: list[_ir_core.Function]
     is_group: bool
     stage_record: StageRecord  # profiling record (started in Phase 1)
@@ -2328,6 +2346,8 @@ class _CodegenUnit:
     entry_uses_reg_saturation: frozenset[str] = frozenset()
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
     allow_reg_spill: bool = True
+    group: _ir_core.Function | None = None
+    wrapper_subdir: str = ""
 
 
 @dataclass
@@ -2340,20 +2360,51 @@ class _EmitResult:
     error: Exception | None = None
 
 
-def _emit_unit(
+def _unit_sync_policy(
     unit: _CodegenUnit,
-    output_dir: str,
-    skip_ptoas: bool,
-    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
-    dump_ptoas_passes: bool = False,
-    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
-) -> _EmitResult:
-    """Run ptoas + wrapper generation for one codegen unit.
+    default: _passes.AutoSyncStrategy,
+    *,
+    raw_pto: bool,
+) -> tuple[_passes.AutoSyncStrategy, str]:
+    """Resolve all declarations for one PTOAS invocation, including a hand-written Group."""
+    functions = [unit.group, *unit.funcs] if unit.group is not None else unit.funcs
+    declarations = {
+        policy for func in functions if (policy := func.attrs.get(SYNC_STRATEGY_ATTR)) is not None
+    }
+    if len(declarations) > 1:
+        raise ValueError("Kernels compiled in the same PTOAS unit must agree on sync_strategy")
+    strategy = _passes.AutoSyncStrategy[next(iter(declarations))] if declarations else default
 
-    This is the Phase 2 worker — called from a thread pool or sequentially.
-    PTOCodegen has already run; ``unit.pto_code`` contains the MLIR.
-    """
-    local_files: dict[str, str] = {}
+    # Only the historical pipe API requires matching opt-ins on both peers.
+    # A single kernel/group declaration selects the policy for the whole module.
+    legacy = [_requests_buffer_id_sync(f) for f in unit.funcs] if unit.is_group else []
+    pto_code = unit.pto_code
+    header, newline, body = pto_code.partition("\n")
+    legacy_bufid = any(legacy)
+    if legacy_bufid:
+        if not all(legacy):
+            raise ValueError("Grouped kernels must agree on ptoas_buffer_id_sync")
+        if 'pto.target_arch = "a5"' not in header or 'pto.backend = "vpto"' in header:
+            raise ValueError("ptoas_buffer_id_sync requires A5 PTO code generation")
+        if "EVENT" in declarations:
+            raise ValueError("sync_strategy=EVENT conflicts with ptoas_buffer_id_sync=True in the same unit")
+        strategy = _passes.AutoSyncStrategy.BUFID
+    if strategy == _passes.AutoSyncStrategy.BUFID:
+        # Normal compilation validates the target through its PTOAS flags. Raw
+        # emission skips that step, and has no JSON sidecar to carry the choice.
+        if (raw_pto or declarations) and 'pto.target_arch = "a5"' not in header:
+            raise ValueError("sync_strategy=BUFID requires Ascend950 (A5)")
+        if raw_pto or legacy_bufid:
+            pto_code = f"{header}{newline}{PTOAS_BUFFER_ID_SYNC_MARKER}\n{body}"
+    return strategy, pto_code
+
+
+def _emit_unit_helpers(
+    unit: _CodegenUnit,
+    local_files: dict[str, str],
+    sync_strategy: _passes.AutoSyncStrategy,
+) -> None:
+    """Emit helper sources and record the caller unit's effective synchronization policy."""
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
     for helper in unit.helpers:
@@ -2364,9 +2415,7 @@ def _emit_unit(
         )
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
     if unit.helpers:
-        uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
-            unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
-        )
+        uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID
         local_files[f"vpto/{unit.name}/manifest.json"] = (
             json.dumps(
                 {
@@ -2402,8 +2451,21 @@ def _emit_unit(
             )
             + "\n"
         )
+
+
+def _emit_unit(
+    unit: _CodegenUnit,
+    output_dir: str,
+    skip_ptoas: bool,
+    memory_planner: _passes.MemoryPlanner = _passes.MemoryPlanner.PYPTO,
+    dump_ptoas_passes: bool = False,
+    sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+) -> _EmitResult:
+    """Run PTOAS and generate wrappers for one unit, sequentially or in a worker."""
+    local_files: dict[str, str] = {}
     ptoas_record = StageRecord(name="ptoas", start=time.perf_counter())
     try:
+        sync_strategy, pto_code = _unit_sync_policy(unit, sync_strategy, raw_pto=skip_ptoas)
         entry_adapters: dict[str, tuple[str, ...]] = dict.fromkeys(unit.entry_uses_reg_saturation, ())
         if not skip_ptoas:
             for entry in unit.entry_uses_reg_saturation & unit.entry_uses_bf16_to_fp16_cast:
@@ -2426,9 +2488,8 @@ def _emit_unit(
         if unit.is_group:
             _emit_group_output(
                 local_files,
-                unit.name,
-                unit.funcs,
-                unit.pto_code,
+                unit,
+                pto_code,
                 output_dir,
                 skip_ptoas,
                 memory_planner,
@@ -2440,7 +2501,7 @@ def _emit_unit(
             _emit_single_function_output(
                 local_files,
                 unit.funcs[0],
-                unit.pto_code,
+                pto_code,
                 output_dir,
                 skip_ptoas,
                 memory_planner,
@@ -2449,6 +2510,7 @@ def _emit_unit(
                 reg_saturation_vf_adapters=entry_adapters.get(unit.funcs[0].name, ()),
                 sync_strategy=sync_strategy,
             )
+        _emit_unit_helpers(unit, local_files, sync_strategy)
         ptoas_record.end = time.perf_counter()
         return _EmitResult(name=unit.name, files=local_files, ptoas_record=ptoas_record)
     except Exception as e:
@@ -2587,8 +2649,8 @@ def generate(
         output_dir: Base output directory (used for ptoas intermediates when skip_ptoas=False)
         skip_ptoas: When True, skip the ptoas compilation step and return raw MLIR
             content in result_files with .pto extension instead of compiled .cpp wrappers.
-        sync_strategy: PTOAS auto synchronization policy. None inherits PassContext,
-            otherwise defaults to EVENT. BUFID requires A5.
+        sync_strategy: Default PTOAS synchronization for units without a kernel override.
+            None inherits PassContext or defaults to EVENT. BUFID requires A5.
         memory_planner: Who plans on-chip buffer memory. None uses ``MemoryPlanner.PYPTO``.
         emit_source_loc: When True, suffix each emitted ``.pto`` operation with an
             MLIR ``loc("file":line:col)`` from the IR Span so ptoas diagnostics
@@ -3071,6 +3133,11 @@ def _generate_single_chip(
     _validate_external_bridge_runtime(transformed_program, runtime)
 
     groups, ungrouped = _build_group_mapping(transformed_program)
+    # A source file belongs to a PTOAS unit, even when multiple units export
+    # the same entry. Keep the flat layout for kernels with a single owner.
+    owners = Counter(f.name for f in ungrouped)
+    for members in groups.values():
+        owners.update({f.name for f in members})
 
     # Builtin-template kernels are generated from a template rather than by
     # PyPTO codegen, so they are skipped in the same places external kernels are
@@ -3111,18 +3178,9 @@ def _generate_single_chip(
     # Grouped functions: one MLIR module per group
     for group_name, members in groups.items():
         try:
-            # External kernels are referenced in place (see the manifest map);
-            # skip PyPTO codegen for them. A group must be all-external or
-            # all-DSL — mixing is rejected (the DSL members would need cross-core
-            # protocol wiring the external source can't participate in).
-            ext_members = [m for m in members if _external_source_of(m) is not None]
-            if ext_members:
-                if len(ext_members) != len(members):
-                    dsl = ", ".join(m.name for m in members if _external_source_of(m) is None)
-                    raise RuntimeError(
-                        f"Group '{group_name}' mixes external and DSL kernels "
-                        f"(DSL members: {dsl}). A group must be all-external or all-DSL."
-                    )
+            group = transformed_program.get_function(group_name)
+            assert group is not None  # _build_group_mapping takes its keys from this program.
+            if _is_external_group(group, members):
                 continue
             grouped_program = _ir_core.Program(
                 _with_device_helpers(members, transformed_program), group_name, transformed_program.span
@@ -3146,6 +3204,8 @@ def _generate_single_chip(
                     members,
                     is_group=True,
                     stage_record=stage,
+                    group=group,
+                    wrapper_subdir=group_name if any(owners[f.name] > 1 for f in members) else "",
                     helpers=helpers,
                     entry_helpers=entry_helpers,
                     entry_uses_reg_saturation=frozenset(
@@ -3195,7 +3255,7 @@ def _generate_single_chip(
                 _CodegenUnit(
                     func.name,
                     pto_code,
-                    [func],
+                    [func, *peer_funcs],
                     is_group=False,
                     stage_record=stage,
                     helpers=helpers,
@@ -3272,21 +3332,17 @@ def _generate_single_chip(
                     host_tensor_indices=host_indices,
                     unshared_code_names=codegen_free_kernels,
                     compile_requirements=_KernelCompileRequirements(
+                        scoped_groups={unit.wrapper_subdir for unit in units if unit.wrapper_subdir},
                         binary_policy={
                             f.name: f.attrs[EXTERNAL_BINARY_POLICY_ATTR]
                             for f in transformed_program.functions.values()
                             if EXTERNAL_BINARY_POLICY_ATTR in f.attrs
                         },
                         vpto_sources={
-                            # Registration lookup uses each member's code_name. A
-                            # group name is not a callable entry and would silently
-                            # drop AIV dependencies (or attach them to the AIC).
-                            func.name: [
-                                f"vpto/{unit.name}/{symbol}.pto" for symbol in unit.entry_helpers[func.name]
-                            ]
+                            # The same entry in two Groups links against each unit's own helpers.
+                            (unit.name, name): [f"vpto/{unit.name}/{symbol}.pto" for symbol in symbols]
                             for unit in units
-                            if unit.helpers
-                            for func in unit.funcs
+                            for name, symbols in unit.entry_helpers.items()
                         },
                     ),
                 )

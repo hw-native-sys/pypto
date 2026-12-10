@@ -23,6 +23,9 @@ other.
 # Immutable whole-kernel selection, retained through storage and lowering (bool).
 BUFFER_IR_SELECTED_ATTR = "buffer_ir_selected"
 
+# Per-unit PTOAS policy on a kernel or its source CORE_GROUP scope (enum name).
+SYNC_STRATEGY_ATTR = "sync_strategy"
+
 # AIV kernel running on BOTH vector sub-lanes of a mixed kernel (bool).
 DUAL_AIV_DISPATCH_ATTR = "dual_aiv_dispatch"
 
@@ -83,4 +86,5 @@ __all__ = [
     "EXTERNAL_SOURCE_ATTR",
     "REQUIRE_CONTIGUOUS_OPERANDS_ATTR",
     "SPLIT_AIV_ATTR",
+    "SYNC_STRATEGY_ATTR",
 ]

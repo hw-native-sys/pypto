@@ -62,6 +62,7 @@ from pypto.pypto_core.ir import (
     TensorLayout,
     TileLayout,
 )
+from pypto.pypto_core.passes import AutoSyncStrategy
 
 from . import _dump as _dump
 
@@ -589,6 +590,7 @@ __all__ = [
     "ForKind",
     "AccPhase",
     "AtomicType",
+    "AutoSyncStrategy",
     "CachePolicy",
     "KernelType",
     "SyncAllMode",

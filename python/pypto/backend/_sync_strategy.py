@@ -54,20 +54,28 @@ def validate_sync_flags(strategy: AutoSyncStrategy, flags: list[str]) -> None:
             raise ValueError(f"sync_strategy=BUFID requires --pto-arch=a5, got {arches!r}")
 
 
-def write_sync_metadata(pto_path: Path, strategy: AutoSyncStrategy, flags: list[str]) -> None:
+def write_sync_metadata(
+    pto_path: Path, strategy: AutoSyncStrategy, flags: list[str], *, group_scoped_wrappers: bool = False
+) -> None:
     """Persist each unit's requested semantic flags before manual ownership is resolved."""
     validate_sync_flags(strategy, flags)
-    pto_path.with_suffix(".json").write_text(
-        json.dumps({"sync_strategy": strategy.name.lower(), "ptoas_flags": flags}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    data: dict[str, object] = {"sync_strategy": strategy.name.lower(), "ptoas_flags": flags}
+    if group_scoped_wrappers:
+        data["group_scoped_wrappers"] = True
+    pto_path.with_suffix(".json").write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
 def read_sync_metadata(pto_path: Path, legacy_flags: list[str]) -> list[str]:
-    """Restore requested semantic flags, preserving pre-metadata MIX Buffer-ID markers."""
+    """Restore the flags for invoking PTOAS."""
+    flags, _ = read_ptoas_metadata(pto_path, legacy_flags)
+    return flags
+
+
+def read_ptoas_metadata(pto_path: Path, legacy_flags: list[str]) -> tuple[list[str], bool]:
+    """Restore flags and wrapper layout. Older artifacts use flat wrapper paths."""
     path = pto_path.with_suffix(".json")
     if not path.exists():
-        return legacy_flags
+        return legacy_flags, False
     try:
         raw: object = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
@@ -78,7 +86,7 @@ def read_sync_metadata(pto_path: Path, legacy_flags: list[str]) -> list[str]:
         if marked_bufid and name != "bufid":
             raise ValueError("PTO buffer-ID marker conflicts with sync_strategy in metadata")
         if not data and marked_bufid:
-            return legacy_flags
+            return legacy_flags, False
         if name not in ("event", "bufid"):
             raise ValueError(f"sync_strategy must be event or bufid, got {name!r}")
         strategy = AutoSyncStrategy.EVENT if name == "event" else AutoSyncStrategy.BUFID
@@ -91,7 +99,10 @@ def read_sync_metadata(pto_path: Path, legacy_flags: list[str]) -> list[str]:
                 raise ValueError(f"ptoas_flags must contain strings, got {flag!r}")
             flags.append(flag)
         validate_sync_flags(strategy, flags)
-        return flags
+        scoped = data.get("group_scoped_wrappers", False)
+        if not isinstance(scoped, bool):
+            raise ValueError("group_scoped_wrappers must be a boolean")
+        return flags, scoped
     except ValueError as exc:
         raise ValueError(
             f"Invalid PTOAS compile metadata {path}: {exc}; recompile with ir.compile()"

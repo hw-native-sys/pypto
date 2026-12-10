@@ -318,11 +318,43 @@ accept the enum. An explicit compile option alongside an active `PassContext`
 raises an error. Set the policy on the active context when dumping or profiling.
 All three memory planners accept either policy on A5. The JIT cache includes the effective policy, including context selection.
 
+The compile option sets the default for every PTOAS compilation unit (`.pto`).
+To select EVENT for just `project` in a BUFID build, declare the override once
+in its kernel body. An unannotated neighboring kernel still uses BUFID.
+
+```python
+@pl.function(type=pl.FunctionType.InCore)
+def project(self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+    pl.func_attr({"sync_strategy": pl.AutoSyncStrategy.EVENT})
+    tile = pl.load(x, [0, 0], [32, 32])
+    pl.store(pl.add(tile, 1.0), [0, 0], out)
+```
+
+When an orchestration outlines the kernel, put the same choice on its scope:
+
+```python
+with pl.at(level=pl.Level.CORE_GROUP, name_hint="project", sync_strategy=pl.AutoSyncStrategy.EVENT):
+    ...
+```
+
+`pl.AutoSyncStrategy` is the same enum as `passes.AutoSyncStrategy`. Use the
+scope form where orchestration creates a kernel. Inside an existing kernel,
+declare the strategy on the kernel with `pl.func_attr`. This also applies when
+an inline helper introduces the scope.
+
+Omitting the option or passing `None` inherits the strategy declared by the
+Group or another member of the same PTOAS unit. A unit with no declaration
+uses the compile default. Two Groups can reuse the same Cube and Vector functions
+and choose different strategies. A Group that shares an entry with another unit
+stores its wrappers at `kernels/<core>/<group>/<entry>.cpp`. Its sidecar records
+`group_scoped_wrappers: true`, so replay updates only that Group's wrappers.
+
 Every compiled `ptoas/<unit>.pto` has a sibling `<unit>.json` recording
 `sync_strategy` (`event` or `bufid`) and `ptoas_flags` (requested flags including
 level and target, without dump paths). Debug replay restores these flags for
 root and per-rank units. For mixed kernels, `ptoas_buffer_id_sync=True` on
-both peers selects BUFID for their compilation unit, including under EVENT.
+both pipe initializers still selects BUFID for their unit. An explicit EVENT
+on that unit conflicts with this legacy opt-in and raises an error.
 On replay, legacy PTO files with the `// pypto.ptoas_buffer_id_sync` marker
 retain BUFID. Unmarked legacy PTO files use EVENT. Keep each sidecar alongside
 its PTO file. Recompile to change the policy or allocation level.
@@ -333,8 +365,8 @@ its IDs, PyPTO omits automatic insertion. For a mixed unit, PTOAS v0.79 skips
 functions containing a static manual token and allocates IDs for their automatic
 siblings. If a manual function in that unit uses only dynamic IDs, v0.79 can
 allocate a conflicting ID. PyPTO diagnoses this combination at compile and replay.
-To use EVENT instead, recompile with `sync_strategy=passes.AutoSyncStrategy.EVENT` and leave
-`ptoas_buffer_id_sync=False` on both peers.
+To use EVENT for the affected kernel, set its local override to EVENT and
+leave `ptoas_buffer_id_sync=False` on both peers.
 The reproducer is in [PTOAS #1804](https://github.com/hw-native-sys/PTOAS/issues/1804).
 
 ## Which way the layers point

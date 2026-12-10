@@ -12,6 +12,8 @@
 import json
 import os
 import re
+import subprocess
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -25,6 +27,7 @@ from pypto.compile_profiling import StageRecord
 from pypto.ir.compile import _run_pass_pipeline
 from pypto.jit.cache import make_cache_key
 from pypto.jit.decorator import _resolve_compile_request, _resolve_sync_strategy
+from pypto.language.diagnostics import ParserSyntaxError
 from pypto.runtime import CompileOptions, ExecutionMode, RunConfig
 from pypto.runtime.debug import pto_rebuild
 
@@ -40,6 +43,138 @@ class VectorCopy:
             y = pl.add(x, 1.0)
             pl.store(y, [0, 0], b)
         return b
+
+
+@pl.program
+class PerUnitSync:
+    @pl.function(type=pl.FunctionType.InCore)
+    def project(
+        self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+    ) -> pl.Tensor[[32, 32], pl.FP32]:
+        pl.func_attr({"sync_strategy": passes.AutoSyncStrategy.EVENT})
+        tile = pl.load(x, [0, 0], [32, 32])
+        return pl.store(pl.add(tile, 1.0), [0, 0], out)
+
+    @pl.function
+    def main(
+        self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]
+    ) -> pl.Tensor[[32, 32], pl.FP32]:
+        projected = self.project(x, out)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="neighbor"):
+            tile = pl.load(projected, [0, 0], [32, 32])
+            updated = pl.store(pl.add(tile, 2.0), [0, 0], projected)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="finish", sync_strategy=pl.AutoSyncStrategy.BUFID):
+            tile = pl.load(updated, [0, 0], [32, 32])
+            result = pl.store(pl.add(tile, 3.0), [0, 0], updated)
+        return result
+
+
+def test_unit_declarations_round_trip():
+    printed = ir.python_print(PerUnitSync)
+    assert "pl.AutoSyncStrategy.EVENT" in printed
+    assert "sync_strategy=pl.AutoSyncStrategy.BUFID" in printed
+    ir.assert_structural_equal(PerUnitSync, pl.parse_program(printed))
+
+
+def test_none_inherits_and_invalid_placements_fail():
+    printed = ir.python_print(PerUnitSync, format=False)
+    inherited = pl.parse_program(
+        printed.replace("pl.AutoSyncStrategy.EVENT", "None").replace("pl.AutoSyncStrategy.BUFID", "None")
+    )
+    assert "sync_strategy" not in ir.python_print(inherited)
+    with pytest.raises(ParserSyntaxError, match="AutoSyncStrategy"):
+        pl.parse_program(printed.replace("pl.AutoSyncStrategy.BUFID", "True"))
+    with pytest.raises(ParserSyntaxError, match="requires level=pl.Level.CORE_GROUP"):
+        pl.parse_program(
+            printed.replace(
+                "with pl.at(level=pl.Level.CORE_GROUP, sync_strategy",
+                "with pl.at(level=pl.Level.CHIP, sync_strategy",
+            )
+        )
+
+
+@pytest.mark.parametrize("kind", ["InCore", "AIC", "AIV", "Group", "Spmd"])
+def test_scope_override_inside_device_function_is_rejected(kind):
+    with pytest.raises(ParserSyntaxError, match="must define a kernel from orchestration"):
+        pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.{kind})
+    def kernel(self, x: pl.Tensor[[32, 32], pl.FP32]):
+        with pl.at(level=pl.Level.CORE_GROUP, sync_strategy=pl.AutoSyncStrategy.EVENT):
+            pl.store(pl.load(x, [0, 0], [32, 32]), [0, 0], x)
+""")
+
+
+@pytest.mark.parametrize("caller", ["InCore", "Orchestration"])
+def test_inline_scope_override_uses_call_site_placement(tmp_path, caller):
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.Inline)
+    def helper(self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="copy", sync_strategy=pl.AutoSyncStrategy.BUFID):
+            pl.store(pl.load(x, [0, 0], [32, 32]), [0, 0], out)
+
+    @pl.function(type=pl.FunctionType.{caller})
+    def main(self, x: pl.Tensor[[32, 32], pl.FP32], out: pl.Out[pl.Tensor[[32, 32], pl.FP32]]):
+        self.helper(x, out)
+""")
+    error = pytest.raises(ValueError, match="Set sync_strategy on the enclosing kernel with pl.func_attr")
+    # The round-trip instrument reparses the inlined DSL before the outlining pass runs.
+    with passes.PassContext([]), error if caller == "InCore" else nullcontext():
+        ir.compile(program, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), skip_ptoas=True)
+    if caller == "Orchestration":
+        assert "// pypto.ptoas_buffer_id_sync" in (tmp_path / "kernels/aiv/copy.pto").read_text()
+
+
+def test_local_bufid_rejects_a3_raw_emission(tmp_path):
+    with pytest.raises(RuntimeError, match="sync_strategy=BUFID requires Ascend950"):
+        ir.compile(
+            PerUnitSync,
+            backend_type=BackendType.Ascend910,
+            output_dir=str(tmp_path),
+            dump_passes=False,
+            skip_ptoas=True,
+        )
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("default", [passes.AutoSyncStrategy.EVENT, passes.AutoSyncStrategy.BUFID])
+def test_compile_and_replay_select_one_strategy_per_unit(tmp_path, monkeypatch, default):
+    binary = pto_backend._find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is required to verify per-unit compilation and replay")
+    event, bufid = "--enable-insert-sync", "--enable-bufid_sync"
+    expected = {
+        "project": [event],
+        "neighbor": [bufid if default == passes.AutoSyncStrategy.BUFID else event],
+        "finish": [bufid],
+    }
+    commands = {}
+    run = subprocess.run
+
+    def record(cmd, *args, **kwargs):
+        if cmd[0] == binary and "-o" in cmd and str(cmd[1]).endswith(".pto"):
+            commands[Path(cmd[1]).stem] = [flag for flag in cmd if flag in (event, bufid)]
+        return run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    with passes.PassContext([], sync_strategy=default):
+        ir.compile(
+            PerUnitSync, backend_type=BackendType.Ascend950, output_dir=str(tmp_path), dump_passes=False
+        )
+    assert commands == expected
+    for pto in (tmp_path / "ptoas").glob("*.pto"):
+        strategy = "bufid" if expected[pto.stem] == [bufid] else "event"
+        assert json.loads(pto.with_suffix(".json").read_text())["sync_strategy"] == strategy
+        # Rebuild the edited modules outside their original compilation context.
+        with pto.open("a") as f:
+            f.write("\n// Replay this unit.\n")
+        os.utime(pto.with_suffix(".cpp"), (1, 1))
+    commands.clear()
+    assert {Path(path).stem for path in pto_rebuild.rebuild_kernel_cpp_from_pto(tmp_path)} == expected.keys()
+    assert commands == expected
 
 
 @pytest.mark.parametrize("strategy", list(passes.AutoSyncStrategy.__members__.values()))
@@ -338,7 +473,7 @@ def test_bufid_policy_preserves_manual_aic_handoff(tmp_path, dynamic):
 @pytest.mark.parametrize("grouped", [False, True])
 def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, ascend_backend, grouped):
     monkeypatch.setattr(pto_backend, "_generate_kernel_wrapper", lambda *args, **kwargs: "wrapped")
-    monkeypatch.setattr(pto_backend, "_get_kernel_output_path", lambda f, _: f"kernels/{f.name}.cpp")
+    monkeypatch.setattr(pto_backend, "_get_kernel_output_path", lambda f, *_: f"kernels/{f.name}.cpp")
     monkeypatch.setattr(pto_backend, "_uses_spmd_block_ops", lambda _: False)
     seen = []
 
@@ -353,8 +488,7 @@ def test_grouped_and_single_unit_persist_the_same_policy(tmp_path, monkeypatch, 
     if grouped:
         pto_backend._emit_group_output(
             files,
-            "group",
-            funcs,
+            pto_backend._CodegenUnit("group", "module {}", funcs, True, StageRecord(name="test", start=0)),
             "module {}",
             str(tmp_path),
             False,
@@ -465,6 +599,7 @@ def test_legacy_metadata_defaults_to_event(tmp_path, metadata):
         '{"sync_strategy": "unified"}',
         '{"sync_strategy": "bufid"}',
         '{"ptoas_flags": "bad"}',
+        '{"sync_strategy": "event", "group_scoped_wrappers": "false"}',
         '{"sync_strategy": "event", "ptoas_flags": ["--enable-bufid_sync"]}',
     ],
 )

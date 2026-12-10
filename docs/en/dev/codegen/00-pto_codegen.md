@@ -52,10 +52,13 @@ Codegen must be a **strict 1-to-1 translation** from IR to generated code. Each 
 
 ### Synchronization selection
 
-An outlined mixed A5 kernel uses event synchronization by default. Set
-`ptoas_buffer_id_sync=True` in both `aic_initialize_pipe` and
-`aiv_initialize_pipe` to select automatic Buffer-ID synchronization. The
-emitted PTO records the selection for artifact rebuilds. Set
+An A5 kernel, its outlining `CORE_GROUP` scope, or its Group can select EVENT or
+BUFID for the whole PTOAS unit. All entries inherit that choice. A unit without
+a declaration uses the compile default. Each unit records its choice for rebuilds.
+[Per-kernel synchronization](../08-entry-points.md#automatic-synchronization-with-sync_strategy)
+
+Existing mixed kernels can still select BUFID with `ptoas_buffer_id_sync=True`
+on both `aic_initialize_pipe` and `aiv_initialize_pipe`. Set
 `ptoas_plan_memory=True` on both initializers to delegate on-chip memory
 planning to PTOAS at `--pto-level=level2`.
 

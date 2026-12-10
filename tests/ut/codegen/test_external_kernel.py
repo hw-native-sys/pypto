@@ -34,7 +34,7 @@ def _write_kernel(tmp_path: Path) -> Path:
     return src
 
 
-def _build_mixed_program(cpp: Path):
+def _build_mixed_program(cpp: Path, *, sync_strategy: passes.AutoSyncStrategy | None = None):
     """AIC + AIV external members combined via a Group, driven by orchestration."""
 
     @pl.program
@@ -59,6 +59,7 @@ def _build_mixed_program(cpp: Path):
             a: pl.Tensor[[128, 128], pl.FP16],
             out: pl.Out[pl.Tensor[[128, 128], pl.FP16]],
         ) -> pl.Tensor[[128, 128], pl.FP16]:
+            pl.func_attr({"sync_strategy": sync_strategy})
             r = self.K_AIC(a, out)
             self.K_AIV(a, out)
             return r
@@ -135,6 +136,12 @@ def test_all_external_graph_emits_manifest_when_ptoas_is_skipped(tmp_path):
     config = (out_dir / "kernel_config.py").read_text()
     assert config.count('"external": True') == 2
     assert not (out_dir / "kernels").exists()
+
+
+def test_external_group_has_no_ptoas_unit_for_a_sync_override(tmp_path):
+    program = _build_mixed_program(_write_kernel(tmp_path), sync_strategy=pl.AutoSyncStrategy.EVENT)
+    with pytest.raises(RuntimeError, match="External group 'K' has no PTOAS compilation unit"):
+        ir_compile(program, skip_ptoas=True, output_dir=str(tmp_path / "build"))
 
 
 def test_external_source_requires_aic_or_aiv(tmp_path):
