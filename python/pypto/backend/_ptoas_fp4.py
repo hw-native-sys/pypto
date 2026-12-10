@@ -41,6 +41,8 @@ _verified_binaries: set[tuple[str, int, int]] = set()
 # Cube tile operands describe logical [32,128] @ [128,64], while PyPTO
 # keeps carrier dimensions internally. Older assemblers doubled those logical
 # dimensions in EmitC. Probe both formats and all MX instructions.
+# PTOAS 0.81 requires a locally allocated scale to have a locally allocated payload.
+# Since %a and %b are arguments, pass their paired scales %as and %bs as arguments too.
 _PROBE = (
     "!A = !pto.tile_buf<loc=left, dtype=!pto.f4E2M1x2, rows=32, cols=128, "
     "v_row=32, v_col=128, blayout=col_major, slayout=row_major, fractal=512, pad=0>\n"
