@@ -23,7 +23,6 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.platforms("a2a3", reason="Torch KERNEL SHMEM requires the onboard a2a3 runtime")
 @pytest.mark.skipif(
     os.environ.get("WORLD_SIZE") != "2" or not os.environ.get("PYPTO_SHMEM_EAGER_ARTIFACTS"),
     reason="requires torchrun with two allocated NPUs and CPU-prepared artifacts",
@@ -38,8 +37,6 @@ def test_existing_eager_worker_can_compute_communicate_and_compute(monkeypatch):
             str(path),
             "--artifacts",
             os.environ["PYPTO_SHMEM_EAGER_ARTIFACTS"],
-            "--runtime",
-            os.environ.get("PYPTO_SHMEM_RUNTIME", "tensormap_and_ringbuffer"),
             "--iterations",
             "3",
         ],
