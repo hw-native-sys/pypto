@@ -237,7 +237,7 @@ def test_uncalled_collective_does_not_provision_domains(
             target: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[2, 16], pl.BF16]:
-            return pld.tensor.allgather(inp, target, signal, engine=pld.CommEngine.CCU)
+            return pld.tensor.allgather(inp, target, signal, engine=pld.CommEngine.CCU_SCHED)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -311,6 +311,102 @@ def test_uncalled_collective_does_not_provision_domains(
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("mode", ["sched", "ms"])
+@pytest.mark.parametrize(("transfer", "workspace"), [("put_async", "urma"), ("put", "mte")])
+@pytest.mark.parametrize("shared", [False, True], ids=["independent", "shared"])
+def test_ccu_and_transfer_require_dedicated_domains(ascend_backend, mode, transfer, workspace, shared):
+    # All four windows have identical device coverage. The transfer reads the CCU
+    # input locally; only its remote destination imposes a transfer-engine requirement.
+    program = pl.parse_program(f"""
+@pl.program
+class P:
+    @pl.function(type=pl.FunctionType.InCore)
+    def put(self, dst: pld.DistributedTensor[[1, 64], pl.BF16], src: pld.DistributedTensor[[1, 64], pl.BF16]):
+        peer = 1 - pld.rank(pld.get_comm_ctx(dst))
+        pld.tensor.{transfer}(dst, peer, src)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, x: pld.DistributedTensor[[1, 64], pl.BF16],
+             remote: pld.DistributedTensor[[1, 64], pl.BF16],
+             y: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
+             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
+        y = pld.tensor.allgather(x, y, sig, engine=pld.CommEngine.CCU_{mode.upper()})
+        self.put(remote, x)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self):
+        x_buf = pld.alloc_window_buffer(128)
+        y_buf = pld.alloc_window_buffer(256)
+        sig_buf = pld.alloc_window_buffer(8)
+        remote_buf = pld.alloc_window_buffer(128)
+        for r in pl.range(2):
+            x = pld.window(x_buf, [1, 64], dtype=pl.BF16)
+            remote = pld.window({"x_buf" if shared else "remote_buf"}, [1, 64], dtype=pl.BF16)
+            y = pld.window(y_buf, [2, 64], dtype=pl.BF16)
+            sig = pld.window(sig_buf, [2, 1], dtype=pl.INT32)
+            self.chip(x, remote, y, sig, worker=r)
+""")
+    lowered = passes.lower_l2_tensor_collectives()(passes.convert_to_ssa()(program))
+    materialize = passes.materialize_comm_domain_scopes()
+    if shared:
+        with pytest.raises(
+            ValueError, match=f"x_buf.*cannot combine {workspace.upper()} and CCU_{mode.upper()}"
+        ):
+            materialize(lowered)
+        return
+    after = materialize(lowered)
+    ccu, other = _get_comm_domain_scopes(_get_func(after, "host"))
+    assert list(ccu.devices) == list(other.devices) == [0, 1]
+    assert list(ccu.engines) == ["ccu"] and ccu.attrs["ccu_mode"] == mode
+    assert [slot.base.name_hint.split("__ssa")[0] for slot in ccu.slots] == ["x_buf", "y_buf", "sig_buf"]
+    assert list(other.engines) == (["urma"] if workspace == "urma" else [])
+    assert "ccu_mode" not in other.attrs
+    assert [slot.base.name_hint.split("__ssa")[0] for slot in other.slots] == ["remote_buf"]
+    ir.assert_structural_equal(after, materialize(after))
+
+    # Saved IR may already have registrations and a single CCU scope containing
+    # both sets of slots. Repartitioning must retain the registrations and keep
+    # the CCU workspace and mode off the transfer-only scope.
+    def merge_scopes(workspaces):
+        host = _get_func(after, "host")
+        scope = ir.CommDomainScopeStmt(
+            ccu.devices,
+            [*ccu.slots, *other.slots],
+            ccu.name_hint,
+            body=other.body,
+            span=ccu.span,
+            engines=workspaces,
+        )
+        merged_host = ir.Function(
+            host.name,
+            host.params,
+            host.return_types,
+            scope,
+            host.span,
+            type=host.func_type,
+            level=host.level,
+            role=host.role,
+        )
+        return ir.Program(
+            [merged_host if f.name == host.name else f for f in after.functions.values()],
+            after.name,
+            after.span,
+        )
+
+    restored = materialize(merge_scopes(["ccu"]))
+    split = _get_comm_domain_scopes(_get_func(restored, "host"))
+    assert [(s.engines, s.attrs.get("ccu_mode")) for s in split] == [
+        (ccu.engines, mode),
+        (other.engines, None),
+    ]
+
+    # An explicit workspace for an opaque operation cannot be associated with a
+    # particular slot. Binding must reject the unresolved mix before codegen.
+    with pytest.raises(ValueError, match="requires a dedicated CCU workspace"):
+        materialize(merge_scopes(["sdma", "ccu"]))
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     @pl.program
     class Before:
@@ -321,7 +417,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+            dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def transfer(self, dst: pld.DistributedTensor[[1, 16], pl.BF16], src: pl.Tensor[[1, 16], pl.BF16]):
@@ -344,7 +440,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.CCU)
-        def __ccu_allgather_bf16_p2_2_16(
+        def __ccu_allgather_bf16_p2_2_16_sched(
             self,
             data: pld.DistributedTensor[[1, 16], pl.BF16],
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
@@ -352,13 +448,13 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
-                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2",
+                    "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp=2,ccu_mode=sched",
                 }
             )
             return dst
 
         @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
-        def __builtin_allgather_ccu__bf16_p2_2_16(
+        def __builtin_allgather_ccu__bf16_p2_2_16_sched(
             self,
             data: pld.DistributedTensor[[1, 16], pl.BF16],
             dst: pl.InOut[pld.DistributedTensor[[2, 16], pl.BF16]],
@@ -368,7 +464,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             pl.func_attr(
                 {"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather", "buffer_ir_selected": False}
             )
-            self.__ccu_allgather_bf16_p2_2_16(data, dst)
+            self.__ccu_allgather_bf16_p2_2_16_sched(data, dst)
             return dst
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -379,7 +475,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
             sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
             order = pl.tensor.create([1], dtype=pl.UINT8, layout=pl.TensorLayout.ND)
-            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16(
+            _gathered = self.__builtin_allgather_ccu__bf16_p2_2_16_sched(
                 src, dst, sig, order, attrs={"core_num": pl.const(1, pl.INDEX)}
             )
 
@@ -393,6 +489,7 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                 name="comm_d0",
                 devices=[0, 1],
                 engines=["ccu"],
+                attrs={"ccu_mode": "sched"},
                 slots=[
                     pl._dump.window_buffer("a__ssa_v0_window", base="a", size=32),
                     pl._dump.window_buffer("b__ssa_v0_window", base="b", size=64),
@@ -410,14 +507,14 @@ def test_ccu_workspace_follows_the_dispatched_domain(ascend_backend):
                         "pld.system.register_ccu",
                         [a],
                         pl._dump.CcuRegistration,
-                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16_sched", "chip_callee": "gather"},
                         attrs={"worker": pl.const(0, pl.INDEX)},
                     )
                     reg1 = pl._dump.call(
                         "pld.system.register_ccu",
                         [a],
                         pl._dump.CcuRegistration,
-                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16", "chip_callee": "gather"},
+                        kwargs={"callee": "__ccu_allgather_bf16_p2_2_16_sched", "chip_callee": "gather"},
                         attrs={"worker": pl.const(1, pl.INDEX)},
                     )
                     b = pl._dump.alloc_window_buffer(64, name="b")

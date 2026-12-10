@@ -12,9 +12,10 @@
 // Generated native module. Simpler supplies the manifest identity header.
 #include <array>
 #include <cstring>
+#include <optional>
 #include <vector>
 #include "ccu_manifest_identity.h"
-#include "allgather_schedule.hpp"
+#include "allgather_schedule_{{ccu_mode}}.hpp"
 #include "hcomm/ccu/ccu_primitives.hpp"
 #include "hcomm/ccu/ccu_res.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
@@ -25,7 +26,9 @@
 namespace {
 namespace ccu = AscendC::ccu;
 constexpr uint32_t kRanks = {{nranks_cpp}};
-constexpr uint32_t kWords = 9 + 3 * kRanks;
+constexpr uint32_t kWords = 10 + 3 * kRanks;
+constexpr uint32_t kEventBits = 16;
+constexpr uint32_t kPeerGroups = (kRanks + kEventBits - 1) / kEventBits;
 // Requests sharing a channel are serialized; callable-local IDs may differ across peers.
 constexpr uint32_t kNotifyIndex = 0;
 static_assert(kRanks >= 2 && kRanks <= SIMPLER_CCU_MAX_RANKS);
@@ -40,17 +43,18 @@ void Check(CcuResult result) {
 // Original portions Copyright (c) 2025 Huawei Technologies Co., Ltd.
 // Distributed under CANN Open Software License Agreement Version 2.0.
 
-// Reuse one event array for sequential requests, segments and both LoopGroups.
-// HBM reserves no CcuBuffer/MS resources. Loop address slots 0/1 are distinct
-// from stable request bases; LoopGroup advances the former in hardware.
 class HbmAllGather {
  public:
   explicit HbmAllGather(const SimplerCcuRegistrationBinding* binding)
-      : binding_(binding), events_(pypto_ccu::kLanes) {}
+      : binding_(binding),
+        events_(pypto_ccu::kLanes),
+        buffers_(pypto_ccu::kLanes * pypto_ccu::kMsBankStride) {
+    if constexpr (pypto_ccu::kDirectHbm) peer_events_.emplace(kPeerGroups);
+  }
 
-  void Emit(std::array<ccu::Variable, kWords>& words, ccu::Variable segment_offset,
-            ccu::Variable addr_offset, ccu::Variable iterations,
-            ccu::Variable parallel, ccu::Variable residual) {
+  void Emit(ccu::Array<ccu::Variable>& words, ccu::Variable segment_offset,
+            ccu::Variable addr_offset, ccu::Variable iterations, ccu::Variable parallel,
+            ccu::Variable residual, ccu::Variable covered, ccu::Variable bytes) {
     ccu::LocalAddr stable_input;
     std::array<ccu::LocalAddr, kRanks> stable_output;
     stable_input.addr = words[0];
@@ -62,26 +66,40 @@ class HbmAllGather {
       stable_output[rank].addr += segment_offset;
       stable_output[rank].token = words[10 + 3 * rank];
     }
+    std::array<uint16_t, kPeerGroups> pending{};
+    if constexpr (pypto_ccu::kDirectHbm) {
+      // Separate completion events let peer writes overlap the local copy.
+      std::array<ccu::RemoteAddr, kRanks> destinations;
+      for (uint32_t peer = 0; peer < kRanks; ++peer) {
+        if (peer == binding_->rank_id) continue;
+        const uint32_t group = peer / kEventBits;
+        const auto mask = static_cast<uint16_t>(1u << (peer % kEventBits));
+        destinations[peer].addr = stable_output[peer].addr;
+        destinations[peer].token = stable_output[peer].token;
+        Check(ccu::Write(binding_->channels[peer], destinations[peer], stable_input, bytes,
+                         (*peer_events_)[group], mask));
+        pending[group] |= mask;
+      }
+    }
     auto bind_chunk = [&](uint32_t slot, ccu::Variable offset, ccu::Variable length) {
       source_[slot].addr = stable_input.addr + offset;
       source_[slot].token = stable_input.token;
-      for (uint32_t rank = 0; rank < kRanks; ++rank) {
-        // Resolve window slots to domain peers before constructing the Func:
-        // HCOMM does not permit CCU_IF inside a Loop body.
-        for (uint32_t peer = 0; peer < kRanks; ++peer) {
-          CCU_IF(words[11 + 3 * rank] == peer) {
-            local_[slot][peer].addr = stable_output[rank].addr + offset;
-            local_[slot][peer].token = stable_output[rank].token;
-            remote_[slot][peer].addr = stable_output[rank].addr + offset;
-            remote_[slot][peer].token = stable_output[rank].token;
-          }
+      // The AIV wrapper writes window descriptors in domain-rank order.
+      for (uint32_t peer = 0; peer < kRanks; ++peer) {
+        if constexpr (pypto_ccu::kDirectHbm) {
+          if (peer != binding_->rank_id) continue;
+        }
+        local_[slot][peer].addr = stable_output[peer].addr + offset;
+        local_[slot][peer].token = stable_output[peer].token;
+        if constexpr (!pypto_ccu::kDirectHbm) {
+          remote_[slot][peer].addr = stable_output[peer].addr + offset;
+          remote_[slot][peer].token = stable_output[peer].token;
         }
       }
       length_[slot] = length;
     };
     auto emit_chunk = [&](uint32_t slot) { EmitChunk(slot); };
 
-    // Main: 16 lanes, 32 KiB between lanes, 512 KiB between loop iterations.
     CCU_IF(iterations != 0) {
       ccu::Variable zero, length, loop_param, parallel_cfg, offset_cfg;
       zero = 0;
@@ -96,30 +114,54 @@ class HbmAllGather {
       std::vector<ccu::Loop> loops{loop};
       ccu::LoopGroup main_group(parallel_cfg, offset_cfg, 1, loops);
     }
-    // Remainder: residual first, then n full chunks. Rebind from stable bases;
-    // never reuse the address state advanced by main_group. Separate Loop
-    // objects are mandatory: a Loop cannot belong to multiple LoopGroups.
+    // Rebind from stable bases and create a new Loop for this group.
     CCU_IF(parallel != 0) {
-      bind_chunk(0, addr_offset, residual);
-      ccu::Variable full_offset, full_length, residual_param, full_param, offset_cfg;
-      full_offset = addr_offset + residual;
-      full_length = pypto_ccu::kChunkBytes;
-      bind_chunk(1, full_offset, full_length);
-      ccu::Func residual_body([&emit_chunk]() { emit_chunk(0); });
-      ccu::Func full_body([&emit_chunk]() { emit_chunk(1); });
-      residual_param = pypto_ccu::EncodeLoopParam(0, 1);
-      full_param = pypto_ccu::EncodeLoopParam(0, 1);
-      ccu::Loop residual_loop(residual_param, residual_body);
-      ccu::Loop full_loop(full_param, full_body);
+      ccu::Variable length, loop_param, offset_cfg;
+      length = pypto_ccu::kChunkBytes;
+      bind_chunk(0, addr_offset, length);
+      ccu::Func body([&emit_chunk]() { emit_chunk(0); });
+      loop_param = pypto_ccu::EncodeLoopParam(0, 1);
+      ccu::Loop loop(loop_param, body);
       offset_cfg = pypto_ccu::EncodeOffsetParam();
-      std::vector<ccu::Loop> loops{residual_loop, full_loop};
-      ccu::LoopGroup remainder_group(parallel, offset_cfg, 2, loops);
+      std::vector<ccu::Loop> loops{loop};
+      ccu::LoopGroup remainder_group(parallel, offset_cfg, 1, loops);
+    }
+    // A single chunk bypasses LoopGroup because repeatNum = 0 is invalid.
+    auto emit_direct = [&](ccu::Variable offset, ccu::Variable length) {
+      bind_chunk(0, offset, length);
+      emit_chunk(0);
+    };
+    CCU_IF(parallel == 0) {
+      CCU_IF(covered != 0) {
+        ccu::Variable length;
+        length = pypto_ccu::kChunkBytes;
+        emit_direct(addr_offset, length);
+      }
+    }
+    CCU_IF(residual != 0) {
+      ccu::Variable tail;
+      tail = addr_offset + covered;
+      emit_direct(tail, residual);
+    }
+    if constexpr (pypto_ccu::kDirectHbm) {
+      for (uint32_t group = 0; group < kPeerGroups; ++group) {
+        if (pending[group] != 0) Check(ccu::EventWait((*peer_events_)[group], pending[group]));
+      }
     }
   }
 
  private:
   void EmitChunk(uint32_t slot) {
     const auto event = events_[slot];
+    // SCHED uses MS only for the local copy.
+    ccu::CcuBuffer& bank = buffers_[slot * pypto_ccu::kMsBankStride];
+    Check(ccu::LocalCopy(bank, source_[slot], length_[slot], event, 1));
+    Check(ccu::EventWait(event, 1));
+    if constexpr (pypto_ccu::kDirectHbm) {
+      Check(ccu::LocalCopy(local_[slot][binding_->rank_id], bank, length_[slot], event, 1));
+      Check(ccu::EventWait(event, 1));
+      return;
+    }
     // Transfer masks describe destinations, independently of LoopGroup lanes.
     // Drain each group of 16 destinations before reusing that lane's event.
     for (uint32_t begin = 0; begin < kRanks; begin += 16) {
@@ -127,10 +169,10 @@ class HbmAllGather {
       for (uint32_t peer = begin; peer < end; ++peer) {
         const auto bit = static_cast<uint16_t>(1u << (peer - begin));
         if (peer == binding_->rank_id) {
-          Check(ccu::LocalCopy(local_[slot][peer], source_[slot], length_[slot], event, bit));
+          Check(ccu::LocalCopy(local_[slot][peer], bank, length_[slot], event, bit));
         } else {
-          Check(ccu::Write(binding_->channels[peer], remote_[slot][peer], source_[slot],
-                           length_[slot], event, bit));
+          Check(ccu::Write(binding_->channels[peer], remote_[slot][peer], bank, length_[slot],
+                           event, bit));
         }
       }
       Check(ccu::EventWait(event, static_cast<uint16_t>((1u << (end - begin)) - 1)));
@@ -138,6 +180,8 @@ class HbmAllGather {
   }
   const SimplerCcuRegistrationBinding* binding_;
   ccu::Array<ccu::Event> events_;
+  std::optional<ccu::Array<ccu::Event>> peer_events_;
+  ccu::Array<ccu::CcuBuffer> buffers_;
   std::array<ccu::LocalAddr, 2> source_;
   std::array<std::array<ccu::LocalAddr, kRanks>, 2> local_;
   std::array<std::array<ccu::RemoteAddr, kRanks>, 2> remote_;
@@ -160,24 +204,15 @@ int32_t AllGather(const SimplerCcuRegistrationBinding *binding) noexcept {
     // normal shutdown must not wait for this resident loop to return naturally.
     CCU_WHILE(service != 0) {
       Check(ccu::EventWait(trigger, 1));
-      std::array<ccu::Variable, kWords> words;
-      for (uint32_t i = 0; i < words.size(); ++i) {
-        ccu::Variable offset, address;
-        offset = uint64_t{i} * sizeof(uint64_t);
-        address = launch[0] + offset;
-        Check(ccu::Load(address, words[i]));
-      }
+      ccu::Array<ccu::Variable> words(kWords);
+      Check(ccu::Load(launch[0], words, kWords));
       // Publish to ALL peers before waiting on any. Pairwise record/wait
       // interleaving can deadlock when rank order differs between domains.
       auto notify = [&](uint16_t mask, bool record) {
-        for (uint32_t slot = 0; slot < kRanks; ++slot) {
-          for (uint32_t peer = 0; peer < binding->rank_count; ++peer) {
-            if (peer == binding->rank_id) continue;
-            CCU_IF(words[11 + 3 * slot] == peer) {
-              if (record) Check(ccu::NotifyRecord(binding->channels[peer], kNotifyIndex, mask));
-              else Check(ccu::NotifyWait(binding->channels[peer], kNotifyIndex, mask));
-            }
-          }
+        for (uint32_t peer = 0; peer < binding->rank_count; ++peer) {
+          if (peer == binding->rank_id) continue;
+          if (record) Check(ccu::NotifyRecord(binding->channels[peer], kNotifyIndex, mask));
+          else Check(ccu::NotifyWait(binding->channels[peer], kNotifyIndex, mask));
         }
       };
       notify(1, true);
@@ -191,16 +226,20 @@ int32_t AllGather(const SimplerCcuRegistrationBinding *binding) noexcept {
       // A5 supports the immediate-zero test; avoid variable-to-variable branches.
       CCU_WHILE(segment != 0) {
         constexpr auto full = pypto_ccu::CalcGoSize(pypto_ccu::kSegmentBytes);
-        ccu::Variable offset, iterations, parallel, residual;
+        ccu::Variable offset, iterations, parallel, residual, covered;
         offset = full.addr_offset;
         iterations = full.iterations;
         parallel = full.parallel;
         residual = full.residual;
-        hbm.Emit(words, segment_offset, offset, iterations, parallel, residual);
+        covered = full.tail_skip;
+        hbm.Emit(words, segment_offset, offset, iterations, parallel, residual, covered, segment_bytes);
         segment_offset = segment_offset + segment_bytes;
         segment = segment + decrement;
       }
-      hbm.Emit(words, segment_offset, words[5], words[6], words[7], words[8]);
+      auto tail_bytes = words[kWords - 1];
+      CCU_IF(tail_bytes != 0) {
+        hbm.Emit(words, segment_offset, words[5], words[6], words[7], words[8], words[2], tail_bytes);
+      }
       notify(2, true);
       notify(2, false);
       Check(ccu::EventRecord(done, 1));

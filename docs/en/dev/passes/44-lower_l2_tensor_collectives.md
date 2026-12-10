@@ -274,7 +274,7 @@ calls are unsupported. See the [user contract](../../user/distributed/20-all_to_
 
 ## CCU allgather
 
-`engine=pld.CommEngine.CCU` lowers Ascend950 CHIP BF16 allgather to an AIV wrapper and a
+`pld.CommEngine.CCU_SCHED` and `pld.CommEngine.CCU_MS` lower Ascend950 CHIP BF16 allgather to an AIV wrapper and a
 `FunctionType.CCU` native builtin declaration. Supported operands are window
 input `[1, N]`, target `[NR, N]`, and INT32 signal `[NR, 1]`, with full contiguous
 ND views, static positive shapes, and 2–64 ranks. Calls must form a straight-line
@@ -295,6 +295,11 @@ pack it. Directions and dependencies are derived before domain materialization.
 `MaterializeDistTensorCtx` appends one context per DistributedTensor, including
 all three wrapper windows. These compiler-added contexts are excluded from the
 native algorithm parameter pack; the wrapper has seven parameters in total.
+
+`engine=pld.CommEngine.CCU_SCHED` writes directly to peer HBM.
+`engine=pld.CommEngine.CCU_MS` stages data in CCU MS before writing to peer HBM.
+The selected engine determines both the generated schedule and the Simpler communication domain's mode.
+Independent windows can use different modes on the same workers.
 
 ### Domain registration
 
@@ -370,17 +375,19 @@ including when DFX is enabled. On device,
 by context and the local mission by ID. Task dependencies serialize repeated
 requests that share the mission.
 
-Requests retain `9 + 3 * NR` uint64 words, aligned to 64 bytes: input address/token,
-byte count, source row byte offset, segment count, four GoSize values, then each
-destination's address/token and **domain-logical rank**. Peers use ordinary scalar
+Each request loads `10 + 3 * NR` uint64 words in one batch from a 64-byte-aligned
+parameter buffer. The words describe the input address/token, tail offset, source
+row offset, segment count, four GoSize values, each destination address/token and
+**domain-logical rank**, and the final segment size. Peers use ordinary scalar
 arguments; `PeerRank` conversion is removed. Registration channels are indexed
 in domain-logical order, including local-copy selection. Each destination is
 resolved before constructing the HCOMM LoopGroups because their bodies permit
 transfers and waits but forbid `CCU_IF`.
 
-The HBM algorithm retains 32 KiB chunks, 16 lanes, 4 GiB segmentation, separate
-main/remainder LoopGroups, readiness/completion handshakes and the resident
-trigger loop. After requests complete and become visible, simpler must stop and
+CCU_MS broadcasts 4 KiB chunks with 128 lanes and segments inputs at 4 GiB.
+CCU_SCHED writes directly to remote HBM and uses 32 KiB chunks with eight
+lanes for the local copy. Both use separate main and remainder LoopGroups,
+readiness/completion handshakes and the resident trigger loop. After requests complete and become visible, simpler must stop and
 confirm quiescence before releasing per-run state. No static request count or
 user EXIT request is introduced.
 

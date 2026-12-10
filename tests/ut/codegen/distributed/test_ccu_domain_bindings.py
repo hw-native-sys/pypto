@@ -21,7 +21,13 @@ from pypto.pypto_core.backend import BackendType
 
 
 def overlapping_domains(
-    *, bad_signal=False, missing_rank=False, cyclic_order=False, submit=False, two_domains=False
+    *,
+    bad_signal=False,
+    missing_rank=False,
+    cyclic_order=False,
+    submit=False,
+    two_domains=False,
+    mixed_modes=False,
 ):
     functions = []
     groups = {0: ("a", "z"), 1: ("a", "b", "z"), 2: ("b", "z")}
@@ -29,6 +35,8 @@ def overlapping_domains(
         groups = {0: ("z",), 1: ("b", "z"), 2: ("b", "z")}
     if cyclic_order:
         groups = {0: ("a", "z"), 1: ("b", "a", "z"), 2: ("z", "b")}
+    if mixed_modes:
+        groups = {0: ("a", "b"), 1: ("a", "b")}
     for rank, names in groups.items():
         inputs = []
         writable = []
@@ -43,9 +51,10 @@ def overlapping_domains(
             signal = "b_sig" if bad_signal and rank == 1 and name == "a" else f"{name}_sig"
             if missing_rank and rank == 2 and name == "z":
                 continue
+            engine = "CCU_MS" if mixed_modes and name == "b" else "CCU_SCHED"
             calls.append(
                 f"{name}_dst = pld.tensor.allgather({name}_src, {name}_dst, {signal}, "
-                "engine=pld.CommEngine.CCU)"
+                f"engine=pld.CommEngine.{engine})"
             )
         functions.append(
             "    @pl.function(type=pl.FunctionType.Orchestration)\n"
@@ -100,6 +109,60 @@ def _compile(program, output):
             dump_passes=True,
             distributed_config=DistributedConfig(device_ids=[0, 1, 2], num_sub_workers=0),
         )
+
+
+def test_mixed_ccu_modes_split_domains_with_the_same_workers(tmp_path):
+    _compile(overlapping_domains(mixed_modes=True), tmp_path)
+    host = (tmp_path / "orchestration/host_orch.py").read_text()
+    tree = ast.parse(host)
+    modes = {}
+    for block in (node for node in ast.walk(tree) if isinstance(node, ast.With)):
+        context = block.items[0]
+        assert isinstance(context.context_expr, ast.Call)
+        engines = next(kw.value for kw in context.context_expr.keywords if kw.arg == "workspace_engines")
+        assert isinstance(engines, ast.Call)
+        ccu = next(kw.value for kw in engines.keywords if kw.arg == "ccu")
+        assert isinstance(ccu, ast.Call)
+        mode = next(kw.value for kw in ccu.keywords if kw.arg == "mode")
+        assert isinstance(context.optional_vars, ast.Name) and isinstance(mode, ast.Constant)
+        modes[context.optional_vars.id] = mode.value
+    assert sorted(modes.values()) == ["ms", "sched"]
+
+    registers = {
+        (node.func.value.id, tuple(ast.literal_eval(kw.value) for kw in node.keywords))
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "get_or_register_ccu"
+        and isinstance(node.func.value, ast.Name)
+    }
+    assert {(modes[domain], ccu_id, worker) for domain, (ccu_id, worker) in registers} == {
+        ("sched", 0, 0),
+        ("sched", 0, 1),
+        ("ms", 1, 0),
+        ("ms", 1, 1),
+    }
+    assert [
+        (rank, chip, sorted(modes[domain] for domain in domains))
+        for rank, chip, domains in _assert_local_bindings(host)
+    ] == [
+        (0, "chip0", ["ms", "sched"]),
+        (1, "chip1", ["ms", "sched"]),
+    ]
+    for chip in ("chip0", "chip1"):
+        root = tmp_path / "next_levels" / chip
+        for ccu_id, mode in enumerate(("sched", "ms")):
+            header = f"allgather_schedule_{mode}.hpp"
+            assert f'#include "{header}"' in (root / f"ccu/module_{ccu_id}.cpp").read_text()
+            (wrapper,) = (root / "kernels/aiv").glob(f"*allgather*_{mode}.cpp")
+            source = wrapper.read_text()
+            assert f'../../ccu/{header}"' in source
+            assert f"ccu_id = {ccu_id};" in source
+
+
+def test_mixed_ccu_modes_reject_a_shared_window(tmp_path):
+    with pytest.raises(ValueError, match="cannot combine CCU_SCHED and CCU_MS"):
+        _compile(overlapping_domains(mixed_modes=True, bad_signal=True), tmp_path)
 
 
 def _lower_to_ccu_wrappers(program):
@@ -252,7 +315,7 @@ class Shared:
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ):
-        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self):
@@ -574,7 +637,7 @@ class RankLoop:
              dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
              sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ) -> tuple[pld.DistributedTensor[[2, 64], pl.BF16], pld.DistributedTensor[[2, 1], pl.INT32]]:
-        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
         return dst, sig
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -582,7 +645,7 @@ class RankLoop:
               dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
               sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]
     ) -> tuple[pld.DistributedTensor[[2, 64], pl.BF16], pld.DistributedTensor[[2, 1], pl.INT32]]:
-        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+        dst = pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
         return dst, sig
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -806,7 +869,7 @@ class Case:
              dst: pl.InOut[{window_type}], sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
         packed = self.pair(other, dst)
         selected = packed[{element}]
-        pld.tensor.allgather(src, selected, sig, engine=pld.CommEngine.CCU)
+        pld.tensor.allgather(src, selected, sig, engine=pld.CommEngine.CCU_SCHED)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self):
@@ -843,7 +906,7 @@ class Conditional:
     def unused_ccu(self, src: pld.DistributedTensor[[1, 64], pl.BF16],
                    dst: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
                    sig: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
-        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU)
+        pld.tensor.allgather(src, dst, sig, engine=pld.CommEngine.CCU_SCHED)
 
     @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
     def host(self, enabled: pl.Scalar[pl.INT32]):

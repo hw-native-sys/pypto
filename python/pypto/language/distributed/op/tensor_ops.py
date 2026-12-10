@@ -1072,22 +1072,24 @@ def allgather(
     ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
     rank count may be dynamic.
 
-    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 path for 2..64 ranks.
+    Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
+    and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
     All operands must be full contiguous windows in one domain; input is
     ``[1, SIZE]``, target ``[NR, SIZE]``, and signal INT32 ``[NR, 1]``.
 
     Args:
-        engine: ``CommEngine.Default`` or ``CommEngine.CCU`` (CHIP orchestration only).
+        engine: ``CommEngine.Default``, ``CommEngine.CCU_SCHED`` or ``CommEngine.CCU_MS``.
+            The CCU engines require CHIP orchestration.
         local_data: This rank's single chunk — ``[1, SIZE]`` :class:`pl.Tensor`
             (InCore) or ``[1, SIZE]`` :class:`pld.DistributedTensor` staging
             window (HOST).  Must differ from ``target``.
         target: :class:`pld.DistributedTensor` ``[NR, SIZE]`` result window.
             After the call, ``target[src, :]`` holds the chunk from rank
             ``src``.
-        signal: Window-bound INT32 :class:`pld.DistributedTensor` barrier
-            tensor — rank-1 ``[world_size]`` or rank-2 ``[world_size, 1]``.
-            Reusable across calls — see :func:`allreduce` for the
-            shared barrier protocol.
+        signal: Required window-bound INT32 :class:`pld.DistributedTensor`.
+            The default engine uses it for the barrier. CCU requires ``[NR, 1]``
+            in the selected mode's domain for task ordering. CCU channels
+            provide the cross-rank handshake.
 
     Returns:
         The ``target`` :class:`pld.DistributedTensor` (window-as-result).

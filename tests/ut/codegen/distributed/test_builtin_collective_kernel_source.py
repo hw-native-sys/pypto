@@ -1058,7 +1058,9 @@ def test_indexed_remote_operands_get_distinct_engine_contexts(tmp_path):
     assert "CommRemotePtr(counts_ctx, send_counts_base" in text
 
 
-def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks: int | None = None):
+def _ccu_allgather_source_program(
+    *, host=False, ranks: int = 2, dispatch_ranks: int | None = None, engine=pld.CommEngine.CCU_SCHED
+):
     device_count = ranks if dispatch_ranks is None else dispatch_ranks
 
     @pl.program
@@ -1070,8 +1072,8 @@ def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks:
             target: pl.InOut[pld.DistributedTensor[[ranks, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[ranks, 1], pl.INT32]],
         ):
-            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
-            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+            target = pld.tensor.allgather(data, target, signal, engine=engine)
+            target = pld.tensor.allgather(data, target, signal, engine=engine)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self):
@@ -1096,9 +1098,11 @@ def _ccu_allgather_source_program(*, host=False, ranks: int = 2, dispatch_ranks:
 @pytest.mark.parametrize(
     "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
 )
-def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
+@pytest.mark.parametrize("ccu_mode", ["ms", "sched"])
+def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks, ccu_mode):
     output = tmp_path / "allgather"
-    program = _ccu_allgather_source_program(host=host, ranks=ranks)
+    engine = pld.CommEngine.CCU_MS if ccu_mode == "ms" else pld.CommEngine.CCU_SCHED
+    program = _ccu_allgather_source_program(host=host, ranks=ranks, engine=engine)
     with passes.PassContext(
         [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)], runtime=runtime
     ):
@@ -1108,16 +1112,14 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
             backend_type=BackendType.Ascend950,
             skip_ptoas=True,
             dump_passes=False,
-            distributed_config=DistributedConfig(device_ids=list(range(ranks)), num_sub_workers=0)
-            if host
-            else None,
+            distributed_config=DistributedConfig(device_ids=list(range(ranks))),
         )
     config_paths = list(output.rglob("kernel_config.py"))
     assert len(config_paths) == 1
     config = config_paths[0].read_text()
     assert "CCU_MODULES =" in config
     assert "'ccu_id': 0" in config
-    assert f"'parameter_size': {8 * (9 + 3 * ranks)}" in config
+    assert f"'parameter_size': {8 * (10 + 3 * ranks)}" in config
     assert "'parameter_alignment': 64" in config
     assert "request_count" not in config
     assert "CCU_RUNTIME_SUPPORTED = True" in config
@@ -1135,18 +1137,28 @@ def test_ccu_allgather_full_codegen(tmp_path, host, runtime, ranks):
     assert "stable_input.addr = words[0]" in module and "stable_input.token = words[1]" in module
     assert "ccu::LoopGroup main_group" in module
     assert "ccu::LoopGroup remainder_group" in module
-    assert (root / "ccu/allgather_schedule.hpp").is_file()
+    schedule_name = f"allgather_schedule_{ccu_mode}.hpp"
+    schedule = (root / "ccu" / schedule_name).read_text()
+    assert f'#include "{schedule_name}"' in module
+    assert f'#include "../../ccu/{schedule_name}"' in wrapper
+    direct_hbm = "true" if ccu_mode == "sched" else "false"
+    assert f"constexpr bool kDirectHbm = {direct_hbm};" in schedule
+    assert "ccu::Write(binding_->channels[peer], destinations[peer], stable_input, bytes" in module
     assert f"constexpr uint32_t kRanks = {ranks}" in module
     assert "stable_output[rank].addr += words[3]" in module
-    assert "ccu::LocalCopy(local_[slot][peer], source_[slot], length_[slot], event, bit)" in module
-    assert "ccu::Write(binding_->channels[peer], remote_[slot][peer], source_[slot]," in module
-    assert "CCU_IF(words[11 + 3 * slot] == peer)" in module
+    assert "ccu::LocalCopy(local_[slot][peer], bank, length_[slot], event, bit)" in module
+    assert "ccu::Write(binding_->channels[peer], remote_[slot][peer], bank," in module
+    assert "remote_[slot][peer].addr = stable_output[peer].addr + offset" in module
+    assert "NotifyWait(binding->channels[peer], kNotifyIndex, mask)" in module
+    assert "CCU_IF(words[" not in module
+    assert module.count("ccu::Load(") == 1
+    assert "ccu::Load(launch[0], words, kWords)" in module
     assert "{{" not in wrapper + module
     orch = _sole_file(root / "orchestration", "*.cpp").read_text()
     assert orch.count("rt_submit_aiv_task") == 2
     if host:
         host_source = (output / "orchestration/host_orch.py").read_text()
-        assert 'workspace_engines=("ccu",)' in host_source
+        assert f'ccu=CcuConfig(mode="{ccu_mode}")' in host_source
         assert host_source.count(".add_scalar(") == 3, host_source
         assert host_source.count(".get_or_register_ccu(") == ranks
         assert host_source.rindex(".get_or_register_ccu(") < host_source.index("_submit_chip(")
@@ -1172,7 +1184,8 @@ def test_ccu_allgather_host_rank_count_mismatch(tmp_path, dispatch_ranks):
 
 @pytest.mark.parametrize("ranks", [2, 3, 4, 8, 17, 64])
 @pytest.mark.parametrize("native", [False, True], ids=["aiv-metadata", "native-hbm"])
-def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks):
+@pytest.mark.parametrize("ccu_mode", ["ms", "sched"])
+def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_mode):
     compiler = shutil.which("c++")
     if compiler is None:
         pytest.skip("C++ compiler is required for the generated CCU contract test")
@@ -1194,10 +1207,15 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks):
         headers = ("pto/pto-inst.hpp", "async_kernel_api.h", "tensor.h")
         fixture = "ccu_allgather_wrapper_test.cpp"
     variables["nranks_cpp"] = str(ranks)
+    variables["ccu_mode"] = ccu_mode
+    schedule = f"ccu/allgather_schedule_{ccu_mode}.hpp"
     (tmp_path / output).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "ccu").mkdir(exist_ok=True)
-    (tmp_path / "ccu/allgather_schedule.hpp").write_text(
-        _render_builtin_template(templates / "schedule.hpp.in", {})
+    (tmp_path / schedule).write_text(
+        _render_builtin_template(
+            templates / "schedule.hpp.in",
+            {"ccu_mode": ccu_mode, "ccu_direct_hbm": "true" if ccu_mode == "sched" else "false"},
+        )
     )
     (tmp_path / output).write_text(_render_builtin_template(templates / template, variables))
     # CPU primitives execute the actual emitted source. They do not emulate
@@ -1214,7 +1232,7 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks):
             "-std=c++17",
             "-Wno-attributes",
             f"-DTEST_RANKS={ranks}",
-            *([] if native else ["-DSIMPLER_CCU_ABI_VERSION=2"]),
+            *([f'-DTEST_CCU_SCHEDULE="{schedule}"'] if native else ["-DSIMPLER_CCU_ABI_VERSION=2"]),
             "-I",
             str(Path(__file__).resolve().parents[4] / "runtime/src/common"),
             "-I",
@@ -1318,7 +1336,7 @@ def test_ccu_entry_ids_follow_first_use_and_are_submit_aware():
     result = codegen.generate_orchestration(program, chip)
     entries = result.ccu_modules
     assert [(e.ccu_id, e.wrappers) for e in entries] == [(0, ["first"]), (1, ["second"])]
-    assert all(e.parameter_size == 8 * (9 + 3 * 2) and e.parameter_alignment == 64 for e in entries)
+    assert all(e.parameter_size == 8 * (10 + 3 * 2) and e.parameter_alignment == 64 for e in entries)
     specs = result.builtin_sources
     assert len({spec.output_path for spec in specs}) == len(specs) == 6
     sources = _render_builtin_kernel_sources(specs)
@@ -1332,7 +1350,7 @@ def test_ccu_entry_ids_follow_first_use_and_are_submit_aware():
     assert set(p for p in sources if p.startswith("ccu/")) == {
         "ccu/module_0.cpp",
         "ccu/module_1.cpp",
-        "ccu/allgather_schedule.hpp",
+        "ccu/allgather_schedule_sched.hpp",
     }
     reordered = ir.Program([*reversed(kernels), chip], "ids", span)
     reordered_result = codegen.generate_orchestration(reordered, chip)
@@ -1349,7 +1367,7 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
             target: pl.InOut[pld.DistributedTensor[[2, 64], pl.BF16]],
             signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
             return target
 
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -1362,8 +1380,8 @@ def test_ccu_multi_callable_entries_and_shape_deduplication(tmp_path):
             target2: pl.InOut[pld.DistributedTensor[[2, 32], pl.BF16]],
             signal2: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ):
-            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
-            target2 = pld.tensor.allgather(data2, target2, signal2, engine=pld.CommEngine.CCU)
+            target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
+            target2 = pld.tensor.allgather(data2, target2, signal2, engine=pld.CommEngine.CCU_SCHED)
             return target, target2
 
     _compile_to_files(

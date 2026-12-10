@@ -561,11 +561,11 @@ def allgather(
 ) -> Call:
     """Build a ``pld.tensor.allgather(input, target, signal)`` Call.
 
-    Unified 3-arg push-based form for both paths.  Arg roles:
+    All engines require three operands:
       arg[0] = local_data — this rank's single chunk, Tensor [1, SIZE]
                             (InCore) or [1, SIZE] staging window (HOST)
       arg[1] = target     — DistributedTensor [NR, SIZE] result window
-      arg[2] = signal     — DistributedTensor INT32 barrier
+      arg[2] = signal     — required INT32 DistributedTensor window
 
     **InCore composite:** each rank pushes its chunk into every peer's
     ``target`` row ``my_rank`` via ``pld.tile.put``, then notify/wait barrier;
@@ -575,14 +575,16 @@ def allgather(
     **HOST builtin:** distinct input/target windows; lowered to
     ``builtin.tensor.allgather`` per chip (in-kernel TPUT push + barrier).
 
-    ``engine=pld.CommEngine.CCU`` selects the Ascend950 CHIP BF16 source path for 2..64 ranks.
+    Ascend950 CHIP BF16 allgather supports ``CCU_SCHED`` for direct peer HBM writes
+    and ``CCU_MS`` for CCU MS staging, for 2..64 ranks.
 
     Args:
-        engine: ``CommEngine.Default`` or ``CommEngine.CCU``.
+        engine: ``CommEngine.Default``, ``CommEngine.CCU_SCHED`` or ``CommEngine.CCU_MS``.
         local_data: This rank's single chunk — Tensor [1, SIZE] (InCore) or
             [1, SIZE] DistributedTensor staging window (HOST).
         target: DistributedTensor [NR, SIZE] result window (window-as-result).
-        signal: Window-bound INT32 barrier tensor.
+        signal: INT32 barrier window for the default engine. CCU requires a
+            [NR, 1] window in its domain for task ordering.
     """
     actual_span = _get_span_or_capture(span, frame_offset=1)
     return _ir_core.create_op_call(

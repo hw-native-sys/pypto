@@ -211,7 +211,11 @@ def test_target_specific_parameters_and_device_context():
     )
     assert "PIPE_S" in _check_call("system.set_intra_block", a, pipe=int(pl.PipeType.S))[0].message
     assert "event_id" in _check_call("system.wait_intra_block", a, event_id=16)[0].message
-    assert "CCU" in _check_call("pld.tensor.allgather", a, engine=int(ir.CommEngine.CCU))[0].message
+    for engine in (ir.CommEngine.CCU_SCHED, ir.CommEngine.CCU_MS):
+        assert "CCU" in _check_call("pld.tensor.allgather", a, engine=int(engine))[0].message
+        assert not _check_call("pld.tensor.allgather", b, engine=int(engine))
+        assert not caps.is_supported(pld.tensor.allgather, a, param=engine.name)
+        assert caps.is_supported(pld.tensor.allgather, b, param=engine.name)
     dst = ir.Var("dst", ir.TensorType([16, 32], pl.BF16), _SPAN)
     assert not _check_call("tensor.assemble", b, (dst,), atomic=int(pl.AtomicType.Add))
     assert "bf16" in _check_call("pld.tensor.put", b, (dst,), atomic=int(pl.AtomicType.Add))[0].message

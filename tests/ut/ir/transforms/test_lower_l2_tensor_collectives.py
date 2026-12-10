@@ -954,7 +954,7 @@ def _require_ccu_func(program: ir.Program, name: str) -> ir.Function:
 
 
 def _ccu_allgather_program(dtype="BF16", size="64", ranks=2, input_kind="pld.DistributedTensor", body=None):
-    body = body or "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)"
+    body = body or "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)"
     dynamic = "n: pl.Scalar[pl.INDEX], " if size == "n" else ""
     return pl.parse_program(f"""
 @pl.program
@@ -972,8 +972,8 @@ class Before:
 
 def _expected_ccu_allgather(ranks, *, calls=1, pitch=None):
     """Spell out the generated functions, token lifetime and argument forwarding."""
-    native = f"__ccu_allgather_bf16_p{ranks}_{ranks}_64"
-    wrapper = f"__builtin_allgather_ccu__bf16_p{ranks}_{ranks}_64"
+    native = f"__ccu_allgather_bf16_p{ranks}_{ranks}_64_sched"
+    wrapper = f"__builtin_allgather_ccu__bf16_p{ranks}_{ranks}_64_sched"
     row = "pld.DistributedTensor[[1, 64], pl.BF16]"
     target = f"pld.DistributedTensor[[{ranks}, 64], pl.BF16]"
     signal = f"pld.DistributedTensor[[{ranks}, 1], pl.INT32]"
@@ -999,7 +999,7 @@ class Expected:
     @pl.function(type=pl.FunctionType.CCU)
     def {native}(self, data: {row}, target: pl.InOut[{target}]) -> {target}:
         pl.func_attr({{"builtin_template_dir": ":pypto.runtime.builtins.ccu.allgather",
-                      "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp={ranks}"}})
+                      "builtin_template_vars": "dtype_cpp=bfloat16_t,nranks_cpp={ranks},ccu_mode=sched"}})
         return target
 
     @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
@@ -1023,8 +1023,8 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
     before = _ccu_allgather_program(
         ranks=ranks,
         body=(
-            "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)\n"
-            "        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)"
+            "target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)\n"
+            "        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)"
         ),
     )
     ir.assert_structural_equal(before, pl.parse_program(ir.python_print(before)))
@@ -1041,7 +1041,7 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
     assert len(kernels) == 1
     kernel = kernels[0]
     definition = next(f for f in after.functions.values() if f.func_type == ir.FunctionType.CCU)
-    assert f"nranks_cpp={ranks}" in definition.attrs["builtin_template_vars"]
+    assert f"nranks_cpp={ranks},ccu_mode=sched" in definition.attrs["builtin_template_vars"]
     assert kernel.param_directions == [ir.ParamDirection.In] + [ir.ParamDirection.InOut] * 3
     assert all(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params[:3])
     assert isinstance(definition.body, ir.ReturnStmt)
@@ -1080,7 +1080,7 @@ def test_ccu_allgather_signature_alias_order_ctx(ascend_backend, ranks):
             {
                 "body": "for i in pl.range(2):\n"
                 "            target = pld.tensor.allgather(data, target, signal, "
-                "engine=pld.CommEngine.CCU)"
+                "engine=pld.CommEngine.CCU_SCHED)"
             },
             "straight-line",
         ),
@@ -1102,7 +1102,7 @@ class Before:
              backing: pl.InOut[pld.DistributedTensor[[2, {pitch}], pl.BF16]],
              signal: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]]):
         target = pl.slice(backing, [2, 64], [0, 0])
-        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
         return target
 """)
     if pitch == "128":

@@ -39,12 +39,13 @@ lowered tile forms. An allocation requiring both is rejected, regardless of
 peer rank; two views of one allocation cannot be separated into different domains.
 MTE is an internal classification, not a runtime workspace-engine name.
 
-Domains are grouped by **device coverage, memory source and engine category**.
-Independent MTE and URMA buffers with identical coverage therefore get separate
-domains: MTE uses an empty workspace list, and URMA uses `engines=["urma"]`.
-Local-only buffers with no engine requirement join a compatible group: an
-otherwise URMA-only group can include them; when both categories are present,
-they join the default non-URMA group. Source order determines domain/slot order.
+Domains are grouped by **device coverage, memory source and engine**. MTE, URMA,
+CCU_SCHED and CCU_MS each use a separate domain. MTE uses an empty workspace
+list, URMA requests `urma`, and each CCU mode requests `ccu` with its own mode.
+If one allocation requires two engines, compilation rejects it. A local-only slot
+joins the sole engine used by its coverage and memory source. With multiple engines
+or no engine, it joins the default domain with an empty workspace list.
+Allocation order determines domain and slot order.
 
 Collectives contribute requirements per operand: ordinary collective remote
 payloads, signals and remotely read send counts require MTE; indexed all-to-all-v
@@ -353,11 +354,11 @@ must then manage. Domain release remains owned by Simpler.
 
 ### CCU engine requirements
 
-After URMA/MTE grouping, the pass traces each dispatched CHIP allgather's
-input, target and signal to a single domain. It adds `ccu` to that domain's
-workspace engines during binding materialization. Uncalled CHIP functions and
-unrelated domains do not request a CCU workspace. Repeated requests retain a
-single engine entry. See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
+The pass propagates the CCU mode to each allgather's input, target and signal
+windows. It puts independent windows that use different modes in separate domains,
+including on the same workers. All requests in a domain must agree on the mode.
+Binding materialization adds the `ccu` workspace and its mode to each used domain.
+See [CCU lowering](44-lower_l2_tensor_collectives.md#ccu-allgather).
 
 ### Explicit CCU bindings
 

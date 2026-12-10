@@ -35,7 +35,7 @@ plus 2-segment unified-dispatch short form, just like ``pl``):
   / ``get_async`` / ``pld.tensor.allgather``, re-exported here so users can write
   ``pld.NotifyOp.AtomicAdd`` / ``pld.WaitCmp.Ge`` /
   ``pld.AtomicType.Add`` / ``pld.ReduceOp.Sum`` /
-  ``pld.CommEngine.URMA`` / ``pld.CommEngine.CCU`` without reaching into ``pypto.pypto_core.ir``.
+  ``pld.CommEngine.URMA``, ``pld.CommEngine.CCU_SCHED`` and ``pld.CommEngine.CCU_MS``.
 """
 
 from pypto.pypto_core.ir import (

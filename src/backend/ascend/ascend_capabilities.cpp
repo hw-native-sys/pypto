@@ -326,7 +326,7 @@ void RegisterAscendFrontendOpSupport(Backend& backend) {
         name, [&backend, dst](const auto& call) { return CheckAscendAtomicSupport(backend, call, dst); });
   }
   backend.RegisterOpSupportRule("pld.tensor.allgather", [&backend](const ir::CallPtr& call) {
-    return call && call->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kCCU)
+    return call && ir::IsCcuEngine(static_cast<ir::CommEngine>(call->GetKwarg<int>("engine", 0)))
                ? Require<CcuCollectiveSupport>(backend, "allgather engine CCU")
                : Supported();
   });

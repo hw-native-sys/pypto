@@ -2434,8 +2434,11 @@ class CommEngine(enum.IntEnum):
     URMA = 1
     """A5 URMA remote transfer."""
 
-    CCU = 2
-    """A5 CCU allgather."""
+    CCU_SCHED = 2
+    """A5 CCU allgather with direct peer HBM writes."""
+
+    CCU_MS = 3
+    """A5 CCU allgather with CCU MS staging."""
 
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.

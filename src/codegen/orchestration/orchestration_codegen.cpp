@@ -32,6 +32,7 @@
 #include "pypto/codegen/orchestration/orchestration_analysis.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -109,15 +110,15 @@ std::vector<CcuModule> CollectCcuModules(const ProgramPtr& program,
                    nranks <= 64)
         << "Invalid lowered CCU allgather rank specialization: " << value;
     const int id = it->second;
-    // Address/token expansion: nine fixed uint64 words, then one output
-    // address, token and logical rank per domain slot. Match the native ABI.
+    // Address/token expansion: nine fixed words, one address/token/rank
+    // triple per domain slot, and the final segment byte count.
     modules.push_back(CcuModule{id,
                                 template_dir,
                                 std::move(variables),
                                 {func->name_},
                                 "ccu/module_" + std::to_string(id) + ".cpp",
                                 "pypto_ccu_allgather_" + std::to_string(id),
-                                8 * (9 + 3 * nranks),
+                                8 * (10 + 3 * nranks),
                                 64});
   }
   return modules;
@@ -128,12 +129,18 @@ std::vector<BuiltinSourceSpec> CollectBuiltinSources(const ProgramPtr& program,
                                                      const std::vector<CcuModule>& modules) {
   std::vector<BuiltinSourceSpec> sources;
   std::map<std::string, int> wrapper_ids;
-  std::set<std::string> shared_templates;
+  std::set<std::pair<std::string, std::string>> shared_schedules;
   for (const auto& module : modules) {
-    // The supported HBM implementation shares its scheduling header across
-    // rank specializations; each native module still has its own entry symbol.
-    if (shared_templates.insert(module.template_dir).second) {
-      sources.push_back({module.template_dir, "templates/schedule.hpp.in", "ccu/allgather_schedule.hpp", {}});
+    const auto& mode = module.variables.at(kAttrCcuMode);
+    // Both the AIV wrapper and native module include the matching schedule.
+    // Rank specializations of the same mode can share it.
+    if (shared_schedules.emplace(module.template_dir, mode).second) {
+      const auto engine = ParseCcuMode(mode, program->span_);
+      sources.push_back(
+          {module.template_dir,
+           "templates/schedule.hpp.in",
+           "ccu/allgather_schedule_" + mode + ".hpp",
+           {{kAttrCcuMode, mode}, {"ccu_direct_hbm", engine == CommEngine::kCCU_SCHED ? "true" : "false"}}});
     }
     auto variables = module.variables;
     variables["entry_symbol"] = module.entry_symbol;
@@ -150,8 +157,8 @@ std::vector<BuiltinSourceSpec> CollectBuiltinSources(const ProgramPtr& program,
     auto template_dir = func->GetAttr<std::string>(kAttrBuiltinTemplateDir);
     INTERNAL_CHECK_SPAN(!template_dir.empty(), func->span_) << "Empty builtin template directory";
     auto ccu_call = CcuWrapperCall(func, program);
-    auto variables =
-        GetBuiltinTemplateVariables(ccu_call ? program->GetFunction(ccu_call->op_->name_) : func);
+    auto variables = ccu_call ? GetCcuModuleIdentity(program->GetFunction(ccu_call->op_->name_)).second
+                              : GetBuiltinTemplateVariables(func);
     variables["template_package"] = template_dir.front() == ':' ? template_dir.substr(1) : template_dir;
     if (const auto id = wrapper_ids.find(name); id != wrapper_ids.end()) {
       // IDs come from the packaged native definition table, never call sites.

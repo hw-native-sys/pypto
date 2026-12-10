@@ -20,7 +20,7 @@ from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
 
 
-def _program(size):
+def _program(size, *, mixed_modes=False):
     @pl.jit.incore
     def stage_in(
         inp: pl.Tensor[[1, size], pl.BF16],
@@ -48,8 +48,8 @@ def _program(size):
         out: pl.Out[pl.Tensor[[2, size], pl.BF16]],
     ) -> None:
         data = stage_in(inp, data)
-        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
-        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU)
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
+        target = pld.tensor.allgather(data, target, signal, engine=pld.CommEngine.CCU_SCHED)
         stage_out(target, out)
 
     @pl.jit.host
@@ -67,7 +67,63 @@ def _program(size):
             chip(inputs[r], data, target, signal, outputs[r], device=r)
         return outputs
 
-    return host
+    if not mixed_modes:
+        return host
+
+    @pl.jit
+    def mixed_chip(
+        inp: pl.Tensor[[1, size], pl.BF16],
+        data_sched: pl.InOut[pld.DistributedTensor[[1, size], pl.BF16]],
+        target_sched: pl.InOut[pld.DistributedTensor[[2, size], pl.BF16]],
+        signal_sched: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        data_ms: pl.InOut[pld.DistributedTensor[[1, size], pl.BF16]],
+        target_ms: pl.InOut[pld.DistributedTensor[[2, size], pl.BF16]],
+        signal_ms: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        out_sched: pl.Out[pl.Tensor[[2, size], pl.BF16]],
+        out_ms: pl.Out[pl.Tensor[[2, size], pl.BF16]],
+    ) -> None:
+        data_sched = stage_in(inp, data_sched)
+        data_ms = stage_in(inp, data_ms)
+        target_sched = pld.tensor.allgather(
+            data_sched, target_sched, signal_sched, engine=pld.CommEngine.CCU_SCHED
+        )
+        target_ms = pld.tensor.allgather(data_ms, target_ms, signal_ms, engine=pld.CommEngine.CCU_MS)
+        stage_out(target_sched, out_sched)
+        stage_out(target_ms, out_ms)
+
+    @pl.jit.host
+    def mixed_host(
+        inputs: pl.Tensor[[2, 1, size], pl.BF16],
+        outputs_sched: pl.Out[pl.Tensor[[2, 2, size], pl.BF16]],
+        outputs_ms: pl.Out[pl.Tensor[[2, 2, size], pl.BF16]],
+    ) -> None:
+        data_sched_buf = pld.alloc_window_buffer(size * pl.BF16.get_byte())
+        target_sched_buf = pld.alloc_window_buffer(2 * size * pl.BF16.get_byte())
+        signal_sched_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+        data_ms_buf = pld.alloc_window_buffer(size * pl.BF16.get_byte())
+        target_ms_buf = pld.alloc_window_buffer(2 * size * pl.BF16.get_byte())
+        signal_ms_buf = pld.alloc_window_buffer(2 * pl.INT32.get_byte())
+        for r in pl.range(2):
+            data_sched = pld.window(data_sched_buf, [1, size], dtype=pl.BF16)
+            target_sched = pld.window(target_sched_buf, [2, size], dtype=pl.BF16)
+            signal_sched = pld.window(signal_sched_buf, [2, 1], dtype=pl.INT32)
+            data_ms = pld.window(data_ms_buf, [1, size], dtype=pl.BF16)
+            target_ms = pld.window(target_ms_buf, [2, size], dtype=pl.BF16)
+            signal_ms = pld.window(signal_ms_buf, [2, 1], dtype=pl.INT32)
+            mixed_chip(
+                inputs[r],
+                data_sched,
+                target_sched,
+                signal_sched,
+                data_ms,
+                target_ms,
+                signal_ms,
+                outputs_sched[r],
+                outputs_ms[r],
+                device=r,
+            )
+
+    return mixed_host
 
 
 @pytest.mark.platforms("a5")
@@ -105,6 +161,30 @@ def test_ccu_bf16_allgather(test_config, device_ids, size, prepared, runtime):
                 worker.run(compiled, inputs, outputs, config=config)
             expected = inputs[:, 0].unsqueeze(0).expand(2, -1, -1)
             assert torch.equal(outputs, expected)
+
+
+@pytest.mark.platforms("a5")
+def test_ccu_bf16_allgather_mixed_domains(test_config, device_ids):
+    if len(device_ids) < 2:
+        pytest.skip("CCU allgather requires two devices")
+    size = 4096
+    inputs = torch.arange(2 * size, dtype=torch.float32).reshape(2, 1, size).bfloat16()
+    outputs_sched = torch.full((2, 2, size), float("nan"), dtype=torch.bfloat16)
+    outputs_ms = torch.full_like(outputs_sched, float("nan"))
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        compiled = _program(size, mixed_modes=True).compile(
+            inputs,
+            outputs_sched,
+            outputs_ms,
+            config=RunConfig(
+                platform="a5",
+                distributed_config=DistributedConfig(device_ids=device_ids[:2], num_sub_workers=0),
+            ),
+        )
+    compiled(inputs, outputs_sched, outputs_ms, config=RunConfig(platform="a5"))
+    expected = inputs[:, 0].unsqueeze(0).expand(2, -1, -1)
+    assert torch.equal(outputs_sched, expected)
+    assert torch.equal(outputs_ms, expected)
 
 
 if __name__ == "__main__":

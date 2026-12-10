@@ -47,11 +47,11 @@ struct CcuCallArg {
 };
 }  // namespace simpler::ccu
 using Arg = simpler::ccu::CcuCallArg;
-std::array<Arg, 8 + 2 * TEST_RANKS> captured;
+std::array<Arg, 9 + 2 * TEST_RANKS> captured;
 int64_t* original_args;
 unsigned submission_count;
 inline bool submit_ccu_mission(AsyncCtx& ctx, const CommContext* comm, uint32_t id,
-                               const Arg (&args)[8 + 2 * TEST_RANKS]) {
+                               const Arg (&args)[9 + 2 * TEST_RANKS]) {
   ++submission_count;
   assert(ctx.original == original_args);
   assert(comm == reinterpret_cast<const CommContext*>(original_args[4]));
@@ -95,23 +95,25 @@ void CheckLargeRow(uint64_t bytes) {
                  reinterpret_cast<int64_t>(&comm)};
   RunKernel(args);
   CheckScheduleArgKinds();
-  assert(captured[1].value == bytes && captured[2].value == bytes * (TEST_RANKS - 1));
+  const auto go = pypto_ccu::CalcGoSize(bytes % pypto_ccu::kSegmentBytes);
+  assert(captured[1].value == go.tail_skip && captured[2].value == bytes * (TEST_RANKS - 1));
   assert(captured[3].value == bytes / pypto_ccu::kSegmentBytes);
+  assert(captured.back().kind == Arg::Kind::Scalar);
+  assert(captured.back().value == bytes % pypto_ccu::kSegmentBytes);
   assert(captured[5].value <= 8191);
-  assert(captured[4].value == captured[5].value * 16 * 32768);
+  assert(captured[4].value == captured[5].value * pypto_ccu::kLanes * pypto_ccu::kChunkBytes);
   const auto config = captured[6].value;
   const uint64_t repeat = (config >> 55) & 127;
   const uint64_t index = (config >> 48) & 127;
   const uint64_t total = (config >> 41) & 127;
   const uint64_t residual = captured[7].value;
-  uint64_t remainder = 0;
+  uint64_t covered = captured[1].value;
   if (config != 0) {
-    assert(total == 1 || total == 2);
-    assert(index == total - 1 && repeat + total <= 16);
-    assert(residual > 0 && residual <= 32768);
-    remainder = total == 1 ? (repeat + 1) * residual : residual + (repeat + 1) * 32768;
+    assert(total == 1 && index == 0 && repeat + 1 >= 2 && repeat + 1 <= pypto_ccu::kLanes);
+    assert(residual < pypto_ccu::kChunkBytes);
+    covered = (repeat + 1) * pypto_ccu::kChunkBytes;
   }
-  assert(captured[4].value + remainder == bytes % pypto_ccu::kSegmentBytes);
+  assert(captured[4].value + covered + residual == bytes % pypto_ccu::kSegmentBytes);
 }
 
 int main() {
@@ -135,12 +137,12 @@ int main() {
                      reinterpret_cast<int64_t>(&comm)};
       RunKernel(args);
       CheckScheduleArgKinds();
+      const auto go = pypto_ccu::CalcGoSize(count * 2);
       for (uint64_t i = 0; i < TEST_RANKS * count; ++i) assert(dst[i] == 0xdead);
       assert(captured[0].kind == Arg::Kind::Window && captured[0].rank == rank);
       assert(captured[0].value == 70 && captured[0].size == 2 * count);
-      assert(captured[1].kind == Arg::Kind::Scalar && captured[1].value == 2 * count);
+      assert(captured[1].kind == Arg::Kind::Scalar && captured[1].value == go.tail_skip);
       assert(captured[2].kind == Arg::Kind::Scalar && captured[2].value == rank * 2 * count);
-      const auto go = pypto_ccu::CalcGoSize(count * 2);
       assert(captured[3].kind == Arg::Kind::Scalar && captured[3].value == 0);
       assert(captured[4].value == go.addr_offset && captured[5].value == go.iterations);
       assert(captured[6].value == go.parallel && captured[7].value == go.residual);
@@ -158,7 +160,7 @@ int main() {
     CheckLargeRow(bytes);
   }
   // Exact-limit GoSize must move the overflowing 8192nd stripe to remainder.
-  constexpr auto maximum = pypto_ccu::CalcGoSize(pypto_ccu::kSegmentBytes);
-  static_assert(maximum.iterations == 8191 && maximum.residual == 32768);
-  static_assert(maximum.parallel == ((uint64_t{14} << 55) | (uint64_t{1} << 48) | (uint64_t{2} << 41)));
+  constexpr auto maximum = pypto_ccu::CalcGoSize(pypto_ccu::kMaxLoopBytes);
+  static_assert(maximum.iterations == 8191 && maximum.residual == 0 && maximum.tail_skip == 0);
+  static_assert(maximum.parallel == ((uint64_t{pypto_ccu::kLanes - 1} << 55) | (uint64_t{1} << 41)));
 }

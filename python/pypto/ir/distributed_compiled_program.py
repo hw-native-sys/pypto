@@ -171,7 +171,10 @@ def _distributed_config_from_dict(meta: dict[str, Any], meta_path: Path) -> Dist
     raw_val: object = meta.get("distributed_config", {})
     if not _is_any_dict(raw_val):
         raise _bad(f"'distributed_config' must be an object, got {type(raw_val).__name__}")
-    raw = raw_val
+    raw = dict(raw_val)
+    # Older CCU artifacts already encode the selected mode in their generated Host source.
+    if raw.pop("ccu_mode", "sched") not in ("sched", "ms"):
+        raise _bad("'distributed_config.ccu_mode' must be 'sched' or 'ms'")
     known = {f.name for f in fields(DistributedConfig)}
     unknown = sorted(set(raw) - known)
     if unknown:

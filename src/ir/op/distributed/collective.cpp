@@ -364,8 +364,9 @@ TypePtr DeduceTensorAllGatherType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
   const auto engine =
       static_cast<CommEngine>(GetKwargOr<int>(kwargs, "engine", static_cast<int>(CommEngine::kDefault)));
-  CHECK(engine == CommEngine::kDefault || engine == CommEngine::kCCU)
-      << "pld.tensor.allgather engine must be CommEngine.Default or CommEngine.CCU, got "
+  CHECK(engine == CommEngine::kDefault || IsCcuEngine(engine))
+      << "pld.tensor.allgather engine must be CommEngine.Default, CommEngine.CCU_SCHED or CommEngine.CCU_MS, "
+         "got "
       << static_cast<int>(engine);
   CHECK(args.size() == 3) << "pld.tensor.allgather requires exactly 3 args (input, target, signal), but got "
                           << args.size();
