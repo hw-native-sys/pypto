@@ -1877,7 +1877,7 @@ def _build_chunked_put(n_ranks: int):
         signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
         out: pl.Out[pl.Tensor[[CHUNK_ROWS, CHUNK_COLS], pl.FP32]],
     ) -> None:
-        staged, _ = fill_and_put(inp, src, dst)
+        staged, dst = fill_and_put(inp, src, dst)
         announced = announce(staged, signal)
         waited = await_peers(announced)
         readback(dst, waited, out)
