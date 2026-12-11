@@ -15,7 +15,9 @@
 // summaries, giving O(N*K) worst-case transfer work. Ordinary accesses update one summary.
 // This keeps diagnostics precise across branches and loops without building a general memory SSA.
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -23,8 +25,12 @@
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/program.h"
+#include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
@@ -91,8 +97,9 @@ const Effect kIdentity{{Stage::Empty, Stage::Empty},
 void Add(Effect& effect, const Path& incoming) {
   if (std::none_of(effect.begin(), effect.end(), [&](const Path& p) {
         return p.from == incoming.from && p.exit == incoming.exit && p.to == incoming.to;
-      }))
+      })) {
     effect.push_back(incoming);
+  }
 }
 Effect Either(const Effect& left, const Effect& right) {
   auto paths = left;
@@ -212,10 +219,11 @@ struct Region {
     }
     for (auto& [id, right] : rhs.elements) {
       auto [it, added] = elements.try_emplace(id);
-      if (added)
+      if (added) {
         it->second = combine(other, right);
-      else if (!branch && rhs.identity_default)
+      } else if (!branch && rhs.identity_default) {
         it->second = Then(it->second, right);
+      }
     }
     other = combine(other, rhs.other);
     identity_default &= rhs.identity_default;
@@ -245,8 +253,9 @@ class Checker : public IRVisitor {
     const auto indices = As<MakeTuple>(call->args_[index_arg]);
     const auto type = AsTensorTypeLike(call->args_[0]->GetType());
     if (!base || !indices || !type || type->dtype_.GetBit() % 8 ||
-        indices->elements_.size() != type->shape_.size())
+        indices->elements_.size() != type->shape_.size()) {
       return std::nullopt;
+    }
     auto it = roots_.buffer_roots.find(base.get());
     const auto root = it != roots_.buffer_roots.end() && !roots_.ambiguous_buffer_vars.count(base.get())
                           ? it->second
@@ -304,14 +313,15 @@ class Checker : public IRVisitor {
       if (!call->args_.empty()) {
         auto region = Location(call, 2);
         auto offset = region ? As<ConstInt>(region->offset) : nullptr;
-        if (offset && offset->value_ >= 0) {
+        if (region && offset && offset->value_ >= 0) {
           for (const auto& [key, id] : targets_) {
             auto element = As<ConstInt>(key.offset);
             // Unknown descriptors may alias. Only a known separation from the
             // same base proves that two addresses cannot share a 64-byte line.
             if (region->root == key.root && element && element->value_ >= 0 &&
-                std::max(offset->value_, element->value_) - std::min(offset->value_, element->value_) >= 64)
+                std::max(offset->value_, element->value_) - std::min(offset->value_, element->value_) >= 64) {
               maintenance.elements.emplace(id, kIdentity);
+            }
           }
         }
       }
@@ -319,8 +329,9 @@ class Checker : public IRVisitor {
       return;
     }
     if ((!IsOp(call, "tensor.read") && !IsOp(call, "tensor.write")) ||
-        op_predicates::IsDCacheBypassRead(call))
+        op_predicates::IsDCacheBypassRead(call)) {
       return;
+    }
     auto key = Location(call);
     if (!key) return;
     auto it = targets_.find(*key);
