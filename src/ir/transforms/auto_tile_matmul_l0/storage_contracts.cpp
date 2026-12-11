@@ -147,12 +147,14 @@ class SnapshotIndex : public IRVisitor {
   }
   void VisitExpr_(const SubmitPtr& /*op*/) override { opaque_.push_back(++point_); }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    VisitExpr(op->start_);
-    VisitExpr(op->stop_);
-    VisitExpr(op->step_);
-    for (const auto& [key, value] : op->attrs_) {
-      ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto for_stmt = As<ForStmt>(op)) {
+      VisitExpr(for_stmt->start_);
+      VisitExpr(for_stmt->stop_);
+      VisitExpr(for_stmt->step_);
+      for (const auto& [key, value] : for_stmt->attrs_) {
+        ForEachAttrExpr(value, [this](const ExprPtr& expr) { VisitExpr(expr); });
+      }
     }
     for (const auto& arg : op->iter_args_) {
       VisitExpr(arg->initValue_);
@@ -160,24 +162,14 @@ class SnapshotIndex : public IRVisitor {
       // iterations. Do not assume initializer lineage for all body reads.
       storage_[arg.get()] = UnknownStorage(arg);
     }
-    VisitControlFlowBody(op->body_);
-    for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    for (const auto& arg : op->iter_args_) {
-      VisitExpr(arg->initValue_);
-      storage_[arg.get()] = UnknownStorage(arg);
-    }
-    VisitExpr(op->condition_);
+    if (auto while_stmt = As<WhileStmt>(op)) VisitExpr(while_stmt->condition_);
     VisitControlFlowBody(op->body_);
     for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
-    VisitControlFlowBody(op->then_body_);
-    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
+    op->ForEachBody([this](const ControlFlowBodyPtr& body) { VisitControlFlowBody(body); });
     for (const auto& result : op->return_vars_) storage_[result.get()] = UnknownStorage(result);
   }
 

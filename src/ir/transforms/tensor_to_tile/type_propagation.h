@@ -39,11 +39,8 @@ class TypePropagatingMutator : public IRMutator {
   /// so that downstream references see the correct (e.g. TileType) type.
   ExprPtr VisitExpr_(const IterArgPtr& op) override;
 
-  /// Override ForStmt to update return_vars types to match iter_arg types.
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override;
-
-  /// Override WhileStmt to update return_vars types to match iter_arg types.
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override;
+  /// Update loop return_vars types to match iter_arg types.
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override;
 
   /// Override IfStmt to (a) isolate var_remap_ per branch and
   /// (b) update return_vars types from yield types.
@@ -66,13 +63,6 @@ class TypePropagatingMutator : public IRMutator {
   void RetainVar(const ExprPtr& v);
 
  private:
-  /// Shared logic for ForStmt/WhileStmt: update return_vars types to match iter_arg types.
-  template <typename ReconstructFn>
-  StmtPtr UpdateLoopReturnVars(const std::vector<IterArgPtr>& new_iter_args,
-                               const std::vector<VarPtr>& new_return_vars,
-                               const std::vector<VarPtr>& orig_return_vars, ReconstructFn reconstruct,
-                               const StmtPtr& original);
-
   /// Vars kept alive for the pass lifetime — see RetainVar.
   std::vector<ExprPtr> retained_vars_;
 };

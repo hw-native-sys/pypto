@@ -157,13 +157,9 @@ class BodyIndexCollector : public IRVisitor {
     }
     IRVisitor::VisitStmt_(launch);
   }
-  void VisitStmt_(const ForStmtPtr& for_stmt) override {
-    RecordCarries(for_stmt->iter_args_, for_stmt->return_vars_, for_stmt->body_);
-    IRVisitor::VisitStmt_(for_stmt);
-  }
-  void VisitStmt_(const WhileStmtPtr& while_stmt) override {
-    RecordCarries(while_stmt->iter_args_, while_stmt->return_vars_, while_stmt->body_);
-    IRVisitor::VisitStmt_(while_stmt);
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    RecordCarries(loop->iter_args_, loop->return_vars_, loop->body_);
+    IRVisitor::VisitLoopStmt_(loop);
   }
   void VisitStmt_(const IfStmtPtr& if_stmt) override {
     if (collect_if_merges_) RecordMergeSources(if_stmt);

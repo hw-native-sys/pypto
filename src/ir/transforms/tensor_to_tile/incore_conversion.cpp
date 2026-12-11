@@ -525,20 +525,12 @@ class TensorArgsInConvertedOpsCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     if (!op) return;
     for (const auto& iter_arg : op->iter_args_) {
       iter_arg_to_init_[iter_arg.get()] = iter_arg->initValue_;
     }
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    if (!op) return;
-    for (const auto& iter_arg : op->iter_args_) {
-      iter_arg_to_init_[iter_arg.get()] = iter_arg->initValue_;
-    }
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
  private:
@@ -1012,14 +1004,9 @@ class TensorConversionAnalysis : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     AddLoopFlows(op->body_, op->iter_args_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    AddLoopFlows(op->body_, op->iter_args_, op->return_vars_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
@@ -1142,10 +1129,6 @@ class TensorToTileMutator : public TypePropagatingMutator {
   }
 
  protected:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return ConvertLoop(op); }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return ConvertLoop(op); }
-
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto saved_targets = std::move(yield_tile_targets_);
     SetYieldTileTargets(op->return_vars_);
@@ -1477,10 +1460,15 @@ class TensorToTileMutator : public TypePropagatingMutator {
     for (const auto& var : vars) yield_tile_targets_.push_back(tile_values_.IsTile(var));
   }
 
-  template <typename LoopPtr>
-  StmtPtr ConvertLoop(const LoopPtr& op) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     std::vector<StmtPtr> stmts;
-    auto loop = MutableCopy(op);
+    // Preserve the header for the base mutator to visit after preparing the carry initializers.
+    std::shared_ptr<LoopStmt> loop;
+    if (auto for_stmt = As<ForStmt>(op)) {
+      loop = MutableCopy(for_stmt);
+    } else {
+      loop = MutableCopy(As<WhileStmt>(op));
+    }
     auto saved_targets = std::move(yield_tile_targets_);
     SetYieldTileTargets(op->return_vars_);
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
@@ -1497,9 +1485,9 @@ class TensorToTileMutator : public TypePropagatingMutator {
         loop->iter_args_[i] = std::move(new_iter);
       }
     }
-    auto converted = std::dynamic_pointer_cast<typename LoopPtr::element_type>(
-        TypePropagatingMutator::VisitStmt_(LoopPtr(loop)));
-    INTERNAL_CHECK_SPAN(converted, op->span_) << "Internal error: loop conversion changed statement kind";
+    auto converted = As<LoopStmt>(TypePropagatingMutator::VisitLoopStmt_(loop));
+    INTERNAL_CHECK_SPAN(converted && converted->GetKind() == op->GetKind(), op->span_)
+        << "Internal error: loop conversion changed statement kind";
     if (!cache_policies_.empty()) {
       auto yield = converted->body_;
       if (yield) {

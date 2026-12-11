@@ -110,15 +110,8 @@ int RequiredConsumerDepth(const std::vector<StmtPtr>& stmts, core_affinity::Core
         ++fifo.next_free;
       }
     }
-    if (auto loop = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto loop = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      visit_body(loop->body_->stmts_);
-    } else if (auto branch = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      visit_body(branch->then_body_->stmts_);
-      if (branch->HasElse()) {
-        visit_body(branch->else_body_->stmts_);
-      }
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) { visit_body(body->stmts_); });
     }
   }
   return peak;
@@ -379,16 +372,10 @@ void CollectCrossCorePipeMetadata(const std::vector<StmtPtr>& stmts, CrossCorePi
       }
     }
 
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(for_stmt->body_->stmts_->stmts_, metadata);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(if_stmt->then_body_->stmts_->stmts_, metadata);
-      const auto& else_body = if_stmt->else_body_;
-      if (else_body) {
-        CollectCrossCorePipeMetadata(else_body->stmts_->stmts_, metadata);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectCrossCorePipeMetadata(while_stmt->body_->stmts_->stmts_, metadata);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        CollectCrossCorePipeMetadata(body->stmts_->stmts_, metadata);
+      });
     }
   }
 }

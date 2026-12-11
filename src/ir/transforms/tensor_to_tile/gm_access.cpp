@@ -850,42 +850,27 @@ YieldAliasInfo AnalyzeStmtAliases(const StmtPtr& stmt, AliasOriginMap& origin_ma
     return merged_yield;
   }
 
-  if (auto for_stmt = As<ForStmt>(stmt)) {
-    if (auto start_call = As<Call>(for_stmt->start_)) {
-      AnalyzeCallAccess(start_call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
-    }
-    if (auto stop_call = As<Call>(for_stmt->stop_)) {
-      AnalyzeCallAccess(stop_call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
-    }
-    if (auto step_call = As<Call>(for_stmt->step_)) {
-      AnalyzeCallAccess(step_call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
-    }
-
-    auto carried_origins =
-        AnalyzeLoopCarriedOrigins(for_stmt->body_, for_stmt->iter_args_, origin_map, has_read, has_write,
-                                  dma_store_spans, scalar_store_spans, simt_store_spans);
-    for (size_t i = 0; i < for_stmt->return_vars_.size(); ++i) {
-      ParamOrigins origins = i < carried_origins.size() ? carried_origins[i] : ParamOrigins{};
-      UpdateTensorAliasOrigin(for_stmt->return_vars_[i], origins, origin_map);
-    }
-    return {};
-  }
-
-  if (auto while_stmt = As<WhileStmt>(stmt)) {
-    if (auto cond_call = As<Call>(while_stmt->condition_)) {
-      AnalyzeCallAccess(cond_call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
-                        simt_store_spans);
+  if (auto loop = As<LoopStmt>(stmt)) {
+    if (auto for_stmt = As<ForStmt>(loop)) {
+      for (const auto& bound : {for_stmt->start_, for_stmt->stop_, for_stmt->step_}) {
+        if (auto call = As<Call>(bound)) {
+          AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
+                            simt_store_spans);
+        }
+      }
+    } else if (auto while_stmt = As<WhileStmt>(loop)) {
+      if (auto call = As<Call>(while_stmt->condition_)) {
+        AnalyzeCallAccess(call, origin_map, has_read, has_write, dma_store_spans, scalar_store_spans,
+                          simt_store_spans);
+      }
     }
 
     auto carried_origins =
-        AnalyzeLoopCarriedOrigins(while_stmt->body_, while_stmt->iter_args_, origin_map, has_read, has_write,
+        AnalyzeLoopCarriedOrigins(loop->body_, loop->iter_args_, origin_map, has_read, has_write,
                                   dma_store_spans, scalar_store_spans, simt_store_spans);
-    for (size_t i = 0; i < while_stmt->return_vars_.size(); ++i) {
+    for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
       ParamOrigins origins = i < carried_origins.size() ? carried_origins[i] : ParamOrigins{};
-      UpdateTensorAliasOrigin(while_stmt->return_vars_[i], origins, origin_map);
+      UpdateTensorAliasOrigin(loop->return_vars_[i], origins, origin_map);
     }
     return {};
   }

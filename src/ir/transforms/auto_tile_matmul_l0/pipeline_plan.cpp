@@ -286,7 +286,7 @@ std::optional<PipelineAccumulatorCandidate> AnalyzePipelineAccumulator(const For
   for (const auto& stmt : body_stmts) {
     // A nested region could contain another use or cube operation that needs a
     // joint schedule. Defer instead of trying to summarize it locally.
-    if (As<ForStmt>(stmt) || As<IfStmt>(stmt) || As<WhileStmt>(stmt) || As<ScopeStmt>(stmt)) {
+    if (As<ControlFlowStmt>(stmt) || As<ScopeStmt>(stmt)) {
       return std::nullopt;
     }
     auto assign = As<AssignStmt>(stmt);

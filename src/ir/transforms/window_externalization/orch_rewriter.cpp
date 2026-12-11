@@ -120,37 +120,36 @@ class OrchRewriter : public IRMutator {
   const std::unordered_set<std::string>& used_clone_names() const { return used_clone_names_; }
 
  protected:
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override {
-    bool is_sequential = op->kind_ != ForKind::Parallel;
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto for_stmt = As<ForStmt>(op);
+    const bool is_sequential = for_stmt && for_stmt->kind_ != ForKind::Parallel;
     StmtPtr result;
     {
       ScopedLoopIterInitSubst scoped_loop_iter_init_subst(&loop_iter_init_subst_, op->iter_args_);
 
-      loop_context_.push_back(LoopContext{op, op->loop_var_, op->start_, op->stop_, op->step_});
-      if (is_sequential) {
-        sequential_loops_.push_back(op);
-        loop_local_allocs_.emplace_back(CollectLoopLocalTensorAllocs(op));
+      if (for_stmt) {
+        loop_context_.push_back(
+            LoopContext{for_stmt, for_stmt->loop_var_, for_stmt->start_, for_stmt->stop_, for_stmt->step_});
+      } else {
+        ++while_depth_;
       }
-      result = IRMutator::VisitStmt_(op);
+      if (is_sequential) {
+        sequential_loops_.push_back(for_stmt);
+        loop_local_allocs_.emplace_back(CollectLoopLocalTensorAllocs(for_stmt));
+      }
+      result = IRMutator::VisitLoopStmt_(op);
       if (is_sequential) {
         loop_local_allocs_.pop_back();
         sequential_loops_.pop_back();
       }
-      loop_context_.pop_back();
+      if (for_stmt) {
+        loop_context_.pop_back();
+      } else {
+        --while_depth_;
+      }
     }
-    RecordLoopReturnInitAliases(op);
-    return result;
-  }
-
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override {
-    StmtPtr result;
-    {
-      ScopedLoopIterInitSubst scoped_loop_iter_init_subst(&loop_iter_init_subst_, op->iter_args_);
-      ++while_depth_;
-      result = IRMutator::VisitStmt_(op);
-      --while_depth_;
-    }
-    auto visited_loop = As<WhileStmt>(result);
+    // For-loop aliases use the original carries. While-loop aliases use the remapped carries.
+    LoopStmtPtr visited_loop = for_stmt ? op : As<WhileStmt>(result);
     RecordLoopReturnInitAliases(visited_loop ? visited_loop : op);
     return result;
   }
@@ -299,8 +298,7 @@ class OrchRewriter : public IRMutator {
 
   ExprPtr FindVisibleParentAfterStmt(const StmtPtr& stmt, const Var* root) const {
     if (!stmt || !root) return nullptr;
-    auto find_from_loop = [&](const auto& loop) -> ExprPtr {
-      if (!loop) return nullptr;
+    if (auto loop = As<LoopStmt>(stmt)) {
       const size_t n = std::min(loop->iter_args_.size(), loop->return_vars_.size());
       for (size_t i = 0; i < n; ++i) {
         const auto& iter_arg = loop->iter_args_[i];
@@ -308,13 +306,6 @@ class OrchRewriter : public IRMutator {
         if (!iter_arg || !iter_arg->initValue_ || !return_var) continue;
         if (ResolveCarrierParentRoot(iter_arg->initValue_) == root) return return_var;
       }
-      return nullptr;
-    };
-    if (auto loop = As<ForStmt>(stmt)) {
-      if (auto parent = find_from_loop(loop)) return parent;
-    }
-    if (auto loop = As<WhileStmt>(stmt)) {
-      if (auto parent = find_from_loop(loop)) return parent;
     }
     auto parent_it = window_parent_subst_.find(root);
     if (parent_it != window_parent_subst_.end()) return parent_it->second;
@@ -332,8 +323,7 @@ class OrchRewriter : public IRMutator {
     Unknown,
   };
 
-  template <typename LoopPtr>
-  void RecordLoopReturnInitAliases(const LoopPtr& loop) {
+  void RecordLoopReturnInitAliases(const LoopStmtPtr& loop) {
     if (!loop) return;
     size_t n = std::min(loop->iter_args_.size(), loop->return_vars_.size());
     for (size_t i = 0; i < n; ++i) {
@@ -1053,20 +1043,11 @@ class OrchRewriter : public IRMutator {
         IRVisitor::VisitStmt_(op);
       }
 
-      void VisitStmt_(const ForStmtPtr& op) override {
+      void VisitLoopStmt_(const LoopStmtPtr& op) override {
         {
           ScopedLoopIterInitSubst scoped_loop_iter_init_subst(&rewriter_->loop_iter_init_subst_,
                                                               op->iter_args_);
-          IRVisitor::VisitStmt_(op);
-        }
-        rewriter_->RecordLoopReturnInitAliases(op);
-      }
-
-      void VisitStmt_(const WhileStmtPtr& op) override {
-        {
-          ScopedLoopIterInitSubst scoped_loop_iter_init_subst(&rewriter_->loop_iter_init_subst_,
-                                                              op->iter_args_);
-          IRVisitor::VisitStmt_(op);
+          IRVisitor::VisitLoopStmt_(op);
         }
         rewriter_->RecordLoopReturnInitAliases(op);
       }

@@ -40,11 +40,12 @@ std::vector<TypePtr> YieldTypes(const ControlFlowBodyPtr& body) {
 
 }  // namespace
 
-template <typename ReconstructFn>
-StmtPtr TypePropagatingMutator::UpdateLoopReturnVars(const std::vector<IterArgPtr>& new_iter_args,
-                                                     const std::vector<VarPtr>& new_return_vars,
-                                                     const std::vector<VarPtr>& orig_return_vars,
-                                                     ReconstructFn reconstruct, const StmtPtr& original) {
+StmtPtr TypePropagatingMutator::VisitLoopStmt_(const LoopStmtPtr& op) {
+  auto result = IRMutator::VisitLoopStmt_(op);
+  auto loop = As<LoopStmt>(result);
+  if (!loop) return result;
+  const auto& new_iter_args = loop->iter_args_;
+  const auto& new_return_vars = loop->return_vars_;
   bool rv_changed = false;
   std::vector<VarPtr> updated_rv;
   updated_rv.reserve(new_return_vars.size());
@@ -53,8 +54,8 @@ StmtPtr TypePropagatingMutator::UpdateLoopReturnVars(const std::vector<IterArgPt
     if (i < new_iter_args.size() && new_iter_args[i]->GetType() != rv->GetType()) {
       auto updated = std::make_shared<Var>(rv->name_hint_, new_iter_args[i]->GetType(), rv->span_);
       // Register mapping for both original and current return_var pointers
-      var_remap_[orig_return_vars[i].get()] = updated;
-      if (rv.get() != orig_return_vars[i].get()) {
+      var_remap_[op->return_vars_[i].get()] = updated;
+      if (rv != op->return_vars_[i]) {
         RetainVar(rv);
         var_remap_[rv.get()] = updated;
       }
@@ -64,8 +65,8 @@ StmtPtr TypePropagatingMutator::UpdateLoopReturnVars(const std::vector<IterArgPt
       updated_rv.push_back(rv);
     }
   }
-  if (!rv_changed) return original;
-  return reconstruct(std::move(updated_rv));
+  if (!rv_changed) return result;
+  return loop->WithLoopState(new_iter_args, loop->body_, std::move(updated_rv));
 }
 
 ExprPtr TypePropagatingMutator::VisitExpr_(const IterArgPtr& op) {
@@ -74,34 +75,6 @@ ExprPtr TypePropagatingMutator::VisitExpr_(const IterArgPtr& op) {
   auto new_init = VisitExpr(op->initValue_);
   if (new_init.get() == op->initValue_.get()) return op;
   return std::make_shared<IterArg>(op->name_hint_, new_init->GetType(), new_init, op->span_);
-}
-
-StmtPtr TypePropagatingMutator::VisitStmt_(const ForStmtPtr& op) {
-  auto result = IRMutator::VisitStmt_(op);
-  auto new_for = As<ForStmt>(result);
-  if (!new_for) return result;
-  return UpdateLoopReturnVars(
-      new_for->iter_args_, new_for->return_vars_, op->return_vars_,
-      [&](auto new_rv) {
-        auto copy = MutableCopy(new_for);
-        copy->return_vars_ = std::move(new_rv);
-        return copy;
-      },
-      result);
-}
-
-StmtPtr TypePropagatingMutator::VisitStmt_(const WhileStmtPtr& op) {
-  auto result = IRMutator::VisitStmt_(op);
-  auto new_while = As<WhileStmt>(result);
-  if (!new_while) return result;
-  return UpdateLoopReturnVars(
-      new_while->iter_args_, new_while->return_vars_, op->return_vars_,
-      [&](auto new_rv) {
-        auto result = MutableCopy(new_while);
-        result->return_vars_ = std::move(new_rv);
-        return StmtPtr(result);
-      },
-      result);
 }
 
 StmtPtr TypePropagatingMutator::VisitStmt_(const IfStmtPtr& op) {

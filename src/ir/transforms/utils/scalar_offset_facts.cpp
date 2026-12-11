@@ -173,17 +173,13 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    if (op->loop_var_ && RecordBinding(op->loop_var_) && op->start_ && op->stop_ && op->step_) {
-      store_.loop_bindings_[op->loop_var_] = {op->start_, op->stop_, op->step_};
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    if (auto loop = As<ForStmt>(op); loop && loop->loop_var_ && RecordBinding(loop->loop_var_) &&
+                                     loop->start_ && loop->stop_ && loop->step_) {
+      store_.loop_bindings_[loop->loop_var_] = {loop->start_, loop->stop_, loop->step_};
     }
     RecordScalarBindings(op->return_vars_);
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    RecordScalarBindings(op->return_vars_);
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
   }
 
   void VisitExpr_(const CallPtr& op) override {
