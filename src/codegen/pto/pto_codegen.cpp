@@ -2946,9 +2946,10 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   for (const size_t i : {lhs, rhs}) {
     const auto& arg = op->args_[i];
     const auto tile = As<ir::TileType>(arg->GetType());
-    check_address(arg->GetType(), GetExprAsCode(arg),
-                  mx && tile && ir::IsMxFp8DataType(tile->dtype_) ? ir::kMxFp8OperandAlignment
-                                                                  : ir::kCubeOperandAlignment);
+    const int64_t alignment = mx && tile && ir::IsMxFp8DataType(tile->dtype_)
+                                  ? int64_t{ir::kMxFp8OperandAlignment}
+                                  : int64_t{ir::kCubeOperandAlignment};
+    check_address(arg->GetType(), GetExprAsCode(arg), alignment);
   }
   if (auto result = GetCurrentResultTileType()) {
     check_address(result, GetCurrentResultTarget(), ir::kCubeAccAlignment);
@@ -2979,12 +2980,10 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   auto extent = [&](size_t index, size_t axis) -> Extent {
     const auto& arg = op->args_[index];
     std::optional<int64_t> value;
-    bool checked_by_inference = false;
-    if (auto original = As<ir::TileType>(arg->GetType())) {
+    if (ir::IsA<ir::TileType>(arg->GetType())) {
       const auto& tile = index == lhs ? lhs_type : rhs_type;
       if (tile) {
         value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
-        checked_by_inference = mx && original == tile;
       }
     } else {
       const auto buffer = As<ir::BufferType>(arg->GetType());
@@ -2999,7 +2998,7 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
       const auto physical = ir::GetMatmulLogicalShape(As<ir::TileType>(arg->GetType()))[axis];
       const auto fixed = ir::GetConstantDimension(physical);
       if (fixed && value) {
-        CHECK_SPAN(checked_by_inference || *fixed == *value, op->span_)
+        CHECK_SPAN(*fixed == *value, op->span_)
             << op->op_->name_ << " requires matching physical and valid K for MX scale groups";
       } else {
         const auto physical_k = fixed ? GetOrEmitConstant(*fixed, DataType::INDEX)
@@ -3008,16 +3007,15 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
         const auto ok = NewTemp();
         Emit(ok + " = arith.cmpi eq, " + physical_k + ", " + valid_k + " : index");
         EmitCubeGuard(ok, "MAD_MX requires matching physical and valid K for MX scale groups");
-        // After the guard succeeds, live K equals physical K. A constant physical
-        // K has already passed the GEMM alignment check in type inference.
-        if (fixed && *fixed <= 4095) return {fixed, ""};
+        // Once equal, a known physical K also determines the live extent.
+        if (fixed) value = fixed;
       }
     }
     if (value) {
-      // MX type deduction owns the constant range and alignment contract.
-      CHECK_SPAN(checked_by_inference || (*value > 0 && *value <= 4095), op->span_)
+      // An extent can become constant after type inference during loop specialization.
+      CHECK_SPAN(*value > 0 && *value <= 4095, op->span_)
           << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
-      if (mx_k && !checked_by_inference) {
+      if (mx_k) {
         CHECK_SPAN(*value % 64 == 0, op->span_) << "MAD_MX valid K must be divisible by 64";
       }
       return {value, ""};

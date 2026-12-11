@@ -2692,6 +2692,31 @@ def test_mx_gemm_checks_live_k_against_physical_scale_groups(narrow_k):
     assert "MAD_MX valid K must be divisible by 64" not in before_mad
 
 
+def test_mx_gemm_checks_specialized_pipeline_tail():
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(
+            self,
+            a: pl.Tensor[[16, 320], pl.FP8E4M3FN],
+            a_s: pl.Tensor[[16, 4], pl.FP8E8M0, pl.MX_A_ZZ],
+            b: pl.Tensor[[320, 32], pl.FP8E5M2],
+            b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
+            out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+        ):
+            for i in pl.pipeline(0, 3, stage=2):
+                k = pl.min(128, 320 - i * 128)
+                lhs = pl.load(a, [0, i * 128], [16, 128], valid_shape=[16, k])
+                rhs = pl.load(b, [i * 128, 0], [128, 32], valid_shape=[k, 32])
+                lhs_scale = pl.load(a_s, [0, 0], [16, 4])
+                rhs_scale = pl.load(b_s, [0, 0], [4, 32])
+                pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
+
+    # The final iteration specializes valid K to 64 with storage for K=128.
+    with pytest.raises(ValueError, match="matching physical and valid K for MX scale groups"):
+        _emit_incore_mlir(Program)
+
+
 def test_mx_gemv_bias_window_carries_dynamic_validity():
     # The general dynamic GEMV verifier is a separate PTOAS limitation.
     # Even for that case, every generated subview must describe live validity
