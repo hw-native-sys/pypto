@@ -510,6 +510,137 @@ class TestInsertMxScaleAddr:
         assert matmuls[0].args[1].name_hint.endswith("_bound")
         assert matmuls[0].args[3].name_hint.endswith("_bound")
 
+    def test_bind_mx_tile_parameters(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tile[[16, 64], pl.FP8E4M3FN, pl.Mem.Left],
+                sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+                b: pl.Tile[[64, 32], pl.FP8E4M3FN, pl.Mem.Right],
+                sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+            ):
+                _c = pl.tile.matmul_mx(a, sa, b, sb)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tile[[16, 64], pl.FP8E4M3FN, pl.Mem.Left],
+                sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+                b: pl.Tile[[64, 32], pl.FP8E4M3FN, pl.Mem.Right],
+                sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+            ):
+                left = pl._dump.call(
+                    "tile.tget_scale_addr", [sa, a], pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale]
+                )
+                right = pl._dump.call(
+                    "tile.tget_scale_addr", [sb, b], pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale]
+                )
+                _c = pl.tile.matmul_mx(a, left, b, right)
+
+        ir.assert_structural_equal(passes.insert_mx_scale_addr()(Before), Expected)
+
+    @pytest.mark.parametrize("side", ["left", "right"])
+    @pytest.mark.parametrize("local_payload", [False, True])
+    def test_parameter_payload_requires_parameter_scale_on_each_branch(self, side, local_payload):
+        span = ir.Span.unknown()
+
+        def tile(name, shape, dtype, space):
+            return ir.Var(name, ir.TileType(shape, dtype, memory_space=space), span)
+
+        lhs = tile("lhs", [16, 64], ir.DataType.FP8E4M3FN, ir.MemorySpace.Left)
+        sa = tile("sa", [16, 2], ir.DataType.FP8E8M0, ir.MemorySpace.LeftScale)
+        rhs = tile("rhs", [64, 32], ir.DataType.FP8E4M3FN, ir.MemorySpace.Right)
+        sb = tile("sb", [2, 32], ir.DataType.FP8E8M0, ir.MemorySpace.RightScale)
+        payload, scale = (lhs, sa) if side == "left" else (rhs, sb)
+        payload_type, scale_type = payload.type, scale.type
+        assert isinstance(payload_type, ir.TileType) and payload_type.memory_space is not None
+        assert isinstance(scale_type, ir.TileType) and scale_type.memory_space is not None
+        data_panel = tile("data_panel", payload_type.shape, payload_type.dtype, ir.MemorySpace.Mat)
+        layout = ir.TileLayout.row_major if side == "left" else ir.TileLayout.col_major
+        scale_view = ir.TileView(blayout=layout, slayout=layout, fractal=32)
+        scale_panel = ir.Var(
+            "scale_panel",
+            ir.TileType(
+                scale_type.shape, scale_type.dtype, tile_view=scale_view, memory_space=ir.MemorySpace.Mat
+            ),
+            span,
+        )
+        data_copy = ir.op.tile.move(data_panel, payload_type.memory_space, span=span)
+        scale_copy = ir.op.tile.move(scale_panel, scale_type.memory_space, span=span)
+        data_dst = ir.Var("data_dst", data_copy.type, span)
+        scale_dst = ir.Var("scale_dst", scale_copy.type, span)
+        data_phi = ir.Var("data_phi", payload.type, span)
+        scale_phi = ir.Var("scale_phi", scale.type, span)
+        flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
+        branch = ir.IfStmt(
+            flag,
+            ir.ControlFlowBody([], [payload, scale], span, span),
+            ir.ControlFlowBody(
+                [ir.AssignStmt(data_dst, data_copy, span), ir.AssignStmt(scale_dst, scale_copy, span)],
+                [
+                    data_dst
+                    if local_payload
+                    else ir.op.tile.set_validshape(payload, *payload_type.shape, span=span),
+                    scale_dst,
+                ],
+                span,
+                span,
+            ),
+            [data_phi, scale_phi],
+            span,
+        )
+        # A later scale-only join must preserve correlation at the earlier pair join.
+        choose_scale = ir.Var("choose_scale", flag.type, span)
+        selected_scale = ir.Var("selected_scale", scale.type, span)
+        scale_branch = ir.IfStmt(
+            choose_scale,
+            ir.ControlFlowBody([], [scale_phi], span, span),
+            ir.ControlFlowBody([], [scale], span, span),
+            [selected_scale],
+            span,
+        )
+        args = (data_phi, selected_scale, rhs, sb) if side == "left" else (lhs, sa, data_phi, selected_scale)
+        mx = ir.op.tile.matmul_mx(*args, span)
+        body = ir.SeqStmts([branch, scale_branch, ir.AssignStmt(ir.Var("c", mx.type, span), mx, span)], span)
+        func = ir.Function(
+            "kernel",
+            [lhs, sa, rhs, sb, data_panel, scale_panel, flag, choose_scale],
+            [],
+            body,
+            span,
+            ir.FunctionType.InCore,
+        )
+        program = ir.Program([func], "mx_parameters", span)
+        if not local_payload:
+            with pytest.raises(ValueError, match=f"{side} MX payload supplied as a tile parameter"):
+                passes.insert_mx_scale_addr()(program)
+            return
+
+        a, a_scale, b, b_scale = args
+        left_bind = ir.op.tile.tget_scale_addr(a_scale, a, span)
+        right_bind = ir.op.tile.tget_scale_addr(b_scale, b, span)
+        left_bound = ir.Var("left_bound", left_bind.type, span)
+        right_bound = ir.Var("right_bound", right_bind.type, span)
+        bound_mx = ir.op.tile.matmul_mx(a, left_bound, b, right_bound, span)
+        expected_body = ir.SeqStmts(
+            [
+                branch,
+                scale_branch,
+                ir.AssignStmt(left_bound, left_bind, span),
+                ir.AssignStmt(right_bound, right_bind, span),
+                ir.AssignStmt(ir.Var("c", bound_mx.type, span), bound_mx, span),
+            ],
+            span,
+        )
+        expected = ir.Function("kernel", func.params, [], expected_body, span, ir.FunctionType.InCore)
+        ir.assert_structural_equal(
+            passes.insert_mx_scale_addr()(program), ir.Program([expected], "mx_parameters", span)
+        )
+
     def test_iter_arg_data_and_scale_tiles_are_accepted(self):
         """pl.range init_values carrying data/scale tiles must not InternalError."""
 
