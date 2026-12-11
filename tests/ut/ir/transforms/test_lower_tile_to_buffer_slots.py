@@ -95,6 +95,9 @@ def test_rotating_tile_pipeline_preserves_one_allocation_and_lexical_selection()
 
 @pytest.mark.parametrize(
     "start,step,valid",
+    # Each loop visits only its start. The first two final increments reach INT64_MAX.
+    # The third reaches INT64_MAX + 1. In the first case, checking the skipped index 1
+    # would incorrectly reject a safe step.
     [(0, (1 << 63) - 1, True), (1, (1 << 63) - 2, True), (1, (1 << 63) - 1, False)],
 )
 def test_direct_slot_requires_representable_final_increment(start, step, valid):
