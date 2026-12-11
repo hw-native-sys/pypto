@@ -224,6 +224,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/tensor_to_tile/gm_access.cpp
     src/ir/transforms/tensor_to_tile/incore_conversion.cpp
     src/ir/transforms/tensor_to_tile/output_propagation.cpp
+    src/ir/transforms/tensor_to_tile/scalar_stale_read.cpp
     src/ir/transforms/tensor_to_tile/type_propagation.cpp
     src/ir/transforms/synthesize_allreduce_signals_pass.cpp
     src/ir/transforms/materialize_ccu_bindings.cpp

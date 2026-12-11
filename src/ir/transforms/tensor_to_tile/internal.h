@@ -55,6 +55,7 @@ using CallShapePlans = std::map<std::string, CallShapeBindingPlan>;
 std::string MakeOutParamName(size_t index);
 
 // Scalar staging and access analysis share the same GM alias rules.
+void VerifyScalarStaleReads(const FunctionPtr& func, const ProgramPtr& program);
 StmtPtr CanonicalizeScalarUpdates(const FunctionPtr& func);
 /// Propagate SIMT GM reference updates into dispatchable kernel signatures.
 ProgramPtr PropagateSimtKernelDirections(const ProgramPtr& program);

@@ -10,6 +10,7 @@
 """Unit tests for ConvertTensorToTileOps pass."""
 
 from collections.abc import Callable
+from textwrap import indent
 
 import pypto
 import pypto.language as pl
@@ -8632,6 +8633,116 @@ class Expected:
         _assert_convert_equal(Before, Expected)
 
 
+def _scalar_access_program(body: str) -> ir.Program:
+    return pl.parse_program(
+        """@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, a: pl.Tensor[[64], pl.INT32], out: pl.Tensor[[1], pl.INT32], i: pl.Scalar[pl.INDEX]):
+"""
+        + indent(body, "        "),
+        filename="scalar_access.py",
+    )
+
+
+def test_scalar_stale_read_reports_source_and_fix(default_pass_manager):
+    program = _scalar_access_program(
+        "old = pl.read(a, i)\n"
+        "updated = pl.write(a, i, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+        "pl.system.fence()\n"
+        "pl.write(out, 0, pl.read(updated, i))"
+    )
+    with pytest.raises(pypto.Error, match="may read a stale value") as exc:
+        default_pass_manager.run_passes(program)
+    message = str(exc.value)
+    for line in (5, 6, 8):  # cached read, bypass write, final cached read
+        assert f"scalar_access.py:{line}:" in message
+    assert "DCACHE_BYPASS" in message
+
+
+@pytest.mark.parametrize(
+    "body, stale",
+    [
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "if i > 0:\n"
+            "    pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="join",
+        ),
+        pytest.param(
+            "if i > 0:\n"
+            "    pl.write(out, 0, pl.read(a, 0))\n"
+            "else:\n"
+            "    pl.write(a, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="mutually-exclusive",
+        ),
+        pytest.param(
+            "for j in pl.range(2):\n"
+            "    old = pl.read(a, 0)\n"
+            "    pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)",
+            True,
+            id="loop-back-edge",
+        ),
+        pytest.param(
+            "for j in pl.range(2):\n"
+            "    old = pl.read(a, j)\n"
+            "    pl.write(a, j, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)",
+            False,
+            id="changing-element-at-loop-back-edge",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.write(a, 1, old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            False,
+            id="different-element-on-same-line",
+        ),
+        pytest.param(
+            "old = pl.read(a, 0)\n"
+            "pl.system.cacheinvalid(a, [1], [48])\n"
+            "pl.system.fence()\n"
+            "pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+            "pl.system.fence()\n"
+            "pl.write(out, 0, pl.read(a, 0))",
+            True,
+            id="maintained-another-cache-line",
+        ),
+    ],
+)
+def test_scalar_stale_read_paths(body, stale, default_pass_manager):
+    program = _scalar_access_program(body)
+    if stale:
+        with pytest.raises(pypto.Error, match="may read a stale value"):
+            default_pass_manager.run_passes(program)
+    else:
+        assert default_pass_manager.run_passes(program)["kernel"] is not None
+
+
+@pytest.mark.parametrize(
+    "invalidation",
+    [
+        "pl.system.cacheinvalid(a, [1], [i])",
+        "pl.system.cacheinvalid()",
+        "v = pl.tensor.view(a, [1], offsets=[i])\npl.system.cacheinvalid(v, [1], [0])",
+    ],
+    ids=["element", "whole-cache", "window-alias"],
+)
+def test_scalar_stale_read_after_cache_maintenance(invalidation, default_pass_manager):
+    program = _scalar_access_program(
+        "old = pl.read(a, i)\n"
+        f"{invalidation}\n"
+        "pl.system.fence()\n"
+        "pl.write(a, i, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)\n"
+        "pl.system.fence()\n"
+        "pl.write(out, 0, pl.read(a, i))"
+    )
+    assert default_pass_manager.run_passes(program)["kernel"] is not None
+
+
 class TestRegistryDrivenParamDirections:
     """Parameter directions derived from registry-declared argument effects.
 
@@ -8689,7 +8800,7 @@ class TestRegistryDrivenParamDirections:
                     == 0
                 ):
                     flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
-                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0)
                 return flags
 
         @pl.program
@@ -8705,7 +8816,7 @@ class TestRegistryDrivenParamDirections:
                     == 0
                 ):
                     flags = pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
-                    pl.tensor.write(indices, 0, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+                    pl.tensor.write(indices, 0, 0)
                 return flags
 
         _assert_convert_equal(BeforeComputedPoll, ExpectedComputedPoll)
