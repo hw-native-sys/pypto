@@ -2376,8 +2376,7 @@ class VaryingLaneValues : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
 
-  template <typename LoopPtr>
-  void LinkLoop(const LoopPtr& stmt) {
+  void VisitLoopStmt_(const LoopStmtPtr& stmt) override {
     const auto& backedge = stmt->body_->yield_values_;
     for (size_t i = 0; i < stmt->iter_args_.size(); ++i) {
       const auto& arg = stmt->iter_args_[i];
@@ -2385,16 +2384,7 @@ class VaryingLaneValues : public IRVisitor {
       Link(backedge[i], arg);
       Link(arg, stmt->return_vars_[i]);
     }
-  }
-
-  void VisitStmt_(const ForStmtPtr& stmt) override {
-    LinkLoop(stmt);
-    IRVisitor::VisitStmt_(stmt);
-  }
-
-  void VisitStmt_(const WhileStmtPtr& stmt) override {
-    LinkLoop(stmt);
-    IRVisitor::VisitStmt_(stmt);
+    IRVisitor::VisitLoopStmt_(stmt);
   }
 
   std::unordered_map<const Var*, std::vector<const Var*>> successors_;
@@ -2863,19 +2853,10 @@ ControlFlowBodyPtr LocalizeNestedBody(const ControlFlowBodyPtr& body, int split_
 /// never place its own result in this set; no self-exclusion is needed.
 void CollectChainedStoreDestinations(const std::vector<StmtPtr>& stmts, std::unordered_set<const Var*>* out) {
   for (const auto& s : stmts) {
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(s)) {
-      CollectChainedStoreDestinations(for_stmt->body_->stmts_->stmts_, out);
-      continue;
-    }
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(s)) {
-      CollectChainedStoreDestinations(while_stmt->body_->stmts_->stmts_, out);
-      continue;
-    }
-    if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(s)) {
-      CollectChainedStoreDestinations(if_stmt->then_body_->stmts_->stmts_, out);
-      if (if_stmt->HasElse()) {
-        CollectChainedStoreDestinations(if_stmt->else_body_->stmts_->stmts_, out);
-      }
+    if (auto control = As<ControlFlowStmt>(s)) {
+      control->ForEachBody([&](const ControlFlowBodyPtr& body) {
+        CollectChainedStoreDestinations(body->stmts_->stmts_, out);
+      });
       continue;
     }
     if (auto seq = std::dynamic_pointer_cast<const SeqStmts>(s)) {

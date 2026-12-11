@@ -399,14 +399,8 @@ std::vector<StmtPtr> FinalizeTpopTfreesImpl(const std::vector<StmtPtr>& stmts, c
       propagate_if_return_aliases_into(if_stmt, remap);
       return;
     }
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      propagate_loop_return_aliases_into(for_stmt->iter_args_, for_stmt->body_, for_stmt->return_vars_,
-                                         remap);
-      return;
-    }
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      propagate_loop_return_aliases_into(while_stmt->iter_args_, while_stmt->body_, while_stmt->return_vars_,
-                                         remap);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      propagate_loop_return_aliases_into(loop->iter_args_, loop->body_, loop->return_vars_, remap);
     }
   };
 
