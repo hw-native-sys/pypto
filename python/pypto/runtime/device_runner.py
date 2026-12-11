@@ -90,7 +90,13 @@ def _save_binary(data: bytes, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            chunk = os.write(fd, view[written:])
+            if chunk <= 0:
+                raise OSError(f"Short write while saving binary cache file: {path}")
+            written += chunk
         os.close(fd)
         fd = -1
         os.replace(tmp_name, path)
@@ -208,10 +214,16 @@ def _kernel_cache_file(
     helper_snapshot: tuple[str, ...] | None = None,
 ) -> Path:
     """Return a collision-free cache path for one compiled kernel binary."""
-    include_dirs = []
+    include_dirs: list[str] = []
     if kernel.get("external", False) or kernel.get("builtin", False):
+        ascend_dirs: list[str] = []
+        if not platform.endswith("sim"):
+            get_ascend = getattr(compiler, "get_ascend_incore_include_dirs", None)
+            if callable(get_ascend):
+                ascend_dirs = cast("list[str]", get_ascend())
         include_dirs = [
             *compiler.get_incore_include_dirs(),
+            *ascend_dirs,
             *compiler.get_kernel_include_dirs(runtime_name),
             *(kernel.get("extra_include_dirs") or ()),
         ]

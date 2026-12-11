@@ -83,6 +83,15 @@ class KernelCompiler:
         """Return the SDK's shared kernel headers."""
         return self.sdk.get_incore_include_dirs()
 
+    def get_ascend_incore_include_dirs(self) -> list[str]:
+        """Return the SDK's CANN device headers for hardware incore builds."""
+        if self.platform.endswith("sim"):
+            return []
+        ascend_includes = cast(
+            "Callable[[], list[str]] | None", getattr(self.sdk, "get_ascend_incore_include_dirs", None)
+        )
+        return ascend_includes() if ascend_includes is not None else []
+
     def get_orchestration_cache_inputs(self, runtime_name: str) -> tuple[list[str], list[str]]:
         """Return the exact SDK headers and helper sources consumed by the build."""
         return self.sdk.get_orchestration_cache_inputs(runtime_name)
@@ -220,11 +229,7 @@ class KernelCompiler:
                 includes.extend([str(isa_inc), str(isa_inc / "pto")])
         includes.extend(self.get_incore_include_dirs())
         if not simulation:
-            ascend_includes = cast(
-                "Callable[[], list[str]] | None", getattr(self.sdk, "get_ascend_incore_include_dirs", None)
-            )
-            if ascend_includes is not None:
-                includes.extend(ascend_includes())
+            includes.extend(self.get_ascend_incore_include_dirs())
         if runtime_name is not None:
             includes.extend(self.get_kernel_include_dirs(runtime_name))
         includes.extend(extra_include_dirs or [])

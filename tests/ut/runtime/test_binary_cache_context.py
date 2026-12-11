@@ -775,7 +775,9 @@ def test_damaged_alignment_sidecar_invalidates_paired_hardware_cache_entry(
     # Damage the alignment sidecar; prepare_binary_context must evict raw_cache,
     # and _compile_single_kernel must re-extract alignment 64 from the validated .o sidecar.
     if damage == "tampered":
-        align_sidecar.write_text('{"alignment": 16, "sha256": "' + "0" * 64 + '"}\n', encoding="utf-8")
+        metadata = json.loads(align_sidecar.read_text(encoding="utf-8"))
+        metadata["alignment"] = 16
+        align_sidecar.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
     else:
         align_sidecar.unlink()
     device_runner._compile_and_assemble(tmp_path, "a5")
@@ -815,6 +817,34 @@ def test_hardware_assembly_reuses_cached_orchestration_without_alignment_sidecar
     assert orchestration.read_bytes() == b"verified orchestration"
     assert not orchestration.with_suffix(".align").exists()
     assert extracted_text_alignment(core_build.call_args.kwargs["binary"]) == 32
+
+
+def test_save_binary_completes_partial_writes_and_rejects_zero_write(
+    device_runner, monkeypatch, tmp_path: Path
+) -> None:
+    """_save_binary must loop across partial os.write chunks and fail closed on zero progress."""
+    real_write = device_runner.os.write
+    chunks: list[int] = []
+
+    def chunked_write(fd: int, data: bytes | memoryview) -> int:
+        view = memoryview(data)
+        chunk = real_write(fd, view[:7])
+        chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(device_runner.os, "write", chunked_write)
+    payload = b"0123456789abcdef0123456789"
+    target = tmp_path / "cache" / "chunked.bin"
+    device_runner._save_binary(payload, target)
+    assert target.read_bytes() == payload
+    assert len(chunks) > 1
+
+    monkeypatch.setattr(device_runner.os, "write", lambda fd, data: 0)
+    failed = tmp_path / "cache" / "short.bin"
+    with pytest.raises(OSError, match="Short write"):
+        device_runner._save_binary(payload, failed)
+    assert not failed.exists()
+    assert not list((tmp_path / "cache").glob("short.bin.*.tmp"))
 
 
 if __name__ == "__main__":

@@ -934,26 +934,35 @@ def _compiler_implicit_include_dirs(
     compiler: Any,
     runtime_name: str | None,
     setup_root: Path | None,
+    *,
+    simulation: bool = False,
+    cann_root: Path | None = None,
 ) -> None:
     project_root = getattr(compiler, "project_root", None)
-    if project_root is None:
-        return
-    try:
-        runtime_root = Path(project_root).resolve(strict=True)
-    except (OSError, RuntimeError):
-        runtime_root = None
+    runtime_root: Path | None = None
+    if project_root is not None:
+        try:
+            runtime_root = Path(project_root).resolve(strict=True)
+        except (OSError, RuntimeError):
+            runtime_root = None
     roots = tuple(r for r in (runtime_root, setup_root) if r is not None)
-    if not roots:
-        return
-    raw_dirs: list[str] = []
-    get_incore = getattr(compiler, "get_incore_include_dirs", None)
-    if callable(get_incore):
-        raw_dirs.extend(cast("Iterable[str]", get_incore()))
-    get_kernel = getattr(compiler, "get_kernel_include_dirs", None)
-    if runtime_name is not None and callable(get_kernel):
-        raw_dirs.extend(cast("Iterable[str]", get_kernel(runtime_name)))
-    for directory in raw_dirs:
-        _add_contained_include_dir(result, seen, Path(directory), roots)
+    if roots:
+        get_incore = getattr(compiler, "get_incore_include_dirs", None)
+        if callable(get_incore):
+            for directory in cast("Iterable[str]", get_incore()):
+                _add_contained_include_dir(result, seen, Path(directory), roots)
+    if not simulation and cann_root is not None:
+        get_ascend = getattr(compiler, "get_ascend_incore_include_dirs", None)
+        if not callable(get_ascend):
+            get_ascend = getattr(getattr(compiler, "sdk", None), "get_ascend_incore_include_dirs", None)
+        if callable(get_ascend):
+            for directory in cast("Iterable[str]", get_ascend()):
+                _add_contained_include_dir(result, seen, Path(directory), (cann_root,))
+    if roots and runtime_name is not None:
+        get_kernel = getattr(compiler, "get_kernel_include_dirs", None)
+        if callable(get_kernel):
+            for directory in cast("Iterable[str]", get_kernel(runtime_name)):
+                _add_contained_include_dir(result, seen, Path(directory), roots)
 
 
 def _package_implicit_include_dirs(
@@ -976,6 +985,7 @@ def _package_implicit_include_dirs(
     if not src_root.is_dir():
         return
     for arch_dir in sorted(p for p in src_root.iterdir() if p.is_dir() and p.name != "common"):
+        _add_contained_include_dir(result, seen, arch_dir / "platform" / "include", (package_runtime_root,))
         rt_parent = arch_dir / "runtime"
         if not rt_parent.is_dir():
             continue
@@ -983,6 +993,40 @@ def _package_implicit_include_dirs(
         for rt_dir in sorted(p for p in rt_parent.iterdir() if p.is_dir()):
             for sub_name in ("runtime", "common", "aicore"):
                 _add_contained_include_dir(result, seen, rt_dir / sub_name, (package_runtime_root,))
+
+
+def _pto_isa_implicit_include_dirs(
+    result: list[tuple[Path, Path]],
+    seen: set[Path],
+    isa_root: Path,
+    compiler: Any,
+    *,
+    simulation: bool,
+) -> None:
+    pto_isa_dirs_fn = (
+        None if simulation else getattr(getattr(compiler, "sdk", None), "_pto_isa_include_dirs", None)
+    )
+    if callable(pto_isa_dirs_fn):
+        isa_roots = [Path(inc_dir) for inc_dir in cast("Iterable[str]", pto_isa_dirs_fn(str(isa_root)))]
+    else:
+        isa_roots = [isa_root / "include"]
+        if not simulation:
+            isa_roots.append(isa_root / "pkg_inc")
+    for sub_root in isa_roots:
+        _add_contained_include_dir(result, seen, sub_root, (isa_root,))
+        _add_contained_include_dir(result, seen, sub_root / "pto", (isa_root,))
+
+
+def _resolved_cann_root(sdk_roots: Mapping[str, SdkRoot] | None, compiler: Any) -> Path | None:
+    cann = sdk_roots.get("cann") if sdk_roots is not None else None
+    if cann is None and sdk_roots is None and compiler is not None:
+        cann = identified_sdk_roots(compiler).get("cann")
+    if cann is None:
+        return None
+    try:
+        return cann.root.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
 
 
 def implicit_extern_include_dirs(
@@ -996,16 +1040,12 @@ def implicit_extern_include_dirs(
 
     Matches the implicit ``-I`` search order that ``KernelCompiler.compile_incore``
     prepends before ``extra_include_dirs``: PTO-ISA headers first when identified,
-    followed by Simpler's incore and runtime kernel include directories. All
-    returned directories belong to toolchain components already covered by
-    ``ToolchainIdentity``.
+    followed by Simpler's incore, hardware CANN device headers, and runtime kernel
+    include directories. All returned directories belong to toolchain components
+    already covered by ``ToolchainIdentity``.
     """
     result: list[tuple[Path, Path]] = []
     seen: set[Path] = set()
-
-    if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
-        for sub in (isa.root / "include", isa.root / "include" / "pto"):
-            _add_contained_include_dir(result, seen, sub, (isa.root,))
 
     setup_root, package_runtime_root = _simpler_roots_from_package()
     if compiler is None and platform is not None:
@@ -1014,8 +1054,23 @@ def implicit_extern_include_dirs(
         except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             compiler = None
 
+    effective_platform = platform if platform is not None else getattr(compiler, "platform", None)
+    simulation = isinstance(effective_platform, str) and effective_platform.endswith("sim")
+
+    if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
+        _pto_isa_implicit_include_dirs(result, seen, isa.root, compiler, simulation=simulation)
+
     if compiler is not None:
-        _compiler_implicit_include_dirs(result, seen, compiler, runtime_name, setup_root)
+        cann_root = None if simulation else _resolved_cann_root(sdk_roots, compiler)
+        _compiler_implicit_include_dirs(
+            result,
+            seen,
+            compiler,
+            runtime_name,
+            setup_root,
+            simulation=simulation,
+            cann_root=cann_root,
+        )
     elif platform is None:
         # Standalone packaging calls without target metadata fall back to the
         # installed Simpler runtime's standard incore/runtime header layout.

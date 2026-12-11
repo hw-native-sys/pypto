@@ -830,6 +830,45 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
         ((isa_root / "include/pto").resolve(), isa_root.resolve()),
     )
 
+    (isa_root / "pkg_inc/pto").mkdir(parents=True)
+    cann_root = tmp_path / "cann"
+    (cann_root / "asc/include").mkdir(parents=True)
+    rt_root = tmp_path / "runtime"
+    (rt_root / "src/incore").mkdir(parents=True)
+    (rt_root / "src/kernel").mkdir(parents=True)
+    sdk_roots = {
+        "pto_isa": SdkRoot(isa_root.resolve(), "rev1"),
+        "cann": SdkRoot(cann_root.resolve(), "cann-v1"),
+    }
+    hw_compiler = SimpleNamespace(
+        platform="a5",
+        project_root=rt_root,
+        get_incore_include_dirs=lambda: [str(rt_root / "src/incore")],
+        get_ascend_incore_include_dirs=lambda: [str(cann_root / "asc/include")],
+        get_kernel_include_dirs=lambda _: [str(rt_root / "src/kernel")],
+    )
+    hw_dirs = implicit_extern_include_dirs(
+        "a5", "tensormap_and_ringbuffer", sdk_roots=sdk_roots, compiler=hw_compiler
+    )
+    assert hw_dirs == (
+        ((isa_root / "include").resolve(), isa_root.resolve()),
+        ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc/pto").resolve(), isa_root.resolve()),
+        ((rt_root / "src/incore").resolve(), rt_root.resolve()),
+        ((cann_root / "asc/include").resolve(), cann_root.resolve()),
+        ((rt_root / "src/kernel").resolve(), rt_root.resolve()),
+    )
+    sim_dirs = implicit_extern_include_dirs(
+        "a5sim", "tensormap_and_ringbuffer", sdk_roots=sdk_roots, compiler=hw_compiler
+    )
+    assert sim_dirs == (
+        ((isa_root / "include").resolve(), isa_root.resolve()),
+        ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+        ((rt_root / "src/incore").resolve(), rt_root.resolve()),
+        ((rt_root / "src/kernel").resolve(), rt_root.resolve()),
+    )
+
 
 def test_sdk_discovery_prefers_selected_compiler_and_bounds_path_lookup(cann_root, monkeypatch):
     ccec = cann_root / "tools/bisheng_compiler/bin/ccec"
