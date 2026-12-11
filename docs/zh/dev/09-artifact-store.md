@@ -211,7 +211,7 @@ restored.load()  # Validates metadata and bytes; does not compile or execute.
    下每份最终二进制的唯一副本。继承的缓存和旁置二进制文件不再纳入 ready spec。
    只有全部子构建成功后才能发布 ready 产物。
 4. 读取带版本的 `binary_manifest.json`，在构造任何 callable 前校验所有子项。
-   记录包含相对二进制路径、大小、SHA-256 摘要、平台、运行时配置、函数 ID、签名和
+   记录包含相对二进制路径、大小、SHA-256 摘要、硬件 `.text` 对齐（alignment）、平台、运行时配置、函数 ID、签名和
    诊断名称。分布式父标记列出完整的芯片子构建集合。
 5. 从字节重建 callable。Ready 加载不解析 PTO-ISA、不构造编译器、不获取可写缓存锁、
    不改写头文件、不执行 `kernel_config.py`，也不写二进制上下文标记或 Python 字节码。

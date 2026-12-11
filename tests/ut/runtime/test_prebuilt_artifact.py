@@ -53,6 +53,7 @@ from pypto.runtime.distributed_runner import (
     _load_generated_module,
     _write_dispatch_name_map,
 )
+from pypto.runtime.elf_parser import extracted_text_alignment, wrap_extracted_text
 from pypto.runtime.runner import DfxOptions, _execute_compiled, _write_name_map
 
 
@@ -166,11 +167,12 @@ def fake_runtime(monkeypatch):
     def compile_(root, platform, *, save_prebuilt=False):
         assert save_prebuilt
         config = read_kernel_config(root / "kernel_config.py")
+        kernel_bin = b"kernel bytes" if platform.endswith("sim") else wrap_extracted_text(b"kernel bytes", 16)
         _prebuilt.write_chip_binaries(
             root,
             platform,
             config.ORCHESTRATION,
-            [(k, b"kernel bytes") for k in config.KERNELS],
+            [(k, kernel_bin) for k in config.KERNELS],
             b"orchestration bytes",
             "test_runtime",
             config.RUNTIME_CONFIG,
@@ -2471,7 +2473,7 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
         tmp_path,
         "a5",
         config.ORCHESTRATION,
-        [(kernel, b"aiv") for kernel in config.KERNELS],
+        [(kernel, wrap_extracted_text(b"aiv", 16)) for kernel in config.KERNELS],
         b"orchestration",
         "test_runtime",
         config.RUNTIME_CONFIG,
@@ -2479,9 +2481,67 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
     )
     loaded = _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
     assert loaded["."][0]["ccu_modules"] == [b"first native ELF", b"second native ELF"]
+    assert extracted_text_alignment(loaded["."][0]["children"][0][1]["binary"]) == 16
     (tmp_path / "prebuilt/ccu_0.so").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="size mismatch"):
         _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
+
+
+def test_hardware_prebuilt_enforces_and_separates_text_alignments(tmp_path, fake_runtime):
+    """Hardware manifests require alignment metadata and keep distinct alignments separate."""
+    _chip(tmp_path)
+    orchestration = {"source": "main.cpp", "function_name": "entry"}
+    with pytest.raises(TypeError, match="ExtractedText"):
+        _prebuilt.write_chip_binaries(
+            tmp_path,
+            "a5",
+            orchestration,
+            [({"func_id": 0, "name": "k0", "signature": [Direction.IN]}, b"plain bytes")],
+            b"orchestration",
+            "test_runtime",
+            {},
+        )
+    with pytest.raises(TypeError, match="Simulator prebuilt kernels"):
+        _prebuilt.write_chip_binaries(
+            tmp_path,
+            "a5sim",
+            orchestration,
+            [({"func_id": 0, "name": "k0", "signature": [Direction.IN]}, wrap_extracted_text(b"sim", 16))],
+            b"orchestration",
+            "test_runtime",
+            {},
+        )
+
+    kernels = [
+        ({"func_id": 0, "name": "k16", "signature": [Direction.IN]}, wrap_extracted_text(b"same", 16)),
+        ({"func_id": 1, "name": "k64", "signature": [Direction.IN]}, wrap_extracted_text(b"same", 64)),
+        ({"func_id": 2, "name": "k64_dup", "signature": [Direction.OUT]}, wrap_extracted_text(b"same", 64)),
+    ]
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        "a5",
+        orchestration,
+        kernels,
+        b"orchestration",
+        "test_runtime",
+        {},
+    )
+    loaded = _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)["."][0]["children"]
+    assert [extracted_text_alignment(child[1]["binary"]) for child in loaded] == [16, 64, 64]
+    assert loaded[1][1]["binary"] is loaded[2][1]["binary"]
+    assert loaded[0][1]["binary"] is not loaded[1][1]["binary"]
+
+    manifest_path = tmp_path / _prebuilt.BINARY_MANIFEST
+    manifest = json.loads(manifest_path.read_text())
+    for bad in (None, 0, 3, True, "16"):
+        mutated = json.loads(json.dumps(manifest))
+        if bad is None:
+            del mutated["kernels"][0]["binary"]["alignment"]
+        else:
+            mutated["kernels"][0]["binary"]["alignment"] = bad
+        manifest_path.write_text(json.dumps(mutated))
+        with pytest.raises(ValueError, match="prebuilt binary"):
+            _prebuilt.load_prebuilt(tmp_path, "a5", BuildKind.SINGLE_CHIP)
 
 
 if __name__ == "__main__":

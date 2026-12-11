@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, cast
 
 # Schema 3 excludes raw device payloads produced before entry validation.
-_BINARY_CONTEXT_SCHEMA = 3
+# Schema 4 authenticates hardware .text alignment sidecars (cache/*.align) for Simpler #3518.
+_BINARY_CONTEXT_SCHEMA = 4
 _BINARY_CONTEXT_FILENAME = "binary_context.json"
 
 
@@ -80,8 +81,24 @@ def _binary_artifacts(work_dir: Path | str) -> list[Path]:
     return candidates
 
 
+def _alignment_artifacts(work_dir: Path | str) -> list[Path]:
+    """List alignment sidecars paired with stripped hardware kernel cache entries."""
+    cache_dir = Path(work_dir) / "cache"
+    if not cache_dir.is_dir():
+        return []
+    return list(cache_dir.glob("*.align"))
+
+
+def _discard_alignment_artifacts(work_dir: Path | str) -> None:
+    """Remove alignment metadata sidecars without counting them as generated binaries."""
+    for path in _alignment_artifacts(work_dir):
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
+
+
 def _invalidate_binary_artifacts(work_dir: Path | str) -> int:
     """Delete reusable binaries for one chip sub-build, preserving all sources."""
+    _discard_alignment_artifacts(work_dir)
     removed = 0
     for path in _binary_artifacts(work_dir):
         try:
@@ -131,21 +148,56 @@ def prepare_binary_context(work_dir: Path | str, context: BinaryCacheContext | N
         and cached is not None
         and cached.get("context") == context.to_dict()
         and isinstance(cached.get("files"), dict)
+        and isinstance(cached.get("alignments"), dict)
     ):
         with contextlib.suppress(FileNotFoundError):
             stamp_path.unlink()
+        work_root = Path(work_dir)
         # Missing files are normal partial hits. Reject altered or unrecorded
         # files independently so the remaining verified binaries can be reused.
         removed = 0
-        for path in _binary_artifacts(work_dir):
-            expected = cached["files"].get(path.relative_to(work_dir).as_posix())
+        kept_binaries: set[Path] = set()
+        for path in _binary_artifacts(work_root):
+            expected = cached["files"].get(path.relative_to(work_root).as_posix())
             try:
                 valid = not path.is_symlink() and hashlib.sha256(path.read_bytes()).hexdigest() == expected
             except OSError:
                 valid = False
             if not valid:
                 path.unlink(missing_ok=True)
+                if path.parent.name == "cache" and path.suffix == ".bin":
+                    path.with_suffix(".align").unlink(missing_ok=True)
                 removed += 1
+            else:
+                kept_binaries.add(path)
+        present_alignments = set(_alignment_artifacts(work_root))
+        for align_path in present_alignments:
+            expected_align = cached["alignments"].get(align_path.relative_to(work_root).as_posix())
+            companion = align_path.with_suffix(".bin")
+            try:
+                align_valid = (
+                    companion in kept_binaries
+                    and not align_path.is_symlink()
+                    and hashlib.sha256(align_path.read_bytes()).hexdigest() == expected_align
+                )
+            except OSError:
+                align_valid = False
+            if not align_valid:
+                align_path.unlink(missing_ok=True)
+                if companion in kept_binaries:
+                    companion.unlink(missing_ok=True)
+                    kept_binaries.remove(companion)
+                    removed += 1
+        # A stripped hardware cache entry whose recorded .align sidecar was deleted
+        # cannot recover its ELF alignment and must be evicted with the same transaction.
+        for recorded_align_rel in cached["alignments"]:
+            recorded_align = work_root / recorded_align_rel
+            if recorded_align not in present_alignments:
+                companion = recorded_align.with_suffix(".bin")
+                if companion in kept_binaries:
+                    companion.unlink(missing_ok=True)
+                    kept_binaries.remove(companion)
+                    removed += 1
         return removed
 
     return invalidate_binary_context(work_dir)
@@ -156,11 +208,17 @@ def record_binary_context(work_dir: Path | str, context: BinaryCacheContext | No
     if context is None:
         return
 
+    work_root = Path(work_dir)
     payload = {
         "context": context.to_dict(),
         "files": {
-            path.relative_to(work_dir).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in _binary_artifacts(work_dir)
+            path.relative_to(work_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in _binary_artifacts(work_root)
+            if not path.is_symlink()
+        },
+        "alignments": {
+            path.relative_to(work_root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in _alignment_artifacts(work_root)
             if not path.is_symlink()
         },
     }

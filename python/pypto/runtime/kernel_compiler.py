@@ -23,6 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -174,6 +175,61 @@ class KernelCompiler:
             raise RuntimeError(f"{label}: compiler produced no binary at {output}")
         return output.read_bytes()
 
+    def _incore_compile_flags(self, toolchain: Any, core_type: str, *, simulation: bool) -> list[str]:
+        """Resolve compiler flags for simulator or hardware incore targets."""
+        if simulation:
+            # The generic GCC flags omit the simulator family and the loader's
+            # required metadata. Consume the SDK's complete command description
+            # while retaining PyPTO ownership of the actual compiler process.
+            return cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
+        feature_defines = cast(
+            "Callable[[], list[str]] | None", getattr(self.sdk, "_incore_feature_defines", None)
+        )
+        base_flags: list[str] = toolchain.get_compile_flags(core_type=core_type)
+        return [
+            *base_flags,
+            *(feature_defines() if feature_defines is not None else ()),
+        ]
+
+    def _incore_include_dirs(
+        self,
+        pto_isa_root: str | None,
+        runtime_name: str | None,
+        extra_include_dirs: list[str] | None,
+        *,
+        simulation: bool,
+    ) -> list[str]:
+        """Assemble ordered include directories for one incore compilation."""
+        includes: list[str] = []
+        if pto_isa_root is not None:
+            pto_isa_dirs_fn = (
+                None
+                if simulation
+                else cast(
+                    "Callable[[str], list[str]] | None", getattr(self.sdk, "_pto_isa_include_dirs", None)
+                )
+            )
+            if pto_isa_dirs_fn is not None:
+                pto_isa_roots = [Path(inc_dir) for inc_dir in pto_isa_dirs_fn(pto_isa_root)]
+            else:
+                pto_isa_roots = [Path(pto_isa_root) / "include"]
+                pkg_inc = Path(pto_isa_root) / "pkg_inc"
+                if not simulation and pkg_inc.is_dir():
+                    pto_isa_roots.append(pkg_inc)
+            for isa_inc in pto_isa_roots:
+                includes.extend([str(isa_inc), str(isa_inc / "pto")])
+        includes.extend(self.get_incore_include_dirs())
+        if not simulation:
+            ascend_includes = cast(
+                "Callable[[], list[str]] | None", getattr(self.sdk, "get_ascend_incore_include_dirs", None)
+            )
+            if ascend_includes is not None:
+                includes.extend(ascend_includes())
+        if runtime_name is not None:
+            includes.extend(self.get_kernel_include_dirs(runtime_name))
+        includes.extend(extra_include_dirs or [])
+        return includes
+
     def compile_incore(
         self,
         source_path: str,
@@ -215,24 +271,17 @@ class KernelCompiler:
             raise ValueError("pto_isa_root is required for incore compilation")
         toolchain = self.sdk.gxx15 if simulation else self.sdk.ccec
         assert toolchain is not None, f"SDK did not provide an incore toolchain for {self.platform}"
-        if simulation:
-            # The generic GCC flags omit the simulator family and the loader's
-            # required metadata. Consume the SDK's complete command description
-            # while retaining PyPTO ownership of the actual compiler process.
-            compile_flags = cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
-            if pto_isa_root is None:
-                from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
+        if simulation and pto_isa_root is None:
+            from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
-                pto_isa_root = ensure_pto_isa_root()
-        else:
-            compile_flags = toolchain.get_compile_flags(core_type=core_type)
-        includes: list[str] = []
-        if pto_isa_root is not None:
-            includes.extend([str(Path(pto_isa_root) / "include"), str(Path(pto_isa_root) / "include/pto")])
-        includes.extend(self.get_incore_include_dirs())
-        if runtime_name is not None:
-            includes.extend(self.get_kernel_include_dirs(runtime_name))
-        includes.extend(extra_include_dirs or [])
+            pto_isa_root = ensure_pto_isa_root()
+        compile_flags = self._incore_compile_flags(toolchain, core_type, simulation=simulation)
+        includes = self._incore_include_dirs(
+            pto_isa_root,
+            runtime_name,
+            extra_include_dirs,
+            simulation=simulation,
+        )
         with tempfile.TemporaryDirectory(prefix="pypto-incore-", dir=build_dir) as directory:
             output = Path(directory).absolute() / ("kernel.so" if simulation else "kernel.o")
             cmd = [

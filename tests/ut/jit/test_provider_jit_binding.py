@@ -41,6 +41,7 @@ from pypto.jit.external.validation import ContractError
 from pypto.jit.specializer import TensorMeta, build_specialize_context
 from pypto.runtime import ExecutionMode, RunConfig, _prebuilt
 from pypto.runtime._artifact_sources import read_kernel_config
+from pypto.runtime.elf_parser import wrap_extracted_text
 
 from . import test_cannbotdsl_provider as cb_tests
 
@@ -404,11 +405,12 @@ def _compile_fixture_binaries(directory, platform, *, save_prebuilt):
     """Replace hardware compilation only. Promotion writes and validates real manifests."""
     assert save_prebuilt
     config = read_kernel_config(directory / "kernel_config.py")
+    kernel_bin = b"device" if platform.endswith("sim") else wrap_extracted_text(b"device", 16)
     _prebuilt.write_chip_binaries(
         directory,
         platform,
         config.ORCHESTRATION,
-        [(kernel, b"device") for kernel in config.KERNELS],
+        [(kernel, kernel_bin) for kernel in config.KERNELS],
         b"host",
         config.RUNTIME_CONFIG["runtime"],
         config.RUNTIME_CONFIG,

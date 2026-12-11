@@ -26,7 +26,13 @@ from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
 from pypto.runtime._device_image import validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
 from pypto.runtime._vpto import device_callable_llvm
-from pypto.runtime.elf_parser import extract_text_section
+from pypto.runtime.elf_parser import (
+    MAX_TEXT_ALIGNMENT,
+    ExtractedText,
+    extract_text_section,
+    extracted_text_alignment,
+    wrap_extracted_text,
+)
 
 
 @pytest.fixture
@@ -1525,6 +1531,81 @@ def test_ccu_sanitizer_selection_is_shared_with_sdk(compiler_module, monkeypatch
     assert compiler.sdk.host_gxx is selected_host
     assert compiler.sdk._sanitizers == "address"
     assert compiler.sdk.ccu.host_toolchain is compiler.sdk.host_gxx
+
+
+@pytest.mark.parametrize(
+    "raw_align,expected_align",
+    [(0, 1), (1, 1), (16, 16), (64, 64), (MAX_TEXT_ALIGNMENT, MAX_TEXT_ALIGNMENT)],
+)
+def test_extract_text_section_preserves_elf_sh_addralign(raw_align, expected_align):
+    # Simpler #3518 rejects onboard CoreCallable uploads whose binary lacks
+    # extracted ELF .text alignment. Ensure sh_addralign=0 normalizes to 1 and
+    # power-of-two alignments up to MAX_TEXT_ALIGNMENT survive extraction.
+    image = _text_only_elf()
+    image[128:144] = b"aligned payload!"
+    struct.pack_into("<Q", image, 512 + 128 + 48, raw_align)
+    extracted = extract_text_section(bytes(image))
+    assert extracted == b"aligned payload!"
+    assert extracted_text_alignment(extracted) == expected_align
+
+
+@pytest.mark.parametrize("bad_align", [3, 48, MAX_TEXT_ALIGNMENT * 2])
+def test_extract_text_section_rejects_invalid_elf_sh_addralign(bad_align):
+    image = _text_only_elf()
+    struct.pack_into("<Q", image, 512 + 128 + 48, bad_align)
+    with pytest.raises(ValueError, match="sh_addralign"):
+        extract_text_section(bytes(image))
+
+
+def test_wrap_extracted_text_falls_back_without_simpler_setup(monkeypatch):
+    # Compiler-only and read-only prebuilt environments may run without
+    # simpler_setup; wrap_extracted_text must still return a read-only bytes
+    # carrier with validated alignment and reject direct construction/mutation.
+    monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    monkeypatch.setitem(sys.modules, "simpler_setup.elf_parser", None)
+    wrapped = wrap_extracted_text(b"code", 64)
+    assert type(wrapped) is ExtractedText
+    assert wrapped == b"code"
+    assert extracted_text_alignment(wrapped) == 64
+    with pytest.raises(TypeError):
+        ExtractedText(b"code")
+    with pytest.raises(AttributeError):
+        wrapped.alignment = 32  # type: ignore[misc]
+    for bad in (0, -1, 3, True, "16", MAX_TEXT_ALIGNMENT * 2):
+        with pytest.raises((TypeError, ValueError)):
+            wrap_extracted_text(b"code", bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5", "a2a3sim", "a5sim"])
+def test_hardware_incore_forwards_sdk_rdma_defines_and_pkg_inc(
+    compiler_module, monkeypatch, tmp_path, device_elf, platform
+):
+    """Hardware incore builds forward SDK RDMA defines, pkg_inc, and Ascend device includes."""
+    commands = []
+    (tmp_path / "pkg_inc").mkdir()
+
+    def run(command, **kwargs):
+        commands.append(command)
+        Path(command[command.index("-o") + 1]).write_bytes(
+            device_elf() if command[0] == "linker" else b"object"
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(compiler_module.subprocess, "run", run)
+    compiler = compiler_module.KernelCompiler(platform)
+    compiler.sdk._incore_feature_defines = lambda: ["-DPTO_RDMA_SUPPORTED"]
+    compiler.sdk._pto_isa_include_dirs = lambda root: [
+        str(Path(root) / "include"),
+        str(Path(root) / "pkg_inc"),
+    ]
+    compiler.sdk.get_ascend_incore_include_dirs = lambda: [str(tmp_path / "ascend_inc")]
+
+    compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path), build_dir=str(tmp_path))
+    is_hw = not platform.endswith("sim")
+    assert ("-DPTO_RDMA_SUPPORTED" in commands[0]) == is_hw
+    assert (f"-I{tmp_path / 'pkg_inc'}" in commands[0]) == is_hw
+    assert (f"-I{tmp_path / 'pkg_inc/pto'}" in commands[0]) == is_hw
+    assert (f"-I{tmp_path / 'ascend_inc'}" in commands[0]) == is_hw
 
 
 if __name__ == "__main__":

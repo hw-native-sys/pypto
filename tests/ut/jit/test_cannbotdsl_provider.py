@@ -2405,7 +2405,11 @@ def test_mixed_submission_uses_whole_group_completion(compiler, tmp_path):
 
     root = Path(__file__).resolve().parents[3]
     isa = root / "runtime/build/pto-isa/include"
-    if not (isa / "pto/comm/async/urma/urma_types.hpp").is_file():
+    isa_pkg = root / "runtime/build/pto-isa/pkg_inc"
+    if (
+        not (isa / "pto/comm/async/urma/urma_types.hpp").is_file()
+        or not (isa_pkg / "pto/comm/async/rdma/backends/hns_1825/hns_1825_types.hpp").is_file()
+    ):
         pytest.skip("pinned scheduler test needs runtime's managed PTO-ISA headers")
     _aiv_runtime_manifest(compiler, "mixed")
     prepared = _prepare_call(compiler)
@@ -2427,7 +2431,9 @@ int main() {
     return 0;
 }
 """
-    result, binary = _compile_call(artifact, tmp_path, main, orchestration=True, extra_includes=(isa,))
+    result, binary = _compile_call(
+        artifact, tmp_path, main, orchestration=True, extra_includes=(isa, isa_pkg)
+    )
     assert result.returncode == 0, result.stderr
     result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
