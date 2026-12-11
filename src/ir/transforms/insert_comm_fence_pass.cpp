@@ -28,7 +28,7 @@
  * offsets) region it invalidates that sub-region; with no argument it
  * invalidates the whole GM address space (`... cacheinvalid all ...`).
  *
- * So a single structural traversal inserts, per op:
+ * The pass inserts these communication markers:
  *
  *   - after each **local publishing write** (window-bound `tile.store`, or `get`
  *     into a local destination): a whole-tensor region `system.cacheinvalid` of
@@ -48,6 +48,9 @@
  *   - after a GET event completes, defer its whole-GM invalidate
  *     until the next potentially cached local payload access. Multiple waits
  *     can share it, including across intervening submissions and DMA.
+ *   - before a cross-core syncall: release pending GM writes (a fence for DMA,
+ *     a whole-cache clean and fence for scalar/opaque writes). After syncall,
+ *     defer the acquire to the next cached payload access.
  *   - **notify**: nothing.
  *
  * Example sequences:
@@ -67,15 +70,19 @@
  * stay adjacent through codegen.
  */
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
 #include "pypto/core/dtype.h"
@@ -120,18 +127,8 @@ bool EventNeedsLocalAcquire(const CallPtr& call, AsyncHandleDefinitions& definit
   return !producer || As<GlobalVar>(producer->op_) || !IsOp(producer, "pld.tile.put_async");
 }
 
-// Device scalar LD/ST use the per-core D-cache. Communication and prefetch
-// helpers may also touch cached GM (e.g. descriptor fields and peer offsets).
-// MTE tile transfers and register/VF arithmetic do not read GM through it.
-class KernelCacheAccess : public IRVisitor {
+class OperandVisitor : public IRVisitor {
  public:
-  KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions)
-      : program_(program), definitions_(definitions) {}
-  bool may_access = false;
-  bool has_gather_put = false;
-  bool has_event_acquire = false;
-  bool cached_payload = false;
-
   // Inspect only the current statement's operands. Nested regions execute
   // separately and their consumers are handled on their own control-flow paths.
   void InspectOperands(const StmtPtr& stmt) {
@@ -167,6 +164,206 @@ class KernelCacheAccess : public IRVisitor {
     IRVisitor::VisitLoopStmt_(loop);
   }
 
+ protected:
+  bool operands_only_ = false;
+};
+
+// Memoize SIMT helper cached-GM summaries across the entire pass invocation so
+// repeated launches of a shared helper stay O(N) total.
+class SimtCacheSummary {
+ public:
+  explicit SimtCacheSummary(const ProgramPtr& program) : program_(program) {}
+
+  [[nodiscard]] bool CalleeMayCacheGm(const GlobalVarPtr& callee) {
+    if (!callee || !program_) {
+      return true;
+    }
+    return FunctionMayCacheGm(callee->name_);
+  }
+
+  [[nodiscard]] bool FunctionMayCacheGm(const std::string& name) {
+    if (!program_) {
+      return true;
+    }
+    auto func = program_->GetFunction(name);
+    if (!func || !func->body_) {
+      return true;
+    }
+    return FunctionMayCacheGm(func.get());
+  }
+
+ private:
+  struct LocalSummary {
+    bool direct_caches_gm = false;
+    std::vector<const Function*> callees;
+  };
+
+  // Scan each SIMT function body at most once for direct cached GM accesses
+  // (atomics bypass L1, UB tiles are local, l1cache="uncache" bypasses L1)
+  // and static callees.
+  [[nodiscard]] const LocalSummary& GetLocalSummary(const Function* func) {
+    auto [it, inserted] = local_.try_emplace(func);
+    if (!inserted) {
+      return it->second;
+    }
+    class BodyScanner : public OperandVisitor {
+     public:
+      BodyScanner(const ProgramPtr& program, LocalSummary& out) : program_(program), out_(out) {}
+
+     private:
+      void VisitStmt_(const InlineStmtPtr&) override { out_.direct_caches_gm = true; }
+      void VisitExpr_(const SubmitPtr&) override { out_.direct_caches_gm = true; }
+      void VisitStmt_(const SimtLaunchStmtPtr& nested) override {
+        RecordCallee(nested->callee_);
+        if (!out_.direct_caches_gm) {
+          IRVisitor::VisitStmt_(nested);
+        }
+      }
+      void VisitExpr_(const CallPtr& call) override {
+        const auto* entry = LookupOpEntry(call->op_);
+        if (!entry) {
+          if (auto gv = As<GlobalVar>(call->op_)) {
+            if (!ResolveVFCall(call, program_)) {
+              RecordCallee(gv);
+            }
+          } else {
+            out_.direct_caches_gm = true;
+          }
+        } else if (IsOp(call, "tensor.read") || IsOp(call, "tensor.write")) {
+          out_.direct_caches_gm = true;
+        } else if (IsOp(call, "simt.load") || IsOp(call, "simt.store")) {
+          if (!call->args_.empty() && AsTensorTypeLike(call->args_[0]->GetType()) &&
+              call->GetKwarg<std::string>("l1cache", "") != "uncache") {
+            out_.direct_caches_gm = true;
+          }
+        }
+        if (!out_.direct_caches_gm) {
+          IRVisitor::VisitExpr_(call);
+        }
+      }
+      void RecordCallee(const GlobalVarPtr& callee) {
+        if (!callee || !program_) {
+          out_.direct_caches_gm = true;
+          return;
+        }
+        auto target = program_->GetFunction(callee->name_);
+        if (!target || !target->body_) {
+          out_.direct_caches_gm = true;
+          return;
+        }
+        out_.callees.push_back(target.get());
+      }
+      const ProgramPtr& program_;
+      LocalSummary& out_;
+    };
+    BodyScanner scanner(program_, it->second);
+    scanner.VisitStmt(func->body_);
+    return it->second;
+  }
+
+  // Tarjan SCC on the lazily populated SIMT call graph: O(V + E) total and
+  // exact even across mutually recursive SIMT helpers.
+  [[nodiscard]] bool FunctionMayCacheGm(const Function* root) {
+    if (auto it = resolved_.find(root); it != resolved_.end()) {
+      return it->second;
+    }
+    struct TarjanState {
+      size_t next_index = 0;
+      std::unordered_map<const Function*, size_t> index;
+      std::unordered_map<const Function*, size_t> lowlink;
+      std::unordered_set<const Function*> on_stack;
+      std::vector<const Function*> stack;
+    } state;
+
+    auto strong_connect = [&](auto&& self, const Function* func) -> void {
+      state.index[func] = state.lowlink[func] = state.next_index++;
+      state.stack.push_back(func);
+      state.on_stack.insert(func);
+
+      const auto& local = GetLocalSummary(func);
+      if (!local.direct_caches_gm) {
+        for (const Function* callee : local.callees) {
+          if (resolved_.find(callee) != resolved_.end()) {
+            continue;
+          }
+          if (state.index.find(callee) == state.index.end()) {
+            self(self, callee);
+            state.lowlink[func] = std::min(state.lowlink[func], state.lowlink[callee]);
+          } else if (state.on_stack.count(callee) > 0) {
+            state.lowlink[func] = std::min(state.lowlink[func], state.index[callee]);
+          }
+        }
+      }
+
+      if (state.lowlink[func] == state.index[func]) {
+        std::vector<const Function*> component;
+        while (true) {
+          const Function* member = state.stack.back();
+          state.stack.pop_back();
+          state.on_stack.erase(member);
+          component.push_back(member);
+          if (member == func) {
+            break;
+          }
+        }
+        bool caches_gm = false;
+        for (const Function* member : component) {
+          const auto& member_local = GetLocalSummary(member);
+          if (member_local.direct_caches_gm) {
+            caches_gm = true;
+            break;
+          }
+          for (const Function* callee : member_local.callees) {
+            if (auto it = resolved_.find(callee); it != resolved_.end() && it->second) {
+              caches_gm = true;
+              break;
+            }
+          }
+          if (caches_gm) {
+            break;
+          }
+        }
+        for (const Function* member : component) {
+          resolved_[member] = caches_gm;
+        }
+      }
+    };
+
+    strong_connect(strong_connect, root);
+    return resolved_.at(root);
+  }
+
+  const ProgramPtr& program_;
+  std::unordered_map<const Function*, LocalSummary> local_;
+  std::unordered_map<const Function*, bool> resolved_;
+};
+
+// Device scalar LD/ST use the per-core D-cache. Communication and prefetch
+// helpers may also touch cached GM (e.g. descriptor fields and peer offsets).
+// MTE tile transfers and register/VF arithmetic do not read GM through it.
+class KernelCacheAccess : public OperandVisitor {
+ public:
+  KernelCacheAccess(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
+                    SimtCacheSummary& simt_summary)
+      : program_(program), definitions_(definitions), simt_summary_(simt_summary) {}
+  bool may_access = false;
+  bool has_gather_put = false;
+  bool has_event_acquire = false;
+  bool has_syncall = false;
+  bool cached_payload = false;
+
+  [[nodiscard]] bool StartsPayloadAcquire() const { return has_event_acquire || has_syncall; }
+
+ private:
+  void VisitStmt_(const InlineStmtPtr&) override { may_access = cached_payload = true; }
+
+  void VisitStmt_(const SimtLaunchStmtPtr& launch) override {
+    if (simt_summary_.CalleeMayCacheGm(launch->callee_)) {
+      may_access = cached_payload = true;
+    }
+    IRVisitor::VisitStmt_(launch);
+  }
+
   void VisitExpr_(const CallPtr& call) override {
     const auto* entry = LookupOpEntry(call->op_);
     if (!entry) {
@@ -182,7 +379,9 @@ class KernelCacheAccess : public IRVisitor {
       // and transport metadata. Their payload moves through DMA. Visit their
       // arguments below: an offset or peer may itself be a cached scalar load.
       const bool distributed = category == "DistributedOp";
-      const bool soft_sync = IsOp(call, "system.syncall") && !call->args_.empty();
+      // Soft syncall uses atomicAdd on A5. A2/A3 polls with ld_dev and
+      // maintains the counter's own cache line. Only operands can read payload.
+      has_syncall |= IsOp(call, "system.syncall");
       if (operands_only_) {
         const bool transport =
             distributed &&
@@ -192,12 +391,12 @@ class KernelCacheAccess : public IRVisitor {
              IsOp(call, "pld.system.defer_wait_event") || IsOp(call, "pld.system.make_session") ||
              IsOp(call, "pld.system.get_comm_ctx") || IsOp(call, "pld.system.rank") ||
              IsOp(call, "pld.system.nranks") || IsOp(call, "pld.system.wait"));
-        cached_payload |= scalar || soft_sync || (distributed && !transport);
+        cached_payload |= scalar || (distributed && !transport);
       }
       may_access |= scalar ||
                     (distributed && !IsOp(call, "pld.system.get_comm_ctx") &&
                      !IsOp(call, "pld.system.defer_wait_event")) ||
-                    category == "PrefetchOp" || soft_sync;
+                    category == "PrefetchOp";
     }
     IRVisitor::VisitExpr_(call);
   }
@@ -205,9 +404,9 @@ class KernelCacheAccess : public IRVisitor {
     may_access = cached_payload = true;
     IRVisitor::VisitExpr_(op);
   }
-  bool operands_only_ = false;
   const ProgramPtr& program_;
   AsyncHandleDefinitions& definitions_;
+  SimtCacheSummary& simt_summary_;
 };
 
 // Classify a call-like statement (EvalStmt / AssignStmt). A submit is treated
@@ -269,13 +468,15 @@ ExprPtr WriteTargetToInvalidate(const StmtPtr& stmt) {
 
 bool IsLeafOp(const StmtPtr& stmt, const char* op_name) {
   auto call = GetCallFromStmt(stmt);
-  return call && IsOp(call, op_name);
+  return call && !As<GlobalVar>(call->op_) && IsOp(call, op_name);
 }
 
 // True if `stmt` is a region `system.cacheinvalid` whose target Var is `target`.
 bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
   auto call = GetCallFromStmt(stmt);
-  if (!call || !IsOp(call, "system.cacheinvalid") || call->args_.empty()) return false;
+  if (!call || As<GlobalVar>(call->op_) || !IsOp(call, "system.cacheinvalid") || call->args_.empty()) {
+    return false;
+  }
   auto have = AsVarLike(call->args_[0]);
   auto want = AsVarLike(target);
   return have && want && have.get() == want.get();
@@ -284,7 +485,7 @@ bool IsCacheInvalidFor(const StmtPtr& stmt, const ExprPtr& target) {
 // True if `stmt` is a whole-GM `system.cacheinvalid` (the no-argument form).
 bool IsCacheInvalidAll(const StmtPtr& stmt) {
   auto call = GetCallFromStmt(stmt);
-  return call && IsOp(call, "system.cacheinvalid") && call->args_.empty();
+  return call && !As<GlobalVar>(call->op_) && IsOp(call, "system.cacheinvalid") && call->args_.empty();
 }
 
 // Whole-tensor cacheinvalid for `target`: region = the target's full shape at
@@ -320,34 +521,98 @@ StmtPtr MakeCommAcquire(const Span& span) {
   return std::make_shared<EvalStmt>(call, span);
 }
 
+// Preserve the binding, span and comments when replacing the call in a leaf.
+StmtPtr WithLeafCall(const StmtPtr& stmt, CallPtr call) {
+  if (auto assign = As<AssignStmt>(stmt)) {
+    auto updated = MutableCopy(assign);
+    updated->value_ = std::move(call);
+    return updated;
+  }
+  auto updated = MutableCopy(As<EvalStmt>(stmt));
+  updated->expr_ = std::move(call);
+  return updated;
+}
+
+StmtPtr UntagAcquire(const StmtPtr& stmt) {
+  const auto call = GetCallFromStmt(stmt);
+  if (!call->GetKwarg<bool>("comm_acquire")) return stmt;
+  auto required = MutableCopy(call);
+  auto& kwargs = required->kwargs_;
+  kwargs.erase(
+      std::remove_if(kwargs.begin(), kwargs.end(), [](const auto& kw) { return kw.first == "comm_acquire"; }),
+      kwargs.end());
+  return WithLeafCall(stmt, std::move(required));
+}
+
 // Reuse a whole-GM invalidate, removing the elidable tag when the kernel
 // requires cache maintenance.
 bool AppendAcquire(std::vector<StmtPtr>& out, const std::vector<StmtPtr>& following, size_t& next,
                    const Span& span, bool require_invalidate) {
-  const bool existing = next < following.size() && IsCacheInvalidAll(following[next]);
-  const bool replace =
-      existing && require_invalidate && GetCallFromStmt(following[next])->GetKwarg<bool>("comm_acquire");
-  if (existing && !replace) {
-    out.push_back(following[next]);
-  } else {
-    out.push_back(require_invalidate ? MakeCacheInvalidAll(span) : MakeCommAcquire(span));
+  if (next < following.size() && IsCacheInvalidAll(following[next])) {
+    const auto& stmt = following[next++];
+    out.push_back(require_invalidate ? UntagAcquire(stmt) : stmt);
+    return out.back() != stmt;
   }
-  if (existing) ++next;
-  return !existing || replace;
+  out.push_back(require_invalidate ? MakeCacheInvalidAll(span) : MakeCommAcquire(span));
+  return true;
 }
 
-// A completed GET can leave stale payload in the issuing core's D-cache.
-// Track one pending whole-cache acquire, regardless of the number of GETs or
-// destination addresses. A cached payload access consumes it. No work is due
-// on task return: a later kernel owns its own entry acquire.
-class GetPayloadAcquires : public IRMutator {
+// Base mutator for passes that only rewrite statements (never expressions,
+// loop headers, or types). Skipping expression and IterArg traversal keeps
+// every rewrite strictly O(N) even across deeply nested scalar-carried loops.
+class StmtOnlyMutator : public IRMutator {
+ protected:
+  using IRMutator::VisitExpr_;
+  using IRMutator::VisitStmt_;
+  ExprPtr VisitExpr(const ExprPtr& expr) override { return expr; }
+  ExprPtr VisitExpr_(const IterArgPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const ReturnStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const SimtLaunchStmtPtr& op) override { return op; }
+  StmtPtr VisitStmt_(const InlineStmtPtr& op) override { return op; }
+
+  StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+    auto then_body = VisitControlFlowBody(op->then_body_);
+    auto else_body = op->else_body_ ? VisitControlFlowBody(op->else_body_) : op->else_body_;
+    if (then_body == op->then_body_ && else_body == op->else_body_) {
+      return op;
+    }
+    auto result = MutableCopy(op);
+    result->then_body_ = std::move(then_body);
+    result->else_body_ = std::move(else_body);
+    return result;
+  }
+
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto body = VisitControlFlowBody(op->body_);
+    return body == op->body_ ? op : op->WithBody(std::move(body));
+  }
+
+  ControlFlowBodyPtr VisitControlFlowBody(const ControlFlowBodyPtr& body) override {
+    if (!body) {
+      return body;
+    }
+    auto stmts = EnsureFlatSeqStmts(VisitStmt(body->stmts_), body->stmts_);
+    return stmts == body->stmts_ ? body : body->WithStmts(stmts);
+  }
+};
+
+// A completed GET or cross-core barrier can leave stale payload in the local D-cache.
+// Coalesce pending whole-cache acquires across barriers and GET destinations. A cached payload access
+// consumes it. No work is due on task return: a later kernel owns its own entry acquire.
+class InsertPayloadAcquires : public StmtOnlyMutator {
  public:
-  GetPayloadAcquires(const ProgramPtr& program, AsyncHandleDefinitions& definitions)
-      : program_(program), definitions_(definitions) {}
+  InsertPayloadAcquires(const ProgramPtr& program, AsyncHandleDefinitions& definitions,
+                        SimtCacheSummary& simt_summary)
+      : program_(program), definitions_(definitions), simt_summary_(simt_summary) {}
 
   StmtPtr Run(const StmtPtr& body) {
     Analyze(body, false, false);
-    return before_.empty() && after_.empty() ? body : VisitStmt(body);
+    if (!candidate_untags_.empty()) {
+      MayReachConsumer(body, false, false, false);
+    }
+    return before_.empty() && after_.empty() && untag_.empty() ? body : VisitStmt(body);
   }
 
  private:
@@ -362,7 +627,7 @@ class GetPayloadAcquires : public IRMutator {
   // IRMutator dispatches children directly to typed handlers. Wrap the
   // rewritten statement at that hook, including bare branch/loop bodies.
 #define WRAP_ACQUIRE(Node) \
-  StmtPtr VisitStmt_(const Node##Ptr& op) override { return Wrap(op, IRMutator::VisitStmt_(op)); }
+  StmtPtr VisitStmt_(const Node##Ptr& op) override { return Wrap(op, StmtOnlyMutator::VisitStmt_(op)); }
   WRAP_ACQUIRE(AssignStmt)
   WRAP_ACQUIRE(EvalStmt)
   WRAP_ACQUIRE(ReturnStmt)
@@ -383,16 +648,29 @@ class GetPayloadAcquires : public IRMutator {
   WRAP_ACQUIRE(InlineStmt)
 #undef WRAP_ACQUIRE
 
-  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override { return Wrap(op, IRMutator::VisitLoopStmt_(op)); }
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    return Wrap(op, StmtOnlyMutator::VisitLoopStmt_(op));
+  }
 
   StmtPtr Wrap(const StmtPtr& stmt, const StmtPtr& body) const {
     const bool before = before_.count(stmt.get()) != 0;
     const bool after = after_.count(stmt.get()) != 0;
-    if (!before && !after) return body;
+    const bool untag = untag_.count(stmt.get()) != 0;
+    if (!before && !after && !untag) {
+      return body;
+    }
+    StmtPtr current = untag ? UntagAcquire(body) : body;
+    if (!before && !after) {
+      return current;
+    }
     std::vector<StmtPtr> out;
-    if (before) out.push_back(MakeCacheInvalidAll(stmt->span_));
-    out.push_back(body);
-    if (after) out.push_back(MakeCacheInvalidAll(stmt->span_));
+    if (before) {
+      out.push_back(MakeCacheInvalidAll(stmt->span_));
+    }
+    out.push_back(std::move(current));
+    if (after) {
+      out.push_back(MakeCacheInvalidAll(stmt->span_));
+    }
     return SeqStmts::Flatten(std::move(out), stmt->span_);
   }
 
@@ -401,26 +679,26 @@ class GetPayloadAcquires : public IRMutator {
     if (!flow.next || body->yield_values_.empty()) return flow;
 
     // Region results are evaluated on fallthrough, after the last statement.
-    KernelCacheAccess yields(program_, definitions_);
+    KernelCacheAccess yields(program_, definitions_, simt_summary_);
     yields.InspectYields(body);
     if (*flow.next && yields.cached_payload) {
       after_.insert(body->stmts_.get());
       flow.next = false;
     }
-    flow.next = *flow.next || yields.has_event_acquire;
+    flow.next = *flow.next || yields.StartsPayloadAcquire();
     return flow;
   }
 
-  // Hoist only when a full first trip must consume the incoming GET. Any new
-  // GET wait, explicit acquire or early exit keeps placement path-sensitive.
+  // Hoist only when a full first trip must consume the incoming acquire.
+  // Another barrier, GET wait, explicit invalidate or early exit keeps it inside.
   enum class LoopUse { kNoRequiredRead, kConsumes, kKeepInside };
 
   LoopUse ClassifyLoopUse(const ControlFlowBodyPtr& body) {
     const auto use = ClassifyLoopUse(body->stmts_);
     if (use == LoopUse::kKeepInside || body->yield_values_.empty()) return use;
-    KernelCacheAccess yields(program_, definitions_);
+    KernelCacheAccess yields(program_, definitions_, simt_summary_);
     yields.InspectYields(body);
-    if (yields.has_event_acquire) return LoopUse::kKeepInside;
+    if (yields.StartsPayloadAcquire()) return LoopUse::kKeepInside;
     return yields.cached_payload ? LoopUse::kConsumes : use;
   }
 
@@ -436,10 +714,10 @@ class GetPayloadAcquires : public IRMutator {
     if (IsCacheInvalidAll(stmt) || IsA<BreakStmt>(stmt) || IsA<ContinueStmt>(stmt) || IsA<ReturnStmt>(stmt)) {
       return LoopUse::kKeepInside;
     }
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, simt_summary_);
     access.InspectOperands(stmt);
-    if (access.has_event_acquire) return LoopUse::kKeepInside;
-    bool consumes = access.cached_payload || IsA<InlineStmt>(stmt);
+    if (access.StartsPayloadAcquire()) return LoopUse::kKeepInside;
+    bool consumes = access.cached_payload;
     if (auto seq = As<SeqStmts>(stmt)) {
       for (const auto& child : seq->stmts_) {
         const auto use = ClassifyLoopUse(child);
@@ -478,7 +756,12 @@ class GetPayloadAcquires : public IRMutator {
   }
 
   Flow AnalyzeImpl(const StmtPtr& stmt, bool pending, bool cached_loop_test) {
-    if (IsCacheInvalidAll(stmt) && !GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire")) return {false};
+    if (IsCacheInvalidAll(stmt)) {
+      if (GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire") && pending) {
+        candidate_untags_.insert(stmt.get());
+      }
+      return {false};
+    }
     if (auto seq = As<SeqStmts>(stmt)) {
       Flow flow{pending};
       for (const auto& child : seq->stmts_) {
@@ -491,9 +774,9 @@ class GetPayloadAcquires : public IRMutator {
       return flow;
     }
 
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, simt_summary_);
     access.InspectOperands(stmt);
-    const bool consumer = access.cached_payload || IsA<InlineStmt>(stmt);
+    const bool consumer = access.cached_payload;
     if (pending && consumer) {
       before_.insert(stmt.get());
       pending = false;
@@ -506,16 +789,16 @@ class GetPayloadAcquires : public IRMutator {
     }
     if (auto loop = As<ForStmt>(stmt)) {
       // scf.for evaluates bounds and initial values before the first trip.
-      if (pending && transform_utils::EvalConstTripCount(loop).value_or(0) > 0 &&
-          ClassifyLoopUse(loop->body_) == LoopUse::kConsumes) {
+      const auto trips = transform_utils::EvalConstTripCount(loop);
+      if (pending && trips.value_or(0) > 0 && ClassifyLoopUse(loop->body_) == LoopUse::kConsumes) {
         before_.insert(stmt.get());
         pending = false;
       }
-      return AnalyzeLoop(loop->body_, pending, false);
+      return AnalyzeLoop(loop->body_, pending, false, trips);
     }
     if (auto loop = As<WhileStmt>(stmt)) {
       // Only the condition is re-evaluated on the back edge.
-      KernelCacheAccess condition(program_, definitions_);
+      KernelCacheAccess condition(program_, definitions_, simt_summary_);
       condition.InspectOperand(loop->condition_);
       return AnalyzeLoop(loop->body_, pending, condition.cached_payload);
     }
@@ -528,36 +811,437 @@ class GetPayloadAcquires : public IRMutator {
     if (auto scope = As<ScopeStmt>(stmt)) {
       auto inner = Analyze(scope->body_, pending, cached_loop_test);
       // Some scoped bodies are lane-predicated. Preserve the skip path.
-      if (pending) inner.next = true;
+      inner.next = pending || inner.next.value_or(false);
       return inner;
     }
-    return {pending || access.has_event_acquire};
+    return {pending || access.StartsPayloadAcquire()};
   }
 
-  Flow AnalyzeLoop(const ControlFlowBodyPtr& body, bool entry, bool cached_test) {
+  Flow AnalyzeLoop(const ControlFlowBodyPtr& body, bool entry, bool cached_test,
+                   std::optional<int64_t> trips = std::nullopt) {
+    if (trips == 0) {
+      if (entry) {
+        Analyze(body, entry, cached_test);
+      }
+      return {entry};
+    }
     auto trip = Analyze(body, entry, cached_test);
-    if (!entry && !cached_test && (trip.on_continue || trip.next.value_or(false))) {
+    if (trips != 1 && !entry && !cached_test && (trip.on_continue || trip.next.value_or(false))) {
       trip = Analyze(body, true, cached_test);
     }
     if (cached_test && trip.next.value_or(false)) after_.insert(body->stmts_.get());
     const bool back_edge = !cached_test && (trip.next.value_or(false) || trip.on_continue);
-    return {entry || trip.on_break || back_edge};
+    return {(trips.value_or(0) == 0 && entry) || trip.on_break || back_edge};
+  }
+
+  // Backward reachability for candidate comm_acquire=True markers: only untag
+  // a marker when a cached payload consumer is reachable from it before any
+  // intervening whole-GM invalidate, inserted acquire, barrier, or kernel exit.
+  bool MayReachConsumer(const ControlFlowBodyPtr& body, bool live_after, bool live_break,
+                        bool live_continue) {
+    bool live = live_after;
+    if (!body->yield_values_.empty()) {
+      KernelCacheAccess yields(program_, definitions_, simt_summary_);
+      yields.InspectYields(body);
+      if (yields.StartsPayloadAcquire()) {
+        live = false;
+      }
+      if (after_.count(body->stmts_.get()) != 0) {
+        live = false;
+      } else if (yields.cached_payload) {
+        live = true;
+      }
+    }
+    return MayReachConsumer(body->stmts_, live, live_break, live_continue);
+  }
+
+  bool MayReachConsumer(const StmtPtr& stmt, bool live_after, bool live_break, bool live_continue) {
+    const size_t state = (live_after ? 1U : 0U) | (live_break ? 2U : 0U) | (live_continue ? 4U : 0U);
+    auto& slot = backward_memo_[stmt.get()][state];
+    if (!slot) {
+      slot = MayReachConsumerImpl(stmt, live_after, live_break, live_continue);
+    }
+    return *slot;
+  }
+
+  bool MayReachConsumerImpl(const StmtPtr& stmt, bool live_after, bool live_break, bool live_continue) {
+    if (IsCacheInvalidAll(stmt)) {
+      const bool is_comm_acquire = GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire");
+      if (candidate_untags_.count(stmt.get()) != 0 && live_after) {
+        untag_.insert(stmt.get());
+        return false;
+      }
+      return is_comm_acquire ? live_after : false;
+    }
+    if (auto seq = As<SeqStmts>(stmt)) {
+      bool live = live_after;
+      for (auto it = seq->stmts_.rbegin(); it != seq->stmts_.rend(); ++it) {
+        live = MayReachConsumer(*it, live, live_break, live_continue);
+      }
+      return live;
+    }
+    if (IsA<BreakStmt>(stmt)) {
+      return live_break;
+    }
+    if (IsA<ContinueStmt>(stmt)) {
+      return before_.count(stmt.get()) != 0 ? false : live_continue;
+    }
+    if (IsA<ReturnStmt>(stmt)) {
+      if (before_.count(stmt.get()) != 0) {
+        return false;
+      }
+      KernelCacheAccess access(program_, definitions_, simt_summary_);
+      access.InspectOperands(stmt);
+      return access.cached_payload;
+    }
+
+    bool live = live_after;
+    if (auto branch = As<IfStmt>(stmt)) {
+      const bool left = MayReachConsumer(branch->then_body_, live_after, live_break, live_continue);
+      const bool right = MayReachConsumer(branch->else_body_, live_after, live_break, live_continue);
+      live = left || right;
+    } else if (auto loop = As<ForStmt>(stmt)) {
+      const auto trips = transform_utils::EvalConstTripCount(loop);
+      if (trips == 0) {
+        live = live_after;
+      } else {
+        bool body_live = MayReachConsumer(loop->body_, live_after, live_after, live_after);
+        if (trips != 1 && body_live) {
+          body_live = MayReachConsumer(loop->body_, true, live_after, true);
+        }
+        live = trips.value_or(0) > 0 ? body_live : (live_after || body_live);
+      }
+    } else if (auto loop = As<WhileStmt>(stmt)) {
+      KernelCacheAccess condition(program_, definitions_, simt_summary_);
+      condition.InspectOperand(loop->condition_);
+      auto head_live_for = [&](bool body_live) {
+        bool head = live_after || body_live;
+        if (condition.StartsPayloadAcquire()) {
+          head = false;
+        }
+        if (condition.cached_payload) {
+          head = true;
+        }
+        return head;
+      };
+      bool head_live = head_live_for(false);
+      bool end_live = after_.count(loop->body_->stmts_.get()) != 0 ? false : head_live;
+      bool body_live = MayReachConsumer(loop->body_, end_live, live_after, head_live);
+      const bool next_head_live = head_live_for(body_live);
+      if (next_head_live != head_live) {
+        head_live = next_head_live;
+        end_live = after_.count(loop->body_->stmts_.get()) != 0 ? false : head_live;
+        (void)MayReachConsumer(loop->body_, end_live, live_after, head_live);
+      }
+      live = head_live;
+    } else if (auto scope = As<ScopeStmt>(stmt)) {
+      // Lane-predicated scopes may skip the body.
+      live = live_after || MayReachConsumer(scope->body_, live_after, live_break, live_continue);
+    }
+
+    if (before_.count(stmt.get()) != 0) {
+      return false;
+    }
+    KernelCacheAccess access(program_, definitions_, simt_summary_);
+    access.InspectOperands(stmt);
+    if (access.StartsPayloadAcquire()) {
+      live = false;
+    }
+    if (access.cached_payload) {
+      live = true;
+    }
+    return live;
   }
 
   const ProgramPtr& program_;
   AsyncHandleDefinitions& definitions_;
+  SimtCacheSummary& simt_summary_;
   std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 4>> memo_;
+  std::unordered_map<const Stmt*, std::array<std::optional<bool>, 8>> backward_memo_;
   std::unordered_map<const Stmt*, LoopUse> loop_uses_;
   std::unordered_set<const Stmt*> before_;
   std::unordered_set<const Stmt*> after_;
+  std::unordered_set<const Stmt*> candidate_untags_;
+  std::unordered_set<const Stmt*> untag_;
+};
+
+enum class PendingPublish { kNone, kFenceOnly, kCleanAndFence };
+
+// Inspect local operands independently of nested control flow. The registered
+// write channel identifies both MTE and FIXPIPE even before tile space inference.
+class GmWrites : public OperandVisitor {
+ public:
+  GmWrites(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
+  PendingPublish writes = PendingPublish::kNone;
+
+ private:
+  void VisitExpr_(const CallPtr& call) override {
+    IRVisitor::VisitExpr_(call);
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry) {
+      if (!ResolveVFCall(call, program_)) writes = PendingPublish::kCleanAndFence;
+      return;
+    }
+    // syncall's private counter is maintained by the barrier itself.
+    // Async distributed transfers complete at wait_event, not at a GM fence.
+    if (IsOp(call, "system.syncall") || IsOp(call, "pld.tile.get_async") ||
+        IsOp(call, "pld.tensor.get_async") || IsOp(call, "pld.tile.put_async") ||
+        IsOp(call, "pld.tensor.put_async")) {
+      return;
+    }
+    if ((gm_pipe_ && op_predicates::IsTPush(call)) || IsOp(call, "buffer.store")) {
+      writes = std::max(writes, PendingPublish::kFenceOnly);
+      return;
+    }
+    for (size_t i = 0; i < call->args_.size(); ++i) {
+      if (!AsTensorTypeLike(call->args_[i]->GetType())) continue;
+      if (entry->GetIRStage() == OpIRStage::Buffer) {
+        const auto effect = entry->GetBufferArgEffect(i).data;
+        if (effect == BufferAccess::Write || effect == BufferAccess::ReadWrite) {
+          writes = PendingPublish::kCleanAndFence;
+        }
+      } else if (ArgEffectWrites(entry->GetArgEffect(i, call->kwargs_))) {
+        const auto write = entry->GetWriteChannel() == WriteChannel::Dma ? PendingPublish::kFenceOnly
+                                                                         : PendingPublish::kCleanAndFence;
+        writes = std::max(writes, write);
+      }
+    }
+  }
+
+  void VisitExpr_(const SubmitPtr&) override { writes = PendingPublish::kCleanAndFence; }
+  void VisitStmt_(const InlineStmtPtr&) override { writes = PendingPublish::kCleanAndFence; }
+  void VisitStmt_(const SimtLaunchStmtPtr& launch) override {
+    IRVisitor::VisitStmt_(launch);
+    // The launch defines a result for each writable capture. Tile results
+    // are in UB, whereas a writable Tensor may update arbitrary GM lines.
+    for (const auto& result : launch->results_) {
+      if (AsTensorTypeLike(result->GetType())) writes = PendingPublish::kCleanAndFence;
+    }
+  }
+
+  const ProgramPtr& program_;
+  bool gm_pipe_;
+};
+
+// The normal pipeline has already flattened nested calls. For standalone IR,
+// evaluate writing syncall operands before the release. Preserve evaluation
+// order and let the usual communication pass see each newly exposed write.
+class MaterializeSyncAllOperands : public StmtOnlyMutator {
+ public:
+  MaterializeSyncAllOperands(const ProgramPtr& program, bool gm_pipe)
+      : program_(program), gm_pipe_(gm_pipe) {}
+
+ private:
+  StmtPtr VisitStmt_(const EvalStmtPtr& stmt) override { return Materialize(stmt); }
+  StmtPtr VisitStmt_(const AssignStmtPtr& stmt) override { return Materialize(stmt); }
+
+  StmtPtr Materialize(const StmtPtr& stmt) const {
+    const auto call = GetCallFromStmt(stmt);
+    if (!IsOp(call, "system.syncall") || call->args_.empty() || As<GlobalVar>(call->op_)) return stmt;
+    GmWrites operands(program_, gm_pipe_);
+    for (const auto& arg : call->args_) operands.InspectOperand(arg);
+    if (operands.writes == PendingPublish::kNone) return stmt;
+
+    auto sync = MutableCopy(call);
+    std::vector<StmtPtr> seq;
+    for (auto& arg : sync->args_) {
+      if (AsVarLike(arg) || IsA<ConstInt>(arg)) continue;
+      auto var = std::make_shared<Var>("syncall_arg", arg->GetType(), arg->span_);
+      seq.push_back(std::make_shared<AssignStmt>(var, arg, arg->span_));
+      arg = var;
+    }
+    seq.push_back(WithLeafCall(stmt, std::move(sync)));
+    return SeqStmts::Flatten(std::move(seq), stmt->span_);
+  }
+  const ProgramPtr& program_;
+  bool gm_pipe_;
+};
+
+// A syncall publishes all writes reaching it, including via a loop back edge.
+// Missing flow denotes an unreachable edge, distinct from a reachable clean edge.
+class InsertSyncAllPublishes : public StmtOnlyMutator {
+ public:
+  InsertSyncAllPublishes(const ProgramPtr& program, bool gm_pipe) : program_(program), gm_pipe_(gm_pipe) {}
+
+  StmtPtr Run(const StmtPtr& body) {
+    Analyze(body, PendingPublish::kNone);
+    return releases_.empty() ? body : VisitStmt(body);
+  }
+
+ private:
+  using State = PendingPublish;
+  using Edge = std::optional<State>;
+  struct Flow {
+    Edge next;
+    Edge on_break{};
+    Edge on_continue{};
+  };
+
+  StmtPtr VisitStmt_(const EvalStmtPtr& op) override { return Publish(op); }
+  StmtPtr VisitStmt_(const AssignStmtPtr& op) override { return Publish(op); }
+
+  StmtPtr Publish(const StmtPtr& stmt) const {
+    const auto it = releases_.find(stmt.get());
+    if (it == releases_.end()) return stmt;
+    std::vector<StmtPtr> out;
+    if (it->second == State::kCleanAndFence) out.push_back(MakeCacheInvalidAll(stmt->span_));
+    out.push_back(MakeNoArgOp("system.fence", stmt->span_));
+    out.push_back(stmt);
+    return SeqStmts::Flatten(std::move(out), stmt->span_);
+  }
+
+  Flow Analyze(const ControlFlowBodyPtr& body, State state) {
+    auto flow = Analyze(body->stmts_, state);
+    if (flow.next && !body->yield_values_.empty()) {
+      GmWrites yields(program_, gm_pipe_);
+      yields.InspectYields(body);
+      flow.next = std::max(*flow.next, yields.writes);
+    }
+    return flow;
+  }
+
+  Flow Analyze(const StmtPtr& stmt, State state) {
+    auto& slot = memo_[stmt.get()][static_cast<size_t>(state)];
+    if (!slot) slot = AnalyzeImpl(stmt, state);
+    return *slot;
+  }
+
+  Flow AnalyzeImpl(const StmtPtr& stmt, State state) {
+    if (auto seq = As<SeqStmts>(stmt)) {
+      Flow flow{state};
+      for (const auto& child : seq->stmts_) {
+        if (!flow.next) break;
+        const auto part = Analyze(child, *flow.next);
+        flow.next = part.next;
+        flow.on_break = std::max(flow.on_break, part.on_break);
+        flow.on_continue = std::max(flow.on_continue, part.on_continue);
+      }
+      return flow;
+    }
+    GmWrites operands(program_, gm_pipe_);
+    operands.InspectOperands(stmt);
+    state = std::max(state, operands.writes);
+    if (auto branch = As<IfStmt>(stmt)) {
+      const auto left = Analyze(branch->then_body_, state);
+      const auto right = Analyze(branch->else_body_, state);
+      return {std::max(left.next, right.next), std::max(left.on_break, right.on_break),
+              std::max(left.on_continue, right.on_continue)};
+    }
+    if (auto loop = As<LoopStmt>(stmt)) return AnalyzeLoop(loop, state);
+    if (IsA<ReturnStmt>(stmt)) return {std::nullopt};
+    if (IsA<BreakStmt>(stmt)) return {std::nullopt, state};
+    if (IsA<ContinueStmt>(stmt)) return {std::nullopt, std::nullopt, state};
+
+    StmtPtr scoped_body;
+    if (auto scope = As<ScopeStmt>(stmt)) scoped_body = scope->body_;
+    if (auto simt = As<SimtScopeStmt>(stmt)) scoped_body = simt->body_;
+    if (scoped_body) {
+      auto inner = Analyze(scoped_body, state);
+      inner.next = std::max(inner.next, Edge{state});
+      return inner;
+    }
+
+    if (IsLeafOp(stmt, "system.syncall")) {
+      if (state != State::kNone) {
+        auto& release = releases_[stmt.get()];
+        release = std::max(release, state);
+      }
+      return {State::kNone};
+    }
+    if (state == State::kCleanAndFence && IsCacheInvalidAll(stmt) &&
+        !GetCallFromStmt(stmt)->GetKwarg<bool>("comm_acquire")) {
+      return {State::kFenceOnly};
+    }
+    if (state == State::kFenceOnly && IsLeafOp(stmt, "system.fence")) return {State::kNone};
+    return {state};
+  }
+
+  Flow AnalyzeLoop(const LoopStmtPtr& loop, State entry) {
+    auto counted = As<ForStmt>(loop);
+    const auto trips = counted ? transform_utils::EvalConstTripCount(counted) : std::nullopt;
+    if (trips && *trips == 0) return {entry};
+    // A while re-evaluates its condition after fallthrough and continue,
+    // whereas for bounds and both kinds of loop initializers execute once.
+    GmWrites test(program_, gm_pipe_);
+    if (auto cond = As<WhileStmt>(loop)) test.InspectOperand(cond->condition_);
+    State header = entry;
+    for (;;) {
+      const auto trip = Analyze(loop->body_, header);
+      auto back = std::max(trip.next, trip.on_continue);
+      if (back) back = std::max(*back, test.writes);
+      const auto next_header = std::max(header, back.value_or(State::kNone));
+      if (trips == 1 || next_header == header) {
+        const Edge skip = trips ? std::nullopt : Edge{entry};
+        return {std::max({skip, trip.on_break, back})};
+      }
+      header = next_header;  // Strictly increases at most twice.
+    }
+  }
+
+  const ProgramPtr& program_;
+  bool gm_pipe_;
+  std::unordered_map<const Stmt*, std::array<std::optional<Flow>, 3>> memo_;
+  std::unordered_map<const Stmt*, State> releases_;
+};
+
+// Scalar arithmetic, casts, constants and tuples are native expression nodes.
+// For calls require positive evidence: a zero-copy descriptor or a functional
+// tile computation whose operands and result are all local. In particular,
+// arange is tile.ci, while tile.load takes a GM Tensor even before placement.
+bool IsLocalValueType(const TypePtr& type) {
+  if (auto tile = As<TileType>(type)) return tile->memory_space_ != MemorySpace::DDR;
+  if (auto tuple = As<TupleType>(type)) {
+    return std::all_of(tuple->types_.begin(), tuple->types_.end(), IsLocalValueType);
+  }
+  return IsA<ScalarType>(type);
+}
+
+bool IsPurePreambleCall(const CallPtr& call) {
+  const auto* entry = LookupOpEntry(call->op_);
+  if (!entry) return false;
+  const auto& category = entry->GetOpCategory();
+  const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+  if (category == "TensorOp") {
+    return evidence == ExecutionMemoryAccessEvidence::NoAccess || IsOp(call, "tensor.get_block_idx") ||
+           IsOp(call, "tensor.get_block_num") || IsOp(call, "tensor.get_subblock_idx") ||
+           IsOp(call, "tensor.set_validshape");
+  }
+  if (category != "TileOp" && category != "BufferOp") return false;
+  if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return true;
+  return category == "TileOp" && evidence == ExecutionMemoryAccessEvidence::Functional &&
+         IsLocalValueType(call->GetType()) &&
+         std::all_of(call->args_.begin(), call->args_.end(),
+                     [](const ExprPtr& arg) { return IsLocalValueType(arg->GetType()); });
+}
+
+class EntryPreamble : public OperandVisitor {
+ public:
+  static bool IsPureEntryPreambleStmt(const StmtPtr& stmt) {
+    if (!IsA<AssignStmt>(stmt) && !IsA<EvalStmt>(stmt)) return false;
+    EntryPreamble preamble;
+    preamble.InspectOperands(stmt);
+    return preamble.pure_;
+  }
+
+ private:
+  void VisitExpr_(const SubmitPtr&) override { pure_ = false; }
+  void VisitExpr_(const CallPtr& call) override {
+    pure_ &= IsPurePreambleCall(call);
+    if (pure_) IRVisitor::VisitExpr_(call);
+  }
+  bool pure_ = true;
 };
 
 // Insert release markers at publishing writes and acquire markers at waits.
 // Consecutive waits with memory-inert operands can share an acquire.
 class InsertCommMarkers : public IRMutator {
  public:
-  InsertCommMarkers(ProgramPtr program, AsyncHandleDefinitions& definitions, bool require_invalidate)
-      : program_(std::move(program)), definitions_(definitions), require_invalidate_(require_invalidate) {}
+  InsertCommMarkers(ProgramPtr program, AsyncHandleDefinitions& definitions, SimtCacheSummary& simt_summary,
+                    bool require_invalidate)
+      : program_(std::move(program)),
+        definitions_(definitions),
+        simt_summary_(simt_summary),
+        require_invalidate_(require_invalidate) {}
 
   StmtPtr MarkTopLevel(const StmtPtr& body, bool entry_acquire) {
     auto marked = MarkBody(body);
@@ -566,10 +1250,16 @@ class InsertCommMarkers : public IRMutator {
     std::vector<StmtPtr> single;
     if (!seq) single.push_back(marked);
     const auto& stmts = seq ? seq->stmts_ : single;
-    std::vector<StmtPtr> out;
-    size_t next = 0;
-    if (!AppendAcquire(out, stmts, next, body->span_, true)) return marked;
-    out.insert(out.end(), stmts.begin() + static_cast<std::ptrdiff_t>(next), stmts.end());
+    const auto first = std::find_if_not(stmts.begin(), stmts.end(), EntryPreamble::IsPureEntryPreambleStmt);
+    if (first != stmts.end() && IsCacheInvalidAll(*first)) {
+      const auto required = UntagAcquire(*first);
+      if (required == *first) return marked;
+      auto out = stmts;
+      out[first - stmts.begin()] = required;
+      return SeqStmts::Flatten(std::move(out), body->span_);
+    }
+    std::vector<StmtPtr> out{MakeCacheInvalidAll(body->span_)};
+    out.insert(out.end(), stmts.begin(), stmts.end());
     return SeqStmts::Flatten(std::move(out), body->span_);
   }
 
@@ -757,7 +1447,7 @@ class InsertCommMarkers : public IRMutator {
                  : WaitPurity::kPureWithoutAcquire;
     }
     if (auto loop = As<LoopStmt>(stmt)) {
-      KernelCacheAccess header(program_, definitions_);
+      KernelCacheAccess header(program_, definitions_, simt_summary_);
       header.InspectOperands(loop);
       return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
     }
@@ -765,7 +1455,7 @@ class InsertCommMarkers : public IRMutator {
   }
 
   bool ExprMayRead(const ExprPtr& expr) const {
-    KernelCacheAccess access(program_, definitions_);
+    KernelCacheAccess access(program_, definitions_, simt_summary_);
     if (expr) access.VisitExpr(expr);
     return access.may_access;
   }
@@ -791,11 +1481,13 @@ class InsertCommMarkers : public IRMutator {
     auto call = GetCallFromStmt(stmt);
     if (IsAcquireWait(call)) return Effect::kWait;
     if (ResolveVFCall(call, program_)) return Effect::kNone;
+    if (call && As<GlobalVar>(call->op_)) return Effect::kWrite;
     return IsPublishingStmt(stmt) ? Effect::kWrite : Effect::kNone;
   }
 
   ProgramPtr program_;
   AsyncHandleDefinitions& definitions_;
+  SimtCacheSummary& simt_summary_;
   bool require_invalidate_;
 
   /// Set while visiting a pure wait-loop's body: suppresses the per-wait
@@ -865,7 +1557,7 @@ class InsertGatherPayloadFences : public IRMutator {
     // issuing core's D-cache or MTE3, and `wait_event` only observes that
     // arrival. Neither leaves a local write that a later PUT must release
     // before URMA reads the same buffer. Making a GET payload visible to a
-    // *cached read* is the acquire's job (GetPayloadAcquires), not this
+    // *cached read* is the acquire's job (InsertPayloadAcquires), not this
     // release's -- treating them as writers here inserts a spurious
     // whole-cache invalidate that also masks that later acquire.
     if (IsOp(call, "tile.load") || IsOp(call, "pld.system.rank") || IsOp(call, "pld.system.get_comm_ctx") ||
@@ -893,7 +1585,7 @@ class InsertGatherPayloadFences : public IRMutator {
     for (size_t i = 0; i < call->args_.size(); ++i) {
       const auto& type = call->args_[i]->GetType();
       if (const auto tile = As<TileType>(type);
-          tile && tile->memory_space_ && *tile->memory_space_ != MemorySpace::DDR) {
+          tile && tile->memory_space_.value_or(MemorySpace::DDR) != MemorySpace::DDR) {
         continue;
       }
       if ((AsTensorTypeLike(type) && !entry->HasDeclaredArgEffect(i)) ||
@@ -970,25 +1662,34 @@ class InsertGatherPayloadFences : public IRMutator {
 Pass InsertCommFence() {
   auto pass_func = [](const ProgramPtr& program) -> ProgramPtr {
     const auto* ctx = PassContext::Current();
-    const auto* backend = ctx && IsHostBuildGraph(ctx->GetRuntime()) ? ctx->TryGetBackend() : nullptr;
+    const auto* backend = ctx ? ctx->TryGetBackend() : nullptr;
     const auto* target = backend ? backend->GetExtension<backend::AscendTargetSpec>() : nullptr;
-    const bool hbg_entry = target && target->kernel_abi.requires_hbg_entry_dcache_invalidation;
+    const bool hbg_entry = target && IsHostBuildGraph(ctx->GetRuntime()) &&
+                           target->kernel_abi.requires_hbg_entry_dcache_invalidation;
+    const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
+    const bool gm_pipe = !cross_core || cross_core->requires_gm_pipe_buffer;
+    SimtCacheSummary simt_summary(program);
     auto result = MutableCopy(program);
     for (auto& [gvar, func] : result->functions_) {
       // Orchestration/HOST calls dispatch tasks, rather than publishing GM
       // data in this kernel. Only InCore variants need communication markers.
       if (!func || !func->body_ || !IsInCoreType(func->func_type_)) continue;
       AsyncHandleDefinitions definitions(func->body_);
-      KernelCacheAccess cache(program, definitions);
+      KernelCacheAccess cache(program, definitions, simt_summary);
       cache.VisitStmt(func->body_);
       const bool entry_acquire = hbg_entry && cache.may_access;
-      InsertCommMarkers mutator(program, definitions, entry_acquire || cache.has_event_acquire);
-      auto body = mutator.MarkTopLevel(func->body_, entry_acquire);
+      InsertCommMarkers mutator(program, definitions, simt_summary, entry_acquire || cache.has_event_acquire);
+      auto body = func->body_;
+      if (cache.has_syncall) body = MaterializeSyncAllOperands(program, gm_pipe).VisitStmt(body);
+      body = mutator.MarkTopLevel(body, entry_acquire);
       if (cache.has_gather_put) {
         body = InsertGatherPayloadFences().Run(body);
       }
-      if (cache.has_event_acquire) {
-        body = GetPayloadAcquires(program, definitions).Run(body);
+      if (cache.has_syncall) {
+        body = InsertSyncAllPublishes(program, gm_pipe).Run(body);
+      }
+      if (cache.StartsPayloadAcquire()) {
+        body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body);
       }
       if (body == func->body_) continue;
       auto updated = MutableCopy(func);

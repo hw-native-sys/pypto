@@ -1412,5 +1412,1509 @@ def test_nested_carry_reads_cached_initial_value_only_at_loop_entry():
         ir.assert_structural_equal(passes.insert_comm_fence()(Before), Expected)
 
 
+def _assert_comm_equal(before, expected, *, runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER):
+    with passes.PassContext([], runtime=runtime):
+        after = passes.insert_comm_fence()(before)
+        ir.assert_structural_equal(after, expected)
+        ir.assert_structural_equal(passes.insert_comm_fence()(after), after)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_entry_reuses_whole_gm_acquire_after_preamble(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def cast_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cast_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def arange_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _worker = pl.tile.get_block_idx()
+            _lanes = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def arange_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _worker = pl.tile.get_block_idx()
+            _lanes = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dim_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            size = pl.tensor.dim(data, 1)
+            _row = pl.cast(size + 1, pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dim_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            size = pl.tensor.dim(data, 1)
+            _row = pl.cast(size + 1, pl.INT32)
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def cast_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def cast_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _source_row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def arange_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _worker = pl.tile.get_block_idx()
+            _lanes = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def arange_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _worker = pl.tile.get_block_idx()
+            _lanes = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dim_preamble(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            size = pl.tensor.dim(data, 1)
+            _row = pl.cast(size + 1, pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dim_preamble_tagged(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            size = pl.tensor.dim(data, 1)
+            _row = pl.cast(size + 1, pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_tile_load(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_tile_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _first = pl.read(data, [0, 0])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_scalar_write(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_nested_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _idx = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_fence(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.fence()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_barrier(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.barrier(pipe=pl.PipeType.ALL)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_region_cacheinvalid(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid(data, [1, 64], [0, 0])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_if(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            if n > 0:
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_for(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            for _i in pl.range(n):
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_split_aiv(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_get_comm_ctx(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _ctx = pld.get_comm_ctx(remote)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_wait(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_tile_load(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_tile_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            tile = pl.tile.arange(0, [1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _first = pl.read(data, [0, 0])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_scalar_write(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_nested_scalar_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _idx = pl.cast(pl.read(data, [0, 0]) + 1, pl.INT32)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_fence(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.fence()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_barrier(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.barrier(pipe=pl.PipeType.ALL)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_region_cacheinvalid(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.cacheinvalid(data, [1, 64], [0, 0])
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_if(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            if n > 0:
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_for(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            for _i in pl.range(n):
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_split_aiv(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_get_comm_ctx(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            _ctx = pld.get_comm_ctx(remote)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def after_wait(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            pl.system.cacheinvalid()
+            _row = pl.cast(pl.tile.get_block_idx(), pl.INT32)
+            pld.system.wait(signal=remote, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+def test_syncall_scalar_publication_and_partial_write_acquire():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def hard_aiv(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.AIV)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def hard_aic(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.AIC)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def hard_mix(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.MIX)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def soft_aiv(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.AIV, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def soft_aic(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.AIC, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def soft_mix(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.MIX, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def hard_aiv(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.AIV)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def hard_aic(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.AIC)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def hard_mix(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(mode=pl.SyncAllMode.HARD, core_type=pl.KernelType.MIX)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def soft_aiv(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.AIV, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def soft_aic(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.AIC, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def soft_mix(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            if n == 0:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(
+                mode=pl.SyncAllMode.SOFT, core_type=pl.KernelType.MIX, gm_workspace=ws, used_cores=4
+            )
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid()
+            pl.write(data, [0, 1], n)
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_tile_store_uses_one_fence():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def unplaced(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def unplaced_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
+            pl.store(tile, [0, 0], data)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec_store_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def acc_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc)
+            pl.store(tile, [0, 0], data)
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def acc_store_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def unplaced(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def unplaced_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def vec_store_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def acc_store(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def acc_store_manual(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            tile = pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.MemorySpace.Acc)
+            pl.store(tile, [0, 0], data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+            pl.system.syncall(core_type=pl.KernelType.AIC)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_reuses_manual_markers():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_and_fence(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_only(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_then_load(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def fence_only(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def comm_acquire_tagged(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def region_clean_and_fence(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid(data, [1, 64], [0, 0])
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_and_fence(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_only(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def clean_then_load(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def fence_only(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.fence()
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def comm_acquire_tagged(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def region_clean_and_fence(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid(data, [1, 64], [0, 0])
+            pl.system.fence()
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_reuses_comm_acquire_marker():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def upgrades_pending_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def keeps_tag_without_pending_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def upgrades_pending_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def keeps_tag_without_pending_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_soft_syncall_mte_loop_has_no_cache_maintenance(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_only_loop(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            for _i in pl.range(n):
+                pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=n)
+                _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def store_loop(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            for _i in pl.range(n):
+                pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=n)
+                tile = pl.load(data, [0, 0], [1, 64])
+                pl.store(tile, [0, 0], data)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def read_only_loop(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            for _i in pl.range(n):
+                pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=n)
+                _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def store_loop(
+            self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32], n: pl.Scalar[pl.INT32]
+        ):
+            for _i in pl.range(n):
+                pl.system.fence()
+                pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=n)
+                tile = pl.load(data, [0, 0], [1, 64])
+                pl.store(tile, [0, 0], data)
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+def test_syncall_joins_distinct_write_channels():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            tile = pl.load(data, [0, 0], [1, 64])
+            if n > 0:
+                pl.store(tile, [0, 0], data)
+            else:
+                pl.write(data, [0, 1], n)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            tile = pl.load(data, [0, 0], [1, 64])
+            if n > 0:
+                pl.store(tile, [0, 0], data)
+            else:
+                pl.write(data, [0, 1], n)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_publish_on_loop_edges():
+    # A continue can reach either barrier. A break reaches only the outer
+    # barrier, and a return reaches neither.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_break(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.write(data, [0, 1], n)
+                    break
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_continue(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.write(data, [0, 1], n)
+                    continue
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_return(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.write(data, [0, 1], n)
+                    return
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_break(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.system.cacheinvalid()
+                    pl.write(data, [0, 1], n)
+                    break
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_continue(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.cacheinvalid()
+                pl.system.fence()
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.system.cacheinvalid()
+                    pl.write(data, [0, 1], n)
+                    continue
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def on_return(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(n):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 1:
+                    pl.system.cacheinvalid()
+                    pl.write(data, [0, 1], n)
+                    return
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_zero_trip_loop_and_large_span_trip_count():
+    max_i64 = (1 << 63) - 1
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def zero_trip_no_leak(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(0):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def large_span_two_trips(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(-max_i64, max_i64, max_i64):
+                pl.write(data, [0, 1], n)
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def zero_trip_no_leak(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(0):
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def large_span_two_trips(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            for _i in pl.range(-max_i64, max_i64, max_i64):
+                pl.system.cacheinvalid()
+                pl.write(data, [0, 1], n)
+                pl.system.cacheinvalid()
+                pl.system.fence()
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_while_acquires_before_condition_on_both_back_edges():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            while pl.read(data, [0, 0]) > 0:
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 0:
+                    continue
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            while pl.read(data, [0, 0]) > 0:
+                pl.system.syncall(core_type=pl.KernelType.AIV)
+                if n > 0:
+                    pl.system.cacheinvalid()
+                    continue
+                pl.system.cacheinvalid()
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_acquire_at_guaranteed_consumer():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def positive_trip_hoists(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dynamic_trip_stays_inside(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _i in pl.range(n):
+                _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def positive_trip_hoists(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def dynamic_trip_stays_inside(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _i in pl.range(n):
+                pl.system.cacheinvalid()
+                _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_acquire_reuses_manual_invalidate_inside_positive_trip_loop():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            for _i in pl.range(4):
+                pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Before)
+
+
+def test_syncall_reads_soft_participant_count_before_starting_next_acquire():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=pl.read(data, [0, 0]))
+            _value = pl.read(data, [0, 0])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=pl.read(data, [0, 0]))
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_acquire_before_branch_yield():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            if n > 0:
+                _value = pl.yield_(pl.read(data, [0, 0]))
+            else:
+                _value = pl.yield_(n)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            if n > 0:
+                pl.system.cacheinvalid()
+                _value = pl.yield_(pl.read(data, [0, 0]))
+            else:
+                _value = pl.yield_(n)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_publishes_distributed_dma_once():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def remote_store(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.remote_store(tile, target=remote, peer=1, offsets=[0, 0])
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tile_put(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.put(remote, 1, data, tile)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tensor_put(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pld.tensor.put(remote, 1, data)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tile_get(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.get(data, 1, remote, tile)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tensor_get(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pld.tensor.get(data, 1, remote)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def remote_store(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.remote_store(tile, target=remote, peer=1, offsets=[0, 0])
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tile_put(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.put(remote, 1, data, tile)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tensor_put(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pld.tensor.put(remote, 1, data)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tile_get(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            tile = pl.load(data, [0, 0], [1, 64])
+            pld.tile.get(data, 1, remote, tile)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def tensor_get(
+            self, data: pl.Tensor[[1, 64], pl.INT32], remote: pld.DistributedTensor[[1, 64], pl.INT32]
+        ):
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pld.tensor.get(data, 1, remote)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_ignores_async_get_and_put_submissions():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, local: pl.Tensor[[32], pl.FP32], remote: pld.DistributedTensor[[32], pl.FP32]):
+            session = pld.system.make_session(pld.get_comm_ctx(remote))
+            ev_get = pld.tile.get_async(local, 1, remote, session)[1]
+            ev_put = pld.tile.put_async(remote, 1, local, session)[1]
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pld.system.wait_event(ev_get, session)
+            pld.system.wait_event(ev_put, session)
+
+    _assert_comm_equal(Before, Before)
+
+
+@pytest.mark.parametrize(
+    "ascend_backend,gm_pipe",
+    [(backend.BackendType.Ascend910, True), (backend.BackendType.Ascend950, False)],
+    indirect=["ascend_backend"],
+)
+def test_syncall_publishes_gm_backed_pipe_push(ascend_backend, gm_pipe):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def push_to_aic(self):
+            tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            pl.tile.tpush_to_aic(tile, split=0)
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def push_to_aiv(self):
+            tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            pl.tile.tpush_to_aiv(tile, split=0)
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+    @pl.program
+    class ExpectedWithFence:
+        @pl.function(type=pl.FunctionType.AIV)
+        def push_to_aic(self):
+            tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            pl.tile.tpush_to_aic(tile, split=0)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+        @pl.function(type=pl.FunctionType.AIC)
+        def push_to_aiv(self):
+            tile = pl.tile.create([16, 16], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            pl.tile.tpush_to_aiv(tile, split=0)
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.MIX)
+
+    _assert_comm_equal(Before, ExpectedWithFence if gm_pipe else Before)
+
+
+def test_syncall_skippable_scope_preserves_pending_write():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, data: pl.Tensor[[1, 64], pl.INT32], n: pl.Scalar[pl.INT32]):
+            pl.write(data, [0, 1], n)
+            for _lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
+                pl.system.cacheinvalid()
+                pl.system.fence()
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_reg_scope_with_only_ub_writes():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            tile = pl.tile.create([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                vec = pl.reg.load(tile, lanes=64)
+                _out = pl.reg.store(tile, value=vec)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    _assert_comm_equal(Before, Before)
+
+
+def test_syncall_evaluates_writing_operand_before_release():
+    # The caller cannot rely on count being read-only. Its call must execute
+    # before the clean and fence, even when the pass runs before FlattenCallExpr.
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def count(self, ws: pl.Tensor[[16], pl.INT32]) -> pl.Scalar[pl.INT32]:
+            return pl.read(ws, [0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=self.count(ws))
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def count(self, ws: pl.Tensor[[16], pl.INT32]) -> pl.Scalar[pl.INT32]:
+            return pl.read(ws, [0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(self, ws: pl.Tensor[[16], pl.INT32]):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            used = self.count(ws)
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(mode=pl.SyncAllMode.SOFT, gm_workspace=ws, used_cores=used)
+
+    _assert_comm_equal(Before, Expected)
+
+
+def test_syncall_simt_launch_checks_writable_storage_and_cached_loads():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def update_tile(self, dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]):
+            pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_tile(self, dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]):
+            _updated = pl.simt.launch(self.update_tile, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def update_gm(self, dst: pl.InOut[pl.Tensor[[8, 8], pl.FP32]]):
+            pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_gm(self, dst: pl.Tensor[[8, 8], pl.FP32]):
+            _updated = pl.simt.launch(self.update_gm, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def read_gm_cached(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]
+        ):
+            val = pl.simt.load(src, (0, 0), l1cache="cache")
+            pl.simt.store(dst, (0, 0), val)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_cached_after_syncall(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]
+        ):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            _updated = pl.simt.launch(
+                self.read_gm_cached, src, dst, block_dims=(64, 1, 1), result_param_indices=(1,)
+            )
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def read_gm_uncached(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]
+        ):
+            val = pl.simt.load(src, (0, 0), l1cache="uncache")
+            pl.simt.store(dst, (0, 0), val)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_uncached_after_syncall(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]
+        ):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            _updated = pl.simt.launch(
+                self.read_gm_uncached, src, dst, block_dims=(64, 1, 1), result_param_indices=(1,)
+            )
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.SIMT)
+        def update_tile(self, dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]):
+            pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_tile(self, dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]):
+            _updated = pl.simt.launch(self.update_tile, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def update_gm(self, dst: pl.InOut[pl.Tensor[[8, 8], pl.FP32]]):
+            pl.simt.store(dst, (0, 0), pl.const(9.0, pl.FP32))
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_gm(self, dst: pl.Tensor[[8, 8], pl.FP32]):
+            _updated = pl.simt.launch(self.update_gm, dst, block_dims=(64, 1, 1), result_param_indices=(0,))
+            pl.system.cacheinvalid()
+            pl.system.fence()
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def read_gm_cached(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]
+        ):
+            val = pl.simt.load(src, (0, 0), l1cache="cache")
+            pl.simt.store(dst, (0, 0), val)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_cached_after_syncall(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]
+        ):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            pl.system.cacheinvalid()
+            _updated = pl.simt.launch(
+                self.read_gm_cached, src, dst, block_dims=(64, 1, 1), result_param_indices=(1,)
+            )
+
+        @pl.function(type=pl.FunctionType.SIMT)
+        def read_gm_uncached(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.InOut[pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]]
+        ):
+            val = pl.simt.load(src, (0, 0), l1cache="uncache")
+            pl.simt.store(dst, (0, 0), val)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def launch_uncached_after_syncall(
+            self, src: pl.Tensor[[8, 8], pl.FP32], dst: pl.Tile[[8, 8], pl.FP32, pl.Mem.Vec]
+        ):
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+            _updated = pl.simt.launch(
+                self.read_gm_uncached, src, dst, block_dims=(64, 1, 1), result_param_indices=(1,)
+            )
+
+    _assert_comm_equal(Before, Expected)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize("kind", ["inline", "submit"])
+def test_entry_and_syncall_markers_around_opaque_body(ascend_backend, kind):
+    span = ir.Span.unknown()
+    if kind == "inline":
+        opaque = ir.InlineStmt("update_payload()", ir.InlineLanguage.Python, span)
+    else:
+        submit = ir.Submit(ir.GlobalVar("update_payload"), [], [], ir.ScalarType(pl.TASK_ID), span)
+        opaque = ir.EvalStmt(submit, span)
+
+    def sync():
+        return ir.EvalStmt(pl.system.syncall(), span)
+
+    def clean():
+        return ir.EvalStmt(pl.system.cacheinvalid(), span)
+
+    def fence():
+        return ir.EvalStmt(pl.system.fence(), span)
+
+    def program(stmts):
+        kernel = ir.Function("kernel", [], [], ir.SeqStmts(stmts, span), span, ir.FunctionType.AIV)
+        return ir.Program([kernel], "Kernel", span)
+
+    _assert_comm_equal(
+        program([opaque, clean(), fence()]),
+        program([clean(), opaque, clean(), fence()]),
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    )
+    _assert_comm_equal(
+        program([sync(), opaque, sync()]),
+        program([sync(), clean(), opaque, clean(), fence(), sync()]),
+    )
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_syncall_preserves_comm_acquire_tag_without_reachable_cached_consumer(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def pure_tile_kernel(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def superseded_by_second_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_back_edge_consumer(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+                pl.system.syncall()
+                pl.system.cacheinvalid(comm_acquire=True)
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def non_candidate_comm_acquire_preserves_liveness(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def for_continue_last_trip_reaches_post_loop_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(1):
+                pl.system.syncall()
+                pl.system.cacheinvalid(comm_acquire=True)
+                continue
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def while_iter_args_init_consumes_comm_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            for (value,) in pl.while_(init_values=(pl.read(data, [0, 0]),)):
+                pl.cond(value > 0)
+                _next = pl.yield_(value - 1)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def pure_tile_kernel(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            _tile = pl.load(data, [0, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def superseded_by_second_syncall(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid(comm_acquire=True)
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def loop_back_edge_consumer(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(4):
+                _value = pl.read(data, [0, 0])
+                pl.system.syncall()
+                pl.system.cacheinvalid()
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def non_candidate_comm_acquire_preserves_liveness(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            _tile = pl.load(data, [0, 0], [1, 64])
+            pl.system.cacheinvalid(comm_acquire=True)
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def for_continue_last_trip_reaches_post_loop_read(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            for _i in pl.range(1):
+                pl.system.syncall()
+                pl.system.cacheinvalid()
+                continue
+            _value = pl.read(data, [0, 0])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def while_iter_args_init_consumes_comm_acquire(self, data: pl.Tensor[[1, 64], pl.INT32]):
+            pl.system.syncall()
+            pl.system.cacheinvalid()
+            for (value,) in pl.while_(init_values=(pl.read(data, [0, 0]),)):
+                pl.cond(value > 0)
+                _next = pl.yield_(value - 1)
+
+    _assert_comm_equal(Before, Expected)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
