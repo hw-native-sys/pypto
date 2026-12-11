@@ -416,6 +416,11 @@ On scalar GM accesses, `cache=pl.CachePolicy.DCACHE_BYPASS` selects `pto.ld_dev`
 and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` selects
 `pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
 
+A cached read can retain the old value after a bypass write to the same element. The compiler reports a
+subsequent cached read when it detects this sequence. A fence orders GM accesses but leaves the cached
+copy valid. For core-private data, use ordinary scalar accesses throughout. For a shared flag, use bypass
+for all accesses and order dependent operations with a GM fence.
+
 Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` reads one GM element
 and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)`
 writes one element and returns a tensor alias of the destination. Both operations

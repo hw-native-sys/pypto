@@ -372,6 +372,10 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 标量 GM 访问指定 `cache=pl.CachePolicy.DCACHE_BYPASS` 时，读操作生成 `pto.ld_dev`，写操作生成 `pto.st_dev`。
 省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。这两条设备指令不指定 L2 策略。跨核轮询仍需显式保证访存顺序。
 
+普通读可能在 DCache 中留下旧副本。若随后旁路写同一元素，再通过普通读访问它，编译器检测到该序列时会报错。
+单独加 fence 可以保证 GM 访存顺序，旧缓存副本仍然有效。核内私有数据可统一使用普通读写；
+共享标志可统一使用旁路读写，并在有完成顺序依赖的访问之间使用 GM fence。
+
 在 AIC 和 AIV kernel 中，`pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` 从 GM 读取一个元素，
 返回与元素同类型的标量。`pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)` 写入一个元素，
 返回与目标张量共享存储的张量。两者都支持 8、16、32、64 位有符号和无符号整数。
