@@ -1553,17 +1553,16 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     fs_.used_ssa_names.insert("__pypto_spmd_subblock_idx");
   }
 
-  // Allocate SSA names in assignment order, sharing the representative's original
-  // handle for every member of an address-less storage group.
-  fs_.storage_group_names.resize(storage.storage_groups.size());
+  // Every address-less window uses the handle of its first storage definition.
+  for (const auto& group : storage.storage_groups) {
+    fs_.storage_group_names.push_back(NewNamedTemp(group.representative_var->name_hint_));
+  }
   for (const auto& entry : storage.tile_var_allocs) {
     std::string ssa_name;
     if (emit_tile_addr_) {
       ssa_name = NewNamedTemp(entry.var->name_hint_);
     } else {
-      auto& shared = fs_.storage_group_names[entry.storage_group_index];
-      if (shared.empty()) shared = NewNamedTemp(entry.var->name_hint_);
-      ssa_name = shared;
+      ssa_name = fs_.storage_group_names[entry.storage_group_index];
     }
     BindVarToMlir(entry.var, ssa_name);
     RegisterTileBufType(ssa_name, entry.alloc_spec.type_str, entry.tile_type);

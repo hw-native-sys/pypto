@@ -77,6 +77,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/memory_reuse/storage.h"
 
 namespace pypto {
 namespace ir {
@@ -695,12 +696,14 @@ class DeclaredAllocCollector : public IRVisitor {
 class InitMemRefMutator : public IRMutator {
  public:
   InitMemRefMutator(const DeclaredAllocMap& declared_allocs, const backend::Backend* target,
-                    FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors)
+                    FunctionType func_type, ProgramPtr program, const VectorCastAlignment& align_vectors,
+                    MemoryPlanner planner)
       : declared_allocs_(declared_allocs),
         backend_(target),
         func_type_(func_type),
         program_(std::move(program)),
-        align_vectors_(align_vectors) {}
+        align_vectors_(align_vectors),
+        planner_(planner) {}
 
   /// The MemRef a user binding asks for, sized to the slot it selects.
   /// Returns nullopt when `type` carries no binding.
@@ -1339,12 +1342,24 @@ class InitMemRefMutator : public IRMutator {
         return nullptr;
       }
       auto var = then_var ? then_var : else_var;
-      if (auto tile = var ? As<TileType>(var->GetType()) : nullptr; tile && !tile->memref_) {
+      auto tile = var ? As<TileType>(var->GetType()) : nullptr;
+      if (tile && !tile->memref_) {
         // Only a single borrowed slot can remain an alias after the join.
         // Distinct slots need the ordinary allocated phi and branch copies:
         // lifetime analysis cannot tie the selected handle to either slot.
         auto root = borrowed_.Find(then_var);
-        if (!root || root != borrowed_.Find(else_var)) return nullptr;
+        return root && root == borrowed_.Find(else_var) ? var : nullptr;
+      }
+      // Each address-less Vec allocation has its own descriptor. Keep the
+      // result's MemRef when the arms disagree so a later loop writes back
+      // into the join, including when one arm yields a borrowed tile.
+      if (planner_ == MemoryPlanner::PtoAS && tile && tile->GetMemorySpace() == MemorySpace::Vec &&
+          ResolveTileMemorySpace(new_if->return_vars_[i]->GetType()) == MemorySpace::Vec && else_var) {
+        auto other = As<TileType>(else_var->GetType());
+        if (other && other->GetMemorySpace() == MemorySpace::Vec &&
+            !memory_reuse::SamePhysicalWindow(GetDefinedMemRef(tile), other->memref_.value_or(nullptr))) {
+          return nullptr;
+        }
       }
       return var;
     };
@@ -1398,6 +1413,7 @@ class InitMemRefMutator : public IRMutator {
   FunctionType func_type_ = FunctionType::InCore;
   ProgramPtr program_;
   const VectorCastAlignment& align_vectors_;
+  MemoryPlanner planner_;
   TupleResultStorage tuple_results_;
   uint64_t next_id_ = 0;
 };
@@ -1478,7 +1494,8 @@ FunctionPtr TransformInitMemRef(const FunctionPtr& func, const ProgramPtr& progr
     }
   }
 
-  InitMemRefMutator mutator(declared_allocs, target, normalized_func->func_type_, program, align_vectors);
+  InitMemRefMutator mutator(declared_allocs, target, normalized_func->func_type_, program, align_vectors,
+                            planner);
 
   std::vector<VarPtr> new_params;
   new_params.reserve(normalized_func->params_.size());
