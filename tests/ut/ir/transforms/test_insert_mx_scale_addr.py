@@ -523,18 +523,21 @@ class TestInsertMxScaleAddr:
         rhs = tile("rhs", [64, 32], ir.DataType.FP8E4M3FN, ir.MemorySpace.Right)
         sb = tile("sb", [2, 32], ir.DataType.FP8E8M0, ir.MemorySpace.RightScale)
         payload, scale = (lhs, sa) if side == "left" else (rhs, sb)
-        data_panel = tile("data_panel", payload.type.shape, payload.type.dtype, ir.MemorySpace.Mat)
+        payload_type, scale_type = payload.type, scale.type
+        assert isinstance(payload_type, ir.TileType) and payload_type.memory_space is not None
+        assert isinstance(scale_type, ir.TileType) and scale_type.memory_space is not None
+        data_panel = tile("data_panel", payload_type.shape, payload_type.dtype, ir.MemorySpace.Mat)
         layout = ir.TileLayout.row_major if side == "left" else ir.TileLayout.col_major
         scale_view = ir.TileView(blayout=layout, slayout=layout, fractal=32)
         scale_panel = ir.Var(
             "scale_panel",
             ir.TileType(
-                scale.type.shape, scale.type.dtype, tile_view=scale_view, memory_space=ir.MemorySpace.Mat
+                scale_type.shape, scale_type.dtype, tile_view=scale_view, memory_space=ir.MemorySpace.Mat
             ),
             span,
         )
-        data_copy = ir.op.tile.move(data_panel, payload.type.memory_space, span=span)
-        scale_copy = ir.op.tile.move(scale_panel, scale.type.memory_space, span=span)
+        data_copy = ir.op.tile.move(data_panel, payload_type.memory_space, span=span)
+        scale_copy = ir.op.tile.move(scale_panel, scale_type.memory_space, span=span)
         data_dst = ir.Var("data_dst", data_copy.type, span)
         scale_dst = ir.Var("scale_dst", scale_copy.type, span)
         data_phi = ir.Var("data_phi", payload.type, span)
