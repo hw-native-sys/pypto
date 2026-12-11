@@ -10,6 +10,7 @@
 """Separate VF execution bundles preserve caller storage and diagnostic codegen."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -536,7 +537,7 @@ def _emit_access_bundle(functions, tmp_path, *, group=False):
     )
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
     assert result.error is None, result.error
-    if shutil.which("ccec") and shutil.which("bisheng"):
+    if os.environ.get("ASCEND_HOME_PATH") and shutil.which("ccec") and shutil.which("bisheng"):
         compiler_module = pytest.importorskip("pypto.runtime.kernel_compiler")
         compiler = compiler_module.KernelCompiler("a5")
         for func in functions:
