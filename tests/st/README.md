@@ -453,7 +453,7 @@ Refer to existing tests for more examples:
 
 The [`conftest.py`](conftest.py) provides useful fixtures:
 
-- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform and effective DFX options (`Case.dfx > @pytest.mark.dfx(...) > CLI flags`), matching `test_runner` and `case_run`
+- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform and effective DFX options (`Case.dfx > @pytest.mark.dfx(...) > CLI flags`, where non-zero / `True` `Case.dfx` fields override and `0` / `False` fields inherit), matching `test_runner` and `case_run`
 - `test_runner`: `TestRunner` bound to this item's platform and effective DFX options (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
 - `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`) plus per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
 - `optimization_strategy`: Current optimization strategy string from `--strategy`

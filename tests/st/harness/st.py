@@ -96,8 +96,10 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
         enable_pypto_l0c_double_buffer: Opt in to dbC=2 under the PyPTO planner.
         enable_buffer_ir: Select supported whole kernels for Buffer IR (default True);
             retain the verified final program as ``buffer_ir.msgpack``.
-        dfx: Optional per-case :class:`~pypto.runtime.runner.DfxOptions`
-            overriding session and marker DFX toggles for this case.
+        dfx: Optional per-case :class:`~pypto.runtime.runner.DfxOptions`.
+            Non-zero / ``True`` fields override marker and CLI settings for
+            this case, while ``0`` / ``False`` fields inherit from marker or
+            CLI defaults.
         rtol: Relative tolerance for the default elementwise comparison.
         atol: Absolute tolerance for the default elementwise comparison.
         compare: Replace the elementwise comparison. Called in the parent as

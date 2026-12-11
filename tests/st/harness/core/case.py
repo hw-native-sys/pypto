@@ -65,8 +65,9 @@ class Case:
             knobs, applied identically whichever kernel source is used.
         enable_buffer_ir: Compile through the staged Buffer pipeline and check
             the actual device representation, including in precompile threads.
-        dfx: Optional per-case runtime DFX toggles overriding session and marker
-            defaults for this case.
+        dfx: Optional per-case runtime DFX toggles. Non-zero / ``True`` fields
+            override marker and CLI settings for this case, while ``0`` /
+            ``False`` fields inherit from marker or CLI defaults.
         rtol / atol: Comparison tolerance for the default elementwise check,
             applied in the parent after the device run persists its actual
             outputs. Ignored when *compare* is set.

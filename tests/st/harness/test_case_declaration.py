@@ -984,13 +984,17 @@ class TestInlineCaseGuard:
             enable_pmu=1,
         )
 
-        # Case.dfx > @pytest.mark.dfx > CLI
-        case_with_dfx = _jit_case(name="abs_case_wins", dfx=DfxOptions(enable_dump_args=2))
+        # Case.dfx > @pytest.mark.dfx > CLI (non-zero/True overrides; 0/False inherits)
+        case_with_dfx = _jit_case(
+            name="abs_case_wins",
+            dfx=DfxOptions(enable_chip_swimlane=0, enable_dump_args=2, enable_scope_stats=True),
+        )
         explicit_item.callspec = SimpleNamespace(params={"_st_case": case_with_dfx})
         assert conf._resolve_item_dfx(explicit_item, cli_cfg) == DfxOptions(
             enable_chip_swimlane=3,
             enable_dump_args=2,
             enable_pmu=1,
+            enable_scope_stats=True,
         )
 
     def test_dfx_and_without_swimlane_skip_contracts(self):
@@ -1035,13 +1039,21 @@ class TestInlineCaseGuard:
             self._marker("ci_unscheduled", tier="quarantine", reason="flaky"),
             self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=[]),
             self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=["gpu"]),
+            self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=["host"]),
         ):
             with pytest.raises(pytest.UsageError):
                 conf._validate_st_item_markers(self._item("t.py::test_ci", [bad_ci]))
 
         daily_item = self._item(
             "t.py::test_daily",
-            [self._marker("ci_unscheduled", tier="daily", platforms=["a2a3", "host"], reason="long")],
+            [self._marker("ci_unscheduled", tier="daily", platforms=["a2a3", "codegen"], reason="long")],
+        )
+        codegen_daily = self._item(
+            "t.py::test_daily_codegen",
+            [self._marker("ci_unscheduled", tier="daily", platforms=["codegen"], reason="cg daily")],
+        )
+        codegen_daily.config = SimpleNamespace(
+            getoption=lambda n, default=None: True if n == "--codegen-only" else default
         )
         quarantine_item = self._item(
             "t.py::test_quar",
@@ -1058,6 +1070,7 @@ class TestInlineCaseGuard:
 
         monkeypatch.setenv("PYPTO_CI_TIER", "pr")
         assert conf.marker_skip_reason(daily_item) == "ci_unscheduled (daily): long"
+        assert conf.marker_skip_reason(codegen_daily) == "ci_unscheduled (daily): cg daily"
         assert conf.marker_skip_reason(quarantine_item) == "ci_unscheduled (quarantine): flaky"
         assert conf.marker_skip_reason(a5_only_daily) is None
 

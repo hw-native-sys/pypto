@@ -24,6 +24,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import uuid
 import warnings
 from collections import Counter
 from contextlib import nullcontext
@@ -57,7 +58,9 @@ from harness.core.test_runner import (  # noqa: E402
     cleanup_inline_exec_dirs,
     configure_inline_task_submit,
     configure_prepared_cases,
+    configure_session_defaults,
     execution_summary_lines,
+    quiesce_pipeline_before_fork,
     set_current_item_dfx,
     set_current_item_platform,
     shutdown_pipeline,
@@ -806,6 +809,8 @@ def pytest_cmdline_main(config: pytest.Config) -> int | None:
 # Skip markers
 def pytest_configure(config):
     """Register custom markers and apply early runtime settings."""
+    if not hasattr(config, "workerinput"):
+        os.environ["PYPTO_PREPARED_SESSION_ID"] = uuid.uuid4().hex
     config.addinivalue_line(
         "markers",
         "platforms(*ids, reason=...): restrict the test to the given platform ids "
@@ -897,7 +902,7 @@ def pytest_configure(config):
 
 _DFX_MARKER_KEYS: frozenset[str] = frozenset({"swimlane", "dump_args", "pmu", "dep_gen", "scope_stats"})
 _CI_UNSCHEDULED_TIERS: frozenset[str] = frozenset({"daily", "manual", "quarantine"})
-_CI_UNSCHEDULED_PLATFORMS: frozenset[str] = frozenset({*ALL_PLATFORM_IDS, "codegen", "host"})
+_CI_UNSCHEDULED_PLATFORMS: frozenset[str] = frozenset({*ALL_PLATFORM_IDS, "codegen"})
 
 
 def _item_label(item: Any) -> str:
@@ -1152,6 +1157,7 @@ class _IsolatedProcessPlugin:
             or getattr(getattr(item.config, "option", None), "collectonly", False)
             or _get_opt(item.config, "--forked", False)
             or item.get_closest_marker("forked") is not None
+            or _will_not_run(item)
         ):
             return None
         try:
@@ -1161,6 +1167,7 @@ class _IsolatedProcessPlugin:
                 f"{item.nodeid}: @pytest.mark.isolated_process requires pytest-forked"
             ) from exc
 
+        quiesce_pipeline_before_fork()
         ihook = item.ihook
         ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
         for rep in pytest_forked.forked_run_report(item):
@@ -1767,7 +1774,11 @@ def _discover_cases(
             session_platform,
             item_cases if (runs and exec_runs is not None) else None,
         )
-        if runs and exec_runs is not None and item_cases:
+        is_isolated = (
+            not getattr(getattr(session.config, "option", None), "collectonly", False)
+            and item.get_closest_marker("isolated_process") is not None
+        )
+        if runs and exec_runs is not None and item_cases and not is_isolated:
             item_dfx = _resolve_item_dfx(item, session.config)
             exec_runs.extend((tc, item_dfx) for tc in item_cases)
         if found or "test_runner" not in getattr(item, "fixturenames", ()):
@@ -1833,7 +1844,11 @@ def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[s
         return False
     if workers is not None:
         raise pytest.UsageError("Pass --precompile-workers only when preparing cases")
-    configure_prepared_cases(directory, _parse_memory_planner(config.getoption("--memory-planner")))
+    configure_prepared_cases(
+        directory,
+        _parse_memory_planner(config.getoption("--memory-planner")),
+        session_id=os.environ.get("PYPTO_PREPARED_SESSION_ID"),
+    )
     return True
 
 
@@ -1859,6 +1874,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     session_memory_planner = _parse_memory_planner(session.config.getoption("--memory-planner"))
     platform_filter = _parse_platform_filter(session.config.getoption("--platform"))
     session_platform: str = platform_filter[0] if platform_filter else "a2a3"
+    configure_session_defaults(session_platform, session_memory_planner)
     seen: dict[str, PTOTestCase] = {}  # effective cache_key → instance (deduped)
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] = []
 
