@@ -77,25 +77,41 @@ class MxParameterStorage : public IRVisitor {
       auto tile = As<TileType>(param->GetType());
       if (!tile) continue;
       const auto space = tile->GetMemorySpace();
-      if (space == MemorySpace::Left || space == MemorySpace::Right) payload_parameters_.insert(param.get());
+      if (space == MemorySpace::Left || space == MemorySpace::Right) parameter_payloads_.insert(param.get());
       if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
         scale_parameters_.insert(param.get());
       }
     }
-    if (!payload_parameters_.empty()) VisitStmt(func->body_);
+    if (parameter_payloads_.empty()) return;
+    VisitStmt(func->body_);
+    // Propagate possible caller ownership once, including across loop backedges.
+    // A purely local payload then needs no pair-sensitive search for any scale.
+    std::map<const Var*, std::vector<const Var*>> users;
+    for (const auto& [result, sources] : sources_) {
+      for (const auto* source : sources.values) users[source].push_back(result);
+    }
+    std::vector<const Var*> pending(parameter_payloads_.begin(), parameter_payloads_.end());
+    while (!pending.empty()) {
+      const auto* value = pending.back();
+      pending.pop_back();
+      for (const auto* user : users[value]) {
+        if (parameter_payloads_.insert(user).second) pending.push_back(user);
+      }
+    }
   }
 
   [[nodiscard]] bool ValidPair(const VarPtr& data, const VarPtr& scale) {
-    if (payload_parameters_.empty()) return true;
+    if (!parameter_payloads_.count(data.get())) return true;
     std::vector<Pair> pending{{data.get(), scale.get()}};
     std::set<Pair> visited;
     while (!pending.empty()) {
       auto [d, s] = pending.back();
       pending.pop_back();
-      if (scale_parameters_.count(s) || valid_pairs_.count({d, s}) || !visited.emplace(d, s).second) continue;
+      if (!parameter_payloads_.count(d) || scale_parameters_.count(s) || valid_pairs_.count({d, s}) ||
+          !visited.emplace(d, s).second)
+        continue;
       const auto di = sources_.find(d);
       const auto si = sources_.find(s);
-      if (di == sources_.end() && !payload_parameters_.count(d)) continue;
       const size_t data_order = di == sources_.end() ? 0 : di->second.order;
       const size_t scale_order = si == sources_.end() ? 0 : si->second.order;
       if (data_order == 0 && scale_order == 0) return false;
@@ -126,15 +142,23 @@ class MxParameterStorage : public IRVisitor {
   size_t next_order_ = 1;
   std::set<Pair> valid_pairs_;
   std::set<const Var*> scale_parameters_;
-  std::set<const Var*> payload_parameters_;
+  std::set<const Var*> parameter_payloads_;
   std::map<const Var*, Sources> sources_;
+
+  static const Var* StorageSource(ExprPtr value) {
+    while (value) {
+      if (auto var = AsVarLike(value)) return var.get();
+      value = op_predicates::GetBufferAliasSource(value);
+    }
+    return nullptr;
+  }
 
   void VisitExpr(const ExprPtr&) override {}
 
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!As<TileType>(op->var_->GetType())) return;
-    if (auto src = AsVarLike(op_predicates::GetBufferAliasSource(op->value_))) {
-      sources_[op->var_.get()] = {next_order_++, {src.get()}};
+    if (const auto* src = StorageSource(op->value_)) {
+      sources_[op->var_.get()] = {next_order_++, {src}};
     }
   }
 
@@ -143,9 +167,9 @@ class MxParameterStorage : public IRVisitor {
     const size_t order = next_order_++;
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       if (!As<TileType>(op->return_vars_[i]->GetType())) continue;
-      sources_[op->return_vars_[i].get()] = {order,
-                                             {AsVarLike(op->then_body_->yield_values_[i]).get(),
-                                              AsVarLike(op->else_body_->yield_values_[i]).get()}};
+      sources_[op->return_vars_[i].get()] = {
+          order,
+          {StorageSource(op->then_body_->yield_values_[i]), StorageSource(op->else_body_->yield_values_[i])}};
     }
   }
 
@@ -154,8 +178,8 @@ class MxParameterStorage : public IRVisitor {
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
       const auto& arg = op->iter_args_[i];
       if (!As<TileType>(arg->GetType())) continue;
-      sources_[arg.get()] = {
-          order, {AsVarLike(arg->initValue_).get(), AsVarLike(op->body_->yield_values_[i]).get()}};
+      sources_[arg.get()] = {order,
+                             {StorageSource(arg->initValue_), StorageSource(op->body_->yield_values_[i])}};
     }
     IRVisitor::VisitLoopStmt_(op);
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {

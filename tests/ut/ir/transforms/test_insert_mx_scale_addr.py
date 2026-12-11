@@ -510,6 +510,39 @@ class TestInsertMxScaleAddr:
         assert matmuls[0].args[1].name_hint.endswith("_bound")
         assert matmuls[0].args[3].name_hint.endswith("_bound")
 
+    def test_bind_mx_tile_parameters(self):
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tile[[16, 64], pl.FP8E4M3FN, pl.Mem.Left],
+                sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+                b: pl.Tile[[64, 32], pl.FP8E4M3FN, pl.Mem.Right],
+                sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+            ):
+                _c = pl.tile.matmul_mx(a, sa, b, sb)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                a: pl.Tile[[16, 64], pl.FP8E4M3FN, pl.Mem.Left],
+                sa: pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale],
+                b: pl.Tile[[64, 32], pl.FP8E4M3FN, pl.Mem.Right],
+                sb: pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale],
+            ):
+                left = pl._dump.call(
+                    "tile.tget_scale_addr", [sa, a], pl.Tile[[16, 2], pl.FP8E8M0, pl.Mem.LeftScale]
+                )
+                right = pl._dump.call(
+                    "tile.tget_scale_addr", [sb, b], pl.Tile[[2, 32], pl.FP8E8M0, pl.Mem.RightScale]
+                )
+                _c = pl.tile.matmul_mx(a, left, b, right)
+
+        ir.assert_structural_equal(passes.insert_mx_scale_addr()(Before), Expected)
+
     @pytest.mark.parametrize("side", ["left", "right"])
     @pytest.mark.parametrize("local_payload", [False, True])
     def test_parameter_payload_requires_parameter_scale_on_each_branch(self, side, local_payload):
@@ -548,7 +581,12 @@ class TestInsertMxScaleAddr:
             ir.ControlFlowBody([], [payload, scale], span, span),
             ir.ControlFlowBody(
                 [ir.AssignStmt(data_dst, data_copy, span), ir.AssignStmt(scale_dst, scale_copy, span)],
-                [data_dst if local_payload else payload, scale_dst],
+                [
+                    data_dst
+                    if local_payload
+                    else ir.op.tile.set_validshape(payload, *payload_type.shape, span=span),
+                    scale_dst,
+                ],
                 span,
                 span,
             ),
