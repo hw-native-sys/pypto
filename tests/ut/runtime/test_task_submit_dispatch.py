@@ -451,6 +451,7 @@ def fake_device_queue(tmp_path, monkeypatch):
         'exec bash -c "${10}"\n'
     )
     submit.chmod(0o755)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setenv("SUBMIT_LOG", str(submit_log))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PYTHONPATH", str(_ST_DIR.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
