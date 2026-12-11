@@ -47,7 +47,8 @@ static bool IsTRowExpandAddDataType(DataType dtype) {
 TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
                                 const std::vector<std::pair<std::string, std::any>>& kwargs,
                                 const std::string& op_name,
-                                bool allow_divisor_superset = false) {
+                                bool allow_divisor_superset = false,
+                                bool require_matching_valid_rows = true) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -98,7 +99,7 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
         << "The operator " << op_name
         << " requires divisor valid rows to cover dividend valid rows, but got tile valid_shape "
         << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
-  } else {
+  } else if (require_matching_valid_rows) {
     CHECK(ProveValidExtentEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
         << "The operator " << op_name << " requires matching valid row extents, but got tile valid_shape "
         << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
@@ -284,7 +285,12 @@ REGISTER_OP("tile.row_expand")
     .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand");
+      // `tile.row_expand` uses `target` only as an unread shape prototype (e.g. a
+      // full-valid `tile.create` from `tensor.expand_clone`), so only binary
+      // row-expand ops enforce matching valid row extents between both operands.
+      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand",
+                                     /*allow_divisor_superset=*/false,
+                                     /*require_matching_valid_rows=*/false);
     });
 
 REGISTER_OP("tile.row_expand_sub")

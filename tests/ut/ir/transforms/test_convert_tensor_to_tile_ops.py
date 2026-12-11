@@ -1516,6 +1516,57 @@ class TestConvertTensorToTileOps:
         with pytest.raises(ValueError, match="broadcast vector must cover the matrix valid region"):
             passes.convert_tensor_to_tile_ops()(Before)
 
+    def test_mul_row_broadcast_narrows_covering_vector_valid_rows(self):
+        """Covering row-broadcast vector ([8,1] valid=[8,1]) narrows via non-mutating tile.slice
+        without corrupting a later full-valid use of the same vector."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[2, 64])
+                ],
+                x_full: pl.Tensor[[8, 64], pl.FP32],
+                v: pl.Tensor[[8, 1], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 64], pl.FP32], pl.Tensor[[8, 64], pl.FP32]]:
+                prod0 = pl.mul(x_narrow, v)
+                prod1 = pl.mul(x_full, v)
+                s0 = pl.assemble(out0, prod0, [0, 0])
+                s1 = pl.assemble(out1, prod1, [0, 0])
+                return s0, s1
+
+            @pl.function
+            def main(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[2, 64])
+                ],
+                x_full: pl.Tensor[[8, 64], pl.FP32],
+                v: pl.Tensor[[8, 1], pl.FP32],
+            ):
+                out0 = pl.create_tensor([8, 64], dtype=pl.FP32)
+                out1 = pl.create_tensor([8, 64], dtype=pl.FP32)
+                _res = self.kernel(x_narrow, x_full, v, out0, out1)
+
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        after = passes.flatten_tile_nd_to_2d()(after)
+        kernel = _require_function(after, "kernel")
+        assert _find_first_call_to(kernel, "tile.set_validshape") is None
+        slice_call = _find_first_call_to(kernel, "tile.slice")
+        assert slice_call is not None
+        assert isinstance(slice_call.type, ir.TileType)
+        vs = slice_call.type.get_effective_tile_view().valid_shape
+        assert [v.value for v in vs] == [2, 1]
+        rexp_call = _find_first_call_to(kernel, "tile.row_expand_mul")
+        assert rexp_call is not None
+        assert isinstance(rexp_call.args[1], ir.Var) and rexp_call.args[1].name_hint.startswith(
+            "row_vec_valid"
+        )
+
     def test_div_default_row_broadcast_routes_to_row_expand_div(self):
         """The supported [M, N] / [M, 1] tensor broadcast never reaches exact tile.div."""
         before = _make_before(
@@ -3355,6 +3406,38 @@ class TestConvertTensorToTileOps:
         After = passes.convert_tensor_to_tile_ops()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_expand_clone_dim2_partial_valid_input_lowers_cleanly(self):
+        """tensor.expand_clone (dim2) with a narrowed input valid_shape lowers cleanly
+        because tile.row_expand's target is an unread shape prototype."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[
+                    [1, 8, 1], pl.FP16, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[1, 2, 1])
+                ],
+                target: pl.Out[pl.Tensor[[1, 8, 64], pl.FP16]],
+            ) -> pl.Tensor[[1, 8, 64], pl.FP16]:
+                y: pl.Tensor[[1, 8, 64], pl.FP16] = pl.expand_clone(src, target)
+                return y
+
+            @pl.function
+            def main(
+                self,
+                src: pl.Tensor[
+                    [1, 8, 1], pl.FP16, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[1, 2, 1])
+                ],
+                target: pl.Out[pl.Tensor[[1, 8, 64], pl.FP16]],
+            ) -> pl.Tensor[[1, 8, 64], pl.FP16]:
+                return self.main_incore_0(src, target)
+
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        after = passes.flatten_tile_nd_to_2d()(after)
+        kernel = _require_function(after, "main_incore_0")
+        assert _find_first_call_to(kernel, "tile.row_expand") is not None
+
 
 class TestNestedControlFlow:
     """Test ConvertTensorToTileOps with nested control flow."""
@@ -3818,23 +3901,23 @@ class TestGmLocalTensorConversion:
 
     def test_local_tensor_slice_with_pad_value_forwards_to_tile_slice(self):
         """tensor.slice(..., pad_value=X) on a local tensor lowers to tile.slice(..., pad_value=X)."""
-        in_specs: list[InSpec] = [("x", [8, 32], DataType.FP32)]
+        in_specs: list[InSpec] = []
 
-        def before_body(ib, ins):
+        def before_body(ib, _ins):
             t = ib.let("t", tensor_ops.create([16, 64], DataType.FP32))
             s = ib.let(
                 "s",
                 tensor_ops.slice(t, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=PadValue.min),
             )
-            return ib.let("y", tensor_ops.add(s, ins[0]))
+            return ib.let("y", tensor_ops.add(s, s))
 
-        def expected_body(ib, tiles):
+        def expected_body(ib, _tiles):
             t_tile = ib.let("t_tile", tile_ops.create([16, 64], DataType.FP32))
             s_tile = ib.let(
                 "s_tile",
                 tile_ops.slice(t_tile, [8, 32], [0, 0], valid_shape=[8, 8], pad_value=PadValue.min),
             )
-            return ib.let("y_tile", tile_ops.add(s_tile, tiles[0]))
+            return ib.let("y_tile", tile_ops.add(s_tile, s_tile))
 
         before = _make_before(in_specs=in_specs, out_shape=[8, 32], out_dtype=DataType.FP32, body=before_body)
         expected = _make_expected(
