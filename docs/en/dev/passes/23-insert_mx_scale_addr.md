@@ -27,6 +27,8 @@ operations are available through the IR builder for pass dumps and parsing.
 
 **Produces**: the same property set (property-preserving rewrite).
 
+When an L0 payload comes from a tile parameter, its scale must also come from an L0 scale parameter on the same side. Moving a Mat parameter into L0 creates a local tile.
+
 ## API
 
 | C++ | Python | Level |

@@ -510,6 +510,59 @@ class TestInsertMxScaleAddr:
         assert matmuls[0].args[1].name_hint.endswith("_bound")
         assert matmuls[0].args[3].name_hint.endswith("_bound")
 
+    @pytest.mark.parametrize("side", ["left", "right"])
+    @pytest.mark.parametrize("local_payload", [False, True])
+    def test_parameter_payload_requires_parameter_scale_on_each_branch(self, side, local_payload):
+        span = ir.Span.unknown()
+
+        def tile(name, shape, dtype, space):
+            return ir.Var(name, ir.TileType(shape, dtype, memory_space=space), span)
+
+        lhs = tile("lhs", [16, 64], ir.DataType.FP8E4M3FN, ir.MemorySpace.Left)
+        sa = tile("sa", [16, 2], ir.DataType.FP8E8M0, ir.MemorySpace.LeftScale)
+        rhs = tile("rhs", [64, 32], ir.DataType.FP8E4M3FN, ir.MemorySpace.Right)
+        sb = tile("sb", [2, 32], ir.DataType.FP8E8M0, ir.MemorySpace.RightScale)
+        payload, scale = (lhs, sa) if side == "left" else (rhs, sb)
+        data_panel = tile("data_panel", payload.type.shape, payload.type.dtype, ir.MemorySpace.Mat)
+        scale_panel = tile("scale_panel", scale.type.shape, scale.type.dtype, ir.MemorySpace.Mat)
+        data_copy = ir.op.tile.move(data_panel, payload.type.memory_space, span=span)
+        scale_copy = ir.op.tile.move(scale_panel, scale.type.memory_space, span=span)
+        data_dst = ir.Var("data_dst", data_copy.type, span)
+        scale_dst = ir.Var("scale_dst", scale_copy.type, span)
+        data_phi = ir.Var("data_phi", payload.type, span)
+        scale_phi = ir.Var("scale_phi", scale.type, span)
+        flag = ir.Var("flag", ir.ScalarType(ir.DataType.BOOL), span)
+        branch = ir.IfStmt(
+            flag,
+            ir.ControlFlowBody([], [payload, scale], span, span),
+            ir.ControlFlowBody(
+                [ir.AssignStmt(data_dst, data_copy, span), ir.AssignStmt(scale_dst, scale_copy, span)],
+                [data_dst if local_payload else payload, scale_dst],
+                span,
+                span,
+            ),
+            [data_phi, scale_phi],
+            span,
+        )
+        args = (data_phi, scale_phi, rhs, sb) if side == "left" else (lhs, sa, data_phi, scale_phi)
+        mx = ir.op.tile.matmul_mx(*args, span)
+        body = ir.SeqStmts([branch, ir.AssignStmt(ir.Var("c", mx.type, span), mx, span)], span)
+        func = ir.Function(
+            "kernel",
+            [lhs, sa, rhs, sb, data_panel, scale_panel, flag],
+            [],
+            body,
+            span,
+            ir.FunctionType.InCore,
+        )
+        program = ir.Program([func], "mx_parameters", span)
+        if local_payload:
+            after = passes.insert_mx_scale_addr()(program)
+            assert len(self._collect_calls(after, "tile.matmul_mx")) == 1
+        else:
+            with pytest.raises(ValueError, match=f"{side} MX payload supplied as a tile parameter"):
+                passes.insert_mx_scale_addr()(program)
+
     def test_iter_arg_data_and_scale_tiles_are_accepted(self):
         """pl.range init_values carrying data/scale tiles must not InternalError."""
 

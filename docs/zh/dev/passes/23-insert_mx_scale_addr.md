@@ -25,6 +25,8 @@ matmul_mx(..., scale, ...)
 
 **产出属性**：与前置相同（属性保持型重写）。
 
+若某侧 L0 payload 来自函数的 tile 形参，同侧 scale 也必须来自 L0 scale 形参。由 Mat 形参在函数内搬入 L0 的 scale 属于本地 tile。
+
 ## API
 
 | C++ | Python | Level |
