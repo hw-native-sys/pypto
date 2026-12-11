@@ -172,10 +172,39 @@ _DEFAULT_EXECUTE_WORKERS = 0
 # writes to isolated dirs and runs concurrently.
 
 
+@dataclass(frozen=True)
+class CompileOverrides:
+    """Resolved ``@pytest.mark.compile(...)`` knobs and explicit override keys for a test item."""
+
+    strategy: OptimizationStrategy = OptimizationStrategy.Default
+    memory_planner: MemoryPlanner | None = None
+    enable_pypto_l0c_double_buffer: bool | None = None
+    enable_buffer_ir: bool = True
+    explicit_keys: frozenset[str] = frozenset()
+
+
+def bind_compile_overrides(test_case: Any, overrides: CompileOverrides | None) -> None:
+    """Attach per-item explicit ``@pytest.mark.compile(...)`` overrides onto *test_case*."""
+    if overrides is not None and overrides.explicit_keys:
+        test_case._compile_overrides = overrides
+
+
+def _effective_compile_overrides(
+    test_case: Any, explicit: CompileOverrides | None = None
+) -> CompileOverrides | None:
+    if explicit is not None and explicit.explicit_keys:
+        return explicit
+    attached = getattr(test_case, "_compile_overrides", None)
+    if isinstance(attached, CompileOverrides) and attached.explicit_keys:
+        return attached
+    return None
+
+
 def _cache_key(
     tc: PTOTestCase,
     resolved_platform: str | None = None,
     session_memory_planner: MemoryPlanner | None = None,
+    compile_overrides: CompileOverrides | None = None,
 ) -> str:
     """Key the test name, platform, planner and optional Buffer representation.
 
@@ -199,18 +228,16 @@ def _cache_key(
             resolved_platform = None
     if not resolved_platform:
         raise ValueError(f"cannot key an artifact for {tc.get_name()}: no platform resolved or bound")
-    planner = _resolve_case_memory_planner(tc, session_memory_planner)
+    planner = _resolve_case_memory_planner(tc, session_memory_planner, compile_overrides)
     planner_tag = planner.name.lower() if planner is not None else "default"
-    representation = "@buffer_ir" if _case_uses_buffer_ir(tc) else ""
-    strategy_getter = getattr(tc, "get_strategy", None)
-    strategy = strategy_getter() if callable(strategy_getter) else OptimizationStrategy.Default
+    representation = "@buffer_ir" if _case_uses_buffer_ir(tc, compile_overrides) else ""
+    strategy = _resolve_case_strategy(tc, compile_overrides)
     strategy_tag = (
         f"@{strategy.name.lower()}"
         if strategy is not None and strategy != OptimizationStrategy.Default
         else ""
     )
-    l0c_getter = getattr(tc, "get_enable_pypto_l0c_double_buffer", None)
-    l0c_db = l0c_getter() if callable(l0c_getter) else None
+    l0c_db = _resolve_case_l0c_double_buffer(tc, compile_overrides)
     l0c_tag = f"@l0cdb{int(l0c_db)}" if l0c_db is not None else ""
     return f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}{strategy_tag}{l0c_tag}"
 
@@ -310,10 +337,36 @@ def _execution_work_dir(compiled_work_dir: Path, dfx: DfxOptions | None) -> Path
     return exec_dir
 
 
-def _case_uses_buffer_ir(test_case: PTOTestCase) -> bool:
-    """Keep older duck-typed cases on their existing compile path."""
+def _case_uses_buffer_ir(test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None) -> bool:
+    """Keep older duck-typed cases on their existing compile path unless overridden by marker."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "enable_buffer_ir" in ovr.explicit_keys:
+        return ovr.enable_buffer_ir
     getter = getattr(test_case, "get_enable_buffer_ir", None)
     return getter is not None and getter() is True
+
+
+def _resolve_case_strategy(
+    test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None
+) -> OptimizationStrategy:
+    """Resolve ``OptimizationStrategy`` with ``@pytest.mark.compile`` beating legacy getters."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "strategy" in ovr.explicit_keys:
+        return ovr.strategy
+    getter = getattr(test_case, "get_strategy", None)
+    strategy = getter() if callable(getter) else None
+    return strategy if strategy is not None else OptimizationStrategy.Default
+
+
+def _resolve_case_l0c_double_buffer(
+    test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None
+) -> bool | None:
+    """Resolve ``enable_pypto_l0c_double_buffer`` with ``@pytest.mark.compile`` beating legacy getters."""
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "enable_pypto_l0c_double_buffer" in ovr.explicit_keys:
+        return ovr.enable_pypto_l0c_double_buffer
+    getter = getattr(test_case, "get_enable_pypto_l0c_double_buffer", None)
+    return getter() if callable(getter) else None
 
 
 def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs: Any) -> Any:
@@ -322,7 +375,8 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
     A parent-thread PassContext cannot configure the precompile pool. Capture
     the actual final pass output so numerical success cannot hide a legacy run.
     """
-    enabled = _case_uses_buffer_ir(test_case)
+    compile_overrides: CompileOverrides | None = kwargs.pop("compile_overrides", None)
+    enabled = _case_uses_buffer_ir(test_case, compile_overrides)
 
     final_program: ir.Program | None = None
 
@@ -371,6 +425,7 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
 # active item's function-scoped ``test_config`` and ``test_runner`` fixtures.
 _current_item_platform: dict[str, str | None] = {"value": None}
 _current_item_dfx: dict[str, DfxOptions | None] = {"value": None}
+_current_item_compile: dict[str, CompileOverrides | None] = {"value": None}
 
 
 def set_current_item_platform(platform: str | None) -> None:
@@ -385,6 +440,11 @@ def set_current_item_platform(platform: str | None) -> None:
 def set_current_item_dfx(dfx: DfxOptions | None) -> None:
     """Publish (or, with ``None``, retract) the effective DFX of the running item."""
     _current_item_dfx["value"] = dfx
+
+
+def set_current_item_compile(overrides: CompileOverrides | None) -> None:
+    """Publish (or, with ``None``, retract) the ``@pytest.mark.compile`` state of the running item."""
+    _current_item_compile["value"] = overrides
 
 
 def _install_backend(backend_type: BackendType) -> None:
@@ -466,15 +526,20 @@ def _resolve_platform(config_platform: str, test_case: PTOTestCase | None = None
 def _resolve_case_memory_planner(
     test_case: PTOTestCase,
     session_memory_planner: MemoryPlanner | None,
+    compile_overrides: CompileOverrides | None = None,
 ) -> MemoryPlanner | None:
     """Resolve planner precedence for a system-test compilation.
 
-    A test case that deliberately selects a planner (including an explicit
-    ``@pytest.mark.compile(memory_planner=None)`` reset) remains authoritative.
-    Otherwise a planner carried by the case's own ``RunConfig`` wins, followed
-    by the session-wide ``--memory-planner`` override. Returning ``None`` keeps
-    the normal compiler default.
+    An explicit ``@pytest.mark.compile(memory_planner=...)`` override on the
+    active test item (including ``None`` / ``"default"``) always wins. Next, a
+    test case that deliberately selects a planner (including an explicit
+    ``Case.bind_item(memory_planner=None)`` reset) remains authoritative over
+    its ``RunConfig``, followed by the session-wide ``--memory-planner``
+    override. Returning ``None`` keeps the normal compiler default.
     """
+    ovr = _effective_compile_overrides(test_case, compile_overrides)
+    if ovr is not None and "memory_planner" in ovr.explicit_keys:
+        return ovr.memory_planner
     planner = test_case.get_memory_planner()
     if planner is not None or getattr(test_case, "_bound_memory_planner_explicit", False):
         return planner
@@ -608,13 +673,13 @@ def _compile_for_cache(
         test_case,
         program,
         output_dir=str(work_dir),
-        strategy=test_case.get_strategy(),
+        strategy=_resolve_case_strategy(test_case),
         backend_type=backend_type,
         execution_mode=_parse_platform(resolved_platform)[1],
         dump_passes=dump_passes,
         analyze_auto_scopes_for_deps=analyze_auto_scopes_for_deps,
         memory_planner=_resolve_case_memory_planner(test_case, session_memory_planner),
-        enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
+        enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(test_case),
     )
     # External kernels are referenced in the manifest at their original path
     # (not copied into the artifact), so accept them even when no kernel .cpp is
@@ -1622,7 +1687,12 @@ def artifact_work_dir(test_case: Any, dfx: DfxOptions | None = None) -> "Path | 
     """
     resolved = _resolve_platform(_pipeline_ctx.get("session_platform", ""), test_case) or None
     try:
-        cache_k = _cache_key(test_case, resolved, _pipeline_ctx.get("memory_planner"))
+        cache_k = _cache_key(
+            test_case,
+            resolved,
+            _pipeline_ctx.get("memory_planner"),
+            _current_item_compile["value"],
+        )
     except ValueError:
         return None  # no platform bound yet — nothing was compiled for it
     base_dfx = (
@@ -1805,13 +1875,28 @@ class TestRunner:
 
     __test__ = False  # Not a pytest test class
 
-    def __init__(self, config: RunConfig | None = None):
+    def __init__(
+        self,
+        config: RunConfig | None = None,
+        compile_overrides: CompileOverrides | None = None,
+    ):
         """Initialize test runner.
 
         Args:
             config: Test configuration. If None, uses default config.
+            compile_overrides: Explicit ``@pytest.mark.compile(...)`` overrides for the active item.
         """
         self.config = config or RunConfig()
+        self._compile_overrides: CompileOverrides | None = (
+            compile_overrides
+            if compile_overrides is not None
+            else getattr(config, "_compile_overrides", None)
+        )
+
+    def _item_compile_overrides(self) -> CompileOverrides | None:
+        return (
+            self._compile_overrides if self._compile_overrides is not None else _current_item_compile["value"]
+        )
 
     def _effective_dfx(self, test_case: PTOTestCase) -> DfxOptions:
         base_dfx = (
@@ -1839,7 +1924,8 @@ class TestRunner:
         """
         resolved_platform = _resolve_platform(self.config.platform, test_case)
         _bind_item_platform(test_case, resolved_platform)
-        cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner)
+        ovr = self._item_compile_overrides()
+        cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner, ovr)
         eff_dfx = self._effective_dfx(test_case)
         exec_k = _exec_cache_key(cache_k, eff_dfx)
         if "prepared_cases" in _pipeline_ctx:
@@ -2044,7 +2130,12 @@ class TestRunner:
         _pipeline_ctx.setdefault("session_platform", resolved_platform)
         if "cache_dir" not in _pipeline_ctx and "prepared_cases" not in _pipeline_ctx:
             _pipeline_ctx["memory_planner"] = self.config.memory_planner
-        cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner)
+        cache_k = _cache_key(
+            test_case,
+            resolved_platform,
+            self.config.memory_planner,
+            self._item_compile_overrides(),
+        )
         _inline_exec_dirs[_exec_cache_key(cache_k, eff_dfx)] = work_dir
         if use_temp:
             _temp_inline_dirs.append(work_dir)
@@ -2078,7 +2169,8 @@ class TestRunner:
                     "to return a @pl.program class or ir.Program"
                 )
 
-            strategy = test_case.get_strategy()
+            ovr = self._item_compile_overrides()
+            strategy = _resolve_case_strategy(test_case, ovr)
             _compile_case_program(
                 test_case,
                 program,
@@ -2088,8 +2180,9 @@ class TestRunner:
                 execution_mode=_parse_platform(resolved_platform)[1],
                 dump_passes=self.config.dump_passes,
                 analyze_auto_scopes_for_deps=self.config.analyze_auto_scopes_for_deps,
-                memory_planner=_resolve_case_memory_planner(test_case, self.config.memory_planner),
-                enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
+                memory_planner=_resolve_case_memory_planner(test_case, self.config.memory_planner, ovr),
+                enable_pypto_l0c_double_buffer=_resolve_case_l0c_double_buffer(test_case, ovr),
+                compile_overrides=ovr,
             )
 
             # External kernels are referenced in the manifest at their original

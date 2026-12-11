@@ -187,7 +187,7 @@ def _executed_native(case_run, request) -> str | None:
     native = list((case_run.work_dir / "ptoas").glob("*.pto"))
     assert native, "The executed artifact has no generated PTO source"
     text = "\n".join(path.read_text() for path in native)
-    assert (" addr = " in text) == (case_run.case.memory_planner != passes.MemoryPlanner.PTOAS)
+    assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
     return text
 
 

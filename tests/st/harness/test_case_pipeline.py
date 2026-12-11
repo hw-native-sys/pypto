@@ -29,23 +29,33 @@ import json
 import os
 import threading
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pypto.language as pl
 import pytest
 import torch
+from pypto._cache_config import CacheConfig
 from pypto._target import ExecutionMode
-from pypto.backend import BackendType
+from pypto.backend import (
+    BackendType,
+    get_backend_type,
+    is_backend_configured,
+    reset_for_testing,
+)
 from pypto.ir.pass_manager import OptimizationStrategy
+from pypto.pypto_core import ir, passes
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact as exec_art_mod
+from pypto.runtime.jit_cache import run_config_compile_identity
 from pypto.runtime.runner import DfxOptions, RunConfig
 
 from harness import st
 from harness.core import test_runner as tr
+from harness.core.harness import DataType, PTOTestCase, TensorSpec
 
 _IMPORT_PID = os.getpid()
 
@@ -214,10 +224,221 @@ def test_shared_case_compile_override(case_run, test_config, test_runner, reques
         assert not (case_run.work_dir / "buffer_ir.msgpack").exists()
 
 
+@pl.jit
+def _direct_jit_probe(a: pl.Tensor, out: pl.Out[pl.Tensor]):
+    out = _abs_kernel(a, out)
+    return out
+
+
+def _direct_jit_compile_config(test_config: RunConfig) -> RunConfig:
+    """Align backend_type with an active precompile pool when running multi-platform single-process."""
+    backend = test_config.backend_type
+    if tr._compile_pools and is_backend_configured():
+        backend = get_backend_type()
+    elif is_backend_configured() and get_backend_type() != backend:
+        reset_for_testing()
+    return replace(test_config, backend_type=backend, cache_config=CacheConfig(enabled=False))
+
+
+@pytest.fixture
+def _ambient_hbg_pass_context():
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        yield
+
+
+class _LegacyDsaRpCase(PTOTestCase):
+    """Legacy PTOTestCase whose subclass getter pins MemoryPlanner.DSA_RP."""
+
+    __test__ = False
+
+    def get_name(self) -> str:
+        return "harness_pipeline_legacy_dsarp"
+
+    def get_memory_planner(self) -> MemoryPlanner | None:
+        return MemoryPlanner.DSA_RP
+
+    def define_tensors(self) -> list[TensorSpec]:
+        return [
+            TensorSpec("a", [M, N], DataType.FP32, init_value=-2.0),
+            TensorSpec("out", [M, N], DataType.FP32, is_output=True),
+        ]
+
+    def get_program(self) -> Any:
+        @pl.program
+        class _LegacyAbsProgram:
+            @pl.function(type=pl.FunctionType.InCore)
+            def abs_incore(
+                self,
+                a: pl.Tensor[[M, N], pl.FP32],
+                out: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+            ) -> pl.Tensor[[M, N], pl.FP32]:
+                tile_a = pl.load(a, [0, 0], [M, N])
+                return pl.store(pl.tile.abs(tile_a), [0, 0], out)
+
+            @pl.function(type=pl.FunctionType.Orchestration)
+            def orchestrator(
+                self,
+                a: pl.Tensor[[M, N], pl.FP32],
+                out: pl.Out[pl.Tensor[[M, N], pl.FP32]],
+            ) -> pl.Tensor[[M, N], pl.FP32]:
+                return self.abs_incore(a, out)
+
+        return _LegacyAbsProgram
+
+    def compute_expected(self, tensors: dict[str, torch.Tensor], params: Any = None) -> None:
+        del params
+        tensors["out"][:] = torch.abs(tensors["a"])
+
+
 @pytest.mark.compile(memory_planner="dsa-rp")
 def test_direct_jit_test_config_receives_compile_mark(test_config):
-    """Direct @pl.jit(..., config=test_config) tests also receive @pytest.mark.compile overrides."""
+    """Direct @pl.jit(..., config=test_config) tests receive @pytest.mark.compile overrides."""
     assert test_config.memory_planner == MemoryPlanner.DSA_RP
+    assert passes.PassContext.current() is None
+
+
+def test_direct_jit_unmarked_preserves_ambient_defaults(test_config):
+    """Unmarked direct-JIT tests do not enter a PassContext and keep Buffer IR on."""
+    assert passes.PassContext.current() is None
+    identity = dict(pair for pair in run_config_compile_identity(test_config) if isinstance(pair, tuple))
+    assert identity["enable_buffer_ir"] is True
+    assert identity["enable_pypto_l0c_double_buffer"] is False
+
+
+@pytest.mark.compile(enable_buffer_ir=False)
+def test_direct_jit_disable_buffer_ir_mark(test_config):
+    """@pytest.mark.compile(enable_buffer_ir=False) configures direct @pl.jit lower/compile."""
+    ctx = passes.PassContext.current()
+    assert ctx is not None
+    assert ctx.get_enable_buffer_ir() is False
+
+    cfg = _direct_jit_compile_config(test_config)
+    out = torch.zeros(M, N, dtype=torch.float32)
+    lowered = _direct_jit_probe.lower(_A, out, config=cfg)
+    incore_fns = [fn for fn in lowered.functions.values() if ir.is_incore_type(fn.func_type)]
+    assert incore_fns
+    assert all(fn.ir_stage == ir.FunctionIRStage.Functional for fn in incore_fns)
+
+    _direct_jit_probe._cache.clear()
+    _direct_jit_probe.compile(_A, out, config=cfg)
+    assert len(_direct_jit_probe._cache) == 1
+    cache_key = next(iter(_direct_jit_probe._cache))
+    opts = dict(cache_key.compile_opts or ())
+    assert opts["enable_buffer_ir"] is False
+    assert opts["buffer_ir_version"] == 0
+
+
+@pytest.mark.compile(enable_pypto_l0c_double_buffer=True)
+def test_direct_jit_enable_l0c_double_buffer_mark(test_config):
+    """@pytest.mark.compile(enable_pypto_l0c_double_buffer=True) configures direct @pl.jit cache keys."""
+    ctx = passes.PassContext.current()
+    assert ctx is not None
+    assert ctx.get_enable_pypto_l0c_double_buffer() is True
+
+    cfg = _direct_jit_compile_config(test_config)
+    out = torch.zeros(M, N, dtype=torch.float32)
+    _direct_jit_probe._cache.clear()
+    _direct_jit_probe.compile(_A, out, config=cfg)
+    assert len(_direct_jit_probe._cache) == 1
+    cache_key = next(iter(_direct_jit_probe._cache))
+    opts = dict(cache_key.compile_opts or ())
+    assert opts["enable_pypto_l0c_double_buffer"] is True
+
+
+@pytest.mark.compile(memory_planner="pypto", enable_buffer_ir=False, enable_pypto_l0c_double_buffer=True)
+def test_direct_jit_merges_onto_ambient_pass_context(_ambient_hbg_pass_context, test_config):
+    """Explicit compile pass flags merge onto any outer ambient PassContext without conflict."""
+    ctx = passes.PassContext.current()
+    assert ctx is not None
+    assert ctx.get_runtime() == passes.RuntimeKind.HOST_BUILD_GRAPH
+    assert ctx.get_memory_planner() == MemoryPlanner.PYPTO
+    assert ctx.get_enable_buffer_ir() is False
+    assert ctx.get_enable_pypto_l0c_double_buffer() is True
+
+    identity = dict(pair for pair in run_config_compile_identity(test_config) if isinstance(pair, tuple))
+    assert identity["runtime"] == "host_build_graph"
+    assert identity["enable_buffer_ir"] is False
+    assert identity["enable_pypto_l0c_double_buffer"] is True
+
+
+def test_legacy_pto_case_unmarked_honors_subclass_planner(test_runner, request):
+    """Unmarked legacy PTOTestCase keeps its own get_memory_planner() override."""
+    tc = _LegacyDsaRpCase()
+    result = test_runner.run(tc)
+    assert result.passed, result.error
+    if request.config.getoption("--precompile-workers") is not None:
+        wd = tr.artifact_work_dir(tc)
+        assert wd is not None and wd.name.endswith("@dsa_rp@buffer_ir")
+
+
+@pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS)
+def test_legacy_pto_case_compile_mark_overrides_subclass_planner(
+    test_runner, test_config, request, tmp_path, monkeypatch
+):
+    """@pytest.mark.compile(memory_planner=PTOAS) beats LegacyCase.get_memory_planner() in pool and inline."""
+    tc = _LegacyDsaRpCase()
+    assert test_config.memory_planner == MemoryPlanner.PTOAS
+    result = test_runner.run(tc)
+    assert result.passed, result.error
+    if request.config.getoption("--precompile-workers") is not None:
+        wd = tr.artifact_work_dir(tc)
+        assert wd is not None and wd.name.endswith("@ptoas@buffer_ir")
+
+    # Verify inline TestRunner.run(tc) directly passes PTOAS rather than tc.get_memory_planner() (DSA_RP).
+    seen_planners: list[MemoryPlanner | None] = []
+    inline_dir = tmp_path / "legacy_inline_ptoas"
+    (inline_dir / "kernels").mkdir(parents=True)
+    (inline_dir / "kernels" / "k.cpp").write_text("// kernel")
+    (inline_dir / "orchestration").mkdir()
+    (inline_dir / "orchestration" / "o.cpp").write_text("// orch")
+    monkeypatch.setattr(tr, "_compile_futures", {})
+    monkeypatch.setattr(tr, "_inline_work_dir", lambda *_a: (inline_dir, False))
+    monkeypatch.setattr(tr, "_install_backend", lambda *_a: None)
+    monkeypatch.setattr(tr, "_write_golden_for_test_case", lambda *_a: None)
+    monkeypatch.setattr(
+        tr,
+        "_compile_case_program",
+        lambda _tc, _prog, **kw: seen_planners.append(kw.get("memory_planner")),
+    )
+    inline_cfg = replace(test_config, codegen_only=True)
+    object.__setattr__(inline_cfg, "_compile_overrides", getattr(test_config, "_compile_overrides", None))
+    inline_res = tr.TestRunner(inline_cfg).run(_LegacyDsaRpCase())
+    assert inline_res.passed, inline_res.error
+    assert seen_planners == [MemoryPlanner.PTOAS]
+
+
+@pytest.mark.compile(memory_planner=None)
+def test_legacy_pto_case_compile_mark_none_resets_subclass_and_session_planner(
+    test_config, tmp_path, monkeypatch
+):
+    """@pytest.mark.compile(memory_planner=None) resets case and session planners."""
+    assert test_config.memory_planner is None
+    seen_planners: list[MemoryPlanner | None] = []
+    inline_dir = tmp_path / "legacy_inline_reset"
+    (inline_dir / "kernels").mkdir(parents=True)
+    (inline_dir / "kernels" / "k.cpp").write_text("// kernel")
+    (inline_dir / "orchestration").mkdir()
+    (inline_dir / "orchestration" / "o.cpp").write_text("// orch")
+    monkeypatch.setattr(tr, "_compile_futures", {})
+    monkeypatch.setattr(tr, "_inline_work_dir", lambda *_a: (inline_dir, False))
+    monkeypatch.setattr(tr, "_install_backend", lambda *_a: None)
+    monkeypatch.setattr(tr, "_write_golden_for_test_case", lambda *_a: None)
+    monkeypatch.setattr(
+        tr,
+        "_compile_case_program",
+        lambda _tc, _prog, **kw: seen_planners.append(kw.get("memory_planner")),
+    )
+    # Even if a RunConfig carries a session planner, the active item's explicit memory_planner=None wins.
+    inline_cfg = replace(test_config, memory_planner=MemoryPlanner.PYPTO, codegen_only=True)
+    object.__setattr__(inline_cfg, "_compile_overrides", getattr(test_config, "_compile_overrides", None))
+    runner = tr.TestRunner(inline_cfg)
+    tc = _LegacyDsaRpCase()
+    assert tr._cache_key(tc, "a2a3", MemoryPlanner.PYPTO, runner._item_compile_overrides()).endswith(
+        "@default@buffer_ir"
+    )
+    inline_res = runner.run(tc)
+    assert inline_res.passed, inline_res.error
+    assert seen_planners == [None]
 
 
 @st.cases(

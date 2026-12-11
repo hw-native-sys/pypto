@@ -27,6 +27,7 @@ import textwrap
 import uuid
 import warnings
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -52,14 +53,17 @@ from harness.core.environment import (  # noqa: E402
 )
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase  # noqa: E402
 from harness.core.test_runner import (  # noqa: E402
+    CompileOverrides,
     TestRunner,
     _cache_key,
+    bind_compile_overrides,
     cleanup_inline_exec_dirs,
     configure_inline_task_submit,
     configure_prepared_cases,
     configure_session_defaults,
     execution_summary_lines,
     quiesce_pipeline_before_fork,
+    set_current_item_compile,
     set_current_item_dfx,
     set_current_item_platform,
     shutdown_pipeline,
@@ -73,6 +77,7 @@ from pypto import LogLevel  # noqa: E402
 from pypto._target import _parse_platform  # noqa: E402
 from pypto.ir.pass_manager import OptimizationStrategy  # noqa: E402
 from pypto.pypto_core import _clear_thread_log_level, _set_thread_log_level  # noqa: E402
+from pypto.pypto_core import passes as _passes  # noqa: E402
 from pypto.pypto_core.passes import MemoryPlanner  # noqa: E402
 from pypto.runtime.runner import (  # noqa: E402
     _DUMP_ARGS_CLI_HELP,
@@ -632,8 +637,71 @@ def _session_test_config(request, device_ids) -> RunConfig:
     )
 
 
+def _build_item_pass_context(
+    item_compile: CompileOverrides,
+    memory_planner: MemoryPlanner | None,
+) -> _passes.PassContext:
+    """Build a :class:`PassContext` carrying explicit ``@pytest.mark.compile`` pass flags.
+
+    Preserves every setting from any active ambient ``PassContext.current()``
+    while matching the compiler pipeline's own defaults when no context is
+    active (so ``resolve_compile_request`` keeps normal JIT cache hits intact).
+    """
+    outer = _passes.PassContext.current()
+    if outer is not None:
+        instruments = list(outer.get_instruments())
+        verification_level = outer.get_verification_level()
+        diagnostic_phase = outer.get_diagnostic_phase()
+        disabled_diagnostics = outer.get_disabled_diagnostics()
+        ctx_planner = memory_planner if memory_planner is not None else outer.get_memory_planner()
+        base_l0c_db = outer.get_enable_pypto_l0c_double_buffer()
+        runtime = outer.get_runtime()
+        base_buffer_ir = outer.get_enable_buffer_ir()
+        enable_software_pipeline = outer.get_enable_software_pipeline()
+        report_hardware_loops = outer.get_report_hardware_loops()
+        sync_strategy = outer.get_sync_strategy()
+    else:
+        instruments = []
+        verification_level = _passes.get_default_verification_level()
+        diagnostic_phase = _passes.get_default_diagnostic_phase()
+        disabled_diagnostics = _passes.DiagnosticCheckSet()
+        disabled_diagnostics.insert(_passes.DiagnosticCheck.UnusedControlFlowResult)
+        ctx_planner = memory_planner if memory_planner is not None else MemoryPlanner.PYPTO
+        base_l0c_db = False
+        runtime = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        base_buffer_ir = True
+        enable_software_pipeline = False
+        report_hardware_loops = False
+        sync_strategy = _passes.AutoSyncStrategy.EVENT
+
+    if (
+        "enable_pypto_l0c_double_buffer" in item_compile.explicit_keys
+        and item_compile.enable_pypto_l0c_double_buffer is not None
+    ):
+        ctx_l0c_db = item_compile.enable_pypto_l0c_double_buffer
+    else:
+        ctx_l0c_db = base_l0c_db
+
+    ctx_buffer_ir = (
+        item_compile.enable_buffer_ir if "enable_buffer_ir" in item_compile.explicit_keys else base_buffer_ir
+    )
+    return _passes.PassContext(
+        instruments,
+        verification_level=verification_level,
+        diagnostic_phase=diagnostic_phase,
+        disabled_diagnostics=disabled_diagnostics,
+        memory_planner=ctx_planner,
+        enable_pypto_l0c_double_buffer=ctx_l0c_db,
+        runtime=runtime,
+        enable_buffer_ir=ctx_buffer_ir,
+        enable_software_pipeline=enable_software_pipeline,
+        report_hardware_loops=report_hardware_loops,
+        sync_strategy=sync_strategy,
+    )
+
+
 @pytest.fixture
-def test_config(request, _session_test_config) -> RunConfig:
+def test_config(request, _session_test_config) -> Iterator[RunConfig]:
     """Per-item configuration resolving platform, compile, DFX, and declared case tolerances."""
     item_platform = _resolve_item_platform(request.node, request.config)
     item_compile = _resolve_item_compile(request.node, request.config)
@@ -660,11 +728,21 @@ def test_config(request, _session_test_config) -> RunConfig:
     else:
         memory_planner = _session_test_config.memory_planner
 
+    needs_pass_context = bool(
+        {"enable_buffer_ir", "enable_pypto_l0c_double_buffer"} & item_compile.explicit_keys
+    )
+    fixture_names = set(getattr(request, "fixturenames", ()) or ())
+    uses_harness_runner = isinstance(declared, Case) or bool({"case_run", "test_runner"} & fixture_names)
+    # Direct @pl.jit(..., config=test_config) calls reject an explicit
+    # RunConfig.memory_planner while a PassContext is active; deferring to the
+    # active PassContext preserves the resolved planner without conflict.
+    config_memory_planner = None if (needs_pass_context and not uses_harness_runner) else memory_planner
+
     overrides: dict[str, Any] = {
         "arch": arch,
         "execution_mode": execution_mode,
         "strategy": strategy,
-        "memory_planner": memory_planner,
+        "memory_planner": config_memory_planner,
         "save_kernels": _session_test_config.save_kernels or item_dfx.any(),
         "enable_chip_swimlane": item_dfx.enable_chip_swimlane,
         "enable_dump_args": item_dfx.enable_dump_args,
@@ -675,7 +753,13 @@ def test_config(request, _session_test_config) -> RunConfig:
     if isinstance(declared, Case):
         overrides["rtol"] = declared.rtol
         overrides["atol"] = declared.atol
-    return dataclasses.replace(_session_test_config, **overrides)
+    resolved = dataclasses.replace(_session_test_config, **overrides)
+    object.__setattr__(resolved, "_compile_overrides", item_compile)
+    if not needs_pass_context:
+        yield resolved
+        return
+    with _build_item_pass_context(item_compile, memory_planner):
+        yield resolved
 
 
 @pytest.fixture(scope="session")
@@ -913,15 +997,6 @@ _CI_UNSCHEDULED_TIERS: frozenset[str] = frozenset({"daily", "manual", "quarantin
 _CI_UNSCHEDULED_PLATFORMS: frozenset[str] = frozenset({*ALL_PLATFORM_IDS, "codegen"})
 
 
-@dataclasses.dataclass(frozen=True)
-class _ResolvedCompile:
-    strategy: OptimizationStrategy
-    memory_planner: MemoryPlanner | None
-    enable_pypto_l0c_double_buffer: bool | None
-    enable_buffer_ir: bool
-    explicit_keys: frozenset[str]
-
-
 def _item_label(item: Any) -> str:
     return getattr(item, "nodeid", None) or getattr(item, "name", "<item>")
 
@@ -1071,7 +1146,7 @@ def _validate_compile_marker(marker: Any, label: str) -> dict[str, Any]:
     return {key: _normalize_compile_kwarg(key, val, label) for key, val in marker.kwargs.items()}
 
 
-def _resolve_item_compile(item: Any, config: Any = None) -> _ResolvedCompile:
+def _resolve_item_compile(item: Any, config: Any = None) -> CompileOverrides:
     """Resolve effective compile settings for *item*: ``@pytest.mark.compile > CLI``."""
     cfg = config if config is not None else getattr(item, "config", None)
     raw_strategy = _get_opt(cfg, "--strategy", "Default") or "Default"
@@ -1104,7 +1179,7 @@ def _resolve_item_compile(item: Any, config: Any = None) -> _ResolvedCompile:
         if "enable_buffer_ir" in norm:
             enable_buffer_ir = norm["enable_buffer_ir"]
 
-    return _ResolvedCompile(
+    return CompileOverrides(
         strategy=strategy,
         memory_planner=memory_planner,
         enable_pypto_l0c_double_buffer=l0c_db,
@@ -1462,6 +1537,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     """
     set_current_item_platform(_resolve_item_platform(item, item.config))
     set_current_item_dfx(_resolve_item_dfx(item, item.config))
+    set_current_item_compile(_resolve_item_compile(item, item.config))
 
     # A DFX marker has always meant "needs its collection flag and skips without
     # it", but each DFX fixture implemented that skip itself. A test that
@@ -1488,9 +1564,10 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 
 def pytest_runtest_teardown(item: pytest.Item) -> None:  # noqa: ARG001
-    """Drop the published platform, DFX, and per-item inline temp directories."""
+    """Drop the published platform, compile, DFX, and per-item inline temp directories."""
     set_current_item_platform(None)
     set_current_item_dfx(None)
+    set_current_item_compile(None)
     cleanup_inline_exec_dirs()
 
 
@@ -1783,6 +1860,7 @@ def _collect_test_case_from_item(
         # on the session platform, which is what the pipeline resolves for it.
         platform = params.get("platform") or params.get("_st_platform") or session_platform
         instance.bind_platform(platform)
+        bind_compile_overrides(instance, _resolve_item_compile(item, getattr(item, "config", None)))
         # Effective platform, for the same reason as the declared branch above:
         # a case constructed with platform=... keeps its own, and bind_platform
         # leaves it alone.

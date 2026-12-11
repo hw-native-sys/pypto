@@ -23,6 +23,7 @@ is unavailable.
 """
 
 import ast
+import contextlib
 import shutil
 import sys
 import tempfile
@@ -37,6 +38,7 @@ import torch
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.jit.decorator import _ptoas_available, jit
 from pypto.pypto_core import ir as _ir
+from pypto.pypto_core import passes as _passes
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.runner import DfxOptions, RunConfig, validate_persisted_outputs
 
@@ -723,20 +725,35 @@ class TestPlatformMatrixCollection:
         cfg_a2a3 = self._config("a2a3")
         cfg_a5 = self._config("a5")
         baseline = RunConfig()
-        plain_resolved = conf.test_config.__wrapped__(
+        prior_ctx = _passes.PassContext.current()
+        plain_gen = conf.test_config.__wrapped__(
             SimpleNamespace(node=plain_item, config=cfg_a2a3),
             baseline,
         )
+        plain_resolved = next(plain_gen)
+        assert _passes.PassContext.current() is prior_ctx
+        with contextlib.suppress(StopIteration):
+            next(plain_gen)
         assert plain_resolved.platform == "a2a3"
         assert plain_resolved.enable_dump_args == 0
         assert plain_resolved.save_kernels is False
         assert plain_resolved.memory_planner is None
         assert (plain_resolved.rtol, plain_resolved.atol) == (1e-3, 1e-2)
 
-        override_resolved = conf.test_config.__wrapped__(
+        override_gen = conf.test_config.__wrapped__(
             SimpleNamespace(node=override_item, config=cfg_a5),
             baseline,
         )
+        override_resolved = next(override_gen)
+        active_ctx = _passes.PassContext.current()
+        assert active_ctx is not None
+        assert active_ctx is not prior_ctx
+        assert active_ctx.get_enable_buffer_ir() is False
+        assert active_ctx.get_enable_pypto_l0c_double_buffer() is True
+        assert active_ctx.get_memory_planner() == MemoryPlanner.PTOAS
+        with contextlib.suppress(StopIteration):
+            next(override_gen)
+        assert _passes.PassContext.current() is prior_ctx
         assert override_resolved.platform == "a5"
         assert override_resolved.enable_dump_args == 2
         assert override_resolved.save_kernels is True

@@ -41,6 +41,9 @@ from pypto.runtime.tensor_spec import ScalarSpec
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase, TensorSpec
 from harness.core.kernel_source import IRKernel, JitKernel, KernelSource, ProgramKernel
 
+# Sentinel distinguishing an omitted bind_item() keyword (preserve existing binding)
+# from an explicit None override (e.g. @pytest.mark.compile(memory_planner=None),
+# which authoritatively resets the planner and disables session-planner fallback).
 _UNSET: Any = object()
 
 
@@ -162,6 +165,9 @@ class Case:
 
     def _clone(self) -> "Case":
         bound = replace(self)
+        # dataclasses.replace() skips init=False fields and resets them to defaults,
+        # so copy every harness-bound field (including _bound_memory_planner_explicit)
+        # explicitly onto the clone.
         bound._bound_platform = self._bound_platform
         bound._bound_strategy = self._bound_strategy
         bound._bound_memory_planner = self._bound_memory_planner
@@ -210,6 +216,9 @@ class Case:
                     f"got {type(memory_planner).__name__}"
                 )
             bound._bound_memory_planner = memory_planner
+            # Explicit None is an authoritative planner reset that disables the
+            # session --memory-planner fallback; omission (_UNSET) leaves this
+            # flag untouched so existing binding precedence is preserved.
             bound._bound_memory_planner_explicit = True
         if enable_pypto_l0c_double_buffer is not _UNSET:
             if enable_pypto_l0c_double_buffer is not None and not isinstance(
