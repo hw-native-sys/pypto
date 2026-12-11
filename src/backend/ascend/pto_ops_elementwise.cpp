@@ -1361,6 +1361,14 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
   // PTOAS pairs tmp operand with isBinary attribute; both present or both absent.
   if (ShouldRegister(exclude_ops, "tile.col_sum")) {
     backend.RegisterOp("tile.col_sum")
+        .f_alias_rule([pto_target](const CallPtr& call) {
+          // A5 binary TCOLSUM reuses the same scratch rows for each vector of columns.
+          // If dst overlaps scratch, later vectors can overwrite completed column sums.
+          if (pto_target == AscendPtoTarget::kA5 && call->args_.size() == 2) {
+            return OpAliasRule{std::vector<size_t>{1}};
+          }
+          return OpAliasRule{};
+        })
         .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
           auto& codegen = AsPto(codegen_base);
           INTERNAL_CHECK_SPAN(op->args_.size() == 1 || op->args_.size() == 2, op->span_)
