@@ -42,7 +42,7 @@ from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.jit import JITFunction
 from pypto.pypto_core import ir as _ir
 from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.runner import RunResult
+from pypto.runtime.runner import DfxOptions, RunResult
 from pypto.runtime.tensor_spec import ScalarSpec
 
 from harness.core.case import Case, from_legacy
@@ -66,6 +66,7 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
     atol: float = 1e-5,
     compare: Any | None = None,
     enable_buffer_ir: bool = True,
+    dfx: DfxOptions | None = None,
 ) -> Case:
     """Build one :class:`~harness.core.case.Case`.
 
@@ -95,6 +96,10 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
         enable_pypto_l0c_double_buffer: Opt in to dbC=2 under the PyPTO planner.
         enable_buffer_ir: Select supported whole kernels for Buffer IR (default True);
             retain the verified final program as ``buffer_ir.msgpack``.
+        dfx: Optional per-case :class:`~pypto.runtime.runner.DfxOptions`.
+            Non-zero / ``True`` fields override marker and CLI settings for
+            this case, while ``0`` / ``False`` fields inherit from marker or
+            CLI defaults.
         rtol: Relative tolerance for the default elementwise comparison.
         atol: Absolute tolerance for the default elementwise comparison.
         compare: Replace the elementwise comparison. Called in the parent as
@@ -142,6 +147,7 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
         memory_planner=memory_planner,
         enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
         enable_buffer_ir=enable_buffer_ir,
+        dfx=dfx,
         rtol=rtol,
         atol=atol,
         compare=compare,
@@ -296,7 +302,8 @@ class CaseRun:
         path = self.work_dir / "dfx_outputs" / relpath
         assert path.exists(), (
             f"{self.case.name}: expected DFX output at {path}. "
-            "Pass --enable-chip-swimlane (or --dump-args) to collect it."
+            "Mark the test with @pytest.mark.dfx(...) (or pass --enable-chip-swimlane / --dump-args) "
+            "to collect it."
         )
         return path
 

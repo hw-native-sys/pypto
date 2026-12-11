@@ -38,7 +38,7 @@ from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.jit.decorator import _ptoas_available, jit
 from pypto.pypto_core import ir as _ir
 from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.runner import RunConfig, validate_persisted_outputs
+from pypto.runtime.runner import DfxOptions, RunConfig, validate_persisted_outputs
 
 from harness import st
 from harness.core.case import Case, from_legacy
@@ -437,13 +437,42 @@ class TestDeclaration:
 
     def test_for_platform_carries_the_declaration_over(self):
         """The copy differs in platform alone — every other field is the case's."""
-        declared = _jit_case(name="abs_carry", rtol=1e-3, atol=1e-2)
+        dfx = DfxOptions(enable_chip_swimlane=2, enable_dump_args=1)
+        declared = _jit_case(name="abs_carry", rtol=1e-3, atol=1e-2, dfx=dfx)
         bound = declared.for_platform("a5")
         assert bound.name == declared.name
         assert bound.kernel is declared.kernel
         assert bound.golden is declared.golden
         assert bound.tensor_specs == declared.tensor_specs
+        assert bound.get_dfx_options() == dfx
         assert (bound.config.rtol, bound.config.atol) == (1e-3, 1e-2)
+
+    def test_case_dfx_validation_and_from_legacy(self):
+        declared = _jit_case(name="abs_dfx_copy")
+        assert declared.get_dfx_options() is None
+
+        dfx = DfxOptions(enable_chip_swimlane=True, enable_dump_args="hybrid")
+        with_dfx = declared.with_dfx(dfx)
+        assert with_dfx is not declared
+        assert declared.get_dfx_options() is None
+        assert with_dfx.get_dfx_options() == dfx
+        assert with_dfx.with_dfx(dfx) is with_dfx
+
+        with pytest.raises(TypeError, match="DfxOptions"):
+            _jit_case(name="abs_bad_dfx", dfx="invalid")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="DfxOptions"):
+            declared.with_dfx("invalid")  # type: ignore[arg-type]
+
+        assert from_legacy(AbsLegacyCase()).get_dfx_options() is None
+        assert from_legacy(AbsLegacyCase(RunConfig(enable_chip_swimlane=3))).get_dfx_options() == DfxOptions(
+            enable_chip_swimlane=3
+        )
+
+        class _ExplicitDfxLegacy(AbsLegacyCase):
+            def get_dfx_options(self) -> DfxOptions | None:
+                return DfxOptions(enable_dump_args=2)
+
+        assert from_legacy(_ExplicitDfxLegacy()).get_dfx_options() == DfxOptions(enable_dump_args=2)
 
 
 class TestPlatformMatrixCollection:
@@ -887,6 +916,167 @@ class TestInlineCaseGuard:
     def test_an_unmarked_test_is_not_exempt(self):
         conf = self._conftest()
         assert conf._inline_case_reason(self._item("t.py::test_plain", [])) is None
+
+    def test_dfx_marker_validation_and_precedence(self):
+        conf = self._conftest()
+        # Registered markers must include canonical dfx and omit deleted swimlane.
+        lines: list[str] = []
+        reg_cfg = SimpleNamespace(
+            addinivalue_line=lambda _k, val: lines.append(val),
+            pluginmanager=SimpleNamespace(hasplugin=lambda _n: True, register=lambda *_a, **_k: None),
+            getoption=lambda _n: None,
+        )
+        conf.pytest_configure(reg_cfg)
+        registered = {line.split(":", 1)[0].split("(", 1)[0].strip() for line in lines}
+        assert {"dfx", "isolated_process", "ci_unscheduled"} <= registered
+        assert "swimlane" not in registered
+
+        invalid_markers = [
+            self._marker("dfx"),
+            self._marker("dfx", "swimlane"),
+            self._marker("dfx", unknown=True),
+            self._marker("dfx", swimlane=False, dump_args=0),
+            self._marker("dfx", swimlane=-1),
+            self._marker("dfx", swimlane=5),
+            self._marker("dfx", swimlane="4"),
+            self._marker("dfx", dump_args="bogus"),
+            self._marker("dfx", dump_args=99),
+            self._marker("dfx", pmu=-1),
+            self._marker("dfx", pmu="2"),
+            self._marker("dfx", dep_gen=1),
+            self._marker("dfx", scope_stats="yes"),
+        ]
+        for bad in invalid_markers:
+            with pytest.raises(pytest.UsageError):
+                conf._validate_st_item_markers(self._item("t.py::test_bad", [bad]))
+
+        # Bare boolean True preserves an explicit non-zero CLI level; explicit marker level overrides CLI.
+        cli_cfg = SimpleNamespace(
+            getoption=lambda n: {
+                "--chip-swimlane-level": 2,
+                "--enable-chip-swimlane": 0,
+                "enable_l2_swimlane_deprecated": False,
+                "--dump-args": 3,
+                "--enable-pmu": 4,
+                "--enable-dep-gen": False,
+                "--enable-scope-stats": False,
+            }[n]
+        )
+        bool_item = self._item(
+            "t.py::test_bool",
+            [self._marker("dfx", swimlane=True, dump_args=True, pmu=True, dep_gen=True, scope_stats=True)],
+        )
+        assert conf._resolve_item_dfx(bool_item, cli_cfg) == DfxOptions(
+            enable_chip_swimlane=2,
+            enable_dump_args=3,
+            enable_pmu=4,
+            enable_dep_gen=True,
+            enable_scope_stats=True,
+        )
+
+        explicit_item = self._item(
+            "t.py::test_explicit",
+            [self._marker("dfx", swimlane=3, dump_args=1, pmu=1)],
+        )
+        assert conf._resolve_item_dfx(explicit_item, cli_cfg) == DfxOptions(
+            enable_chip_swimlane=3,
+            enable_dump_args=1,
+            enable_pmu=1,
+        )
+
+        # Case.dfx > @pytest.mark.dfx > CLI (non-zero/True overrides; 0/False inherits)
+        case_with_dfx = _jit_case(
+            name="abs_case_wins",
+            dfx=DfxOptions(enable_chip_swimlane=0, enable_dump_args=2, enable_scope_stats=True),
+        )
+        explicit_item.callspec = SimpleNamespace(params={"_st_case": case_with_dfx})
+        assert conf._resolve_item_dfx(explicit_item, cli_cfg) == DfxOptions(
+            enable_chip_swimlane=3,
+            enable_dump_args=2,
+            enable_pmu=1,
+            enable_scope_stats=True,
+        )
+
+    def test_dfx_and_without_swimlane_skip_contracts(self):
+        conf = self._conftest()
+        dfx_sw = self._marker("dfx", swimlane=True)
+        normal = self._item("t.py::test_dfx", [dfx_sw])
+        assert conf.marker_skip_reason(normal) is None
+
+        codegen = self._item("t.py::test_dfx_cg", [dfx_sw])
+        codegen.config = SimpleNamespace(
+            getoption=lambda n, default=None: True if n == "--codegen-only" else 0
+        )
+        assert (
+            conf.marker_skip_reason(codegen)
+            == "--codegen-only skips device execution, so no DFX record is written"
+        )
+
+        excluded = self._marker("without_swimlane", reason="conflict with swimlane")
+        both = self._item("t.py::test_conflict", [dfx_sw, excluded])
+        assert conf.marker_skip_reason(both) == "conflict with swimlane"
+
+    def test_isolated_process_and_ci_unscheduled_contracts(self, monkeypatch):
+        conf = self._conftest()
+
+        for bad_iso in (
+            self._marker("isolated_process"),
+            self._marker("isolated_process", reason="   "),
+            self._marker("isolated_process", "a", reason="b"),
+            self._marker("isolated_process", reason="ok", extra=1),
+        ):
+            with pytest.raises(pytest.UsageError):
+                conf._validate_st_item_markers(self._item("t.py::test_iso", [bad_iso]))
+
+        conf._validate_st_item_markers(
+            self._item("t.py::test_iso_ok", [self._marker("isolated_process", reason="multi-runtime")])
+        )
+
+        for bad_ci in (
+            self._marker("ci_unscheduled"),
+            self._marker("ci_unscheduled", tier="weekly", reason="bad tier"),
+            self._marker("ci_unscheduled", tier="daily"),
+            self._marker("ci_unscheduled", tier="quarantine", reason="flaky"),
+            self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=[]),
+            self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=["gpu"]),
+            self._marker("ci_unscheduled", tier="daily", reason="ok", platforms=["host"]),
+        ):
+            with pytest.raises(pytest.UsageError):
+                conf._validate_st_item_markers(self._item("t.py::test_ci", [bad_ci]))
+
+        daily_item = self._item(
+            "t.py::test_daily",
+            [self._marker("ci_unscheduled", tier="daily", platforms=["a2a3", "codegen"], reason="long")],
+        )
+        codegen_daily = self._item(
+            "t.py::test_daily_codegen",
+            [self._marker("ci_unscheduled", tier="daily", platforms=["codegen"], reason="cg daily")],
+        )
+        codegen_daily.config = SimpleNamespace(
+            getoption=lambda n, default=None: True if n == "--codegen-only" else default
+        )
+        quarantine_item = self._item(
+            "t.py::test_quar",
+            [self._marker("ci_unscheduled", tier="quarantine", reason="flaky", issue="#3782")],
+        )
+        a5_only_daily = self._item(
+            "t.py::test_daily_a5",
+            [self._marker("ci_unscheduled", tier="daily", platforms=["a5"], reason="a5 daily")],
+        )
+
+        monkeypatch.delenv("PYPTO_CI_TIER", raising=False)
+        assert conf.marker_skip_reason(daily_item) is None
+        assert conf.marker_skip_reason(quarantine_item) is None
+
+        monkeypatch.setenv("PYPTO_CI_TIER", "pr")
+        assert conf.marker_skip_reason(daily_item) == "ci_unscheduled (daily): long"
+        assert conf.marker_skip_reason(codegen_daily) == "ci_unscheduled (daily): cg daily"
+        assert conf.marker_skip_reason(quarantine_item) == "ci_unscheduled (quarantine): flaky"
+        assert conf.marker_skip_reason(a5_only_daily) is None
+
+        monkeypatch.setenv("PYPTO_CI_TIER", "daily")
+        assert conf.marker_skip_reason(daily_item) is None
+        assert conf.marker_skip_reason(quarantine_item) == "ci_unscheduled (quarantine): flaky"
 
 
 if __name__ == "__main__":

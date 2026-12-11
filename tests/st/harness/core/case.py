@@ -36,7 +36,7 @@ from typing import Any
 import torch
 from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.runner import RunConfig
+from pypto.runtime.runner import DfxOptions, RunConfig
 from pypto.runtime.tensor_spec import ScalarSpec
 
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase, TensorSpec
@@ -65,6 +65,9 @@ class Case:
             knobs, applied identically whichever kernel source is used.
         enable_buffer_ir: Compile through the staged Buffer pipeline and check
             the actual device representation, including in precompile threads.
+        dfx: Optional per-case runtime DFX toggles. Non-zero / ``True`` fields
+            override marker and CLI settings for this case, while ``0`` /
+            ``False`` fields inherit from marker or CLI defaults.
         rtol / atol: Comparison tolerance for the default elementwise check,
             applied in the parent after the device run persists its actual
             outputs. Ignored when *compare* is set.
@@ -90,6 +93,7 @@ class Case:
     atol: float = 1e-5
     compare: Any | None = None
     enable_buffer_ir: bool = True
+    dfx: DfxOptions | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kernel, (JitKernel, ProgramKernel, IRKernel)):
@@ -119,6 +123,10 @@ class Case:
             raise TypeError(
                 f"Case '{self.name}': compare must be callable as compare(actual, expected), "
                 f"got {type(self.compare).__name__}"
+            )
+        if self.dfx is not None and not isinstance(self.dfx, DfxOptions):
+            raise TypeError(
+                f"Case '{self.name}': dfx must be a DfxOptions instance, got {type(self.dfx).__name__}"
             )
         self.config = RunConfig(rtol=self.rtol, atol=self.atol)
 
@@ -151,6 +159,21 @@ class Case:
 
     def get_enable_buffer_ir(self) -> bool:
         return self.enable_buffer_ir
+
+    def get_dfx_options(self) -> DfxOptions | None:
+        return self.dfx
+
+    def with_dfx(self, dfx: DfxOptions) -> "Case":
+        """Return a copy of this case carrying *dfx*, without mutating the original."""
+        if not isinstance(dfx, DfxOptions):
+            raise TypeError(
+                f"Case '{self.name}': dfx must be a DfxOptions instance, got {type(dfx).__name__}"
+            )
+        if self.dfx == dfx:
+            return self
+        bound = copy.copy(self)
+        bound.dfx = dfx
+        return bound
 
     def get_platform(self) -> str | None:
         return self.platform
@@ -262,6 +285,21 @@ def _legacy_memory_planner(test_case: PTOTestCase) -> MemoryPlanner | None:
     return getattr(getattr(test_case, "config", None), "memory_planner", None)
 
 
+def _legacy_dfx_options(test_case: PTOTestCase) -> DfxOptions | None:
+    """Return any per-case DFX options carried by a legacy ``PTOTestCase``."""
+    getter = getattr(test_case, "get_dfx_options", None)
+    if callable(getter):
+        dfx = getter()
+        if isinstance(dfx, DfxOptions):
+            return dfx
+    cfg_dfx_fn = getattr(getattr(test_case, "config", None), "dfx_options", None)
+    if callable(cfg_dfx_fn):
+        cfg_dfx = cfg_dfx_fn()
+        if isinstance(cfg_dfx, DfxOptions) and cfg_dfx.any():
+            return cfg_dfx
+    return None
+
+
 def from_legacy(test_case: PTOTestCase) -> Case:
     """Wrap an existing ``PTOTestCase`` instance as a :class:`Case`.
 
@@ -281,6 +319,7 @@ def from_legacy(test_case: PTOTestCase) -> Case:
         memory_planner=_legacy_memory_planner(test_case),
         enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
         enable_buffer_ir=test_case.get_enable_buffer_ir(),
+        dfx=_legacy_dfx_options(test_case),
         rtol=test_case.config.rtol,
         atol=test_case.config.atol,
     )

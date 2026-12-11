@@ -25,15 +25,28 @@ Runs card-free under ``--codegen-only``; on a device it is one small kernel in
 the batched pool.
 """
 
+import json
+import os
+import threading
 from concurrent.futures import Future
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pypto.language as pl
 import pytest
 import torch
+from pypto._target import ExecutionMode
+from pypto.backend import BackendType
+from pypto.pypto_core.passes import MemoryPlanner
+from pypto.runtime import execute_artifact as exec_art_mod
+from pypto.runtime.runner import DfxOptions, RunConfig
 
 from harness import st
 from harness.core import test_runner as tr
+
+_IMPORT_PID = os.getpid()
 
 M = 16
 N = 16
@@ -164,6 +177,341 @@ class TestSharedRun:
         tr._schedule_exec_after_golden(_StubCase(1e-5, 1e-5), "dup@a2a3@default", artifact)
         with pytest.raises(AssertionError, match="disagree on tolerance"):
             tr._schedule_exec_after_golden(_StubCase(1e-3, 1e-3), "dup@a2a3@default", artifact)
+
+
+class TestDfxExecutionIsolationAndParity:
+    """Shared Stage 1 compilation + isolated Stage 2 DFX directories + test_config parity."""
+
+    def test_shared_compile_key_and_isolated_stage2_directories(self, tmp_path):
+        plain = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="dfx_shared_stage1",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        swimlane_dfx = DfxOptions(enable_chip_swimlane=4)
+        dump_dfx = DfxOptions(enable_dump_args=1, enable_scope_stats=True)
+        with_swim = plain.with_dfx(swimlane_dfx)
+        with_dump = plain.with_dfx(dump_dfx)
+
+        # Stage 1 _cache_key stays identical regardless of DfxOptions.
+        base_key = tr._cache_key(plain)
+        assert base_key == "dfx_shared_stage1@a2a3@default@buffer_ir"
+        assert tr._cache_key(with_swim) == base_key
+        assert tr._cache_key(with_dump) == base_key
+
+        assert tr._dfx_run_tag(None) == ""
+        assert tr._dfx_run_tag(DfxOptions()) == ""
+        assert tr._dfx_run_tag(swimlane_dfx) == "dfx_sw4_da0_pmu0_dep0_sc0"
+        assert tr._dfx_run_tag(dump_dfx) == "dfx_sw0_da1_pmu0_dep0_sc1"
+
+        compiled = tmp_path / base_key
+        (compiled / "kernels").mkdir(parents=True)
+        (compiled / "kernels" / "k.cpp").write_text("// kernel")
+        (compiled / "orchestration").mkdir()
+        (compiled / "orchestration" / "o.cpp").write_text("// orch")
+        (compiled / "kernel_config.py").write_text("RUNTIME_CONFIG = {}")
+        (compiled / "golden.py").write_text("RTOL = 1e-5\nATOL = 1e-5\n")
+        (compiled / "data" / "in").mkdir(parents=True)
+        (compiled / "data" / "in" / "a.pt").write_bytes(b"in")
+        (compiled / "data" / "out").mkdir(parents=True)
+        (compiled / "data" / "out" / "out.pt").write_bytes(b"out")
+        (compiled / "data" / "actual").mkdir(parents=True)
+        (compiled / "data" / "actual" / "out.pt").write_bytes(b"non_dfx_actual")
+
+        assert tr._execution_work_dir(compiled, DfxOptions()) == compiled
+        exec_dir = tr._execution_work_dir(compiled, swimlane_dfx)
+        assert exec_dir == compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0"
+        assert (exec_dir / "kernels").is_symlink()
+        assert (exec_dir / "kernel_config.py").is_symlink()
+        assert (exec_dir / "golden.py").is_file() and not (exec_dir / "golden.py").is_symlink()
+        assert (exec_dir / "data" / "in").is_symlink()
+        assert (exec_dir / "data" / "out").is_symlink()
+        assert not (exec_dir / "data" / "actual").exists()
+        assert not (exec_dir / "dfx_outputs").exists()
+
+    def test_deduplicated_dfx_runs_and_case_run_resolution(self, tmp_path, monkeypatch):
+        submitted: list[tuple[str, Path, DfxOptions]] = []
+
+        class _Pool:
+            def submit(self, _fn, _tc, exec_key, exec_artifact):
+                submitted.append((exec_key, exec_artifact.work_dir, tr._exec_dfx_by_key[exec_key]))
+                fut = Future()
+                fut.set_result(tr.RunResult(passed=True, test_name="shared_dfx"))
+                return fut
+
+        plain = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="shared_dfx",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        key = tr._cache_key(plain)
+        compiled = tmp_path / key
+        compiled.mkdir(parents=True)
+        cfut: Future = Future()
+        cfut.set_result(tr.CompileArtifact(work_dir=compiled, resolved_platform="a2a3"))
+
+        monkeypatch.setattr(tr, "_execute_pool", _Pool())
+        monkeypatch.setattr(tr, "_execute_futures", {})
+        monkeypatch.setattr(tr, "_exec_dfx_by_key", {})
+        monkeypatch.setattr(tr, "_compile_futures", {key: cfut})
+        monkeypatch.setitem(tr._pipeline_ctx, "codegen_only", False)
+        monkeypatch.setitem(tr._pipeline_ctx, "cache_dir", tmp_path)
+
+        # 1) Non-DFX run executes in compiled work_dir.
+        tr.set_current_item_dfx(DfxOptions())
+        try:
+            f_plain = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            plain_run = st.CaseRun(plain, f_plain.result())
+            assert plain_run.work_dir == compiled
+
+            # 2) Three methods sharing @pytest.mark.dfx(swimlane=True) deduplicate to 1 run in runs/<tag>.
+            sw_dfx = DfxOptions(enable_chip_swimlane=4)
+            tr.set_current_item_dfx(sw_dfx)
+            f_sw1 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            f_sw2 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            f_sw3 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            assert f_sw1 is f_sw2 is f_sw3
+
+            expected_run_dir = compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0"
+            record = expected_run_dir / "dfx_outputs" / "chip_swimlane_records.json"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text("{}")
+
+            sw_run = st.CaseRun(plain, f_sw1.result())
+            assert sw_run.work_dir == expected_run_dir
+            assert sw_run.dfx("chip_swimlane_records.json") == record
+        finally:
+            tr.set_current_item_dfx(None)
+
+        assert len(submitted) == 2
+        assert submitted[0] == (key, compiled, DfxOptions())
+        assert submitted[1] == (
+            f"{key}@dfx_sw4_da0_pmu0_dep0_sc0",
+            compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0",
+            DfxOptions(enable_chip_swimlane=4),
+        )
+        assert tr._resolve_case_dfx(Mock(), DfxOptions(enable_pmu=2)) == DfxOptions(enable_pmu=2)
+
+    @pytest.mark.dfx(dump_args=True)
+    def test_function_scoped_test_config_matches_active_item(self, test_config, request):
+        """Function-scoped test_config resolves the exact per-item platform and DFX as test_runner."""
+        cli_dump = request.config.getoption("--dump-args") or 1
+        assert test_config.enable_dump_args == cli_dump
+        assert test_config.save_kernels is True
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="config_parity_case",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        runner = tr.TestRunner()
+        assert tr._current_item_platform["value"] == test_config.platform
+        assert tr._current_item_dfx["value"] == test_config.dfx_options()
+        assert tr._resolve_platform(runner.config.platform, case) == test_config.platform
+        assert runner._effective_dfx(case) == test_config.dfx_options()
+        assert SimpleNamespace(cfg=test_config).cfg.dfx_options().enable_dump_args == cli_dump
+
+    def test_function_scoped_test_config_default_and_codegen_parity(self, test_config):
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="config_default_parity_case",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        runner = tr.TestRunner()
+        assert tr._current_item_platform["value"] == test_config.platform
+        assert tr._current_item_dfx["value"] == test_config.dfx_options()
+        assert tr._resolve_platform(runner.config.platform, case) == test_config.platform
+        assert runner._effective_dfx(case) == test_config.dfx_options()
+
+    @pytest.mark.isolated_process(reason="verify per-item forked subprocess isolation")
+    def test_isolated_process_runs_in_forked_child(self, request):
+        if request.config.getoption("--codegen-only"):
+            assert os.getpid() == _IMPORT_PID
+        else:
+            assert os.getpid() != _IMPORT_PID
+
+    def test_prepared_cases_deduplicates_within_session_and_reruns_across_sessions(
+        self, tmp_path, monkeypatch
+    ):
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="prepared_session_scope",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        key = tr._cache_key(case)
+        compiled = tmp_path / key
+        compiled.mkdir(parents=True)
+        (compiled / "golden.py").write_text("RTOL = 1e-5\nATOL = 1e-5\n")
+        (tmp_path / "prepared.json").write_text(json.dumps([key]), encoding="utf-8")
+
+        exec_calls: list[tuple[Path, str, DfxOptions]] = []
+        monkeypatch.setattr(
+            exec_art_mod,
+            "execute_artifact_dir",
+            lambda wd, plat, _dev, dfx=None, validate=False: exec_calls.append((wd, plat, dfx)),
+        )
+        monkeypatch.setattr(
+            tr,
+            "_validate_after_device_run",
+            lambda tc, _wd, elapsed: tr.RunResult(
+                passed=True, test_name=tc.get_name(), execution_time=elapsed
+            ),
+        )
+        monkeypatch.setattr(tr, "_pipeline_ctx", {})
+        monkeypatch.setattr(tr, "_prepared_executed", set())
+
+        runner = tr.TestRunner(
+            RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.ONBOARD)
+        )
+        sw_dfx = DfxOptions(enable_chip_swimlane=2)
+
+        tr.configure_prepared_cases(tmp_path, None, session_id="session_1")
+        assert runner._run_prepared(case, key, "a2a3", sw_dfx).passed
+        # Clear in-process set to simulate a sibling xdist worker in the same session_1.
+        tr._prepared_executed.clear()
+        assert runner._run_prepared(case, key, "a2a3", sw_dfx).passed
+        assert len(exec_calls) == 1
+
+        # A subsequent pytest invocation with a new session_id must re-execute on device.
+        tr.configure_prepared_cases(tmp_path, None, session_id="session_2")
+        assert runner._run_prepared(case, key, "a2a3", sw_dfx).passed
+        assert len(exec_calls) == 2
+
+    def test_inline_dfx_artifact_work_dir_with_non_default_memory_planner(self, tmp_path, monkeypatch):
+        from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
+
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="inline_ptoas_dfx",
+            platform="a2a3sim",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        inline_dir = tmp_path / "inline_work"
+        (inline_dir / "kernels").mkdir(parents=True)
+        (inline_dir / "kernels" / "k.cpp").write_text("// kernel")
+        (inline_dir / "orchestration").mkdir()
+        (inline_dir / "orchestration" / "o.cpp").write_text("// orch")
+
+        monkeypatch.setattr(tr, "_pipeline_ctx", {})
+        monkeypatch.setattr(tr, "_compile_futures", {})
+        monkeypatch.setattr(tr, "_inline_exec_dirs", {})
+        monkeypatch.setattr(tr, "_temp_inline_dirs", [])
+        monkeypatch.setattr(tr, "_current_item_dfx", {"value": DfxOptions(enable_dump_args=1)})
+        monkeypatch.setattr(tr, "_inline_work_dir", lambda *_a: (inline_dir, False))
+        monkeypatch.setattr(tr, "_install_backend", lambda *_a: None)
+        monkeypatch.setattr(tr, "_compile_case_program", lambda *_a, **_kw: None)
+        monkeypatch.setattr(tr, "_write_golden_for_test_case", lambda *_a: None)
+        monkeypatch.setattr(dev_runner_mod, "_compile_and_assemble", lambda *_a: (Mock(), None, {}))
+        monkeypatch.setattr(tr, "_execute_golden_case", lambda *_a, **_kw: None)
+
+        cfg = RunConfig(
+            backend_type=BackendType.Ascend910,
+            execution_mode=ExecutionMode.SIM,
+            memory_planner=MemoryPlanner.PTOAS,
+            enable_dump_args=1,
+            save_kernels=True,
+        )
+        res = tr.TestRunner(cfg).run(case)
+        assert res.passed
+        assert tr.artifact_work_dir(case) == inline_dir
+
+    def test_task_submit_unbatched_dfx_and_forked_child_direct_execution(self, tmp_path, monkeypatch):
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="direct_fallback_case",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        key = tr._cache_key(case)
+        compiled = tmp_path / key
+        compiled.mkdir(parents=True)
+        (compiled / "golden.py").write_text("RTOL = 1e-5\nATOL = 1e-5\n")
+        cfut: Future = Future()
+        cfut.set_result(tr.CompileArtifact(work_dir=compiled, resolved_platform="a2a3"))
+
+        ready_evt = threading.Event()
+        ready_evt.set()
+        ts_calls: list[tuple[Path, str, DfxOptions]] = []
+        direct_calls: list[tuple[Path, str, DfxOptions]] = []
+
+        monkeypatch.setattr(tr, "_compile_futures", {key: cfut})
+        monkeypatch.setattr(tr, "_case_to_batch", {})
+        monkeypatch.setattr(tr, "_batches_ready", ready_evt)
+        monkeypatch.setattr(tr, "_inline_exec_dirs", {})
+        monkeypatch.setattr(
+            tr,
+            "_pipeline_ctx",
+            {
+                "cache_dir": tmp_path,
+                "session_platform": "a2a3",
+                "memory_planner": None,
+                "codegen_only": False,
+                "execute_mode": "task-submit",
+                "runs_by_key": {},
+            },
+        )
+        monkeypatch.setattr(tr, "_write_golden_for_test_case", lambda *_a: None)
+        monkeypatch.setattr(
+            tr,
+            "_validate_after_device_run",
+            lambda tc, _wd, elapsed: tr.RunResult(
+                passed=True, test_name=tc.get_name(), execution_time=elapsed
+            ),
+        )
+        monkeypatch.setattr(
+            tr,
+            "_run_artifact_via_task_submit",
+            lambda wd, plat, dfx, *_a: (ts_calls.append((wd, plat, dfx)) or True, None, 3),
+        )
+        monkeypatch.setattr(
+            exec_art_mod,
+            "execute_artifact_dir",
+            lambda wd, plat, _dev, dfx=None, validate=False: direct_calls.append((wd, plat, dfx)),
+        )
+
+        # 1) _batch_submitter skips compile_key when runs_by_key explicitly omits it (isolated_process).
+        monkeypatch.setattr(tr, "_execute_pool", Mock())
+        tr._batch_submitter(64, tmp_path)
+        assert tr._case_to_batch == {}
+
+        # 2) Unbatched DFX variant in task-submit parent falls back to _run_artifact_via_task_submit.
+        dump_dfx = DfxOptions(enable_dump_args=1)
+        monkeypatch.setattr(tr, "_pipeline_pid", os.getpid())
+        monkeypatch.setattr(tr, "_current_item_dfx", {"value": dump_dfx})
+        tr.quiesce_pipeline_before_fork()
+        npu_cfg = RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.ONBOARD)
+        res_ts = tr.TestRunner(npu_cfg).run(case)
+        assert res_ts.passed
+        assert len(ts_calls) == 1
+        assert ts_calls[0][0] == compiled / "runs" / "dfx_sw0_da1_pmu0_dep0_sc0"
+        assert tr._last_device["value"] == 3
+        assert tr.artifact_work_dir(case) == compiled / "runs" / "dfx_sw0_da1_pmu0_dep0_sc0"
+
+        # 3) Forked child (_pipeline_pid != os.getpid()) runs directly without touching parent pools.
+        dead_ready = threading.Event()  # unset — child must NOT block on _batches_ready
+        monkeypatch.setattr(tr, "_batches_ready", dead_ready)
+        monkeypatch.setattr(tr, "_pipeline_pid", os.getpid() + 99999)
+        monkeypatch.setitem(tr._pipeline_ctx, "execute_mode", "device-pool")
+        res_fork = tr.TestRunner(npu_cfg).run(case)
+        assert res_fork.passed
+        assert len(direct_calls) == 1
+        assert direct_calls[0][0] == compiled / "runs" / "dfx_sw0_da1_pmu0_dep0_sc0"
 
 
 if __name__ == "__main__":

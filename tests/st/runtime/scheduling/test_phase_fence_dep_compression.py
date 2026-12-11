@@ -943,7 +943,7 @@ class TestPhaseFenceDepCompressionCorrectness:
         case_run.assert_passed()
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestPhaseFenceDepCompressionSwimlane:
     @st.cases(st.from_legacy(_multiloop_chain_case()))
     def test_multiloop_chain_default(self, case_run):
