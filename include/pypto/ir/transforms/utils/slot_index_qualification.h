@@ -197,14 +197,15 @@ class CanonicalSlotCollector : public IRVisitor {
       return false;
     }
     auto step = As<ConstInt>(loop->step_);
-    // A direct IV selects storage on every executed visit. Its final loop
-    // increment must also be representable or a wrapped IV can revisit the ring.
-    if (!mod && start && step && start->value_ >= 0 && start->value_ < stop_bound.max_value &&
-        step->value_ > std::numeric_limits<int64_t>::max() - (stop_bound.max_value - 1)) {
-      return false;
+    if (!start || !step || start->value_ < 0 || step->value_ <= 0) return false;
+    if (!mod && start->value_ < stop_bound.max_value) {
+      // The last visited IV may fall below the inclusive upper bound when the
+      // step skips slots. Prove its final increment without evaluating the sum.
+      const auto upper = stop_bound.max_value - 1;
+      const auto last = upper - (upper - start->value_) % step->value_;
+      if (last > std::numeric_limits<int64_t>::max() - step->value_) return false;
     }
-    return start && step && start->value_ >= 0 && step->value_ > 0 &&
-           (offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset);
+    return offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset;
   }
 
   std::map<const Var*, ForStmtPtr> loops_;

@@ -93,9 +93,11 @@ def test_rotating_tile_pipeline_preserves_one_allocation_and_lexical_selection()
     assert "count=3" in native
 
 
-@pytest.mark.parametrize("step,valid", [((1 << 63) - 2, True), ((1 << 63) - 1, False)])
-def test_direct_slot_requires_representable_final_increment(step, valid):
-    # Both loops start in slot one. Only the second overflows when it advances.
+@pytest.mark.parametrize(
+    "start,step,valid",
+    [(0, (1 << 63) - 1, True), (1, (1 << 63) - 2, True), (1, (1 << 63) - 1, False)],
+)
+def test_direct_slot_requires_representable_final_increment(start, step, valid):
     element = ir.BufferType([1, 32], DataType.FP32, ir.MemorySpace.Vec)
     family = ir.MultiBufferType(element, 2)
     group = ir.Var("ring", family, SPAN)
@@ -104,7 +106,7 @@ def test_direct_slot_requires_representable_final_increment(step, valid):
     allocate = internal("buffer.alloc_multi", [ir.MakeTuple([], SPAN), integer(0)], family)
     select = ir.AssignStmt(slot, internal("buffer.slot", [group, index], element), SPAN)
     loop = ir.ForStmt(
-        index, integer(1), integer(2), integer(step), [], ir.ControlFlowBody([select], [], SPAN), [], SPAN
+        index, integer(start), integer(2), integer(step), [], ir.ControlFlowBody([select], [], SPAN), [], SPAN
     )
     kernel = ir.Function(
         "kernel",
