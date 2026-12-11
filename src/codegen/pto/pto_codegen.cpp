@@ -3190,10 +3190,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
         // GetCurrentResultTileBufTypeString() can emit the `-> type` annotation.
         result_tile_type = tile_type;
         const auto writeback = ir::op_predicates::BuiltinWritebackArgIndex(call->op_, call->args_.size());
-        // An AIV has no Mat allocation of its own. A memref-less Mat insert
-        // writes through the borrowed destination descriptor.
-        if (IsAIVFunction() && tile_type->memory_space_ == ir::MemorySpace::Mat &&
-            ir::IsOp(call, "tile.assemble")) {
+        // A MemRef-less AIV assemble writes through its borrowed Mat or FIFO target.
+        if (IsAIVFunction() && ir::IsOp(call, "tile.assemble")) {
           const auto target = GetExprAsCode(call->args_[0]);
           const auto target_type = GetSSATileBufType(target);
           result_buf = target_type == GetTileBufTypeStringFromTileType(tile_type)

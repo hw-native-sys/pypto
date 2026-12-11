@@ -13,6 +13,7 @@
 #define PYPTO_IR_TRANSFORMS_UTILS_CROSS_CORE_PIPE_H_
 
 #include <any>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -23,6 +24,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/utils/core_affinity.h"
@@ -44,6 +46,11 @@ struct ReceiveRing {
 };
 
 std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer);
+
+std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function);
+bool IsGMPipeWorkspaceParameter(const Function& function, std::size_t index);
+bool IsNativePeerSetup(const CallPtr& call);
+bool IsBufferPeerOperation(const CallPtr& call);
 
 struct PipeDirectionMetadata {
   bool has_ops = false;

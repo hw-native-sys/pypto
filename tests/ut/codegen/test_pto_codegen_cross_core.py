@@ -27,12 +27,17 @@ Multiple explicit pipes:
 """
 
 import re
+from textwrap import indent
 
 import pypto.language as pl
 import pytest
+import torch
 from pypto import backend, codegen, ir, passes
 from pypto.backend import BackendType
-from pypto.backend.pto_backend import _build_group_mapping
+from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend.pto_backend import _build_group_mapping, _get_ptoas_flags, _run_ptoas
+from pypto.debug import torch_codegen
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.runtime import RunConfig
 
 
@@ -45,6 +50,238 @@ def _extract_func_section(mlir_code: str, func_name: str) -> str:
     if next_start == -1:
         return mlir_code[start:]
     return mlir_code[start:next_start]
+
+
+def _fifo_wrap_program(case="ordinary"):
+    producer_body = (
+        "left = pl.load(x, [16 * i, 0], [16, 16])\npl.tpush_to_aiv(pl.matmul(left, right), split=0)"
+    )
+    producer = "for i in pl.unroll(3):\n" + indent(producer_body, "    ")
+    if case == "flags":
+        producer = "for i, (event,) in pl.range(3, init_values=(pl.const(0, pl.INDEX),)):\n" + indent(
+            "pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, event)\n"
+            "pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, event)\n"
+            + producer_body
+            + "\nevent_out = pl.yield_(1 - event)",
+            "    ",
+        )
+    value = {
+        "valid": "pl.set_validshape(value, 8, 16)",
+        "dynamic_guard": "pl.slice(value, [8, 16], [0, 0], valid_shape=[count, 16])",
+        "row": "pl.slice(value, [8, 16], [8, 0])",
+        "column": "pl.slice(value, [16, 8], [0, 8])",
+    }.get(case, "value")
+    consume = f"viewed = {value}\ndoubled = pl.add(viewed, viewed)\nout = pl.store(doubled, [16 * i, 0], out)"
+    helper = ""
+    if case == "two_views":
+        helper = """    @pl.function(type=pl.FunctionType.Inline)
+    def half(
+        self, tile: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec], start: pl.Scalar[pl.INDEX]
+    ) -> pl.Tile[[8, 16], pl.FP32, pl.Mem.Vec]:
+        return pl.slice(tile, [8, 16], [start, 0])
+"""
+        consume = (
+            "top = self.half(value, 0)\nbottom = self.half(value, 8)\n"
+            "total = pl.add(top, bottom)\nout = pl.store(total, [16 * i, 0], out)"
+        )
+    if case == "assemble":
+        consume = (
+            "patch = pl.load(out, [16 * i, 0], [8, 16])\n"
+            "updated = pl.assemble(value, patch, [0, 0])\n"
+            "out = pl.store(updated, [16 * i, 0], out)"
+        )
+    release = "pl.tfree_to_aic(value)"
+    if case in ("loop", "conditional"):
+        control = "for j in pl.range(count):" if case == "loop" else "if count > 0:"
+        consume = control + "\n" + indent(consume, "    ")
+    producer = indent(producer, "        ")
+    receiver_loop = "pl.range(3)" if case == "scoped" else "pl.unroll(3)"
+    consumer = indent(consume + "\n" + release, "            ")
+    return pl.parse_program(f"""
+@pl.program
+class C2VReceiveWrap:
+{helper}    @pl.function(type=pl.FunctionType.AIC)
+    def cube(self, x: pl.Tensor[[48, 16], pl.FP16]):
+        peer = pl.import_peer_buffer(name="ring", peer_func="vector")
+        pl.aic_initialize_pipe(
+            peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        right = pl.load(x, [0, 0], [16, 16])
+{producer}
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(
+        self, count: pl.Scalar[pl.INDEX], out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
+        ring = pl.reserve_buffer(name="ring", size=2048, base=4096)
+        pl.aiv_initialize_pipe(
+            ring, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=3, local_slot_num=2
+        )
+        for i in {receiver_loop}:
+            value: pl.Tile[[16, 16], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+{consumer}
+        return out
+
+    @pl.function(type=pl.FunctionType.Group)
+    def paired(
+        self, x: pl.Tensor[[48, 16], pl.FP16], count: pl.Scalar[pl.INDEX],
+        out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
+        self.cube(x)
+        return self.vector(count, out)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[48, 16], pl.FP16], count: pl.Scalar[pl.INDEX],
+        out: pl.InOut[pl.Tensor[[48, 16], pl.FP32]]
+    ) -> pl.Tensor[[48, 16], pl.FP32]:
+        return self.paired(x, count, out)
+""")
+
+
+C2VReceiveWrap = _fifo_wrap_program()
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize(
+    "planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS]
+)
+@pytest.mark.parametrize("enabled", [None, False])
+def test_fifo_wrap_selects_both_device_functions(planner, enabled):
+    program = C2VReceiveWrap
+    options = {} if enabled is None else {"enable_buffer_ir": enabled}
+    with passes.PassContext([], memory_planner=planner, **options):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(program)
+    expected = enabled is not False and planner != passes.MemoryPlanner.PTOAS
+    for name, op in (("cube", "buffer.peer_push"), ("vector", "buffer.peer_pop")):
+        endpoint = lowered.get_function(name)
+        assert endpoint is not None
+        assert (endpoint.ir_stage == ir.FunctionIRStage.Buffer) == expected
+        assert (op in ir.python_print(endpoint)) == expected
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_peer_push_defaults_to_no_split():
+    class OmitPushSplit(ir.IRMutator):
+        def visit_call(self, op):
+            if op.op.name == ir.get_op("buffer.peer_push").name:
+                kwargs = dict(op.kwargs)
+                assert kwargs.pop("split") == 0
+                return ir.Call(op.op, op.args, kwargs, op.attrs, op.type, op.span)
+            return super().visit_call(op)
+
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(C2VReceiveWrap)
+    members = _build_group_mapping(lowered)[0]["paired"]
+    assert all(fn.ir_stage == ir.FunctionIRStage.Buffer for fn in members)
+    explicit = ir.Program(members, "paired", lowered.span)
+    implicit = OmitPushSplit().visit_program(explicit)
+    expected = codegen.PTOCodegen().generate(explicit, emit_source_loc=False)
+    assert "pto.tpush_to_aiv" in expected
+    assert codegen.PTOCodegen().generate(implicit, emit_source_loc=False) == expected
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+@pytest.mark.parametrize(
+    "case", ["loop", "conditional", "valid", "dynamic_guard", "assemble", "flags", "row", "column", "scoped"]
+)
+def test_fifo_group_eligibility_matches_native_lowering(case, planner, tmp_path):
+    with passes.PassContext([], memory_planner=planner):
+        lowered = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program(case))
+    members = _build_group_mapping(lowered)[0]["paired"]
+    expected = (
+        ir.FunctionIRStage.Functional
+        if case in ("loop", "conditional", "valid", "dynamic_guard", "assemble")
+        else ir.FunctionIRStage.Buffer
+    )
+    assert len(members) == 2 and all(fn.ir_stage == expected for fn in members)
+    module = ir.Program(members, "paired", lowered.span)
+    source = tmp_path / "paired.pto"
+    source.write_text(codegen.PTOCodegen().generate(module, emit_source_loc=False))
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is not available")
+    _run_ptoas(str(source), str(tmp_path / "paired.cpp"), [*_get_ptoas_flags(planner), "--pto-arch=a2"])
+
+
+@pytest.mark.usefixtures("ascend_backend")
+@pytest.mark.parametrize("case", ["ordinary", "row", "column", "two_views", "unmarked"])
+def test_fifo_torch_replays_borrowed_ring_wrap(case):
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO):
+        program = PassManager(OptimizationStrategy.Default).run_passes(_fifo_wrap_program(case))
+    vector = program.get_function("vector")
+    assert vector is not None and vector.ir_stage == ir.FunctionIRStage.Buffer
+    if case == "unmarked":
+        unmarked = ir.Function(
+            vector.name,
+            list(zip(vector.params, vector.param_directions, strict=True)),
+            vector.return_types,
+            vector.body,
+            vector.span,
+            vector.func_type,
+            attrs=vector.attrs,
+        )
+        functions = [unmarked if fn.name == vector.name else fn for fn in program.functions.values()]
+        program = ir.Program(functions, program.name, program.span)
+    namespace = {}
+    exec(torch_codegen(program), namespace)  # noqa: S102
+    x = (torch.arange(48 * 16).reshape(48, 16) % 7).half()
+    out = torch.zeros((48, 16))
+    actual = namespace["main"](x, 2, out)
+    product = 2 * (x.float() @ x[:16].float()).reshape(3, 16, 16)
+    expected = torch.zeros_like(product)
+    if case == "two_views":
+        expected[:, :8, :] = (product[:, :8, :] + product[:, 8:, :]) / 2
+    elif case == "row":
+        expected[:, :8, :] = product[:, 8:, :]
+    elif case == "column":
+        expected[:, :, :8] = product[:, :, 8:]
+    else:
+        expected = product
+    torch.testing.assert_close(actual, expected.reshape(48, 16))
+
+
+@pytest.mark.usefixtures("ascend_backend")
+def test_buffer_selection_checks_every_device_member_of_peer_emission_unit():
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True):
+        manager = ir.PassManager(ir.OptimizationStrategy.Default)
+        boundary = manager.get_pass_names().index("SelectBufferIRFunctions")
+        program = C2VReceiveWrap
+        for transform in manager.passes[:boundary]:
+            program = transform(program)
+        selector = passes.select_buffer_ir_functions()
+        original = selector(program)
+        for name in ("cube", "vector"):
+            endpoint = original.get_function(name)
+            assert endpoint is not None and endpoint.attrs["buffer_ir_selected"]
+
+        group = program.get_function("paired")
+        assert group is not None and isinstance(group.body, ir.SeqStmts)
+        span = group.span
+        extra = ir.Function("extra", [], [], ir.ReturnStmt([], span), span, ir.FunctionType.AIV)
+        call = ir.EvalStmt(ir.Call(ir.GlobalVar("extra"), [], ir.VoidType(), span), span)
+        group_body = group.body.stmts
+        assert isinstance(group_body[-1], ir.ReturnStmt)
+        updated = ir.Function(
+            group.name,
+            list(zip(group.params, group.param_directions, strict=True)),
+            group.return_types,
+            ir.SeqStmts([*group_body[:-1], call, group_body[-1]], span),
+            span,
+            ir.FunctionType.Group,
+            attrs=group.attrs,
+        )
+        functions = [updated if fn.name == group.name else fn for fn in program.functions.values()]
+        program = ir.Program([*functions, extra], program.name, program.span)
+        groups, _ = _build_group_mapping(program)
+        assert {fn.name for fn in groups[group.name]} == {"cube", "vector", "extra"}
+        selected = selector(program)
+
+    # Native PTO emits every member of the group as a single unit.
+    for name in ("cube", "vector", "extra"):
+        endpoint = selected.get_function(name)
+        assert endpoint is not None and not endpoint.attrs["buffer_ir_selected"]
 
 
 # ============================================================================

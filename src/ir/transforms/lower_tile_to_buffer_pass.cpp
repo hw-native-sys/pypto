@@ -61,8 +61,10 @@
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_tuple_results.h"
 #include "pypto/ir/transforms/utils/buffer_valid_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/type.h"
@@ -255,7 +257,9 @@ class StorageIndex : public IRVisitor {
   bool IsWindowDefinition(const ExprPtr& value) const {
     auto source = AsVarLike(value);
     if (auto call = As<Call>(value)) {
-      if (IsOp(call, "tile.slice")) return true;
+      if (IsOp(call, "tile.slice") || op_predicates::IsTPop(call)) {
+        return true;
+      }
       if (!IsOp(call, "tile.reshape") && !IsOp(call, "tile.reinterpret_view") &&
           !IsOp(call, "tile.set_validshape")) {
         return false;
@@ -804,18 +808,22 @@ class TileToBufferMutator : public IRMutator {
     if (As<TileType>(assign->var_->GetType())) {
       auto source = AsVarLike(assign->value_);
       if (source) {
-        const auto recipe = window_recipes_.find(As<TileType>(source->GetType()).get());
-        if (recipe != window_recipes_.end()) {
-          window_recipes_[As<TileType>(assign->var_->GetType()).get()] = recipe->second;
-        }
-        const auto deferred = deferred_windows_.find(As<TileType>(source->GetType()).get());
-        if (deferred != deferred_windows_.end()) {
-          deferred_windows_[As<TileType>(assign->var_->GetType()).get()] = deferred->second;
+        if (auto borrow = peer_borrows_.find(source.get()); borrow != peer_borrows_.end()) {
+          peer_borrows_.emplace(assign->var_.get(), borrow->second);
           return Empty(assign->span_);
         }
-        const auto window = window_handles_.find(As<TileType>(source->GetType()).get());
+        const auto recipe = window_recipes_.find(source.get());
+        if (recipe != window_recipes_.end()) {
+          window_recipes_[assign->var_.get()] = recipe->second;
+        }
+        const auto deferred = deferred_windows_.find(source.get());
+        if (deferred != deferred_windows_.end()) {
+          deferred_windows_[assign->var_.get()] = deferred->second;
+          return Empty(assign->span_);
+        }
+        const auto window = window_handles_.find(source.get());
         if (window != window_handles_.end()) {
-          window_handles_[As<TileType>(assign->var_->GetType()).get()] = window->second;
+          window_handles_[assign->var_.get()] = window->second;
           return Empty(assign->span_);
         }
       }
@@ -973,6 +981,9 @@ class TileToBufferMutator : public IRMutator {
   static StmtPtr Empty(const Span& span) { return std::make_shared<SeqStmts>(std::vector<StmtPtr>{}, span); }
 
   VarPtr Handle(const ExprPtr& value) {
+    if (const auto it = peer_borrows_.find(AsVarLike(value).get()); it != peer_borrows_.end()) {
+      return it->second;
+    }
     auto tile = As<TileType>(value->GetType());
     INTERNAL_CHECK_SPAN(tile, value->span_) << "Internal error: Buffer conversion expected a Tile operand";
     if (auto slot = storage_.slots.find(tile.get()); slot != storage_.slots.end()) {
@@ -996,17 +1007,17 @@ class TileToBufferMutator : public IRMutator {
       candidates.emplace_back(index, handle);
       return handle;
     }
-    if (auto deferred = deferred_windows_.find(tile.get()); deferred != deferred_windows_.end()) {
-      auto found = use_windows_.find(tile.get());
+    if (auto deferred = deferred_windows_.find(AsVarLike(value).get()); deferred != deferred_windows_.end()) {
+      auto found = use_windows_.find(AsVarLike(value).get());
       if (found != use_windows_.end()) return found->second;
       const auto& [call, result] = deferred->second;
       auto handle =
           DefineWindow(result->name_hint_, Handle(call->args_[0]), Offsets(call->args_[2]),
                        WindowDescriptor(tile, call->span_), Valid(result), use_definitions_, call->span_);
-      use_windows_.emplace(tile.get(), handle);
+      use_windows_.emplace(AsVarLike(value).get(), handle);
       return handle;
     }
-    if (auto window = window_handles_.find(tile.get()); window != window_handles_.end()) {
+    if (auto window = window_handles_.find(AsVarLike(value).get()); window != window_handles_.end()) {
       return window->second;
     }
     auto found = storage_.handles.find(tile.get());
@@ -1033,30 +1044,37 @@ class TileToBufferMutator : public IRMutator {
   }
 
   StmtPtr LowerDefinition(const CallPtr& call, const VarPtr& result) {
+    // Preserve authored flags and remap their scalar operands. PTOAS inserts intra-core synchronization.
+    if (IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag")) {
+      return std::make_shared<EvalStmt>(IRMutator::VisitExpr_(call), call->span_);
+    }
+    if (cross_core_pipe::IsNativePeerSetup(call) || op_predicates::IsTPop(call) ||
+        op_predicates::IsTFree(call) || op_predicates::IsTPush(call)) {
+      return LowerPeerDefinition(call, result);
+    }
     if (!guarded_valid_) return WithValidState(call, result, LowerCall(call, result));
     const auto result_type = result ? As<TileType>(result->GetType()) : nullptr;
     if (result && IsOp(call, "tile.slice")) {
-      window_recipes_[result_type.get()] = call;
+      window_recipes_[result.get()] = call;
       if (NeedsRuntimeBufferValid(result_type)) {
         // Keep scalar operands, never a handle that could escape its guard.
-        deferred_windows_[result_type.get()] = {call, result};
+        deferred_windows_[result.get()] = {call, result};
         return Empty(call->span_);
       }
     }
     if (result && IsOp(call, "tile.set_validshape") && storage_.windows.count(result_type.get())) {
-      const auto source_type = As<TileType>(call->args_[0]->GetType());
-      const auto recipe = window_recipes_.find(source_type.get());
+      const auto recipe = window_recipes_.find(AsVarLike(call->args_[0]).get());
       CHECK_SPAN(recipe != window_recipes_.end(), call->span_)
           << "LowerTileToBuffer: window setter requires an unrelabelled slice source";
       // Rebuild from the original parent and offsets, not from the narrowed
       // view. Widening valid metadata must not accumulate its offset twice.
       const auto original_slice = recipe->second;
-      window_recipes_[result_type.get()] = original_slice;
+      window_recipes_[result.get()] = original_slice;
       if (!NeedsRuntimeBufferValid(result_type)) {
         // Static windows must also dominate slice, relabel and assemble uses.
         return LowerCall(original_slice, result);
       }
-      deferred_windows_[result_type.get()] = {original_slice, result};
+      deferred_windows_[result.get()] = {original_slice, result};
       return Empty(call->span_);
     }
     const bool store = IsOp(call, "tile.store");
@@ -1117,9 +1135,8 @@ class TileToBufferMutator : public IRMutator {
   // A definition of a dynamic handle first states the valid extents it
   // produces. Windows carry theirs in their own buffer.subview instead.
   StmtPtr WithValidState(const CallPtr& call, const VarPtr& result, const StmtPtr& lowered) {
-    if (!result || !As<TileType>(result->GetType()) ||
-        window_handles_.count(As<TileType>(result->GetType()).get()) || IsOp(call, "tile.alloc") ||
-        IsOp(call, "tile.set_validshape") || IsOp(call, "tile.reshape") ||
+    if (!result || !As<TileType>(result->GetType()) || window_handles_.count(result.get()) ||
+        IsOp(call, "tile.alloc") || IsOp(call, "tile.set_validshape") || IsOp(call, "tile.reshape") ||
         IsOp(call, "tile.reinterpret_view") || IsOp(call, "tile.transpose_view")) {
       return lowered;
     }
@@ -1175,6 +1192,54 @@ class TileToBufferMutator : public IRMutator {
                     const std::vector<std::pair<std::string, std::any>>& kwargs = {}) const {
     return std::make_shared<EvalStmt>(OpRegistry::GetInstance().CreateInternal(name, args, kwargs, span),
                                       span);
+  }
+
+  StmtPtr LowerPeerDefinition(const CallPtr& call, const VarPtr& result) {
+    if (IsOp(call, "system.reserve_buffer")) {
+      CHECK_SPAN(result, call->span_) << "LowerTileToBuffer: reserve_buffer must bind its address";
+      const auto space = MemorySpace::Vec;
+      const auto bytes = call->GetKwarg<int>("size");
+      const auto type = std::make_shared<BufferType>(std::vector<int64_t>{bytes}, DataType::UINT8, space,
+                                                     std::vector<int64_t>{bytes}, TileLayout::row_major,
+                                                     TileLayout::none_box, 1);
+      const auto reserve = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      peer_reserves_.emplace(result.get(), reserve);
+      const auto& registry = OpRegistry::GetInstance();
+      auto declaration = registry.CreateInternal("buffer.peer_reserve", {}, call->kwargs_, type, call->span_);
+      auto address = registry.CreateInternal("buffer.peer_reserve_addr", {reserve}, {}, call->span_);
+      return SeqStmts::Flatten({std::make_shared<AssignStmt>(reserve, declaration, call->span_),
+                                std::make_shared<AssignStmt>(result, address, call->span_)},
+                               call->span_);
+    }
+    if (IsOp(call, "system.import_peer_buffer") || op_predicates::IsInitializePipe(call)) {
+      if (const auto ring = cross_core_pipe::GetReceiveRing(call)) {
+        const auto reserve = peer_reserves_.find(ring->address);
+        CHECK_SPAN(reserve != peer_reserves_.end(), call->span_)
+            << "Buffer FIFO receive initializer lost its reserve";
+        receive_reserves_.emplace(ring->pipe_id, reserve->second);
+      }
+      // The address above has the same i32 identity at the authored ABI cut.
+      return result ? StmtPtr(std::make_shared<AssignStmt>(result, call, call->span_))
+                    : StmtPtr(std::make_shared<EvalStmt>(call, call->span_));
+    }
+    if (op_predicates::IsTPop(call)) {
+      CHECK_SPAN(result, call->span_) << "LowerTileToBuffer: FIFO pop must bind its borrowed tile";
+      const auto pipe = receive_reserves_.find(call->GetKwarg<int>("id", 0));
+      CHECK_SPAN(pipe != receive_reserves_.end(), call->span_)
+          << "Buffer FIFO pop requires a dominating local receive ring";
+      const auto& reserve = pipe->second;
+      const auto type = StorageDescriptor(As<TileType>(result->GetType()), result->span_);
+      const auto borrowed = std::make_shared<Var>(result->name_hint_, type, result->span_);
+      peer_borrows_.emplace(result.get(), borrowed);
+      const auto pop = OpRegistry::GetInstance().CreateInternal("buffer.peer_pop", {reserve, Valid(result)},
+                                                                call->kwargs_, type, call->span_);
+      return std::make_shared<AssignStmt>(borrowed, pop, call->span_);
+    }
+    const auto payload = Handle(call->args_.front());
+    if (op_predicates::IsTFree(call)) {
+      return Operation("buffer.peer_free", {payload}, call->span_, call->kwargs_);
+    }
+    return Operation("buffer.peer_push", {payload, Valid(call->args_[0])}, call->span_, call->kwargs_);
   }
 
   StmtPtr LowerCall(const CallPtr& call, const VarPtr& result) {
@@ -1323,7 +1388,7 @@ class TileToBufferMutator : public IRMutator {
                  call->span_)
           << "LowerTileToBuffer: rank-reducing tile.slice requires a Buffer view recipe";
       std::vector<StmtPtr> out;
-      window_handles_[tile.get()] =
+      window_handles_[result.get()] =
           DefineWindow(result->name_hint_, Handle(call->args_[0]), Offsets(call->args_[2]),
                        WindowDescriptor(tile, call->span_), Valid(result), out, call->span_);
       return std::make_shared<SeqStmts>(out, call->span_);
@@ -1338,7 +1403,7 @@ class TileToBufferMutator : public IRMutator {
           << "LowerTileToBuffer: relabelling a window with runtime valid extents requires a Buffer view "
              "recipe";
       auto handle = std::make_shared<Var>(result->name_hint_, descriptor, call->span_);
-      window_handles_[tile.get()] = handle;
+      window_handles_[result.get()] = handle;
       return std::make_shared<AssignStmt>(
           handle,
           OpRegistry::GetInstance().CreateInternal("buffer.reshape", {Handle(call->args_[0])}, {}, descriptor,
@@ -1352,7 +1417,7 @@ class TileToBufferMutator : public IRMutator {
           << "Internal error: tile.set_validshape requires a tile, two extents and a result";
       const auto handle = Handle(result);
       if (!HasDynamicValid(As<BufferType>(handle->GetType()))) return Empty(call->span_);
-      CHECK_SPAN(!window_handles_.count(As<TileType>(result->GetType()).get()), call->span_)
+      CHECK_SPAN(!window_handles_.count(result.get()), call->span_)
           << "LowerTileToBuffer: tile.set_validshape cannot change a window's static view metadata";
       return Operation("buffer.set_validshape",
                        {handle, std::make_shared<MakeTuple>(std::vector<ExprPtr>{VisitExpr(call->args_[1]),
@@ -1615,19 +1680,22 @@ class TileToBufferMutator : public IRMutator {
     return Empty(call->span_);
   }
 
+  std::unordered_map<const Var*, VarPtr> peer_reserves_;
+  std::unordered_map<const Var*, VarPtr> peer_borrows_;
+  std::map<int, VarPtr> receive_reserves_;
   const StorageIndex& storage_;
   bool guarded_valid_;
-  std::unordered_map<const TileType*, CallPtr> window_recipes_;
-  std::unordered_map<const TileType*, std::pair<CallPtr, VarPtr>> deferred_windows_;
+  std::unordered_map<const Var*, CallPtr> window_recipes_;
+  std::unordered_map<const Var*, std::pair<CallPtr, VarPtr>> deferred_windows_;
   std::map<std::pair<const Var*, uint64_t>, std::vector<std::pair<ExprPtr, VarPtr>>> slot_handles_;
   std::vector<StmtPtr> slot_definitions_;
-  std::unordered_map<const TileType*, VarPtr> use_windows_;
+  std::unordered_map<const Var*, VarPtr> use_windows_;
   std::vector<StmtPtr> use_definitions_;
   const LocalAccumulatorIndex* local_accumulators_;
   BufferIndexedAnalysis indexed_;
   BufferTupleResults tuples_;
   std::unordered_map<const Stmt*, std::vector<StmtPtr>> local_definitions_;
-  std::unordered_map<const TileType*, VarPtr> window_handles_;
+  std::unordered_map<const Var*, VarPtr> window_handles_;
   std::unordered_map<const Var*, std::pair<VarPtr, MakeTuplePtr>> window_origins_;
   YieldContext* yield_context_ = nullptr;
   // Input SSA uses distinct identities for branch-local definitions. Retaining

@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -21,6 +22,7 @@
 #include <vector>
 
 #include "pypto/backend/ascend/ascend_buffer_ir_spec.h"
+#include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_kernel_abi.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
@@ -49,6 +51,7 @@
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/structural_comparison.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -220,11 +223,21 @@ class BufferFunctionDetector : public ir::IRVisitor {
 class BufferEmissionPreflight : public ir::IRVisitor {
  public:
   bool has_slots = false;
+  bool has_peer = false;
+  bool has_flags = false;
+  const ir::Var* workspace = nullptr;
   explicit BufferEmissionPreflight(ir::FunctionPtr function, bool conversion_supported,
                                    const backend::Backend* backend)
-      : function_(std::move(function)), conversion_supported_(conversion_supported), backend_(backend) {
+      : function_(std::move(function)),
+        lane_returns_(ir::cross_core_pipe::TerminalPeerLaneReturns(function_)),
+        conversion_supported_(conversion_supported),
+        backend_(backend) {
     for (size_t i = 0; i < function_->params_.size(); ++i) {
       if (auto tensor = As<ir::TensorType>(function_->params_[i]->GetType())) {
+        if (ir::cross_core_pipe::IsGMPipeWorkspaceParameter(*function_, i)) {
+          workspace = function_->params_[i].get();
+          continue;
+        }
         CheckBufferTensorParameter(tensor, function_->params_[i]->span_);
         tensor_parameters_.emplace(function_->params_[i].get(), function_->param_directions_[i]);
       }
@@ -236,7 +249,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void CheckReturns() const {
-    CHECK_SPAN(function_->return_types_.empty() || returned_, function_->span_)
+    CHECK_SPAN((!workspace && !has_flags) || has_peer, function_->span_)
+        << "Buffer GM pipe workspace requires peer transport";
+    CHECK_SPAN(function_->return_types_.empty() || returned_ || lane_returns_.first, function_->span_)
         << "Direct Buffer IR function results require a final normalized GM tensor return";
   }
 
@@ -286,7 +301,10 @@ class BufferEmissionPreflight : public ir::IRVisitor {
             << "Expression '" << expr->TypeName() << "' is not supported by direct Buffer IR codegen";
     }
     if (auto type = As<ir::BufferType>(expr->GetType())) {
-      if (descriptors_.insert(type.get()).second) BufferTypeString(type, expr->span_);
+      if (!ir::IsOp(As<ir::Call>(expr), "buffer.peer_reserve") &&
+          !peer_reserves_.count(ir::AsVarLike(expr).get()) && descriptors_.insert(type.get()).second) {
+        BufferTypeString(type, expr->span_);
+      }
     }
     if (auto multi = As<ir::MultiBufferType>(expr->GetType())) {
       has_slots = true;
@@ -320,7 +338,8 @@ class BufferEmissionPreflight : public ir::IRVisitor {
                stmt->span_)
         << "Statement '" << stmt->TypeName() << "' is not supported by direct Buffer IR codegen";
     if (auto ret = As<ir::ReturnStmt>(stmt)) {
-      CHECK_SPAN(depth_ == 0, ret->span_) << "Direct Buffer IR codegen supports only a final function return";
+      CHECK_SPAN(depth_ == 0 || ret == lane_returns_.first || ret == lane_returns_.second, ret->span_)
+          << "Direct Buffer IR codegen supports only a final function return";
       CHECK_SPAN(ret->value_.size() == function_->return_types_.size(), ret->span_)
           << "Direct Buffer IR return values must match the declared GM tensor results";
       for (size_t i = 0; i < ret->value_.size(); ++i) {
@@ -331,9 +350,12 @@ class BufferEmissionPreflight : public ir::IRVisitor {
                    ret->span_)
             << "Direct Buffer IR returns must be normalized GM tensor parameters";
       }
-      returned_ = true;
+      returned_ = depth_ == 0;
     }
     if (auto assign = As<ir::AssignStmt>(stmt)) {
+      if (ir::IsOp(As<ir::Call>(assign->value_), "buffer.peer_reserve")) {
+        peer_reserves_.insert(assign->var_.get());
+      }
       CHECK_SPAN(As<ir::BufferType>(assign->var_->GetType()) ||
                      As<ir::MultiBufferType>(assign->var_->GetType()) ||
                      As<ir::ScalarType>(assign->var_->GetType()),
@@ -397,6 +419,32 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   }
 
   void VisitExpr_(const ir::CallPtr& call) override {
+    if (ir::IsOp(call, "system.set_flag") || ir::IsOp(call, "system.wait_flag")) {
+      has_flags = true;
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
+    if (ir::cross_core_pipe::IsBufferPeerOperation(call) || ir::cross_core_pipe::IsNativePeerSetup(call)) {
+      has_peer = true;
+      CHECK_SPAN(backend_->RequireExtension<backend::AscendCrossCoreSpec>().supports_local_pipe_depth,
+                 call->span_)
+          << "Buffer peer transport requires local pipe support";
+      const bool push = ir::IsOp(call, "buffer.peer_push");
+      if (push || ir::IsOp(call, "buffer.peer_pop")) {
+        const auto type = As<ir::BufferType>(push ? call->args_[0]->GetType() : call->GetType());
+        const auto valid = As<ir::MakeTuple>(call->args_[1]);
+        const auto row = ir::transform_utils::EvalConstInt(valid->elements_[0]);
+        const auto col = ir::transform_utils::EvalConstInt(valid->elements_[1]);
+        CHECK_SPAN(
+            type->shape_.size() == 2 &&
+                type->memory_space_ == (push ? ir::MemorySpace::Acc : ir::MemorySpace::Vec) &&
+                ((row == type->shape_[0] && col == type->shape_[1]) || (!push && row == 0 && col == 0)),
+            call->span_)
+            << "Direct Buffer FIFO supports full C2V payloads and empty vector replay lanes";
+      }
+      IRVisitor::VisitExpr_(call);
+      return;
+    }
     if (backend::FindBufferConversionRecipe(call->op_->name_) ||
         backend::FindBufferIndexedRecipe(call->op_->name_)) {
       CHECK_SPAN(conversion_supported_, call->span_)
@@ -479,9 +527,11 @@ class BufferEmissionPreflight : public ir::IRVisitor {
   size_t depth_ = 0;
   std::vector<std::unordered_map<const ir::Var*, ir::ExprPtr>> loop_slots_;
   ir::FunctionPtr function_;
+  std::pair<ir::ReturnStmtPtr, ir::ReturnStmtPtr> lane_returns_;
   bool conversion_supported_;
   const backend::Backend* backend_;
   std::unordered_map<const ir::Var*, ir::ParamDirection> tensor_parameters_;
+  std::unordered_set<const ir::Var*> peer_reserves_;
   std::unordered_set<const ir::BufferType*> descriptors_;
 };
 
@@ -514,7 +564,11 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
       func, buffer_ir != nullptr && buffer_ir->supports_conversion_and_indexed_ops, backend_);
   preflight.VisitFunction(func);
   preflight.CheckReturns();
-  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, {});
+  std::set<const ir::Var*> raw_parameters;
+  if (preflight.workspace) {
+    raw_parameters.insert(preflight.workspace);
+  }
+  const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, raw_parameters);
 
   fs_.Reset();
   if (preflight.has_slots) {
@@ -538,6 +592,9 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     if (auto tensor = As<ir::TensorType>(param->GetType())) {
       stream_ << "!pto.ptr<" << GetTypeString(tensor->dtype_) << ">";
       RegisterBasePtr(param, name);
+      if (param.get() == preflight.workspace) {
+        RecordGMSlotBufferSSA(name, tensor->dtype_);
+      }
     } else {
       stream_ << GetTypeString(As<ir::ScalarType>(param->GetType())->dtype_);
     }
@@ -614,8 +671,32 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     return false;
   }
   SpanScope call_loc(this, &call->span_);
-  if (ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num") ||
-      ir::IsOp(call, "buffer.get_subblock_idx")) {
+  if (ir::IsOp(call, "buffer.peer_reserve") || ir::IsOp(call, "buffer.peer_pop")) {
+    INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer receive storage requires an SSA result";
+    const auto name = NewNamedTemp(result->name_hint_);
+    BindVarToMlir(result, name);
+    fs_.current_result_buf = name;
+    if (ir::IsOp(call, "buffer.peer_reserve")) {
+      backend::pto_ops_detail::EmitPeerReserve(call, *this);
+    } else {
+      const auto type = As<ir::BufferType>(result->GetType());
+      RegisterTileBufType(name, BufferTypeString(type, call->span_));
+      std::pair<std::string, std::string> valid;
+      if (type->valid_shape_ != type->shape_) {
+        const auto extents = As<ir::MakeTuple>(call->args_[1]);
+        valid.first = EmitArithOperand(extents->elements_[0], "index");
+        valid.second = EmitArithOperand(extents->elements_[1], "index");
+      }
+      backend::pto_ops_detail::EmitBufferPeerTransport(call, *this, valid);
+    }
+    fs_.current_result_buf.clear();
+  } else if (ir::IsOp(call, "buffer.peer_reserve_addr")) {
+    INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer reserve address requires an SSA result";
+    BindVarToMlir(result, GetExprAsCode(call->args_[0]));
+  } else if (ir::IsOp(call, "buffer.peer_push") || ir::IsOp(call, "buffer.peer_free")) {
+    backend::pto_ops_detail::EmitBufferPeerTransport(call, *this);
+  } else if (ir::IsOp(call, "buffer.get_block_idx") || ir::IsOp(call, "buffer.get_block_num") ||
+             ir::IsOp(call, "buffer.get_subblock_idx")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Internal error: Buffer SPMD query needs an SSA result";
     const std::string argument = ir::IsOp(call, "buffer.get_block_idx")   ? GetSpmdBlockIdxArgSSA()
                                  : ir::IsOp(call, "buffer.get_block_num") ? GetSpmdBlockNumArgSSA()

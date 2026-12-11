@@ -28,6 +28,7 @@
 #include "pypto/core/logging.h"
 #include "pypto/ir/acc_push_epilogue.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
@@ -422,6 +423,47 @@ CrossCorePipeMetadata CollectDominatingPipeSetupMetadata(const std::vector<StmtP
     }
   }
   return metadata;
+}
+
+std::pair<ReturnStmtPtr, ReturnStmtPtr> TerminalPeerLaneReturns(const FunctionPtr& function) {
+  if (function->func_type_ != FunctionType::AIV || !function->GetAttr<bool>(kAttrDualAivDispatch)) {
+    return {};
+  }
+  const auto statements = transform_utils::FlattenToStmts(function->body_);
+  const auto branch = statements.empty() ? nullptr : As<IfStmt>(statements.back());
+  if (!branch || !branch->HasElse() || !branch->return_vars_.empty()) {
+    return {};
+  }
+  const auto tail_return = [](const StmtPtr& arm) -> ReturnStmtPtr {
+    const auto body = transform_utils::FlattenToStmts(arm);
+    return body.empty() ? nullptr : As<ReturnStmt>(body.back());
+  };
+  const auto then_return = tail_return(branch->then_body_->stmts_);
+  const auto else_return = tail_return(branch->else_body_->stmts_);
+  if (!then_return || !else_return || then_return->value_ != else_return->value_) {
+    return {};
+  }
+  return {then_return, else_return};
+}
+
+// InjectGMPipeBuffer appends a rank-one FP32 Out formal. Its extent is an
+// ABI placeholder; orchestration derives the byte footprint from the pipe initializers.
+bool IsGMPipeWorkspaceParameter(const Function& function, std::size_t index) {
+  const auto& param = function.params_[index];
+  const auto type = As<TensorType>(param->GetType());
+  return param->name_hint_ == "__gm_pipe_buffer" &&
+         function.param_directions_[index] == ParamDirection::Out && type && type->dtype_ == DataType::FP32 &&
+         type->shape_.size() == 1 && transform_utils::EvalConstInt(type->shape_.front()) == 1;
+}
+
+bool IsNativePeerSetup(const CallPtr& call) {
+  return IsOp(call, "system.reserve_buffer") || IsOp(call, "system.import_peer_buffer") ||
+         IsOp(call, "system.aic_initialize_pipe") || IsOp(call, "system.aiv_initialize_pipe");
+}
+
+bool IsBufferPeerOperation(const CallPtr& call) {
+  return IsOp(call, "buffer.peer_reserve") || IsOp(call, "buffer.peer_reserve_addr") ||
+         IsOp(call, "buffer.peer_push") || IsOp(call, "buffer.peer_pop") || IsOp(call, "buffer.peer_free");
 }
 
 std::optional<ReceiveRing> GetReceiveRing(const CallPtr& initializer) {
