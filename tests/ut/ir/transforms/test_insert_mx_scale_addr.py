@@ -524,7 +524,15 @@ class TestInsertMxScaleAddr:
         sb = tile("sb", [2, 32], ir.DataType.FP8E8M0, ir.MemorySpace.RightScale)
         payload, scale = (lhs, sa) if side == "left" else (rhs, sb)
         data_panel = tile("data_panel", payload.type.shape, payload.type.dtype, ir.MemorySpace.Mat)
-        scale_panel = tile("scale_panel", scale.type.shape, scale.type.dtype, ir.MemorySpace.Mat)
+        layout = ir.TileLayout.row_major if side == "left" else ir.TileLayout.col_major
+        scale_view = ir.TileView(blayout=layout, slayout=layout, fractal=32)
+        scale_panel = ir.Var(
+            "scale_panel",
+            ir.TileType(
+                scale.type.shape, scale.type.dtype, tile_view=scale_view, memory_space=ir.MemorySpace.Mat
+            ),
+            span,
+        )
         data_copy = ir.op.tile.move(data_panel, payload.type.memory_space, span=span)
         scale_copy = ir.op.tile.move(scale_panel, scale.type.memory_space, span=span)
         data_dst = ir.Var("data_dst", data_copy.type, span)
