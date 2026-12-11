@@ -54,7 +54,7 @@ program_with_memrefs = init_pass(program)
    - **View ops** (e.g. `tile.reshape`): output shares MemRef with the input tile
    - **Reuse-input ops** (e.g. `tile.matmul_acc`, `tile.gemv_acc`): output shares MemRef with the specified input (via `output_reuses_input_arg` registry attribute)
    - **Borrowed FIFO storage**: `tile.tpop_*` results, zero-copy views, plain aliases, and physical writebacks such as `reg.store` / `reg.scatter` remain MemRef-less. Writebacks follow `output_reuses_input_arg`, including masked writes; they do not allocate a copy of the receive buffer. `HasMemRefs` uses the same classification. At an outlined VF call, each returned Tile or tuple projection inherits the storage of the actual operand identified by the VF declaration. Allocation and verification trace that operand back to the original receive when checking a branch join. An explicit result binding must resolve to the address inherited from its caller operand. A borrowed FIFO slot has no statically provable allocation address.
-   - **Control-flow results**: `ForStmt` / `WhileStmt` carries and results inherit the initial buffer, including a borrowed value's absent MemRef; `IfStmt` results inherit yielded storage. `HasMemRefs` tracks borrowed carries and branch results before checking their consumers.
+   - **Control-flow results.** `ForStmt` and `WhileStmt` carries and results inherit the initial buffer, including a borrowed value's absent MemRef. Under `PTOAS`, a Vec `IfStmt` result can inherit an allocated window when both arms yield that window. If an allocated arm and the other arm yield different storage, the result keeps its own MemRef. A subsequent loop reads and writes that result even when a branch computed its value through a different tile layout. `HasMemRefs` tracks borrowed carries and branch results before checking their consumers.
      When both branches refer to the same borrowed slot, PTO codegen carries the `IfStmt` result as a tile handle through `scf.if`, without a phi allocation. Distinct borrowed slots retain the allocated phi and branch copies, so the result survives their release. These copies are supported only in Vec memory: PTO codegen rejects a Mat FIFO receive that must be copied into an allocated branch result, including receives defined before the `if`. Consume the Mat value inside each branch instead of yielding it. Borrowed writebacks receive an input-derived destination view that preserves result metadata such as padding.
    - **Declared allocations**: the tile keeps the allocation the author declared instead of getting a fresh one
 6. **Collect non-DDR MemRefs**: Gather unique MemRef objects from TileType variables that are not in DDR
@@ -306,23 +306,18 @@ gaps, listed here so the table above is not mistaken for a claim of correctness:
   structure as the accumulator. Their slice offsets carry the same latent mismatch and are
   deliberately left unchanged here; modelling them is separate work.
 
-## ForStmt Loop-Carry Variables
+## For and While Loop-Carry Variables
 
-ForStmt has four loop-carry related variables with specific MemRef sharing rules:
+The following storage relationships hold when the loop is initialized.
 
 | Role | Description | MemRef Source |
 | ---- | ----------- | ------------- |
 | initValue | Initial value before first iteration | From producing operation |
 | iter_arg | Loop body variable | Inherited from initValue |
-| yield value | Produced at end of each iteration | From producing operation (independent) |
-| return_var | Captures final yield value after loop | Inherited from yield value |
+| yield value | Value yielded at the end of each iteration | From its producer or the forwarded value |
+| return_var | Carries the final value after the loop, including zero iterations | Inherited from initValue |
 
-**Sharing groups**:
-
-- Group A: initValue + iter_arg (same MemRef)
-- Group B: yield value + return_var (same MemRef)
-
-Group A and B may have different MemRefs. The yield-to-iter_arg mismatch is resolved later by MemoryReuse (which inserts `tile.move` if needed).
+When a yielded tile occupies a different window, semantic alias materialization or memory reuse directs its producer to the carry's storage or inserts a `tile.move` for the writeback.
 
 ## Implementation
 
@@ -358,7 +353,7 @@ passes.def("init_mem_ref", &pass::InitMemRef, "Initialize MemRef for variables")
 - Tests planner/target-gated `tile.ci`, narrowing `tile.cast`, and `tile.sort32` scratch materialization
 - Tests tile.store result shares MemRef with output param
 - Tests accumulate op (matmul_acc) MemRef sharing with accumulator input
-- Tests ForStmt loop-carry MemRef relationships (initValue/iter_arg sharing, yield/return_var sharing)
+- Tests loop-carry MemRef sharing between the initializer, iteration argument and result
 
 ## SIMT storage
 

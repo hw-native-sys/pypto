@@ -364,7 +364,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // fix #1956) while the loop result and every post-if read still resolve
         // to the shared one, which no branch ever wrote.
         std::string ret_name =
-            TryGetSharedTileBufHandle(tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
+            phi.owned_storage_group
+                ? fs_.storage_group_names[*phi.owned_storage_group]
+                : TryGetSharedTileBufHandle(tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
         const bool reuses_view = !ret_name.empty() && fs_.tile_view_scope.count(ret_name) != 0;
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.

@@ -216,7 +216,9 @@ class TileStoragePlanner : public ir::IRVisitor {
   }
 
   void VisitStmt_(const ir::IfStmtPtr& op) override {
-    for (const auto& var : op->return_vars_) {
+    IRVisitor::VisitStmt_(op);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      const auto& var = op->return_vars_[i];
       const auto tile = ir::GetTileTypeWithMemRef(var->GetType());
       if (!tile) continue;
       if (check_dtype_) check_dtype_(tile->dtype_);
@@ -231,9 +233,23 @@ class TileStoragePlanner : public ir::IRVisitor {
       } else {
         result.head_alloc_spec = logical;
       }
+      // A join can be the first definition of its own storage. Register it
+      // before later uses (including differently typed views and loop writes)
+      // can make a different descriptor the representative of that window.
+      const auto memref = ir::GetDefinedMemRef(tile);
+      if (!plan_.emit_tile_addr && tile->GetMemorySpace() == ir::MemorySpace::Vec &&
+          !plan_.IsParameterBackedBase(memref->base_.get()) && memref->slot_count_ == 1) {
+        const auto lhs = ir::GetTypeMemRef(op->then_body_->yield_values_[i]->GetType());
+        const auto rhs = ir::GetTypeMemRef(op->else_body_->yield_values_[i]->GetType());
+        if ((!lhs || (*lhs)->base_ != memref->base_) && (!rhs || (*rhs)->base_ != memref->base_)) {
+          const auto key = MemRefIdentityKey(memref);
+          if (plan_.identity_to_group.count(key) == 0) {
+            result.owned_storage_group = RecordStorageGroup(var, key, result.head_alloc_spec.type_str);
+          }
+        }
+      }
       result.logical_spec = std::move(logical);
     }
-    IRVisitor::VisitStmt_(op);
   }
 
   void VisitExpr_(const ir::VarPtr& var) override {
@@ -276,6 +292,17 @@ class TileStoragePlanner : public ir::IRVisitor {
     return it == mx_payloads_.end() ? nullptr : it->second;
   }
 
+  size_t RecordStorageGroup(const ir::VarPtr& var, const std::string& key, const std::string& type) {
+    auto [it, first] = plan_.identity_to_group.emplace(key, plan_.storage_groups.size());
+    if (first) {
+      plan_.storage_groups.push_back({key, var, type, false});
+    } else {
+      auto& group = plan_.storage_groups[it->second];
+      group.has_mixed_types |= group.canonical_type_str != type;
+    }
+    return it->second;
+  }
+
   void RecordAssignment(const ir::AssignStmtPtr& op, const ir::TileTypePtr& tile) {
     const auto memref = ir::GetDefinedMemRef(tile);
     const auto call = As<ir::Call>(op->value_);
@@ -291,22 +318,12 @@ class TileStoragePlanner : public ir::IRVisitor {
     entry.identity_key = MemRefIdentityKey(memref);
     entry.is_parameter_backed = plan_.IsParameterBackedBase(entry.base_ptr);
     entry.aliases_in_place_input = ShouldAliasResultToInPlaceInput(call, tile);
-    bool first = true;
-    if (!plan_.emit_tile_addr) {
-      auto group = plan_.identity_to_group.emplace(entry.identity_key, plan_.storage_groups.size());
-      entry.storage_group_index = group.first->second;
-      first = group.second;
-    }
     const auto payload = PayloadFor(entry.var);
     entry.alloc_spec = PlanTileAllocSpec(tile, plan_.emit_tile_addr, false, payload, &op->span_,
                                          /*validate_extents=*/false);
     if (!plan_.emit_tile_addr) {
-      if (first) {
-        plan_.storage_groups.push_back({entry.identity_key, entry.var, entry.alloc_spec.type_str, false});
-      } else {
-        auto& group = plan_.storage_groups[entry.storage_group_index];
-        group.has_mixed_types |= group.canonical_type_str != entry.alloc_spec.type_str;
-      }
+      entry.storage_group_index =
+          RecordStorageGroup(entry.var, entry.identity_key, entry.alloc_spec.type_str);
     }
     plan_.var_to_memref[entry.var.get()] = entry.base_ptr;
     plan_.var_to_alloc_index[entry.var.get()] = plan_.tile_var_allocs.size();
