@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "pypto/ir/expr.h"
 
@@ -27,6 +29,9 @@ namespace op_predicates {
 /// row heads before the tails, so later output rows can overwrite unread input.
 /// Callers without a resolved target must conservatively pass is_a2a3=true.
 bool CastRequiresDisjointSource(const CallPtr& call, bool is_a2a3);
+
+/// Payload/scale argument indices of the MX matrix instruction families.
+std::vector<std::pair<size_t, size_t>> GetMxDataScalePairs(const CallPtr& call);
 
 /// Whether a destination-passing load is a dense MX scale transfer.
 bool IsMxScaleGather(const CallPtr& call);

@@ -222,8 +222,13 @@ std::optional<MatmulTiling> AnalyzeMatmul(
   // upstream.  Treat as an internal invariant.
   INTERNAL_CHECK(K_lhs == K_rhs) << op_name << ": K dimensions don't match (lhs K=" << K_lhs
                                  << ", rhs K=" << K_rhs << ")";
-  INTERNAL_CHECK_SPAN(!is_bias || bias_n == N, assign->span_)
-      << "Internal error: tile.matmul_bias bias N does not match rhs N";
+  // Bias only needs to cover valid output N. A physically narrower source
+  // cannot reconstruct an arbitrary full-width output-grid load: keep its
+  // snapshot for full-N execution (including M/K-only tiling).
+  if (is_bias && bias_n < N) {
+    bias_load = nullptr;
+    bias_load_def = nullptr;
+  }
   const int64_t K = K_lhs;
 
   uint32_t bytes_a = DTypeBytes(lhs_tile->dtype_);

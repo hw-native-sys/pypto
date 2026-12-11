@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -324,14 +325,7 @@ static bool IsOrdinaryGemv(const CallPtr& op) {
 /// Which (lhs, rhs) element types `pto.tmatmul*` / `pto.tgemv*` accept is an
 /// architecture fact: A5 multiplies any FP8 (E4M3FN / E5M2) pair and HF8 x HF8,
 /// A2/A3 neither (PTOAS `verifyMatmulTypeTriple`; pto-isa `npu/a5/TMatmul.hpp`).
-/// Type deduction cannot decide it -- it also runs with no backend configured,
-/// and the identical DSL program is legal on one target and not the other -- so
-/// the target-dependent half of the contract is checked here, where the target spec
-/// is known. Same placement as the `tile.mgather` FP8 guard in pto_ops_memory.cpp.
-///
-/// Only pairs the table knows are judged. A pair outside it reached codegen
-/// through the legacy "identical lhs and rhs" arm of type deduction and is left
-/// for PTOAS to accept or reject, exactly as before.
+/// Type inference checks the target-independent list. Check the architecture at emission.
 static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t rhs_index,
                                    codegen::PTOCodegen& codegen) {
   const auto family = IsOrdinaryGemv(op) ? CubeOpFamily::kGemv : CubeOpFamily::kMatmul;
@@ -339,82 +333,98 @@ static void CheckMatmulOperandArch(const CallPtr& op, size_t lhs_index, size_t r
   CHECK_SPAN(support.status != OpSupportStatus::Unsupported, op->span_) << support.reason;
 }
 
-/// A GEMV accumulator re-typed so its *type* carries the static valid extents.
-struct StaticValidAccView {
-  std::string ssa;   ///< empty when no bridge is needed
-  std::string type;  ///< the view's tile_buf type string
-};
+using TileOperand = std::pair<std::string, std::string>;
 
-/// On A5, bridge an ordinary GEMV's accumulator to a static-valid view.
-///
-/// PTOAS v0.72 verifies a GEMV's operands on A5 through `verifyGemvTileOperandsA5`
-/// (lib/PTO/IR/PTOTile/PTOMatrixOperandVerification.cpp), which chains into the
-/// *matmul* operand verifier `verifyMatTileOperandsA2A3` to pick up the A5 layout
-/// rules -- and inherits its shape rule, "static matmul tile shapes lhs[M,K],
-/// rhs[K,N], and dst[M,N]". That rule compares `getMatmulLogicalShapeVec`
-/// (lib/PTO/IR/PTOTile/PTOStoreVerification.cpp:365), which falls back to the
-/// *physical* extent whenever the type's valid is dynamic. PyPTO's generic
-/// `pto.alloc_tile` path deliberately emits `v_row=?, v_col=?` and carries the
-/// live extent in separate `valid_row` / `valid_col` operands, and a GEMV result
-/// is the mandatory 16-row FP32 Acc box holding one logical row -- so the rule
-/// compares lhs rows 1 against dst rows 16 and rejects the op, at every dtype.
-///
-/// A2/A3 never reaches that rule: `verifyGemvTileOperandsA2A3` uses
-/// `verifyGemvValidShapes`, which compares *valid* rows only, where a dynamic
-/// valid simply skips the comparison. So the bridge is A5-only -- on A2/A3 the
-/// emitted instruction must stay byte-for-byte what it was.
-///
-/// The bridge is the one `pto.tquant.mx` already uses (`EmitStaticValidTileView`
-/// in pto_ops_datamove.cpp): a zero-copy `pto.treshape` whose *result type* holds
-/// the static valid extents. It aliases the same Acc address, so the downstream
-/// `pto.tstore` keeps reading the original SSA with its original type, and only
-/// the GEMV instruction sees the re-typed handle.
-///
-/// Returns an empty `ssa` when the bridge does not apply:
-///
-/// - a non-A5 target, or a non-GEMV operator;
-/// - a result whose valid extents are not compile-time constants. A
-///   runtime-valued N has no static type to offer, so there is nothing to
-///   re-type, and PTOAS must be the one to report it rather than this emitter
-///   inventing a wrong constant;
-/// - a result whose valid N is *narrower* than its physical N. Making the dst
-///   logical shape static turns on comparisons the other operands cannot answer:
-///   the same rule also requires `rhs logical N == dst logical N`, and the rhs
-///   type's valid stays dynamic, so `getMatmulLogicalShapeVec` reads its
-///   *physical* N. A static dst N of 40 against a physical rhs N of 64 is a fresh
-///   mismatch the bridge would have introduced. Full-valid N is the case where
-///   the two provably agree, because `BuildGemvResultType` takes the result's
-///   physical N straight from the rhs's. A partially-valid N needs every GEMV
-///   operand re-typed, not just the accumulator -- deliberately out of scope here.
-static StaticValidAccView EmitStaticValidGemvAccView(AscendPtoTarget pto_target, const CallPtr& op,
-                                                     codegen::PTOCodegen& codegen, const std::string& acc_ssa,
-                                                     const std::string& acc_type) {
-  if (!IsOrdinaryGemv(op)) return {};
-  if (pto_target != AscendPtoTarget::kA5) return {};
-  if (acc_ssa.empty() || acc_type.empty()) return {};
-  // Nothing to bridge when the type already states its valid extents.
-  if (acc_type.find("v_row=?") == std::string::npos) return {};
+// A5 GEMV compares valid extents from operand types. Use a local descriptor
+// for each narrowed input, including K-packed FP4, and for its one-row result.
+static TileOperand GemvInput(const ExprPtr& arg, codegen::PTOCodegen& codegen) {
+  const auto tile = codegen.GetStaticCubeOperandType(arg);
+  // Scaling descriptors already carry runtime validity and paired L0 addresses.
+  // Never overwrite live validity from an old alias's TileType.
+  if (tile && tile->dtype_ != DataType::FP8E8M0 &&
+      !ir::tile_view_semantics::ShapeExprListsEquivalent(ir::GetValidShape(tile), tile->shape_)) {
+    auto name = codegen.EnsureTileView(codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg), tile,
+                                       "gemv_operand_view");
+    return {name, codegen.GetSSATileBufType(name)};
+  }
+  return {codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg)};
+}
 
-  const auto acc_tile_type = codegen.GetCurrentResultTileType();
-  if (!HasStaticValidShape(acc_tile_type)) return {};
-  // Columns must be fully valid -- see the narrow-N paragraph above. Rows are not
-  // checked: a GEMV result is one valid row in a 16-row box by construction, and
-  // that mismatch is exactly what the bridge exists to resolve.
-  const auto acc_valid = ir::GetValidShape(acc_tile_type);
-  const auto valid_cols = ir::As<ir::ConstInt>(acc_valid.back());
-  const auto physical_cols = ir::As<ir::ConstInt>(acc_tile_type->shape_.back());
-  if (!valid_cols || !physical_cols || valid_cols->value_ != physical_cols->value_) return {};
+static TileOperand GemvResult(codegen::PTOCodegen& codegen) {
+  const auto type = codegen.GetCurrentResultTileType();
+  if (!HasStaticValidShape(type)) {
+    return {codegen.GetCurrentResultTarget(), codegen.GetCurrentResultTileBufTypeString()};
+  }
+  auto name = codegen.EnsureTileView(codegen.GetCurrentResultTarget(),
+                                     codegen.GetCurrentResultTileBufTypeString(), type, "gemv_acc_static");
+  return {name, codegen.GetSSATileBufType(name)};
+}
 
-  const std::string static_type = codegen.GetViewTileBufTypeStringFromTileType(acc_tile_type);
-  if (static_type.empty() || static_type.find("v_row=?") != std::string::npos) return {};
+// PTOAS requires MX GEMV's Bias and Acc descriptors to have identical column
+// geometry. Both are zero-origin windows of their owning allocations.
+static TileOperand GemvColumnWindow(const TileOperand& operand,
+                                    const std::shared_ptr<const ir::TileType>& tile, int64_t columns,
+                                    const std::vector<ir::ExprPtr>& valid, const std::string& name_hint,
+                                    codegen::PTOCodegen& codegen,
+                                    const std::optional<TileOperand>& dynamic_valid) {
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  view.valid_shape = valid;
+  auto shape = tile->shape_;
+  shape[1] = std::make_shared<ir::ConstInt>(columns, DataType::INDEX, shape[1]->span_);
+  auto window = std::make_shared<ir::TileType>(shape, tile->dtype_, tile->memref_, view, tile->memory_space_);
+  const auto name = codegen.NewNamedTemp(name_hint);
+  const auto type = codegen.GetViewTileBufTypeStringFromTileType(window);
+  const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+  const auto rows = ir::GetConstantDimension(shape[0]);
+  INTERNAL_CHECK(rows) << "Internal error: GEMV window requires a static row count";
+  const auto valid_clause =
+      dynamic_valid ? " valid [" + dynamic_valid->first + ", " + dynamic_valid->second + "]" : "";
+  codegen.Emit(name + " = pto.subview " + operand.first + "[" + zero + ", " + zero + "] sizes [" +
+               std::to_string(*rows) + ", " + std::to_string(columns) + "]" + valid_clause + " : " +
+               operand.second + " -> " + type);
+  codegen.RegisterTileBufType(name, type, window);
+  codegen.RegisterTileViewName(name);
+  return {name, type};
+}
 
-  const std::string view = codegen.NewNamedTemp("gemv_acc_static");
-  codegen.RegisterTileBufType(view, static_type, acc_tile_type);
-  // Record the alias so later readers resolving through the view still reach the
-  // accumulator's own storage.
-  codegen.RegisterTileViewName(view, acc_ssa);
-  codegen.Emit(view + " = pto.treshape " + acc_ssa + " : " + acc_type + " -> " + static_type);
-  return {view, static_type};
+// Narrow the instruction-local Acc box when the Bias backing allocation is
+// smaller. The 16-row Acc pitch is unchanged, so the original result remains
+// usable for later operations; no Bias descriptor extends beyond its source.
+static TileOperand MxGemvBias(const ExprPtr& arg, TileOperand& result_operand, codegen::PTOCodegen& codegen) {
+  const auto bias = As<ir::TileType>(arg->GetType());
+  const auto result = codegen.GetCurrentResultTileType();
+  const auto valid = ir::GetValidShape(result);
+  const auto bias_n = ir::GetConstantDimension(bias->shape_[1]);
+  const auto result_n = ir::GetConstantDimension(result->shape_[1]);
+  INTERNAL_CHECK(bias_n && result_n) << "Internal error: MX GEMV requires static physical columns";
+  constexpr int64_t kAccColumns = 16;
+  const int64_t columns = std::min(*bias_n, *result_n) / kAccColumns * kAccColumns;
+  const auto valid_n = ir::GetConstantDimension(valid[1]);
+  CHECK_SPAN(columns > 0 && (!valid_n || *valid_n <= columns), arg->span_)
+      << "MX GEMV bias storage must cover the active output rounded to a 64-byte Bias block";
+  std::optional<TileOperand> dynamic_valid;
+  if (!HasStaticValidShape(result)) {
+    // Dynamic subview result types must carry explicit live validity operands.
+    // This also keeps the windows consistent with the original Acc handle.
+    dynamic_valid = TileOperand{codegen.NewTemp(), codegen.NewTemp()};
+    codegen.Emit(dynamic_valid->first + ", " + dynamic_valid->second + " = pto.get_validshape " +
+                 result_operand.first + " : " + result_operand.second);
+    const auto ok = codegen.NewTemp();
+    codegen.Emit(ok + " = arith.cmpi sle, " + dynamic_valid->second + ", " +
+                 codegen.GetOrEmitConstant(columns, DataType::INDEX) + " : index");
+    codegen.EmitCubeGuard(ok, "MX GEMV Bias window must cover active N");
+  }
+  if (columns != *result_n) {
+    result_operand =
+        GemvColumnWindow(result_operand, result, columns, valid, "gemv_acc_window", codegen, dynamic_valid);
+  }
+  const auto live_bias = codegen.GetStaticCubeOperandType(arg);
+  if (columns == *bias_n && live_bias &&
+      ir::tile_view_semantics::ShapeExprListsEquivalent(ir::GetValidShape(live_bias), valid)) {
+    return GemvInput(arg, codegen);
+  }
+  return GemvColumnWindow({codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg)}, bias, columns,
+                          valid, "gemv_bias_window", codegen, dynamic_valid);
 }
 
 static std::string MakePhasedMatmulCodegenPTO(AscendPtoTarget pto_target, const std::string& pto_op_name,
@@ -423,24 +433,15 @@ static std::string MakePhasedMatmulCodegenPTO(AscendPtoTarget pto_target, const 
   auto& codegen = AsPto(codegen_base);
   CheckArity(op, pto_op_name, arity);
   CheckMatmulOperandArch(op, /*lhs_index=*/0, /*rhs_index=*/1, codegen);
-  // The A5 GEMV accumulator needs a static-valid type at the instruction; every
-  // other case keeps the shared ins/outs clause verbatim.
-  const auto acc_view = EmitStaticValidGemvAccView(pto_target, op, codegen, codegen.GetCurrentResultTarget(),
-                                                   codegen.GetCurrentResultTileBufTypeString());
-  if (acc_view.ssa.empty()) {
+  codegen.CheckCubeInstruction(op, 0, 1);
+  if (pto_target == AscendPtoTarget::kA5 && IsOrdinaryGemv(op)) {
+    std::vector<TileOperand> inputs;
+    for (const auto& arg : op->args_) inputs.push_back(GemvInput(arg, codegen));
+    codegen.Emit(pto_op_name + " " + pto_ops_detail::FormatInsOutsClause(inputs, {GemvResult(codegen)}) +
+                 MatmulAttrs(op, codegen));
+  } else {
     codegen.Emit(pto_op_name + " " + GenerateInsOutsClause(op, codegen) + MatmulAttrs(op, codegen));
-    return "";
   }
-  std::string clause = GenerateInsOutsClause(op, codegen);
-  // Retarget only outs(): the ins() operands are the lhs / rhs / bias tiles.
-  const std::string outs_from =
-      "outs(" + codegen.GetCurrentResultTarget() + " : " + codegen.GetCurrentResultTileBufTypeString() + ")";
-  const std::string outs_to = "outs(" + acc_view.ssa + " : " + acc_view.type + ")";
-  const auto pos = clause.rfind(outs_from);
-  INTERNAL_CHECK_SPAN(pos != std::string::npos, op->span_)
-      << "Internal error: " << pto_op_name << " ins/outs clause has no outs() to retarget";
-  clause.replace(pos, outs_from.size(), outs_to);
-  codegen.Emit(pto_op_name + " " + clause + MatmulAttrs(op, codegen));
   return "";
 }
 
@@ -1480,15 +1481,11 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
       std::string lhs_type = codegen.GetExprTypeAnnotation(op->args_[1]);
       std::string rhs_type = codegen.GetExprTypeAnnotation(op->args_[2]);
       CheckMatmulOperandArch(op, /*lhs_index=*/1, /*rhs_index=*/2, codegen);
-      // An A5 ordinary GEMV needs a static-valid accumulator type at the
-      // instruction (see EmitStaticValidGemvAccView). Here the accumulator is
-      // both the ins() acc_in and the outs() dst -- the same SSA by
-      // construction, since InitMemRef makes the result reuse the accumulator's
-      // MemRef -- so the view replaces it in both positions and they stay equal.
-      if (auto acc_view = EmitStaticValidGemvAccView(pto_target, op, codegen, dst, dst_type);
-          !acc_view.ssa.empty()) {
-        dst = acc_view.ssa;
-        dst_type = acc_view.type;
+      codegen.CheckCubeInstruction(op, 1, 2);
+      if (pto_target == AscendPtoTarget::kA5 && IsOrdinaryGemv(op)) {
+        std::tie(dst, dst_type) = GemvResult(codegen);
+        std::tie(lhs, lhs_type) = GemvInput(op->args_[1], codegen);
+        std::tie(rhs, rhs_type) = GemvInput(op->args_[2], codegen);
       }
       const std::string attrs = MatmulAttrs(op, codegen);
 
@@ -1570,6 +1567,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     return [pto_op, arity](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) -> std::string {
       auto& codegen = AsPto(codegen_base);
       CheckArity(op, pto_op, arity);
+      codegen.CheckCubeInstruction(op, 0, 2, codegen::PTOCodegen::MxMode::kGemm);
       codegen.Emit(pto_op + " " + GenerateInsOutsClause(op, codegen) + AccPhaseAttr(op));
       return "";
     };
@@ -1584,6 +1582,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
           << pto_op << " requires 5 arguments: acc, lhs, lhs_scale, rhs, rhs_scale, but got "
           << op->args_.size();
 
+      codegen.CheckCubeInstruction(op, 1, 3, codegen::PTOCodegen::MxMode::kGemm);
       std::string dst = codegen.GetCurrentResultTarget();
       INTERNAL_CHECK(!dst.empty()) << "Internal error: " << pto_op
                                    << " Acc SSA must resolve (in-place c_in==dst)";
@@ -1626,35 +1625,16 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
       auto& codegen = AsPto(codegen_base);
       CheckArity(op, pto_op, arity);
 
-      // PTOAS compares the logical operand extents from the type and otherwise
-      // falls back to physical shapes. Expose the valid row of the physically
-      // 16-row Acc tile, and the valid K/N of any padded inputs, at the op site.
-      // TRESHAPE keeps each storage address, and the Acc retains its pitch for
-      // the subsequent store. In-place accumulation must use one Acc SSA for
-      // both the input and the destination.
-      const auto result_type = codegen.GetCurrentResultTileType();
-      const std::string result = codegen.EnsureTileView(codegen.GetCurrentResultTarget(),
-                                                        codegen.GetCurrentResultTileBufTypeString(),
-                                                        result_type, "gemv_mx_acc_view");
-      std::vector<std::pair<std::string, std::string>> ins;
-      ins.reserve(arity);
-      if (accumulates) ins.emplace_back(result, codegen.GetSSATileBufType(result));
-      for (size_t i = accumulates ? 1 : 0; i < arity; ++i) {
-        const auto& arg = op->args_[i];
-        const auto tile = As<ir::TileType>(arg->GetType());
-        INTERNAL_CHECK_SPAN(tile, arg->span_) << "Internal error: " << pto_op << " requires tile operands";
-        // Full-valid operands can use their original types. This also keeps
-        // packed FP4 operands on their original handles, which cannot reshape.
-        if (ir::tile_view_semantics::ShapeExprListsEquivalent(ir::GetValidShape(tile), tile->shape_)) {
-          ins.emplace_back(codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg));
-        } else {
-          const std::string operand = EnsureStaticViewTileSsa(arg, codegen, "gemv_mx_operand_view");
-          ins.emplace_back(operand, codegen.GetSSATileBufType(operand));
-        }
+      const size_t lhs = accumulates ? 1 : 0;
+      codegen.CheckCubeInstruction(op, lhs, lhs + 2, codegen::PTOCodegen::MxMode::kGemv);
+      auto result = GemvResult(codegen);
+      std::vector<TileOperand> ins;
+      if (accumulates) ins.push_back(result);
+      for (size_t i = lhs; i < arity; ++i) {
+        ins.push_back(i == lhs + 4 ? MxGemvBias(op->args_[i], result, codegen)
+                                   : GemvInput(op->args_[i], codegen));
       }
-      codegen.Emit(pto_op + " " +
-                   pto_ops_detail::FormatInsOutsClause(ins, {{result, codegen.GetSSATileBufType(result)}}) +
-                   AccPhaseAttr(op));
+      codegen.Emit(pto_op + " " + pto_ops_detail::FormatInsOutsClause(ins, {result}) + AccPhaseAttr(op));
       return "";
     };
   };

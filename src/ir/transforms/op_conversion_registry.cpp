@@ -1422,7 +1422,7 @@ void OpConversionRegistry::RegisterMatmulOps() {
   // then promotes data to Left/Right and scale tiles to LeftScale/RightScale.
   // Keeping the scale inputs explicit is important: their MX TensorLayout
   // selects TLoadMxCube* rather than an ordinary byte load.
-  // The RHS data and scale must share the same padded physical N (valid N is unchanged).
+  // The FP8 RHS data and scale must share the same padded physical N (valid N is unchanged).
   RegisterCustom(
       "tensor.matmul_mx",
       [](const std::vector<ExprPtr>& args, const std::vector<std::pair<std::string, std::any>>& kwargs,
@@ -1431,7 +1431,30 @@ void OpConversionRegistry::RegisterMatmulOps() {
             << "tensor.matmul_mx conversion expects lhs, lhs_scale, rhs, rhs_scale";
         INTERNAL_CHECK_SPAN(kwargs.empty(), span)
             << "tensor.matmul_mx conversion accepts no keyword arguments";
-        return ConversionResult{OpRegistry::GetInstance().Create("tile.matmul_mx", args, span)};
+        auto inputs = args;
+        std::vector<StmtPtr> transfers;
+        auto& registry = OpRegistry::GetInstance();
+        for (size_t index : {0U, 2U}) {
+          const auto data = As<TileType>(args[index]->GetType());
+          if (!data || !data->dtype_.IsPackedFp4() || data->GetMemorySpace() != MemorySpace::Mat) continue;
+          const size_t axis = index == 0 ? 0 : 1;
+          const auto scale = As<TileType>(args[index + 1]->GetType());
+          const auto& extent = scale->shape_[axis];
+          const auto logical = GetMatmulLogicalShape(data);
+          if (DimensionsEqual(logical[axis], extent)) continue;
+          auto window = data->shape_;
+          // Only the crossover Mat orientation was padded at the load: M/N is
+          // unpacked in that Mat, and so is expressed directly in logical values.
+          window[axis] = extent;
+          const auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+          auto extract =
+              registry.Create("tile.extract", {args[index], zero, zero, MakeShapeTuple(window, span)},
+                              {{"target_memory", index == 0 ? MemorySpace::Left : MemorySpace::Right}}, span);
+          auto operand = std::make_shared<Var>(index == 0 ? "mx_left" : "mx_right", extract->GetType(), span);
+          transfers.push_back(std::make_shared<AssignStmt>(operand, extract, span));
+          inputs[index] = operand;
+        }
+        return ConversionResult{std::move(transfers), registry.Create("tile.matmul_mx", inputs, span)};
       },
       {{0, {BridgeSpaceOf({"tile.matmul_mx"}, 0), std::nullopt, /*cube_m_axis=*/true}},
        {1, {BridgeSpaceOf({"tile.matmul_mx"}, 1), std::nullopt}},

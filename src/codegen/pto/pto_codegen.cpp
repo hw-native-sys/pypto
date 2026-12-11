@@ -52,6 +52,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
@@ -1120,6 +1121,34 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   fs_.Reset();
   fs_.current_function = func;
   fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+
+  // Collect storage potentially affected by set_validshape before emission.
+  // Loop backedges and phi aliases cannot be resolved from the current
+  // emission prefix alone. Over-approximating aliases by base is safe.
+  {
+    class CubeValidityUpdates : public ir::IRVisitor {
+     public:
+      std::set<const ir::Var*> bases;
+      bool has_unbound = false;
+
+     protected:
+      void VisitExpr_(const ir::CallPtr& call) override {
+        if (ir::IsOp(call, "tile.set_validshape")) {
+          const auto tile = As<ir::TileType>(call->args_[0]->GetType());
+          const auto ref = tile ? tile->memref_.value_or(nullptr) : nullptr;
+          if (ref && ref->base_) {
+            bases.insert(ref->base_.get());
+          } else {
+            has_unbound = true;
+          }
+        }
+        ir::IRVisitor::VisitExpr_(call);
+      }
+    } updates;
+    updates.VisitStmt(func->body_);
+    fs_.cube_validity_mutated_bases = std::move(updates.bases);
+    fs_.has_unbound_validity_update = updates.has_unbound;
+  }
 
   std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
   // Resolve MX consumer pairs before emitting the scale writes.
@@ -2415,8 +2444,12 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   RegisterTileBufType(tile_buf, fields.type_str, tile_type);
   RegisterMutableTileName(tile_buf);
-  if (tile_type->GetMemorySpace() == ir::MemorySpace::Acc) {
-    // A loop-local alloc_tile initializes the descriptor on every iteration.
+  // A loop-local alloc_tile initializes the descriptor on every iteration.
+  // Track all Cube operand allocations so an update inside only one branch
+  // cannot obscure the allocation-time definition on other paths.
+  const auto space = tile_type->GetMemorySpace();
+  if (space == ir::MemorySpace::Left || space == ir::MemorySpace::Right || space == ir::MemorySpace::Acc ||
+      space == ir::MemorySpace::Bias) {
     RecordTileShapeDefinition(tile_buf, ir::GetValidShape(tile_type));
   }
 }
@@ -2690,7 +2723,8 @@ void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span&
 }
 
 std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::string& descriptor,
-                                                                size_t position) const {
+                                                                size_t position,
+                                                                bool* has_undefined_path) const {
   std::vector<size_t> definitions;
   std::vector<size_t> pending{position};
   std::unordered_set<size_t> visited;
@@ -2703,10 +2737,43 @@ std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::strin
       // This definition supersedes earlier writes to the same descriptor on this path.
       definitions.push_back(current);
     } else {
+      // The codegen-time query must also consider unfinished loop backedges.
+      // A dominating update in this iteration stops the walk before the header.
+      if (has_undefined_path &&
+          (node.predecessors.empty() || fs_.cube_shape_open_loop_headers.count(current))) {
+        *has_undefined_path = true;
+      }
       pending.insert(pending.end(), node.predecessors.begin(), node.predecessors.end());
     }
   }
   return definitions;
+}
+
+std::shared_ptr<const ir::TileType> PTOCodegen::GetStaticCubeOperandType(const ir::ExprPtr& operand) {
+  auto tile = As<ir::TileType>(operand->GetType());
+  if (!tile) return nullptr;
+  const auto ref = tile->memref_.value_or(nullptr);
+  const bool may_be_mutated =
+      fs_.has_unbound_validity_update || (ref && fs_.cube_validity_mutated_bases.count(ref->base_.get()));
+  auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
+  if (may_be_mutated) {
+    bool undefined = false;
+    const auto definitions =
+        GetReachingTileShapeDefinitions(GetExprAsCode(operand), fs_.shape_position, &undefined);
+    if (undefined || definitions.empty()) return nullptr;
+    view.valid_shape = fs_.shape_nodes[definitions.front()].shape;
+    for (size_t pos : definitions) {
+      if (!ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, fs_.shape_nodes[pos].shape)) {
+        return nullptr;
+      }
+    }
+  }
+  if (!std::all_of(view.valid_shape.begin(), view.valid_shape.end(),
+                   [](const auto& extent) { return As<ir::ConstInt>(extent) != nullptr; })) {
+    return nullptr;
+  }
+  if (!may_be_mutated) return tile;
+  return std::make_shared<ir::TileType>(tile->shape_, tile->dtype_, tile->memref_, view, tile->memory_space_);
 }
 
 void PTOCodegen::ValidateFixpipeWritebackShapes() const {
@@ -2791,6 +2858,214 @@ bool PTOCodegen::IsLocallyBoundTileName(const std::string& ssa_name) const {
   const auto& root = source == fs_.tile_view_names.end() ? ssa_name : source->second;
   return IsMutableTileName(root) || fs_.tpop_tile_names.count(root) > 0 ||
          fs_.locally_bound_subview_names.count(root) > 0;
+}
+
+void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& reason) {
+  // PTOAS lowers pto.assert to PTO-ISA DEBUG_CHECK, which depends on a
+  // device printf implementation. The CPU simulator and device compiler
+  // provide different trap intrinsics and both must enforce this guard.
+  EmitStructural("emitc.if " + predicate + " {");
+  EmitStructural("} else {");
+  IncreaseIndent();
+  Emit("emitc.verbatim \"// " + reason +
+       R"(\0A#if defined(__CPU_SIM)\0A__builtin_trap();\0A#else\0Atrap();\0A#endif")");
+  DecreaseIndent();
+  EmitStructural("}");
+}
+
+void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, MxMode mx_mode) {
+  const bool mx = mx_mode != MxMode::kNone;
+  auto require_alignment = [&](const std::string& addr, int64_t alignment) {
+    const auto rem = NewTemp(), ok = NewTemp();
+    Emit(rem + " = arith.remui " + addr + ", " + GetOrEmitConstant(alignment, DataType::INT64) + " : i64");
+    Emit(ok + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INT64) + " : i64");
+    EmitCubeGuard(ok, "unaligned Cube operand address");
+  };
+  auto check_address = [&](const ir::TypePtr& type, const std::string& ssa, int64_t alignment) {
+    const auto tile = As<ir::TileType>(type);
+    const auto buffer = As<ir::BufferType>(type);
+    const auto space = tile ? tile->GetMemorySpace() : std::optional<ir::MemorySpace>(buffer->memory_space_);
+    if (!space) return;
+    const auto* subview = FindSubviewAncestor(ssa);
+    if (tile && !subview) {
+      // Cube operands are local: only Vec tiles can be caller-owned and FIFO
+      // handles live in Mat or Vec. PTOAS aligns fresh allocations. For addressed
+      // tiles, AllocateMemoryAddr has folded the base and declared slot displacement.
+      if (!emit_tile_addr_ || !tile->memref_.value_or(nullptr)) return;
+      const auto& offset = ir::GetDefinedMemRef(tile)->byte_offset_;
+      if (auto fixed = ir::GetConstantDimension(offset)) {
+        CHECK_SPAN(*fixed >= 0 && *fixed % alignment == 0, op->span_)
+            << op->op_->name_ << " requires a " << alignment << "-byte aligned "
+            << ir::MemorySpaceToString(*space) << " address, got " << *fixed;
+      } else {
+        require_alignment(EmitCastToI64(offset, GetExprAsCode(offset)), alignment);
+      }
+      return;
+    }
+    if (*space == ir::MemorySpace::Bias) {
+      // Bias is one contiguous row. PTO-ISA exposes its address as an integer,
+      // so use the original base and column displacements for a sliced row.
+      auto addr = GetOrEmitConstant(int64_t{0}, DataType::INT64);
+      const auto bytes = GetOrEmitConstant(static_cast<int64_t>(tile->dtype_.GetByte()), DataType::INT64);
+      std::string root = ssa;
+      while (const auto* view = FindSubviewAncestor(root)) {
+        const auto col = EmitCastToI64(view->col_offset, GetExprAsCode(view->col_offset));
+        const auto displacement = NewTemp(), next = NewTemp();
+        Emit(displacement + " = arith.muli " + col + ", " + bytes + " : i64");
+        Emit(next + " = arith.addi " + addr + ", " + displacement + " : i64");
+        addr = next;
+        root = view->source_ssa;
+      }
+      auto it = fs_.ssa_to_tile_type.find(root);
+      if (emit_tile_addr_ && it != fs_.ssa_to_tile_type.end() && it->second->memref_.value_or(nullptr)) {
+        const auto base = ir::GetDefinedMemRef(it->second)->byte_offset_;
+        const auto sum = NewTemp();
+        Emit(sum + " = arith.addi " + addr + ", " + EmitCastToI64(base, GetExprAsCode(base)) + " : i64");
+        addr = sum;
+      }
+      require_alignment(addr, alignment);
+      return;
+    }
+    // A boxed subview's logical MemRef offset is not its physical byte offset.
+    // Buffer IR likewise exposes the final descriptor (including slot selection).
+    const std::string ptr_type = "!pto.ptr<" + GetTypeString(tile ? tile->dtype_ : buffer->dtype_) + ", " +
+                                 MemorySpaceToMLIR(*space) + ">";
+    const auto ptr = NewTemp(), addr = NewTemp();
+    Emit(ptr + " = pto.tile_buf_addr " + ssa + " : " + GetSSATileBufType(ssa) + " -> " + ptr_type);
+    Emit(addr + " = pto.castptr " + ptr + " : " + ptr_type + " -> i64");
+    // The simulator backs each L0 region with host storage. Its malloc address
+    // need not have the alignment of byte offset zero in the device region.
+    const auto offset = NewTemp();
+    Emit(R"(emitc.verbatim "#if defined(__CPU_SIM)\0A#define PYPTO_CUBE_BYTE_ADDRESS(a) )"
+         R"(pto::NPUMemoryModel::Instance().GetNPUAddr(reinterpret_cast<char *>(a))\0A#else)"
+         R"(\0A#define PYPTO_CUBE_BYTE_ADDRESS(a) (a)\0A#endif")");
+    Emit(offset + " = emitc.call_opaque \"PYPTO_CUBE_BYTE_ADDRESS\"(" + addr + ") : (i64) -> i64");
+    Emit(R"(emitc.verbatim "#undef PYPTO_CUBE_BYTE_ADDRESS")");
+    require_alignment(offset, alignment);
+  };
+  for (const size_t i : {lhs, rhs}) {
+    const auto& arg = op->args_[i];
+    const auto tile = As<ir::TileType>(arg->GetType());
+    const int64_t alignment = mx && tile && ir::IsMxFp8DataType(tile->dtype_)
+                                  ? int64_t{ir::kMxFp8OperandAlignment}
+                                  : int64_t{ir::kCubeOperandAlignment};
+    check_address(arg->GetType(), GetExprAsCode(arg), alignment);
+  }
+  if (auto result = GetCurrentResultTileType()) {
+    check_address(result, GetCurrentResultTarget(), ir::kCubeAccAlignment);
+  }
+  const auto& last = op->args_.back();
+  if (As<ir::BufferType>(last->GetType())) {
+    check_address(last->GetType(), GetExprAsCode(last), ir::kCubeAccAlignment);
+  }
+  // Fetch symbolic extents from the live descriptor, in logical elements even for FP4.
+  // Buffer IR represents a dynamic dimension by -1; Tile IR carries an expression.
+  struct Extent {
+    std::optional<int64_t> value;
+    std::string ssa;
+  };
+  std::map<size_t, std::pair<std::string, std::string>> live_shapes;
+  auto live_dimension = [&](size_t index, size_t axis) {
+    auto [it, fresh] = live_shapes.try_emplace(index);
+    if (fresh) {
+      const auto& operand = op->args_[index];
+      it->second = {NewTemp(), NewTemp()};
+      Emit(it->second.first + ", " + it->second.second + " = pto.get_validshape " + GetExprAsCode(operand) +
+           " : " + GetExprTypeAnnotation(operand));
+    }
+    return axis == 0 ? it->second.first : it->second.second;
+  };
+  const auto lhs_type = GetStaticCubeOperandType(op->args_[lhs]);
+  const auto rhs_type = GetStaticCubeOperandType(op->args_[rhs]);
+  auto extent = [&](size_t index, size_t axis) -> Extent {
+    const auto& arg = op->args_[index];
+    std::optional<int64_t> value;
+    if (ir::IsA<ir::TileType>(arg->GetType())) {
+      const auto& tile = index == lhs ? lhs_type : rhs_type;
+      if (tile) {
+        value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
+      }
+    } else {
+      const auto buffer = As<ir::BufferType>(arg->GetType());
+      INTERNAL_CHECK(buffer) << "Internal error: matrix instruction operand must be a tile or buffer";
+      if (buffer->valid_shape_[axis] >= 0) value = buffer->valid_shape_[axis];
+    }
+    const auto dim = value ? std::string{} : live_dimension(index, axis);
+    const bool mx_k = mx && ((index == lhs && axis == 1) || (index == rhs && axis == 0));
+    if (mx_k && mx_mode == MxMode::kGemm) {
+      // Physical and valid GEMM K are both multiples of 64, so their counts
+      // of 32-element scale groups agree exactly when K agrees. GEMV may pad K.
+      const auto physical = ir::GetMatmulLogicalShape(As<ir::TileType>(arg->GetType()))[axis];
+      const auto fixed = ir::GetConstantDimension(physical);
+      if (fixed && value) {
+        CHECK_SPAN(*fixed == *value, op->span_)
+            << op->op_->name_ << " requires matching physical and valid K for MX scale groups";
+      } else {
+        const auto physical_k = fixed ? GetOrEmitConstant(*fixed, DataType::INDEX)
+                                      : EmitCastToIndex(physical, GetExprAsCode(physical));
+        const auto valid_k = value ? GetOrEmitConstant(*value, DataType::INDEX) : dim;
+        const auto ok = NewTemp();
+        Emit(ok + " = arith.cmpi eq, " + physical_k + ", " + valid_k + " : index");
+        EmitCubeGuard(ok, "MAD_MX requires matching physical and valid K for MX scale groups");
+        // Once equal, a known physical K also determines the live extent.
+        if (fixed) value = fixed;
+      }
+    }
+    if (value) {
+      // An extent can become constant after type inference during loop specialization.
+      CHECK_SPAN(*value > 0 && *value <= 4095, op->span_)
+          << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
+      if (mx_k) {
+        CHECK_SPAN(*value % 64 == 0, op->span_) << "MAD_MX valid K must be divisible by 64";
+      }
+      return {value, ""};
+    }
+    const auto lo = NewTemp(), hi = NewTemp(), ok = NewTemp();
+    Emit(lo + " = arith.cmpi sgt, " + dim + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
+         " : index");
+    Emit(hi + " = arith.cmpi sle, " + dim + ", " + GetOrEmitConstant(int64_t{4095}, DataType::INDEX) +
+         " : index");
+    Emit(ok + " = arith.andi " + lo + ", " + hi + " : i1");
+    EmitCubeGuard(ok, "MAD valid extent outside [1,4095]");
+    return {std::nullopt, dim};
+  };
+  extent(lhs, 0);
+  const auto n = extent(rhs, 1);
+  const auto a = extent(lhs, 1), b = extent(rhs, 0);
+  auto as_index = [&](const Extent& e) {
+    return e.value ? GetOrEmitConstant(*e.value, DataType::INDEX) : e.ssa;
+  };
+  if (const auto bias = As<ir::TileType>(last->GetType());
+      bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
+    check_address(bias, GetExprAsCode(last), ir::kCubeBiasAlignment);
+    const auto known_bias = GetStaticCubeOperandType(last);
+    const auto width = known_bias ? ir::GetConstantDimension(ir::GetValidShape(known_bias)[1]) : std::nullopt;
+    if (n.value && width) {
+      CHECK_SPAN(*width >= *n.value, op->span_) << op->op_->name_ << " bias row must cover MAD valid N";
+    } else {
+      const size_t bias_index = op->args_.size() - 1;
+      const auto bias_width =
+          width ? GetOrEmitConstant(*width, DataType::INDEX) : live_dimension(bias_index, 1);
+      const auto ok = NewTemp();
+      Emit(ok + " = arith.cmpi sge, " + bias_width + ", " + as_index(n) + " : index");
+      EmitCubeGuard(ok, "bias row must cover MAD valid N");
+    }
+  }
+  if (!a.value || !b.value) {
+    auto equal = NewTemp();
+    Emit(equal + " = arith.cmpi eq, " + as_index(a) + ", " + as_index(b) + " : index");
+    EmitCubeGuard(equal, "MAD operands require matching valid K");
+  } else {
+    CHECK_SPAN(*a.value == *b.value, op->span_) << op->op_->name_ << " requires matching valid K";
+  }
+  if (mx && (!a.value || !b.value)) {
+    auto rem = NewTemp(), aligned = NewTemp();
+    Emit(rem + " = arith.remui " + (a.value ? b.ssa : a.ssa) + ", " +
+         GetOrEmitConstant(int64_t{64}, DataType::INDEX) + " : index");
+    Emit(aligned + " = arith.cmpi eq, " + rem + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
+         " : index");
+    EmitCubeGuard(aligned, "MAD_MX valid K must be divisible by 64");
+  }
 }
 
 std::string PTOCodegen::EnsureTileView(
@@ -3061,7 +3336,9 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
     fs_.shape_position = header;
     const bool outer_repeating = fs_.inside_repeating_shape_loop;
     fs_.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
+    fs_.cube_shape_open_loop_headers.insert(header);
     ir::IRVisitor::VisitStmt(stmt);
+    fs_.cube_shape_open_loop_headers.erase(header);
     fs_.inside_repeating_shape_loop = outer_repeating;
     if (trip_count == 0) {
       fs_.shape_position = entry;

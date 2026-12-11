@@ -4975,29 +4975,33 @@ def test_packed_fp4_inferred_mat_load_retargets_carrier_shape(dtype):
     # demand on its input. This tests inference only, before native MX codegen.
     @pl.program
     class Before:
-        @pl.function(type=pl.FunctionType.InCore)
+        @pl.function(type=pl.FunctionType.AIC)
         def kernel(
             self,
             x: pl.Tensor[[32, 64], dtype],
             y: pl.Tensor[[64, 32], dtype, pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)],
+            lhs_scale: pl.Tile[[32, 4], pl.FP8E8M0, pl.Mem.LeftScale, pl.TileView(valid_shape=[16, 4])],
+            rhs_scale: pl.Tile[[4, 32], pl.FP8E8M0, pl.Mem.RightScale, pl.TileView(valid_shape=[4, 16])],
         ):
-            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 32])
-            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[32, 16])
-            _product = pl.tile.matmul(loaded, rhs_tile)
+            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 64])
+            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[64, 16])
+            _product = pl.tile.matmul_mx(loaded, lhs_scale, rhs_tile, rhs_scale)
 
     @pl.program
     class Expected:
-        @pl.function(type=pl.FunctionType.InCore)
+        @pl.function(type=pl.FunctionType.AIC)
         def kernel(
             self,
             x: pl.Tensor[[32, 64], dtype],
             y: pl.Tensor[[64, 32], dtype, pl.TensorView(stride=[1, 64], layout=pl.TensorLayout.DN)],
+            lhs_scale: pl.Tile[[32, 4], pl.FP8E8M0, pl.Mem.LeftScale, pl.TileView(valid_shape=[16, 4])],
+            rhs_scale: pl.Tile[[4, 32], pl.FP8E8M0, pl.Mem.RightScale, pl.TileView(valid_shape=[4, 16])],
         ):
-            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 32], target_memory=pl.Mem.Mat)
-            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[32, 16], target_memory=pl.Mem.Mat)
+            loaded = pl.tile.load(x, [0, 0], [32, 64], valid_shape=[16, 64], target_memory=pl.Mem.Mat)
+            rhs_tile = pl.tile.load(y, [0, 0], [64, 32], valid_shape=[64, 16], target_memory=pl.Mem.Mat)
             loaded_Left = pl.tile.move(loaded, target_memory=pl.Mem.Left)
             rhs_tile_Right = pl.tile.move(rhs_tile, target_memory=pl.Mem.Right)
-            _product = pl.tile.matmul(loaded_Left, rhs_tile_Right)
+            _product = pl.tile.matmul_mx(loaded_Left, lhs_scale, rhs_tile_Right, rhs_scale)
 
     after = passes.infer_tile_memory_space()(Before)
     ir.assert_structural_equal(after, Expected)

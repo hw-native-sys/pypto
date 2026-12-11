@@ -606,14 +606,11 @@ DataType MatmulAccumulatorDataType(DataType lhs, DataType rhs) {
 }
 
 DataType ValidateMatmulOperandDataTypes(DataType lhs, DataType rhs, const std::string& op_name) {
-  // Second arm: the legacy same-dtype contract. Narrowing it to the table alone
-  // would reject pairs that reach PTOAS today (e.g. INT32 x INT32), so the
-  // tightening is deliberately left out of the mixed-FP8 change.
-  CHECK(backend::FindCubeOperandPair(backend::CubeOpFamily::kMatmul, lhs, rhs) != nullptr || lhs == rhs)
-      << "The operator " << op_name << " requires identical lhs and rhs data types, or one of the mixed "
-      << "pairs the Cube multiplies (" << backend::DescribeCubeOperandPairs(backend::CubeOpFamily::kMatmul)
-      << "), but got " << lhs.ToString() << " and " << rhs.ToString();
-  return MatmulAccumulatorDataType(lhs, rhs);
+  const auto* pair = backend::FindCubeOperandPair(backend::CubeOpFamily::kMatmul, lhs, rhs);
+  CHECK(pair) << "The operator " << op_name << " requires a supported Cube operand pair ("
+              << backend::DescribeCubeOperandPairs(backend::CubeOpFamily::kMatmul) << "), but got "
+              << lhs.ToString() << " x " << rhs.ToString();
+  return pair->accumulator;
 }
 
 bool CubeWritebackSupportsDataType(DataType accumulator, DataType out) {
@@ -2683,6 +2680,41 @@ std::vector<TypePtr> DeduceCallReturnType(const std::vector<VarPtr>& callee_para
   }
 
   return InstantiateCallReturnTypes(callee_params, args, return_types, var_map);
+}
+
+// A packed tile counts byte carriers along BLayout's contiguous axis. Changing
+// that axis must preserve logical rows/columns, not the raw carrier shape:
+// row-major [M,K/2] becomes column-major [M/2,K]. PTOAS expands only the
+// destination's packing axis when declaring the ISA tile.
+void RetargetPackedFp4Geometry(DataType dtype, TileLayout source_layout, TileLayout target_layout,
+                               std::vector<ExprPtr>& shape, TileView& view, const Span& span,
+                               const std::string& op_name) {
+  if (!dtype.IsPackedFp4() || source_layout == target_layout) return;
+  CHECK_SPAN(shape.size() >= 2, span)
+      << op_name << ": changing a packed FP4 packing axis requires at least two dimensions";
+  const size_t old_axis = source_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  const size_t new_axis = target_layout == TileLayout::col_major ? shape.size() - 2 : shape.size() - 1;
+  auto convert = [&](std::vector<ExprPtr>& dims) {
+    if (dims.empty()) return;
+    auto two = std::make_shared<ConstInt>(2, DataType::INDEX, span);
+    auto zero = std::make_shared<ConstInt>(0, DataType::INDEX, span);
+    CHECK_SPAN(DimensionsEqual(MakeFloorMod(dims[new_axis], two, span), zero), span)
+        << op_name << ": packed FP4 layout conversion requires an even extent on the new packing axis";
+    if (auto extent = As<ConstInt>(dims[new_axis])) {
+      dims[new_axis] = std::make_shared<ConstInt>(extent->value_ / 2, extent->dtype(), span);
+    } else {
+      dims[new_axis] = MakeFloorDiv(dims[new_axis], two, span);
+    }
+    if (auto extent = As<ConstInt>(dims[old_axis])) {
+      CHECK_SPAN(extent->value_ <= std::numeric_limits<int64_t>::max() / 2, span)
+          << op_name << ": packed FP4 layout conversion extent overflows int64";
+      dims[old_axis] = std::make_shared<ConstInt>(extent->value_ * 2, extent->dtype(), span);
+    } else {
+      dims[old_axis] = MakeMul(dims[old_axis], two, span);
+    }
+  };
+  convert(shape);
+  convert(view.valid_shape);
 }
 
 // Public shapes count byte carriers. MX arithmetic and scales count values;

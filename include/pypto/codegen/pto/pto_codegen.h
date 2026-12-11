@@ -192,6 +192,11 @@ class PTOCodegen : public CodegenBase {
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
   void Emit(const std::string& line) override;
+  /// Validate the actual instruction after tiling. Dynamic valid extents use device checks.
+  void EmitCubeGuard(const std::string& predicate, const std::string& reason);
+  enum class MxMode { kNone, kGemm, kGemv };
+  void CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, MxMode mx_mode = MxMode::kNone);
+
   std::string GetExprAsCode(const ir::ExprPtr& expr) override;
   [[nodiscard]] std::string GetTypeString(const DataType& dtype) const override;
   int64_t GetConstIntValue(const ir::ExprPtr& expr) const override;
@@ -596,6 +601,10 @@ class PTOCodegen : public CodegenBase {
   void RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
                                       int64_t column_block = 16);
   void RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement);
+  /// A descriptor may be mutated through an earlier IR alias. Return a tile
+  /// type with the proven current static validity, or nullptr if it must be
+  /// queried at runtime.
+  std::shared_ptr<const ir::TileType> GetStaticCubeOperandType(const ir::ExprPtr& operand);
   void RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                   const ir::ExprPtr& cols);
   /// FIXPIPE moves and NZ stores read the live Acc descriptor. Its valid
@@ -1045,7 +1054,8 @@ class PTOCodegen : public CodegenBase {
   void GenerateFunction(const ir::FunctionPtr& func);
   void RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape);
   [[nodiscard]] std::vector<size_t> GetReachingTileShapeDefinitions(const std::string& descriptor,
-                                                                    size_t position) const;
+                                                                    size_t position,
+                                                                    bool* has_undefined_path = nullptr) const;
   void ValidateFixpipeWritebackShapes() const;
   void ValidateFixpipeInsertShapes() const;
 
@@ -1220,6 +1230,8 @@ class PTOCodegen : public CodegenBase {
   /// Per-function mutable state that is reset at the start of each GenerateFunction call.
   struct FunctionState {
     bool buffer_ir = false;
+    bool inside_repeating_shape_loop = false;
+    bool has_unbound_validity_update = false;
     std::shared_ptr<const TileStoragePlan> tile_storage_plan;  ///< Prepared only for Tile IR.
     std::ostringstream constants_section;
     std::ostringstream body_section;
@@ -1274,7 +1286,6 @@ class PTOCodegen : public CodegenBase {
     std::set<std::string> mutable_tile_names;
     /// Seen mutations use emitted descriptor identity, including through aliases.
     std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
-    bool inside_repeating_shape_loop = false;
     /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
     /// whereas independently initialized views of the same storage do not.
     struct NZInsertAlignment {
@@ -1302,6 +1313,8 @@ class PTOCodegen : public CodegenBase {
     };
     std::vector<ShapeNode> shape_nodes{ShapeNode{}};
     size_t shape_position = 0;
+    std::set<const ir::Var*> cube_validity_mutated_bases;
+    std::set<size_t> cube_shape_open_loop_headers;
     std::vector<WritebackShape> writeback_shapes;
     std::vector<ScaledInsertShape> scaled_insert_shapes;
     /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
@@ -1444,6 +1457,9 @@ class PTOCodegen : public CodegenBase {
       nz_insert_sources.clear();
       shape_nodes.assign(1, ShapeNode{});
       shape_position = 0;
+      cube_validity_mutated_bases.clear();
+      has_unbound_validity_update = false;
+      cube_shape_open_loop_headers.clear();
       writeback_shapes.clear();
       scaled_insert_shapes.clear();
       tpop_tile_names.clear();

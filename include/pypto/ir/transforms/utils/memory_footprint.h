@@ -12,7 +12,10 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_MEMORY_FOOTPRINT_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_MEMORY_FOOTPRINT_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "pypto/ir/memory_allocator_policy.h"
 #include "pypto/ir/memory_space.h"
@@ -35,11 +38,46 @@ class SpaceFootprint {
   SpaceFootprint(MemorySpace space, const MemoryAllocatorPolicy& policy, uint64_t reserved_start = 0)
       : space_(space), policy_(&policy), current_addr_(reserved_start) {}
 
+  struct BufferPlacement {
+    size_t index;
+    uint64_t alignment;
+    uint64_t size;
+  };
+
+  /// When a space contains over-aligned buffers, visit them first. Within
+  /// each alignment, place whole blocks before partial blocks to avoid
+  /// padding the final buffer. Size breaks further ties. The same key order
+  /// yields the same high-water mark even if buffer names differ.
+  /// Preserve the original deterministic order in spaces with no such buffers.
+  template <typename Buffer, typename Key>
+  static std::vector<BufferPlacement> OrderBuffers(const std::vector<Buffer>& buffers, Key key) {
+    std::vector<BufferPlacement> ordered;
+    ordered.reserve(buffers.size());
+    bool over_aligned = false;
+    for (size_t i = 0; i < buffers.size(); ++i) {
+      // Computing the key can scan every member of a shared physical buffer.
+      const auto [alignment, size] = key(buffers[i]);
+      ordered.push_back({i, alignment, size});
+      over_aligned |= alignment > 1;
+    }
+    if (over_aligned) {
+      std::sort(ordered.begin(), ordered.end(), [](const BufferPlacement& lhs, const BufferPlacement& rhs) {
+        if (lhs.alignment != rhs.alignment) return lhs.alignment > rhs.alignment;
+        const auto lhs_tail = lhs.size % lhs.alignment;
+        const auto rhs_tail = rhs.size % rhs.alignment;
+        if (lhs_tail != rhs_tail) return lhs_tail < rhs_tail;
+        if (lhs.size != rhs.size) return lhs.size > rhs.size;
+        return lhs.index < rhs.index;
+      });
+    }
+    return ordered;
+  }
+
   /// Reserve one physical buffer of `slot_size` bytes. Returns its base address and advances the
   /// high-water mark past it. `slot_size` is the buffer's largest member (a base-group's slot size).
-  [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size) {
-    const uint64_t base = current_addr_;
-    current_addr_ = policy_->AlignAddress(current_addr_ + slot_size, space_);
+  [[nodiscard]] uint64_t OpenBuffer(uint64_t slot_size, uint64_t alignment = 1) {
+    const uint64_t base = (current_addr_ + alignment - 1) & ~(alignment - 1);
+    current_addr_ = policy_->AlignAddress(base + slot_size, space_);
     return base;
   }
 

@@ -448,10 +448,16 @@ def test_both_forms_write_exactly_the_destination_valid_rectangle(name):
         "rhs", ir.MemorySpace.Right, [64, 32], DataType.FP16, valid_shape=[64, 24]
     )
     assert isinstance(internal_call(name, narrower_product).type, ir.VoidType)
-    uncovered_k = matmul_args()
-    uncovered_k[1] = matrix_var("rhs", ir.MemorySpace.Right, [64, 32], DataType.FP16, valid_shape=[48, 32])
-    with pytest.raises(ValueError, match="rhs valid K to cover lhs valid K"):
-        internal_call(name, uncovered_k)
+
+
+@pytest.mark.parametrize("name", ["buffer.matmul", "buffer.matmul_acc"])
+@pytest.mark.parametrize("lhs_k,rhs_k", [(64, 48), (48, 64)])
+def test_matmul_rejects_unequal_valid_k(name, lhs_k, rhs_k):
+    args = matmul_args()
+    args[0] = matrix_var("lhs", ir.MemorySpace.Left, [16, 64], DataType.FP16, valid_shape=[16, lhs_k])
+    args[1] = matrix_var("rhs", ir.MemorySpace.Right, [64, 32], DataType.FP16, valid_shape=[rhs_k, 32])
+    with pytest.raises(ValueError, match="matching valid K"):
+        internal_call(name, args)
 
 
 def extract_args(

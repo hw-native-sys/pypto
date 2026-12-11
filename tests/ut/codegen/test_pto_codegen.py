@@ -414,11 +414,11 @@ def test_pto_codegen_mat_tile_uses_col_major_blayout():
         assert "slayout=row_major" in line, f"Expected row_major slayout for Mat tile, got: {line}"
 
 
-def test_pto_codegen_matmul_accepts_rhs_valid_k_containment():
-    """Codegen accepts lhs K=255 inside a physically compatible rhs K=256 window."""
+def test_pto_codegen_matmul_accepts_matching_partial_valid_k():
+    """Both operands use K=255 inside physical tiles with K=256."""
 
     @pl.program
-    class AsymmetricMatmulProgram:
+    class PartialKMatmulProgram:
         @pl.function(type=pl.FunctionType.InCore)
         def f(
             self,
@@ -438,9 +438,7 @@ def test_pto_codegen_matmul_accepts_rhs_valid_k_containment():
                 valid_shape=[16, 255],
                 target_memory=pl.MemorySpace.Mat,
             )
-            rhs_mat: pl.Tile[[256, 16], pl.FP16, pl.MemorySpace.Mat] = pl.load(
-                rhs, [0, 0], [256, 16], target_memory=pl.MemorySpace.Mat
-            )
+            rhs_mat = pl.load(rhs, [0, 0], [256, 16], valid_shape=[255, 16], target_memory=pl.MemorySpace.Mat)
             lhs_left = pl.move(lhs_mat, target_memory=pl.MemorySpace.Left)
             rhs_right = pl.move(rhs_mat, target_memory=pl.MemorySpace.Right)
             result: pl.Tile[
@@ -451,7 +449,7 @@ def test_pto_codegen_matmul_accepts_rhs_valid_k_containment():
             ] = pl.matmul(lhs_left, rhs_right)
             return pl.store(result, [0, 0], output)
 
-    mlir_code = _generate_default_mlir(AsymmetricMatmulProgram)
+    mlir_code = _generate_default_mlir(PartialKMatmulProgram)
     assert "pto.tmatmul" in mlir_code
 
 

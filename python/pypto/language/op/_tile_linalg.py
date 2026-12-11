@@ -470,7 +470,7 @@ def gemv_mx(
     """Multiply a one-row MX tile by an MX matrix on Ascend950.
 
     FP8E4M3FN and FP8E5M2 are supported independently on an FP8 pair.
-    Packed FP4E2M1X2 and FP4E1M2X2 pairs require full valid K and N.
+    Packed FP4E2M1X2 and FP4E1M2X2 pairs can use a shorter valid K or N.
     Valid K must be a positive multiple of 64; scales cover it in groups of 32.
 
     Args:
@@ -539,7 +539,7 @@ def gemv_mx_bias(
         lhs_scale: Left scale tile as in :func:`gemv_mx`.
         rhs: Right matrix as in :func:`gemv_mx`.
         rhs_scale: Right scale tile as in :func:`gemv_mx`.
-        bias: FP32 tile with one row and the same physical and valid N as the output.
+        bias: FP32 row whose valid columns cover the output.
         acc_phase: Producer-side unit-flag phase. Consume ``pl.AccPhase.Final``
             with a matching ``pl.STPhase.Final`` store in the same straight-line region.
 
@@ -567,8 +567,7 @@ def gemv(lhs: Tile, rhs: Tile, acc_phase: AccPhase = AccPhase.Unspecified) -> Ti
     On Ascend950 the lhs needs a whole 512-byte block of physical K, because the
     Mat-to-Left extract of a single row is a vector load: physical K must be a
     multiple of ``512 / dtype_bytes`` -- 512 for a 1-byte operand, 256 for 2-byte,
-    128 for 4-byte. Logical (valid) K carries no such restriction. Narrowing the
-    *output* columns is not yet supported there; keep ``N`` fully valid.
+    128 for 4-byte. Logical (valid) K and N can be shorter than their physical extents.
 
     Args:
         lhs: Row vector tile [1, K]

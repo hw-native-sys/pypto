@@ -349,11 +349,11 @@ class TestTensorMatmulMx:
         "operand,shape,message",
         [
             (2, [64, 96], "matching K"),
-            (2, [128, 48], "logical N divisible by 64"),
+            (2, [128, 45], "N divisible by 16"),
             (1, [32, 2], "lhs_scale shape"),
             (3, [4, 96], "rhs_scale shape"),
             (0, [24, 64], "M divisible by 16"),
-            (0, [16, 64], "logical M divisible by 32"),
+            (0, [16, 64], "lhs_scale shape"),
             (0, [32, 48], "matching K"),
         ],
     )
@@ -765,11 +765,15 @@ class TestMatmulMxTypes:
         with pytest.raises(ValueError, match=r"valid_shape rank \(1\) must match.*rank \(2\)"):
             ir.op.tile.matmul_mx_bias(*operands, _tile("bias", [1, 32], DataType.FP32, valid_shape=[1]), span)
 
-    def test_rejects_bias_valid_mismatch(self):
+    def test_bias_row_covers_valid_output(self):
         span = ir.Span.unknown()
         lhs, lhs_scale, rhs, rhs_scale = self._mx_operands(span, valid=(8, 64, 16))
-        bias = _tile("bias", [1, 32], DataType.FP32, valid_shape=[1, 32])
-        with pytest.raises(ValueError, match="bias valid cols"):
+        wide = _tile("wide", [1, 64], DataType.FP32, valid_shape=[1, 48])
+        assert isinstance(
+            ir.op.tile.matmul_mx_bias(lhs, lhs_scale, rhs, rhs_scale, wide, span).type, ir.TileType
+        )
+        bias = _tile("bias", [1, 32], DataType.FP32, valid_shape=[1, 8])
+        with pytest.raises(ValueError, match="bias valid N"):
             ir.op.tile.matmul_mx_bias(lhs, lhs_scale, rhs, rhs_scale, bias, span)
 
 
@@ -898,6 +902,19 @@ def test_gemv_mx_accepts_unsigned_constant_valid_row():
     assert isinstance(ir.op.tile.gemv_mx(narrowed_lhs, lhs_scale, rhs, rhs_scale).type, ir.TileType)
 
 
+@pytest.mark.parametrize("dtype", [pl.FP32, pl.FP16, pl.INT8, pl.FP8E4M3FN, pl.FP4E2M1X2])
+def test_single_row_mat_to_left_checks_transfer_bytes(dtype):
+    block = 512 // dtype.get_byte()
+    row_view = ir.TileView(blayout=ir.TileLayout.row_major, slayout=ir.TileLayout.none_box)
+    for width in (block // 2, block):
+        mat = ir.Var("mat", ir.TileType([1, width], dtype, None, row_view, pl.Mem.Mat), ir.Span.unknown())
+        if width < block:
+            with pytest.raises(ValueError, match="padded to a multiple of 512 bytes"):
+                ir.op.tile.move(mat, target_memory=pl.Mem.Left)
+        else:
+            assert isinstance(ir.op.tile.move(mat, target_memory=pl.Mem.Left).type, ir.TileType)
+
+
 @pytest.mark.parametrize("dtype", [pl.FP4E2M1X2, pl.FP4E1M2X2])
 def test_packed_fp4_left_one_row_reserved_for_gemv_vector(dtype):
     span = ir.Span.unknown()
@@ -905,6 +922,10 @@ def test_packed_fp4_left_one_row_reserved_for_gemv_vector(dtype):
     mat = ir.Var("mat", ir.TileType([2, 512], dtype, None, row_view, pl.Mem.Mat), span)
     with pytest.raises(ValueError, match="cannot produce a one-row packed FP4 Left tile from a matrix"):
         ir.op.tile.move(mat, target_memory=pl.Mem.Left)
+    # The source window has two logical rows, but ND-to-Left repacking
+    # halves the carrier-row count. This must not become the GEMV encoding.
+    with pytest.raises(ValueError, match="cannot produce a one-row packed FP4 Left tile from a matrix"):
+        ir.op.tile.extract(mat, 0, 0, [2, 128], target_memory=pl.Mem.Left)
 
     boxed_view = ir.TileView(blayout=ir.TileLayout.col_major, slayout=ir.TileLayout.row_major)
     lhs = ir.Var("lhs", ir.TileType([32, 128], dtype, None, boxed_view, pl.Mem.Left), span)

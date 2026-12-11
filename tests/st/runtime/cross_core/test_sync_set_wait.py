@@ -185,10 +185,11 @@ def sync_set_wait_odd_last_axis(
             valid_shape=[LR_ROWS, LR_COLS],
             target_memory=pl.Mem.Mat,
         )
-        weight_mat: pl.Tile[[LR_CUBE_COLS, LR_OUTPUT_COLS], pl.FP16, pl.Mem.Mat] = pl.load(
+        weight_mat = pl.load(
             weight,
             [0, 0],
             [LR_CUBE_COLS, LR_OUTPUT_COLS],
+            valid_shape=[LR_COLS, LR_OUTPUT_COLS],
             target_memory=pl.Mem.Mat,
         )
         transfer_left = pl.move(transfer_mat, target_memory=pl.Mem.Left)

@@ -859,6 +859,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     Emit(std::string(conversion->native_op) + " " +
          BufferInsOutsClause({call->args_.begin(), call->args_.end() - 1}, call->args_.back(), attributes));
   } else if (ir::IsOp(call, "buffer.matmul") || ir::IsOp(call, "buffer.matmul_acc")) {
+    CheckCubeInstruction(call, 0, 1);
     // The accumulating form names its destination as the running-sum input:
     // PTOAS requires ins(acc) and outs to be the same tile.
     const bool accumulate = ir::IsOp(call, "buffer.matmul_acc");

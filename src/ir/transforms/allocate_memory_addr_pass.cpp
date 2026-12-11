@@ -395,7 +395,8 @@ RelativeMemRefOffsets FoldRelativeMemRefOffsets(const std::vector<MemRefWithSpac
 std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
     const std::vector<MemRefWithSpace>& memrefs, const ReserveBufferResolution& reserve_resolution,
     const MemoryAllocatorPolicy& policy, const std::map<const Var*, uint64_t>& reserved_alloc_sizes,
-    const RelativeMemRefOffsets& relative_offsets, const std::string& func_name) {
+    const RelativeMemRefOffsets& relative_offsets, const std::set<const Var*>& mx_bases,
+    const std::string& func_name) {
   const ReservedEndBySpace& reserved_end_by_space = reserve_resolution.reserved_end_by_space;
   // Group MemRefs by memory space
   std::unordered_map<MemorySpace, std::vector<MemRefPtr>> space_to_memrefs;
@@ -432,10 +433,9 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       reserved_start = reserved_it->second;
     }
     SpaceFootprint footprint(space, policy, reserved_start);
-    for (const Var* base_key : base_order) {
+    auto buffer_capacity = [&](const Var* base_key) {
       const auto& group = base_groups.at(base_key);
-
-      // Slot size = max member.size_.  The root MemRef (byte_offset == 0) is
+      // Slot size = max member.size_. The root MemRef (byte_offset == 0) is
       // sized to the full alloc; views are sub-regions and never exceed it.
       uint64_t slot_size = 0;
       for (const auto& ref : group) {
@@ -451,8 +451,15 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       if (declared_size != reserved_alloc_sizes.end()) {
         buffer_size = std::max(buffer_size, declared_size->second);
       }
+      return buffer_size;
+    };
+    auto allocation_key = [&](const Var* key) {
+      return std::make_pair(mx_bases.count(key) ? kMxFp8OperandAlignment : uint64_t{1}, buffer_capacity(key));
+    };
+    for (const auto& placement : SpaceFootprint::OrderBuffers(base_order, allocation_key)) {
+      const auto& group = base_groups.at(base_order[placement.index]);
       // Reserve this base-group's physical buffer; base_addr is where its members land.
-      const uint64_t base_addr = footprint.OpenBuffer(buffer_size);
+      const uint64_t base_addr = footprint.OpenBuffer(placement.size, placement.alignment);
 
       // Bump the whole group to `current_addr`, then preserve each member's
       // own offset within the slot: new byte_offset = base_addr + old offset.
@@ -637,8 +644,9 @@ FunctionPtr TransformAllocateMemoryAddr(const FunctionPtr& func) {
       const auto capacity = allocation_sizes.find(memory->base_.get());
       if (capacity != allocation_sizes.end()) reserved_sizes[memory->base_.get()] = capacity->second;
     }
-    memref_pairs = AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes,
-                                           relative_offsets, func->name_);
+    memref_pairs =
+        AllocateMemoryAddresses(memrefs, reserve_resolution, *policy, reserved_sizes, relative_offsets,
+                                memref_collectors::CollectMxFp8Bases(func->body_), func->name_);
   }
 
   if (memref_pairs.empty() && reserve_resolution.resolved_bases.empty()) {

@@ -279,7 +279,7 @@ buffer.extract(src, row, col, dst) : Void             # static-shape window copy
 
 Operands are rank-2 `[M, K] x [K, N] -> [M, N]` physical descriptors with
 identical FP16, BF16, FP32 or INT8 operand types and the matching FP32/INT32
-accumulator. Static rhs valid K must cover lhs valid K. Both forms write exactly
+accumulator. The two valid K extents must match. Both forms write exactly
 the product rectangle (lhs valid rows by rhs valid columns), and a static
 destination's valid extents must equal it, as PTOAS requires. `buffer.matmul`
 overwrites that rectangle; `buffer.matmul_acc` adds to it in place and has no

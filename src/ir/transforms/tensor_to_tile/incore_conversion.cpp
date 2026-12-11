@@ -277,11 +277,26 @@ int64_t ResolveCubeNAlignment(const CallPtr& call, const InputSpaceReq& req, siz
 std::pair<int64_t, size_t> ResolveBoxedAxis(const CallPtr& call,
                                             const std::unordered_map<size_t, InputSpaceReq>& input_reqs,
                                             size_t idx, const InputSpaceReq& req) {
+  // MX FP4 dimensions in GM count byte carriers. The Cube boxes logical values
+  // after the Mat load repacks them along its contiguous axis.
+  auto input = AsTensorTypeLike(call->args_[idx]->GetType());
+  if (input && input->dtype_.IsPackedFp4() && IsOp(call, "tensor.matmul_mx")) {
+    const bool dn = input->tensor_view_ && input->tensor_view_->layout == TensorLayout::DN;
+    // DN stages into ZN, ND into NZ. The crossover orientation puts M or N
+    // on the 64-value axis of the Mat fractal (32 carriers in the GM view).
+    if ((idx == 0 && dn) || (idx == 2 && !dn)) return {32, idx == 0 ? 0 : 1};
+    return {0, 0};
+  }
   if (req.cube_m_axis) {
     return {ResolveCubeMAlignment(call, input_reqs, req.m_align_from_arg.value_or(idx)),
             CubeMAxis(call, req)};
   }
   if (req.cube_n_axis) {
+    if (req.n_extent_from_arg && *req.n_extent_from_arg < idx) {
+      const auto data = As<ShapedType>(call->args_[*req.n_extent_from_arg]->GetType());
+      // FP4 extraction trims the padded Mat payload to the scale's logical N.
+      if (data && data->dtype_.IsPackedFp4()) return {0, 0};
+    }
     return {ResolveCubeNAlignment(call, req, idx), CubeNAxis(call, req)};
   }
   return {0, 0};
