@@ -36,6 +36,7 @@
 #include "pypto/core/common.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/acc_push_epilogue.h"
+#include "pypto/ir/call_tensor_shape.h"
 #include "pypto/ir/comm.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -2749,10 +2750,20 @@ void BindIR(nb::module_& m) {
   ir.def("make_call_result_type", &MakeCallResultType, nb::arg("return_types"), nb::arg("is_submit") = false,
          "Pack declared results into a Call or Submit type without flattening nested tuples.");
 
-  ir.def("deduce_call_return_type", &DeduceCallReturnType, nb::arg("callee_params"), nb::arg("args"),
-         nb::arg("return_types"), nb::arg("is_inline") = false,
-         "Deduce return types for a cross-function call by substituting "
-         "dynamic shape variables from callee params with actual arg shapes.");
+  ir.def(
+      "deduce_call_return_type",
+      [](const std::vector<VarPtr>& params, const std::vector<ExprPtr>& args,
+         const std::vector<TypePtr>& returns, bool is_inline, const FunctionPtr& callee,
+         bool worker_dispatch) {
+        if (callee) {
+          auto error = FindCallTensorShapeError(params, args, *callee, worker_dispatch);
+          CHECK(!error) << "Tensor call argument shape mismatch: " << error->message;
+        }
+        return DeduceCallReturnType(params, args, returns, is_inline);
+      },
+      nb::arg("callee_params"), nb::arg("args"), nb::arg("return_types"), nb::arg("is_inline") = false,
+      nb::arg("callee") = nullptr, nb::arg("worker_dispatch") = false,
+      "Validate a resolved tensor call and recover return types from its argument shapes.");
 }
 
 }  // namespace python

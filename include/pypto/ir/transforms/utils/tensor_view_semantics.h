@@ -113,6 +113,10 @@ constexpr int64_t kNzC0SizeBit = kNzC0SizeByte * 8;
 /// enforces this exactly — ``user-specified layout=nz requires a rank-5 view``.
 constexpr size_t kNzBlockedRank = 5;
 
+/// Set by BlockNzTensorViews when a function's NZ parameters are in physical
+/// coordinates. A logical rank-five panel may also end in [16, c0].
+inline constexpr char kNzBlockedAttr[] = "nz_tensor_views_blocked";
+
 /// Gate a logical NZ rank to the window that has a canonical blocked form.
 ///
 /// pto-isa declares NZ at a fixed rank-5 arity ``<B, C/c0, R/16, 16, c0>`` with

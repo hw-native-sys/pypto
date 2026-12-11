@@ -522,8 +522,8 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     // is the intent, not an oversight.
     //
     // The cost is that the signature below carries whichever shape the first
-    // call site happened to have, and nothing in the pipeline checks a later
-    // call's argument shapes against its callee's parameters. That is safe only
+    // call site happened to have. The descriptor-driven template validates
+    // operands at the public op rather than specializing its ABI by shape. That is safe only
     // because everything the signature actually feeds downstream is pinned
     // elsewhere:
     //

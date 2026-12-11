@@ -1556,14 +1556,14 @@ class TestOrchestration:
             @pl.function(type=pl.FunctionType.AIV)
             def kernel_add(
                 self,
-                a: pl.Tensor[[16, 16], pl.FP32],
-                b: pl.Tensor[[16, 16], pl.FP32],
-                output: pl.Out[pl.Tensor[[16, 16], pl.FP32]],
-            ) -> pl.Tensor[[16, 16], pl.FP32]:
+                a: pl.Tensor[[64, 128], pl.FP32],
+                b: pl.Tensor[[64, 128], pl.FP32],
+                output: pl.Out[pl.Tensor[[64, 128], pl.FP32]],
+            ) -> pl.Tensor[[64, 128], pl.FP32]:
                 a_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(a, [0, 0], [16, 16])
                 b_tile: pl.Tile[[16, 16], pl.FP32] = pl.load(b, [0, 0], [16, 16])
                 result: pl.Tile[[16, 16], pl.FP32] = pl.add(a_tile, b_tile)
-                out: pl.Tensor[[16, 16], pl.FP32] = pl.store(result, [0, 0], output)
+                out: pl.Tensor[[64, 128], pl.FP32] = pl.store(result, [0, 0], output)
                 return out
 
             @pl.function(type=pl.FunctionType.Orchestration)

@@ -161,30 +161,33 @@ class Tile2DStoreTo3DProgram:
         return out
 
 
+OUTPUT_ROWS = pl.dynamic("OUTPUT_ROWS")
+
+
 @pl.program
 class TensorAssemble2DTo3DProgram:
     """2D tensor.create assembled into 3D target with shape padding.
 
     Exercises FuseCreateAssembleToSlice: the pass fuses tensor.create([4, 16])
     + tensor.assemble(out[2, 4, 16], ..., [b, 0, 0]) into tensor.slice with
-    shape [1, 4, 16] (padded with leading 1 to match target rank).
+    shape [1, 4, 16] and drop_dims=[0] to preserve the kernel output rank.
     Regression test for #1006.
     """
 
     @pl.function(type=pl.FunctionType.InCore)
     def compute(
         self,
-        x: pl.Tensor[[4, 16], pl.FP32],
-        out: pl.Out[pl.Tensor[[4, 16], pl.FP32]],
-    ) -> pl.Tensor[[4, 16], pl.FP32]:
-        t: pl.Tile[[4, 16], pl.FP32] = pl.load(x, [0, 0], [4, 16])
+        x: pl.Tensor[[8, 16], pl.FP32],
+        out: pl.Out[pl.Tensor[[OUTPUT_ROWS, 16], pl.FP32]],
+    ) -> pl.Tensor[[OUTPUT_ROWS, 16], pl.FP32]:
+        t: pl.Tile[[4, 16], pl.FP32] = pl.load(x, [OUTPUT_ROWS - 1, 0], [4, 16])
         out = pl.store(t, [0, 0], out)
         return out
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def orch(
         self,
-        x: pl.Tensor[[4, 16], pl.FP32],
+        x: pl.Tensor[[8, 16], pl.FP32],
         out: pl.Out[pl.Tensor[[2, 4, 16], pl.FP32]],
     ) -> pl.Tensor[[2, 4, 16], pl.FP32]:
         for b in pl.range(2):
@@ -314,7 +317,7 @@ class TensorAssemble2DTo3DTestCase(PTOTestCase):
 
     def define_tensors(self) -> list[TensorSpec]:
         return [
-            TensorSpec("x", [4, 16], DataType.FP32, init_value=torch.rand),
+            TensorSpec("x", [8, 16], DataType.FP32, init_value=torch.rand),
             TensorSpec("out", [2, 4, 16], DataType.FP32, is_output=True),
         ]
 
@@ -323,7 +326,7 @@ class TensorAssemble2DTo3DTestCase(PTOTestCase):
 
     def compute_expected(self, tensors, params=None):
         for b in range(2):
-            tensors["out"][b, :, :] = tensors["x"]
+            tensors["out"][b, :, :] = tensors["x"][3:7, :]
 
 
 # --- Tests ---
