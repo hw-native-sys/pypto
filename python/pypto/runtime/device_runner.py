@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -134,6 +136,12 @@ def _generated_cache_identity(kernel: dict[str, Any]) -> str | int:
     return external_source_digest([kernel["source"]], metadata=(repr(contract),), include_dirs=key[3])[:24]
 
 
+def _compile_options_identity(compiler: KernelCompiler, core_type: str) -> str:
+    """Separate binaries by the SDK's effective compile flags, including feature defines."""
+    flags = compiler.sdk.incore_compile_cache_token(core_type)["flags"]
+    return hashlib.sha256(json.dumps(flags, separators=(",", ":")).encode()).hexdigest()[:24]
+
+
 def _kernel_cache_file(
     cache_dir: Path,
     kernel: dict[str, Any],
@@ -169,7 +177,8 @@ def _kernel_cache_file(
     if helpers:
         identity = compiler.vpto_cache_identity(helpers, kernel["core_type"], snapshot=helper_snapshot)
         path = path.with_name(f"{path.stem}_vpto_{identity[:24]}{path.suffix}")
-    return path
+    options = _compile_options_identity(compiler, kernel["core_type"])
+    return path.with_name(f"{path.stem}_options_{options}{path.suffix}")
 
 
 def _clean_git_revision(repo_root: Path) -> tuple[bool, str | None]:
@@ -299,9 +308,8 @@ def _compile_single_kernel(
 ) -> tuple[bytes, bytes]:
     """Compile a single incore kernel with binary caching.
 
-    Generated sources use a cached ``.o``/``.so`` alongside the artifact
-    source. External sources never use sidecars: their final binary cache key
-    includes source/include contents, core type, platform, and function id.
+    Generated sources use source- and SDK-option-keyed ``.o``/``.so`` sidecars.
+    External sources use only the final binary cache, which also tracks includes.
     For hardware platforms, extracts the ``.text`` section to produce the
     final kernel binary.
 
@@ -351,13 +359,17 @@ def _compile_single_kernel(
     # Templates and external sources keep per-registration compilation contracts.
     # Neither may race on a source-adjacent output when signatures differ.
     is_external = bool(kernel.get("external", False) or kernel.get("builtin", False))
-    output_file = None if is_external else source.with_suffix(ext)
-    if _generated_code_key(kernel) is not None:
-        output_file = source.with_name(f"{source.stem}_{_generated_cache_identity(kernel)}{ext}")
-    # Helper builds use only the final content/toolchain-keyed cache. Legacy
-    # source-adjacent outputs do not prove which helper objects they contain.
-    if helpers or text_only:
-        output_file = None
+    stem = (
+        f"{source.stem}_{_generated_cache_identity(kernel)}"
+        if _generated_code_key(kernel) is not None
+        else source.stem
+    )
+    # External sources and VF helpers use only their final keyed cache.
+    output_file = (
+        None
+        if is_external or helpers or text_only
+        else source.with_name(f"{stem}_options_{_compile_options_identity(compiler, core_type)}{ext}")
+    )
 
     # Resolve the publication key before compilation. For VF helpers this also
     # freezes the source snapshots consumed by KernelCompiler; re-reading paths

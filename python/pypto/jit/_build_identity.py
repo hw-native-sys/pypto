@@ -443,7 +443,7 @@ def _local_builds(
     compiler: Any, runtime_name: str, pypto_sources: list[tuple[str, str]]
 ) -> tuple[ComponentInputs, ComponentInputs, ComponentInputs, ComponentInputs]:
     """Identify the actual imports, selected tools and resolver-selected ISA."""
-    from ._toolchain import _cann_install_version, _executable, _run  # noqa: PLC0415
+    from ._toolchain import _cann_install_version, _executable, _incore_compile_options, _run  # noqa: PLC0415
 
     if sys.platform != "linux":
         raise ValueError(f"Unsupported build identity platform: {sys.platform}")
@@ -464,7 +464,12 @@ def _local_builds(
         raise ValueError(f"Runtime source build revision is unavailable: {root}")
     metadata_path = root / "build/lib/pto_isa_build.json"
     runtime_build = metadata_path.read_bytes() if metadata_path.is_file() else None
-    device: list[Any] = [_compiler_identity(compiler._orchestration_toolchain(runtime_name).cxx_path, root)]
+    # A CANN build version does not cover the SDK's per-invocation defines.
+    # Include the same options as compile_incore before reusing READY ELFs.
+    device: list[Any] = [
+        _compiler_identity(compiler._orchestration_toolchain(runtime_name).cxx_path, root),
+        _incore_compile_options(compiler),
+    ]
     if compiler.platform == "a5":
         device.append(_compiler_identity(compiler.sdk.host_gxx.cxx_path, root))
     if compiler.platform.endswith("sim"):

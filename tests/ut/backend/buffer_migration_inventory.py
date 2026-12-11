@@ -418,12 +418,10 @@ MIGRATION_FAMILIES = (
             "pld.system.rank",
             "pld.system.nranks",
         ),
+        # Explicit Tile sessions/defer have an A3 RDMA emitter and an A5 URMA
+        # emitter. Native wait and the Tensor transfer callbacks remain A5-only.
         a5_only=frozenset(
             {
-                "pld.system.make_session",
-                "pld.tile.get_async",
-                "pld.tile.put_async",
-                "pld.system.defer_wait_event",
                 "pld.system.wait_event",
                 "pld.tensor.get_async",
                 "pld.tensor.put_async",

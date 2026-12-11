@@ -37,7 +37,7 @@ Typical use sites for ``world_size``:
 from collections.abc import Sequence
 
 from pypto.ir.op.distributed import system_ops as _ir_system
-from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar
+from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Scalar, Tile
 from pypto.pypto_core.ir import Call, CommEngine, NotifyOp, WaitCmp
 
 from ..typing.comm_ctx import CommCtx
@@ -45,22 +45,27 @@ from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap
 
 
-def make_session(comm_ctx: CommCtx, *, engine: CommEngine = CommEngine.URMA) -> AsyncSession:
+def make_session(
+    comm_ctx: CommCtx, scratch: Tile | None = None, *, engine: CommEngine = CommEngine.URMA
+) -> AsyncSession:
     """Create an AIV-local communication session that PUT and GET can reuse across peers.
 
     Args:
         comm_ctx: Communication context identifying the workspace.
-        engine: Communication engine. Currently only URMA is supported.
+        engine: URMA on A5, or RDMA on A3.
+        scratch: Required for RDMA: an explicit UINT8 Vec tile of shape [1, 512],
+            reused by every submission on this session. Omit for URMA.
 
     Returns:
         An async session shared by submissions from this AIV.
     """
-    return AsyncSession(expr=_ir_system.make_session(_unwrap(comm_ctx), engine=engine))
+    return AsyncSession(expr=_ir_system.make_session(_unwrap(comm_ctx), _unwrap(scratch), engine=engine))
 
 
 def wait_event(event: AsyncEvent, session: AsyncSession | None = None) -> Scalar:
     """Wait in the issuing kernel for a distributed PUT or GET to complete.
 
+    RDMA currently supports defer_wait_event only; native waiting is not exposed.
     This IR operation requires a synchronous event-wait lowering. Query
     ``pl.capabilities.is_supported("pld.system.wait_event", backend)`` before use.
 

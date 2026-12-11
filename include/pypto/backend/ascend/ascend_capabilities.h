@@ -29,6 +29,7 @@
 namespace pypto::backend {
 namespace ascend_capabilities {
 inline constexpr std::string_view kUrmaAsync = "ascend.urma_async";
+inline constexpr std::string_view kRdmaAsync = "ascend.rdma_async";
 inline constexpr std::string_view kCcuCollective = "ascend.ccu_collective";
 inline constexpr std::string_view kManualBufferToken = "ascend.manual_buffer_token";
 inline constexpr std::string_view kDirectPeerPush = "ascend.direct_peer_push";

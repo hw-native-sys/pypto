@@ -46,6 +46,7 @@
 #include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -54,6 +55,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
@@ -62,6 +64,7 @@
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/async_completion.h"
 
 namespace pypto {
 namespace ir {
@@ -78,12 +81,66 @@ struct ScratchSpec {
   const char* prefix;
   int64_t elements;
   DataType dtype;
-  bool (*matches)(const CallPtr&);
+  std::function<bool(const CallPtr&)> matches;
   // Scatter scratch precedes the payload; pipe workspaces use the trailing ABI slot.
   bool prepend = false;
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,
                                op_predicates::IsInitializePipe};
+
+// Bind the user's existing UB allocation to every RDMA submit before memory
+// planning. No allocation or session is synthesized. Resolve once per function
+// so session aliases and repeated submissions retain linear analysis cost.
+class SessionScratchBinder : public IRMutator {
+ public:
+  explicit SessionScratchBinder(const FunctionPtr& func)
+      : definitions_(func->body_), incore_(IsInCoreType(func->func_type_)) {}
+
+ private:
+  ExprPtr VisitExpr_(const CallPtr& op) override {
+    auto call = As<Call>(IRMutator::VisitExpr_(op));
+    if (IsOp(call, "pld.system.make_session") &&
+        call->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+      CHECK_SPAN(incore_, call->span_) << "RDMA sessions require InCore execution";
+      const auto scratch = As<TileType>(call->args_[1]->GetType());
+      CHECK_SPAN(scratch && scratch->GetMemorySpace() == MemorySpace::Vec, call->span_)
+          << "RDMA make_session scratch must be a UINT8 Vec tile [1, 512]";
+    }
+    if (!IsOp(call, "pld.tile.put_async") && !IsOp(call, "pld.tile.get_async")) return call;
+    const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+    if (!builder || builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA)) return call;
+    INTERNAL_CHECK_SPAN(builder->args_.size() == 2, call->span_)
+        << "RDMA make_session requires explicit scratch";
+    auto args = call->args_;
+    if (args.size() == 4)
+      args.push_back(builder->args_[1]);
+    else
+      args[4] = builder->args_[1];
+    return std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_, call->GetType(),
+                                  call->span_);
+  }
+  AsyncHandleDefinitions definitions_;
+  bool incore_;
+};
+
+class UrmaTransferFinder : public IRVisitor {
+ public:
+  UrmaTransferFinder(const FunctionPtr& func, std::unordered_set<const Call*>& calls)
+      : definitions_(func->body_), calls_(calls) {}
+
+ private:
+  void VisitExpr_(const CallPtr& op) override {
+    if (IsOp(op, "pld.tile.put_async") || IsOp(op, "pld.tile.get_async")) {
+      const auto builder = As<Call>(definitions_.Resolve(op->args_[3]).value);
+      if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kURMA)) {
+        calls_.insert(op.get());
+      }
+    }
+    IRVisitor::VisitExpr_(op);
+  }
+  AsyncHandleDefinitions definitions_;
+  std::unordered_set<const Call*>& calls_;
+};
 
 class ScratchUseFinder : public IRVisitor {
  public:
@@ -507,15 +564,30 @@ Pass InjectGMPipeBuffer() {
     const auto* backend = PassContext::CurrentBackend();
     const auto* cc = backend->GetExtension<backend::AscendCrossCoreSpec>();
     const auto* urma = backend->GetExtension<backend::AscendUrmaSpec>();
-    bool changed = cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
+    bool changed = false;
+    for (auto& func : functions) {
+      if (!func->body_) continue;
+      auto body = SessionScratchBinder(func).VisitStmt(func->body_);
+      if (body != func->body_) {
+        auto updated = MutableCopy(func);
+        updated->body_ = std::move(body);
+        func = std::move(updated);
+        changed = true;
+      }
+    }
+    changed |= cc && cc->requires_gm_pipe_buffer && InjectScratchInPlace(functions, kPipeScratch);
     const auto bytes = urma ? urma->scatter_scratch_bytes : 0;
     if (bytes > 0) {
+      std::unordered_set<const Call*> urma_calls;
+      for (const auto& func : functions) {
+        if (func->body_) UrmaTransferFinder(func, urma_calls).VisitStmt(func->body_);
+      }
       changed |= InjectScratchInPlace(
           functions, {backend::kUrmaScatterScratchParam, "urma_scatter_scratch_", bytes, DataType::UINT8,
-                      [](const CallPtr& op) {
+                      [&urma_calls](const CallPtr& op) {
                         // One shared scratch serves both directions: the slot is per
                         // physical AIV and a Gather pair fits the same 64-byte line.
-                        return IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async");
+                        return urma_calls.count(op.get()) != 0;
                       },
                       true});
     }

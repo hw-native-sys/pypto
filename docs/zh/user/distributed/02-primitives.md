@@ -359,3 +359,17 @@ for peer in pl.range(nranks):
 - [01-collectives](01-collectives.md) — 基于这些原语构建的集合通信
 - [03-execution](03-execution.md) — DistributedWorker 生命周期
 - [04-debugging](04-debugging.md) — 常见故障模式
+
+## A3 RDMA 显式 Tile 与 defer
+
+显式创建 scratch tile，在构造 session 时传入一次：
+
+```python
+scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+pair = pld.tile.get_async(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+PUT 使用 `pld.tile.put_async`。窗口约束、scratch 生命周期、完成语义及专项验收流程见
+[RDMA 异步接口](../../dev/distributed_async.md#a3-rdma-显式-tile-与-defer)。

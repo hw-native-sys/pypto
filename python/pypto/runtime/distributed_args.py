@@ -77,8 +77,10 @@ def validate_window_use(
             raise ValueError(f"window {name!r} requires mapped peers")
         if owner._memory_source == "host" and owner._worker._compiled.platform == "a2a3":
             engine = "sdma"
-    if engine in ("urma", "sdma") and engine not in owner._engines:
+    if engine in ("urma", "sdma", "rdma") and engine not in owner._engines:
         raise ValueError(f"window {name!r} requires {engine} workspace")
+    if engine == "rdma" and (owner._memory_source != "device" or owner._engines != ("rdma",)):
+        raise ValueError(f"window {name!r} requires an RDMA-only DEVICE domain")
 
 
 def pack_window_args(

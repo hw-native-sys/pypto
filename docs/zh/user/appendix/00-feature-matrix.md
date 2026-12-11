@@ -46,6 +46,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ir.row_quant` | 不支持 | 支持 |
 | `ir.hardware_loop` | 不支持 | 支持 |
 | `ascend.urma_async` | 不支持 | 支持 |
+| `ascend.rdma_async` | 支持 | 不支持 |
 | `ascend.ccu_collective` | 不支持 | 支持 |
 | `ascend.manual_buffer_token` | 不支持 | 支持 |
 | `ascend.direct_peer_push` | 不支持 | 支持 |

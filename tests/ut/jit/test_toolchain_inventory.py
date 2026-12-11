@@ -74,6 +74,38 @@ def test_component_rejects_a_dangling_symlink(tmp_path):
         _toolchain._component({link})
 
 
+def test_content_policy_identifies_effective_incore_flags(tmp_path, monkeypatch):
+    # Keep the installation inventory fixed; feature flags must still split
+    # READY identities under the content policy, as they do under build policy.
+    component = ComponentInputs(unavailable_reason=None, reported_version="installed")
+    for name in ("_elf_inputs", "_elf_inputs_many", "_gcc_inputs", "_package"):
+        monkeypatch.setattr(_toolchain, name, lambda *args: set())
+    monkeypatch.setattr(_toolchain, "_component", lambda *args: component)
+    monkeypatch.setattr(_toolchain, "_ptoas_component", lambda *args: component)
+    monkeypatch.setattr(_toolchain, "_pto_isa_component", lambda *args: component)
+    monkeypatch.setitem(sys.modules, "_task_interface", SimpleNamespace(__file__=str(tmp_path / "core.so")))
+    monkeypatch.setattr("pypto.runtime.pto_isa.ensure_pto_isa_root", lambda: tmp_path / "isa")
+    flags = ["-O2"]
+    compiler = SimpleNamespace(
+        platform="a2a3sim",
+        project_root=tmp_path,
+        sdk=SimpleNamespace(
+            gxx15=SimpleNamespace(cxx_path="g++"),
+            incore_compile_cache_token=lambda core_type: {"flags": flags},
+        ),
+        _orchestration_toolchain=lambda name: SimpleNamespace(cxx_path="g++"),
+        get_orchestration_cache_inputs=lambda name: ([], []),
+        get_kernel_include_dirs=lambda name: [],
+        get_incore_include_dirs=lambda: [],
+    )
+    monkeypatch.setattr(_toolchain, "_invocable", lambda path: Path(path))
+    first = _toolchain._discover(compiler, "ptoas", "runtime")
+    flags.append("-DFEATURE=1")
+    second = _toolchain._discover(compiler, "ptoas", "runtime")
+    assert first.device_toolchain != second.device_toolchain
+    assert first.pypto == second.pypto and first.runtime == second.runtime
+
+
 def test_elf_inputs_many_merges_every_closure(monkeypatch, tmp_path):
     first, second = tmp_path / "a.so", tmp_path / "b.so"
     shared = tmp_path / "libc.so"
@@ -974,6 +1006,7 @@ def compiler_metadata(monkeypatch):
         SimpleNamespace(KernelCompiler=SimpleNamespace(_sanitizers=None)),
     )
     monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: sys.executable)
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     for override in _IMPLICIT_DEPENDENCY_OVERRIDES:
         monkeypatch.delenv(override, raising=False)
 

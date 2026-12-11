@@ -2453,10 +2453,22 @@ def _comm_domain_errors(program: ir.Program) -> list:
     return [d for d in diagnostics if d.severity == passes.DiagnosticSeverity.Error]
 
 
+@pytest.mark.parametrize("op_name", ["put_async", "get_async"])
+def test_rdma_tile_requests_one_registered_device_domain(op_name):
+    program = _apply(_build_async_window_program(op_name, 64, 64, engine="RDMA"))
+    scopes = _get_comm_domain_scopes(_get_func(program, "host_orch"))
+    assert len(scopes) == 1
+    assert list(scopes[0].engines) == ["rdma"]
+    assert len(scopes[0].slots) == 2
+    assert all(slot.memory_source == "device" for slot in scopes[0].slots)
+    ir.assert_structural_equal(program, pl.parse_program(str(program)))
+
+
 def _build_async_window_program(
     op_name: str,
     dst_window_bytes: int,
     src_window_bytes: int,
+    engine: str = "URMA",
 ) -> ir.Program:
     """``host_orch -> chip_orch -> InCore kernel`` with two window views.
 
@@ -2464,7 +2476,20 @@ def _build_async_window_program(
     window-view capacity invariant is checked at materialization, independent of
     which op (sync or async) consumes the views.
     """
-    call = f"pld.tensor.{op_name}(dst, peer, src)"
+    kwargs = f", engine=pld.CommEngine.{engine}" if "async" in op_name else ""
+    call = f"pld.tensor.{op_name}(dst, peer, src{kwargs})"
+    completion = ""
+    if engine == "RDMA":
+        call = (
+            "scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)\n"
+            "                    s = pld.system.make_session("
+            "pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)\n"
+            f"                    out, event = pld.tile.{op_name}(dst, peer, src, s)"
+        )
+        completion = "pld.system.defer_wait_event(event, s)"
+    elif op_name.endswith("_event"):
+        call = "out, event = " + call
+        completion = "pld.system.defer_wait_event(event)"
     return pl.parse_program(
         textwrap.dedent(
             f"""
@@ -2478,6 +2503,7 @@ def _build_async_window_program(
                     peer: pl.Scalar[pl.INT32],
                 ):
                     {call}
+                    {completion}
 
                 @pl.function(type=pl.FunctionType.Orchestration)
                 def chip(

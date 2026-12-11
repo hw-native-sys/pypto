@@ -76,6 +76,7 @@ enum class CommEngine : int {
   kURMA = 1,
   kCCU_SCHED = 2,  // Also the stored value of the original direct-HBM CCU engine.
   kCCU_MS = 3,
+  kRDMA = 4,
 };
 
 inline bool IsCcuEngine(CommEngine engine) {
@@ -145,6 +146,8 @@ inline std::string CommEngineToString(CommEngine engine) {
       return "CCU_SCHED";
     case CommEngine::kCCU_MS:
       return "CCU_MS";
+    case CommEngine::kRDMA:
+      return "RDMA";
     default:
       throw pypto::TypeError("Unknown CommEngine: " + std::to_string(static_cast<int>(engine)));
   }

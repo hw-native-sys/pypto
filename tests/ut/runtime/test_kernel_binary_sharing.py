@@ -30,7 +30,9 @@ def setup_assembly(device_runner, monkeypatch, tmp_path, kernels, *, fail=False)
         device_runner,
         "KernelCompiler",
         lambda **kw: SimpleNamespace(
-            get_incore_include_dirs=lambda: [], get_kernel_include_dirs=lambda _: []
+            sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
+            get_incore_include_dirs=lambda: [],
+            get_kernel_include_dirs=lambda _: [],
         ),
     )
     monkeypatch.setattr(
@@ -111,7 +113,8 @@ def test_generated_cache_uses_code_identity_instead_of_registration_id(device_ru
     source = tmp_path / "step.cpp"
     source.write_text("// generated source")
     a["source"] = b["source"] = str(source)
-    args = ("a2a3sim", "/pto-isa", "runtime", object())
+    compiler = SimpleNamespace(sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}))
+    args = ("a2a3sim", "/pto-isa", "runtime", compiler)
     assert device_runner._kernel_cache_file(tmp_path, a, *args) == device_runner._kernel_cache_file(
         tmp_path, b, *args
     )
@@ -128,7 +131,8 @@ def test_generated_cache_tracks_source_and_local_includes(device_runner, tmp_pat
     header.write_text("constexpr int value = 1;")
     kernel = registrations()[0]
     kernel["source"] = str(source)
-    args = ("a2a3sim", "/pto-isa", "runtime", object())
+    compiler = SimpleNamespace(sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}))
+    args = ("a2a3sim", "/pto-isa", "runtime", compiler)
     original = device_runner._kernel_cache_file(tmp_path, kernel, *args)
     header.write_text("constexpr int value = 2;")
     changed_header = device_runner._kernel_cache_file(tmp_path, kernel, *args)

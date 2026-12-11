@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
+from pypto.backend._rdma_adapter import generate_rdma_adapter, uses_rdma
+
 # importlib.resources.abc is new in 3.11; older interpreters expose the same
 # protocol from importlib.abc. The version check keeps the import statically
 # decidable, so pyright resolves the branch matching the configured
@@ -1121,8 +1123,12 @@ def _generate_urma_transfer_adapter(*functions: _ir_core.Function) -> str:
     ``(get, dtype)`` pairs actually present get a C++ definition. The generic
     implementation is shared.
     """
+    rdma_functions = tuple(func for func in functions if uses_rdma(func))
+    functions = tuple(func for func in functions if not uses_rdma(func))
     pairs = {pair for func in functions for pair in _collect_urma_transfer_dtypes(func)}
     parts: list[str] = []
+    if rdma_functions:
+        parts.append(generate_rdma_adapter(*rdma_functions))
     if any(_function_uses_ops(func, frozenset({_URMA_SESSION_OP})) for func in functions):
         parts.append(_URMA_SESSION_ADAPTER)
     wrappers: list[str] = []
@@ -1465,6 +1471,7 @@ def _generate_kernel_header(
     uses_l2_cache_offset: bool | None = None,
     uses_deferred_completion: bool | None = None,
     uses_urma_transfer: bool | None = None,
+    uses_rdma_transfer: bool | None = None,
 ) -> str:
     """Generate the wrapper header, including split lane overrides when needed."""
     if abi is None:
@@ -1502,7 +1509,15 @@ def _generate_kernel_header(
     needs_intrinsic = uses_spmd or uses_subblock or uses_sdma or uses_l2_cache_offset
     spmd_override = '#include "intrinsic.h"\n' if needs_intrinsic else ""
     deferred_completion_include = _DEFERRED_COMPLETION_INCLUDE if uses_deferred_completion else ""
-    urma_transfer_include = _URMA_TRANSFER_INCLUDE if uses_urma_transfer else ""
+    if uses_rdma_transfer is None:
+        uses_rdma_transfer = uses_rdma(func)
+    urma_transfer_include = (
+        '#include "backend/rdma/rdma_event_kernel.h"\n'
+        if uses_rdma_transfer
+        else _URMA_TRANSFER_INCLUDE
+        if uses_urma_transfer
+        else ""
+    )
 
     return _KERNEL_HEADER.format(
         func_name=func.name,
@@ -1575,6 +1590,9 @@ def _generate_kernel_wrapper(
         uses_spmd=uses_spmd,
         uses_subblock=wrapper_uses_subblock,
         uses_urma_transfer=bool(module_urma_adapter),
+        # Split wrappers compile the whole module adapter, including RDMA
+        # helpers needed only by the other AIC/AIV member.
+        uses_rdma_transfer='"backend/rdma/rdma_event_kernel.h"' in module_urma_adapter,
     )
     unpacking_code, var_names = _generate_arg_unpacking(func, uses_spmd=uses_spmd)
 

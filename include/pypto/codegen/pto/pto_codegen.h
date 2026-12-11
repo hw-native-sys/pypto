@@ -38,6 +38,10 @@
 
 namespace pypto {
 
+namespace ir {
+class AsyncHandleDefinitions;
+}
+
 namespace ir::scalar_offset_facts {
 class ScalarOffsetFactStore;
 struct ScalarOffsetFacts;
@@ -237,6 +241,9 @@ class PTOCodegen : public CodegenBase {
    * @return New SSA variable name (e.g., "%1", "%2")
    */
   std::string NewTemp();
+
+  /// Resolve a Tile transfer's session through its unique SSA constructor.
+  ir::CallPtr ResolveAsyncSession(const ir::ExprPtr& session);
 
   /**
    * @brief Create a named SSA variable using an IR variable name

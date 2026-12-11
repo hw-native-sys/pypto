@@ -9,6 +9,8 @@
 
 """Regression tests for compiled kernel binary cache identity."""
 
+import hashlib
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -18,7 +20,7 @@ from pypto._external_source import external_source_digest, kernel_binary_cache_p
 class _Compiler:
     def __init__(self, *, runtime_include_dirs=()):
         self.calls = []
-        self.sdk: Any = None
+        self.sdk: Any = SimpleNamespace(incore_compile_cache_token=lambda core_type: {"flags": []})
         self.runtime_include_dirs = list(runtime_include_dirs)
 
     def get_incore_include_dirs(self):
@@ -54,7 +56,7 @@ def _cache_path(
     runtime_name="runtime",
     include_dirs=(),
 ):
-    return kernel_binary_cache_path(
+    path = kernel_binary_cache_path(
         cache_dir,
         source=kernel["source"],
         core_type=kernel["core_type"],
@@ -65,6 +67,8 @@ def _cache_path(
         runtime_name=runtime_name,
         include_dirs=include_dirs,
     )
+    options = hashlib.sha256(b"[]").hexdigest()[:24]
+    return path.with_name(f"{path.stem}_options_{options}{path.suffix}")
 
 
 def test_external_cache_separates_core_types_and_tracks_includes(tmp_path):
@@ -314,6 +318,55 @@ def test_unknown_binary_policy_fails_before_compilation(tmp_path, device_runner)
     with pytest.raises(ValueError, match="Unsupported external binary policy"):
         device_runner._compile_single_kernel(kernel, compiler, "a5", "isa", "runtime")
     assert not compiler.calls
+
+
+def test_generated_cache_tracks_sdk_flags_without_duplicate_helper_hash(tmp_path, device_runner):
+    include = tmp_path / "include"
+    helper = include / "backend" / "rdma" / "rdma_event_kernel.h"
+    helper.parent.mkdir(parents=True)
+    helper.write_text("// helper revision one\n")
+    source = tmp_path / "entry.cpp"
+    source.write_text('#include "backend/rdma/rdma_event_kernel.h"\n')
+    kernel = {**_kernel(source, "aiv", 0), "external": False, "code_name": "entry"}
+    flags = ["-DPTO_RDMA_SUPPORTED", "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED"]
+    compiler = _Compiler(runtime_include_dirs=[str(include)])
+    compiler.sdk = SimpleNamespace(incore_compile_cache_token=lambda core_type: {"flags": tuple(flags)})
+
+    def key():
+        return device_runner._kernel_cache_file(tmp_path, kernel, "a2a3", "isa", "runtime", compiler)
+
+    first = key()
+    helper.write_text("// helper revision two\n")
+    second = key()
+    # Existing binary-context revision checks invalidate runtime/PTO-ISA updates.
+    assert first == second
+    flags.append("-DSDK_BUILD_VARIANT")
+    assert second != key()
+
+
+def test_rdma_generated_sidecar_cannot_bypass_sdk_flags(tmp_path, device_runner, device_elf, monkeypatch):
+    source = tmp_path / "entry.cpp"
+    source.write_text("// generated RDMA kernel\n")
+    kernel = {**_kernel(source, "aiv", 0), "external": False, "code_name": "entry"}
+    compiler = _Compiler()
+    flags = ["-DPTO_RDMA_SUPPORTED", "-DPTO_RDMA_BACKEND_IN_DIE_SUPPORTED"]
+    compiler.sdk = SimpleNamespace(incore_compile_cache_token=lambda core_type: {"flags": flags})
+    # A legacy sidecar carries no proof of the current SDK compile options.
+    sidecar = source.with_name(f"{source.stem}_{device_runner._generated_cache_identity(kernel)}.o")
+    sidecar.write_bytes(device_elf(text=b"stale RDMA object"))
+    monkeypatch.setattr(device_runner._device_image, "validate_device_entry", lambda raw: None)
+    monkeypatch.setattr(device_runner, "extract_text_section", lambda raw: raw)
+    device_runner._compile_single_kernel(kernel, compiler, "a2a3", "isa", "runtime")
+    assert len(compiler.calls) == 1
+    assert any(tmp_path.glob("entry_*_options_*.o"))
+    flags.clear()
+
+    def disabled_sdk(*args, **kwargs):
+        raise RuntimeError("A3 RDMA kernels require the PTO IN_DIE backend")
+
+    monkeypatch.setattr(compiler, "compile_incore", disabled_sdk)
+    with pytest.raises(RuntimeError, match="IN_DIE backend"):
+        device_runner._compile_single_kernel(kernel, compiler, "a2a3", "isa", "runtime")
 
 
 if __name__ == "__main__":

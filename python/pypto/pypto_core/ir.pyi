@@ -2442,6 +2442,9 @@ class CommEngine(enum.IntEnum):
     CCU_MS = 3
     """A5 CCU allgather with CCU MS staging."""
 
+    RDMA = 4
+    """A3 RDMA single-peer transfer from InCore."""
+
 class AccPhase(enum.IntEnum):
     """Producer-side unit-flag phase for GEMV accumulator operations.
 

@@ -55,7 +55,16 @@ def compiler_module(monkeypatch, tmp_path):
             "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
         },
     )
-    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(KernelCompiler=lambda platform: sdk))
+
+    def make_sdk(platform):
+        sdk.incore_compile_cache_token = lambda core_type: {
+            "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
+            if platform.endswith("sim")
+            else [*tool.get_compile_flags(core_type=core_type), "-DPTO_RDMA_SUPPORTED"]
+        }
+        return sdk
+
+    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(KernelCompiler=make_sdk))
     monkeypatch.setitem(
         sys.modules,
         "simpler_setup.compile_paths",
@@ -109,6 +118,8 @@ def test_incore_build_and_link_are_owned_by_pypto(
     assert len(commands) == (1 if platform.endswith("sim") else 2)
     assert f"-I{tmp_path / 'sdk include'}" in commands[0]
     assert ("-DSDK_SIM_TARGET" in commands[0]) == platform.endswith("sim")
+    assert ("-DPTO_RDMA_SUPPORTED" in commands[0]) == (not platform.endswith("sim"))
+    assert f"-I{tmp_path / 'pkg_inc'}" in commands[0]
     if platform.endswith("sim"):
         assert commands[0][commands[0].index("-include") + 1] == "sdk_target.h"
     if not platform.endswith("sim"):

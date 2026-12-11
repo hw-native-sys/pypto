@@ -135,7 +135,10 @@ def selected_build(tmp_path, monkeypatch):
         platform="a2a3sim",
         _sanitizers="",
         _orchestration_toolchain=lambda name: SimpleNamespace(cxx_path=str(cxx)),
-        sdk=SimpleNamespace(gxx15=SimpleNamespace(cxx_path=str(cxx))),
+        sdk=SimpleNamespace(
+            gxx15=SimpleNamespace(cxx_path=str(cxx)),
+            incore_compile_cache_token=lambda core_type: {"flags": ["-O2", f"-DCORE_{core_type}"]},
+        ),
     )
     return SimpleNamespace(compiler=compiler, root=root, native=native, runtime=runtime, tools=tools)
 
@@ -201,6 +204,43 @@ def test_selected_gcc_helper_rebuild_changes_identity(selected_build, program):
     first = _capture(selected_build)
     _elf(selected_build.tools[program], b"z" * 20)
     assert _capture(selected_build).device_toolchain != first.device_toolchain
+
+
+def test_sdk_effective_incore_flags_change_build_identity(selected_build):
+    first = _capture(selected_build)
+    assert first.usable
+    # No installed file, tool version or environment variable changes. The SDK
+    # token, rather than ccec's base flags, is the compilation contract.
+    selected_build.compiler.sdk.incore_compile_cache_token = lambda core_type: {
+        "flags": ["-O2", f"-DCORE_{core_type}", "-DFEATURE=1"]
+    }
+    second = _capture(selected_build)
+    assert second.usable and second.device_toolchain != first.device_toolchain
+
+
+def test_rdma_switch_invalidates_persistent_identity_in_process(selected_build, monkeypatch):
+    monkeypatch.setattr(_toolchain, "_compiler", lambda *args: selected_build.compiler)
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    monkeypatch.setattr(_toolchain, "find_ptoas_binary", lambda: "ptoas-1")
+    monkeypatch.setitem(
+        sys.modules,
+        "pypto.runtime.kernel_compiler",
+        SimpleNamespace(KernelCompiler=SimpleNamespace(_sanitizers="")),
+    )
+    monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
+    monkeypatch.setenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "ON")
+    selected_build.compiler.sdk.incore_compile_cache_token = lambda core_type: {
+        "flags": [f"-DCORE_{core_type}", os.environ["SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"]]
+    }
+    first = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert first.usable
+    assert _toolchain.capture_toolchain("a2a3sim", "runtime") is first
+    monkeypatch.setenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "OFF")
+    second = _toolchain.capture_toolchain("a2a3sim", "runtime")
+    assert second.usable and second.device_toolchain != first.device_toolchain
+    # A new process must also select a different persistent artifact key.
+    monkeypatch.setattr(_toolchain, "_identities", {})
+    assert _toolchain.capture_toolchain("a2a3sim", "runtime") == second
 
 
 def test_unknown_elf_wrapper_does_not_get_a_build_identity(selected_build, monkeypatch, tmp_path):
@@ -385,6 +425,7 @@ def test_search_change_that_selects_another_tool_changes_identity(
     "setting", ["PYPTO_CACHE_IDENTITY", "PYPTO_CACHE_EPOCH", "PYTHONOPTIMIZE", "LD_LIBRARY_PATH"]
 )
 def test_policy_epoch_and_execution_overrides_remain_in_identity(monkeypatch, setting):
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
     inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
     monkeypatch.setenv("PYPTO_CACHE_IDENTITY", "build")
@@ -1086,6 +1127,7 @@ def test_missing_startup_evidence_has_no_build_identity(selected_ptoas_wheel, mo
     "loader", ["lib", "", ":/absolute", "/absolute:", "/absolute;lib", None, "/absolute"]
 )
 def test_loader_relative_entries_preserve_execution_cwd(tmp_path, monkeypatch, loader):
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     component = _toolchain.ComponentInputs(unavailable_reason=None, reported_version="same-build")
     inputs = _toolchain.ToolchainInputs(component, component, component, component, component)
     monkeypatch.setattr(_toolchain, "_identities", {})

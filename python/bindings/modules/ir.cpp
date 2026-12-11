@@ -2008,7 +2008,8 @@ void BindIR(nb::module_& m) {
       .value("Default", CommEngine::kDefault, "Use the default allgather lowering")
       .value("URMA", CommEngine::kURMA, "A5 URMA remote transfer")
       .value("CCU_SCHED", CommEngine::kCCU_SCHED, "A5 CCU allgather with direct peer HBM writes")
-      .value("CCU_MS", CommEngine::kCCU_MS, "A5 CCU allgather with CCU MS staging");
+      .value("CCU_MS", CommEngine::kCCU_MS, "A5 CCU allgather with CCU MS staging")
+      .value("RDMA", CommEngine::kRDMA, "A3 RDMA single-peer transfer");
 
   nb::enum_<AccPhase>(ir, "AccPhase", nb::is_arithmetic(),
                       "Producer-side unit-flag phase for GEMV accumulator operations")

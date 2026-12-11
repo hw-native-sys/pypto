@@ -72,6 +72,7 @@ struct PTOCodegen::FunctionState {
     int temp_counter = 0;
     std::set<std::string> used_ssa_names;
     ir::FunctionPtr current_function;
+    std::shared_ptr<ir::AsyncHandleDefinitions> async_handle_definitions;
     std::string current_expr_value;
     std::vector<std::string> yield_buffer;
     // Prepared before emission. Missing signed operations require floor semantics.
@@ -91,6 +92,7 @@ struct PTOCodegen::FunctionState {
       temp_counter = 0;
       used_ssa_names.clear();
       current_function.reset();
+      async_handle_definitions.reset();
       current_expr_value.clear();
       yield_buffer.clear();
       truncating_floor_div_mod.clear();

@@ -28,6 +28,7 @@ struct ExternalWindowUse {
   std::vector<int64_t> workers;
   bool uses_urma = false;
   bool uses_mapped_peer = false;
+  bool uses_rdma = false;
 };
 
 struct ExternalWindowAnalysis {

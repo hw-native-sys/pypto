@@ -2801,6 +2801,8 @@ class TestDfxCounterWiring:
         monkeypatch.setattr(dr, "_submit_dispatch", _fake_submit)
         worker = dr.DistributedWorker.__new__(dr.DistributedWorker)
         worker._persistent = False
+        # This probe bypasses __init__; mirror its default resource config.
+        worker._rdma_config = None
         worker._w = object()
         worker._dfx_dispatch_idx = {}
         state = {"entry_fn": None, "chip_cids": {}, "sub_ids": {}, "device_nums": 1, "window_sources": {}}
@@ -2844,6 +2846,26 @@ class TestDfxCounterWiring:
 
         assert worker._submit_persistent(state, {}, None, [], []) == "handle"
         assert seen["dispatch_idx"] is worker._dfx_dispatch_idx
+
+
+def test_rdma_dispatch_projects_resources_without_changing_other_domains(monkeypatch):
+    import pypto.runtime.distributed_runner as dr  # noqa: PLC0415
+
+    monkeypatch.setattr(dr, "_reset_dfx_dispatch_state", lambda *_args, **_kwargs: None)
+    config = object()
+    orch = SimpleNamespace(allocate_domain=MagicMock())
+
+    def entry(_orch, _args, _config, **kwargs):
+        provider = kwargs["_domain_provider"]
+        provider(workers=(0, 1), window_size=1024, workspace_engines=("rdma",))
+        provider(workers=(0, 1), window_size=2048, workspace_engines=("sdma",))
+
+    dispatch = dr._make_dispatch_orchestration(entry, {}, {}, {}, None, 2, [], rdma_config=config)
+    dispatch(orch, None, None)
+    assert [call.kwargs for call in orch.allocate_domain.call_args_list] == [
+        {"members": (0, 1), "window_size": 1024, "workspace_engines": {"rdma": config}},
+        {"members": (0, 1), "window_size": 2048, "workspace_engines": ("sdma",)},
+    ]
 
 
 def _write_dfx_dispatch_dirs(dfx: Path, *rels: str) -> None:

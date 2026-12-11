@@ -26,10 +26,13 @@
 #include <vector>
 
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/core_affinity_kind.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 #include "src/ir/op/distributed/comm_op_utils.h"
 
@@ -43,12 +46,18 @@ constexpr const char* kPutAsyncOp = "pld.tile.put_async";
 constexpr const char* kWaitEventOp = "pld.system.wait_event";
 
 /// Validate positional arity and null operands for a V2 session/event op.
-void CheckArity(const char* op_name, const char* arg_roles, size_t expected,
-                const std::vector<ExprPtr>& args) {
-  CHECK(args.size() == expected) << op_name << " requires exactly " << expected << " positional argument(s) ("
-                                 << arg_roles << "), but got " << args.size();
+void CheckArity(const char* op_name, const char* arg_roles, size_t expected, const std::vector<ExprPtr>& args,
+                bool compiler_scratch = false) {
+  CHECK(args.size() == expected || (compiler_scratch && args.size() == expected + 1))
+      << op_name << " requires exactly " << expected << " public positional argument(s) (" << arg_roles
+      << "), but got " << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
     CHECK(args[i]) << op_name << " positional argument #" << i << " must not be null";
+  }
+  if (args.size() > expected) {
+    CHECK(IsA<TileType>(args.back()->GetType()))
+        << op_name << " requires exactly " << expected
+        << " public positional argument(s); only compiler-materialized UB scratch may follow";
   }
 }
 
@@ -66,9 +75,31 @@ void CheckHandle(const char* op_name, const char* arg_role, const ExprPtr& arg, 
 
 TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
                               const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  CheckArity(kMakeSessionOp, "comm_ctx", 1, args);
+  comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp, /*allow_rdma=*/true);
+  const bool rdma = GetKwargOr<int>(kwargs, "engine", 0) == static_cast<int>(CommEngine::kRDMA);
+  CHECK(args.size() == (rdma ? 2 : 1))
+      << kMakeSessionOp
+      << (rdma ? " RDMA requires explicit scratch: UINT8 Vec tile [1, 512]"
+               : " requires exactly 1 public positional argument (comm_ctx) for URMA");
+  CHECK(args[0]) << kMakeSessionOp << " requires a communication context";
+  if (rdma) {
+    const auto scratch = args[1] ? As<TileType>(args[1]->GetType()) : nullptr;
+    CHECK(scratch && scratch->dtype_ == DataType::UINT8 && scratch->shape_.size() == 2 &&
+          (!scratch->GetMemorySpace() || scratch->GetMemorySpace() == MemorySpace::Vec))
+        << kMakeSessionOp << " RDMA scratch must be a UINT8 Vec tile [1, 512]";
+    for (size_t i = 0; i < 2; ++i) {
+      const auto dim = As<ConstInt>(scratch->shape_[i]);
+      CHECK(dim && dim->value_ == (i == 0 ? 1 : 512))
+          << kMakeSessionOp << " RDMA scratch must have static shape [1, 512]";
+    }
+    // A parsed tile.create may still have unresolved memory space; the scratch
+    // binder rechecks its Vec placement after InferTileMemorySpace.
+    CHECK(!scratch->tile_view_ || (scratch->tile_view_->blayout == TileLayout::row_major &&
+                                   scratch->tile_view_->slayout == TileLayout::none_box &&
+                                   scratch->tile_view_->compact == CompactMode::null))
+        << kMakeSessionOp << " RDMA scratch requires flat row-major layout";
+  }
   CheckHandle<CommCtxType>(kMakeSessionOp, "a CommCtx", args[0], "pld.system.get_comm_ctx");
-  comm_op::ValidateAsyncEngine(kwargs, kMakeSessionOp);
   return GetAsyncSessionType();
 }
 
@@ -78,7 +109,7 @@ TypePtr DeduceMakeSessionType(const std::vector<ExprPtr>& args,
 
 TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  CheckArity(kPutAsyncOp, "dst, peer, src, session", 4, args);
+  CheckArity(kPutAsyncOp, "dst, peer, src, session", 4, args, /*compiler_scratch=*/true);
   CHECK_SPAN(kwargs.empty(), args[0]->span_) << kPutAsyncOp << " takes no kwargs";
   comm_op::ValidateAsyncPeer(args[1], kPutAsyncOp);
   auto dst_type = As<DistributedTensorType>(args[0]->GetType());
@@ -114,10 +145,10 @@ TypePtr DeducePutAsyncType(const std::vector<ExprPtr>& args,
 // The verifier distinguishes tensor events from tile events after SSA conversion.
 void CheckCompletionOperands(const char* name, const std::vector<ExprPtr>& args,
                              const comm_op::Kwargs& kwargs) {
-  CHECK(args.size() == 1 || args.size() == 2) << name << " requires (event[, session])";
+  CHECK(args.size() >= 1 && args.size() <= 2) << name << " requires (event[, session])";
   CHECK(kwargs.empty()) << name << " takes no kwargs";
   CHECK(args[0] && IsA<AsyncEventType>(args[0]->GetType())) << name << " expects an AsyncEvent";
-  if (args.size() == 2) {
+  if (args.size() >= 2) {
     CHECK(args[1] && IsA<AsyncSessionType>(args[1]->GetType())) << name << " expects an AsyncSession";
   }
 }
@@ -136,15 +167,18 @@ void CheckCompletionOperands(const char* name, const std::vector<ExprPtr>& args,
 // so an event posted on one would be waited on the other.
 
 REGISTER_OP("pld.system.make_session")
-    .set_description("Construct a mutable AIV-local URMA session for a communication workspace.")
+    .set_description("Construct a mutable AIV-local URMA or RDMA session for a communication workspace.")
     .set_op_category("DistributedOp")
     .add_argument("comm_ctx", "Communication domain context from pld.system.get_comm_ctx")
+    .add_argument("scratch", "Required explicit UINT8 Vec tile [1, 512] for RDMA; absent for URMA")
     .set_attr<int>("engine")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .set_no_duplicate()
     .no_memory_spec()
-    // Reads the context to derive the workspace; writes no user tensor.
-    .no_arg_writes()
+    // Reads the context; native RDMA metadata loads write only planned scratch.
+    .set_arg_effect(0, ArgEffect::Read)
+    .set_arg_effect(1, ArgEffect::ReadWrite)
+    .set_workspace_arg(1)
     .f_deduce_type(DeduceMakeSessionType);
 
 // ============================================================================
@@ -153,14 +187,14 @@ REGISTER_OP("pld.system.make_session")
 
 REGISTER_OP("pld.tile.put_async")
     .set_description(
-        "Submit one URMA write to the given peer and return (destination, completion event). "
-        "The local source may be ordinary device GM or a locally readable window in any communication "
-        "domain.")
+        "Submit one session-bound write and return (destination, completion event). "
+        "URMA permits ordinary local GM sources; RDMA requires both endpoints in one registered domain.")
     .set_op_category("DistributedOp")
     .add_argument("dst", "Remote window-bound GM destination")
     .add_argument("peer", "Remote rank for this submission")
     .add_argument("src", "Local GM source with the destination's shape and dtype")
-    .add_argument("session", "URMA session for the destination communication domain")
+    .add_argument("session", "Async session for the destination communication domain")
+    .add_argument("scratch", "Optional compiler-owned RDMA UB scratch, absent from the public API")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()
     // The destination is written in place; the source is only read. The IR keeps
@@ -172,6 +206,8 @@ REGISTER_OP("pld.tile.put_async")
     .set_arg_effect(1, ArgEffect::Read)
     .set_arg_effect(2, ArgEffect::Read)
     .set_mutable_session_arg(3)
+    .set_arg_effect(4, ArgEffect::ReadWrite)
+    .set_workspace_arg(4)
     .set_write_channel(WriteChannel::Dma)
     .f_deduce_type(DeducePutAsyncType);
 
@@ -190,7 +226,6 @@ REGISTER_OP("pld.system.wait_event")
     .add_argument("session", "Optional originating session for tile events only")
     .set_core_affinity(core_affinity::CoreAffinity::VECTOR)
     .no_memory_spec()
-    // Observes completion of an already-submitted request; writes no operand.
     .no_arg_writes()
     .f_deduce_type([](const std::vector<ExprPtr>& args, const comm_op::Kwargs& kwargs) -> TypePtr {
       CheckCompletionOperands(kWaitEventOp, args, kwargs);

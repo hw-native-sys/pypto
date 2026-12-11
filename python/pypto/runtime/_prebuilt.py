@@ -180,11 +180,15 @@ def _build_outputs(config: ModuleType) -> set[Path]:
     # GENERATED. Configured inputs always win over an output-shaped filename.
     digest_pattern = "[0-9a-f]" * 24
     for kernel in config.KERNELS:
-        if kernel.get("external") or kernel.get("builtin") or not kernel.get("code_name"):
+        if kernel.get("external") or kernel.get("builtin"):
             continue
         source = Path(kernel["source"])
         for suffix in (".o", ".so"):
             sidecars.update(source.parent.glob(f"{escape(source.stem)}_{digest_pattern}{suffix}"))
+            sidecars.update(source.parent.glob(f"{escape(source.stem)}_options_{digest_pattern}{suffix}"))
+            sidecars.update(
+                source.parent.glob(f"{escape(source.stem)}_{digest_pattern}_options_{digest_pattern}{suffix}")
+            )
     return sidecars - sources
 
 

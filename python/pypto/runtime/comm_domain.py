@@ -238,9 +238,12 @@ def allocate_external_domain(
     memory_source: str,
     workspace_engines: Sequence[str],
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None,
+    rdma_config: Any = None,
 ) -> CommDomain:
     from simpler.comm_domain import normalize_workspace_engines  # noqa: PLC0415
     from simpler.task_interface import MAX_TENSOR_DIMS, AddressSpace, CommBufferSpec  # noqa: PLC0415
+
+    from .rdma_config import normalize_rdma_config, project_rdma_config  # noqa: PLC0415
 
     ordered = tuple(members)
     if (
@@ -256,6 +259,9 @@ def allocate_external_domain(
     if isinstance(workspace_engines, Mapping):
         raise TypeError("workspace_engines must be a sequence of engine names")
     engines = normalize_workspace_engines(workspace_engines)
+    resource_kwargs = project_rdma_config(
+        {"workspace_engines": engines, "memory_source": memory_source}, normalize_rdma_config(rdma_config)
+    )
     initializer = None
     if memory_source == "host":
         sources = normalize_window_sources(window_sources)
@@ -281,7 +287,7 @@ def allocate_external_domain(
             window_size=size,
             retain_after_run=True,
             memory_source=AddressSpace.HOST if memory_source == "host" else AddressSpace.DEVICE,
-            workspace_engines=engines,
+            workspace_engines=resource_kwargs["workspace_engines"],
             initializer=initializer,
         )
         domain._ref = domain._native.ref

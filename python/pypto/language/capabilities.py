@@ -88,6 +88,28 @@ def _register_mx() -> None:
         _register(f"pl.mx.{name}", *ops, requires=capability, aliases=aliases)
 
 
+def _register_async_communication() -> None:
+    for name in (
+        "tensor.put_async",
+        "tensor.get_async",
+        "tensor.get_async_event",
+        "system.wait_event",
+        "tensor.indexed_all_to_all_v",
+    ):
+        _register(f"pld.{name}", f"pld.{name}", requires="ascend.urma_async")
+
+    # These APIs select their backend through the explicit session. A bare API
+    # query means some engine is available; parameter queries select that engine.
+    for name in ("tile.get_async", "tile.put_async", "system.make_session", "system.defer_wait_event"):
+        _register(
+            f"pld.{name}",
+            f"pld.{name}",
+            gated=True,
+            params={"RDMA": "ascend.rdma_async", "URMA": "ascend.urma_async"},
+            notes="Explicit session engine: A3 RDMA (defer only) or A5 URMA.",
+        )
+
+
 def _register_contracts() -> None:
     matrix = {"tf32_mode": "ir.matmul_tf32", "fp8": "ir.matmul_fp8"}
     atomic = {"atomic_bf16": "ascend.atomic_add_bf16"}
@@ -159,18 +181,7 @@ def _register_contracts() -> None:
     )
     for name in ("tensor.put", "tile.put", "tensor.remote_store", "tile.remote_store"):
         _register(f"pld.{name}", f"pld.{name}", params=atomic)
-    for name in (
-        "tensor.put_async",
-        "tensor.get_async",
-        "tensor.get_async_event",
-        "tile.get_async",
-        "tile.put_async",
-        "system.make_session",
-        "system.wait_event",
-        "system.defer_wait_event",
-        "tensor.indexed_all_to_all_v",
-    ):
-        _register(f"pld.{name}", f"pld.{name}", requires="ascend.urma_async")
+    _register_async_communication()
 
     _register("pl.tile.quant_mx_raw", "tile.tquant_mx_raw", requires="ir.mx_quant")
     _register("pl.tile.extract_into", "tile.extract_into", gated=True)
