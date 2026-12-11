@@ -967,12 +967,16 @@ def constexpr_manual_pipeline(
 
 def _constexpr_manual_case(rows: int):
     # Dyadic fractions make x + 1 exactly representable in FP32.
-    x = ((torch.arange(rows * 32).reshape(rows, 32) % 127) - 63).float() / 16
-    out = torch.full_like(x, float("nan"))
     return st.case(
         constexpr_manual_pipeline,
-        x,
-        out,
+        inputs=[
+            st.tensor(
+                (rows, 32),
+                torch.float32,
+                init=lambda rows=rows: ((torch.arange(rows * 32).reshape(rows, 32) % 127) - 63).float() / 16,
+            ),
+            st.full((rows, 32), float("nan"), torch.float32),
+        ],
         name=f"constexpr_manual_rows_{rows}",
         golden=lambda tensors: tensors["x"] + 1,
         rtol=0,

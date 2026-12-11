@@ -7,15 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Where a test case's IR comes from.
+"""Where a test case's IR and lazy input descriptors come from.
 
-The compile pipeline needs exactly one thing from a test case: an
-``ir.Program`` that **no pass has run on yet**, because ``ir.compile()`` runs
-the pass pipeline *and* code generation itself.  Everything else about how the
-kernel was authored is irrelevant to it.
-
-``KernelSource`` is that one thing, so the three authoring surfaces stop being
-three execution paths:
+The compile pipeline needs an ``ir.Program`` that **no pass has run on yet**,
+because ``ir.compile()`` runs the pass pipeline *and* code generation itself.
+``KernelSource`` unifies the three authoring surfaces:
 
 ======================  =========================================
 Authoring surface       KernelSource
@@ -25,39 +21,34 @@ Authoring surface       KernelSource
 an ``ir.Program``       :class:`IRKernel`
 ======================  =========================================
 
-A source may also derive its own :class:`~harness.core.harness.TensorSpec`
-list.  ``JitKernel`` can — parameter directions come from the kernel's
-``pl.Out`` / ``pl.InOut`` annotations and shapes come from the sample tensors —
-so a JIT-authored case never writes its shapes a second time.  The other two
-return ``None`` and let the case declare them.
+Collection-time declarations use :class:`TensorDescriptor` (via ``st.tensor``,
+``st.randn``, ``st.zeros``, ...) or lazy callables so zero ``torch.*`` tensor
+allocations or computations run during ``pytest`` collection or
+``--codegen-only`` compilation.
 """
 
+import ast
+import dataclasses
+import inspect
+import math
 import threading
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import torch
 from pypto.jit import JITFunction
+from pypto.pypto_core import DataType as _CoreDataType
 
-from harness.core.harness import DataType, TensorSpec
+from harness.core.harness import DataType
 
 # Serialises every program build across the compile pool.
 #
 # Neither authoring surface is thread-safe: the ``@pl.program`` decorator
 # mutates module-level builder state, and ``JITFunction``'s specializer walks
-# and memoises a shared dep graph.  The compile pool runs ``build_program()``
-# under this lock and everything after it — ``ir.compile()``, golden
-# materialisation, the .so build — concurrently, which is where the parallelism
-# actually is.
-#
-# One lock for all sources, on purpose: a per-source lock would let a
-# ``@pl.program`` build race a JIT specialization, and the JIT specializer
-# emits ``@pl.program`` source.
-#
-# Reentrant, because the acquisition nests: ``_compile_for_cache`` takes the
-# lock around ``get_program()``, and for a ``Case`` that call lands right back
-# here in ``build_program()``. Re-entering from the owning thread is safe by
-# construction — the thread already has exclusive access and the nested build
-# finishes before it releases — whereas a plain Lock self-deadlocks.
+# and memoises a shared dep graph. The compile pool runs ``build_program()``
+# under this lock and everything after it -- ``ir.compile()``, golden
+# materialisation, the .so build -- concurrently.
 program_build_lock = threading.RLock()
 
 
@@ -73,40 +64,93 @@ class KernelSource(Protocol):
         """
         ...
 
-    def tensor_specs(self) -> list[TensorSpec] | None:
-        """Return the case's tensors, or ``None`` to let the case declare them."""
-        ...
-
     def cache_id(self) -> str:
         """Stable identity for the compiled artifact of this kernel."""
         ...
 
 
 # ---------------------------------------------------------------------------
-# torch dtype -> harness DataType
+# Dtype normalization & carrier conversion (zero tensor allocations!)
 # ---------------------------------------------------------------------------
 
-# ``DataType.torch_dtype`` is many-to-one (UINT32 and INT32 both map to
-# torch.int32, UINT16 and INT16 both to torch.int16), so the reverse map is
-# built explicitly and resolves each collision to the signed member. A test
-# that needs the unsigned reading declares that TensorSpec itself.
-_TORCH_TO_DATATYPE: "dict[torch.dtype, DataType]" = {}
+_TORCH_TO_DATATYPE: dict[torch.dtype, DataType] = {}
 for _member in DataType:
     try:
         _torch_dtype = _member.torch_dtype
     except (ValueError, KeyError):
-        continue  # optional MX dtype this torch build does not provide
+        continue
     _TORCH_TO_DATATYPE.setdefault(_torch_dtype, _member)
 del _member
 
+for _uname, _hm in (("uint16", DataType.UINT16), ("uint32", DataType.UINT32)):
+    _utd = getattr(torch, _uname, None)
+    if isinstance(_utd, torch.dtype):
+        _TORCH_TO_DATATYPE.setdefault(_utd, _hm)
+del _uname, _hm, _utd
+_UINT64_TORCH = getattr(torch, "uint64", None)
+if isinstance(_UINT64_TORCH, torch.dtype):
+    _TORCH_TO_DATATYPE.setdefault(_UINT64_TORCH, DataType.INT64)
+
+_FLOAT8_TORCH_DTYPES: frozenset[torch.dtype] = frozenset(
+    td
+    for name in ("float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")
+    if isinstance(td := getattr(torch, name, None), torch.dtype)
+)
+_BYTE_REINTERPRET_TORCH_DTYPES: frozenset[torch.dtype] = frozenset(
+    td
+    for name in ("float8_e8m0fnu", "float4_e2m1fn_x2")
+    if isinstance(td := getattr(torch, name, None), torch.dtype)
+)
+
+# Canonical str(_CoreDataType) -> (_CoreDataType, DataType, torch.dtype, explicit_tag)
+_IR_STR_TO_CORE: dict[str, _CoreDataType] = {}
+for _attr in (
+    "BOOL",
+    "INT8",
+    "INT16",
+    "INT32",
+    "INT64",
+    "UINT8",
+    "UINT16",
+    "UINT32",
+    "UINT64",
+    "INDEX",
+    "FP16",
+    "FP32",
+    "BF16",
+    "FP8E4M3FN",
+    "FP8E5M2",
+    "FP8E8M0",
+    "HF8",
+    "FP4E2M1X2",
+    "FP4E1M2X2",
+):
+    _cdt = getattr(_CoreDataType, _attr, None)
+    if _cdt is not None:
+        _IR_STR_TO_CORE[str(_cdt)] = _cdt
+del _attr, _cdt
+
+_HARNESS_TO_IR_STR: dict[DataType, str] = {
+    DataType.BF16: "bfloat16",
+    DataType.FP32: "fp32",
+    DataType.FP16: "fp16",
+    DataType.FP8E4M3FN: "fp8e4m3fn",
+    DataType.FP8E5M2: "fp8e5m2",
+    DataType.FP8E8M0: "fp8e8m0",
+    DataType.FP4E2M1X2: "fp4e2m1x2",
+    DataType.INT32: "int32",
+    DataType.UINT32: "uint32",
+    DataType.INT16: "int16",
+    DataType.UINT16: "uint16",
+    DataType.INT8: "int8",
+    DataType.UINT8: "uint8",
+    DataType.INT64: "int64",
+    DataType.BOOL: "bool",
+}
+
 
 def datatype_from_torch(dtype: torch.dtype) -> DataType:
-    """Return the harness :class:`DataType` matching a torch dtype.
-
-    Raises:
-        ValueError: The dtype has no harness equivalent, naming what was
-            received and what is available.
-    """
+    """Return the harness :class:`DataType` matching a torch dtype."""
     try:
         return _TORCH_TO_DATATYPE[dtype]
     except KeyError:
@@ -114,154 +158,708 @@ def datatype_from_torch(dtype: torch.dtype) -> DataType:
         raise ValueError(f"No harness DataType for torch dtype {dtype}. Known dtypes: {known}") from None
 
 
+def harness_datatype_for_ir(ir_dtype: _CoreDataType) -> tuple[DataType, torch.dtype]:
+    """Return ``(harness_dtype, carrier_torch_dtype)`` for an IR :class:`DataType`.
+
+    Optional low-precision or host-unsupported types (such as ``FP4E2M1X2`` when
+    ``torch.float4_e2m1fn_x2`` is absent, ``FP4E1M2X2``, or ``HF8``) fall back cleanly
+    to their equal-width byte/integer carrier.
+    """
+    key = str(ir_dtype)
+    direct: dict[str, DataType] = {
+        "bfloat16": DataType.BF16,
+        "fp32": DataType.FP32,
+        "fp16": DataType.FP16,
+        "int32": DataType.INT32,
+        "uint32": DataType.UINT32,
+        "int16": DataType.INT16,
+        "uint16": DataType.UINT16,
+        "int8": DataType.INT8,
+        "uint8": DataType.UINT8,
+        "int64": DataType.INT64,
+        "uint64": DataType.INT64,
+        "index": DataType.INT64,
+        "bool": DataType.BOOL,
+        "fp4e1m2x2": DataType.UINT8,
+        "hf8": DataType.UINT8,
+    }
+    if key in direct:
+        hd = direct[key]
+        return hd, hd.torch_dtype
+    optional_map: dict[str, tuple[DataType, DataType]] = {
+        "fp8e4m3fn": (DataType.FP8E4M3FN, DataType.UINT8),
+        "fp8e5m2": (DataType.FP8E5M2, DataType.UINT8),
+        "fp8e8m0": (DataType.FP8E8M0, DataType.UINT8),
+        "fp4e2m1x2": (DataType.FP4E2M1X2, DataType.UINT8),
+    }
+    if key in optional_map:
+        preferred, fallback = optional_map[key]
+        try:
+            return preferred, preferred.torch_dtype
+        except ValueError:
+            return fallback, fallback.torch_dtype
+    if key == "fp64":
+        raise ValueError("FP64 tensors have no harness DataType equivalent; use FP32 or scalar parameters")
+    raise ValueError(f"Unsupported IR DataType {ir_dtype!r}")
+
+
+def normalize_descriptor_dtype(
+    dtype: Any,
+) -> tuple[_CoreDataType, DataType, torch.dtype, _CoreDataType | None]:
+    """Normalize a PyPTO ``pl.*`` dtype, ``torch.dtype``, or harness ``DataType``.
+
+    Returns ``(ir_dtype, harness_dtype, carrier_torch_dtype, explicit_ir_dtype)``
+    with zero tensor allocations.
+    """
+    if isinstance(dtype, _CoreDataType):
+        hd, td = harness_datatype_for_ir(dtype)
+        return dtype, hd, td, dtype
+    if isinstance(dtype, DataType):
+        ir_dt = _IR_STR_TO_CORE[_HARNESS_TO_IR_STR[dtype]]
+        try:
+            td = dtype.torch_dtype
+            hd = dtype
+        except ValueError:
+            hd = DataType.UINT8
+            td = torch.uint8
+        return ir_dt, hd, td, ir_dt
+    if isinstance(dtype, torch.dtype):
+        hd = datatype_from_torch(dtype)
+        ir_dt = _IR_STR_TO_CORE[_HARNESS_TO_IR_STR[hd]]
+        explicit = (
+            ir_dt if dtype in (getattr(torch, "uint16", None), getattr(torch, "uint32", None)) else None
+        )
+        return ir_dt, hd, hd.torch_dtype, explicit
+    raise TypeError(f"Expected a PyPTO dtype (e.g. pl.FP32), torch.dtype, or harness DataType, got {dtype!r}")
+
+
+def normalize_shape(shape: Sequence[int] | int) -> tuple[int, ...]:
+    """Validate and normalize a tensor shape to ``tuple[int, ...]`` without Torch."""
+    if isinstance(shape, int) and not isinstance(shape, bool):
+        dims = (shape,)
+    elif isinstance(shape, Sequence) and not isinstance(shape, (str, bytes)):
+        dims = tuple(shape)
+    else:
+        raise TypeError(f"Tensor shape must be an int or sequence of ints, got {shape!r}")
+    for dim in dims:
+        if not isinstance(dim, int) or isinstance(dim, bool) or dim < 0:
+            raise ValueError(f"Tensor shape dimensions must be non-negative ints, got {shape!r}")
+    return dims
+
+
+def coerce_carrier_tensor(tensor: torch.Tensor, target_dtype: torch.dtype) -> torch.Tensor:
+    """Convert or bit-reinterpret *tensor* to *target_dtype*, preserving byte carriers."""
+    if tensor.dtype == target_dtype:
+        return tensor
+    # Unsigned/byte carriers of equal element width reinterpret bits rather than casting numerically.
+    if tensor.dtype.itemsize == target_dtype.itemsize and (
+        (tensor.dtype == torch.uint8 and target_dtype in _BYTE_REINTERPRET_TORCH_DTYPES)
+        or (target_dtype == torch.uint8 and tensor.dtype in _BYTE_REINTERPRET_TORCH_DTYPES)
+        or (
+            tensor.dtype in (getattr(torch, "uint16", None), getattr(torch, "uint32", None), _UINT64_TORCH)
+            and target_dtype in (torch.int16, torch.int32, torch.int64)
+        )
+    ):
+        return tensor.contiguous().view(target_dtype)
+    return tensor.to(dtype=target_dtype)
+
+
+def is_carrier_compatible(ir_dtype: _CoreDataType, actual_torch_dtype: torch.dtype) -> bool:
+    """Return True when *actual_torch_dtype* is a valid host representation for *ir_dtype*."""
+    _, default_td = harness_datatype_for_ir(ir_dtype)
+    if actual_torch_dtype == default_td:
+        return True
+    ir_bytes = ir_dtype.get_bit() // 8
+    if ir_bytes <= 0 or actual_torch_dtype.itemsize != ir_bytes:
+        return False
+    key = str(ir_dtype)
+    if ir_bytes == 1 and key in {
+        "fp8e8m0",
+        "fp8e4m3fn",
+        "fp8e5m2",
+        "hf8",
+        "fp4e2m1x2",
+        "fp4e1m2x2",
+        "uint8",
+        "int8",
+    }:
+        return actual_torch_dtype in (torch.uint8, torch.int8)
+    if ir_bytes == 2 and key in {"uint16", "int16"}:
+        return actual_torch_dtype in (torch.int16, getattr(torch, "uint16", torch.int16))
+    if ir_bytes == 4 and key in {"uint32", "int32"}:
+        return actual_torch_dtype in (torch.int32, getattr(torch, "uint32", torch.int32))
+    if ir_bytes == 8 and key in {"uint64", "int64", "index"}:
+        return actual_torch_dtype in (torch.int64, _UINT64_TORCH or torch.int64)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Zero-allocation TensorDescriptor and factory helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TensorDescriptor:
+    """Zero-allocation tensor metadata + deferred materializer for ``st.case``."""
+
+    shape: tuple[int, ...]
+    dtype: DataType
+    ir_dtype: _CoreDataType
+    torch_dtype: torch.dtype
+    init: int | float | bool | Callable[[], torch.Tensor] | None = None
+    explicit_ir_dtype: _CoreDataType | None = None
+
+    @property
+    def dtype_tag(self) -> str:
+        """Canonical dtype tag for ``JitKernel.cache_id()``."""
+        if self.explicit_ir_dtype is not None and str(self.explicit_ir_dtype) in {
+            "uint16",
+            "uint32",
+            "uint64",
+            "index",
+            "fp8e8m0",
+            "fp4e2m1x2",
+            "fp4e1m2x2",
+            "hf8",
+        }:
+            return str(self.explicit_ir_dtype)
+        return self.dtype.value
+
+    @property
+    def meta_torch_dtype(self) -> torch.dtype:
+        """Torch dtype safe to pass to ``torch.empty(..., device='meta')`` for JIT specialization."""
+        from pypto.jit._arguments import _TORCH_DTYPE_MAP, _get_torch  # noqa: PLC0415
+
+        _get_torch()
+        if self.torch_dtype in _TORCH_DTYPE_MAP:
+            return self.torch_dtype
+        return {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}[self.torch_dtype.itemsize]
+
+    def materialize(self) -> torch.Tensor:
+        """Allocate and populate the concrete CPU ``torch.Tensor`` (Phase 3 only)."""
+        if self.init is None:
+            if self.torch_dtype in _BYTE_REINTERPRET_TORCH_DTYPES:
+                return torch.zeros(self.shape, dtype=torch.uint8).view(self.torch_dtype)
+            return torch.zeros(self.shape, dtype=self.torch_dtype)
+        if isinstance(self.init, (int, float, bool)):
+            if self.torch_dtype in _BYTE_REINTERPRET_TORCH_DTYPES:
+                return torch.full(self.shape, int(self.init), dtype=torch.uint8).view(self.torch_dtype)
+            if self.torch_dtype in _FLOAT8_TORCH_DTYPES:
+                return torch.full(self.shape, float(self.init), dtype=torch.float32).to(self.torch_dtype)
+            return torch.full(self.shape, self.init, dtype=self.torch_dtype)
+        if callable(self.init):
+            produced = self.init()
+            if not isinstance(produced, torch.Tensor):
+                raise TypeError(
+                    "TensorDescriptor init callable must return a torch.Tensor, "
+                    f"got {type(produced).__name__}"
+                )
+            if tuple(produced.shape) != self.shape:
+                raise ValueError(
+                    f"TensorDescriptor expected shape {list(self.shape)}, "
+                    f"init callable returned {list(produced.shape)}"
+                )
+            return coerce_carrier_tensor(produced, self.torch_dtype)
+        raise TypeError(f"Unsupported TensorDescriptor init: {type(self.init).__name__}")
+
+
+def make_tensor_descriptor(
+    shape: Sequence[int] | int,
+    dtype: Any,
+    init: int | float | bool | Callable[[], torch.Tensor] | None = None,
+) -> TensorDescriptor:
+    """Build a :class:`TensorDescriptor` without touching PyTorch tensor creation."""
+    if init is not None and not isinstance(init, (int, float, bool)) and not callable(init):
+        raise TypeError(
+            "st.tensor(..., init=...) expects None, a scalar constant, or a zero-arg callable "
+            f"returning a torch.Tensor; got {type(init).__name__}"
+        )
+    dims = normalize_shape(shape)
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+    return TensorDescriptor(
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=init,
+        explicit_ir_dtype=explicit_ir,
+    )
+
+
+def make_randn_descriptor(shape: Sequence[int] | int, dtype: Any, *, seed: int = 0) -> TensorDescriptor:
+    dims = normalize_shape(shape)
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+
+    def _init() -> torch.Tensor:
+        gen = torch.Generator().manual_seed(seed)
+        if td in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            return torch.randn(dims, dtype=td, generator=gen)
+        return torch.randn(dims, dtype=torch.float32, generator=gen).to(td)
+
+    return TensorDescriptor(
+        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+    )
+
+
+def make_rand_descriptor(shape: Sequence[int] | int, dtype: Any, *, seed: int = 0) -> TensorDescriptor:
+    dims = normalize_shape(shape)
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+
+    def _init() -> torch.Tensor:
+        gen = torch.Generator().manual_seed(seed)
+        if td in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            return torch.rand(dims, dtype=td, generator=gen)
+        return torch.rand(dims, dtype=torch.float32, generator=gen).to(td)
+
+    return TensorDescriptor(
+        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+    )
+
+
+def make_randint_descriptor(
+    low: int, high: int, shape: Sequence[int] | int, dtype: Any, *, seed: int = 0
+) -> TensorDescriptor:
+    if (
+        not isinstance(low, int)
+        or isinstance(low, bool)
+        or not isinstance(high, int)
+        or isinstance(high, bool)
+    ):
+        raise TypeError(f"st.randint low/high must be ints, got low={low!r}, high={high!r}")
+    if low >= high:
+        raise ValueError(f"st.randint requires low < high, got low={low}, high={high}")
+    dims = normalize_shape(shape)
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+
+    def _init() -> torch.Tensor:
+        gen = torch.Generator().manual_seed(seed)
+        if str(ir_dt) == "uint32" and high > (1 << 31):
+            raw = torch.randint(low, high, dims, dtype=torch.int64, generator=gen)
+            u32 = getattr(torch, "uint32", None)
+            if isinstance(u32, torch.dtype):
+                return (raw & 0xFFFFFFFF).to(u32).view(torch.int32)
+        if str(ir_dt) == "uint16" and high > (1 << 15):
+            raw = torch.randint(low, high, dims, dtype=torch.int64, generator=gen)
+            u16 = getattr(torch, "uint16", None)
+            if isinstance(u16, torch.dtype):
+                return (raw & 0xFFFF).to(u16).view(torch.int16)
+        if td in (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64):
+            return torch.randint(low, high, dims, dtype=td, generator=gen)
+        return torch.randint(low, high, dims, dtype=torch.int64, generator=gen).to(td)
+
+    return TensorDescriptor(
+        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+    )
+
+
+def make_zeros_descriptor(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    return make_tensor_descriptor(shape, dtype, init=None)
+
+
+def make_ones_descriptor(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    return make_tensor_descriptor(shape, dtype, init=1)
+
+
+def make_full_descriptor(
+    shape: Sequence[int] | int, fill_value: int | float | bool, dtype: Any
+) -> TensorDescriptor:
+    if not isinstance(fill_value, (int, float, bool)):
+        raise TypeError(f"st.full fill_value must be int, float, or bool, got {fill_value!r}")
+    return make_tensor_descriptor(shape, dtype, init=fill_value)
+
+
+def make_empty_descriptor(shape: Sequence[int] | int, dtype: Any) -> TensorDescriptor:
+    dims = normalize_shape(shape)
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+
+    def _init() -> torch.Tensor:
+        if td in _BYTE_REINTERPRET_TORCH_DTYPES:
+            return torch.empty(dims, dtype=torch.uint8).view(td)
+        return torch.empty(dims, dtype=td)
+
+    return TensorDescriptor(
+        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+    )
+
+
+def make_arange_descriptor(
+    *bounds: int | float, dtype: Any, shape: Sequence[int] | int | None = None
+) -> TensorDescriptor:
+    if len(bounds) == 1:
+        start, end, step = 0, bounds[0], 1
+    elif len(bounds) == 2:
+        start, end, step = bounds[0], bounds[1], 1
+    elif len(bounds) == 3:
+        start, end, step = bounds[0], bounds[1], bounds[2]
+    else:
+        raise TypeError(f"st.arange expected 1 to 3 positional bounds, got {len(bounds)}")
+    if step == 0:
+        raise ValueError("st.arange step must not be zero")
+
+    if all(isinstance(b, int) and not isinstance(b, bool) for b in (start, end, step)):
+        length = len(range(int(start), int(end), int(step)))
+    else:
+        span = (float(end) - float(start)) / float(step)
+        length = 0 if span <= 0.0 else math.ceil(span - 1e-12)
+
+    if shape is None:
+        dims = (length,)
+    else:
+        dims = normalize_shape(shape)
+        if math.prod(dims) != length:
+            raise ValueError(
+                f"st.arange with bounds {bounds!r} produces {length} elements, cannot reshape to {list(dims)}"
+            )
+
+    ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+
+    def _init() -> torch.Tensor:
+        if td in (
+            torch.int8,
+            torch.uint8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.float16,
+            torch.bfloat16,
+            torch.float32,
+            torch.float64,
+        ):
+            out = torch.arange(start, end, step, dtype=td)
+        elif any(isinstance(b, float) for b in (start, end, step)):
+            out = torch.arange(start, end, step, dtype=torch.float32).to(td)
+        else:
+            out = torch.arange(start, end, step, dtype=torch.int64).to(td)
+        return out.reshape(dims) if shape is not None else out
+
+    return TensorDescriptor(
+        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+    )
+
+
 # ---------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------
 
 
+def _sanitize_id_fragment(value: Any) -> str:
+    return str(value).replace("/", "_").replace(" ", "")
+
+
 class JitKernel:
-    """A ``@pl.jit`` entry plus the sample arguments that specialize it.
+    """A ``@pl.jit`` entry specialized from lazy ``inputs`` or signature annotations."""
 
-    The sample arguments carry the shape/dtype contract, exactly as they do
-    when a test calls the kernel directly.  They are the case's real inputs, so
-    :meth:`tensor_specs` derives the whole tensor list from them and the test
-    never restates a shape.
-
-    Sample arguments may be omitted only when every tensor parameter carries a
-    fully-shaped annotation (``pl.Tensor[[128, 128], pl.FP32]``); a bare
-    ``pl.Tensor`` has no shape to read and ``specialize()`` says so.
-    """
-
-    def __init__(self, entry: Any, *args: Any, **kwargs: Any):
-        # ``entry`` is typed Any because the guard below is what test authors
-        # actually hit: passing a @pl.program class here is the natural mistake,
-        # and it must fail with a message that names the right source.
+    def __init__(self, entry: Any, *, inputs: Any = None):
         if not isinstance(entry, JITFunction):
             raise TypeError(
                 f"JitKernel expects a @pl.jit function, got {type(entry).__name__}. "
                 "Use ProgramKernel for a @pl.program class or IRKernel for an ir.Program."
             )
-        if "config" in kwargs:
-            raise ValueError(
-                f"JitKernel({entry.__name__}) does not take config=: compile knobs "
-                "(strategy, memory_planner, platform) belong on the Case, which applies "
-                "them to ir.compile() for every source alike."
-            )
         self.entry: JITFunction = entry
-        self.args = args
-        self.kwargs = kwargs
-        self._tensor_params: set[str] | None = None
+        self.inputs = inputs
+        self._cached_program: Any | None = None
+        self._evaluated_inputs: Any = _UNSET_INPUTS
+
+    def _static_param_map(self, source_inputs: Any) -> dict[str, Any]:
+        """Extract non-tuple-callable per-parameter entries without invoking lazy callables."""
+        if source_inputs is None or callable(source_inputs):
+            return {}
+        names = self.entry.param_names
+        if isinstance(source_inputs, (list, tuple)):
+            if len(source_inputs) > len(names):
+                raise ValueError(
+                    f"JitKernel({self.entry.__name__}): expected at most {len(names)} positional inputs "
+                    f"for {list(names)}, got {len(source_inputs)}"
+                )
+            return dict(zip(names, source_inputs, strict=False))
+        if isinstance(source_inputs, dict):
+            known = set(names)
+            bound: dict[str, Any] = {}
+            for key, val in source_inputs.items():
+                if isinstance(key, str):
+                    if key not in known:
+                        raise ValueError(
+                            f"JitKernel({self.entry.__name__}): unknown input parameter {key!r}; "
+                            f"expected subset of {list(names)}"
+                        )
+                    bound[key] = val
+                elif isinstance(key, tuple):
+                    if not key or not all(isinstance(k, str) for k in key):
+                        raise TypeError(
+                            f"JitKernel({self.entry.__name__}): tuple input keys must be non-empty tuples of "
+                            f"parameter names, got {key!r}"
+                        )
+                    unknown = [k for k in key if k not in known]
+                    if unknown:
+                        raise ValueError(
+                            f"JitKernel({self.entry.__name__}): unknown parameter(s) {unknown} "
+                            f"in key {key!r}; expected subset of {list(names)}"
+                        )
+                    if not callable(val):
+                        raise TypeError(
+                            f"JitKernel({self.entry.__name__}): value for tuple key {key!r} must be a "
+                            f"zero-arg callable, got {type(val).__name__}"
+                        )
+                else:
+                    raise TypeError(
+                        f"JitKernel({self.entry.__name__}): dict input keys must be str or tuple[str, ...], "
+                        f"got {type(key).__name__}"
+                    )
+            return bound
+        raise TypeError(
+            f"JitKernel({self.entry.__name__}): inputs must be None, dict, list, tuple, or callable; "
+            f"got {type(source_inputs).__name__}"
+        )
+
+    def _resolve_top_inputs_once(self) -> Any:
+        if self._evaluated_inputs is _UNSET_INPUTS:
+            self._evaluated_inputs = self.inputs() if callable(self.inputs) else self.inputs
+        return self._evaluated_inputs
+
+    def _can_specialize_from_signature(self, bound: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
+        """Check if ``entry.specialize(**constexpr_kwargs)`` can run without meta tensors."""
+        from pypto.jit._arguments import constexpr_params, resolve_annotation  # noqa: PLC0415
+        from pypto.jit.specializer import func_name_lookup  # noqa: PLC0415
+        from pypto.language.typing.constexpr import ConstexprMarker  # noqa: PLC0415
+        from pypto.language.typing.dynamic import DynVar  # noqa: PLC0415
+        from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
+        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+
+        sig = inspect.signature(self.entry._func)
+        ann_ns = func_name_lookup(self.entry._func)
+        constexpr_set = set(constexpr_params(self.entry._func))
+        constexpr_kwargs: dict[str, Any] = {}
+
+        for name in self.entry.param_names:
+            param = sig.parameters[name]
+            ann = resolve_annotation(param.annotation, ann_ns)
+            if name in constexpr_set or isinstance(ann, ConstexprMarker):
+                if name in bound:
+                    val = bound[name]
+                    if callable(val) and not isinstance(val, type):
+                        return False, {}
+                    constexpr_kwargs[name] = val
+                elif param.default is inspect.Parameter.empty:
+                    return False, {}
+                continue
+            if isinstance(ann, Tensor):
+                if ann.shape is None or ann.dtype is None:
+                    return False, {}
+                # Verify static dims match if a TensorDescriptor was also given.
+                val = bound.get(name)
+                if isinstance(val, TensorDescriptor):
+                    if len(val.shape) != len(ann.shape):
+                        return False, {}
+                    for d_actual, d_ann in zip(val.shape, ann.shape, strict=True):
+                        if not isinstance(d_ann, DynVar) and int(d_ann) != d_actual:
+                            return False, {}
+                continue
+            if isinstance(ann, (Scalar, _CoreDataType)):
+                continue
+            return False, {}
+        if "config" in constexpr_kwargs:
+            return False, {}
+        return True, constexpr_kwargs
 
     def build_program(self) -> Any:
         with program_build_lock:
-            return self.entry.specialize(*self.args, **self.kwargs)
+            if self._cached_program is not None:
+                return self._cached_program
 
-    def tensor_specs(self) -> list[TensorSpec] | None:
-        """Derive the tensor list from the kernel signature and sample args.
+            bound = self._static_param_map(self.inputs)
+            can_sig, constexpr_kwargs = self._can_specialize_from_signature(bound)
+            if can_sig:
+                self._cached_program = self.entry.specialize(**constexpr_kwargs)
+                return self._cached_program
 
-        A parameter is an output when the kernel annotates it ``pl.Out[...]``
-        or ``pl.InOut[...]``.
+            # Sample-driven specialization: if top-level inputs was a callable, evaluate once now.
+            if callable(self.inputs):
+                resolved_top = self._resolve_top_inputs_once()
+                bound = self._static_param_map(resolved_top)
+                can_sig, constexpr_kwargs = self._can_specialize_from_signature(bound)
+                if can_sig:
+                    self._cached_program = self.entry.specialize(**constexpr_kwargs)
+                    return self._cached_program
+            else:
+                resolved_top = self.inputs
 
-        **Every** tensor is seeded from its sample argument, outputs included.
-        The sample argument is the buffer the test itself prepared, so its
-        contents are the test's statement of what the kernel starts from —
-        usually zeros, but not always. An atomic-add kernel accumulates onto
-        the destination it is handed, so zeroing a ``pl.Out`` buffer here
-        because the annotation says "output" would silently discard the
-        baseline the test set up and compare against a golden that assumed it.
-        Seeding costs one small host-to-device copy for a buffer the kernel
-        overwrites anyway.
+            self._cached_program = self._specialize_with_meta(bound, resolved_top)
+            return self._cached_program
 
-        Returns ``None`` when the sample arguments do not cover every tensor
-        parameter (annotation-only specialization) — the case declares its
-        tensors in that case.
-        """
-        bound = self._bound_tensors()
-        if bound is None:
-            return None
-        outputs = set(self.entry.output_param_names)
-        specs: list[TensorSpec] = []
-        for name, value in bound.items():
-            specs.append(
-                TensorSpec(
-                    name=name,
-                    shape=list(value.shape),
-                    dtype=datatype_from_torch(value.dtype),
-                    init_value=value,
-                    is_output=name in outputs,
+    def _eval_unannotated_tuple_inputs(
+        self,
+        resolved_top: Any,
+        bound: dict[str, Any],
+        sig: inspect.Signature,
+        ann_ns: dict[str, Any],
+        tensor_set: set[str],
+        constexpr_set: set[str],
+    ) -> None:
+        from pypto.jit._arguments import resolve_annotation  # noqa: PLC0415
+        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+
+        if not isinstance(resolved_top, dict):
+            return
+        for key, fn in resolved_top.items():
+            if not isinstance(key, tuple):
+                continue
+            if not any(k not in bound and (k in tensor_set or k in constexpr_set) for k in key):
+                continue
+            needs_eval = False
+            for k in key:
+                if k in bound:
+                    continue
+                ann = resolve_annotation(sig.parameters[k].annotation, ann_ns)
+                if not (isinstance(ann, Tensor) and ann.shape is not None and ann.dtype is not None):
+                    needs_eval = True
+                    break
+            if needs_eval:
+                for k, v in _unpack_tuple_callable(key, fn()).items():
+                    bound.setdefault(k, v)
+
+    def _meta_tensor_arg(
+        self,
+        name: str,
+        ann: Any,
+        bound: dict[str, Any],
+        annotated_packed_dtypes: dict[str, Any],
+        ir_dtype_overrides: dict[str, _CoreDataType],
+    ) -> torch.Tensor:
+        from pypto.language.typing.dynamic import DynVar  # noqa: PLC0415
+        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+
+        val = bound.get(name)
+        if isinstance(val, TensorDescriptor):
+            if (
+                val.explicit_ir_dtype is not None
+                and name not in annotated_packed_dtypes
+                and not (isinstance(ann, Tensor) and ann.dtype is not None)
+            ):
+                ir_dtype_overrides[name] = val.explicit_ir_dtype
+            return torch.empty(val.shape, dtype=val.meta_torch_dtype, device="meta")
+        if isinstance(val, torch.Tensor):
+            return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
+        if isinstance(ann, Tensor) and ann.shape is not None and ann.dtype is not None:
+            extents = tuple(1 if isinstance(d, DynVar) else int(d) for d in ann.shape)
+            desc = make_zeros_descriptor(extents, ann.dtype)
+            if name not in annotated_packed_dtypes:
+                ir_dtype_overrides[name] = ann.dtype
+            return torch.empty(extents, dtype=desc.meta_torch_dtype, device="meta")
+        if callable(val):
+            materialized = val()
+            bound[name] = materialized
+            if not isinstance(materialized, torch.Tensor):
+                raise TypeError(
+                    f"JitKernel({self.entry.__name__}): callable for tensor parameter {name!r} "
+                    f"returned {type(materialized).__name__}, expected torch.Tensor"
                 )
-            )
-        return specs
+            return torch.empty(tuple(materialized.shape), dtype=materialized.dtype, device="meta")
+        raise ValueError(
+            f"JitKernel({self.entry.__name__}): unannotated tensor parameter {name!r} requires a "
+            "TensorDescriptor (e.g. st.randn(shape, dtype) / st.zeros(shape, dtype)) in inputs="
+        )
+
+    @staticmethod
+    def _meta_scalar_arg(
+        name: str,
+        param: inspect.Parameter,
+        ann: Any,
+        bound: dict[str, Any],
+        scalar_dtype_strs: dict[str, str],
+    ) -> Any:
+        from pypto.language.typing.scalar import RUNTIME, Scalar  # noqa: PLC0415
+
+        default_val = param.default if param.default is not inspect.Parameter.empty else None
+        val = bound.get(name, default_val)
+        if val is not RUNTIME and val is not None and not callable(val):
+            return val
+        s_dt = ann.dtype if isinstance(ann, Scalar) else (ann if isinstance(ann, _CoreDataType) else None)
+        is_float = scalar_dtype_strs.get(name) == "pl.FP32" or (
+            s_dt is not None and str(s_dt) in {"fp16", "fp32", "fp64", "bfloat16"}
+        )
+        return 0.0 if is_float else 0
+
+    def _specialize_with_meta(self, bound: dict[str, Any], resolved_top: Any) -> Any:
+        import pypto.language as pl  # noqa: PLC0415
+        from pypto.jit._arguments import (  # noqa: PLC0415
+            constexpr_params,
+            param_dtypes,
+            resolve_annotation,
+        )
+        from pypto.jit.specializer import _classify_params, func_name_lookup  # noqa: PLC0415
+        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+
+        sig = inspect.signature(self.entry._func)
+        ann_ns = func_name_lookup(self.entry._func)
+        _, _, tensor_params, scalar_dtype_strs, _ = _classify_params(
+            self.entry._func if isinstance(self.entry._func, ast.AST) else _func_ast(self.entry._func)
+        )
+        tensor_set = set(tensor_params)
+        constexpr_set = set(constexpr_params(self.entry._func))
+        annotated_packed_dtypes = param_dtypes(self.entry._func)
+
+        self._eval_unannotated_tuple_inputs(resolved_top, bound, sig, ann_ns, tensor_set, constexpr_set)
+
+        spec_kwargs: dict[str, Any] = {}
+        ir_dtype_overrides: dict[str, _CoreDataType] = {}
+
+        for name in self.entry.param_names:
+            param = sig.parameters[name]
+            ann = resolve_annotation(param.annotation, ann_ns)
+
+            if name in constexpr_set:
+                if name in bound:
+                    val = bound[name]
+                    spec_kwargs[name] = val() if (callable(val) and not isinstance(val, type)) else val
+                elif param.default is not inspect.Parameter.empty:
+                    spec_kwargs[name] = param.default
+                else:
+                    raise ValueError(
+                        f"JitKernel({self.entry.__name__}): missing constexpr parameter {name!r} in inputs="
+                    )
+            elif name in tensor_set or isinstance(ann, Tensor) or ann is Tensor:
+                spec_kwargs[name] = self._meta_tensor_arg(
+                    name, ann, bound, annotated_packed_dtypes, ir_dtype_overrides
+                )
+            else:
+                spec_kwargs[name] = self._meta_scalar_arg(name, param, ann, bound, scalar_dtype_strs)
+
+        spec_args = tuple(spec_kwargs[name] for name in self.entry.param_names)
+        if not ir_dtype_overrides:
+            return self.entry.specialize(*spec_args)
+
+        specialization, _ = self.entry._resolve_specialization(spec_args, {}, allow_signature_mode=False)
+        patched_meta = dict(specialization.tensor_meta)
+        for name, ir_dt in ir_dtype_overrides.items():
+            if name in patched_meta and patched_meta[name].dtype != ir_dt:
+                patched_meta[name] = dataclasses.replace(patched_meta[name], dtype=ir_dt)
+        return self.entry._compile_to_program(
+            patched_meta,
+            specialization.scalar_dtypes,
+            specialization.constexpr_values,
+            specialization.per_func_dyn,
+            pl,
+        )
 
     def cache_id(self) -> str:
-        """Stable identity for this kernel's specialization.
-
-        Covers **every** bound argument, in declaration order, because every one
-        of them shapes the specialized program: a tensor through its shape and
-        dtype, anything else through its type and value.
-
-        A scalar passed *positionally* used to be omitted entirely -- only
-        keyword scalars were recorded -- so two declarations differing solely in
-        such a scalar produced the same id. That id is the default ``Case``
-        name, and the name is the artifact cache key, so the second declaration
-        silently reused the first one's compiled artifact and could pass against
-        a specialization that was never built for it.
-
-        The type is part of the id rather than the value alone: ``1`` and
-        ``1.0`` specialize to different dtypes and must not collide.
-        """
+        """Deterministic collection-time identity without invoking callables or Torch."""
         parts = [self.entry.__name__]
-        bound = self._bound_arguments()
+        bound = self._static_param_map(self.inputs)
         for name in self.entry.param_names:
             if name not in bound:
                 continue
             value = bound[name]
-            if isinstance(value, torch.Tensor):
+            if isinstance(value, TensorDescriptor):
+                shape = "x".join(str(d) for d in value.shape)
+                parts.append(f"{name}_{shape}_{value.dtype_tag}")
+            elif isinstance(value, torch.Tensor):
                 shape = "x".join(str(d) for d in value.shape)
                 parts.append(f"{name}_{shape}_{datatype_from_torch(value.dtype).value}")
+            elif callable(value) and not isinstance(value, type):
+                continue
             else:
-                parts.append(f"{name}_{type(value).__name__}_{value}")
+                parts.append(f"{name}_{type(value).__name__}_{_sanitize_id_fragment(value)}")
         return "__".join(parts)
-
-    def _tensor_param_names(self) -> set[str]:
-        """Names of parameters that own a tensor slot, parsed once.
-
-        A scalar parameter is specialized as a literal and owns no slot, so it
-        is not "missing" when no sample tensor is supplied for it.
-        ``param_names`` alone cannot tell the two apart.
-        """
-        if self._tensor_params is None:
-            from pypto.jit._ast_analysis import get_func_def  # noqa: PLC0415
-            from pypto.jit.specializer import _classify_params  # noqa: PLC0415
-
-            self._tensor_params = set(_classify_params(get_func_def(self.entry._func))[2])
-        return self._tensor_params
-
-    def _bound_arguments(self) -> "dict[str, Any]":
-        """Every supplied argument keyed by parameter name, positional and keyword.
-
-        :meth:`_bound_tensors` keeps only tensors, which is the right question
-        for the tensor list and the wrong one for identity: a scalar
-        specializes the kernel into different IR whichever way it was passed.
-        """
-        bound: dict[str, Any] = dict(zip(self.entry.param_names, self.args))
-        bound.update(self.kwargs)
-        return bound
-
-    def _bound_tensors(self) -> dict[str, torch.Tensor] | None:
-        """Sample tensors keyed by parameter name, or ``None`` if incomplete."""
-        names = self.entry.param_names
-        bound: dict[str, torch.Tensor] = {}
-        for name, value in zip(names, self.args):
-            if isinstance(value, torch.Tensor):
-                bound[name] = value
-        for name, value in self.kwargs.items():
-            if isinstance(value, torch.Tensor):
-                bound[name] = value
-        # Every tensor parameter must be covered; see _tensor_param_names.
-        tensor_params = self._tensor_param_names()
-        missing = [n for n in names if n not in bound and n in tensor_params]
-        return None if missing else {n: bound[n] for n in names if n in bound}
 
     def __repr__(self) -> str:
         return f"JitKernel({self.entry.__name__})"
@@ -274,22 +872,23 @@ class ProgramKernel:
         if program is None:
             raise ValueError("ProgramKernel requires a @pl.program class or a factory returning one")
         self.program = program
-        self._name = name or getattr(program, "__name__", type(program).__name__)
+        self._name = (
+            name
+            or getattr(program, "__name__", None)
+            or getattr(program, "name", None)
+            or type(program).__name__
+        )
+        self._cached_program: Any | None = None
 
     def build_program(self) -> Any:
-        # A @pl.program class is itself the program, so only a *plain* callable
-        # (``PTOTestCase.get_program``, a factory) is invoked here.
         is_factory = callable(self.program) and not isinstance(self.program, type)
         with program_build_lock:
-            built = self.program() if is_factory else self.program
-            if built is None:
-                raise ValueError(f"ProgramKernel({self._name}) factory returned None")
-            return built
-
-    def tensor_specs(self) -> list[TensorSpec] | None:
-        # A @pl.program's parameter shapes live in its annotations, but the
-        # initial values do not; the case declares the tensors.
-        return None
+            if self._cached_program is None:
+                built = self.program() if is_factory else self.program
+                if built is None:
+                    raise ValueError(f"ProgramKernel({self._name}) factory returned None")
+                self._cached_program = built
+            return self._cached_program
 
     def cache_id(self) -> str:
         return self._name
@@ -299,7 +898,7 @@ class ProgramKernel:
 
 
 class IRKernel:
-    """An already-built ``ir.Program`` — parser round-trips, hand-built IR."""
+    """An already-built ``ir.Program`` -- parser round-trips, hand-built IR."""
 
     def __init__(self, program: Any, *, name: str):
         if program is None:
@@ -310,9 +909,6 @@ class IRKernel:
     def build_program(self) -> Any:
         return self.program
 
-    def tensor_specs(self) -> list[TensorSpec] | None:
-        return None
-
     def cache_id(self) -> str:
         return self._name
 
@@ -320,11 +916,52 @@ class IRKernel:
         return f"IRKernel({self._name})"
 
 
+_UNSET_INPUTS: Any = object()
+
+
+def _func_ast(func: Any) -> Any:
+    from pypto.jit._ast_analysis import get_func_def  # noqa: PLC0415
+
+    return get_func_def(func)
+
+
+def _unpack_tuple_callable(keys: tuple[str, ...], produced: Any) -> dict[str, Any]:
+    if isinstance(produced, dict):
+        missing = [k for k in keys if k not in produced]
+        if missing:
+            raise ValueError(f"Tuple input callable for {keys!r} did not return key(s) {missing}")
+        return {k: produced[k] for k in keys}
+    if isinstance(produced, (list, tuple)):
+        if len(produced) != len(keys):
+            raise ValueError(
+                f"Tuple input callable for {keys!r} returned {len(produced)} values, expected {len(keys)}"
+            )
+        return dict(zip(keys, produced, strict=True))
+    raise TypeError(
+        f"Tuple input callable for {keys!r} must return a sequence or dict, got {type(produced).__name__}"
+    )
+
+
 __all__ = [
     "IRKernel",
     "JitKernel",
     "KernelSource",
     "ProgramKernel",
+    "TensorDescriptor",
+    "coerce_carrier_tensor",
     "datatype_from_torch",
+    "harness_datatype_for_ir",
+    "is_carrier_compatible",
+    "make_arange_descriptor",
+    "make_empty_descriptor",
+    "make_full_descriptor",
+    "make_ones_descriptor",
+    "make_rand_descriptor",
+    "make_randint_descriptor",
+    "make_randn_descriptor",
+    "make_tensor_descriptor",
+    "make_zeros_descriptor",
+    "normalize_descriptor_dtype",
+    "normalize_shape",
     "program_build_lock",
 ]

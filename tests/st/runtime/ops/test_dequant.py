@@ -74,6 +74,24 @@ def _dequant_program(
     return program
 
 
+def _make_dequant_inputs(torch_dtype, width, offset_rows, coeff_cols, valid_rows, wide_layout):
+    scale = torch.tensor([0.25, -0.5, 2.0])[torch.arange(16) % 3].reshape(16, 1)
+    scale = scale + torch.arange(coeff_cols)
+    offset = (torch.arange(offset_rows, dtype=torch.float32) - 8.5).reshape(offset_rows, 1)
+    offset = offset + torch.arange(coeff_cols)
+    if offset_rows == 1:
+        offset = (torch.arange(16, dtype=torch.float32) - 8.5).reshape(1, 16)
+    bounds = torch.iinfo(torch_dtype)
+    codes = torch.tensor([bounds.min, -83, -1, 0, 1, 77, bounds.max], dtype=torch_dtype)
+    source = codes[torch.arange(valid_rows * width) % codes.numel()].reshape(valid_rows, width)
+    return [
+        source,
+        scale.T.contiguous() if wide_layout == "dn" else scale,
+        offset.T.contiguous() if wide_layout == "dn" else offset,
+        torch.empty((valid_rows, width), dtype=torch.float32),
+    ]
+
+
 def _dequant_cases():
     for src_dtype, torch_dtype, width, offset_rows, coeff_cols, valid_rows, suffix in (
         (pl.INT8, torch.int8, 32, 16, 1, 16, "columns"),
@@ -88,15 +106,6 @@ def _dequant_cases():
         (pl.INT8, torch.int8, 64, 16, 8, 9, "unaligned_odd_row_view"),
         (pl.INT8, torch.int8, 64, 1, 1, 16, "reshape_view"),
     ):
-        scale = torch.tensor([0.25, -0.5, 2.0])[torch.arange(16) % 3].reshape(16, 1)
-        scale = scale + torch.arange(coeff_cols)
-        offset = (torch.arange(offset_rows, dtype=torch.float32) - 8.5).reshape(offset_rows, 1)
-        offset = offset + torch.arange(coeff_cols)
-        if offset_rows == 1:
-            offset = (torch.arange(16, dtype=torch.float32) - 8.5).reshape(1, 16)
-        bounds = torch.iinfo(torch_dtype)
-        codes = torch.tensor([bounds.min, -83, -1, 0, 1, 77, bounds.max], dtype=torch_dtype)
-        source = codes[torch.arange(valid_rows * width) % codes.numel()].reshape(valid_rows, width)
         start = 1 if coeff_cols > 1 and valid_rows != 16 else 0
         wide_layout = {"wide_coefficients_nd": "nd", "wide_coefficients_dn": "dn"}.get(suffix)
         yield st.case(
@@ -109,10 +118,12 @@ def _dequant_cases():
                 wide_layout,
                 spare_rows=suffix == "spare_rows",
             ),
-            source,
-            scale.T.contiguous() if wide_layout == "dn" else scale,
-            offset.T.contiguous() if wide_layout == "dn" else offset,
-            torch.empty((valid_rows, width), dtype=torch.float32),
+            inputs=lambda td=torch_dtype,
+            w=width,
+            orows=offset_rows,
+            ccols=coeff_cols,
+            vrows=valid_rows,
+            wl=wide_layout: (_make_dequant_inputs(td, w, orows, ccols, vrows, wl)),
             name=f"{src_dtype}_{width}_{suffix}",
             golden=lambda t,
             start=start,
@@ -170,6 +181,13 @@ def _dequant_transpose_program(base_rows, origin_row, origin_col, chained, windo
     return program
 
 
+def _make_dequant_transpose_inputs(base_rows: int) -> list[torch.Tensor]:
+    indices = torch.arange(base_rows, dtype=torch.float32)
+    scale = indices[:, None] * 100 + indices[None, :] + 1
+    offset = torch.zeros_like(scale) if base_rows == 16 else indices[:, None] * 2 + indices[None, :]
+    return [torch.ones((16, 64), dtype=torch.int8), scale, offset, torch.empty((16, 64), dtype=torch.float32)]
+
+
 def _dequant_transpose_cases():
     for base_rows, origin_row, origin_col, chained, window_rows in (
         (16, 0, 0, False, 16),
@@ -177,16 +195,10 @@ def _dequant_transpose_cases():
         (32, 8, 8, True, 16),
         (32, 3, 4, False, 1),
     ):
-        indices = torch.arange(base_rows, dtype=torch.float32)
-        scale = indices[:, None] * 100 + indices[None, :] + 1
-        offset = torch.zeros_like(scale) if base_rows == 16 else indices[:, None] * 2 + indices[None, :]
         column = origin_row + int(chained)
         yield st.case(
             _dequant_transpose_program(base_rows, origin_row, origin_col, chained, window_rows),
-            torch.ones((16, 64), dtype=torch.int8),
-            scale,
-            offset,
-            torch.empty((16, 64), dtype=torch.float32),
+            inputs=lambda br=base_rows: _make_dequant_transpose_inputs(br),
             name=f"int8_transpose_view_{base_rows}_{origin_row}_{origin_col}_{chained}_{window_rows}",
             golden=lambda t, row=origin_col, col=column: (
                 t["src"].float() - t["offset"][row : row + 16, col : col + 1]
@@ -232,18 +244,19 @@ def _dequant_vector_view_program(drop_axis):
     return program
 
 
-def _dequant_vector_view_cases():
+def _make_vector_view_inputs() -> list[torch.Tensor]:
     indices = torch.arange(32, dtype=torch.float32)
     scale = indices[:, None] * 100 + indices[None, :] + 1
     offset = indices[:, None] * 2 + indices[None, :]
+    return [torch.ones((16, 64), dtype=torch.int8), scale, offset, torch.empty((16, 64), dtype=torch.float32)]
+
+
+def _dequant_vector_view_cases():
     for drop_axis in (False, True):
         window = (slice(4, 20), slice(3, 4)) if drop_axis else (slice(3, 4), slice(4, 20))
         yield st.case(
             _dequant_vector_view_program(drop_axis),
-            torch.ones((16, 64), dtype=torch.int8),
-            scale,
-            offset,
-            torch.empty((16, 64), dtype=torch.float32),
+            inputs=_make_vector_view_inputs,
             name=f"int8_vector_view_drop_axis_{drop_axis}",
             golden=lambda t, window=window: (t["src"].float() - t["offset"][window].reshape(16, 1))
             * t["scale"][window].reshape(16, 1),
@@ -283,15 +296,29 @@ def _dequant_loop_program(
 def _dequant_loop_case():
     return st.case(
         _dequant_loop_program,
-        torch.ones((16, 64), dtype=torch.int8),
-        torch.ones((32, 1), dtype=torch.float32),
-        torch.zeros((16, 1), dtype=torch.float32),
-        torch.empty((32, 64), dtype=torch.float32),
+        inputs=[
+            st.ones((16, 64), torch.int8),
+            st.ones((32, 1), torch.float32),
+            st.zeros((16, 1), torch.float32),
+            st.empty((32, 64), torch.float32),
+        ],
         name="int8_loop_carried_coefficient",
         golden=lambda t: torch.cat((t["src"].float(), t["src"].float() * 2), dim=0),
         rtol=0,
         atol=0,
     )
+
+
+def _make_tensor_dequant_inputs(torch_dtype: torch.dtype, rows: int) -> list[torch.Tensor]:
+    bounds = torch.iinfo(torch_dtype)
+    codes = torch.tensor([bounds.min, -1, 0, 1, bounds.max], dtype=torch_dtype)
+    row = torch.arange(rows, dtype=torch.float32).reshape(rows, 1)
+    return [
+        codes[torch.arange(rows * 64) % codes.numel()].reshape(rows, 64),
+        (row - 2.0) * 0.5,
+        row + 1.5,
+        torch.empty((rows, 64), dtype=torch.float32),
+    ]
 
 
 def _tensor_dequant_case(src_dtype, torch_dtype, rows):
@@ -306,15 +333,9 @@ def _tensor_dequant_case(src_dtype, torch_dtype, rows):
             out = pl.assemble(out, pl.dequant(src, scale, offset), [0, 0])
         return out
 
-    bounds = torch.iinfo(torch_dtype)
-    codes = torch.tensor([bounds.min, -1, 0, 1, bounds.max], dtype=torch_dtype)
-    row = torch.arange(rows, dtype=torch.float32).reshape(rows, 1)
     return st.case(
         program,
-        codes[torch.arange(rows * 64) % codes.numel()].reshape(rows, 64),
-        (row - 2.0) * 0.5,
-        row + 1.5,
-        torch.empty((rows, 64), dtype=torch.float32),
+        inputs=lambda td=torch_dtype, r=rows: _make_tensor_dequant_inputs(td, r),
         name=f"tensor_{src_dtype}_{rows}_rows",
         golden=lambda t: (t["src"].float() - t["offset"]) * t["scale"],
         rtol=0,

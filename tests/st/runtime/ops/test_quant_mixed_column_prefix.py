@@ -37,13 +37,24 @@ def _ordinary_prefix(
 
 
 def _case():
-    table = torch.tensor([[3], [-2], [5], [7], [-3], [31], [41], [53]], dtype=torch.float32)
-    factor = torch.tensor([[2.0], [0.5], [-1.5], [3.0], [0.25]])
-    data = (torch.arange(8 * 64).reshape(8, 64).float() % 17) - 8
-    coeff = torch.tensor([1.0, 0.5, 0.25, -1.5, 2.0, -2.0, 4.0, 1.5]).reshape(8, 1)
-    sentinel = torch.arange(8, dtype=torch.float32).reshape(8, 1) - 701
+    def _inputs():
+        table = torch.tensor([[3], [-2], [5], [7], [-3], [31], [41], [53]], dtype=torch.float32)
+        factor = torch.tensor([[2.0], [0.5], [-1.5], [3.0], [0.25]])
+        data = (torch.arange(8 * 64).reshape(8, 64).float() % 17) - 8
+        coeff = torch.tensor([1.0, 0.5, 0.25, -1.5, 2.0, -2.0, 4.0, 1.5]).reshape(8, 1)
+        sentinel = torch.arange(8, dtype=torch.float32).reshape(8, 1) - 701
+        return [
+            table,
+            factor,
+            data,
+            coeff,
+            sentinel.clone(),
+            sentinel.clone(),
+            torch.empty_like(data, dtype=torch.int8),
+        ]
 
     def golden(t):
+        sentinel = torch.arange(8, dtype=torch.float32).reshape(8, 1) - 701
         prefix = 1.5 * t["table"][:5]
         result = sentinel.clone()
         direct = sentinel.clone()
@@ -54,13 +65,7 @@ def _case():
 
     return st.case(
         _ordinary_prefix,
-        table,
-        factor,
-        data,
-        coeff,
-        sentinel.clone(),
-        sentinel.clone(),
-        torch.empty_like(data, dtype=torch.int8),
+        inputs=_inputs,
         name="ordinary_padded_vec_prefix_and_row_quant",
         golden=golden,
         rtol=0,

@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 
 if not all(hasattr(torch, name) for name in ("float8_e4m3fn", "float8_e5m2")):
     pytest.skip("torch FP8 types required", allow_module_level=True)
@@ -106,22 +105,10 @@ def _compare_e5m2_quant(actual, expected):
     *[
         st.case(
             _make_e5m2_quant(axis),
-            tensors=[
-                TensorSpec("src", [rows, 64], DataType.FP32, init_value=lambda rows=rows: _e5m2_source(rows)),
-                TensorSpec(
-                    "out_quant",
-                    [rows, 64] if axis == 1 else [64, rows],
-                    DataType.FP8E5M2,
-                    is_output=True,
-                ),
-                TensorSpec(
-                    "out_scale",
-                    [1, rows * 2],
-                    DataType.UINT8,
-                    init_value=lambda rows=rows: torch.empty((1, rows * 2), dtype=torch.uint8),
-                    is_output=True,
-                ),
-            ],
+            inputs={
+                "src": st.tensor((rows, 64), torch.float32, init=lambda rows=rows: _e5m2_source(rows)),
+                "out_scale": st.empty((1, rows * 2), torch.uint8),
+            },
             name=f"e5m2_quant_axis{axis}",
             golden=_e5m2_golden(axis),
             compare=_compare_e5m2_quant,
@@ -177,19 +164,10 @@ def _make_tensor_e5m2_quant(axis: int):
     *[
         st.case(
             _make_tensor_e5m2_quant(axis),
-            tensors=[
-                TensorSpec("src", [rows, 64], DataType.FP32, init_value=lambda rows=rows: _e5m2_source(rows)),
-                TensorSpec(
-                    "out_quant", [rows, 64] if axis == 1 else [64, rows], DataType.FP8E5M2, is_output=True
-                ),
-                TensorSpec(
-                    "out_scale",
-                    [1, rows * 2],
-                    DataType.UINT8,
-                    init_value=lambda rows=rows: torch.zeros((1, rows * 2), dtype=torch.uint8),
-                    is_output=True,
-                ),
-            ],
+            inputs={
+                "src": st.tensor((rows, 64), torch.float32, init=lambda rows=rows: _e5m2_source(rows)),
+                "out_scale": st.zeros((1, rows * 2), torch.uint8),
+            },
             name=f"tensor_e5m2_quant_axis{axis}",
             golden=_e5m2_golden(axis),
             compare=_compare_e5m2_quant,
@@ -252,17 +230,10 @@ def _compare_canonical(actual, expected):
 @st.cases(
     st.case(
         _canonical_axis1_quant,
-        tensors=[
-            TensorSpec("src", [16, 128], DataType.FP32, init_value=_canonical_source),
-            TensorSpec("out_quant", [16, 128], DataType.INT8, is_output=True),
-            TensorSpec(
-                "out_exp",
-                [16, 32],
-                DataType.UINT8,
-                init_value=lambda: torch.empty((16, 32), dtype=torch.uint8),
-                is_output=True,
-            ),
-        ],
+        inputs={
+            "src": st.tensor((16, 128), torch.float32, init=_canonical_source),
+            "out_exp": st.empty((16, 32), torch.uint8),
+        },
         name="canonical_axis1_quant",
         golden=_canonical_golden,
         compare=_compare_canonical,

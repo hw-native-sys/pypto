@@ -54,7 +54,6 @@ from pypto.pypto_core import LogLevel, _set_thread_log_level
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.golden_writer import (
     _data_dir_has_files,
-    _extract_compute_golden,
     _materialize_tensors,
     _save_data_files,
     generate_golden_source,
@@ -581,16 +580,16 @@ def _inline_work_dir(config: RunConfig, test_name: str, resolved_platform: str) 
     return Path(tempfile.mkdtemp(prefix=f"pypto_test_{test_name}_", dir=base_dir)), True
 
 
+_DATA_FILE_COMPUTE_GOLDEN_SRC = (
+    "def compute_golden(tensors, params):\n"
+    '    """Load pre-computed expected outputs from data/out/."""\n'
+    "    for name in __outputs__:\n"
+    '        tensors[name][:] = torch.load(_DATA_DIR / "out" / f"{name}.pt", weights_only=True)'
+)
+
+
 def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> None:
-    """Generate and write golden.py for *test_case*.
-
-    Converts harness TensorSpec (DataType) to runtime TensorSpec (torch.dtype),
-    extracts compute_golden from the compute_expected method, and writes golden.py.
-
-    Args:
-        test_case: The PTOTestCase to generate golden for.
-        output_path: Destination path for the generated golden.py.
-    """
+    """Materialize input/expected ``.pt`` files and write data-backed ``golden.py`` for *test_case*."""
     runtime_specs = [
         RuntimeTensorSpec(
             name=spec.name,
@@ -602,29 +601,13 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
         for spec in test_case.tensor_specs
     ]
 
-    try:
-        compute_golden_src = _extract_compute_golden(test_case.compute_expected)
-    except RuntimeError:
-        output_specs = [s for s in test_case.tensor_specs if s.is_output]
-        lines = [
-            "def compute_golden(tensors, params):",
-            '    """Compute expected outputs - PLACEHOLDER."""',
-            "    # TODO: Could not extract compute_expected source.",
-            "    # Please implement the expected computation here.",
-        ]
-        for spec in output_specs:
-            lines.append(f'    # tensors["{spec.name}"][:] = ...')
-        lines.append("")
-        lines.append('    raise NotImplementedError("compute_expected source extraction failed")')
-        compute_golden_src = "\n".join(lines)
-
     data_dir = output_path.parent / "data"
     if not _data_dir_has_files(data_dir, runtime_specs):
         data = _materialize_tensors(runtime_specs)
         in_data = {s.name: data[s.name] for s in runtime_specs if not s.is_output or s.init_value is not None}
         _save_data_files(in_data, data_dir / "in")
 
-        # Compute golden outputs and save to data/out/
+        # Compute golden outputs in parent memory and save to data/out/
         test_case.compute_expected(data)
         out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
         _save_data_files(out_data, data_dir / "out")
@@ -634,7 +617,7 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
         None,
         test_case.config.rtol,
         test_case.config.atol,
-        compute_golden_src=compute_golden_src,
+        compute_golden_src=_DATA_FILE_COMPUTE_GOLDEN_SRC,
         scalar_specs=test_case.scalar_specs or None,
         use_data_files=True,
     )
@@ -653,6 +636,8 @@ def _compile_for_cache(
     dump_passes: bool,
     analyze_auto_scopes_for_deps: bool,
     session_memory_planner: MemoryPlanner | None = None,
+    *,
+    codegen_only: bool = False,
 ) -> None:
     """Compile one test case into *work_dir* for *resolved_platform*.
 
@@ -694,7 +679,8 @@ def _compile_for_cache(
             "Ensure your @pl.program includes an orchestration function "
             "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
         )
-    _write_golden_for_test_case(test_case, work_dir / "golden.py")
+    if not codegen_only:
+        _write_golden_for_test_case(test_case, work_dir / "golden.py")
 
 
 @dataclass
@@ -740,6 +726,7 @@ def _fused_compile_task(
             dump_passes,
             analyze_auto_scopes_for_deps,
             session_memory_planner,
+            codegen_only=bool(_pipeline_ctx.get("codegen_only", False)),
         )
         # Codegen-only runs skip assembly: the .so is never loaded by the
         # execute task (see _fused_execute_task) and assembling here would
@@ -2199,15 +2186,15 @@ class TestRunner:
                     "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
                 )
 
-            golden_path = work_dir / "golden.py"
-            _write_golden_for_test_case(test_case, golden_path)
-
             if self.config.codegen_only:
                 return RunResult(
                     passed=True,
                     test_name=test_name,
                     execution_time=time.time() - start_time,
                 )
+
+            golden_path = work_dir / "golden.py"
+            _write_golden_for_test_case(test_case, golden_path)
 
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 

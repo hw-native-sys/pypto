@@ -15,6 +15,13 @@ from examples.basics.concat import tile_concat_32x32
 from harness import st
 
 
+def _draw_ab(which: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(32, 16, dtype=torch.float32, generator=gen)
+    b = torch.randn(32, 16, dtype=torch.float32, generator=gen)
+    return (a, b)[which]
+
+
 def _concat_case():
     """Tile concatenation: 32x16 + 32x16 -> 32x32.
 
@@ -23,17 +30,16 @@ def _concat_case():
     expected output (every row holds the same value), so the corruption is
     invisible. Distinct per-row values are what make such a defect fail here.
     """
-    torch.manual_seed(0)
-    a = torch.randn(32, 16, dtype=torch.float32)
-    b = torch.randn(32, 16, dtype=torch.float32)
-    c = torch.zeros((32, 32), dtype=torch.float32)
+    p0, p1 = tile_concat_32x32.param_names[:2]
     return st.case(
         tile_concat_32x32,
-        a,
-        b,
-        c,
+        inputs=[
+            st.tensor((32, 16), torch.float32, init=lambda: _draw_ab(0)),
+            st.tensor((32, 16), torch.float32, init=lambda: _draw_ab(1)),
+            st.zeros((32, 32), torch.float32),
+        ],
         name="tile_concat_32x32",
-        golden=lambda _: torch.cat([a, b], dim=1),
+        golden=lambda tensors: torch.cat([tensors[p0], tensors[p1]], dim=1),
     )
 
 

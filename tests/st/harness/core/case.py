@@ -7,44 +7,473 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""A test case as a value.
+"""A test case as a value, with deferred fork-safe input and slot resolution.
 
-``PTOTestCase`` welds three unrelated questions into one abstract base class —
-where the IR comes from, what the data and golden are, and how it executes.
-A ``Case`` separates them: it *composes* a
-:class:`~harness.core.kernel_source.KernelSource` with a tensor list and a
-golden callable, and says nothing at all about execution.  The harness decides
-that.
-
-The golden is an ordinary Python callable — a lambda or a closure is fine.
-That works because the golden runs in the **parent** process during
-pre-compilation and its result is persisted to ``data/out/*.pt``; the batched
-device run in the task-submit child only compares against those files (see
-``_write_golden_for_test_case`` and ``pypto.runtime.runner``). Nothing about
-the golden has to survive a process boundary.
-
-A ``Case`` implements the same duck-typed surface the compile pipeline already
-calls on a ``PTOTestCase``, so it flows through the existing pipeline
-unchanged. That is deliberate: the pipeline was never the thing that required
-subclassing.
+A ``Case`` composes a :class:`~harness.core.kernel_source.KernelSource` with a
+unified ``inputs`` specification and a ``golden`` callable. Neither tensor
+allocation nor IR specialization runs during ``pytest`` collection: tensor and
+scalar slots are derived lazily from the entry ``ir.Function`` signature and
+``inputs`` when materialization actually needs them (never during
+``--collect-only`` or ``--codegen-only``).
 """
 
+import inspect
+import threading
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
+from pypto.ir.param_info import _extract_func_param_infos
 from pypto.ir.pass_manager import OptimizationStrategy
+from pypto.pypto_core.ir import Function, FunctionType, ParamDirection, Program, ShapedType
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.runner import DfxOptions, RunConfig
 from pypto.runtime.tensor_spec import ScalarSpec
 
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase, TensorSpec
-from harness.core.kernel_source import IRKernel, JitKernel, KernelSource, ProgramKernel
+from harness.core.kernel_source import (
+    _BYTE_REINTERPRET_TORCH_DTYPES,
+    _UNSET_INPUTS,
+    IRKernel,
+    JitKernel,
+    KernelSource,
+    ProgramKernel,
+    TensorDescriptor,
+    _unpack_tuple_callable,
+    coerce_carrier_tensor,
+    datatype_from_torch,
+    harness_datatype_for_ir,
+    is_carrier_compatible,
+    make_full_descriptor,
+    make_zeros_descriptor,
+)
 
 # Sentinel distinguishing an omitted bind_item() keyword (preserve existing binding)
 # from an explicit None override (e.g. @pytest.mark.compile(memory_planner=None),
 # which authoritatively resets the planner and disables session-planner fallback).
 _UNSET: Any = object()
+
+_IR_SCALAR_TO_CTYPE: dict[str, str] = {
+    "int32": "int32",
+    "uint32": "uint32",
+    "int64": "int64",
+    "index": "int64",
+    "uint64": "uint64",
+    "task_id": "uint64",
+    "fp32": "float",
+    "fp16": "float",
+    "bfloat16": "float",
+    "fp64": "double",
+    "int8": "int32",
+    "int16": "int32",
+    "uint8": "uint32",
+    "uint16": "uint32",
+    "bool": "int32",
+}
+
+
+class _SlotCache:
+    """Thread-safe lazy cache of ``(tensor_specs, scalar_specs)`` shared across platform clones."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.resolved: tuple[list[TensorSpec], list[ScalarSpec]] | None = None
+
+
+def _entry_ir_function(program: Program, case_name: str) -> Function:
+    orch_func = next(
+        (f for f in program.functions.values() if f.func_type == FunctionType.Orchestration),
+        None,
+    )
+    if orch_func is not None:
+        return orch_func
+    funcs = list(program.functions.values())
+    if len(funcs) == 1:
+        return funcs[0]
+    raise ValueError(
+        f"Case '{case_name}': program has no Orchestration function and {len(funcs)} functions. "
+        "Add an explicit Orchestration function to define the entry signature."
+    )
+
+
+def _validate_collection_inputs_shape(kernel: KernelSource, inputs: Any, case_name: str) -> None:
+    """Validate structural ``inputs=`` shape at collection time with zero Torch or IR work."""
+    if inputs is None or callable(inputs):
+        return
+    if not isinstance(inputs, (dict, list, tuple)):
+        raise TypeError(
+            f"Case '{case_name}': inputs must be None, dict, list, tuple, or a zero-arg callable; "
+            f"got {type(inputs).__name__}"
+        )
+    if isinstance(kernel, JitKernel):
+        # Validates key names / tuple keys / positional arity against inspect.signature only.
+        kernel._static_param_map(inputs)
+    elif isinstance(inputs, dict):
+        for key, val in inputs.items():
+            if isinstance(key, str):
+                continue
+            if isinstance(key, tuple) and key and all(isinstance(k, str) for k in key):
+                if not callable(val):
+                    raise TypeError(
+                        f"Case '{case_name}': value for tuple key {key!r} must be a zero-arg callable, "
+                        f"got {type(val).__name__}"
+                    )
+                continue
+            raise TypeError(
+                f"Case '{case_name}': dict input keys must be str or non-empty tuple[str, ...], got {key!r}"
+            )
+
+
+def _bind_dynamic_and_check_shape(
+    case_name: str,
+    param_name: str,
+    actual_shape: tuple[int, ...],
+    ir_shape: tuple[int, ...],
+    raw_dim_exprs: list[Any],
+    dyn_bindings: dict[str, int],
+) -> None:
+    if len(actual_shape) != len(ir_shape):
+        raise ValueError(
+            f"Case '{case_name}': parameter {param_name!r} expected rank {len(ir_shape)} "
+            f"(IR shape {list(ir_shape)}), got shape {list(actual_shape)}"
+        )
+    for axis, (actual_dim, ir_dim, expr) in enumerate(
+        zip(actual_shape, ir_shape, raw_dim_exprs, strict=True)
+    ):
+        if ir_dim >= 0:
+            if actual_dim != ir_dim:
+                raise ValueError(
+                    f"Case '{case_name}': parameter {param_name!r} axis {axis} expected extent "
+                    f"{ir_dim}, got {actual_dim}"
+                )
+        else:
+            sym = getattr(expr, "name_hint", None) or str(expr)
+            prev = dyn_bindings.get(sym)
+            if prev is not None and prev != actual_dim:
+                raise ValueError(
+                    f"Case '{case_name}': dynamic dimension {sym!r} bound to conflicting extents "
+                    f"{prev} and {actual_dim} on parameter {param_name!r}"
+                )
+            dyn_bindings[sym] = actual_dim
+
+
+def _resolve_concrete_ir_shape(
+    case_name: str,
+    param_name: str,
+    ir_shape: tuple[int, ...],
+    raw_dim_exprs: list[Any],
+    dyn_bindings: dict[str, int],
+) -> list[int]:
+    resolved: list[int] = []
+    for axis, (ir_dim, expr) in enumerate(zip(ir_shape, raw_dim_exprs, strict=True)):
+        if ir_dim >= 0:
+            resolved.append(ir_dim)
+            continue
+        sym = getattr(expr, "name_hint", None) or str(expr)
+        if sym not in dyn_bindings:
+            raise ValueError(
+                f"Case '{case_name}': parameter {param_name!r} axis {axis} has unbound dynamic "
+                f"dimension {sym!r}; supply a concrete TensorDescriptor or tensor in inputs="
+            )
+        resolved.append(dyn_bindings[sym])
+    return resolved
+
+
+def _collect_per_param_inputs(
+    resolved_inputs: Any,
+    case_name: str,
+    declared_names: list[str],
+    ir_param_names: list[str],
+    constexpr_set: set[str],
+    allowed_names: set[str],
+) -> tuple[dict[str, Any], dict[str, TensorDescriptor]]:
+    per_param: dict[str, Any] = {}
+    descriptor_hints: dict[str, TensorDescriptor] = {}
+    if resolved_inputs is None:
+        return per_param, descriptor_hints
+    if isinstance(resolved_inputs, (list, tuple)):
+        target_names = declared_names
+        if (
+            len(resolved_inputs) == len(ir_param_names) < len(declared_names)
+            and declared_names
+            and declared_names[0] in constexpr_set
+            and isinstance(resolved_inputs[0], (TensorDescriptor, torch.Tensor))
+        ):
+            target_names = ir_param_names
+        if len(resolved_inputs) > len(target_names):
+            raise ValueError(
+                f"Case '{case_name}': expected at most {len(target_names)} positional inputs "
+                f"for {target_names}, got {len(resolved_inputs)}"
+            )
+        per_param.update(zip(target_names, resolved_inputs, strict=False))
+        return per_param, descriptor_hints
+    if not isinstance(resolved_inputs, dict):
+        raise TypeError(
+            f"Case '{case_name}': inputs (or inputs() return value) must be None, dict, list, or tuple; "
+            f"got {type(resolved_inputs).__name__}"
+        )
+
+    for key, val in resolved_inputs.items():
+        if isinstance(key, str):
+            if key not in allowed_names:
+                raise ValueError(
+                    f"Case '{case_name}': unknown input parameter {key!r}; "
+                    f"expected subset of {sorted(allowed_names)}"
+                )
+            per_param[key] = val
+    for key, val in resolved_inputs.items():
+        if isinstance(key, str):
+            continue
+        _merge_tuple_dict_entry(case_name, key, val, allowed_names, per_param, descriptor_hints)
+    return per_param, descriptor_hints
+
+
+def _merge_tuple_dict_entry(
+    case_name: str,
+    key: Any,
+    val: Any,
+    allowed_names: set[str],
+    per_param: dict[str, Any],
+    descriptor_hints: dict[str, TensorDescriptor],
+) -> None:
+    if not (isinstance(key, tuple) and key and all(isinstance(k, str) for k in key)):
+        raise TypeError(
+            f"Case '{case_name}': dict input keys must be str or non-empty tuple[str, ...], got {key!r}"
+        )
+    unknown = [k for k in key if k not in allowed_names]
+    if unknown:
+        raise ValueError(
+            f"Case '{case_name}': unknown parameter(s) {unknown} in tuple key {key!r}; "
+            f"expected subset of {sorted(allowed_names)}"
+        )
+    if not callable(val):
+        raise TypeError(
+            f"Case '{case_name}': value for tuple key {key!r} must be a zero-arg callable, "
+            f"got {type(val).__name__}"
+        )
+    for k in key:
+        if k not in per_param:
+            continue
+        prev = per_param[k]
+        if isinstance(prev, TensorDescriptor) and prev.init is None:
+            descriptor_hints[k] = prev
+        else:
+            raise ValueError(
+                f"Case '{case_name}': parameter {k!r} specified both individually and in tuple key {key!r}"
+            )
+    per_param.update(_unpack_tuple_callable(key, val()))
+
+
+def _prebind_dynamic_shapes(
+    case_name: str,
+    param_infos: list[Any],
+    per_param: dict[str, Any],
+    descriptor_hints: dict[str, TensorDescriptor],
+    raw_dim_map: dict[str, list[Any]],
+) -> dict[str, int]:
+    dyn_bindings: dict[str, int] = {}
+    for info in param_infos:
+        if info.shape is None or info.name not in per_param:
+            continue
+        raw = per_param[info.name]
+        if callable(raw) and not isinstance(raw, TensorDescriptor):
+            raw = raw()
+            per_param[info.name] = raw
+        ir_shape = tuple(info.shape)
+        if isinstance(raw, TensorDescriptor):
+            _bind_dynamic_and_check_shape(
+                case_name, info.name, raw.shape, ir_shape, raw_dim_map[info.name], dyn_bindings
+            )
+        elif isinstance(raw, torch.Tensor):
+            if info.name in descriptor_hints and tuple(raw.shape) != descriptor_hints[info.name].shape:
+                raise ValueError(
+                    f"Case '{case_name}': parameter {info.name!r} hint declared shape "
+                    f"{list(descriptor_hints[info.name].shape)}, callable returned {list(raw.shape)}"
+                )
+            _bind_dynamic_and_check_shape(
+                case_name, info.name, tuple(raw.shape), ir_shape, raw_dim_map[info.name], dyn_bindings
+            )
+    return dyn_bindings
+
+
+def _derive_tensor_slot(
+    case_name: str,
+    info: Any,
+    per_param: dict[str, Any],
+    resolved_inputs: Any,
+    raw_dim_map: dict[str, list[Any]],
+    dyn_bindings: dict[str, int],
+) -> TensorSpec:
+    ir_shape = tuple(info.shape)
+    is_output = info.direction in (ParamDirection.Out, ParamDirection.InOut)
+    is_pure_out = info.direction == ParamDirection.Out
+
+    if info.name not in per_param:
+        if not is_pure_out and resolved_inputs is not None:
+            raise ValueError(f"Case '{case_name}': missing required input tensor {info.name!r} in inputs=")
+        concrete_shape = _resolve_concrete_ir_shape(
+            case_name, info.name, ir_shape, raw_dim_map[info.name], dyn_bindings
+        )
+        hd, _ = harness_datatype_for_ir(info.dtype)
+        init_val = (
+            None
+            if (is_pure_out and hd.torch_dtype not in _BYTE_REINTERPRET_TORCH_DTYPES)
+            else make_zeros_descriptor(concrete_shape, info.dtype).materialize
+        )
+        return TensorSpec(
+            name=info.name, shape=concrete_shape, dtype=hd, init_value=init_val, is_output=is_output
+        )
+
+    raw = per_param[info.name]
+    if isinstance(raw, TensorDescriptor):
+        if not is_carrier_compatible(info.dtype, raw.torch_dtype):
+            raise ValueError(
+                f"Case '{case_name}': parameter {info.name!r} expects IR dtype {info.dtype}, "
+                f"got incompatible descriptor dtype {raw.dtype}"
+            )
+        return TensorSpec(
+            name=info.name,
+            shape=list(raw.shape),
+            dtype=raw.dtype,
+            init_value=raw.materialize,
+            is_output=is_output,
+        )
+    if isinstance(raw, torch.Tensor):
+        if not is_carrier_compatible(info.dtype, raw.dtype):
+            raise ValueError(
+                f"Case '{case_name}': parameter {info.name!r} expects IR dtype {info.dtype}, "
+                f"got incompatible tensor dtype {raw.dtype}"
+            )
+        hd = datatype_from_torch(raw.dtype)
+        coerced = coerce_carrier_tensor(raw, hd.torch_dtype)
+        return TensorSpec(
+            name=info.name,
+            shape=list(coerced.shape),
+            dtype=hd,
+            init_value=lambda t=coerced: t,
+            is_output=is_output,
+        )
+    if raw is None or isinstance(raw, (int, float, bool)):
+        concrete_shape = _resolve_concrete_ir_shape(
+            case_name, info.name, ir_shape, raw_dim_map[info.name], dyn_bindings
+        )
+        hd, _ = harness_datatype_for_ir(info.dtype)
+        if raw is None:
+            init_val = (
+                None
+                if (is_pure_out and hd.torch_dtype not in _BYTE_REINTERPRET_TORCH_DTYPES)
+                else make_zeros_descriptor(concrete_shape, info.dtype).materialize
+            )
+        else:
+            init_val = make_full_descriptor(concrete_shape, raw, info.dtype).materialize
+        return TensorSpec(
+            name=info.name, shape=concrete_shape, dtype=hd, init_value=init_val, is_output=is_output
+        )
+    raise TypeError(
+        f"Case '{case_name}': unsupported input for tensor parameter {info.name!r}: {type(raw).__name__}"
+    )
+
+
+def _derive_scalar_slot(
+    case_name: str,
+    info: Any,
+    per_param: dict[str, Any],
+    sig: inspect.Signature | None,
+    runtime_sentinel: Any,
+) -> ScalarSpec:
+    ctype = _IR_SCALAR_TO_CTYPE.get(str(info.dtype))
+    if ctype is None:
+        raise ValueError(
+            f"Case '{case_name}': unsupported IR scalar dtype {info.dtype!r} for parameter {info.name!r}"
+        )
+    if info.name in per_param:
+        raw_scalar = per_param[info.name]
+    elif sig is not None and sig.parameters[info.name].default is not inspect.Parameter.empty:
+        raw_scalar = sig.parameters[info.name].default
+    else:
+        raise ValueError(f"Case '{case_name}': missing runtime scalar parameter {info.name!r} in inputs=")
+    if callable(raw_scalar):
+        raw_scalar = raw_scalar()
+    if raw_scalar is runtime_sentinel or not isinstance(raw_scalar, (int, float, bool)):
+        raise TypeError(
+            f"Case '{case_name}': runtime scalar parameter {info.name!r} requires a numeric value, "
+            f"got {raw_scalar!r}"
+        )
+    scalar_val: int | float = float(raw_scalar) if ctype in ("float", "double") else int(raw_scalar)
+    return ScalarSpec(name=info.name, value=scalar_val, ctype=ctype)
+
+
+def _resolve_top_level_inputs(kernel: KernelSource, case_inputs: Any) -> Any:
+    effective_inputs = case_inputs if case_inputs is not None else getattr(kernel, "inputs", None)
+    if not callable(effective_inputs):
+        return effective_inputs
+    if isinstance(kernel, JitKernel) and kernel._evaluated_inputs is not _UNSET_INPUTS:
+        return kernel._evaluated_inputs
+    resolved = effective_inputs()
+    if isinstance(kernel, JitKernel):
+        kernel._evaluated_inputs = resolved
+    return resolved
+
+
+def _derive_slots_from_ir(
+    kernel: KernelSource,
+    case_inputs: Any,
+    case_name: str,
+) -> tuple[list[TensorSpec], list[ScalarSpec]]:
+    """Derive ``(tensor_specs, scalar_specs)`` from the entry ``ir.Function`` and ``inputs``."""
+    from pypto.jit._arguments import constexpr_params  # noqa: PLC0415
+    from pypto.language.typing.scalar import RUNTIME  # noqa: PLC0415
+
+    program = kernel.build_program()
+    if not isinstance(program, Program):
+        raise TypeError(
+            f"Case '{case_name}': kernel.build_program() must return an ir.Program, "
+            f"got {type(program).__name__}"
+        )
+    orch_func = _entry_ir_function(program, case_name)
+    param_infos, _, _ = _extract_func_param_infos(orch_func)
+    raw_dim_map = {
+        param.name_hint: list(param.type.shape) if isinstance(param.type, ShapedType) else []
+        for param in orch_func.params
+    }
+
+    ir_param_names = [p.name for p in param_infos]
+    if isinstance(kernel, JitKernel):
+        declared_names = list(kernel.entry.param_names)
+        constexpr_set = set(constexpr_params(kernel.entry._func))
+        sig: inspect.Signature | None = inspect.signature(kernel.entry._func)
+    else:
+        declared_names = list(ir_param_names)
+        constexpr_set = set()
+        sig = None
+
+    resolved_inputs = _resolve_top_level_inputs(kernel, case_inputs)
+    per_param, descriptor_hints = _collect_per_param_inputs(
+        resolved_inputs,
+        case_name,
+        declared_names,
+        ir_param_names,
+        constexpr_set,
+        set(ir_param_names) | constexpr_set,
+    )
+    dyn_bindings = _prebind_dynamic_shapes(case_name, param_infos, per_param, descriptor_hints, raw_dim_map)
+
+    tensor_specs: list[TensorSpec] = []
+    scalar_specs: list[ScalarSpec] = []
+    for info in param_infos:
+        if info.shape is not None:
+            tensor_specs.append(
+                _derive_tensor_slot(case_name, info, per_param, resolved_inputs, raw_dim_map, dyn_bindings)
+            )
+        else:
+            scalar_specs.append(_derive_scalar_slot(case_name, info, per_param, sig, RUNTIME))
+
+    if not any(t.is_output for t in tensor_specs):
+        raise ValueError(
+            f"Case '{case_name}': no output tensor. Annotate the output parameter pl.Out[...] "
+            "or pl.InOut[...] so it is derived from the IR signature."
+        )
+    return tensor_specs, scalar_specs
 
 
 @dataclass(eq=False)
@@ -52,32 +481,23 @@ class Case:
     """One executable system-test case (pure workload and numerical truth).
 
     Attributes:
-        kernel: Where the IR comes from — a :class:`JitKernel`,
+        kernel: Where the IR comes from -- a :class:`JitKernel`,
             :class:`ProgramKernel`, or :class:`IRKernel`.
         name: Identity of the case. Used for the artifact cache key and the
             pytest parametrize id, so it must be unique within a run.
-        tensors: The case's tensors. ``None`` asks the kernel source to derive
-            them, which :class:`JitKernel` can do from its sample arguments.
+        inputs: Unified lazy input specification (``dict``, ``list``/``tuple``,
+            zero-arg ``callable``, or ``None``).
         golden: Called once in the parent process with a dict of all tensors by
-            name. It returns the single output tensor, a dict of output name
-            to tensor, or ``None`` after mutating *tensors* in place.
-            ``None`` means the case has no golden (a compile-only case).
-        scalars: Scalar TaskArg slots, appended after all tensor slots.
-        rtol / atol: Comparison tolerance for the default elementwise check,
-            applied in the parent after the device run persists its actual
-            outputs. Ignored when *compare* is set.
-        compare: Replace the elementwise check entirely. Called in the parent
-            with ``(actual, expected)`` — both dicts of output name to tensor,
-            read back from ``data/actual`` and ``data/out`` — and raises
-            ``AssertionError`` to fail the case, exactly as the test's own
-            ``assert`` did before it became a case.
+            name. Returns the single output tensor, a dict of output name to
+            tensor, or ``None`` after mutating *tensors* in place.
+        rtol / atol: Comparison tolerance for the default elementwise check.
+        compare: Custom ``compare(actual, expected)`` replacing elementwise tolerances.
     """
 
     kernel: KernelSource
     name: str
-    tensors: list[TensorSpec] | None = None
+    inputs: Any = None
     golden: Any | None = None
-    scalars: list[ScalarSpec] = field(default_factory=list)
     rtol: float = 1e-5
     atol: float = 1e-5
     compare: Any | None = None
@@ -90,6 +510,8 @@ class Case:
     _bound_l0c_double_buffer: bool | None = field(default=None, init=False, repr=False)
     _bound_enable_buffer_ir: bool = field(default=True, init=False, repr=False)
     _is_legacy: bool = field(default=False, init=False, repr=False)
+    _legacy_slots_fn: Any = field(default=None, init=False, repr=False)
+    _slot_cache: _SlotCache = field(default_factory=_SlotCache, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.kernel, (JitKernel, ProgramKernel, IRKernel)):
@@ -97,38 +519,41 @@ class Case:
                 f"Case '{self.name}': kernel must be a JitKernel / ProgramKernel / IRKernel, "
                 f"got {type(self.kernel).__name__}"
             )
-        if self.tensors is None:
-            self.tensors = self.kernel.tensor_specs()
-        if self.tensors is None:
-            raise ValueError(
-                f"Case '{self.name}': no tensors. {self.kernel!r} cannot derive them "
-                "(a @pl.program source never can, and a JitKernel needs a sample tensor for "
-                "every tensor parameter), so pass tensors=[TensorSpec(...), ...]."
-            )
-        outputs = [t for t in self.tensors if t.is_output]
-        if not outputs:
-            raise ValueError(
-                f"Case '{self.name}': no output tensor. Mark the result with is_output=True, "
-                "or annotate the kernel parameter pl.Out[...] / pl.InOut[...] so it is derived."
-            )
+        if self.golden is not None and not callable(self.golden):
+            raise TypeError(f"Case '{self.name}': golden must be callable, got {type(self.golden).__name__}")
         if self.compare is not None and not callable(self.compare):
             raise TypeError(
                 f"Case '{self.name}': compare must be callable as compare(actual, expected), "
                 f"got {type(self.compare).__name__}"
             )
+        effective_inputs = self.inputs if self.inputs is not None else getattr(self.kernel, "inputs", None)
+        _validate_collection_inputs_shape(self.kernel, effective_inputs, self.name)
         self.config = RunConfig(rtol=self.rtol, atol=self.atol)
 
-    # -- KernelSource / data ------------------------------------------------
+    # -- KernelSource / lazy IR-derived slots -------------------------------
+
+    def _resolve_slots(self) -> tuple[list[TensorSpec], list[ScalarSpec]]:
+        cache = self._slot_cache
+        if cache.resolved is not None:
+            return cache.resolved
+        with cache.lock:
+            if cache.resolved is None:
+                if self._legacy_slots_fn is not None:
+                    tensors, scalars = self._legacy_slots_fn()
+                else:
+                    tensors, scalars = _derive_slots_from_ir(self.kernel, self.inputs, self.name)
+                cache.resolved = (tensors, scalars)
+            return cache.resolved
 
     @property
     def tensor_specs(self) -> list[TensorSpec]:
-        """The case's tensors (pipeline surface; mirrors ``PTOTestCase``)."""
-        assert self.tensors is not None  # established in __post_init__
-        return self.tensors
+        """The case's tensor slots, derived lazily at materialization time."""
+        return self._resolve_slots()[0]
 
     @property
     def scalar_specs(self) -> list[ScalarSpec]:
-        return self.scalars
+        """The case's runtime scalar TaskArg slots, derived lazily at materialization time."""
+        return self._resolve_slots()[1]
 
     @property
     def platform(self) -> str | None:
@@ -165,9 +590,6 @@ class Case:
 
     def _clone(self) -> "Case":
         bound = replace(self)
-        # dataclasses.replace() skips init=False fields and resets them to defaults,
-        # so copy every harness-bound field (including _bound_memory_planner_explicit)
-        # explicitly onto the clone.
         bound._bound_platform = self._bound_platform
         bound._bound_strategy = self._bound_strategy
         bound._bound_memory_planner = self._bound_memory_planner
@@ -175,6 +597,8 @@ class Case:
         bound._bound_l0c_double_buffer = self._bound_l0c_double_buffer
         bound._bound_enable_buffer_ir = self._bound_enable_buffer_ir
         bound._is_legacy = self._is_legacy
+        bound._legacy_slots_fn = self._legacy_slots_fn
+        bound._slot_cache = self._slot_cache
         return bound
 
     def for_platform(self, platform: str) -> "Case":
@@ -216,9 +640,6 @@ class Case:
                     f"got {type(memory_planner).__name__}"
                 )
             bound._bound_memory_planner = memory_planner
-            # Explicit None is an authoritative planner reset that disables the
-            # session --memory-planner fallback; omission (_UNSET) leaves this
-            # flag untouched so existing binding precedence is preserved.
             bound._bound_memory_planner_explicit = True
         if enable_pypto_l0c_double_buffer is not _UNSET:
             if enable_pypto_l0c_double_buffer is not None and not isinstance(
@@ -243,13 +664,8 @@ class Case:
     def compute_expected(
         self, tensors: dict[str, torch.Tensor], params: dict[str, Any] | None = None
     ) -> None:
-        """Write the expected outputs into *tensors*, in place.
-
-        Adapts the case's ``golden`` callable to the in-place contract the
-        pipeline uses. Runs in the parent process, so the callable may close
-        over anything.
-        """
-        del params  # the golden closes over what it needs; no params channel
+        """Write the expected outputs into *tensors*, in place."""
+        del params
         if self.golden is None:
             raise ValueError(
                 f"Case '{self.name}' has no golden, so its outputs cannot be validated. "
@@ -257,7 +673,7 @@ class Case:
             )
         produced = self.golden(tensors)
         if produced is None:
-            return  # the callable mutated *tensors* itself
+            return
         output_names = [t.name for t in self.tensor_specs if t.is_output]
         if isinstance(produced, torch.Tensor):
             if len(output_names) != 1:
@@ -265,7 +681,7 @@ class Case:
                     f"Case '{self.name}': golden returned one tensor but the kernel has "
                     f"{len(output_names)} outputs {output_names}. Return a dict keyed by output name."
                 )
-            tensors[output_names[0]][:] = produced.to(tensors[output_names[0]].dtype)
+            tensors[output_names[0]][:] = coerce_carrier_tensor(produced, tensors[output_names[0]].dtype)
             return
         if isinstance(produced, dict):
             unknown = sorted(set(produced) - set(output_names))
@@ -281,7 +697,7 @@ class Case:
                     f"Kernel outputs are {output_names}."
                 )
             for out_name, value in produced.items():
-                tensors[out_name][:] = value.to(tensors[out_name].dtype)
+                tensors[out_name][:] = coerce_carrier_tensor(value, tensors[out_name].dtype)
             return
         raise TypeError(
             f"Case '{self.name}': golden returned {type(produced).__name__}; expected a torch.Tensor, "
@@ -293,14 +709,6 @@ class Case:
 
 
 def _legacy_memory_planner(test_case: PTOTestCase) -> MemoryPlanner | None:
-    """Return the planner a legacy case selects, by the harness's own precedence.
-
-    ``_resolve_case_memory_planner`` reads two channels: ``get_memory_planner()``
-    first, then a planner carried on the case's own ``RunConfig``. A ``Case``
-    rebuilds that ``RunConfig`` from ``rtol`` / ``atol`` alone, so the second
-    channel has to be folded into the first here or the wrapped case would
-    silently fall through to the session planner.
-    """
     planner = test_case.get_memory_planner()
     if planner is not None:
         return planner
@@ -308,7 +716,6 @@ def _legacy_memory_planner(test_case: PTOTestCase) -> MemoryPlanner | None:
 
 
 def _legacy_dfx_options(test_case: PTOTestCase) -> DfxOptions | None:
-    """Return any enabled per-case DFX options carried by a legacy ``PTOTestCase``."""
     getter = getattr(test_case, "get_dfx_options", None)
     if callable(getter):
         dfx = getter()
@@ -323,20 +730,7 @@ def _legacy_dfx_options(test_case: PTOTestCase) -> DfxOptions | None:
 
 
 def from_legacy(test_case: PTOTestCase) -> Case:
-    """Wrap an existing ``PTOTestCase`` instance as a :class:`Case`.
-
-    Lets existing ``PTOTestCase`` files move to the collection-time declaration
-    (``st.cases(...)``) without rewriting their bodies: the case keeps its own
-    ``get_program`` / ``define_tensors`` / ``compute_expected``, and its legacy
-    compile settings seed the initial ``_bound_*`` defaults (which any explicit
-    ``@pytest.mark.compile(...)`` on the test item still overrides). Platform
-    filtering and DFX are governed exclusively by pytest markers
-    (``@pytest.mark.platforms(...)``, ``@pytest.mark.dfx(...)``).
-
-    Raises:
-        ValueError: If *test_case* encodes enabled DFX options directly on the
-            case instead of via ``@pytest.mark.dfx(...)``.
-    """
+    """Wrap an existing ``PTOTestCase`` instance as a :class:`Case` without eager Torch allocation."""
     legacy_dfx = _legacy_dfx_options(test_case)
     if legacy_dfx is not None:
         raise ValueError(
@@ -346,12 +740,11 @@ def from_legacy(test_case: PTOTestCase) -> Case:
     wrapped = Case(
         kernel=ProgramKernel(test_case.get_program, name=test_case.get_name()),
         name=test_case.get_name(),
-        tensors=list(test_case.tensor_specs),
         golden=lambda tensors: test_case.compute_expected(tensors),
-        scalars=list(test_case.scalar_specs),
         rtol=test_case.config.rtol,
         atol=test_case.config.atol,
     )
+    wrapped._legacy_slots_fn = lambda: (list(test_case.tensor_specs), list(test_case.scalar_specs))
     wrapped._bound_strategy = test_case.get_strategy()
     wrapped._bound_memory_planner = _legacy_memory_planner(test_case)
     wrapped._bound_l0c_double_buffer = test_case.get_enable_pypto_l0c_double_buffer()

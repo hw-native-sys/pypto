@@ -149,12 +149,21 @@ def boxed_matmul_row_scale(
 
 
 def _boxed_matmul_row_scale_case():
-    lhs = torch.zeros(5, 32, dtype=torch.float16)
-    rows = torch.arange(5)
-    lhs[rows, rows] = torch.tensor([1, 2, 3, 5, 7], dtype=torch.float16)
-    rhs = ((torch.arange(32 * 64).reshape(32, 64) % 13) - 6).half() / 4
-    values = (((torch.arange(5 * 64).reshape(5, 64) % 61) - 30) / 2).float()
-    factor = torch.tensor([[0.5], [-0.25], [1.5], [1.0], [-2.0]])
+    def _inputs():
+        lhs = torch.zeros(5, 32, dtype=torch.float16)
+        rows = torch.arange(5)
+        lhs[rows, rows] = torch.tensor([1, 2, 3, 5, 7], dtype=torch.float16)
+        rhs = ((torch.arange(32 * 64).reshape(32, 64) % 13) - 6).half() / 4
+        values = (((torch.arange(5 * 64).reshape(5, 64) % 61) - 30) / 2).float()
+        factor = torch.tensor([[0.5], [-0.25], [1.5], [1.0], [-2.0]])
+        return [
+            lhs,
+            rhs,
+            values,
+            factor,
+            torch.empty_like(values, dtype=torch.int8),
+            torch.empty_like(values),
+        ]
 
     def golden(t):
         peaks = (t["lhs"].float() @ t["rhs"].float()).amax(dim=1, keepdim=True)
@@ -166,12 +175,7 @@ def _boxed_matmul_row_scale_case():
 
     return st.case(
         boxed_matmul_row_scale,
-        lhs,
-        rhs,
-        values,
-        factor,
-        torch.empty_like(values, dtype=torch.int8),
-        torch.empty_like(values),
+        inputs=_inputs,
         name="five_valid_matmul_rows_feed_row_quant_and_mul",
         golden=golden,
         rtol=0,
@@ -213,10 +217,12 @@ def _rank_reduced_scale_case(strided):
             out = pl.assemble(out, pl.quant(values, scales), [0, 0])
         return out
 
-    values = ((torch.arange(5 * 64).reshape(5, 64) % 65) - 32).float() / 2
-    table = (47 + torch.arange(batches * 5 * cols)).float().reshape(batches, 5, cols)
-    table[batch, :, col] = torch.tensor([1.0, -0.5, 3.0, -2.0, 0.25])
-    factors = torch.tensor([[0.5], [-4.0], [2.0], [1.5], [-8.0]])
+    def _inputs():
+        values = ((torch.arange(5 * 64).reshape(5, 64) % 65) - 32).float() / 2
+        table = (47 + torch.arange(batches * 5 * cols)).float().reshape(batches, 5, cols)
+        table[batch, :, col] = torch.tensor([1.0, -0.5, 3.0, -2.0, 0.25])
+        factors = torch.tensor([[0.5], [-4.0], [2.0], [1.5], [-8.0]])
+        return [values, table, factors, torch.empty_like(values, dtype=torch.int8)]
 
     def golden(t):
         scales = t["table"][batch, :, col : col + 1] * t["factor"]
@@ -224,10 +230,7 @@ def _rank_reduced_scale_case(strided):
 
     return st.case(
         kernel,
-        values,
-        table,
-        factors,
-        torch.empty_like(values, dtype=torch.int8),
+        inputs=_inputs,
         name="strided_gm_coefficients_drop_dims" if strided else "dense_gm_coefficients_drop_dims",
         golden=golden,
         rtol=0,
@@ -382,18 +385,30 @@ def _padded_tail_golden(tensors):
     return result
 
 
-def _quant_cases():
+def _make_base_quant_tensors():
     # Exact half-integers exercise ties-to-even. Large magnitudes cover both
     # clamps, and varying the row coefficients checks the broadcast direction.
     values = torch.tensor([-640.0, -130.5, -2.5, -1.5, -0.5, 0.5, 1.5, 2.5, 127.5, 253.5, 640.0])
     src = values[torch.arange(16 * 64) % values.numel()].reshape(16, 64)
     scale = torch.tensor([1.0, 0.5, 2.0])[torch.arange(16) % 3].reshape(16, 1)
     offset = torch.tensor([0.0, -7.0, 11.5])[torch.arange(16) % 3].reshape(16, 1)
+    padded = torch.full((16, 8), 17.0)
+    # Distinct adjacent columns expose a dropped column offset in either kernel.
+    padded[:, :1] = scale * 0.5
+    padded[:, 1:2] = scale
+    padded3 = padded.clone()
+    padded3[:, 2:3] = -0.75 * scale
+    return src, scale, offset, padded, padded3
+
+
+def _quant_cases():
     yield st.case(
         _quant_sym,
-        src,
-        scale,
-        torch.empty_like(src, dtype=torch.int8),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0],
+            _make_base_quant_tensors()[1],
+            torch.empty((16, 64), dtype=torch.int8),
+        ),
         name="int8_symmetric",
         golden=lambda t: (t["src"] * t["scale"]).round().clamp(-128, 127).to(torch.int8),
         rtol=0,
@@ -401,10 +416,10 @@ def _quant_cases():
     )
     yield st.case(
         _quant_asym,
-        src,
-        scale,
-        offset,
-        torch.empty_like(src, dtype=torch.uint8),
+        inputs=lambda: (
+            *_make_base_quant_tensors()[:3],
+            torch.empty((16, 64), dtype=torch.uint8),
+        ),
         name="uint8_asymmetric",
         golden=lambda t: (t["src"] * t["scale"] + t["offset"]).round().clamp(0, 255).to(torch.uint8),
         rtol=0,
@@ -413,10 +428,10 @@ def _quant_cases():
 
     yield st.case(
         _tensor_quant_dequant,
-        src,
-        scale,
-        offset,
-        torch.empty_like(src),
+        inputs=lambda: (
+            *_make_base_quant_tensors()[:3],
+            torch.empty((16, 64), dtype=torch.float32),
+        ),
         name="tensor_quant_dequant",
         golden=lambda t: ((t["src"] * t["scale"]).round().clamp(-128, 127) - t["offset"]) * t["scale"],
         rtol=0,
@@ -424,10 +439,12 @@ def _quant_cases():
     )
     yield st.case(
         _returned_coefficient(5, False),
-        src[:5].clone(),
-        torch.zeros(5, 8),
-        torch.empty((5, 64), dtype=torch.int8),
-        torch.empty((5, 1), dtype=torch.float32),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:5].clone(),
+            torch.zeros(5, 8),
+            torch.empty((5, 64), dtype=torch.int8),
+            torch.empty((5, 1), dtype=torch.float32),
+        ),
         name="returned_coefficient",
         golden=lambda t: {
             "out": (t["src"] * 3.0).round().clamp(-128, 127).to(torch.int8),
@@ -439,11 +456,13 @@ def _quant_cases():
 
     yield st.case(
         _quant_with_singleton_arithmetic,
-        src[:1].clone(),
-        torch.tensor([[0.5]], dtype=torch.float16),
-        torch.tensor([[7.0, 8.0, 9.0, 0.25, 11.0, 12.0, 13.0, 14.0]]),
-        torch.empty((1, 64), dtype=torch.int8),
-        torch.empty((1, 1), dtype=torch.float32),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:1].clone(),
+            torch.tensor([[0.5]], dtype=torch.float16),
+            torch.tensor([[7.0, 8.0, 9.0, 0.25, 11.0, 12.0, 13.0, 14.0]]),
+            torch.empty((1, 64), dtype=torch.int8),
+            torch.empty((1, 1), dtype=torch.float32),
+        ),
         name="singleton_coefficient_arithmetic",
         golden=lambda t: {
             "codes": (t["src"] * 1.25).round().clamp(-128, 127).to(torch.int8),
@@ -454,10 +473,12 @@ def _quant_cases():
     )
     yield st.case(
         _single_row_tensor_quant_dequant,
-        src[:1].clone(),
-        torch.tensor([[0.5]]),
-        torch.tensor([[-3.0]]),
-        torch.empty_like(src[:1]),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:1].clone(),
+            torch.tensor([[0.5]]),
+            torch.tensor([[-3.0]]),
+            torch.empty((1, 64), dtype=torch.float32),
+        ),
         name="tensor_quant_dequant_single_row",
         golden=lambda t: ((t["src"] * t["scale"]).round().clamp(-128, 127) - t["offset"]) * t["scale"],
         rtol=0,
@@ -465,24 +486,24 @@ def _quant_cases():
     )
     yield st.case(
         _single_coefficient_window,
-        src[:1].clone(),
-        scale,
-        torch.empty_like(src[:1]),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:1].clone(),
+            _make_base_quant_tensors()[1],
+            torch.empty((1, 64), dtype=torch.float32),
+        ),
         name="single_coefficient_window",
         golden=lambda t: ((t["src"] * t["table"][2, 0]).round().clamp(-128, 127) - 7.0) * t["table"][2, 0],
         rtol=0,
         atol=0,
     )
-    padded = torch.full((16, 8), 17.0)
-    # Distinct adjacent columns expose a dropped column offset in either kernel.
-    padded[:, :1] = scale * 0.5
-    padded[:, 1:2] = scale
     yield st.case(
         _returned_coefficient(16, True),
-        src,
-        padded,
-        torch.empty_like(src, dtype=torch.int8),
-        torch.empty((16, 1), dtype=torch.float32),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0],
+            _make_base_quant_tensors()[3],
+            torch.empty((16, 64), dtype=torch.int8),
+            torch.empty((16, 1), dtype=torch.float32),
+        ),
         name="returned_strided_coefficient",
         golden=lambda t: {
             "out": (t["src"] * (2.0 * t["table"][:, 1:2])).round().clamp(-128, 127).to(torch.int8),
@@ -493,10 +514,12 @@ def _quant_cases():
     )
     yield st.case(
         _quant_strided_gm_column,
-        src,
-        padded,
-        torch.empty_like(src, dtype=torch.int8),
-        torch.empty_like(src),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0],
+            _make_base_quant_tensors()[3],
+            torch.empty((16, 64), dtype=torch.int8),
+            torch.empty((16, 64), dtype=torch.float32),
+        ),
         name="quant_strided_gm_column",
         golden=lambda t: {
             "out": (t["src"] * (2.0 * t["table"][:, 1:2])).round().clamp(-128, 127).to(torch.int8),
@@ -507,10 +530,12 @@ def _quant_cases():
     )
     yield st.case(
         _quant_and_mul_padded_column,
-        src[:5].clone(),
-        padded[:5].clone(),
-        torch.empty_like(src[:5], dtype=torch.int8),
-        torch.empty_like(src[:5]),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:5].clone(),
+            _make_base_quant_tensors()[3][:5].clone(),
+            torch.empty((5, 64), dtype=torch.int8),
+            torch.empty((5, 64), dtype=torch.float32),
+        ),
         name="quant_and_mul_padded_column",
         golden=lambda t: {
             "codes": (t["src"] * t["table"][:, 1:2]).round().clamp(-128, 127).to(torch.int8),
@@ -524,11 +549,13 @@ def _quant_cases():
     yield _rank_reduced_scale_case(True)
     yield st.case(
         _cast_and_reshape_column,
-        src[:5].clone(),
-        scale[:5].clone(),
-        torch.tensor([[1.0], [-0.5], [0.25], [-2.0], [0.5]], dtype=torch.float16),
-        torch.empty_like(src[:5], dtype=torch.int8),
-        torch.empty((1, 5)),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0][:5].clone(),
+            _make_base_quant_tensors()[1][:5].clone(),
+            torch.tensor([[1.0], [-0.5], [0.25], [-2.0], [0.5]], dtype=torch.float16),
+            torch.empty((5, 64), dtype=torch.int8),
+            torch.empty((1, 5)),
+        ),
         name="cast_and_reshape_shared_column",
         golden=lambda t: {
             "codes": (t["values"] * (t["half"].float() + t["factor"]))
@@ -540,7 +567,6 @@ def _quant_cases():
         rtol=0,
         atol=0,
     )
-    padded[:, 2:3] = -0.75 * scale
     for mode in ("lhs", "rhs", "side", "full", "reduction", "onchip", "nested"):
 
         def pointwise_golden(t, mode=mode):
@@ -561,11 +587,13 @@ def _quant_cases():
 
         yield st.case(
             _quant_with_pointwise_scale(mode),
-            src[:5].clone(),
-            padded[:5].clone(),
-            torch.tensor([[0.5], [-1.0], [2.0], [0.25], [1.0]]),
-            torch.empty_like(src[:5], dtype=torch.int8),
-            torch.empty((5, 1)),
+            inputs=lambda: (
+                _make_base_quant_tensors()[0][:5].clone(),
+                _make_base_quant_tensors()[4][:5].clone(),
+                torch.tensor([[0.5], [-1.0], [2.0], [0.25], [1.0]]),
+                torch.empty((5, 64), dtype=torch.int8),
+                torch.empty((5, 1)),
+            ),
             name=f"quant_with_pointwise_scale_{mode}",
             golden=pointwise_golden,
             rtol=0,
@@ -573,9 +601,11 @@ def _quant_cases():
         )
     yield st.case(
         _computed_row_coefficients,
-        src,
-        padded,
-        torch.empty_like(src),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0],
+            _make_base_quant_tensors()[4],
+            torch.empty((16, 64), dtype=torch.float32),
+        ),
         name="quant_dequant_computed_row_coefficients",
         golden=lambda t: ((t["src"] * (2.0 * t["padded"][:, :1])).round().clamp(-128, 127) - 7.0)
         * (2.0 * t["padded"][:, :1]),
@@ -584,11 +614,12 @@ def _quant_cases():
     )
 
     # Each row has a different, power-of-two maximum and an exact quantization scale.
-    dynamic_src = torch.linspace(-1.0, 1.0, 64).repeat(16, 1) * (2.0 ** (torch.arange(16) % 5)).reshape(16, 1)
     yield st.case(
         _dynamic_asymmetric_quant,
-        dynamic_src,
-        torch.empty_like(dynamic_src, dtype=torch.uint8),
+        inputs=lambda: (
+            torch.linspace(-1.0, 1.0, 64).repeat(16, 1) * (2.0 ** (torch.arange(16) % 5)).reshape(16, 1),
+            torch.empty((16, 64), dtype=torch.uint8),
+        ),
         name="dynamic_asymmetric_quant",
         golden=lambda t: (t["src"] * (64.0 / t["src"].abs().amax(dim=1, keepdim=True)) + 128.0)
         .round()
@@ -600,9 +631,11 @@ def _quant_cases():
 
     yield st.case(
         _quant_sym_padded_tail,
-        src,
-        scale,
-        torch.full_like(src, _TAIL_SENTINEL, dtype=torch.int8),
+        inputs=lambda: (
+            _make_base_quant_tensors()[0],
+            _make_base_quant_tensors()[1],
+            torch.full((16, 64), _TAIL_SENTINEL, dtype=torch.int8),
+        ),
         name="int8_symmetric_padded_tail",
         golden=_padded_tail_golden,
         rtol=0,

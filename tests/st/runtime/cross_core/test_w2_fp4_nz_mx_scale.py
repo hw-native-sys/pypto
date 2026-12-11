@@ -19,13 +19,11 @@ activation-scale GM ABI and dynamically selected partial expert rows.
 """
 
 import re
-from functools import cache
 
 import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 from pypto.pypto_core.passes import MemoryPlanner
 
 _REQUIRED_TORCH_DTYPES = ("float8_e4m3fn",)
@@ -219,36 +217,6 @@ def _w2_inputs(row_base, valid_rows):
     )
 
 
-def _w2_specs(row_base, valid_rows):
-    # Explicit byte-carrier TensorSpecs let annotation-only JIT specialization
-    # retain native E8M0 parameters without requiring Torch's optional E8M0
-    # dtype. The uploaded bytes are the E8M0 encodings, unchanged.
-    names = ("a", "a_scale", "weight", "b_scale", "counts", "out")
-    dtypes = (
-        DataType.FP8E4M3FN,
-        DataType.UINT8,
-        DataType.UINT8,
-        DataType.UINT8,
-        DataType.INT32,
-        DataType.FP32,
-    )
-    shapes = ([ROWS, K], [ROWS, GROUPS], [K, N // 2], [GROUPS, N], [2], [M, N])
-
-    # Collection must not initialize Torch's CPU thread pool: pytest-forked
-    # would inherit its state and can deadlock in an earlier case's golden.
-    # Materialize once per case, when the harness calls these initializers.
-    @cache
-    def inputs():
-        return _w2_inputs(row_base, valid_rows)
-
-    return [
-        TensorSpec(
-            name, shape, dtype, init_value=lambda index=index: inputs()[index], is_output=name == "out"
-        )
-        for index, (name, shape, dtype) in enumerate(zip(names, shapes, dtypes))
-    ]
-
-
 def _w2_golden(tensors):
     """Independent E2M1 numerical decode and logical per-32-element scaling."""
     raw = tensors["weight"]
@@ -282,7 +250,7 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
     *[
         st.case(
             routed_w2,
-            tensors=_w2_specs(base, rows),
+            inputs=lambda base=base, rows=rows: _w2_inputs(base, rows),
             name=f"w2_fp4_nz_mx_a_nd_base{base}_rows{rows}",
             golden=_w2_golden,
             rtol=0.0,
@@ -292,8 +260,10 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
     ],
     st.case(
         routed_w2,
-        inputs={"compact_mode": pl.CompactMode.row_plus_one},
-        tensors=_w2_specs(5, 13),
+        inputs={
+            ("a", "a_scale", "weight", "b_scale", "counts", "out"): lambda: _w2_inputs(5, 13),
+            "compact_mode": pl.CompactMode.row_plus_one,
+        },
         name="w2_fp4_row_plus_one_split_v2c",
         golden=_w2_golden,
         rtol=0.0,

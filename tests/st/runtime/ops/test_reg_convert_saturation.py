@@ -340,16 +340,24 @@ def _masked_convert_case(
         expected[:, active:] = 0
         return expected
 
-    if torch_source.is_floating_point:
-        large = torch.finfo(torch_source).max if dtype == pl.BF16 or source == pl.FP16 else 3e9
-        values = [-large, large, -42.75, 42.75, 1.125, -1.125, 3.5, 0.5]
-    else:
-        values = [-32769, 32768, -129, 128, -42, 42, -1, 1]
-    values = torch.tensor(values, dtype=torch_source)
-    src = values.repeat(lanes // values.numel()).reshape(1, lanes)
-    out = torch.full((1, lanes), -1, dtype=torch_dtype)
+    def _make_src() -> torch.Tensor:
+        if torch_source.is_floating_point:
+            large = torch.finfo(torch_source).max if dtype == pl.BF16 or source == pl.FP16 else 3e9
+            raw_vals = [-large, large, -42.75, 42.75, 1.125, -1.125, 3.5, 0.5]
+        else:
+            raw_vals = [-32769, 32768, -129, 128, -42, 42, -1, 1]
+        vals = torch.tensor(raw_vals, dtype=torch_source)
+        return vals.repeat(lanes // vals.numel()).reshape(1, lanes)
+
     name = f"masked_convert_{dtype}" if source == pl.FP32 else f"masked_convert_{source}_to_{dtype}"
-    return st.case(entry, src, out, name=name, golden=golden, rtol=0, atol=0)
+    return st.case(
+        entry,
+        inputs=[st.tensor((1, lanes), torch_source, init=_make_src), st.full((1, lanes), -1, torch_dtype)],
+        name=name,
+        golden=golden,
+        rtol=0,
+        atol=0,
+    )
 
 
 @pytest.mark.platforms("a5")

@@ -29,38 +29,43 @@ TOL = {"rtol": 3e-3, "atol": 3e-3}
 
 def _ungated_case(kernel, name, activation):
     """FFN whose gate projection feeds one activation: activation(hidden @ gate) @ down."""
-    torch.manual_seed(0)
-    hidden = torch.randn(*SHAPE, dtype=torch.float32)
-    gate = torch.randn(*SHAPE, dtype=torch.float32)
-    down = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros(*SHAPE, dtype=torch.float32)
+    p = kernel.param_names
     return st.case(
         kernel,
-        hidden,
-        gate,
-        down,
-        output,
+        inputs=[
+            st.randn(SHAPE, torch.float32, seed=0),
+            st.randn(SHAPE, torch.float32, seed=1),
+            st.randn(SHAPE, torch.float32, seed=2),
+            st.zeros(SHAPE, torch.float32),
+        ],
         name=name,
-        golden=lambda _: activation(hidden @ gate) @ down,
+        golden=lambda t: activation(t[p[0]] @ t[p[1]]) @ t[p[2]],
         **TOL,
     )
 
 
 def _swiglu_case():
     """FFN + SwiGLU: (gate_out * sigmoid(gate_out) * up_out) @ down."""
-    torch.manual_seed(0)
-    hidden = torch.randn(*SHAPE, dtype=torch.float32)
-    gate = torch.randn(*SHAPE, dtype=torch.float32)
-    up = torch.randn(*SHAPE, dtype=torch.float32)
-    down = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros(*SHAPE, dtype=torch.float32)
+    p = ffn_swiglu.param_names
 
-    def golden(_):
-        gate_out = hidden @ gate
-        up_out = hidden @ up
-        return (gate_out * torch.sigmoid(gate_out) * up_out) @ down
+    def golden(t):
+        gate_out = t[p[0]] @ t[p[1]]
+        up_out = t[p[0]] @ t[p[2]]
+        return (gate_out * torch.sigmoid(gate_out) * up_out) @ t[p[3]]
 
-    return st.case(ffn_swiglu, hidden, gate, up, down, output, name="ffn_swiglu_64x64", golden=golden, **TOL)
+    return st.case(
+        ffn_swiglu,
+        inputs=[
+            st.randn(SHAPE, torch.float32, seed=0),
+            st.randn(SHAPE, torch.float32, seed=1),
+            st.randn(SHAPE, torch.float32, seed=2),
+            st.randn(SHAPE, torch.float32, seed=3),
+            st.zeros(SHAPE, torch.float32),
+        ],
+        name="ffn_swiglu_64x64",
+        golden=golden,
+        **TOL,
+    )
 
 
 @st.cases(

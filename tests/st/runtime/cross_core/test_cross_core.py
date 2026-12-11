@@ -376,7 +376,10 @@ def _c2v_receive_wrap_case(dynamic_wait):
 
     name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
     return st.case(
-        main, torch.randn(48, 16, dtype=torch.float16), torch.zeros(48, 16), name=name, golden=golden
+        main,
+        inputs=[st.randn((48, 16), torch.float16, seed=0), st.zeros((48, 16), torch.float32)],
+        name=name,
+        golden=golden,
     )
 
 
@@ -990,14 +993,14 @@ def _l2_hint_case(load_hint, store_hint, planner):
     ) -> pl.Tensor[[64, 32], pl.FP32]:
         return hinted_kernel(x, y, out)
 
-    x = (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float()
-    y = (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float()
     return pytest.param(
         st.case(
             hinted_add,
-            x,
-            y,
-            torch.full_like(x, float("nan")),
+            inputs=lambda: (
+                (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float(),
+                (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float(),
+                torch.full((64, 32), float("nan"), dtype=torch.float32),
+            ),
             name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
             golden=lambda tensors: tensors["x"] + tensors["y"],
             rtol=0.0,
@@ -1049,11 +1052,16 @@ def _scope_rebind_case(policy, planner, explicit_default):
         return out
 
     name = f"l2_scope_rebind_{policy.name}_{explicit_default}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     case = st.case(
         scoped_rebind,
-        x,
-        torch.full_like(x, float("nan")),
+        inputs=[
+            st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            st.full((32, 32), float("nan"), torch.float32),
+        ],
         name=name,
         golden=lambda tensors: tensors["x"] * 4,
         rtol=0.0,
@@ -1132,13 +1140,18 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
         return out
 
     name = f"l2_scope_if_{take_then}_{policy.name}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     factor = 4 if take_then else 6
     case = st.case(
         scoped_conditional_rebind,
-        x,
-        torch.tensor([int(take_then)], dtype=torch.int32),
-        torch.full_like(x, float("nan")),
+        inputs=[
+            st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            st.tensor((1,), torch.int32, init=lambda: torch.tensor([int(take_then)], dtype=torch.int32)),
+            st.full((32, 32), float("nan"), torch.float32),
+        ],
         name=name,
         golden=lambda tensors: tensors["x"] * factor,
         rtol=0.0,
@@ -1211,12 +1224,17 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
 
     kind = "while" if use_while else "for"
     name = f"l2_scope_loop_{kind}_{steps}_{policy.name}_{explicit_default}_{planner.name}"
-    x = (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float()
     case = st.case(
         scoped_loop_rebind,
-        x,
-        torch.tensor([steps], dtype=torch.int32),
-        torch.full_like(x, float("nan")),
+        inputs=[
+            st.tensor(
+                (32, 32),
+                torch.float32,
+                init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
+            ),
+            st.tensor((1,), torch.int32, init=lambda: torch.tensor([steps], dtype=torch.int32)),
+            st.full((32, 32), float("nan"), torch.float32),
+        ],
         name=name,
         golden=lambda tensors: tensors["x"] * (4 + 2 * steps),
         rtol=0.0,
@@ -1286,9 +1304,15 @@ def _acc_store_cache_case(policy, planner, quantized, with_relu):
     name = f"l2_acc_{policy.name}_quant{quantized}_relu{with_relu}_{planner.name}"
     case = st.case(
         acc_writeback,
-        (torch.arange(16 * 64).reshape(16, 64) % 7 - 3).half(),
-        (torch.arange(32 * 64).reshape(32, 64) % 5 - 2).half(),
-        torch.full((16, 32), float("nan"), dtype=torch.float16),
+        inputs=[
+            st.tensor(
+                (16, 64), torch.float16, init=lambda: (torch.arange(16 * 64).reshape(16, 64) % 7 - 3).half()
+            ),
+            st.tensor(
+                (32, 64), torch.float16, init=lambda: (torch.arange(32 * 64).reshape(32, 64) % 5 - 2).half()
+            ),
+            st.full((16, 32), float("nan"), torch.float16),
+        ],
         name=name,
         golden=golden,
         rtol=0.0,
@@ -1382,9 +1406,11 @@ def _direct_push(final: bool, *, bf16: bool):
 
 
 def _direct_push_case(final: bool, *, bf16: bool = False):
-    a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
-    b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
-    out = torch.zeros(64, 128, dtype=torch.bfloat16 if bf16 else torch.float32)
+    def build_inputs():
+        a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
+        b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
+        out = torch.zeros(64, 128, dtype=torch.bfloat16 if bf16 else torch.float32)
+        return a, b, out
 
     def golden(tensors):
         product = tensors["a"].float() @ tensors["b"].float()
@@ -1396,9 +1422,7 @@ def _direct_push_case(final: bool, *, bf16: bool = False):
     name = "direct_bf16_selected_lane" if bf16 else ("direct_final" if final else "direct_column_fragments")
     return st.case(
         _direct_push(final, bf16=bf16),
-        a,
-        b,
-        out,
+        inputs=build_inputs,
         name=name,
         golden=golden,
         rtol=0,
@@ -1492,16 +1516,18 @@ def _quantized_peer_windows(
 
 
 def _quantized_peer_case():
-    generator = torch.Generator().manual_seed(0)
-    a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
-    b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
-    factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
-    coefficient = torch.tensor([0.5], dtype=torch.float32)
-    factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
-    words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    def build_inputs():
+        generator = torch.Generator().manual_seed(0)
+        a = torch.randint(-4, 5, (64, 64), dtype=torch.int8, generator=generator)
+        b = torch.randint(-4, 5, (64, 128), dtype=torch.int8, generator=generator)
+        factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
+        coefficient = torch.tensor([0.5], dtype=torch.float32)
+        factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
+        words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+        return a, b, coefficient, words, torch.zeros(64, 64, dtype=torch.float16)
 
-    # pytest-forked collects every case in the parent. Compute the reference matmul in the case worker.
     def golden(tensors):
+        factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
         product = (tensors["a"].int() @ tensors["b"].int()).float()
         lane0 = product[:32, :64].relu() * 0.5
         lane0[:16, 32:] = product[48:, 64:96] * 0.125
@@ -1511,11 +1537,7 @@ def _quantized_peer_case():
 
     return st.case(
         _quantized_peer_windows,
-        a,
-        b,
-        coefficient,
-        words,
-        torch.zeros(64, 64, dtype=torch.float16),
+        inputs=build_inputs,
         golden=golden,
         atol=0,
         rtol=0,
@@ -1635,11 +1657,16 @@ def _layout_writeback(
             out = group(a, b, out)
         return out
 
-    generator = torch.Generator().manual_seed(369)
-    a = torch.randint(-4, 5, (32, 32), generator=generator).half()
-    b = torch.randint(-4, 5, (32, 64), generator=generator).half()
-    if integer:
-        a, b = a.to(torch.int8), b.to(torch.int8)
+    def build_inputs():
+        generator = torch.Generator().manual_seed(369)
+        a = torch.randint(-4, 5, (32, 32), generator=generator).half()
+        b = torch.randint(-4, 5, (32, 64), generator=generator).half()
+        if integer:
+            a, b = a.to(torch.int8), b.to(torch.int8)
+        out = torch.zeros(
+            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
+        )
+        return a, b, out
 
     def packed(values):
         if layout == "dn":
@@ -1671,11 +1698,7 @@ def _layout_writeback(
 
     return st.case(
         main,
-        a,
-        b,
-        torch.zeros(
-            2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
-        ),
+        inputs=build_inputs,
         name=f"direct_{layout}_split{split}_f{fractal}_partial{int(partial_source)}_{transfer}_i{int(integer)}",
         golden=golden,
         atol=0,

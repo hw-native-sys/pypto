@@ -42,13 +42,29 @@ def _mat_dn(src: pl.Tensor, out: pl.InOut[pl.Tensor]):
     return out
 
 
-def _dn_case():
-    src = torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64
-    out = torch.full((4, 64), -77.0, dtype=torch.float16)
-    expected = out.clone()
+def _dn_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    expected = tensors["out"].clone()
     # The GM view makes column 2 start at physical element 128.
-    expected.flatten()[144:176] = src[1, 16:48]
-    return st.case(_mat_dn, src, out, name="mat_dma_dn", golden=lambda _: expected, atol=0, rtol=0)
+    expected.flatten()[144:176] = tensors["src"][1, 16:48]
+    return expected
+
+
+def _dn_case():
+    return st.case(
+        _mat_dn,
+        inputs=[
+            st.tensor(
+                (2, 64),
+                torch.float16,
+                init=lambda: torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64,
+            ),
+            st.full((4, 64), -77.0, torch.float16),
+        ],
+        name="mat_dma_dn",
+        golden=_dn_golden,
+        atol=0,
+        rtol=0,
+    )
 
 
 @pl.jit
@@ -62,29 +78,52 @@ def _mat_nz(
     return out
 
 
+def _nz_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    logical = tensors["out"].clone()
+    logical[16:48, 16:48] = tensors["src"]
+    return logical.reshape(4, 16, 4, 16).permute(2, 0, 1, 3).contiguous().reshape(64, 64)
+
+
 def _nz_case():
-    src = (torch.arange(32 * 32) % 203 - 100).reshape(32, 32).half()
-    out = torch.full((64, 64), -77.0, dtype=torch.float16)
-    logical = out.clone()
-    logical[16:48, 16:48] = src
-    expected = logical.reshape(4, 16, 4, 16).permute(2, 0, 1, 3).contiguous().reshape(64, 64)
-    return st.case(_mat_nz, src, out, name="mat_dma_nz_panel", golden=lambda _: expected, atol=0, rtol=0)
+    return st.case(
+        _mat_nz,
+        inputs=[
+            st.tensor(
+                (32, 32),
+                torch.float16,
+                init=lambda: (torch.arange(32 * 32) % 203 - 100).reshape(32, 32).half(),
+            ),
+            st.full((64, 64), -77.0, torch.float16),
+        ],
+        name="mat_dma_nz_panel",
+        golden=_nz_golden,
+        atol=0,
+        rtol=0,
+    )
+
+
+def _row_col_golden(tensors: dict[str, torch.Tensor], column: bool) -> torch.Tensor:
+    expected = tensors["out"].clone()
+    if column:
+        expected[16:48, 0] = tensors["src"][1, 16:48]
+    else:
+        expected[2, 16:48] = tensors["src"][1, 16:48]
+    return expected
 
 
 def _case(column: bool):
-    src = torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64
-    out = torch.full((64, 1) if column else (4, 64), -77.0, dtype=torch.float16)
-    expected = out.clone()
-    if column:
-        expected[16:48, 0] = src[1, 16:48]
-    else:
-        expected[2, 16:48] = src[1, 16:48]
     return st.case(
         _mat_column if column else _mat_row,
-        src,
-        out,
+        inputs=[
+            st.tensor(
+                (2, 64),
+                torch.float16,
+                init=lambda: torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64,
+            ),
+            st.full((64, 1) if column else (4, 64), -77.0, torch.float16),
+        ],
         name="mat_dma_column" if column else "mat_dma_row",
-        golden=lambda _: expected,
+        golden=lambda tensors, col=column: _row_col_golden(tensors, col),
         atol=0,
         rtol=0,
     )

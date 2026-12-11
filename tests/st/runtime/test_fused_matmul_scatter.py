@@ -46,7 +46,6 @@ import torch
 from harness import st
 from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
-from pypto.runtime.tensor_spec import ScalarSpec
 
 # Shapes match the issue repro exactly.
 B = 16
@@ -253,20 +252,22 @@ def partitioned_matmul_gm_epilogue(
 def _partitioned_matmul_case(distinct_partitions: bool):
     # The all-ones case reproduces the issue verbatim. Distinct partitions also
     # catch missing or reordered payloads when the partitions travel over C2V.
-    a = torch.ones(128, 512, dtype=torch.bfloat16)
-    if distinct_partitions:
-        a *= (torch.arange(128) // 32 + 1).reshape(128, 1)
-    b = torch.ones(512, 128, dtype=torch.bfloat16)
-    out = torch.zeros(128, 128, dtype=torch.float32)
+    def make_a():
+        a = torch.ones(128, 512, dtype=torch.bfloat16)
+        if distinct_partitions:
+            a *= (torch.arange(128) // 32 + 1).reshape(128, 1)
+        return a
 
     def golden(tensors):
         return {"out": tensors["a"].float() @ tensors["b"].float() + 1.0}
 
     return st.case(
         partitioned_matmul_gm_epilogue,
-        a,
-        b,
-        out,
+        inputs=[
+            st.tensor((128, 512), torch.bfloat16, init=make_a),
+            st.ones((512, 128), torch.bfloat16),
+            st.zeros((128, 128), torch.float32),
+        ],
         name=f"partitioned_matmul_gm_sync_{'distinct' if distinct_partitions else 'ones'}",
         golden=golden,
         rtol=0,
@@ -321,24 +322,36 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
         scratch, out = kernel(a, b, scratch, out, row_offset, col_offset)
         return out
 
-    # Distinct rows and columns expose offset mistakes and invalid padding
-    # leaking into the stored result. All expected values are exactly FP32.
-    a = (torch.arange(32) + 1).reshape(32, 1).expand(32, 32).to(torch.bfloat16).contiguous()
-    b = (torch.arange(32) + 1).reshape(1, 32).expand(32, 32).to(torch.bfloat16).contiguous()
-
     def golden(tensors):
         product = tensors["a"].float() @ tensors["b"].float()
         return {"out": product[row : row + valid_rows, col : col + valid_cols] + 1.0}
 
     return st.case(
         entry,
-        a,
-        b,
-        torch.zeros(valid_rows, valid_cols, dtype=torch.float32),
-        row,
-        col,
+        inputs=[
+            st.tensor(
+                (32, 32),
+                torch.bfloat16,
+                init=lambda: (torch.arange(32) + 1)
+                .reshape(32, 1)
+                .expand(32, 32)
+                .to(torch.bfloat16)
+                .contiguous(),
+            ),
+            st.tensor(
+                (32, 32),
+                torch.bfloat16,
+                init=lambda: (torch.arange(32) + 1)
+                .reshape(1, 32)
+                .expand(32, 32)
+                .to(torch.bfloat16)
+                .contiguous(),
+            ),
+            st.zeros((valid_rows, valid_cols), torch.float32),
+            row,
+            col,
+        ],
         name=f"padded_c2v_{row}_{col}",
-        scalars=[ScalarSpec("row_offset", row, "int32"), ScalarSpec("col_offset", col, "int32")],
         golden=golden,
         rtol=0,
         atol=0,

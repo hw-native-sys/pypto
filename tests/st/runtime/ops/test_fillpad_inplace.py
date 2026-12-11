@@ -22,7 +22,6 @@ import pytest
 import torch
 from harness import st
 from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.tensor_spec import ScalarSpec
 
 
 @pl.jit
@@ -55,21 +54,26 @@ def fillpad_inplace_min(x: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 
+def _fillpad_golden(tensors: dict[str, torch.Tensor], value: float) -> torch.Tensor:
+    expected = torch.full((64, 64), value, dtype=torch.float32)
+    expected[:48, :] = tensors["x"]
+    return expected
+
+
 def _fillpad_cases():
     for kernel, mode, value in (
         (fillpad_inplace_zero, "zero", 0.0),
         (fillpad_inplace_max, "max", float("inf")),
         (fillpad_inplace_min, "min", float("-inf")),
     ):
-        x = torch.arange(1, 48 * 64 + 1, dtype=torch.float32).reshape(48, 64)
-        expected = torch.full((64, 64), value, dtype=torch.float32)
-        expected[:48, :] = x
         yield st.case(
             kernel,
-            x,
-            torch.empty(64, 64, dtype=torch.float32),
+            inputs=[
+                st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
+                st.empty((64, 64), torch.float32),
+            ],
             name=f"fillpad_inplace_{mode}",
-            golden=lambda _tensors, expected=expected: expected,
+            golden=lambda tensors, value=value: _fillpad_golden(tensors, value),
         )
 
 
@@ -134,6 +138,16 @@ def fillpad_branch_then_narrow(
     return out
 
 
+def _fillpad_narrow_golden(
+    tensors: dict[str, torch.Tensor], rows: int, cols: int, fill_value: float
+) -> torch.Tensor:
+    padded = torch.zeros(64, 64, dtype=torch.float32)
+    padded[:48, :] = tensors["x"]
+    expected = torch.full((64, 64), fill_value, dtype=torch.float32)
+    expected[:rows, :cols] = padded[:rows, :cols]
+    return expected
+
+
 def _fillpad_narrow_cases():
     for kernel, bounds in (
         (fillpad_then_narrow_static, (32, 48)),
@@ -144,13 +158,7 @@ def _fillpad_narrow_cases():
         (fillpad_branch_then_narrow, (56, 48)),
     ):
         rows, cols = bounds
-        # Nonzero deterministic input distinguishes preserved data from padding.
-        x = torch.arange(1, 48 * 64 + 1, dtype=torch.float32).reshape(48, 64)
-        padded = torch.zeros(64, 64, dtype=torch.float32)
-        padded[:48, :] = x
         fill_value = 0.0 if kernel is fillpad_then_narrow_same_mode else float("inf")
-        expected = torch.full((64, 64), fill_value, dtype=torch.float32)
-        expected[:rows, :cols] = padded[:rows, :cols]
         dynamic = kernel in (fillpad_then_narrow_dynamic, fillpad_branch_then_narrow)
         if kernel is fillpad_then_narrow_same_mode:
             kind = "same_mode"
@@ -159,12 +167,13 @@ def _fillpad_narrow_cases():
         scalar_args = bounds if dynamic else ()
         yield st.case(
             kernel,
-            x,
-            torch.empty(64, 64, dtype=torch.float32),
-            *scalar_args,
+            inputs=[
+                st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
+                st.empty((64, 64), torch.float32),
+                *scalar_args,
+            ],
             name=f"fillpad_after_{kind}_narrow_{rows}x{cols}",
-            scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols)] if dynamic else [],
-            golden=lambda _tensors, expected=expected: expected,
+            golden=lambda tensors, r=rows, c=cols, fv=fill_value: _fillpad_narrow_golden(tensors, r, c, fv),
         )
 
 

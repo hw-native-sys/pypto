@@ -20,7 +20,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 
 ROWS, COLS, ITERATIONS = 32, 16, 12
 SLOT_BYTES, SLOT_COUNT = ROWS * COLS * 4, 4
@@ -149,30 +148,32 @@ def _program(kind, direction):
 def _case(kind, direction):
     # Nonuniform, exactly representable operands distinguish both lanes and
     # each ring reuse without needing a floating-point tolerance.
-    base = (torch.arange(1, ROWS + 1).reshape(ROWS, 1) + torch.arange(COLS).reshape(1, COLS) % 4).to(
-        torch.bfloat16
-    )
-    a = torch.cat([base + iteration for iteration in range(ITERATIONS)])
-    b = (1 + torch.arange(COLS).reshape(COLS, 1) % 3 + torch.arange(COLS).reshape(1, COLS) % 5).to(
-        torch.bfloat16
-    )
-    expected = []
-    for iteration in range(ITERATIONS):
-        frame = a[iteration * ROWS : (iteration + 1) * ROWS]
-        product = frame.float() @ b.float()
-        if direction == "push":
-            product = torch.cat((product[ROWS // 2 :], product[: ROWS // 2]))
-        expected.append(product)
-    golden = torch.cat(expected)
+    def build_inputs():
+        base = (torch.arange(1, ROWS + 1).reshape(ROWS, 1) + torch.arange(COLS).reshape(1, COLS) % 4).to(
+            torch.bfloat16
+        )
+        a = torch.cat([base + iteration for iteration in range(ITERATIONS)])
+        b = (1 + torch.arange(COLS).reshape(COLS, 1) % 3 + torch.arange(COLS).reshape(1, COLS) % 5).to(
+            torch.bfloat16
+        )
+        return {"a": a, "b": b}
+
+    def golden(tensors):
+        a, b = tensors["a"], tensors["b"]
+        expected = []
+        for iteration in range(ITERATIONS):
+            frame = a[iteration * ROWS : (iteration + 1) * ROWS]
+            product = frame.float() @ b.float()
+            if direction == "push":
+                product = torch.cat((product[ROWS // 2 :], product[: ROWS // 2]))
+            expected.append(product)
+        return {"out": torch.cat(expected)}
+
     return st.case(
         _program(kind, direction),
-        tensors=[
-            TensorSpec("a", [ITERATIONS * ROWS, COLS], DataType.BF16, init_value=a),
-            TensorSpec("b", [COLS, COLS], DataType.BF16, init_value=b),
-            TensorSpec("out", [ITERATIONS * ROWS, COLS], DataType.FP32, is_output=True),
-        ],
+        inputs=build_inputs,
         name=f"explicit_lane_{kind}_{direction}",
-        golden=lambda _: {"out": golden},
+        golden=golden,
         rtol=0,
         atol=0,
     )

@@ -202,16 +202,20 @@ def _tail_cast_case(width: int, memory_planner=None):
         message = f"W={width}: {len(bad)} wrong elements, worst {int(delta.max())}{columns}"
         assert len(bad) == 0, message
 
-    generator = torch.Generator().manual_seed(7)
-    x = torch.randn(ROWS, width, generator=generator) * 40.0
+    def make_x():
+        generator = torch.Generator().manual_seed(7)
+        return torch.randn(ROWS, width, generator=generator) * 40.0
+
     compile_kw = {"enable_buffer_ir": False}
     if memory_planner is not None:
         compile_kw["memory_planner"] = memory_planner
     return pytest.param(
         st.case(
             cast_store,
-            x,
-            torch.zeros(ROWS, width, dtype=torch.int8),
+            inputs=[
+                st.tensor((ROWS, width), torch.float32, init=make_x),
+                st.zeros((ROWS, width), torch.int8),
+            ],
             name=f"issue_2973_w{width}" + (f"_{memory_planner}" if memory_planner is not None else ""),
             golden=golden,
             compare=compare,
@@ -255,8 +259,10 @@ def _tail_cast_single_step_case(source_dtype, target_dtype, width: int, keep_sou
         pl.INT8: torch.int8,
     }
     source_type, target_type = torch_types[source_dtype], torch_types[target_dtype]
-    generator = torch.Generator().manual_seed(7)
-    x = (torch.randn(ROWS, width, generator=generator) * 40.0).to(source_type)
+
+    def make_x():
+        generator = torch.Generator().manual_seed(7)
+        return (torch.randn(ROWS, width, generator=generator) * 40.0).to(source_type)
 
     def golden(tensors):
         value = tensors["x"]
@@ -281,9 +287,11 @@ def _tail_cast_single_step_case(source_dtype, target_dtype, width: int, keep_sou
     return pytest.param(
         st.case(
             cast_program,
-            x,
-            torch.zeros(ROWS, width, dtype=target_type),
-            torch.zeros_like(x),
+            inputs=[
+                st.tensor((ROWS, width), source_type, init=make_x),
+                st.zeros((ROWS, width), target_type),
+                st.zeros((ROWS, width), source_type),
+            ],
             name=f"issue_2973_{source_dtype}_{target_dtype}_w{width}_keep{keep_source}_{planner}",
             golden=golden,
             compare=compare,

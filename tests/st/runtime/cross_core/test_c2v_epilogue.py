@@ -13,8 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType as TensorDType
-from harness.core.harness import TensorSpec
 
 
 def _group(dtype, relu):
@@ -122,18 +120,15 @@ def _inputs():
 
 
 def _case(dtype, torch_dtype, relu):
-    a, b, raw = _inputs()
-    activated = torch.maximum(raw, torch.zeros_like(raw)) if relu else raw
-    spec_dtype = {pl.FP32: TensorDType.FP32, pl.FP16: TensorDType.FP16, pl.BF16: TensorDType.BF16}[dtype]
+    def golden(tensors):
+        raw = tensors["a"].float() @ tensors["b"].float()
+        activated = torch.maximum(raw, torch.zeros_like(raw)) if relu else raw
+        return {"out": activated.to(torch_dtype), "raw": raw}
+
     return st.case(
         _program(dtype, relu),
-        tensors=[
-            TensorSpec("a", [64, 128], TensorDType.BF16, init_value=a),
-            TensorSpec("b", [128, 128], TensorDType.BF16, init_value=b),
-            TensorSpec("out", [64, 128], spec_dtype, is_output=True),
-            TensorSpec("raw", [64, 128], TensorDType.FP32, is_output=True),
-        ],
-        golden=lambda _: {"out": activated.to(torch_dtype), "raw": raw},
+        inputs={("a", "b"): lambda: _inputs()[:2]},
+        golden=golden,
         name=f"explicit_{dtype}_relu{relu}",
         rtol=0,
         atol=0,
@@ -161,23 +156,19 @@ def _two_groups_case():
             fp16_group(a, b, fp16_out, fp16_raw)
         return bf16_out, bf16_raw, fp16_out, fp16_raw
 
-    a, b, raw = _inputs()
-    return st.case(
-        main,
-        tensors=[
-            TensorSpec("a", [64, 128], TensorDType.BF16, init_value=a),
-            TensorSpec("b", [128, 128], TensorDType.BF16, init_value=b),
-            TensorSpec("bf16_out", [64, 128], TensorDType.BF16, is_output=True),
-            TensorSpec("bf16_raw", [64, 128], TensorDType.FP32, is_output=True),
-            TensorSpec("fp16_out", [64, 128], TensorDType.FP16, is_output=True),
-            TensorSpec("fp16_raw", [64, 128], TensorDType.FP32, is_output=True),
-        ],
-        golden=lambda _: {
+    def golden(tensors):
+        raw = tensors["a"].float() @ tensors["b"].float()
+        return {
             "bf16_out": raw.clamp_min(0).to(torch.bfloat16),
             "bf16_raw": raw,
             "fp16_out": raw.to(torch.float16),
             "fp16_raw": raw,
-        },
+        }
+
+    return st.case(
+        main,
+        inputs={("a", "b"): lambda: _inputs()[:2]},
+        golden=golden,
         name="explicit_two_groups",
         rtol=0,
         atol=0,
@@ -281,31 +272,38 @@ def _quantized_fifo_case(quant, input_dtype, payload, *, narrow=False):
     src = torch.int8 if input_dtype == pl.INT8 else torch.float16
     # Byte payloads exercise saturation and sign. The other payloads use exact powers of two.
     samples = [-100, -2, 0, 2, 100] if byte_output else [-2, -1, 0, 1, 2]
-    values = torch.tensor(samples, dtype=src)[torch.arange(1024) % len(samples)].reshape(32, 32)
-    factors = (1 + torch.arange(32) % 2).float().reshape(1, 32)
-    packed = factors.view(torch.int32).long()
-    if payload == pl.INT8:
-        packed |= 1 << 46
-    expected = values.float() * (factors if vector else 2.0)
-    if byte_output:
+
+    def build_inputs():
+        values = torch.tensor(samples, dtype=src)[torch.arange(1024) % len(samples)].reshape(32, 32)
+        factors = (1 + torch.arange(32) % 2).float().reshape(1, 32)
+        packed = factors.view(torch.int32).long()
         if payload == pl.INT8:
-            expected = expected.clamp(-128, 127).to(torch.int8)
-        else:
-            expected = expected.clamp(0, 255).to(torch.uint8)
-    output = torch.zeros_like(expected)
-    if narrow:
-        # Scalar FIFO mode leaves the control table free for a runtime valid row count.
-        packed[0, 0] = 13
-        output.fill_(73)
-        expected[13:] = 73
+            packed |= 1 << 46
+        out_dt = (torch.int8 if payload == pl.INT8 else torch.uint8) if byte_output else torch.float32
+        output = torch.zeros((32, 32), dtype=out_dt)
+        if narrow:
+            # Scalar FIFO mode leaves the control table free for a runtime valid row count.
+            packed[0, 0] = 13
+            output.fill_(73)
+        return values, torch.eye(32).to(src), packed, output
+
+    def golden(tensors):
+        factors = (1 + torch.arange(32) % 2).float().reshape(1, 32)
+        expected = tensors["a"].float() * (factors if vector else 2.0)
+        if byte_output:
+            if payload == pl.INT8:
+                expected = expected.clamp(-128, 127).to(torch.int8)
+            else:
+                expected = expected.clamp(0, 255).to(torch.uint8)
+        if narrow:
+            expected[13:] = 73
+        return {"out": expected}
+
     return st.case(
         main,
-        values,
-        torch.eye(32).to(src),
-        packed,
-        output,
+        inputs=build_inputs,
         name=f"{quant}_{payload}" + ("_narrow" if narrow else ""),
-        golden=lambda _: {"out": expected},
+        golden=golden,
         atol=0,
         rtol=0,
     )

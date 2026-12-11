@@ -27,19 +27,28 @@ SHAPE = (32, 128)
 
 def _unary_case(kernel, name, golden_of_x):
     """A one-input activation: output = f(x)."""
-    torch.manual_seed(0)
-    x = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros_like(x)
-    return st.case(kernel, x, output, name=name, golden=lambda _: golden_of_x(x))
+    p = kernel.param_names
+    return st.case(
+        kernel,
+        inputs=[st.randn(SHAPE, torch.float32, seed=0), st.zeros(SHAPE, torch.float32)],
+        name=name,
+        golden=lambda t: golden_of_x(t[p[0]]),
+    )
 
 
 def _gated_case(kernel, name, golden_of_gate_up):
     """A gated activation: output = f(gate, up)."""
-    torch.manual_seed(0)
-    gate = torch.randn(*SHAPE, dtype=torch.float32)
-    up = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros_like(gate)
-    return st.case(kernel, gate, up, output, name=name, golden=lambda _: golden_of_gate_up(gate, up))
+    p = kernel.param_names
+    return st.case(
+        kernel,
+        inputs=[
+            st.randn(SHAPE, torch.float32, seed=0),
+            st.randn(SHAPE, torch.float32, seed=1),
+            st.zeros(SHAPE, torch.float32),
+        ],
+        name=name,
+        golden=lambda t: golden_of_gate_up(t[p[0]], t[p[1]]),
+    )
 
 
 @st.cases(

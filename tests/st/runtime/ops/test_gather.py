@@ -1097,18 +1097,30 @@ def _flat_gather_strided_valid(src: pl.Tensor, idx: pl.Tensor, out: pl.Out[pl.Te
     return out
 
 
-def _flat_gather_case(mode, dtype):
+def _make_flat_gather_src(mode: str, dtype: torch.dtype, shape: tuple[int, ...]) -> torch.Tensor:
     generator = torch.Generator().manual_seed(2665)
-    # The GM table exceeds UB capacity even in FP16.
-    shape = (131072,) if mode == "gm" else (4, 64)
-    src = (
+    return (
         torch.randn(shape, generator=generator).to(dtype)
         if dtype.is_floating_point
         else torch.randint(-100, 100, shape, generator=generator, dtype=dtype)
     )
-    limit = {"gm": 131071, "local": 256, "strided": 128, "strided_valid": 96}[mode]
+
+
+def _make_flat_gather_idx(mode: str, dtype: torch.dtype, shape: tuple[int, ...], limit: int) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(2665)
+    if dtype.is_floating_point:
+        torch.randn(shape, generator=generator)
+    else:
+        torch.randint(-100, 100, shape, generator=generator, dtype=dtype)
     idx = torch.randint(0, limit, (2, 32), generator=generator, dtype=torch.int32)
     idx[0, :8] = torch.tensor([0, limit - 1, 31, 32, 63, 64, 0, limit - 1], dtype=torch.int32)
+    return idx
+
+
+def _flat_gather_case(mode, dtype):
+    # The GM table exceeds UB capacity even in FP16.
+    shape = (131072,) if mode == "gm" else (4, 64)
+    limit = {"gm": 131071, "local": 256, "strided": 128, "strided_valid": 96}[mode]
     kernel = {
         "gm": _flat_gather_gm,
         "local": _flat_gather_local,
@@ -1131,9 +1143,15 @@ def _flat_gather_case(mode, dtype):
 
     return st.case(
         kernel,
-        src,
-        idx,
-        torch.zeros((2, 32), dtype=dtype),
+        inputs=[
+            st.tensor(shape, dtype, init=lambda m=mode, dt=dtype, s=shape: _make_flat_gather_src(m, dt, s)),
+            st.tensor(
+                (2, 32),
+                torch.int32,
+                init=lambda m=mode, dt=dtype, s=shape, lim=limit: _make_flat_gather_idx(m, dt, s, lim),
+            ),
+            st.zeros((2, 32), dtype),
+        ],
         name=f"flat_gather_{mode}_{str(dtype).removeprefix('torch.')}",
         golden=golden,
         rtol=0,
@@ -1165,9 +1183,6 @@ def _flat_gather_partial_case(local_source):
             out = pl.assemble(out, pl.gather(values, index=indices), [0, 0])
         return out
 
-    src = torch.arange(256, dtype=torch.float32).reshape(4, 64)
-    idx = torch.arange(64, dtype=torch.int32).reshape(2, 32) * 3
-
     def golden(tensors):
         expected = torch.full_like(tensors["out"], -123)
         values = tensors["src"] + 1 if local_source else tensors["src"]
@@ -1176,9 +1191,13 @@ def _flat_gather_partial_case(local_source):
 
     return st.case(
         partial_gather,
-        src,
-        idx,
-        torch.full((2, 32), -123, dtype=torch.float32),
+        inputs=[
+            st.arange(256, dtype=torch.float32, shape=(4, 64)),
+            st.tensor(
+                (2, 32), torch.int32, init=lambda: torch.arange(64, dtype=torch.int32).reshape(2, 32) * 3
+            ),
+            st.full((2, 32), -123, torch.float32),
+        ],
         name=f"flat_gather_partial_local{local_source}",
         golden=golden,
         rtol=0,
@@ -1209,12 +1228,13 @@ def _flat_gather_narrow_case(valid_shape, dtype, computed_index):
             out = pl.assemble(out, pl.gather(src, index=valid_indices), [0, 0])
         return out
 
-    src = torch.arange(256, dtype=torch.int32).to(dtype)
-    idx = torch.arange(rows * cols, dtype=torch.int32).reshape(shape) * 3
-    idx[0, 0] = 254
-    # Invalid lanes must neither read these out-of-bounds offsets nor overwrite output padding.
-    idx[valid_rows:, :] = -100000
-    idx[:, valid_cols:] = -100000
+    def _make_narrow_idx() -> torch.Tensor:
+        idx = torch.arange(rows * cols, dtype=torch.int32).reshape(shape) * 3
+        idx[0, 0] = 254
+        # Invalid lanes must neither read these out-of-bounds offsets nor overwrite output padding.
+        idx[valid_rows:, :] = -100000
+        idx[:, valid_cols:] = -100000
+        return idx
 
     def golden(tensors):
         expected = torch.full_like(tensors["out"], -123)
@@ -1224,9 +1244,11 @@ def _flat_gather_narrow_case(valid_shape, dtype, computed_index):
 
     return st.case(
         narrow_gather,
-        src,
-        idx,
-        torch.full(shape, -123, dtype=dtype),
+        inputs=[
+            st.tensor((256,), dtype, init=lambda dt=dtype: torch.arange(256, dtype=torch.int32).to(dt)),
+            st.tensor(shape, torch.int32, init=_make_narrow_idx),
+            st.full(shape, -123, dtype),
+        ],
         name=f"flat_gather_narrow_{valid_rows}x{valid_cols}_{str(dtype).removeprefix('torch.')}_computed{computed_index}",
         golden=golden,
         rtol=0,

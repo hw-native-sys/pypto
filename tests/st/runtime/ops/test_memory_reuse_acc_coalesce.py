@@ -47,6 +47,13 @@ def matmul_512x512x192_bf16(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 
+def _draw_coalesce_ab(which: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(M, K, dtype=torch.bfloat16, generator=gen)
+    b = torch.randn(K, N, dtype=torch.bfloat16, generator=gen)
+    return (a, b)[which]
+
+
 def _acc_coalesce_case():
     """The peeled ``176 x 176`` fp32 accumulator coalesces to one L0C buffer.
 
@@ -57,17 +64,15 @@ def _acc_coalesce_case():
     element — accumulation order moves individual elements much further than it
     moves the whole tensor.
     """
-    torch.manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.bfloat16)
-    b = torch.randn(K, N, dtype=torch.bfloat16)
-    out = torch.zeros((M, N), dtype=torch.float32)
     return st.case(
         matmul_512x512x192_bf16,
-        a,
-        b,
-        out,
+        inputs=[
+            st.tensor((M, K), torch.bfloat16, init=lambda: _draw_coalesce_ab(0)),
+            st.tensor((K, N), torch.bfloat16, init=lambda: _draw_coalesce_ab(1)),
+            st.zeros((M, N), torch.float32),
+        ],
         name="matmul_512x512x192_bf16_acc_coalesce",
-        golden=lambda _: a.float() @ b.float(),
+        golden=lambda tensors: tensors["a"].float() @ tensors["b"].float(),
         compare=st.rel_err_under(2e-2),
     )
 

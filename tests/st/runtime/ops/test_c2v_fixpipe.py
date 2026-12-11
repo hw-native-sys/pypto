@@ -50,22 +50,25 @@ def row_transpose(
 
 
 def _case(kernel, signed, buffer_ir):
-    if signed:
-        a = (torch.arange(1024).reshape(32, 32) % 7 - 3).to(torch.bfloat16)
-        b = (torch.arange(512).reshape(32, 16) % 11 - 5).to(torch.bfloat16)
-    else:
-        a = torch.eye(32, dtype=torch.bfloat16)
-        b = torch.arange(512).reshape(32, 16).to(torch.bfloat16)
-    # Accumulate exact small integers independently of the device matmul path.
-    expected = (a.to(torch.int64) @ b.to(torch.int64)).T.to(torch.float32)
+    def build_inputs():
+        if signed:
+            a = (torch.arange(1024).reshape(32, 32) % 7 - 3).to(torch.bfloat16)
+            b = (torch.arange(512).reshape(32, 16) % 11 - 5).to(torch.bfloat16)
+        else:
+            a = torch.eye(32, dtype=torch.bfloat16)
+            b = torch.arange(512).reshape(32, 16).to(torch.bfloat16)
+        return a, b, torch.empty((16, 32), dtype=torch.float32)
+
+    def golden(tensors):
+        # Accumulate exact small integers independently of the device matmul path.
+        return (tensors["a"].to(torch.int64) @ tensors["b"].to(torch.int64)).T.to(torch.float32)
+
     return pytest.param(
         st.case(
             kernel,
-            a,
-            b,
-            torch.empty(16, 32),
+            inputs=build_inputs,
             name=f"{kernel.__name__}_signed={signed}_buffer_ir={buffer_ir}",
-            golden=lambda _tensors: expected,
+            golden=golden,
             rtol=0,
             atol=0,
         ),

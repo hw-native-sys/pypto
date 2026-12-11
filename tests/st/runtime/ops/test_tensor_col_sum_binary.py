@@ -31,17 +31,18 @@ def _case(rows, cols, is_binary, dtype=pl.FP32):
             preserved = pl.assemble(preserved, saved, [0, 0])
         return out, preserved
 
-    generator = torch.Generator().manual_seed(rows * cols)
-    x = (
-        torch.randn(rows, cols, generator=generator)
+    src_desc = (
+        st.randn((rows, cols), torch.float32, seed=rows * cols)
         if dtype == pl.FP32
-        else torch.randint(-100, 101, (rows, cols), generator=generator, dtype=torch_dtype)
+        else st.randint(-100, 101, (rows, cols), torch_dtype, seed=rows * cols)
     )
     return st.case(
         kernel,
-        x,
-        torch.zeros(1, cols, dtype=torch_dtype),
-        torch.zeros_like(x),
+        inputs=[
+            src_desc,
+            st.zeros((1, cols), torch_dtype),
+            st.zeros((rows, cols), torch_dtype),
+        ],
         name=f"tensor_col_sum_{rows}x{cols}_{dtype}_{is_binary}",
         golden=lambda t: {"out": t["x"].sum(0, keepdim=True).to(torch_dtype), "preserved": t["x"] + 1},
         rtol=1e-5,

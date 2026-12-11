@@ -13,7 +13,7 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
+from harness.core.harness import DataType
 
 # These dtypes are optional in the torch versions the project supports
 # (>=2.0), and the case list below dereferences them while collecting — before
@@ -50,42 +50,39 @@ def _pack_scale_codes(codes: torch.Tensor, group_axis: int) -> torch.Tensor:
 
 # Values an E4M3 block reproduces bit-exactly once its own 2**e scale is divided
 # out, so the goldens below can assert equality instead of a tolerance.
-_FP8_E4M3_EXACT = torch.tensor(
-    [
-        -448,
-        -256,
-        -128,
-        -64,
-        -32,
-        -16,
-        -8,
-        -4,
-        -2,
-        -1,
-        -0.5,
-        -0.25,
-        -0.125,
-        -0.0625,
-        -0.015625,
-        0,
-        0.015625,
-        0.0625,
-        0.125,
-        0.25,
-        0.5,
-        1,
-        2,
-        4,
-        8,
-        16,
-        32,
-        64,
-        128,
-        256,
-        448,
-        0,
-    ],
-    dtype=torch.float32,
+_FP8_E4M3_EXACT_VALUES = (
+    -448,
+    -256,
+    -128,
+    -64,
+    -32,
+    -16,
+    -8,
+    -4,
+    -2,
+    -1,
+    -0.5,
+    -0.25,
+    -0.125,
+    -0.0625,
+    -0.015625,
+    0,
+    0.015625,
+    0.0625,
+    0.125,
+    0.25,
+    0.5,
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    448,
+    0,
 )
 
 
@@ -102,7 +99,7 @@ def _quant_inputs_and_golden(
     ``_FP8_E4M3_EXACT * 2**e`` — hence an expected scale code of ``e + 127`` and
     a quantized payload equal to ``_FP8_E4M3_EXACT`` itself.
     """
-    fp8_values = _FP8_E4M3_EXACT
+    fp8_values = torch.tensor(_FP8_E4M3_EXACT_VALUES, dtype=torch.float32)
     if src_shape is None:
         src_shape, quant_shape = _case_shapes(group_axis)
     else:
@@ -282,7 +279,7 @@ def _make_fp4_quant(group_axis, dtype, algorithm):
     return quantize
 
 
-_E2M1_LEVELS = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+_E2M1_LEVEL_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def _decode_packed_e2m1(payload: torch.Tensor) -> torch.Tensor:
@@ -292,9 +289,10 @@ def _decode_packed_e2m1(payload: torch.Tensor) -> torch.Tensor:
     even column in its low nibble and the odd column in its high nibble, bit 3
     is the sign and bits 0-2 index the eight E2M1 magnitudes.
     """
+    levels = torch.tensor(_E2M1_LEVEL_VALUES)
     carriers = payload.view(torch.uint8)
     nibbles = torch.stack((carriers & 0x0F, carriers >> 4), dim=-1).flatten(-2)
-    magnitude = _E2M1_LEVELS[(nibbles & 0x07).long()]
+    magnitude = levels[(nibbles & 0x07).long()]
     return torch.where((nibbles & 0x08) != 0, -magnitude, magnitude)
 
 
@@ -336,7 +334,7 @@ class _Fp4EncodeAndDequantReference:
         scales = torch.pow(2.0, codes.float() - 127.0)
         rebuilt = decoded.reshape(self._rows, self._groups, MX_GROUP_SIZE) * scales.unsqueeze(-1)
         blocks = source.reshape(self._rows, self._groups, MX_GROUP_SIZE)
-        limit = (_E2M1_LEVELS[-1] * scales).unsqueeze(-1)
+        limit = (_E2M1_LEVEL_VALUES[-1] * scales).unsqueeze(-1)
         expected_values = torch.clamp(blocks, -limit, limit)
         wrong = rebuilt != expected_values
         assert not bool(wrong.any()), (
@@ -399,14 +397,8 @@ def _make_fp4_raw_interleave(algorithm):
     return quantize
 
 
-def _fp4_quant_output(name: str, shape: list[int]) -> TensorSpec:
-    return TensorSpec(
-        name,
-        shape,
-        DataType.UINT8,
-        init_value=lambda: torch.empty(shape, dtype=torch.uint8),
-        is_output=True,
-    )
+def _fp4_quant_output(shape: list[int]):
+    return st.empty(shape, torch.uint8)
 
 
 # One reference per axis1 source dtype, so each instance can rebuild that
@@ -424,40 +416,36 @@ _FP4_AXIS1_REFERENCES = {
     *[
         st.case(
             _make_fp4_quant(axis, dtype, algorithm),
-            tensors=[
-                TensorSpec(
-                    "src",
-                    [16 if axis == 1 else 64, 64],
-                    data_dtype,
-                    init_value=lambda axis=axis, torch_dtype=torch_dtype: _fp4_quant_source(
-                        axis, torch_dtype
-                    ),
+            inputs=[
+                st.tensor(
+                    (16 if axis == 1 else 64, 64),
+                    torch_dtype,
+                    init=lambda axis=axis, torch_dtype=torch_dtype: _fp4_quant_source(axis, torch_dtype),
                 ),
-                _fp4_quant_output("out_quant", [16 if axis == 1 else 64, 32]),
-                _fp4_quant_output("out_scale", [1, 32 if axis == 1 else 128]),
+                _fp4_quant_output([16 if axis == 1 else 64, 32]),
+                _fp4_quant_output([1, 32 if axis == 1 else 128]),
             ],
             name=f"fp4_quant_axis{axis}_{dtype}_{algorithm}",
             # Axis1 additionally gets the decode-side reference; see the class.
             golden=(_FP4_AXIS1_REFERENCES[dtype].golden if axis == 1 else _fp4_quant_golden(axis, algorithm)),
             compare=(_FP4_AXIS1_REFERENCES[dtype].compare if axis == 1 else _compare_quant_bytes),
         )
-        for dtype, torch_dtype, data_dtype in (
-            (pl.BF16, torch.bfloat16, DataType.BF16),
-            (pl.FP16, torch.float16, DataType.FP16),
+        for dtype, torch_dtype in (
+            (pl.BF16, torch.bfloat16),
+            (pl.FP16, torch.float16),
         )
         for axis, algorithm in ((1, "ocp"), (0, "ocp"), (0, "nv"))
     ],
     st.case(
         _fp4_raw_quant,
-        tensors=[
-            TensorSpec(
-                "src",
-                [3, 64],
-                DataType.BF16,
-                init_value=lambda: _fp4_quant_source(1, torch.bfloat16)[:3, :64].contiguous(),
+        inputs=[
+            st.tensor(
+                (3, 64),
+                torch.bfloat16,
+                init=lambda: _fp4_quant_source(1, torch.bfloat16)[:3, :64].contiguous(),
             ),
-            _fp4_quant_output("out_quant", [3, 32]),
-            _fp4_quant_output("out_scale", [1, 6]),
+            _fp4_quant_output([3, 32]),
+            _fp4_quant_output([1, 6]),
         ],
         name="fp4_quant_raw_small_rows",
         golden=_fp4_quant_golden(1, "ocp", raw=True),
@@ -466,18 +454,17 @@ _FP4_AXIS1_REFERENCES = {
     *[
         st.case(
             _make_fp4_raw_interleave(algorithm),
-            tensors=[
-                TensorSpec(
-                    "src",
-                    [128, 64],
-                    DataType.BF16,
-                    init_value=lambda: torch.cat(
+            inputs=[
+                st.tensor(
+                    (128, 64),
+                    torch.bfloat16,
+                    init=lambda: torch.cat(
                         (_fp4_quant_source(0, torch.bfloat16), _fp4_quant_source(0, torch.bfloat16) * 4),
                         dim=1,
                     ).T.contiguous(),
                 ),
-                _fp4_quant_output("out_quant", [128, 32]),
-                _fp4_quant_output("out_scale", [2, 128]),
+                _fp4_quant_output([128, 32]),
+                _fp4_quant_output([2, 128]),
             ],
             name=f"fp4_quant_raw_interleave_{algorithm}",
             golden=_fp4_quant_golden(0, algorithm, raw=True, interleave=True),
@@ -517,35 +504,19 @@ def _fp8_scale_elements(src_shape: tuple[int, int]) -> int:
     return src_shape[0] * src_shape[1] // MX_GROUP_SIZE
 
 
-def _fp8_output_spec(name: str, shape: tuple[int, int], dtype: DataType, torch_dtype) -> TensorSpec:
-    return TensorSpec(
-        name,
-        list(shape),
-        dtype,
-        init_value=lambda: torch.zeros(shape, dtype=torch.uint8).view(torch_dtype),
-        is_output=True,
-    )
-
-
 def _fp8_case(axis: int, dtype, torch_dtype, data_dtype, algorithm: str):
     src_shape = _FP8_SRC_SHAPE
     elements = _fp8_scale_elements(src_shape)
     return st.case(
         _make_fp8_quant(axis, src_shape, dtype, algorithm),
-        tensors=[
-            TensorSpec(
-                "src",
-                list(src_shape),
-                data_dtype,
-                init_value=lambda: _quant_inputs_and_golden(axis, src_shape, torch_dtype)[0],
+        inputs=[
+            st.tensor(
+                src_shape,
+                torch_dtype,
+                init=lambda ax=axis, ss=src_shape, td=torch_dtype: _quant_inputs_and_golden(ax, ss, td)[0],
             ),
-            _fp8_output_spec(
-                "out_quant",
-                _fp8_case_shapes(axis, src_shape),
-                DataType.FP8E4M3FN,
-                torch.float8_e4m3fn,
-            ),
-            _fp8_output_spec("out_scale", (1, elements), DataType.FP8E8M0, torch.float8_e8m0fnu),
+            st.zeros(_fp8_case_shapes(axis, src_shape), pl.FP8E4M3FN),
+            st.zeros((1, elements), pl.FP8E8M0),
         ],
         name=f"quant_mx_axis{axis}_{data_dtype.name.lower()}_{algorithm}",
         golden=_fp8_quant_golden(axis, src_shape, torch_dtype),

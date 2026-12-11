@@ -49,9 +49,19 @@ def _golden(tensors):
     *(
         st.case(
             _entry,
-            torch.randn((1024, 512), generator=torch.Generator().manual_seed(3042)).bfloat16(),
-            torch.tensor([lo, hi], dtype=torch.int32),
-            torch.empty((2, 512), dtype=torch.bfloat16),
+            inputs=[
+                st.tensor(
+                    (1024, 512),
+                    torch.bfloat16,
+                    init=lambda: torch.randn(
+                        (1024, 512), generator=torch.Generator().manual_seed(3042)
+                    ).bfloat16(),
+                ),
+                st.tensor(
+                    (2,), torch.int32, init=lambda lo=lo, hi=hi: torch.tensor([lo, hi], dtype=torch.int32)
+                ),
+                st.empty((2, 512), torch.bfloat16),
+            ],
             name=f"gm_window_rows_{lo}_{hi}",
             golden=_golden,
             rtol=0.0,

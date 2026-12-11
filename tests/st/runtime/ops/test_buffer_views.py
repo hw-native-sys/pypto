@@ -48,7 +48,8 @@ def _golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     return {"out": out}
 
 
-_SOURCE = (torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) / 16
+def _make_source(dtype: torch.dtype) -> torch.Tensor:
+    return ((torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) / 16).to(dtype)
 
 
 @st.cases(
@@ -56,8 +57,10 @@ _SOURCE = (torch.arange(512, dtype=torch.float32).reshape(16, 32) * 13 - 1777) /
         pytest.param(
             st.case(
                 _view_entry,
-                _SOURCE.to(dtype),
-                torch.full((48, 128), -777, dtype=dtype),
+                inputs=[
+                    st.tensor((16, 32), dtype, init=lambda dtype=dtype: _make_source(dtype)),
+                    st.full((48, 128), -777, dtype),
+                ],
                 name=f"buffer_views_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
                 golden=_golden,
                 rtol=0,
@@ -204,8 +207,16 @@ def _reinterpret_window_golden(tensors):
         pytest.param(
             st.case(
                 _static_windows_entry,
-                torch.arange(4096, dtype=torch.float32).reshape(64, 64).to(dtype),
-                torch.full((128, 64), -777, dtype=dtype),
+                inputs=[
+                    st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: torch.arange(4096, dtype=torch.float32)
+                        .reshape(64, 64)
+                        .to(dtype),
+                    ),
+                    st.full((128, 64), -777, dtype),
+                ],
                 name=f"static_windows_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
                 golden=_static_windows_golden,
                 rtol=0,
@@ -220,8 +231,10 @@ def _reinterpret_window_golden(tensors):
         pytest.param(
             st.case(
                 _overlapping_assemble_entry,
-                torch.arange(2048, dtype=torch.float32).reshape(32, 64),
-                torch.empty((32, 64)),
+                inputs=[
+                    st.arange(2048, dtype=torch.float32, shape=(32, 64)),
+                    st.empty((32, 64), torch.float32),
+                ],
                 name=f"overlapping_assemble_{planner.name.lower()}",
                 golden=_overlapping_assemble_golden,
                 rtol=0,
@@ -235,8 +248,10 @@ def _reinterpret_window_golden(tensors):
         pytest.param(
             st.case(
                 _disjoint_assemble_entry,
-                torch.arange(128 * 256, dtype=torch.float32).reshape(128, 256),
-                torch.empty((128, 256)),
+                inputs=[
+                    st.arange(128 * 256, dtype=torch.float32, shape=(128, 256)),
+                    st.empty((128, 256), torch.float32),
+                ],
                 name=f"disjoint_assemble_{planner.name.lower()}",
                 golden=_disjoint_assemble_golden,
                 rtol=0,
@@ -250,8 +265,10 @@ def _reinterpret_window_golden(tensors):
         pytest.param(
             st.case(
                 _chained_disjoint_assemble_entry,
-                torch.arange(128 * 256, dtype=torch.float32).reshape(128, 256),
-                torch.empty((128, 256)),
+                inputs=[
+                    st.arange(128 * 256, dtype=torch.float32, shape=(128, 256)),
+                    st.empty((128, 256), torch.float32),
+                ],
                 name=f"chained_disjoint_assemble_{planner.name.lower()}",
                 golden=_chained_disjoint_assemble_golden,
                 rtol=0,
@@ -265,8 +282,10 @@ def _reinterpret_window_golden(tensors):
         pytest.param(
             st.case(
                 _reinterpret_window_entry,
-                torch.arange(2048, dtype=torch.float32).reshape(32, 64),
-                torch.empty((16, 64), dtype=torch.int32),
+                inputs=[
+                    st.arange(2048, dtype=torch.float32, shape=(32, 64)),
+                    st.empty((16, 64), torch.int32),
+                ],
                 name=f"reinterpret_window_{planner.name.lower()}",
                 golden=_reinterpret_window_golden,
                 rtol=0,
@@ -551,8 +570,16 @@ def _dynamic_golden(tensors: dict[str, torch.Tensor], *, kind: str) -> dict[str,
         pytest.param(
             st.case(
                 entry,
-                (torch.arange(4096).reshape(64, 64).remainder(37) - 18).to(dtype),
-                torch.full((448, 64), -777, dtype=dtype),
+                inputs=[
+                    st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: (
+                            (torch.arange(4096).reshape(64, 64).remainder(37) - 18).to(dtype)
+                        ),
+                    ),
+                    st.full((448, 64), -777, dtype),
+                ],
                 name=f"dynamic_{kind}_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
                 golden=partial(_dynamic_golden, kind=kind),
                 rtol=0,
@@ -658,10 +685,11 @@ def _dynamic_state_entry(source: pl.Tensor, config: pl.Tensor, out: pl.InOut[pl.
     return out
 
 
-_STATE_CONFIG = torch.tensor(
-    [(0, 0, 0), (1, 1, 1), (7, 13, 2), (16, 32, 3), (16, 0, 2), (0, 32, 1), (0, 0, 0)],
-    dtype=torch.int64,
-)
+def _make_state_config() -> torch.Tensor:
+    return torch.tensor(
+        [(0, 0, 0), (1, 1, 1), (7, 13, 2), (16, 32, 3), (16, 0, 2), (0, 32, 1), (0, 0, 0)],
+        dtype=torch.int64,
+    )
 
 
 def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -693,9 +721,17 @@ def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.T
         pytest.param(
             st.case(
                 _dynamic_state_entry,
-                (torch.arange(4096).reshape(64, 64).remainder(17) - 8).to(dtype),
-                _STATE_CONFIG,
-                torch.full((2240, 64), -777, dtype=dtype),
+                inputs=[
+                    st.tensor(
+                        (64, 64),
+                        dtype,
+                        init=lambda dtype=dtype: (
+                            (torch.arange(4096).reshape(64, 64).remainder(17) - 8).to(dtype)
+                        ),
+                    ),
+                    st.tensor((7, 3), torch.int64, init=_make_state_config),
+                    st.full((2240, 64), -777, dtype),
+                ],
                 name=f"dynamic_state_{planner.name.lower()}_{str(dtype).removeprefix('torch.')}",
                 golden=_dynamic_state_golden,
                 rtol=0,

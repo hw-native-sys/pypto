@@ -108,7 +108,7 @@ def _cache_policy_case(cache, planner, scope):
     return pytest.param(
         st.case(
             scope_kernel if scope else per_load,
-            *_inputs(transposed_weight=not scope),
+            inputs=lambda: _inputs(transposed_weight=not scope),
             name=f"cache_{cache.name}_{surface}_{planner.name}",
             golden=_golden if scope else _golden_transposed,
             rtol=0.0,

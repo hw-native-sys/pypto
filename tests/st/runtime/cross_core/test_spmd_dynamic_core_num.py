@@ -70,39 +70,31 @@ def spmd_core_num_floordiv(
 
 
 def _dyn_mul_case():
-    """``pl.spmd(b_dim * 3 // 4)`` compiles and casts the dispatched rows.
-
-    Only rows ``[0, cores)`` are dispatched and written; the tail is undefined by
-    contract, so the golden marks it NaN — ``validate_golden`` treats a NaN
-    golden element as don't-care, which is the same region the original
-    ``out[:cores]`` slice compared.
-    """
-    torch.manual_seed(0)
-    x = torch.randn(B, 64, 64, dtype=torch.bfloat16)
-    out = torch.zeros(B, 64, 64, dtype=torch.float32)
+    """``pl.spmd(b_dim * 3 // 4)`` compiles and casts the dispatched rows."""
     cores = B * 3 // 4
 
-    def golden(_):
+    def golden(tensors):
         expected = torch.full((B, 64, 64), float("nan"), dtype=torch.float32)
-        expected[:cores] = x.float()[:cores]
+        expected[:cores] = tensors["x"].float()[:cores]
         return expected
 
     return st.case(
-        spmd_core_num_mul, x, out, name="spmd_core_num_dyn_mul", golden=golden, rtol=1e-3, atol=1e-3
+        spmd_core_num_mul,
+        inputs=[st.randn((B, 64, 64), torch.bfloat16, seed=0), st.zeros((B, 64, 64), torch.float32)],
+        name="spmd_core_num_dyn_mul",
+        golden=golden,
+        rtol=1e-3,
+        atol=1e-3,
     )
 
 
 def _dyn_floordiv_case():
     """``pl.spmd(b_dim // 2)`` compiles and casts every element."""
-    torch.manual_seed(0)
-    x = torch.randn(B, 64, 64, dtype=torch.bfloat16)
-    out = torch.zeros(B, 64, 64, dtype=torch.float32)
     return st.case(
         spmd_core_num_floordiv,
-        x,
-        out,
+        inputs=[st.randn((B, 64, 64), torch.bfloat16, seed=0), st.zeros((B, 64, 64), torch.float32)],
         name="spmd_core_num_dyn_floordiv",
-        golden=lambda _: x.float(),
+        golden=lambda tensors: tensors["x"].float(),
         rtol=1e-3,
         atol=1e-3,
     )

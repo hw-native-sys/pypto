@@ -34,71 +34,92 @@ _SLICE_SIM_BUG = "Sim bug: Vec->Vec assemble with pl.slice produces wrong output
 
 def _left_half_case(kernel, name, **kwargs):
     """``src`` (32x16) assembled into the left half of a 32x32 ``x``."""
-    torch.manual_seed(0)
-    x = torch.rand(32, 32, dtype=torch.float32)
-    src = torch.rand(32, 16, dtype=torch.float32)
-    y = torch.zeros((32, 32), dtype=torch.float32)
+    p = kernel.param_names
 
-    def golden(_):
-        expected = x.clone()
-        expected[:, :16] = src
+    def golden(t):
+        expected = t[p[0]].clone()
+        expected[:, :16] = t[p[1]]
         return expected
 
-    return st.case(kernel, x, src, y, name=name, golden=golden, **kwargs)
+    return st.case(
+        kernel,
+        inputs=[
+            st.rand((32, 32), torch.float32, seed=0),
+            st.rand((32, 16), torch.float32, seed=1),
+            st.zeros((32, 32), torch.float32),
+        ],
+        name=name,
+        golden=golden,
+        **kwargs,
+    )
 
 
 def _acc_mat_case():
     """Acc->Mat (NZ mode): matmul result assembled into the right half of a Mat target."""
-    torch.manual_seed(0)
-    x = torch.rand(32, 32, dtype=torch.float32)
-    a = torch.rand(32, 16, dtype=torch.float32)
-    b = torch.rand(16, 16, dtype=torch.float32)
-    y = torch.zeros((32, 32), dtype=torch.float32)
+    p = tile_assemble_acc_mat.param_names
 
-    def golden(_):
-        expected = x.clone()
-        expected[:, 16:] = a @ b
+    def golden(t):
+        expected = t[p[0]].clone()
+        expected[:, 16:] = t[p[1]] @ t[p[2]]
         return expected
 
     return st.case(
-        tile_assemble_acc_mat, x, a, b, y, name="assemble_acc_mat", golden=golden, rtol=1e-3, atol=1e-3
+        tile_assemble_acc_mat,
+        inputs=[
+            st.rand((32, 32), torch.float32, seed=0),
+            st.rand((32, 16), torch.float32, seed=1),
+            st.rand((16, 16), torch.float32, seed=2),
+            st.zeros((32, 32), torch.float32),
+        ],
+        name="assemble_acc_mat",
+        golden=golden,
+        rtol=1e-3,
+        atol=1e-3,
     )
 
 
 def _loop_col_broadcast_case():
     """Vec->Vec single loop, no pl.slice: the same 32x8 src at each c*8 column offset."""
-    torch.manual_seed(0)
-    x = torch.rand(32, 32, dtype=torch.float32)
-    src = torch.rand(32, 8, dtype=torch.float32)
-    y = torch.zeros((32, 32), dtype=torch.float32)
+    p = tile_assemble_loop_col_broadcast.param_names
 
-    def golden(_):
-        expected = x.clone()
+    def golden(t):
+        expected = t[p[0]].clone()
         for c in range(4):
-            expected[:, c * 8 : (c + 1) * 8] = src
+            expected[:, c * 8 : (c + 1) * 8] = t[p[1]]
         return expected
 
     return st.case(
-        tile_assemble_loop_col_broadcast, x, src, y, name="assemble_loop_col_broadcast", golden=golden
+        tile_assemble_loop_col_broadcast,
+        inputs=[
+            st.rand((32, 32), torch.float32, seed=0),
+            st.rand((32, 8), torch.float32, seed=1),
+            st.zeros((32, 32), torch.float32),
+        ],
+        name="assemble_loop_col_broadcast",
+        golden=golden,
     )
 
 
 def _double_loop_broadcast_case():
     """Vec->Vec nested loops, no pl.slice: the same 16x16 src fills all four quadrants."""
-    torch.manual_seed(0)
-    x = torch.rand(32, 32, dtype=torch.float32)
-    src = torch.rand(16, 16, dtype=torch.float32)
-    y = torch.zeros((32, 32), dtype=torch.float32)
+    p = tile_assemble_double_loop_broadcast.param_names
 
-    def golden(_):
-        expected = x.clone()
+    def golden(t):
+        expected = t[p[0]].clone()
         for b in range(2):
             for c in range(2):
-                expected[b * 16 : (b + 1) * 16, c * 16 : (c + 1) * 16] = src
+                expected[b * 16 : (b + 1) * 16, c * 16 : (c + 1) * 16] = t[p[1]]
         return expected
 
     return st.case(
-        tile_assemble_double_loop_broadcast, x, src, y, name="assemble_double_loop_broadcast", golden=golden
+        tile_assemble_double_loop_broadcast,
+        inputs=[
+            st.rand((32, 32), torch.float32, seed=0),
+            st.rand((16, 16), torch.float32, seed=1),
+            st.zeros((32, 32), torch.float32),
+        ],
+        name="assemble_double_loop_broadcast",
+        golden=golden,
     )
 
 
@@ -139,10 +160,6 @@ def _vec_columns_case(dtype, rows, row_offset, col_offset, valid_rows, valid_col
             pl.store(result, [0, 0], out)
         return out
 
-    x = (torch.arange(16 * 128).reshape(16, 128) % 127).to(dtype)
-    initial = torch.full((rows, 512), 7, dtype=dtype)
-    out = torch.empty_like(initial)
-
     def golden(tensors):
         expected = tensors["initial"].clone()
         expected[row_offset : row_offset + valid_rows, col_offset : col_offset + valid_cols] = tensors["x"][
@@ -152,9 +169,13 @@ def _vec_columns_case(dtype, rows, row_offset, col_offset, valid_rows, valid_col
 
     return st.case(
         insert_columns,
-        x,
-        initial,
-        out,
+        inputs=[
+            st.tensor(
+                (16, 128), dtype, init=lambda: (torch.arange(16 * 128).reshape(16, 128) % 127).to(dtype)
+            ),
+            st.full((rows, 512), 7, dtype),
+            st.empty((rows, 512), dtype),
+        ],
         name=f"vec_columns_{dtype}_{rows}_{row_offset}_{col_offset}_{valid_rows}_{valid_cols}",
         golden=golden,
         rtol=0,

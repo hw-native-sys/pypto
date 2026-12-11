@@ -620,8 +620,10 @@ auto-tiled cube kernels for FP16, BF16, FP32 and INT8 operands, the three
 `init_cond` forms and a transposed operand for all planners, then compiles the
 PTO natively on both targets.
 
-For numerical system tests, declare pure workload cases with `st.case(...)` on the
-public `@pl.jit` entry and configure compile options with
+For numerical system tests, declare pure workload cases with
+`st.case(kernel, inputs=..., golden=...)` on the public `@pl.jit` entry (using
+zero-allocation `st.randn` / `st.zeros` descriptors or `inputs=lambda: ...`) and
+configure compile options with
 `@pytest.mark.compile(enable_buffer_ir=True, memory_planner=...)` on the test
 function, class, or `pytest.param(..., marks=...)` entry (`enable_buffer_ir`
 defaults to `True`). The harness applies the marker inside both inline and

@@ -86,15 +86,14 @@ class _StubCase:
         return "shared_case"
 
 
-torch.manual_seed(0)
-_A = torch.randn(M, N, dtype=torch.float32)
+_A_DESC = st.randn((M, N), torch.float32, seed=0)
+_OUT_DESC = st.zeros((M, N), torch.float32)
 
 
 @st.cases(
     st.case(
         _abs_entry,
-        _A,
-        torch.zeros(M, N, dtype=torch.float32),
+        inputs=[_A_DESC, _OUT_DESC],
         name="harness_pipeline_abs",
         golden=lambda tensors: torch.abs(tensors["a"]),
     ),
@@ -113,15 +112,14 @@ def test_declared_case_runs(case_run, test_config, request):
             "case was not picked up by the pre-compile pipeline — "
             "pytest_collection_finish did not read it from callspec.params"
         )
-        assert (case_run.work_dir / "golden.py").exists()
+        assert (case_run.work_dir / "golden.py").exists() != bool(request.config.getoption("--codegen-only"))
 
 
 @st.cases(
     pytest.param(
         st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="harness_pipeline_cfg_ptoas",
             rtol=1e-3,
             atol=1e-4,
@@ -137,8 +135,7 @@ def test_declared_case_runs(case_run, test_config, request):
     pytest.param(
         st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="harness_pipeline_cfg_a5_only",
             rtol=1e-2,
             atol=1e-3,
@@ -173,8 +170,7 @@ def test_compile_mark_and_per_entry_platform_routing(case_run, test_config, test
 
 _SHARED_COMPILE_CASE = st.case(
     _abs_entry,
-    _A,
-    torch.zeros(M, N, dtype=torch.float32),
+    inputs=[_A_DESC, _OUT_DESC],
     name="harness_pipeline_shared_case",
     golden=lambda tensors: torch.abs(tensors["a"]),
 )
@@ -224,8 +220,7 @@ def test_direct_jit_test_config_receives_compile_mark(test_config):
     pytest.param(
         st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="harness_pipeline_per_entry_dfx",
             golden=lambda tensors: torch.abs(tensors["a"]),
         ),
@@ -318,8 +313,7 @@ class TestDfxExecutionIsolationAndParity:
     def test_shared_compile_key_and_isolated_stage2_directories(self, tmp_path):
         plain = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="dfx_shared_stage1",
             golden=lambda t: torch.abs(t["a"]),
         ).for_platform("a2a3")
@@ -372,8 +366,7 @@ class TestDfxExecutionIsolationAndParity:
 
         plain = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="shared_dfx",
             golden=lambda t: torch.abs(t["a"]),
         ).for_platform("a2a3")
@@ -433,8 +426,7 @@ class TestDfxExecutionIsolationAndParity:
         assert test_config.save_kernels is True
         case = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="config_parity_case",
             golden=lambda t: torch.abs(t["a"]),
         )
@@ -448,8 +440,7 @@ class TestDfxExecutionIsolationAndParity:
     def test_function_scoped_test_config_default_and_codegen_parity(self, test_config):
         case = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="config_default_parity_case",
             golden=lambda t: torch.abs(t["a"]),
         )
@@ -471,8 +462,7 @@ class TestDfxExecutionIsolationAndParity:
     ):
         case = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="prepared_session_scope",
             golden=lambda t: torch.abs(t["a"]),
         ).for_platform("a2a3")
@@ -520,8 +510,7 @@ class TestDfxExecutionIsolationAndParity:
 
         case = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="inline_ptoas_dfx",
             golden=lambda t: torch.abs(t["a"]),
         ).for_platform("a2a3sim")
@@ -557,8 +546,7 @@ class TestDfxExecutionIsolationAndParity:
     def test_task_submit_unbatched_dfx_and_forked_child_direct_execution(self, tmp_path, monkeypatch):
         case = st.case(
             _abs_entry,
-            _A,
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs=[_A_DESC, _OUT_DESC],
             name="direct_fallback_case",
             golden=lambda t: torch.abs(t["a"]),
         ).for_platform("a2a3")

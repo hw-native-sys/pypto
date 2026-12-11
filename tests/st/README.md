@@ -340,9 +340,52 @@ pytest tests/st/ -v --forked -k "64"
 
 ## Writing New Tests
 
-### Test Structure
+### Declarative Cases (`@st.cases` + `st.case`)
 
-System tests inherit from `PTOTestCase` and implement required methods. See the example below:
+Prefer `@st.cases(...)` with `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)` for new `@pl.jit`, `@pl.program`, and `ir.Program` workloads. Use zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) or `inputs=lambda: ...` so collection performs zero `torch.*` tensor allocations before `fork()`:
+
+```python
+import pypto.language as pl
+import torch
+from harness import st
+
+
+@pl.jit.incore
+def add_kernel(
+    a: pl.Tensor[[64, 64], pl.FP32],
+    b: pl.Tensor[[64, 64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+):
+    return pl.store(pl.add(pl.load(a, [0, 0], [64, 64]), pl.load(b, [0, 0], [64, 64])), [0, 0], out)
+
+
+@pl.jit
+def add_entry(
+    a: pl.Tensor[[64, 64], pl.FP32],
+    b: pl.Tensor[[64, 64], pl.FP32],
+    out: pl.Out[pl.Tensor[[64, 64], pl.FP32]],
+):
+    return add_kernel(a, b, out)
+
+
+@st.cases(
+    st.case(
+        add_entry,
+        inputs={
+            "a": st.randn((64, 64), pl.FP32, seed=0),
+            "b": st.randn((64, 64), pl.FP32, seed=1),
+        },
+        name="add_64x64_fp32",
+        golden=lambda tensors: tensors["a"] + tensors["b"],
+    ),
+)
+def test_add(case_run):
+    case_run.assert_passed()
+```
+
+### Legacy `PTOTestCase` Class Structure
+
+Existing class-based system tests inherit from `PTOTestCase` and implement required methods. See the example below:
 
 ```python
 """

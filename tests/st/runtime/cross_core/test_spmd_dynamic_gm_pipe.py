@@ -70,12 +70,9 @@ def fused_matmul_epilogue_dyn(
 
 def _fused_case():
     """``pl.spmd(m // ROW_TILE)`` over a fused matmul+epilogue compiles and runs."""
-    torch.manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.float32)
-    b = torch.randn(K, N, dtype=torch.float32)
-    out = torch.zeros(M, N, dtype=torch.float32)
 
-    def golden(_):
+    def golden(tensors):
+        a, b = tensors["a"], tensors["b"]
         expected = torch.empty(M, N, dtype=torch.float32)
         for m0 in range(0, M, ROW_TILE):
             expected[m0 : m0 + ROW_TILE] = torch.matmul(a[m0 : m0 + ROW_TILE] + 1.0, b) + 1.0
@@ -83,9 +80,11 @@ def _fused_case():
 
     return st.case(
         fused_matmul_epilogue_dyn,
-        a,
-        b,
-        out,
+        inputs=[
+            st.randn((M, K), torch.float32, seed=0),
+            st.randn((K, N), torch.float32, seed=1),
+            st.zeros((M, N), torch.float32),
+        ],
         name="spmd_dynamic_gm_pipe",
         golden=golden,
         rtol=1e-3,

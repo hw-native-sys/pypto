@@ -100,6 +100,14 @@ def vector_slot_pingpong(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], tri
             pl.store(s, [i * TR, 0], out)
 
 
+def _make_acc_pingpong_inputs() -> list[torch.Tensor]:
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(M, K, dtype=torch.float32, generator=gen)
+    a2 = torch.randn(M, K, dtype=torch.float32, generator=gen)
+    b = torch.randn(K, N, dtype=torch.float32, generator=gen)
+    return [a, a2, b, torch.zeros((M, N), dtype=torch.float32), torch.zeros((M, N), dtype=torch.float32)]
+
+
 def _acc_pingpong_case():
     """L0C ping-pong: each slot keeps its own matmul, so the two outputs differ.
 
@@ -107,41 +115,36 @@ def _acc_pingpong_case():
     own reference — the whole point of the test is that ``out2`` is ``a2 @ b``
     and not a second copy of ``a @ b``.
     """
-    torch.manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.float32)
-    a2 = torch.randn(M, K, dtype=torch.float32)
-    b = torch.randn(K, N, dtype=torch.float32)
-    out1 = torch.zeros((M, N), dtype=torch.float32)
-    out2 = torch.zeros((M, N), dtype=torch.float32)
     return st.case(
         matmul_slot_pingpong,
-        a,
-        a2,
-        b,
-        out1,
-        out2,
+        inputs=_make_acc_pingpong_inputs,
         name="matmul_acc_slot_pingpong",
-        golden=lambda _: {"out1": a @ b, "out2": a2 @ b},
+        golden=lambda tensors: {"out1": tensors["a"] @ tensors["b"], "out2": tensors["a2"] @ tensors["b"]},
         rtol=1e-3,
         atol=1e-3,
     )
 
 
+def _draw_vec_ab(rows: int, which: int) -> torch.Tensor:
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
+    b = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
+    return (a, b)[which]
+
+
 def _vec_pingpong_case(trips=NT):
     """UB ping-pong: the sum is ``a + b``, not ``b + b``."""
-    torch.manual_seed(0)
     rows = TR * trips
-    a = torch.randn(rows, TC, dtype=torch.float32)
-    b = torch.randn(rows, TC, dtype=torch.float32)
-    out = torch.zeros((rows, TC), dtype=torch.float32)
     return st.case(
         vector_slot_pingpong,
-        a,
-        b,
-        out,
-        trips,
+        inputs=[
+            st.tensor((rows, TC), torch.float32, init=lambda r=rows: _draw_vec_ab(r, 0)),
+            st.tensor((rows, TC), torch.float32, init=lambda r=rows: _draw_vec_ab(r, 1)),
+            st.zeros((rows, TC), torch.float32),
+            trips,
+        ],
         name="vector_slot_pingpong" if trips == NT else "vector_slot_pingpong_odd",
-        golden=lambda _: a + b,
+        golden=lambda tensors: tensors["a"] + tensors["b"],
         rtol=1e-3,
         atol=1e-3,
     )

@@ -79,26 +79,21 @@ def scale_via_reshaped_2d(x: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 
-def _source() -> torch.Tensor:
-    torch.manual_seed(0)
-    return torch.randn(ROWS, COLS, dtype=torch.float32).contiguous()
-
-
 def _scale_cases():
     for kernel, label in (
         (scale_via_3d_reshape, "identity_collapse"),
         (scale_via_reshaped_2d, "shape_changing_collapse"),
     ):
         for planner in _PLANNERS:
-            x = _source()
-            out = torch.zeros((ROWS, COLS), dtype=torch.float32)
             yield pytest.param(
                 st.case(
                     kernel,
-                    x,
-                    out,
+                    inputs=[
+                        st.randn((ROWS, COLS), torch.float32, seed=0),
+                        st.zeros((ROWS, COLS), torch.float32),
+                    ],
                     name=f"rank_raising_reshape_{label}_{_planner_tag(planner)}",
-                    golden=lambda _tensors, src=x: src * 2.0,
+                    golden=lambda tensors: tensors["x"] * 2.0,
                 ),
                 marks=pytest.mark.compile(memory_planner=planner),
             )

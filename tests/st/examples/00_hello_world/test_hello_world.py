@@ -21,10 +21,17 @@ from harness import st
 
 def _add_case():
     """Element-wise addition: c = a + b."""
-    a = torch.full((128, 128), 2.0, dtype=torch.float32)
-    b = torch.full((128, 128), 3.0, dtype=torch.float32)
-    c = torch.zeros((128, 128), dtype=torch.float32)
-    return st.case(tile_add, a, b, c, name="hello_world_add", golden=lambda _: a + b)
+    p = tile_add.param_names
+    return st.case(
+        tile_add,
+        inputs=[
+            st.full((128, 128), 2.0, torch.float32),
+            st.full((128, 128), 3.0, torch.float32),
+            st.zeros((128, 128), torch.float32),
+        ],
+        name="hello_world_add",
+        golden=lambda t: t[p[0]] + t[p[1]],
+    )
 
 
 @st.cases(_add_case())

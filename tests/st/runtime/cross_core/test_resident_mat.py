@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from pypto.runtime.tensor_spec import ScalarSpec
 
 
 @pl.jit
@@ -100,62 +99,71 @@ def _resident_inputs(rows, patch_rows):
 
 
 def _resident_case(kernel, rows, name, steps=None):
-    base, patch, weight = _resident_inputs(rows, rows - 16)
-    updated_rows = rows - 16 if steps is None else steps * 32
-    expected = base.clone()
-    expected[16 : 16 + updated_rows] = patch[:updated_rows].float()
+    def build_inputs():
+        base, patch, weight = _resident_inputs(rows, rows - 16)
+        extra = (steps,) if steps is not None else ()
+        return (base, patch, weight, torch.zeros_like(base), *extra)
+
+    def golden(tensors):
+        updated_rows = rows - 16 if steps is None else steps * 32
+        expected = tensors["base_x"].clone()
+        expected[16 : 16 + updated_rows] = tensors["post_in"][:updated_rows].float()
+        return expected @ tensors["w"]
+
     return st.case(
         kernel,
-        base,
-        patch,
-        weight,
-        torch.zeros_like(base),
-        *((steps,) if steps is not None else ()),
-        scalars=[ScalarSpec("steps", steps)] if steps is not None else None,
+        inputs=build_inputs,
         name=name,
-        golden=lambda _t: expected @ weight,
+        golden=golden,
         rtol=0,
         atol=0,
     )
 
 
 def _read_each_iteration_case():
-    base, patch, weight = _resident_inputs(48, 64)
-    snapshots = [torch.cat((base[:16], chunk.float())) for chunk in patch.split(32)]
-    expected = torch.cat(snapshots) @ weight
+    def build_inputs():
+        base, patch, weight = _resident_inputs(48, 64)
+        return base, patch, weight, torch.zeros((96, 64), dtype=torch.float32)
+
+    def golden(tensors):
+        snapshots = [
+            torch.cat((tensors["base_x"][:16], chunk.float())) for chunk in tensors["post_in"].split(32)
+        ]
+        return torch.cat(snapshots) @ tensors["w"]
+
     return st.case(
         read_mat_each_iteration,
-        base,
-        patch,
-        weight,
-        torch.zeros_like(expected),
+        inputs=build_inputs,
         name="aiv_reuse_after_cube_read",
-        golden=lambda _t: expected,
+        golden=golden,
         rtol=0,
         atol=0,
     )
 
 
 def _bf16_window_case():
-    base, patches, weight = _resident_inputs(48, 64)
-    base, weight = base.bfloat16(), weight.bfloat16()
-    patches = patches[:, :16].contiguous()
-    snapshots = []
-    for window in patches.split(32):
-        # Each write covers one BF16 NZ column block. Preserve both neighboring
-        # blocks and the top 16 rows, then retain the cube read from this iteration.
-        updated = base.float()
-        updated[16:, 16:32] = window
-        snapshots.append(updated @ weight.float())
-    expected = torch.cat(snapshots)
+    def build_inputs():
+        base, patches, weight = _resident_inputs(48, 64)
+        return (
+            base.bfloat16(),
+            patches[:, :16].contiguous(),
+            weight.bfloat16(),
+            torch.zeros((96, 64), dtype=torch.float32),
+        )
+
+    def golden(tensors):
+        snapshots = []
+        for window in tensors["patches"].split(32):
+            updated = tensors["base"].float()
+            updated[16:, 16:32] = window
+            snapshots.append(updated @ tensors["weight"].float())
+        return torch.cat(snapshots)
+
     return st.case(
         read_bf16_window_each_iteration,
-        base,
-        patches,
-        weight,
-        torch.zeros_like(expected),
+        inputs=build_inputs,
         name="aiv_reuse_bf16_mat_window",
-        golden=lambda _t: expected,
+        golden=golden,
         rtol=0,
         atol=0,
     )

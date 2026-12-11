@@ -103,19 +103,9 @@ def add_mul_with_dump_tags(a: pl.Tensor, c: pl.Out[pl.Tensor]):
     return c
 
 
-def _make_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    gen = torch.Generator().manual_seed(0)
-    a = torch.randn(128, 128, dtype=torch.float32, generator=gen)
-    c = torch.zeros(128, 128, dtype=torch.float32)
-    expected = (a + 1.0) * 2.0
-    return a, c, expected
-
-
-_DUMP_A, _DUMP_C, _ = _make_inputs()
 _DUMP_TAG_CASE = st.case(
     add_mul_with_dump_tags,
-    _DUMP_A,
-    _DUMP_C,
+    inputs=[st.randn((128, 128), torch.float32, seed=0), st.zeros((128, 128), torch.float32)],
     name="add_mul_with_dump_tags_128x128",
     golden=lambda tensors: (tensors["a"] + 1.0) * 2.0,
 )

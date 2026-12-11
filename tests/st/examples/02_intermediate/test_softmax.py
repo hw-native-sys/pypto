@@ -22,10 +22,13 @@ from harness import st
 
 def _softmax_case():
     """Row-wise softmax over a 64x64 tile."""
-    torch.manual_seed(0)
-    a = torch.randn(64, 64, dtype=torch.float32)
-    output = torch.zeros_like(a)
-    return st.case(tile_softmax, a, output, name="tile_softmax", golden=lambda _: torch.softmax(a, dim=-1))
+    p = tile_softmax.param_names
+    return st.case(
+        tile_softmax,
+        inputs=[st.randn((64, 64), torch.float32, seed=0), st.zeros((64, 64), torch.float32)],
+        name="tile_softmax",
+        golden=lambda t: torch.softmax(t[p[0]], dim=-1),
+    )
 
 
 @st.cases(_softmax_case())

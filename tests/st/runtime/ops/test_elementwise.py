@@ -31,19 +31,34 @@ _MUL_KERNELS = {64: tile_mul_64, 128: tile_mul_128}
 
 def _add_case(size):
     """Tile addition: c = a + b at the given square size."""
-    a = torch.full((size, size), 2.0, dtype=torch.float32)
-    b = torch.full((size, size), 3.0, dtype=torch.float32)
-    c = torch.zeros((size, size), dtype=torch.float32)
-    return st.case(_ADD_KERNELS[size], a, b, c, name=f"tile_add_{size}", golden=lambda _: a + b)
+    kernel = _ADD_KERNELS[size]
+    p0, p1 = kernel.param_names[:2]
+    return st.case(
+        kernel,
+        inputs=[
+            st.full((size, size), 2.0, torch.float32),
+            st.full((size, size), 3.0, torch.float32),
+            st.zeros((size, size), torch.float32),
+        ],
+        name=f"tile_add_{size}",
+        golden=lambda tensors, k0=p0, k1=p1: tensors[k0] + tensors[k1],
+    )
 
 
 def _mul_case(size):
     """Tile multiplication: c = a * b at the given square size."""
-    torch.manual_seed(0)
-    a = torch.randn(size, size, dtype=torch.float32)
-    b = torch.full((size, size), 3.0, dtype=torch.float32)
-    c = torch.zeros((size, size), dtype=torch.float32)
-    return st.case(_MUL_KERNELS[size], a, b, c, name=f"tile_mul_{size}", golden=lambda _: a * b)
+    kernel = _MUL_KERNELS[size]
+    p0, p1 = kernel.param_names[:2]
+    return st.case(
+        kernel,
+        inputs=[
+            st.randn((size, size), torch.float32, seed=0),
+            st.full((size, size), 3.0, torch.float32),
+            st.zeros((size, size), torch.float32),
+        ],
+        name=f"tile_mul_{size}",
+        golden=lambda tensors, k0=p0, k1=p1: tensors[k0] * tensors[k1],
+    )
 
 
 @st.cases(_add_case(64), _add_case(128))
@@ -71,10 +86,16 @@ def _mul_column_coefficients(
 
 def _column_broadcast_case():
     # Every column has a distinct coefficient and every input row is different.
-    x = torch.arange(1, 257, dtype=torch.float32).reshape(8, 32)
-    c = torch.arange(1, 33, dtype=torch.float32).reshape(1, 32)
     return st.case(
-        _mul_column_coefficients, x, c, torch.zeros_like(x), golden=lambda _: x * c, rtol=0, atol=0
+        _mul_column_coefficients,
+        inputs=[
+            st.arange(1, 257, dtype=torch.float32, shape=(8, 32)),
+            st.arange(1, 33, dtype=torch.float32, shape=(1, 32)),
+            st.zeros((8, 32), torch.float32),
+        ],
+        golden=lambda tensors: tensors["x"] * tensors["c"],
+        rtol=0,
+        atol=0,
     )
 
 
