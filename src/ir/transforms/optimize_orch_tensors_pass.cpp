@@ -1499,11 +1499,33 @@ class SliceInputStridesOptimizer {
       // Index each body once. Analyze a helper on its first call so returned
       // views are available immediately; later callers constrain its bindings
       // without rescanning the body, just like loop backedges.
-      class CalleeCollector : public IRVisitor {
+      class BodyIndex : public var_collectors::VarDefUseCollector {
        public:
+        explicit BodyIndex(const std::unordered_map<std::string, FunctionPtr>& functions)
+            : functions_(functions) {}
+        const std::unordered_map<std::string, FunctionPtr>& functions_;
         std::vector<std::string> names;
+        std::vector<std::pair<VarPtr, CallPtr>> dim_reads;
+        void VisitStmt_(const AssignStmtPtr& assign) override {
+          if (auto call = As<Call>(assign->value_); call && IsOp(call, "tensor.dim")) {
+            dim_reads.emplace_back(assign->var_, call);
+          }
+          VarDefUseCollector::VisitStmt_(assign);
+        }
         void VisitExpr_(const CallPtr& call) override {
-          if (As<GlobalVar>(call->op_)) names.push_back(call->op_->name_);
+          if (As<GlobalVar>(call->op_)) {
+            names.push_back(call->op_->name_);
+            // Out/InOut scalar arguments can also redefine a dimension read.
+            if (auto callee = functions_.find(call->op_->name_); callee != functions_.end()) {
+              const auto& dirs = callee->second->param_directions_;
+              for (size_t i = 0; i < std::min(call->args_.size(), dirs.size()); ++i) {
+                const auto var = AsVarLike(call->args_[i]);
+                if (var && dirs[i] != ParamDirection::In && As<ScalarType>(var->GetType())) {
+                  var_defs_ordered.push_back(var.get());
+                }
+              }
+            }
+          }
           IRVisitor::VisitExpr_(call);
         }
         void VisitExpr_(const SubmitPtr& call) override {
@@ -1517,8 +1539,24 @@ class SliceInputStridesOptimizer {
         if (!kernel_names_.count(name)) incoming.emplace(name, 0);
       }
       for (const auto& [name, count] : incoming) {
-        CalleeCollector collector;
-        collector.VisitStmt(functions_.at(name)->body_);
+        BodyIndex collector(functions_);
+        const auto& function = functions_.at(name);
+        collector.VisitStmt(function->body_);
+        if (!collector.dim_reads.empty()) {
+          // Pre-SSA bodies may reuse a name. A dimension read only identifies
+          // this source if both its scalar and tensor have unique definitions.
+          std::unordered_set<const Var*> defined, rebound;
+          for (const auto& param : function->params_) defined.insert(param.get());
+          for (const auto* var : collector.var_defs_ordered) {
+            if (!defined.insert(var).second) rebound.insert(var);
+          }
+          for (const auto& [var, read] : collector.dim_reads) {
+            const auto source = AsVarLike(read->args_.front());
+            if (source && !rebound.count(source.get()) && !rebound.count(var.get())) {
+              dim_reads_.emplace(var.get(), read);
+            }
+          }
+        }
         for (const auto& callee : collector.names) {
           if (auto edge = incoming.find(callee); edge != incoming.end()) {
             ++edge->second;
@@ -1555,11 +1593,11 @@ class SliceInputStridesOptimizer {
         for (const auto& [index, value] : bindings->second) {
           const auto& param = func->params_[index];
           auto local = value;
-          if (func->func_type_ == FunctionType::Graph && local.packed_nd) {
+          if (IsOrchestrationLike(func) && local.packed_nd) {
             // Keep the constraint on the actual pitches, but spell a packed
             // parameter's strides in the scope where its views are inferred.
-            local.strides = TypeStorage(param->GetType()).strides;
-            // Every caller is checked against this graph parameter's shape in
+            local.SetPackedStrides(TypeStorage(param->GetType()).strides);
+            // Every caller is checked against this parameter's shape in
             // AnalyzeCall. A full-width slab can therefore inherit its packed
             // geometry even if a later caller binds a different dynamic width.
             constraints_[AddConstraint(local, param->span_)].packed_shape_scope = func.get();
@@ -1732,7 +1770,11 @@ class SliceInputStridesOptimizer {
    private:
     struct LazyTuple;
     struct Storage {
+      // The physical pitches of the representative caller survive joins and
+      // remain available when another caller invalidates packedness.
       std::vector<ExprPtr> strides;
+      // An equivalent spelling in the current shape symbols while packed.
+      std::vector<ExprPtr> local_packed_strides;
       TensorLayout layout = TensorLayout::ND;
       SliceOrigin origin = SliceOrigin::None;
       bool packed_nd = false;
@@ -1740,6 +1782,23 @@ class SliceInputStridesOptimizer {
       std::optional<size_t> constraint;
       std::shared_ptr<const std::vector<Storage>> elements;
       LazyTuple* lazy = nullptr;
+
+      [[nodiscard]] const std::vector<ExprPtr>& PackedStrides() const {
+        return local_packed_strides.empty() ? strides : local_packed_strides;
+      }
+
+      void SetPackedStrides(std::vector<ExprPtr> local) {
+        if (AreExprVectorsEqual(strides, local)) local.clear();
+        local_packed_strides = std::move(local);
+      }
+
+      void CopyAxisStride(size_t axis, const Storage& other) {
+        if (local_packed_strides.empty() && !other.local_packed_strides.empty()) {
+          local_packed_strides = strides;
+        }
+        if (!local_packed_strides.empty()) local_packed_strides[axis] = other.PackedStrides()[axis];
+        strides[axis] = other.strides[axis];
+      }
     };
     struct AssumedPitch {
       size_t axis;
@@ -1815,23 +1874,26 @@ class SliceInputStridesOptimizer {
         return false;
       }
       bool use_shape = !binding.assumed_pitches.empty();
+      const auto& strides = packed ? value.PackedStrides() : value.strides;
       for (size_t i = 0; i < value.strides.size(); ++i) {
         const bool stable = !value.constraint || !constraints_[*value.constraint].varying_axes.at(i);
         if (!binding.singleton_axes.empty() && binding.singleton_axes[i]) {
           // This coordinate is always zero. For example, two [1, W]
           // windows can share a kernel even when their parent row pitches differ.
-          use_shape |=
-              !stable || !As<ConstInt>(value.strides[i]) || !AreExprsEqual(expected[i], value.strides[i]);
+          use_shape |= !stable || !As<ConstInt>(strides[i]) || !AreExprsEqual(expected[i], strides[i]);
           continue;
         }
         if (As<ConstInt>(expected[i])) {
           // With [2, R, 64], R can change the batch pitch while the row
           // pitch stays 64. Only the fixed strides need consensus.
-          if (!stable || !AreExprsEqual(expected[i], value.strides[i])) return false;
+          if (!stable ||
+              (!AreExprsEqual(expected[i], strides[i]) && !AreExprsEqual(expected[i], value.strides[i]))) {
+            return false;
+          }
         } else if (!packed && !declared) {
           return false;
         }
-        use_shape |= !As<ConstInt>(value.strides[i]) || (incore && !As<ConstInt>(expected[i]));
+        use_shape |= !As<ConstInt>(strides[i]) || (incore && !As<ConstInt>(expected[i]));
       }
       return declared || use_shape;
     }
@@ -1954,10 +2016,15 @@ class SliceInputStridesOptimizer {
           }
           const auto source_axis = leading + axis;
           if (info.constraint) result_axes[source_axis] = static_cast<int64_t>(kept);
-          info.strides[kept++] = info.strides[source_axis];
+          info.strides[kept] = info.strides[source_axis];
+          if (!info.local_packed_strides.empty()) {
+            info.local_packed_strides[kept] = info.local_packed_strides[source_axis];
+          }
+          ++kept;
         }
       }
       info.strides.resize(kept);
+      if (!info.local_packed_strides.empty()) info.local_packed_strides.resize(kept);
       if (info.constraint) {
         const auto* scope = constraints_[*info.constraint].packed_shape_scope;
         constraints_[AddConstraint(info, span, std::move(result_axes))].packed_shape_scope = scope;
@@ -2106,6 +2173,7 @@ class SliceInputStridesOptimizer {
         if (value.constraint) Constrain(*value.constraint, value, other);
         value.origin = std::max(value.origin, other.origin);
         value.packed_nd &= other.packed_nd;
+        if (!value.packed_nd) value.local_packed_strides.clear();
       }
       return value;
     }
@@ -2192,6 +2260,19 @@ class SliceInputStridesOptimizer {
       return results;
     }
 
+    bool ReadsSourceAxis(const ExprPtr& extent, const ExprPtr& source, size_t axis, size_t rank) const {
+      auto read = As<Call>(extent);
+      if (const auto var = AsVarLike(extent)) {
+        const auto it = dim_reads_.find(var.get());
+        if (it == dim_reads_.end()) return false;
+        read = it->second;
+      }
+      if (!read || !IsOp(read, "tensor.dim") || read->args_[0].get() != source.get()) return false;
+      const auto dim = As<ConstInt>(read->args_[1]);
+      return dim && (dim->value_ == static_cast<int64_t>(axis) ||
+                     dim->value_ == static_cast<int64_t>(axis) - static_cast<int64_t>(rank));
+    }
+
     Storage ResolveStorage(const ExprPtr& expr) {
       if (auto found = storage_.find(expr.get()); found != storage_.end()) {
         return found->second;
@@ -2224,7 +2305,7 @@ class SliceInputStridesOptimizer {
         info.origin = SliceOrigin::Window;
         const auto shape_type = As<TupleType>(call->args_[1]->GetType());
         INTERNAL_CHECK_SPAN(shape_type, call->span_) << "tensor.slice shape must have tuple type";
-        const auto shape = ExtractTupleElements(call->args_[1], shape_type->types_.size());
+        auto shape = ExtractTupleElements(call->args_[1], shape_type->types_.size());
         const auto dropped =
             ParseSliceDropDims(call->args_.size() > 4 ? call->args_[4] : nullptr, shape, "tensor.slice");
         const auto source = AsTensorTypeLike(call->args_[0]->GetType());
@@ -2246,6 +2327,8 @@ class SliceInputStridesOptimizer {
         const auto result = AsTensorTypeLike(expr->GetType());
         const auto offsets = ExtractTupleElements(call->args_[2], shape.size());
         bool seen_leading = false;
+        bool descriptor_extents = true;
+        bool has_dim_read = false;
         bool full_inner_axes = shape.size() == source_rank && offsets.size() == source_rank;
         for (size_t axis = 0; full_inner_axes && axis < source_rank; ++axis) {
           if (!seen_leading) {
@@ -2254,17 +2337,33 @@ class SliceInputStridesOptimizer {
             continue;
           }
           const auto offset = As<ConstInt>(offsets[axis]);
+          const bool read = ReadsSourceAxis(shape[axis], call->args_[0], axis, source_rank);
+          has_dim_read |= read;
+          descriptor_extents &= read;
+          if (read) shape[axis] = source->shape_[axis];
           full_inner_axes = offset && offset->value_ == 0 && AreExprsEqual(shape[axis], source->shape_[axis]);
         }
+        // Reading the source descriptor's full inner extents preserves a packed
+        // slab even when its physical strides use different SSA expressions.
+        const bool full_by_descriptor = has_dim_read && descriptor_extents;
         info.packed_nd =
             info.packed_nd && full_inner_axes && result && info.layout == TensorLayout::ND &&
-            AreExprVectorsEqual(info.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                  result->shape_, TensorLayout::ND));
-        // The full-inner-axis proof above is valid for every packed binding
-        // of a graph-local shape. Other sources may only match the first
-        // incoming pitch. Their later bindings must still agree.
-        if (!info.constraint ||
-            constraints_[*info.constraint].packed_shape_scope != functions_.at(current_function_).get()) {
+            (full_by_descriptor ||
+             AreExprVectorsEqual(
+                 info.PackedStrides(),
+                 tensor_view_semantics::BuildLogicalStridesFromLayout(
+                     has_dim_read ? ApplyDropDims(shape, dropped) : result->shape_, TensorLayout::ND)));
+        // A subsequent whole-row slice can now use this result's own dim
+        // reads, including when other inner extents are literals.
+        if (info.packed_nd && has_dim_read) {
+          info.SetPackedStrides(
+              tensor_view_semantics::BuildLogicalStridesFromLayout(result->shape_, TensorLayout::ND));
+        }
+        if (!info.packed_nd) info.local_packed_strides.clear();
+        // Descriptor reads and locally bound parameter shapes apply to every
+        // packed caller/backedge. A comparison to one inherited pitch does not.
+        if (!full_by_descriptor && (!info.constraint || constraints_[*info.constraint].packed_shape_scope !=
+                                                            functions_.at(current_function_).get())) {
           RecordInheritedPitch(info, call->span_);
         }
       } else {
@@ -2273,9 +2372,6 @@ class SliceInputStridesOptimizer {
             auto source = ResolveStorage(call->args_[0]);
             auto tensor = AsTensorTypeLike(call->args_[0]->GetType());
             if (tensor && !source.strides.empty()) {
-              auto view = tensor->tensor_view_.value_or(TensorView(std::vector<ExprPtr>{}, source.layout));
-              view.layout = source.layout;
-              view.stride = source.strides;
               // Shape-bearing ND views also lower to Tensor::reshape. Record
               // their constraints on the result for reachable AIV operands.
               const bool requires_packed_nd =
@@ -2286,9 +2382,9 @@ class SliceInputStridesOptimizer {
                 // The original result type already describes the new shape.
                 // Its AIV consumers depend on contiguity of the source on
                 // every path, even if those paths have different row pitches.
-                source.packed_nd &=
-                    source.layout == TensorLayout::ND &&
-                    AreExprVectorsEqual(source.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
+                source.packed_nd &= source.layout == TensorLayout::ND &&
+                                    AreExprVectorsEqual(source.PackedStrides(),
+                                                        tensor_view_semantics::BuildLogicalStridesFromLayout(
                                                             tensor->shape_, TensorLayout::ND));
                 info.origin = source.origin = AfterReshape(source.origin);
                 info.packed_nd &= source.packed_nd;
@@ -2296,12 +2392,23 @@ class SliceInputStridesOptimizer {
                 constraints_[AddConstraint(info, call->span_)].requires_packed_nd = true;
                 return info;
               }
-              auto args = call->args_;
-              args[0] = std::make_shared<Var>("view_source", WithView(tensor, std::move(view)),
-                                              call->args_[0]->span_);
-              auto inferred =
-                  OpRegistry::GetInstance().Create(call->op_->name_, args, call->kwargs_, call->span_);
-              info = TypeStorage(inferred->GetType());
+              auto infer_view = [&](const std::vector<ExprPtr>& strides) {
+                auto view = tensor->tensor_view_.value_or(TensorView{});
+                view.layout = source.layout;
+                view.stride = strides;
+                auto args = call->args_;
+                args[0] = std::make_shared<Var>("view_source", WithView(tensor, std::move(view)),
+                                                call->args_[0]->span_);
+                return TypeStorage(OpRegistry::GetInstance()
+                                       .Create(call->op_->name_, args, call->kwargs_, call->span_)
+                                       ->GetType());
+              };
+              info = infer_view(source.strides);
+              if (source.packed_nd && !source.local_packed_strides.empty()) {
+                auto local = infer_view(source.local_packed_strides);
+                info.packed_nd = local.packed_nd;
+                if (local.packed_nd) info.SetPackedStrides(std::move(local.strides));
+              }
               info.origin = source.origin;
               info.packed_nd &= source.packed_nd;
               info.constraint = source.constraint;
@@ -2360,7 +2467,7 @@ class SliceInputStridesOptimizer {
         auto& bindings = caller_bindings_[callee->name_];
         for (size_t i = 0; i < params.size(); ++i) {
           auto value = ResolveStorage(args[i]);
-          if (callee->func_type_ == FunctionType::Graph && value.packed_nd) {
+          if (IsOrchestrationLike(callee) && value.packed_nd) {
             const auto formal = AsTensorTypeLike(params[i]->GetType());
             const auto actual = AsTensorTypeLike(args[i]->GetType());
             const auto declared = TypeStorage(params[i]->GetType());
@@ -2383,12 +2490,9 @@ class SliceInputStridesOptimizer {
             // symbolic formal dim to a concrete or caller-local actual dim).
             // A packed allocation of a mismatched static width cannot
             // establish the formal's pitch, including at a later call site.
-            value.packed_nd =
-                formal && actual && declared.packed_nd &&
-                (AreExprVectorsEqual(value.strides, declared.strides) ||
-                 (AreExprVectorsEqual(value.strides, tensor_view_semantics::BuildLogicalStridesFromLayout(
-                                                         actual->shape_, TensorLayout::ND)) &&
-                  shapes_compatible()));
+            value.packed_nd = formal && actual && declared.packed_nd &&
+                              (AreExprVectorsEqual(value.strides, declared.strides) || shapes_compatible());
+            if (!value.packed_nd) value.local_packed_strides.clear();
           }
           auto [binding, inserted] = bindings.emplace(i, value);
           if (inserted) {
@@ -2534,6 +2638,7 @@ class SliceInputStridesOptimizer {
       }
       assumptions.insert(assumptions.end(), pending.begin(), pending.end());
       info.strides = std::move(expected);
+      info.local_packed_strides.clear();
     }
 
     void RecordKernelBinding(const Function& callee, size_t param, Storage info, const TensorTypePtr& actual,
@@ -2553,9 +2658,9 @@ class SliceInputStridesOptimizer {
         // Use an observable pitch as the representative, regardless of call order.
         for (size_t axis = 0; axis < singleton.size(); ++axis) {
           if (singleton[axis]) {
-            info.strides[axis] = binding.storage.strides[axis];
+            info.CopyAxisStride(axis, binding.storage);
           } else if (binding.singleton_axes[axis]) {
-            binding.storage.strides[axis] = info.strides[axis];
+            binding.storage.CopyAxisStride(axis, info);
             binding.singleton_axes[axis] = false;
           }
         }
@@ -2568,6 +2673,7 @@ class SliceInputStridesOptimizer {
     const ProgramPtr& program_;
     const std::unordered_set<std::string>& kernel_names_;
     std::unordered_map<std::string, FunctionPtr> functions_;
+    std::unordered_map<const Var*, CallPtr> dim_reads_;
     Bindings storage_;
     std::vector<UndoBindings> branch_undo_;
     std::unordered_map<const Type*, Storage> type_storage_;
