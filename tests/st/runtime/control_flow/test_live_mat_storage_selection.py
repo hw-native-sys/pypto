@@ -65,17 +65,19 @@ def _selection_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            mat_phi,
-            _pattern(32, 16, 29, torch.bfloat16),
-            _pattern(16, 16, 13, torch.bfloat16),
-            torch.tensor([flag], dtype=torch.int32),
-            torch.zeros((48, 16), dtype=torch.float32),
-            name=f"live_inputs_flag{flag}_{planner.name.lower()}",
-            golden=_selection_golden,
-            memory_planner=planner,
-            rtol=1e-5,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                mat_phi,
+                _pattern(32, 16, 29, torch.bfloat16),
+                _pattern(16, 16, 13, torch.bfloat16),
+                torch.tensor([flag], dtype=torch.int32),
+                torch.zeros((48, 16), dtype=torch.float32),
+                name=f"live_inputs_flag{flag}_{planner.name.lower()}",
+                golden=_selection_golden,
+                rtol=1e-5,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for flag in (0, 1)
         for planner in (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.MemoryPlanner.PTOAS)

@@ -220,7 +220,6 @@ def _forms_case(label: str, lhs_pl, rhs_pl, lhs_torch, rhs_torch, seeds=(3, 11))
         zero.clone(),
         zero.clone(),
         name=f"gemv_a5_forms_{label}",
-        platform="a5",
         golden=_forms_golden,
         compare=_bytes_equal,
     )
@@ -335,7 +334,6 @@ _SPLIT_CASES = [
         _fill(_KT, N, torch.float8_e5m2, seed=17),
         torch.zeros(1, N, dtype=torch.float32),
         name="gemv_a5_split_k_partial_final",
-        platform="a5",
         golden=_whole_k_golden,
         compare=_bytes_equal,
     ),
@@ -345,7 +343,6 @@ _SPLIT_CASES = [
         _fill(_KT, N, torch.float8_e5m2, seed=23),
         torch.zeros(1, N, dtype=torch.float32),
         name="gemv_a5_init_cond_split_k",
-        platform="a5",
         golden=_whole_k_golden,
         compare=_bytes_equal,
     ),

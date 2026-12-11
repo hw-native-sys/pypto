@@ -49,6 +49,7 @@ from pypto.backend import (
     reset_for_testing,
     set_backend_type,
 )
+from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.pypto_core import LogLevel, _set_thread_log_level
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.golden_writer import (
@@ -201,11 +202,21 @@ def _cache_key(
     planner = _resolve_case_memory_planner(tc, session_memory_planner)
     planner_tag = planner.name.lower() if planner is not None else "default"
     representation = "@buffer_ir" if _case_uses_buffer_ir(tc) else ""
-    return f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}"
+    strategy_getter = getattr(tc, "get_strategy", None)
+    strategy = strategy_getter() if callable(strategy_getter) else OptimizationStrategy.Default
+    strategy_tag = (
+        f"@{strategy.name.lower()}"
+        if strategy is not None and strategy != OptimizationStrategy.Default
+        else ""
+    )
+    l0c_getter = getattr(tc, "get_enable_pypto_l0c_double_buffer", None)
+    l0c_db = l0c_getter() if callable(l0c_getter) else None
+    l0c_tag = f"@l0cdb{int(l0c_db)}" if l0c_db is not None else ""
+    return f"{tc.get_name()}@{resolved_platform}@{planner_tag}{representation}{strategy_tag}{l0c_tag}"
 
 
 def _extract_case_dfx(tc: Any) -> DfxOptions | None:
-    """Return any explicit per-case :class:`DfxOptions` carried by *tc*."""
+    """Return any explicit per-case :class:`DfxOptions` carried by a legacy ``PTOTestCase``."""
     getter = getattr(tc, "get_dfx_options", None)
     if callable(getter):
         dfx = getter()
@@ -222,8 +233,10 @@ def _extract_case_dfx(tc: Any) -> DfxOptions | None:
 def _resolve_case_dfx(tc: Any, base_dfx: DfxOptions | None = None) -> DfxOptions:
     """Resolve effective :class:`DfxOptions` for *tc* over *base_dfx*.
 
-    Non-zero / ``True`` fields on ``Case.dfx`` override *base_dfx*, while ``0``
-    / ``False`` fields inherit from *base_dfx* (marker or CLI defaults).
+    ``Case`` carries no DFX settings (DFX is configured via
+    ``@pytest.mark.dfx(...)`` or CLI flags). Legacy ``PTOTestCase`` subclasses
+    that pass ``RunConfig(enable_...)`` still merge non-zero / ``True`` fields
+    over *base_dfx*.
     """
     base = base_dfx if isinstance(base_dfx, DfxOptions) else DfxOptions()
     case_dfx = _extract_case_dfx(tc)
@@ -352,11 +365,10 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
     return compiled
 
 
-# The platform of the item pytest is currently setting up or running, published
-# by the system-test ``pytest_runtest_setup`` hook. This is how a per-item
-# platform reaches the session-scoped ``test_runner`` fixture: module- and
-# session-scoped fixtures in the suite request that fixture, so it cannot itself
-# be function-scoped without turning every one of them into a ScopeMismatch.
+# The platform and effective DFX of the item pytest is currently setting up or
+# running, published by ``pytest_runtest_setup`` so module-level helpers like
+# ``artifact_work_dir`` and standalone ``TestRunner()`` instances agree with the
+# active item's function-scoped ``test_config`` and ``test_runner`` fixtures.
 _current_item_platform: dict[str, str | None] = {"value": None}
 _current_item_dfx: dict[str, DfxOptions | None] = {"value": None}
 
@@ -457,13 +469,14 @@ def _resolve_case_memory_planner(
 ) -> MemoryPlanner | None:
     """Resolve planner precedence for a system-test compilation.
 
-    A test case that deliberately selects a planner remains authoritative.
+    A test case that deliberately selects a planner (including an explicit
+    ``@pytest.mark.compile(memory_planner=None)`` reset) remains authoritative.
     Otherwise a planner carried by the case's own ``RunConfig`` wins, followed
     by the session-wide ``--memory-planner`` override. Returning ``None`` keeps
     the normal compiler default.
     """
     planner = test_case.get_memory_planner()
-    if planner is not None:
+    if planner is not None or getattr(test_case, "_bound_memory_planner_explicit", False):
         return planner
     case_config = getattr(test_case, "config", None)
     planner = getattr(case_config, "memory_planner", None)
@@ -1605,7 +1618,7 @@ def artifact_work_dir(test_case: Any, dfx: DfxOptions | None = None) -> "Path | 
 
     Resolves to ``<compiled_work_dir>`` when DFX is off and
     ``<compiled_work_dir>/runs/<dfx_tag>`` when DFX is active for the current
-    item or case.
+    item (or legacy ``PTOTestCase``).
     """
     resolved = _resolve_platform(_pipeline_ctx.get("session_platform", ""), test_case) or None
     try:

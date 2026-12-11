@@ -725,16 +725,18 @@ def _unaligned_fp4_golden(tensors):
 @pytest.mark.platforms("a5", "a5sim")
 @st.cases(
     *[
-        st.case(
-            _decode_unaligned_fp4_window,
-            tensors=[
-                TensorSpec("src", [8, 128], DataType.UINT8, init_value=_unaligned_fp4_input),
-                TensorSpec("out", [6, 64], DataType.FP8E4M3FN, is_output=True, init_value=0),
-            ],
-            name=f"fp4_unaligned_nd_windows_{planner.name}",
-            memory_planner=planner,
-            golden=_unaligned_fp4_golden,
-            compare=_compare_packed_bytes,
+        pytest.param(
+            st.case(
+                _decode_unaligned_fp4_window,
+                tensors=[
+                    TensorSpec("src", [8, 128], DataType.UINT8, init_value=_unaligned_fp4_input),
+                    TensorSpec("out", [6, 64], DataType.FP8E4M3FN, is_output=True, init_value=0),
+                ],
+                name=f"fp4_unaligned_nd_windows_{planner.name}",
+                golden=_unaligned_fp4_golden,
+                compare=_compare_packed_bytes,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in MemoryPlanner
     ]

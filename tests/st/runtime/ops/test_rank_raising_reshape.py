@@ -92,13 +92,15 @@ def _scale_cases():
         for planner in _PLANNERS:
             x = _source()
             out = torch.zeros((ROWS, COLS), dtype=torch.float32)
-            yield st.case(
-                kernel,
-                x,
-                out,
-                name=f"rank_raising_reshape_{label}_{_planner_tag(planner)}",
-                memory_planner=planner,
-                golden=lambda _tensors, src=x: src * 2.0,
+            yield pytest.param(
+                st.case(
+                    kernel,
+                    x,
+                    out,
+                    name=f"rank_raising_reshape_{label}_{_planner_tag(planner)}",
+                    golden=lambda _tensors, src=x: src * 2.0,
+                ),
+                marks=pytest.mark.compile(memory_planner=planner),
             )
 
 

@@ -277,6 +277,7 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("a5")
+@pytest.mark.compile(memory_planner=MemoryPlanner.PYPTO)
 @st.cases(
     *[
         st.case(
@@ -284,7 +285,6 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
             tensors=_w2_specs(base, rows),
             name=f"w2_fp4_nz_mx_a_nd_base{base}_rows{rows}",
             golden=_w2_golden,
-            memory_planner=MemoryPlanner.PYPTO,
             rtol=0.0,
             atol=0.0,
         )
@@ -296,7 +296,6 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
         tensors=_w2_specs(5, 13),
         name="w2_fp4_row_plus_one_split_v2c",
         golden=_w2_golden,
-        memory_planner=MemoryPlanner.PYPTO,
         rtol=0.0,
         atol=0.0,
     ),

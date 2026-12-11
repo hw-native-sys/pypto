@@ -203,7 +203,7 @@ def _compare_valid_only(valid):
 # ---------------------------------------------------------------------------
 
 
-def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name=None, platform=None):
+def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name=None):
     rows = M
     build = _scalar_on_false if kind == "false" else _scalar_on_true
     threshold, false_scalar, true_scalar = _literals(torch_dtype)
@@ -224,11 +224,10 @@ def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name
         name=name or f"select_scalar_on_{kind}_{_CMP_IDS[cmp_type]}",
         golden=_golden_scalar(kind, cmp_type, valid, torch_dtype),
         compare=_compare_valid_only(valid) if valid else None,
-        platform=platform,
     )
 
 
-def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, name, platform=None):
+def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, name):
     cmp_src = _source(M, N, cmp_torch)
     v = _source(M, N, val_torch)
     out = torch.zeros(M, N, dtype=val_torch)
@@ -245,7 +244,6 @@ def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, nam
         out,
         name=name,
         golden=golden,
-        platform=platform,
     )
 
 
@@ -355,10 +353,9 @@ def test_bf16_through_the_tsel_fallback(case_run):
 # 8-bit is A5-only. On A2/A3 every op this could lower through stops at 16 bits
 # -- `tsels`, `tsel`, and the `texpands` behind `tile.full` alike -- so there is
 # no lowering to test and `tile.select` reports that instead of emitting one.
+@pytest.mark.platforms("a5", reason="8-bit selection requires A5 instructions")
 @st.cases(
-    _split_dtype_case(
-        pl.INT32, torch.int32, pl.INT8, torch.int8, -3, name="select_dtype_int8_a5", platform="a5"
-    ),
+    _split_dtype_case(pl.INT32, torch.int32, pl.INT8, torch.int8, -3, name="select_dtype_int8_a5"),
 )
 def test_int8_selection_on_a5(case_run):
     """An 8-bit selection, which only A5 has instructions for."""

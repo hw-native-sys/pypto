@@ -46,16 +46,18 @@ _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.Mem
 
 @st.cases(
     *[
-        st.case(
-            _buffer_entry,
-            _A,
-            _B,
-            torch.full((_ROWS, _COLS), -777.0),
-            name=f"buffer_arithmetic_{planner.name.lower()}",
-            golden=lambda tensors: (tensors["a"] + tensors["b"]) * tensors["b"],
-            memory_planner=planner,
-            rtol=1e-6,
-            atol=1e-6,
+        pytest.param(
+            st.case(
+                _buffer_entry,
+                _A,
+                _B,
+                torch.full((_ROWS, _COLS), -777.0),
+                name=f"buffer_arithmetic_{planner.name.lower()}",
+                golden=lambda tensors: (tensors["a"] + tensors["b"]) * tensors["b"],
+                rtol=1e-6,
+                atol=1e-6,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ]
@@ -81,7 +83,7 @@ def test_public_buffer_arithmetic(case_run, request):
         assert text.count("pto.tstore ins(") == 1
         assert text.count("pto.tadd ins(") == 1
         assert text.count("pto.tmul ins(") == 1
-        assert (" addr = " in text) == (case_run.case.memory_planner != passes.MemoryPlanner.PTOAS)
+        assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
 
 
 @pl.program
@@ -120,23 +122,24 @@ class _MixedProgram:
 
 @st.cases(
     *[
-        st.case(
-            _MixedProgram,
-            tensors=[
-                TensorSpec("a", [_ROWS, _COLS], DataType.FP32, init_value=_A),
-                TensorSpec("b", [_ROWS, _COLS], DataType.FP32, init_value=_B),
-                TensorSpec("scratch", [_ROWS, _COLS], DataType.FP32, init_value=-777.0, is_output=True),
-                TensorSpec("out", [_ROWS, 1], DataType.FP32, init_value=-777.0, is_output=True),
-            ],
-            name=f"mixed_buffer_{planner.name.lower()}_{enabled}",
-            golden=lambda tensors: {
-                "scratch": (tensors["a"] + tensors["b"]) * tensors["b"],
-                "out": ((tensors["a"] + tensors["b"]) * tensors["b"]).sum(dim=1, keepdim=True),
-            },
-            memory_planner=planner,
-            enable_buffer_ir=enabled,
-            rtol=1e-6,
-            atol=1e-6,
+        pytest.param(
+            st.case(
+                _MixedProgram,
+                tensors=[
+                    TensorSpec("a", [_ROWS, _COLS], DataType.FP32, init_value=_A),
+                    TensorSpec("b", [_ROWS, _COLS], DataType.FP32, init_value=_B),
+                    TensorSpec("scratch", [_ROWS, _COLS], DataType.FP32, init_value=-777.0, is_output=True),
+                    TensorSpec("out", [_ROWS, 1], DataType.FP32, init_value=-777.0, is_output=True),
+                ],
+                name=f"mixed_buffer_{planner.name.lower()}_{enabled}",
+                golden=lambda tensors: {
+                    "scratch": (tensors["a"] + tensors["b"]) * tensors["b"],
+                    "out": ((tensors["a"] + tensors["b"]) * tensors["b"]).sum(dim=1, keepdim=True),
+                },
+                rtol=1e-6,
+                atol=1e-6,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=enabled),
         )
         for planner in _PLANNERS
         for enabled in (False, True)
@@ -257,18 +260,19 @@ _CUBE_TYPES = [(torch.float16, torch.float32), (torch.bfloat16, torch.float32), 
 
 @st.cases(
     *[
-        st.case(
-            _cube_twice_entry,
-            _operand(_M, _K, operand),
-            _operand(_K, _N, operand, modulus=5),
-            torch.full((_M, _N), -777, dtype=accumulator),
-            name=f"buffer_cube_twice_{str(operand).split('.')[1]}_{planner.name.lower()}",
-            golden=lambda tensors, accumulator=accumulator: 2
-            * _product(tensors["a"], tensors["b"], accumulator),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _cube_twice_entry,
+                _operand(_M, _K, operand),
+                _operand(_K, _N, operand, modulus=5),
+                torch.full((_M, _N), -777, dtype=accumulator),
+                name=f"buffer_cube_twice_{str(operand).split('.')[1]}_{planner.name.lower()}",
+                golden=lambda tensors, accumulator=accumulator: 2
+                * _product(tensors["a"], tensors["b"], accumulator),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for operand, accumulator in _CUBE_TYPES
         for planner in _PLANNERS
@@ -283,17 +287,18 @@ def test_public_buffer_matmul_and_accumulate(case_run, request):
 
 @st.cases(
     *[
-        st.case(
-            _cube_k_loop_entry,
-            _operand(16, 64, torch.float32),
-            _operand(64, 16, torch.float32, modulus=5),
-            torch.full((16, 16), -777.0),
-            name=f"buffer_cube_init_cond_{planner.name.lower()}",
-            golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _cube_k_loop_entry,
+                _operand(16, 64, torch.float32),
+                _operand(64, 16, torch.float32, modulus=5),
+                torch.full((16, 16), -777.0),
+                name=f"buffer_cube_init_cond_{planner.name.lower()}",
+                golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for planner in _PLANNERS
     ]
@@ -307,32 +312,34 @@ def test_public_buffer_runtime_init_cond_overwrites_then_accumulates(case_run, r
 
 @st.cases(
     *[
-        st.case(
-            _auto_tiled_entry,
-            _operand(128, 512, torch.bfloat16, modulus=5),
-            _operand(512, 128, torch.bfloat16, modulus=3),
-            torch.full((128, 128), -777.0),
-            name=f"buffer_cube_auto_tiled_{planner.name.lower()}",
-            golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _auto_tiled_entry,
+                _operand(128, 512, torch.bfloat16, modulus=5),
+                _operand(512, 128, torch.bfloat16, modulus=3),
+                torch.full((128, 128), -777.0),
+                name=f"buffer_cube_auto_tiled_{planner.name.lower()}",
+                golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for planner in _PLANNERS
     ]
     + [
-        st.case(
-            _transposed_entry,
-            _operand(16, 128, torch.bfloat16),
-            _operand(128, 128, torch.bfloat16, modulus=5),
-            torch.full((16, 128), -777.0),
-            name=f"buffer_cube_b_trans_{planner.name.lower()}",
-            golden=lambda tensors: _product(tensors["q"], tensors["k"].T, torch.float32),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _transposed_entry,
+                _operand(16, 128, torch.bfloat16),
+                _operand(128, 128, torch.bfloat16, modulus=5),
+                torch.full((16, 128), -777.0),
+                name=f"buffer_cube_b_trans_{planner.name.lower()}",
+                golden=lambda tensors: _product(tensors["q"], tensors["k"].T, torch.float32),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for planner in _PLANNERS
     ]
@@ -390,18 +397,19 @@ def _wider_golden(tensors, overwrite: bool) -> torch.Tensor:
 
 @st.cases(
     *[
-        st.case(
-            entry,
-            _operand(16, 16, torch.float16),
-            _operand(16, 32, torch.float16, modulus=5),
-            _operand(16, 32, torch.float16, modulus=3),
-            torch.full((16, 32), -777.0),
-            name=f"buffer_cube_wider_{label}_{planner.name.lower()}",
-            golden=lambda tensors, overwrite=overwrite: _wider_golden(tensors, overwrite),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                entry,
+                _operand(16, 16, torch.float16),
+                _operand(16, 32, torch.float16, modulus=5),
+                _operand(16, 32, torch.float16, modulus=3),
+                torch.full((16, 32), -777.0),
+                name=f"buffer_cube_wider_{label}_{planner.name.lower()}",
+                golden=lambda tensors, overwrite=overwrite: _wider_golden(tensors, overwrite),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for entry, label, overwrite in (
             (_wider_accumulate_entry, "accumulate", False),
@@ -536,16 +544,17 @@ def _valid_columns_golden(tensors) -> torch.Tensor:
 
 
 def _view_case(entry, name, golden, planner):
-    return st.case(
-        entry,
-        _VIEW_INPUT,
-        torch.full((64, 64), -777.0),
-        name=f"buffer_{name}_{planner.name.lower()}",
-        golden=golden,
-        memory_planner=planner,
-        enable_buffer_ir=True,
-        rtol=0,
-        atol=0,
+    return pytest.param(
+        st.case(
+            entry,
+            _VIEW_INPUT,
+            torch.full((64, 64), -777.0),
+            name=f"buffer_{name}_{planner.name.lower()}",
+            golden=golden,
+            rtol=0,
+            atol=0,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
     )
 
 

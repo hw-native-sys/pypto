@@ -992,16 +992,18 @@ def _l2_hint_case(load_hint, store_hint, planner):
 
     x = (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float()
     y = (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float()
-    return st.case(
-        hinted_add,
-        x,
-        y,
-        torch.full_like(x, float("nan")),
-        name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
-        golden=lambda tensors: tensors["x"] + tensors["y"],
-        memory_planner=planner,
-        rtol=0.0,
-        atol=0.0,
+    return pytest.param(
+        st.case(
+            hinted_add,
+            x,
+            y,
+            torch.full_like(x, float("nan")),
+            name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
+            golden=lambda tensors: tensors["x"] + tensors["y"],
+            rtol=0.0,
+            atol=0.0,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner),
     )
 
 
@@ -1054,11 +1056,16 @@ def _scope_rebind_case(policy, planner, explicit_default):
         torch.full_like(x, float("nan")),
         name=name,
         golden=lambda tensors: tensors["x"] * 4,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, explicit_default, case, id=name)
+    return pytest.param(
+        policy,
+        explicit_default,
+        case,
+        id=name,
+        marks=pytest.mark.compile(memory_planner=planner),
+    )
 
 
 @pytest.fixture
@@ -1134,11 +1141,10 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
         torch.full_like(x, float("nan")),
         name=name,
         golden=lambda tensors: tensors["x"] * factor,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, case, id=name)
+    return pytest.param(policy, case, id=name, marks=pytest.mark.compile(memory_planner=planner))
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1213,11 +1219,16 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
         torch.full_like(x, float("nan")),
         name=name,
         golden=lambda tensors: tensors["x"] * (4 + 2 * steps),
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, explicit_default, case, id=name)
+    return pytest.param(
+        policy,
+        explicit_default,
+        case,
+        id=name,
+        marks=pytest.mark.compile(memory_planner=planner),
+    )
 
 
 @pytest.mark.platforms("a5", "a5sim")
@@ -1280,11 +1291,10 @@ def _acc_store_cache_case(policy, planner, quantized, with_relu):
         torch.full((16, 32), float("nan"), dtype=torch.float16),
         name=name,
         golden=golden,
-        memory_planner=planner,
         rtol=0.0,
         atol=0.0,
     )
-    return pytest.param(policy, case, id=name)
+    return pytest.param(policy, case, id=name, marks=pytest.mark.compile(memory_planner=planner))
 
 
 @pytest.mark.platforms("a5", "a5sim")

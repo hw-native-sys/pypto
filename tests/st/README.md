@@ -190,7 +190,7 @@ pytest tests/st/ -v --forked -k "matmul"
 pytest tests/st/ -v --forked -k "not matmul"
 
 # Run tests with specific marker
-pytest tests/st/ -v --forked -m "slow"
+pytest tests/st/ -v --forked -m "device_batch"
 
 # Filter by parametrized platform id (works because variants are
 # named after the platform, e.g. ``test_foo[a5sim]``)
@@ -319,9 +319,9 @@ needs no explicit value:
 pytest tests/st/ -v --forked --save-kernels --dump-passes
 ```
 
-A test case can pin its strategy by implementing `get_strategy()`; the hook
-exists so a future strategy can be opted into per test without touching the
-harness.
+A test can override compile options per test, class, or `pytest.param(...)` entry with
+`@pytest.mark.compile(strategy=..., memory_planner=..., enable_buffer_ir=..., enable_pypto_l0c_double_buffer=...)`
+(legacy `PTOTestCase` subclasses can also implement `get_strategy()`).
 
 ### Parameterized Testing
 
@@ -453,9 +453,9 @@ Refer to existing tests for more examples:
 
 The [`conftest.py`](conftest.py) provides useful fixtures:
 
-- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform and effective DFX options (`Case.dfx > @pytest.mark.dfx(...) > CLI flags`, where non-zero / `True` `Case.dfx` fields override and `0` / `False` fields inherit), matching `test_runner` and `case_run`
-- `test_runner`: `TestRunner` bound to this item's platform and effective DFX options (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
-- `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`) plus per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
+- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform, effective compile options (`@pytest.mark.compile(...) > CLI flags`), effective DFX options (`@pytest.mark.dfx(...) > CLI flags`), and any declared `@st.cases(...)` `Case` tolerance overrides (`rtol`, `atol`), matching `test_runner` and `case_run.config`
+- `test_runner`: Function-scoped `TestRunner(test_config)` directly wrapping this item's effective `test_config` (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
+- `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`), effective configuration (`case_run.config`), and per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
 - `optimization_strategy`: Current optimization strategy string from `--strategy`
 - `tensor_shape`: Parameterized fixture yielding standard shapes `(64,64)`, `(128,128)`, `(256,256)`
 
@@ -475,6 +475,11 @@ def test_ascend950_specific(test_runner):
 def test_runs_everywhere_fails_on_950(test_runner):
     ...
 
+# Override Stage 1 compile knobs per test, class, or pytest.param(..., marks=...).
+@pytest.mark.compile(memory_planner="pypto", enable_buffer_ir=True)
+def test_with_pypto_planner(case_run):
+    ...
+
 # Enable runtime DFX collection per test or class (skips under --codegen-only).
 @pytest.mark.dfx(swimlane=True)
 def test_swimlane_profile(case_run):
@@ -488,10 +493,6 @@ def test_multi_runtime(test_config):
 # Classify tests scheduled outside default PR gating (enforced via PYPTO_CI_TIER).
 @pytest.mark.ci_unscheduled(tier="daily", reason="long stress run")
 def test_daily_stress(case_run):
-    ...
-
-@pytest.mark.slow  # Long-running test
-def test_large_model(test_runner):
     ...
 ```
 

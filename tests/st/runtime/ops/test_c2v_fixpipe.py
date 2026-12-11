@@ -58,20 +58,22 @@ def _case(kernel, signed, buffer_ir):
         b = torch.arange(512).reshape(32, 16).to(torch.bfloat16)
     # Accumulate exact small integers independently of the device matmul path.
     expected = (a.to(torch.int64) @ b.to(torch.int64)).T.to(torch.float32)
-    return st.case(
-        kernel,
-        a,
-        b,
-        torch.empty(16, 32),
-        name=f"{kernel.__name__}_signed={signed}_buffer_ir={buffer_ir}",
-        golden=lambda _tensors: expected,
-        platform="a5",
-        enable_buffer_ir=buffer_ir,
-        rtol=0,
-        atol=0,
+    return pytest.param(
+        st.case(
+            kernel,
+            a,
+            b,
+            torch.empty(16, 32),
+            name=f"{kernel.__name__}_signed={signed}_buffer_ir={buffer_ir}",
+            golden=lambda _tensors: expected,
+            rtol=0,
+            atol=0,
+        ),
+        marks=pytest.mark.compile(enable_buffer_ir=buffer_ir),
     )
 
 
+@pytest.mark.platforms("a5", reason="c2v fixpipe layout transpose targets Ascend 950")
 @st.cases(
     *[
         _case(kernel, signed, buffer_ir)

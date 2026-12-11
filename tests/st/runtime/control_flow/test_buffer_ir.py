@@ -241,19 +241,20 @@ _NESTED_CONFIG = torch.tensor([[0, 3], [1, 2], [2, 0], [2, 3]], dtype=torch.int6
 
 @st.cases(
     *[
-        st.case(
-            program,
-            _A,
-            _B,
-            _NESTED_CONFIG if kind == "nested" else _LOOP_CONFIG,
-            torch.full((_CASES * _BAND, 64), -777.0),
-            torch.full((_CASES * _BAND, 64), -555.0),
-            name=f"buffer_{kind}_{planner.name.lower()}",
-            golden=lambda tensors, kind=kind: _golden(kind, tensors),
-            memory_planner=planner,
-            enable_buffer_ir=True,
-            rtol=1e-6,
-            atol=1e-6,
+        pytest.param(
+            st.case(
+                program,
+                _A,
+                _B,
+                _NESTED_CONFIG if kind == "nested" else _LOOP_CONFIG,
+                torch.full((_CASES * _BAND, 64), -777.0),
+                torch.full((_CASES * _BAND, 64), -555.0),
+                name=f"buffer_{kind}_{planner.name.lower()}",
+                golden=lambda tensors, kind=kind: _golden(kind, tensors),
+                rtol=1e-6,
+                atol=1e-6,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=True),
         )
         for kind, program in _PROGRAMS.items()
         for planner in _PLANNERS
@@ -277,7 +278,7 @@ def test_public_buffer_control_flow(case_run, request):
         kind = case_run.case.get_name().split("_")[1]
         assert text.count("pto.tload ins(") == 2
         assert text.count("pto.tstore ins(") == (3 if kind in {"for", "while"} else 2)
-        assert (" addr = " in text) == (case_run.case.memory_planner != passes.MemoryPlanner.PTOAS)
+        assert (" addr = " in text) == (case_run.case.get_memory_planner() != passes.MemoryPlanner.PTOAS)
         headers = [line for line in text.splitlines() if "scf.for " in line or "scf.while " in line]
         assert len(headers) == {"branch": 0, "for": 1, "while": 1, "nested": 2, "fanout": 1}[kind]
         assert all("tile_buf" not in header for header in headers)

@@ -258,7 +258,6 @@ def _cases():
             torch.full((1, 4 * lanes + 64), 123, dtype=carrier),
             name=f"squeeze_store_u{bits}_mixed_prefixes",
             golden=_append_golden,
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
@@ -269,7 +268,6 @@ def _cases():
             torch.empty((2, 2 * lanes + 64), dtype=carrier),
             name=f"squeeze_store_u{bits}_runtime_zero_trip",
             golden=_runtime_rows_golden,
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
@@ -283,7 +281,6 @@ def _cases():
             torch.full((1, 7 * lanes + 64), 123, dtype=carrier),
             name=f"squeeze_store_u{bits}_contiguous_2d",
             golden=partial(_golden, stream=True),
-            enable_buffer_ir=False,
             rtol=0,
             atol=0,
         )
@@ -296,7 +293,6 @@ def _cases():
                 torch.full((1, 7 * lanes + 64), 123, dtype=carrier),
                 name=f"squeeze_stream_u{bits}_{pattern}",
                 golden=partial(_golden, stream=True, trips=0 if pattern == "zero_trip" else 7),
-                enable_buffer_ir=False,
                 rtol=0,
                 atol=0,
             )
@@ -309,13 +305,13 @@ def _cases():
                     torch.full((7, lanes + 64), 123, dtype=carrier),
                     name=f"squeeze_register_u{bits}",
                     golden=partial(_golden, stream=False),
-                    enable_buffer_ir=False,
                     rtol=0,
                     atol=0,
                 )
 
 
 @pytest.mark.platforms("a5")
+@pytest.mark.compile(enable_buffer_ir=False)
 @st.cases(*_cases())
 def test_squeeze(case_run):
     case_run.assert_passed()

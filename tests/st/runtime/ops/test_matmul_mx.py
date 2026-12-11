@@ -417,7 +417,6 @@ def _assert_bitwise_equal(actual, expected) -> None:
             tensors=_tensor_case_tensors(lhs_dtype, rhs_dtype),
             golden=_tensor_case_golden,
             compare=_assert_bitwise_equal,
-            platform="a5",
         )
         for lhs_dtype in _MX_FP8_DTYPES
         for rhs_dtype in _MX_FP8_DTYPES
@@ -496,7 +495,6 @@ def _narrow_fp8_specs(n):
             tensors=_narrow_fp8_specs(n),
             golden=_tensor_case_golden,
             compare=_assert_bitwise_equal,
-            platform="a5",
         )
         for n in (16, 48)
     ]

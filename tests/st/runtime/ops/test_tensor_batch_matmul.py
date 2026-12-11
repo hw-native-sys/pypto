@@ -541,16 +541,18 @@ def _offset_batch_matmul_case(batch_shape: list[int], m: int, k: int, n: int, pl
         return expected
 
     label = "x".join(str(size) for size in batch_shape + [m, k, n])
-    return st.case(
-        kernel,
-        a,
-        b,
-        c,
-        name=f"batch_matmul_nd_offsets_{label}_{planner.name.lower()}",
-        golden=golden,
-        memory_planner=planner,
-        rtol=0.0,
-        atol=0.0,
+    return pytest.param(
+        st.case(
+            kernel,
+            a,
+            b,
+            c,
+            name=f"batch_matmul_nd_offsets_{label}_{planner.name.lower()}",
+            golden=golden,
+            rtol=0.0,
+            atol=0.0,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner),
     )
 
 

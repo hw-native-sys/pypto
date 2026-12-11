@@ -206,34 +206,38 @@ def _byte_assemble_golden(tensors):
 @pytest.mark.platforms("a5")
 @st.cases(
     *[
-        st.case(
-            _int8_extract_entry(dtype),
-            tensors=[
-                _window_input(32, 64),
-                TensorSpec(
-                    "out",
-                    [16, 32],
-                    DataType.UINT8,
-                    is_output=True,
-                    init_value=lambda: torch.empty((16, 32), dtype=torch.uint8),
-                ),
-            ],
-            name=f"{dtype}_int8_alias_extract_{planner.name}",
-            golden=_byte_extract_golden,
-            compare=_compare,
-            memory_planner=planner,
+        pytest.param(
+            st.case(
+                _int8_extract_entry(dtype),
+                tensors=[
+                    _window_input(32, 64),
+                    TensorSpec(
+                        "out",
+                        [16, 32],
+                        DataType.UINT8,
+                        is_output=True,
+                        init_value=lambda: torch.empty((16, 32), dtype=torch.uint8),
+                    ),
+                ],
+                name=f"{dtype}_int8_alias_extract_{planner.name}",
+                golden=_byte_extract_golden,
+                compare=_compare,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (pl.fp4e2m1x2, pl.fp4e1m2x2)
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
     ],
     *[
-        st.case(
-            _byte_assemble_entry(dtype),
-            tensors=[_window_input(16, 32), _sentinel_output()],
-            name=f"{dtype}_byte_alias_assemble_{planner.name}",
-            golden=_byte_assemble_golden,
-            compare=_compare,
-            memory_planner=planner,
+        pytest.param(
+            st.case(
+                _byte_assemble_entry(dtype),
+                tensors=[_window_input(16, 32), _sentinel_output()],
+                name=f"{dtype}_byte_alias_assemble_{planner.name}",
+                golden=_byte_assemble_golden,
+                compare=_compare,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (pl.fp4e2m1x2, pl.fp4e1m2x2)
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
