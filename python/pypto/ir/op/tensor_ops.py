@@ -16,7 +16,6 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import (
     Call,
-    ConstFloat,
     ConstInt,
     Expr,
     MemorySpace,
@@ -28,6 +27,7 @@ from pypto.pypto_core.ir import (
 
 from ..utils import (
     _get_span_or_capture,
+    _normalize_const_to_dtype,
     _normalize_expr,
     _normalize_scalar_operand,
     _normalize_signless_same_width_scalar_operand,
@@ -111,7 +111,7 @@ create_tensor = create
 def full(
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     dtype: DataType,
-    value: int | float,
+    value: int | float | Expr,
     span: Span | None = None,
 ) -> Call:
     """Create a tensor of specified shape filled with a constant value.
@@ -119,7 +119,8 @@ def full(
     Args:
         shape: Shape of the tensor (list of int/Expr, or MakeTuple)
         dtype: Data type of tensor elements
-        value: Filling scalar value (int or float)
+        value: Numeric fill value, or the parser's already-folded scalar constant.
+            A non-constant runtime value is not supported.
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -127,10 +128,7 @@ def full(
     """
     actual_span = _get_span_or_capture(span)
     shape_tuple = _to_make_tuple(shape, actual_span)
-    if isinstance(value, int):
-        value_expr = ConstInt(value, dtype, actual_span)
-    else:
-        value_expr = ConstFloat(value, dtype, actual_span)
+    value_expr = _normalize_const_to_dtype(value, dtype, actual_span)
     kwargs: dict[str, Any] = {"dtype": dtype}
     return _ir_core.create_op_call("tensor.full", [shape_tuple, value_expr], kwargs, actual_span)
 
