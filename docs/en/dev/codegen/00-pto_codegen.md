@@ -275,6 +275,7 @@ print(pto_code)
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | Single-lane A5 FIXPIPE uses `pto.tmov` for the whole mailbox, `pto.textract` for `src_offset`, and `pto.tinsert` for a destination window. |
 | `tile.mark_remote_written(tile)` | No instruction; records peer-initialized UB for register analysis |
 | `tile.set_validshape(tile, vr, vc)` | `pto.set_validshape`; a view operand is rejected (see below) |
+| `tile.sel(mask, src0, src1, tmp)` | `pto.tsel` for matching data tile types with no subview backing, otherwise `pto.tpartsel` |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
 | `tile.addc(src0, src1, carry)` | `pto.taddc` (`src0 + src1 + carry`) |
 | `tile.subc(src0, src1, carry)` | `pto.tsubc` (`src0 - src1 + carry`) |
@@ -285,6 +286,10 @@ print(pto_code)
 | `tile.or_(lhs, rhs)` / `tile.ors(lhs, scalar)` | `pto.tor` / `pto.tors`; scalar is same-width signless `iN` |
 | `tile.xor(lhs, rhs, tmp)` / `tile.xors(lhs, scalar, tmp)` | `pto.txor` / `pto.txors`; scalar is same-width signless `iN` |
 | `tile.fillpad_expand(src, shape)` | `pto.tfillpad_expand ins(%src) outs(%dst)` (the `shape` tuple is type-deduction only; the larger `dst` and its pad come from the result type) |
+
+`tile.select` uses the same instruction selection when it lowers through `tile.sel`.
+`TSEL` requires a single native tile type for both data sources and the destination.
+`TPARTSEL` accepts independent types, including slices that retain the parent's physical row pitch.
 
 **`tile.slice` / `tile.assemble` lowering details.** `tile.slice` and fallback `tile.assemble` use `pto.subview`, a pure source alias with no data movement or extra `pto.alloc_tile`.
 The result `tile_buf` must share the source's `dtype`, `memory_space`, `blayout`, `slayout`, `fractal`, `pad`, and `compact`.

@@ -27,7 +27,7 @@ import pytest
 from _pto_loc_common import strip_loc
 from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import BackendType, pto_backend
-from pypto.backend._ptoas_locate import find_ptoas_binary
+from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.diagnostics import InvalidOperationError
 
@@ -1036,6 +1036,159 @@ class TestB01PrecisionAndRowExpandAddCodegen:
         three_operand_line = self._op_line(self._generate_mlir(WithTmpProg), "pto.trowexpandadd")
         assert self._ins_operand_count(two_operand_line) == 2
         assert self._ins_operand_count(three_operand_line) == 3
+
+
+@pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950], ids=["a2a3", "a5"])
+class TestTileSelectCodegen:
+    """Select instruction choice depends on the native data tile descriptors."""
+
+    @staticmethod
+    def _generate_mlir(program, backend_type, emit_tile_addr=True, *, enable_buffer_ir=True):
+        backend.reset_for_testing()
+        backend.set_backend_type(backend_type)
+        planner = passes.MemoryPlanner.PYPTO if emit_tile_addr else passes.MemoryPlanner.PTOAS
+        context = passes.PassContext.current()
+        instruments = context.get_instruments() if context else []
+        with passes.PassContext(instruments, memory_planner=planner, enable_buffer_ir=enable_buffer_ir):
+            optimized = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(program)
+            return codegen.PTOCodegen().generate(optimized, emit_tile_addr=emit_tile_addr)
+
+    @staticmethod
+    def _sliced_select_program():
+        @pl.program
+        class Prog:
+            @pl.function(type=pl.FunctionType.InCore)
+            def sliced_select(
+                self, src: pl.Tensor[[1, 256], pl.FP32], out: pl.Out[pl.Tensor[[1, 128], pl.FP32]]
+            ) -> pl.Tensor[[1, 128], pl.FP32]:
+                wide = pl.load(src, [0, 0], [1, 256])
+                piece = pl.tile.slice(wide, [1, 128], [0, 0])
+                fallback = pl.tile.full([1, 128], dtype=pl.FP32, value=-1.0)
+                mask = pl.tile.cmps(fallback, 0.0, cmp_type=2)
+                result = pl.tile.select(mask, piece, fallback)
+                return pl.store(result, [0, 0], out)
+
+        return Prog
+
+    @pytest.mark.parametrize("emit_tile_addr", [True, False], ids=["level3", "level2"])
+    def test_sliced_select_retains_parent_pitch(self, backend_type, emit_tile_addr):
+        # Issue #3164: both branches have the same logical type, but PTOAS uses the
+        # slice's 256-column backing when instantiating the C++ tile type.
+        mlir = self._generate_mlir(self._sliced_select_program(), backend_type, emit_tile_addr)
+        assert "pto.subview " in mlir
+        assert "pto.tpartsel ins(" in mlir, mlir
+        assert "pto.tsel ins(" not in mlir
+
+    @pytest.mark.parametrize(
+        "case", ["rhs_slice", "scalar_true", "both_slices", "offset_slice", "raw_sel", "reinterpret"]
+    )
+    def test_partial_select_sources(self, backend_type, case):
+        rows = 2 if case in ("both_slices", "offset_slice") else 1
+        offset = [1, 64] if case == "offset_slice" else [0, 0]
+        source_rows = rows + offset[0]
+        dtype = "INT32" if case == "reinterpret" else "FP32"
+        fallback_cols = 512 if case == "both_slices" else 128
+        setup = {
+            "both_slices": f"rhs = pl.tile.slice(fallback, [{rows}, 128], [0, 0])",
+            "raw_sel": (
+                "tmp = pl.tile.create([1, 16], dtype=pl.UINT32)"
+                if backend_type == BackendType.Ascend910
+                else "tmp = pl.tile.create([1, 32], dtype=pl.UINT8)"
+            ),
+            "reinterpret": "bits = pl.reinterpret_view(piece, pl.INT32)",
+        }.get(case, "")
+        selection = {
+            "rhs_slice": "pl.tile.select(mask, fallback, piece)",
+            "scalar_true": "pl.tile.select(mask, -1.0, piece)",
+            "both_slices": "pl.tile.select(mask, piece, rhs)",
+            "offset_slice": "pl.tile.select(mask, piece, fallback)",
+            "raw_sel": "pl.tile.sel(mask, piece, fallback, tmp)",
+            "reinterpret": "pl.tile.select(mask, bits, fallback)",
+        }[case]
+        mask_source = "rhs" if case == "both_slices" else "fallback"
+        zero = "0" if dtype == "INT32" else "0.0"
+        program = pl.parse(f"""
+@pl.program
+class Prog:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        src: pl.Tensor[[{source_rows}, 256], pl.FP32],
+        other: pl.Tensor[[{rows}, {fallback_cols}], pl.{dtype}],
+        out: pl.Out[pl.Tensor[[{rows}, 128], pl.{dtype}]],
+    ) -> pl.Tensor[[{rows}, 128], pl.{dtype}]:
+        wide = pl.load(src, [0, 0], [{source_rows}, 256])
+        piece = pl.tile.slice(wide, [{rows}, 128], {offset})
+        fallback = pl.load(other, [0, 0], [{rows}, {fallback_cols}])
+        {setup}
+        mask = pl.tile.cmps({mask_source}, {zero}, cmp_type=0)
+        result = {selection}
+        return pl.store(result, [0, 0], out)
+""")
+        assert isinstance(program, ir.Program)
+        mlir = self._generate_mlir(program, backend_type)
+        assert mlir.count("pto.subview ") == (2 if case == "both_slices" else 1)
+        assert "pto.tpartsel ins(" in mlir, mlir
+        assert "pto.tsel ins(" not in mlir
+
+    @pytest.mark.parametrize("selection", ["select", "sel", "padded_rhs"])
+    def test_select_compares_dense_descriptors(self, backend_type, selection):
+        setup = []
+        if selection == "select":
+            select = "pl.tile.select(mask, lhs, rhs)"
+        else:
+            cols, dtype = (16, "UINT32") if backend_type == BackendType.Ascend910 else (32, "UINT8")
+            setup.append(f"tmp = pl.tile.create([1, {cols}], dtype=pl.{dtype})")
+            if selection == "padded_rhs":
+                setup.append("padded = pl.tile.fillpad(rhs, pad_value=pl.PadValue.zero)")
+                select = "pl.tile.sel(mask, lhs, padded, tmp)"
+            else:
+                select = "pl.tile.sel(mask, lhs, rhs, tmp)"
+        setup.append(f"result = {select}")
+        body = textwrap.indent("\n".join(setup), " " * 8)
+        program = pl.parse(f"""
+@pl.program
+class Prog:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        self,
+        src: pl.Tensor[[1, 128], pl.FP32],
+        other: pl.Tensor[[1, 128], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
+    ) -> pl.Tensor[[1, 128], pl.FP32]:
+        lhs = pl.load(src, [0, 0], [1, 128])
+        rhs = pl.load(other, [0, 0], [1, 128])
+        mask = pl.tile.cmps(lhs, 0.0, cmp_type=0)
+{body}
+        return pl.store(result, [0, 0], out)
+""")
+        assert isinstance(program, ir.Program)
+        # Exercise the Tile emitter directly, including on backends that can
+        # convert dense select to buffer.sel in the default pipeline.
+        mlir = self._generate_mlir(program, backend_type, enable_buffer_ir=False)
+        assert "pto.subview " not in mlir
+        if selection == "padded_rhs":
+            assert "pto.tfillpad " in mlir
+            assert "pto.tpartsel ins(" in mlir, mlir
+            assert "pto.tsel ins(" not in mlir
+        else:
+            assert "pto.tsel ins(" in mlir, mlir
+            assert "pto.tpartsel ins(" not in mlir
+
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+    def test_sliced_select_compiles_to_tpartsel(self, backend_type, planner, tmp_path):
+        ptoas = find_ptoas_binary()
+        if ptoas is None:
+            pytest.skip("PTOAS is not available")
+        try:
+            check_ptoas_version(ptoas)
+        except RuntimeError as exc:
+            pytest.skip(str(exc))
+        emit_tile_addr = planner == passes.MemoryPlanner.PYPTO
+        mlir = self._generate_mlir(self._sliced_select_program(), backend_type, emit_tile_addr)
+        cpp = pto_backend._compile_pto_module(mlir, "sliced_select", str(tmp_path), memory_planner=planner)
+        assert "TPARTSEL(" in cpp
 
 
 class TestB02SelectionAndPreluCodegen:

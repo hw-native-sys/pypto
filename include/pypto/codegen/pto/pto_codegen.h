@@ -663,6 +663,8 @@ class PTOCodegen : public CodegenBase {
   /// reshape of it. Use only for ancestor checks, not for materializing the
   /// current shape: the descriptor records the ancestor's original geometry.
   const SubviewMaterializationInfo* FindSubviewAncestor(const std::string& ssa_name) const;
+  /// Whether this tile or its view origin is backed by a physical pto.subview.
+  bool HasPhysicalSubviewBacking(const std::string& ssa_name) const;
 
   /**
    * @brief Record the SSA name of the __gm_pipe_buffer function parameter
@@ -1258,6 +1260,8 @@ class PTOCodegen : public CodegenBase {
     // operation-specific semantics and need not equal the logical result's.
     std::map<std::string, std::shared_ptr<const ir::TileType>> ssa_to_tile_type;
     std::map<std::string, SubviewMaterializationInfo> subview_materializations;
+    /// Direct subview handles for multi-buffer slots, which have no slice materialization recipe.
+    std::unordered_set<std::string> subview_ssas;
 
     // Prepared before emission. Missing signed operations require floor semantics.
     std::unordered_set<const ir::Expr*> truncating_floor_div_mod;
@@ -1431,6 +1435,7 @@ class PTOCodegen : public CodegenBase {
       ssa_to_tile_buf_type.clear();
       ssa_to_tile_type.clear();
       subview_materializations.clear();
+      subview_ssas.clear();
       truncating_floor_div_mod.clear();
       tile_view_names.clear();
       mutable_tile_names.clear();
