@@ -42,10 +42,7 @@ static bool IsSupportedMxDataType(const DataType& dtype) {
   return IsMxFp8DataType(dtype) || dtype.IsPackedFp4();
 }
 
-// Static-dim checks only: when either side is symbolic (non-ConstInt), the match
-// is skipped. Full PTOAS alignment (M%16 / K%64 / N%16 / ceil(K/32) groups) is
-// enforced solely for constant extents; dynamic shapes rely on the declared
-// scale tile geometry and later PTOAS verification.
+// Compare scale tile geometry when both extents are known at type inference.
 static void CheckDimMatch(const ExprPtr& expected, const ExprPtr& actual, const std::string& op_name,
                           const char* scale_name, const char* which, const char* axis) {
   auto e = As<ConstInt>(expected);
@@ -191,7 +188,7 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
   }
   // Ascend C asc_mmad_mx requires k (the instruction's valid K) aligned to 64.
   constexpr int64_t kMaxValidExtent = 4095;
-  auto check_valid_k = [&](const ExprPtr& dim, const char* side) {
+  auto check_valid_k = [&](const ExprPtr& dim, const ConstIntPtr& physical, const char* side) {
     const auto extent = GetConstantDimension(dim);
     if (!extent) return;
     CHECK(*extent > 0) << "The operator " << op_name << " requires positive valid K, but got " << side
@@ -199,32 +196,19 @@ TypePtr DeduceTileMatMulMxType(const std::vector<ExprPtr>& args,
     CHECK(*extent <= kMaxValidExtent && *extent % 64 == 0)
         << "The operator " << op_name << " requires valid K divisible by 64 and at most " << kMaxValidExtent
         << ", but got " << side << " valid K=" << *extent;
+    // GEMM uses the physical K for its scale groups and the live K for scale
+    // address binding. Both are 64-aligned, so equal group counts imply equal K.
+    CHECK(is_gemv || !physical || *extent == physical->value_)
+        << "The operator " << op_name << " requires " << side
+        << " valid K to use the same scale-group count as physical K, but got physical K=" << physical->value_
+        << " and valid K=" << *extent;
   };
-  check_valid_k(k_valid_lhs, "lhs");
-  check_valid_k(k_valid_rhs, "rhs");
+  check_valid_k(k_valid_lhs, k_phys_lhs_c, "lhs");
+  check_valid_k(k_valid_rhs, k_phys_rhs_c, "rhs");
   for (const auto& dim : {m_valid, n_valid}) {
     const auto extent = GetConstantDimension(dim);
     CHECK(!extent || (*extent > 0 && *extent <= kMaxValidExtent))
         << "The operator " << op_name << " requires valid M and N between 1 and " << kMaxValidExtent;
-  }
-  // PTOAS v0.48: matmul_mx derives the scale physical group count from physical K
-  // (ceil(K/32)), while tget_scale_addr derives it from valid K (ceil(validK/32)).
-  // They must agree; aligned valid K therefore equals physical K.
-  auto check_scale_group_agreement = [&](const ConstIntPtr& phys_c, const ConstIntPtr& valid_c,
-                                         const char* side) {
-    if (!phys_c || !valid_c) return;
-    const int64_t phys_groups = (phys_c->value_ + 31) / 32;
-    const int64_t valid_groups = (valid_c->value_ + 31) / 32;
-    CHECK(valid_groups == phys_groups)
-        << "The operator " << op_name << " requires " << side
-        << " valid K to round up to the same scale-group count as physical K "
-           "(ceil(validK/32) == ceil(physicalK/32)); otherwise the PTOAS matmul_mx and tget_scale_addr "
-           "verifiers conflict. Got physical K="
-        << phys_c->value_ << ", valid K=" << valid_c->value_;
-  };
-  if (!is_gemv) {
-    check_scale_group_agreement(k_phys_lhs_c, k_valid_lhs_c, "lhs");
-    check_scale_group_agreement(k_phys_rhs_c, k_valid_rhs_c, "rhs");
   }
 
   // GEMV scales cover the active K groups even if a staged operand has a

@@ -2655,7 +2655,8 @@ class Program:
         assert cpp.count(f"{intrinsic}<pto::AccPhase::Final>(") == 2
 
 
-def test_mx_gemm_checks_live_k_against_physical_scale_groups():
+@pytest.mark.parametrize("narrow_k", [False, True], ids=["dynamic", "constant-update"])
+def test_mx_gemm_checks_live_k_against_physical_scale_groups(narrow_k):
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2668,20 +2669,27 @@ def test_mx_gemm_checks_live_k_against_physical_scale_groups():
             b_s: pl.Tensor[[4, 32], pl.FP8E8M0, pl.MX_B_NN],
             out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
         ):
-            lhs = pl.load(a, [0, 0], [16, 128], valid_shape=[16, k])
+            lhs = pl.move(pl.load(a, [0, 0], [16, 128], valid_shape=[16, k]), pl.Mem.Left)
             lhs_scale = pl.load(a_s, [0, 0], [16, 4])
-            rhs = pl.load(b, [0, 0], [128, 32], valid_shape=[k, 32])
+            rhs = pl.move(pl.load(b, [0, 0], [128, 32], valid_shape=[k, 32]), pl.Mem.Right)
             rhs_scale = pl.load(b_s, [0, 0], [4, 32])
+            if narrow_k:
+                pl.tile.set_validshape(lhs, 16, 64)
+                pl.tile.set_validshape(rhs, 64, 32)
             pl.store(pl.matmul_mx(lhs, lhs_scale, rhs, rhs_scale), [0, 0], out)
 
+    if narrow_k:
+        with pytest.raises(ValueError, match="matching physical and valid K for MX scale groups"):
+            _emit_incore_mlir(Program)
+        return
     mlir = _emit_incore_mlir(Program)
     before_mad = mlir[: mlir.index("pto.tmatmul.mx ins(")]
     # k=64 needs two scale groups, while physical K=128 requires four.
-    assert before_mad.count("MAD_MX requires matching physical and valid K scale-group counts") == 2
-    group_counts = re.findall(r"(%\w+) = arith.ceildivui %\w+, %c32_index", before_mad)
-    assert len(group_counts) == 2
-    for count in group_counts:
-        assert f"arith.cmpi eq, %c4_index, {count} : index" in before_mad
+    assert before_mad.count("MAD_MX requires matching physical and valid K for MX scale groups") == 2
+    assert len(re.findall(r"arith.cmpi eq, %c128_index, %\w+ : index", before_mad)) == 2
+    # Each operand now equals the same 64-aligned K. No further K guards are needed.
+    assert "MAD operands require matching valid K" not in before_mad
+    assert "MAD_MX valid K must be divisible by 64" not in before_mad
 
 
 def test_mx_gemv_bias_window_carries_dynamic_validity():
@@ -2710,7 +2718,7 @@ def test_mx_gemv_bias_window_carries_dynamic_validity():
             pl.store(c, [0, 0], out)
 
     mlir = _emit_incore_mlir(Program)
-    assert "requires matching physical and valid K scale-group counts" not in mlir
+    assert "requires matching physical and valid K for MX scale groups" not in mlir
     window = next(line for line in mlir.splitlines() if "gemv_bias_window = pto.subview" in line)
     assert "sizes [1, 64] valid [" in window
     assert "v_col=?" in window.split("->")[1]

@@ -3072,14 +3072,6 @@ class TestAutoTileMatmulL0Skips:
         After = passes.auto_tile_matmul_l0()(Before)
         ir.assert_structural_equal(After, Before)
 
-    def test_sub_byte_dtype_rejected_before_tiling(self):
-        """An ordinary INT4 MAD cannot reach the L0 tiler through type inference."""
-        span = ir.Span.unknown()
-        lhs = ir.Var("lhs", ir.TileType([16, 2048], pl.INT4, memory_space=pl.Mem.Mat), span)
-        rhs = ir.Var("rhs", ir.TileType([2048, 64], pl.INT4, memory_space=pl.Mem.Mat), span)
-        with pytest.raises(ValueError, match="requires a supported Cube operand pair"):
-            ir.op.tile.matmul(lhs, rhs)
-
     def test_chooser_rejected_config_skipped(self):
         """A K dimension below the cube minimum (K=8 < min_k=16) makes
         ``ChooseL0Tile`` throw ``pypto::ValueError`` (chooser line 192,

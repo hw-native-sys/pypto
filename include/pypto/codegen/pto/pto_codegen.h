@@ -194,7 +194,8 @@ class PTOCodegen : public CodegenBase {
   void Emit(const std::string& line) override;
   /// Validate the actual instruction after tiling. Dynamic valid extents use device checks.
   void EmitCubeGuard(const std::string& predicate, const std::string& reason);
-  void CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, bool mx = false);
+  enum class MxMode { kNone, kGemm, kGemv };
+  void CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, MxMode mx_mode = MxMode::kNone);
 
   std::string GetExprAsCode(const ir::ExprPtr& expr) override;
   [[nodiscard]] std::string GetTypeString(const DataType& dtype) const override;

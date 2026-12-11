@@ -2873,7 +2873,8 @@ void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& 
   EmitStructural("}");
 }
 
-void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, bool mx) {
+void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t rhs, MxMode mx_mode) {
+  const bool mx = mx_mode != MxMode::kNone;
   auto require_alignment = [&](const std::string& addr, int64_t alignment) {
     const auto rem = NewTemp(), ok = NewTemp();
     Emit(rem + " = arith.remui " + addr + ", " + GetOrEmitConstant(alignment, DataType::INT64) + " : i64");
@@ -2886,9 +2887,10 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     const auto space = tile ? tile->GetMemorySpace() : std::optional<ir::MemorySpace>(buffer->memory_space_);
     if (!space) return;
     const auto* subview = FindSubviewAncestor(ssa);
-    if (tile && !subview && !IsParameterBackedTile(tile)) {
-      // PTOAS aligns fresh allocations. For addressed tiles, AllocateMemoryAddr
-      // has already folded the base and any declared slot displacement.
+    if (tile && !subview) {
+      // Cube operands are local: only Vec tiles can be caller-owned and FIFO
+      // handles live in Mat or Vec. PTOAS aligns fresh allocations. For addressed
+      // tiles, AllocateMemoryAddr has folded the base and declared slot displacement.
       if (!emit_tile_addr_ || !tile->memref_.value_or(nullptr)) return;
       const auto& offset = ir::GetDefinedMemRef(tile)->byte_offset_;
       if (auto fixed = ir::GetConstantDimension(offset)) {
@@ -2945,14 +2947,15 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     const auto& arg = op->args_[i];
     const auto tile = As<ir::TileType>(arg->GetType());
     check_address(arg->GetType(), GetExprAsCode(arg),
-                  mx && tile && ir::IsMxFp8DataType(tile->dtype_) ? 1024 : 512);
+                  mx && tile && ir::IsMxFp8DataType(tile->dtype_) ? ir::kMxFp8OperandAlignment
+                                                                  : ir::kCubeOperandAlignment);
   }
-  if (auto result = GetCurrentResultTileType()) check_address(result, GetCurrentResultTarget(), 1024);
+  if (auto result = GetCurrentResultTileType()) {
+    check_address(result, GetCurrentResultTarget(), ir::kCubeAccAlignment);
+  }
   const auto& last = op->args_.back();
-  if (As<ir::BufferType>(last->GetType())) check_address(last->GetType(), GetExprAsCode(last), 1024);
-  if (auto bias = As<ir::TileType>(last->GetType());
-      bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
-    check_address(bias, GetExprAsCode(last), 64);
+  if (As<ir::BufferType>(last->GetType())) {
+    check_address(last->GetType(), GetExprAsCode(last), ir::kCubeAccAlignment);
   }
   // Fetch symbolic extents from the live descriptor, in logical elements even for FP4.
   // Buffer IR represents a dynamic dimension by -1; Tile IR carries an expression.
@@ -2971,31 +2974,54 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
     }
     return axis == 0 ? it->second.first : it->second.second;
   };
+  const auto lhs_type = GetStaticCubeOperandType(op->args_[lhs]);
+  const auto rhs_type = GetStaticCubeOperandType(op->args_[rhs]);
   auto extent = [&](size_t index, size_t axis) -> Extent {
     const auto& arg = op->args_[index];
     std::optional<int64_t> value;
-    bool observes_updated_extent = false;
+    bool checked_by_inference = false;
     if (auto original = As<ir::TileType>(arg->GetType())) {
-      if (auto tile = GetStaticCubeOperandType(arg)) {
+      const auto& tile = index == lhs ? lhs_type : rhs_type;
+      if (tile) {
         value = ir::GetConstantDimension(ir::GetMatmulLogicalShape(tile, true)[axis]);
-        observes_updated_extent =
-            value != ir::GetConstantDimension(ir::GetMatmulLogicalShape(original, true)[axis]);
+        checked_by_inference = mx && original == tile;
       }
     } else {
       const auto buffer = As<ir::BufferType>(arg->GetType());
       INTERNAL_CHECK(buffer) << "Internal error: matrix instruction operand must be a tile or buffer";
       if (buffer->valid_shape_[axis] >= 0) value = buffer->valid_shape_[axis];
     }
+    const auto dim = value ? std::string{} : live_dimension(index, axis);
+    const bool mx_k = mx && ((index == lhs && axis == 1) || (index == rhs && axis == 0));
+    if (mx_k && mx_mode == MxMode::kGemm) {
+      // Physical and valid GEMM K are both multiples of 64, so their counts
+      // of 32-element scale groups agree exactly when K agrees. GEMV may pad K.
+      const auto physical = ir::GetMatmulLogicalShape(As<ir::TileType>(arg->GetType()))[axis];
+      const auto fixed = ir::GetConstantDimension(physical);
+      if (fixed && value) {
+        CHECK_SPAN(checked_by_inference || *fixed == *value, op->span_)
+            << op->op_->name_ << " requires matching physical and valid K for MX scale groups";
+      } else {
+        const auto physical_k = fixed ? GetOrEmitConstant(*fixed, DataType::INDEX)
+                                      : EmitCastToIndex(physical, GetExprAsCode(physical));
+        const auto valid_k = value ? GetOrEmitConstant(*value, DataType::INDEX) : dim;
+        const auto ok = NewTemp();
+        Emit(ok + " = arith.cmpi eq, " + physical_k + ", " + valid_k + " : index");
+        EmitCubeGuard(ok, "MAD_MX requires matching physical and valid K for MX scale groups");
+        // After the guard succeeds, live K equals physical K. A constant physical
+        // K has already passed the GEMM alignment check in type inference.
+        if (fixed && *fixed <= 4095) return {fixed, ""};
+      }
+    }
     if (value) {
       // MX type deduction owns the constant range and alignment contract.
-      CHECK_SPAN((mx && !observes_updated_extent) || (*value > 0 && *value <= 4095), op->span_)
+      CHECK_SPAN(checked_by_inference || (*value > 0 && *value <= 4095), op->span_)
           << op->op_->name_ << " requires instruction valid M, K and N between 1 and 4095, got " << *value;
-      if (mx && observes_updated_extent && ((index == lhs && axis == 1) || (index == rhs && axis == 0))) {
+      if (mx_k && !checked_by_inference) {
         CHECK_SPAN(*value % 64 == 0, op->span_) << "MAD_MX valid K must be divisible by 64";
       }
       return {value, ""};
     }
-    const auto dim = live_dimension(index, axis);
     const auto lo = NewTemp(), hi = NewTemp(), ok = NewTemp();
     Emit(lo + " = arith.cmpi sgt, " + dim + ", " + GetOrEmitConstant(int64_t{0}, DataType::INDEX) +
          " : index");
@@ -3013,6 +3039,7 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
   };
   if (const auto bias = As<ir::TileType>(last->GetType());
       bias && bias->GetMemorySpace() == ir::MemorySpace::Bias) {
+    check_address(bias, GetExprAsCode(last), ir::kCubeBiasAlignment);
     const auto known_bias = GetStaticCubeOperandType(last);
     const auto width = known_bias ? ir::GetConstantDimension(ir::GetValidShape(known_bias)[1]) : std::nullopt;
     if (n.value && width) {
@@ -3025,36 +3052,6 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
       Emit(ok + " = arith.cmpi sge, " + bias_width + ", " + as_index(n) + " : index");
       EmitCubeGuard(ok, "bias row must cover MAD valid N");
     }
-  }
-  if (mx && op->op_->name_.find("tile.matmul_mx") == 0) {
-    // GEMM addresses scales by physical K and consumes them by live K.
-    // GEMV permits a wider physical pitch for its staged operands.
-    auto check_scale_groups = [&](size_t index, size_t axis, const Extent& valid) {
-      const auto tile = As<ir::TileType>(op->args_[index]->GetType());
-      const auto physical = ir::GetMatmulLogicalShape(tile)[axis];
-      const auto fixed = ir::GetConstantDimension(physical);
-      auto groups = [](int64_t k) { return k / 32 + (k % 32 != 0); };
-      if (fixed && valid.value) {
-        CHECK_SPAN(groups(*fixed) == groups(*valid.value), op->span_)
-            << op->op_->name_ << " requires matching physical and valid K scale-group counts";
-        return;
-      }
-      auto group_count = [&](const std::string& k) {
-        const auto result = NewTemp();
-        Emit(result + " = arith.ceildivui " + k + ", " + GetOrEmitConstant(int64_t{32}, DataType::INDEX) +
-             " : index");
-        return result;
-      };
-      const auto physical_groups = fixed ? GetOrEmitConstant(groups(*fixed), DataType::INDEX)
-                                         : group_count(EmitCastToIndex(physical, GetExprAsCode(physical)));
-      const auto valid_groups =
-          valid.value ? GetOrEmitConstant(groups(*valid.value), DataType::INDEX) : group_count(valid.ssa);
-      const auto ok = NewTemp();
-      Emit(ok + " = arith.cmpi eq, " + physical_groups + ", " + valid_groups + " : index");
-      EmitCubeGuard(ok, "MAD_MX requires matching physical and valid K scale-group counts");
-    };
-    check_scale_groups(lhs, 1, a);
-    check_scale_groups(rhs, 0, b);
   }
   if (!a.value || !b.value) {
     auto equal = NewTemp();

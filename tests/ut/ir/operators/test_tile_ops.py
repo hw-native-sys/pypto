@@ -2703,7 +2703,9 @@ class TestTileMatMulOps:
         with pytest.raises(ValueError, match="matching physical inner dimensions"):
             tile.matmul(lhs, rhs)
 
-    @pytest.mark.parametrize("dtype", [DataType.UINT8, DataType.INT32, DataType.INT64, DataType.FP8E8M0])
+    @pytest.mark.parametrize(
+        "dtype", [DataType.INT4, DataType.UINT8, DataType.INT32, DataType.INT64, DataType.FP8E8M0]
+    )
     def test_matmul_rejects_unlisted_same_dtype(self, dtype):
         span = ir.Span.unknown()
         lhs = ir.Var("lhs", ir.TileType([16, 64], dtype), span)
@@ -2711,61 +2713,15 @@ class TestTileMatMulOps:
         with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.matmul(lhs, rhs)
 
-    def test_matmul_rejects_wider_rhs_valid_k(self):
-        """MAD has a single contraction extent."""
+    @pytest.mark.parametrize("lhs_k,rhs_k", [(255, 256), (256, 255)])
+    def test_matmul_rejects_unequal_valid_k(self, lhs_k, rhs_k):
         span = ir.Span.unknown()
-
-        def dims(*values):
-            return [ir.ConstInt(value, DataType.INDEX, span) for value in values]
-
         lhs = ir.Var(
-            "lhs",
-            ir.TileType(
-                dims(16, 256),
-                DataType.FP16,
-                tile_view=ir.TileView(valid_shape=dims(16, 255)),
-            ),
-            span,
+            "lhs", ir.TileType([16, 256], DataType.FP16, tile_view=ir.TileView(valid_shape=[16, lhs_k])), span
         )
         rhs = ir.Var(
-            "rhs",
-            ir.TileType(
-                dims(256, 16),
-                DataType.FP16,
-                tile_view=ir.TileView(valid_shape=dims(256, 16)),
-            ),
-            span,
+            "rhs", ir.TileType([256, 16], DataType.FP16, tile_view=ir.TileView(valid_shape=[rhs_k, 16])), span
         )
-
-        with pytest.raises(ValueError, match="matching valid K"):
-            tile.matmul(lhs, rhs)
-
-    def test_matmul_rejects_rhs_valid_k_smaller_than_lhs(self):
-        """The rhs valid K window must contain every lhs K element PTO reads."""
-        span = ir.Span.unknown()
-
-        def dims(*values):
-            return [ir.ConstInt(value, DataType.INDEX, span) for value in values]
-
-        lhs = ir.Var(
-            "lhs",
-            ir.TileType(
-                dims(16, 256),
-                DataType.FP16,
-                tile_view=ir.TileView(valid_shape=dims(16, 256)),
-            ),
-            span,
-        )
-        rhs = ir.Var(
-            "rhs",
-            ir.TileType(
-                dims(256, 16),
-                DataType.FP16,
-                tile_view=ir.TileView(valid_shape=dims(255, 16)),
-            ),
-            span,
-        )
-
         with pytest.raises(ValueError, match="matching valid K"):
             tile.matmul(lhs, rhs)
 
@@ -3428,8 +3384,6 @@ class TestTileMatMulOps:
         lhs = ir.Var("lhs", ir.TileType([1, 128], lhs_dtype), span)
         rhs = ir.Var("rhs", ir.TileType([128, 64], rhs_dtype), span)
 
-        # Reported by matmul's shared operand-pair check, which GEMV's type
-        # deduction runs first; either message is a rejection of the same pair.
         with pytest.raises(ValueError, match="supported Cube operand pair"):
             tile.gemv(lhs, rhs)
 

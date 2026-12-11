@@ -95,8 +95,9 @@ PreparedProblem BuildProblem(const FunctionPtr& func, const AllocationPlan& allo
         << "DSA-RP expected representative '" << lifetime.variable->name_hint_ << "' to carry a MemRef";
     const MemRefPtr memref = GetDefinedMemRef(tile_type);
 
-    const uint64_t alignment = std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? 1024 : 1,
-                                                  policy.AlignAddress(1, lifetime.memory_space));
+    const uint64_t alignment =
+        std::max<uint64_t>(mx_bases.count(memref->base_.get()) ? kMxFp8OperandAlignment : 1,
+                           policy.AlignAddress(1, lifetime.memory_space));
     prepared.strict_problem.buffers.push_back(
         {id, lifetime.size, alignment, ToPoolId(lifetime.memory_space), ConvertLifetime(lifetime)});
     buffer_by_interval[index] = id;

@@ -1567,7 +1567,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
     return [pto_op, arity](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) -> std::string {
       auto& codegen = AsPto(codegen_base);
       CheckArity(op, pto_op, arity);
-      codegen.CheckCubeInstruction(op, 0, 2, true);
+      codegen.CheckCubeInstruction(op, 0, 2, codegen::PTOCodegen::MxMode::kGemm);
       codegen.Emit(pto_op + " " + GenerateInsOutsClause(op, codegen) + AccPhaseAttr(op));
       return "";
     };
@@ -1582,7 +1582,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
           << pto_op << " requires 5 arguments: acc, lhs, lhs_scale, rhs, rhs_scale, but got "
           << op->args_.size();
 
-      codegen.CheckCubeInstruction(op, 1, 3, true);
+      codegen.CheckCubeInstruction(op, 1, 3, codegen::PTOCodegen::MxMode::kGemm);
       std::string dst = codegen.GetCurrentResultTarget();
       INTERNAL_CHECK(!dst.empty()) << "Internal error: " << pto_op
                                    << " Acc SSA must resolve (in-place c_in==dst)";
@@ -1626,7 +1626,7 @@ void RegisterElementwiseOps(Backend& backend, AscendPtoTarget pto_target,
       CheckArity(op, pto_op, arity);
 
       const size_t lhs = accumulates ? 1 : 0;
-      codegen.CheckCubeInstruction(op, lhs, lhs + 2, true);
+      codegen.CheckCubeInstruction(op, lhs, lhs + 2, codegen::PTOCodegen::MxMode::kGemv);
       auto result = GemvResult(codegen);
       std::vector<TileOperand> ins;
       if (accumulates) ins.push_back(result);

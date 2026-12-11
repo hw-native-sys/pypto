@@ -85,9 +85,9 @@ class DefaultMemoryAllocatorPolicy : public MemoryAllocatorPolicy {
 
   [[nodiscard]] uint64_t AlignAddress(uint64_t addr, MemorySpace space) const override {
     uint64_t bytes = 32;
-    if (space == MemorySpace::Acc) bytes = 1024;
-    if (space == MemorySpace::Bias) bytes = 64;
-    if (space == MemorySpace::Left || space == MemorySpace::Right) bytes = 512;
+    if (space == MemorySpace::Acc) bytes = kCubeAccAlignment;
+    if (space == MemorySpace::Bias) bytes = kCubeBiasAlignment;
+    if (space == MemorySpace::Left || space == MemorySpace::Right) bytes = kCubeOperandAlignment;
     return (addr + bytes - 1) & ~(bytes - 1);
   }
 

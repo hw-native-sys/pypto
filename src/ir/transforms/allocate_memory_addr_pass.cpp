@@ -454,7 +454,7 @@ std::vector<std::pair<const MemRef*, MemRefPtr>> AllocateMemoryAddresses(
       return buffer_size;
     };
     auto allocation_key = [&](const Var* key) {
-      return std::make_pair(mx_bases.count(key) ? uint64_t{1024} : uint64_t{1}, buffer_capacity(key));
+      return std::make_pair(mx_bases.count(key) ? kMxFp8OperandAlignment : uint64_t{1}, buffer_capacity(key));
     };
     for (const auto& placement : SpaceFootprint::OrderBuffers(base_order, allocation_key)) {
       const auto& group = base_groups.at(base_order[placement.index]);

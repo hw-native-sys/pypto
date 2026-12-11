@@ -637,7 +637,11 @@ class DeclaredAllocCollector : public IRVisitor {
                          const StmtPtr& body)
       : backend_(target),
         align_vectors_(align_vectors),
-        mx_fp8_bases_(memref_collectors::CollectMxFp8Bases(body, &has_unbound_mx_fp8_)) {}
+        policy_(target ? target->CreateMemoryAllocatorPolicy()
+                       : std::make_unique<DefaultMemoryAllocatorPolicy>()),
+        mx_fp8_bases_(memref_collectors::CollectMxFp8Bases(body, &has_unbound_mx_fp8_)) {
+    INTERNAL_CHECK(policy_) << "Backend::CreateMemoryAllocatorPolicy() returned null";
+  }
 
   DeclaredAllocMap buffers;
 
@@ -670,14 +674,13 @@ class DeclaredAllocCollector : public IRVisitor {
     // uniform, so a per-slot size would make the stride inconsistent.
     if (binding->slot_count_ > 1 && (space == MemorySpace::Left || space == MemorySpace::Right ||
                                      space == MemorySpace::Acc || space == MemorySpace::Bias)) {
-      DefaultMemoryAllocatorPolicy policy;
-      auto alignment = policy.AlignAddress(1, space);
+      auto alignment = policy_->AlignAddress(1, space);
       // Collection precedes alias resolution, so an unbound MX-FP8 operand
       // may alias any eligible allocation. Conservatively align those slots
       // as well: slot_size is the stride, and every slot must start at 1024 B.
       if ((space == MemorySpace::Left || space == MemorySpace::Right) && IsMxFp8DataType(tile_type->dtype_) &&
           (has_unbound_mx_fp8_ || mx_fp8_bases_.count(base.get()))) {
-        alignment = 1024;
+        alignment = std::max(alignment, kMxFp8OperandAlignment);
       }
       alloc.slot_alignment = std::max(alloc.slot_alignment, alignment);
     }
@@ -707,6 +710,7 @@ class DeclaredAllocCollector : public IRVisitor {
 
   const backend::Backend* backend_ = nullptr;
   const VectorCastAlignment& align_vectors_;
+  MemoryAllocatorPolicyPtr policy_;
   bool has_unbound_mx_fp8_ = false;
   std::set<const Var*> mx_fp8_bases_;
   std::map<const Var*, MemorySpace> spaces_;

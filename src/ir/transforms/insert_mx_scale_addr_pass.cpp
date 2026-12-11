@@ -239,16 +239,6 @@ class MxScaleAddrInserter : public IRMutator {
                           span);
   }
 
-  template <typename LoopPtr>
-  StmtPtr VisitLoop(const LoopPtr& op, const ControlFlowBodyPtr& body) {
-    auto new_body = RewriteBody(body);
-    ClearBindings();
-    if (new_body.get() == body.get()) return op;
-    auto result = MutableCopy(op);
-    result->body_ = std::move(new_body);
-    return result;
-  }
-
   StmtPtr InsertBindingsForMxMatmul(std::vector<StmtPtr>& new_stmts, const AssignStmtPtr& assign,
                                     const CallPtr& call, bool& changed) {
     const auto pairs = op_predicates::GetMxDataScalePairs(call);

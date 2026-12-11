@@ -120,14 +120,15 @@ const SoC& Create910SoC() {
   // Singleton instance shared by all backends
   static SoC soc = []() {
     // AIC (CUBE) core configuration
-    Core aic_core(ir::CoreType::CUBE, {
-                                          Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),   // 512KB Mat
-                                          Mem(ir::MemorySpace::Left, 64ULL * 1024, 512),   // 64KB Left
-                                          Mem(ir::MemorySpace::Right, 64ULL * 1024, 512),  // 64KB Right
-                                          Mem(ir::MemorySpace::Acc, 128ULL * 1024, 1024),  // 128KB Acc
-                                          Mem(ir::MemorySpace::Bias, 1ULL * 1024, 64),     // 1KB Bias
-                                          Mem(ir::MemorySpace::Scaling, 2ULL * 1024, 128)  // 2KB FBUF
-                                      });
+    Core aic_core(ir::CoreType::CUBE,
+                  {
+                      Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),                         // 512KB Mat
+                      Mem(ir::MemorySpace::Left, 64ULL * 1024, ir::kCubeOperandAlignment),   // 64KB Left
+                      Mem(ir::MemorySpace::Right, 64ULL * 1024, ir::kCubeOperandAlignment),  // 64KB Right
+                      Mem(ir::MemorySpace::Acc, 128ULL * 1024, ir::kCubeAccAlignment),       // 128KB Acc
+                      Mem(ir::MemorySpace::Bias, 1ULL * 1024, ir::kCubeBiasAlignment),       // 1KB Bias
+                      Mem(ir::MemorySpace::Scaling, 2ULL * 1024, 128)                        // 2KB FBUF
+                  });
 
     // AIV (VECTOR) core configuration.
     // NOTE: the physical Vec UB is 192KB, but PTO-ISA reserves ~8KB at the top of the
@@ -167,14 +168,15 @@ const SoC& Create950SoC() {
   // Singleton instance for 950 backend
   static SoC soc = []() {
     // AIC (CUBE) core configuration
-    Core aic_core(ir::CoreType::CUBE, {Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),      // 512KB Mat
-                                       Mem(ir::MemorySpace::Left, 64ULL * 1024, 512),      // 64KB Left
-                                       Mem(ir::MemorySpace::Right, 64ULL * 1024, 512),     // 64KB Right
-                                       Mem(ir::MemorySpace::Acc, 256ULL * 1024, 1024),     // 256KB Acc
-                                       Mem(ir::MemorySpace::Bias, 4ULL * 1024, 64),        // 4KB Bias
-                                       Mem(ir::MemorySpace::LeftScale, 4ULL * 1024, 32),   // 4KB L0A scale
-                                       Mem(ir::MemorySpace::RightScale, 4ULL * 1024, 32),  // 4KB L0B scale
-                                       Mem(ir::MemorySpace::Scaling, 4ULL * 1024, 128)});
+    Core aic_core(ir::CoreType::CUBE,
+                  {Mem(ir::MemorySpace::Mat, 512ULL * 1024, 128),                         // 512KB Mat
+                   Mem(ir::MemorySpace::Left, 64ULL * 1024, ir::kCubeOperandAlignment),   // 64KB Left
+                   Mem(ir::MemorySpace::Right, 64ULL * 1024, ir::kCubeOperandAlignment),  // 64KB Right
+                   Mem(ir::MemorySpace::Acc, 256ULL * 1024, ir::kCubeAccAlignment),       // 256KB Acc
+                   Mem(ir::MemorySpace::Bias, 4ULL * 1024, ir::kCubeBiasAlignment),       // 4KB Bias
+                   Mem(ir::MemorySpace::LeftScale, 4ULL * 1024, 32),                      // 4KB L0A scale
+                   Mem(ir::MemorySpace::RightScale, 4ULL * 1024, 32),                     // 4KB L0B scale
+                   Mem(ir::MemorySpace::Scaling, 4ULL * 1024, 128)});
 
     // AIV (VECTOR) core configuration.
     // NOTE: the physical Vec UB is 248KB, but PTO-ISA reserves ~8KB at the top of the

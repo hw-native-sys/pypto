@@ -45,7 +45,9 @@ BufferTypePtr MatrixOperand(const std::vector<ExprPtr>& args, size_t index, Memo
   return buffer;
 }
 
-// A dynamic (-1) extent is checked at the instruction.
+// The two inputs contract over the same valid K. Codegen checks a dynamic K at the MAD.
+// The destination describes the product rectangle. To update part of a wider
+// accumulator, pass a product-shaped view of its storage.
 TypePtr DeduceBufferMatmul(const std::vector<ExprPtr>& args,
                            const std::vector<std::pair<std::string, std::any>>& kwargs, bool accumulate) {
   const std::string op_name = accumulate ? "buffer.matmul_acc" : "buffer.matmul";
