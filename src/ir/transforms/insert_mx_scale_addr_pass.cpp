@@ -108,8 +108,9 @@ class MxParameterStorage : public IRVisitor {
       auto [d, s] = pending.back();
       pending.pop_back();
       if (!parameter_payloads_.count(d) || scale_parameters_.count(s) || valid_pairs_.count({d, s}) ||
-          !visited.emplace(d, s).second)
+          !visited.emplace(d, s).second) {
         continue;
+      }
       const auto di = sources_.find(d);
       const auto si = sources_.find(s);
       const size_t data_order = di == sources_.end() ? 0 : di->second.order;
