@@ -30,6 +30,7 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_function_state.h"
 
 namespace pypto::codegen {
 namespace {
@@ -163,7 +164,7 @@ void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& scope) {
   ScopeOperands operands;
   // A plain Tile alias may have been defined before this RegScope. Preserve
   // that handle provenance so equivalent external names compare identically.
-  operands.aliases.insert(fs_.tile_aliases.begin(), fs_.tile_aliases.end());
+  operands.aliases.insert(fs_->tile.tile_aliases.begin(), fs_->tile.tile_aliases.end());
   operands.VisitStmt(scope->body_);
   std::map<const ir::Var*, std::string> external_addresses;
   // Path-compressed provenance avoids retracing every prefix of N chained
@@ -247,7 +248,7 @@ void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& scope) {
   micro_reg_scope_ = false;
   reg_addresses_.clear();
   reg_tuple_values_.clear();
-  for (const auto& local : operands.locals) fs_.var_to_mlir.erase(local.get());
+  for (const auto& local : operands.locals) fs_->core.var_to_mlir.erase(local.get());
 }
 
 bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {

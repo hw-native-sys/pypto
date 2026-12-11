@@ -152,7 +152,7 @@ static std::string MakeGatherCompareCodegenPTO(const CallPtr& op,
 
 `PrepareTupleOutputs` 从注册表读取 arity，解析出每个元素变量，检查它带有 `InitMemRef` 赋予的 MemRef，并**提前**发出它的 `alloc_tile`——指令会在那些本该负责分配的 `<var> = tuple[i]` `AssignStmt` 之前就写这些 buffer。发射是幂等的，因此那些语句随后会跳过重复发射。
 
-元素绑定在进入函数时一次性建立索引 (`fs_.tuple_element_index`)，所以解析它们是一次 map 查表，而不是每个 call 都重扫一遍函数体。
+元素绑定在进入函数时一次性建立索引 (`fs_->tile.tuple_element_index`)，所以解析它们是一次 map 查表，而不是每个 call 都重扫一遍函数体。
 
 ## 新增一个多输出算子
 
