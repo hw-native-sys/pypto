@@ -940,9 +940,6 @@ class InlineCallsMutator : public IRMutator {
     return fresh;
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& op) override { return RetypeLoop(op); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& op) override { return RetypeLoop(op); }
-
   StmtPtr VisitStmt_(const IfStmtPtr& op) override {
     auto result = As<IfStmt>(IRMutator::VisitStmt_(op));
     auto yield = result->then_body_;
@@ -1142,9 +1139,8 @@ class InlineCallsMutator : public IRMutator {
     return fresh;
   }
 
-  template <typename LoopPtr>
-  StmtPtr RetypeLoop(const LoopPtr& op) {
-    auto result = std::static_pointer_cast<typename LoopPtr::element_type>(IRMutator::VisitStmt_(op));
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
+    auto result = std::static_pointer_cast<const LoopStmt>(IRMutator::VisitLoopStmt_(op));
     auto vars = result->return_vars_;
     bool changed = false;
     for (size_t i = 0; i < vars.size() && i < result->iter_args_.size(); ++i) {
@@ -1154,9 +1150,7 @@ class InlineCallsMutator : public IRMutator {
       vars[i] = std::move(var);
     }
     if (!changed) return result;
-    auto copy = MutableCopy(result);
-    copy->return_vars_ = std::move(vars);
-    return copy;
+    return result->WithLoopState(result->iter_args_, result->body_, std::move(vars));
   }
 
   // Clone and visit the inline body before the SpliceInlineCall* helpers wire

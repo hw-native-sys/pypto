@@ -138,17 +138,14 @@ class Scan : public IRVisitor {
     Record(call);
     IRVisitor::VisitExpr_(call);
   }
-  void VisitStmt_(const ForStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const WhileStmtPtr& op) override { Nested(op); }
-  void VisitStmt_(const IfStmtPtr& op) override { Nested(op); }
+  void VisitStmt(const StmtPtr& op) override {
+    const bool nested = IsA<ControlFlowStmt>(op);
+    depth_ += nested;
+    IRVisitor::VisitStmt(op);
+    depth_ -= nested;
+  }
 
  private:
-  template <typename T>
-  void Nested(const T& op) {
-    ++depth_;
-    IRVisitor::VisitStmt_(op);
-    --depth_;
-  }
   template <typename T>
   void Record(const T& call) {
     auto it = wrappers_.find(call->op_->name_);

@@ -293,13 +293,9 @@ class StorageIndex : public IRVisitor {
   // Initializers are visited once at their lexical binding. Body references
   // must not expand the initializer chains of enclosing loops.
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
-  }
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
 
  private:
@@ -707,15 +703,10 @@ class LocalAccumulatorIndex : public IRVisitor {
   }
 
   void VisitExpr_(const IterArgPtr& argument) override { VisitVarLike_(argument); }
-  void VisitStmt_(const ForStmtPtr& loop) override {
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     regions_.insert(loop->body_->stmts_.get());
     for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
-  }
-  void VisitStmt_(const WhileStmtPtr& loop) override {
-    regions_.insert(loop->body_->stmts_.get());
-    for (const auto& argument : loop->iter_args_) VisitExpr(argument->initValue_);
-    IRVisitor::VisitStmt_(loop);
+    IRVisitor::VisitLoopStmt_(loop);
   }
   void VisitStmt_(const IfStmtPtr& branch) override {
     regions_.insert(branch->then_body_->stmts_.get());
@@ -898,9 +889,6 @@ class TileToBufferMutator : public IRMutator {
     return std::make_shared<ControlFlowBody>(stmts, std::move(values), yield->span_, yield->yield_span_);
   }
 
-  StmtPtr VisitStmt_(const ForStmtPtr& loop) override { return LowerLoop(loop); }
-  StmtPtr VisitStmt_(const WhileStmtPtr& loop) override { return LowerLoop(loop); }
-
  private:
   struct YieldContext {
     explicit YieldContext(const std::vector<VarPtr>& results)
@@ -917,15 +905,19 @@ class TileToBufferMutator : public IRMutator {
     return lowered;
   }
 
-  template <typename LoopPtr>
-  StmtPtr LowerLoop(const LoopPtr& loop) {
+  StmtPtr VisitLoopStmt_(const LoopStmtPtr& loop) override {
     INTERNAL_CHECK_SPAN(loop->iter_args_.size() == loop->return_vars_.size(), loop->span_)
         << "Internal error: device loop carry/result arity mismatch";
-    auto lowered = std::make_shared<std::remove_const_t<typename LoopPtr::element_type>>(*loop);
-    if constexpr (std::is_same_v<LoopPtr, ForStmtPtr>) {
-      lowered->start_ = VisitExpr(loop->start_);
-      lowered->stop_ = VisitExpr(loop->stop_);
-      lowered->step_ = VisitExpr(loop->step_);
+    const auto for_stmt = As<ForStmt>(loop);
+    auto lowered_for = for_stmt ? std::make_shared<ForStmt>(*for_stmt) : nullptr;
+    auto lowered_while = for_stmt ? nullptr : std::make_shared<WhileStmt>(*As<WhileStmt>(loop));
+    std::shared_ptr<LoopStmt> lowered = lowered_for;
+    if (lowered_for) {
+      lowered_for->start_ = VisitExpr(for_stmt->start_);
+      lowered_for->stop_ = VisitExpr(for_stmt->stop_);
+      lowered_for->step_ = VisitExpr(for_stmt->step_);
+    } else {
+      lowered = lowered_while;
     }
     lowered->iter_args_.clear();
     lowered->return_vars_.clear();
@@ -959,10 +951,10 @@ class TileToBufferMutator : public IRMutator {
         lowered->return_vars_.push_back(result);
       }
     }
-    if constexpr (std::is_same_v<LoopPtr, WhileStmtPtr>) {
-      lowered->condition_ = VisitExpr(loop->condition_);
+    if (lowered_for) {
+      lowered_for->attrs_ = MutateScopeAttrs(for_stmt->attrs_).first;
     } else {
-      lowered->attrs_ = MutateScopeAttrs(loop->attrs_).first;
+      lowered_while->condition_ = VisitExpr(lowered_while->condition_);
     }
     YieldContext context(loop->return_vars_);
     lowered->body_ = LowerRegion(loop->body_, context);

@@ -91,11 +91,9 @@ class TypeCollector : public IRVisitor {
     }
     types[op->var_.get()] = GetAuthoritativeAssignmentType(lhs_type, op->value_);
   }
-  void VisitStmt_(const ForStmtPtr& op) override { VisitControlFlowBody(op->body_); }
-  void VisitStmt_(const WhileStmtPtr& op) override { VisitControlFlowBody(op->body_); }
+  void VisitLoopStmt_(const LoopStmtPtr& op) override { VisitControlFlowBody(op->body_); }
   void VisitStmt_(const IfStmtPtr& op) override {
-    VisitControlFlowBody(op->then_body_);
-    if (op->HasElse()) VisitControlFlowBody(op->else_body_);
+    op->ForEachBody([&](const ControlFlowBodyPtr& body) { VisitControlFlowBody(body); });
   }
   void VisitStmt_(const SeqStmtsPtr& op) override {
     for (const auto& s : op->stmts_) VisitStmt(s);
@@ -193,23 +191,19 @@ static std::unordered_set<const Var*> ComputeStmtLiveIn(const StmtPtr& stmt) {
   if (auto op = As<SeqStmts>(stmt)) {
     return ComputeSeqLiveIn(op->stmts_);
   }
-  if (auto op = As<ForStmt>(stmt)) {
+  if (auto op = As<LoopStmt>(stmt)) {
     UseCollector uc;
-    uc.CollectExpr(op->start_);
-    uc.CollectExpr(op->stop_);
-    uc.CollectExpr(op->step_);
+    auto for_stmt = As<ForStmt>(op);
+    if (for_stmt) {
+      uc.CollectExpr(for_stmt->start_);
+      uc.CollectExpr(for_stmt->stop_);
+      uc.CollectExpr(for_stmt->step_);
+    } else if (auto while_stmt = As<WhileStmt>(op)) {
+      uc.CollectExpr(while_stmt->condition_);
+    }
     for (const auto& ia : op->iter_args_) uc.CollectExpr(ia->initValue_);
     auto body_li = ComputeSeqLiveIn(op->body_->stmts_->stmts_, op->body_->yield_values_);
-    body_li.erase(op->loop_var_.get());
-    for (const auto& ia : op->iter_args_) body_li.erase(ia.get());
-    uc.used.insert(body_li.begin(), body_li.end());
-    return uc.used;
-  }
-  if (auto op = As<WhileStmt>(stmt)) {
-    UseCollector uc;
-    uc.CollectExpr(op->condition_);
-    for (const auto& ia : op->iter_args_) uc.CollectExpr(ia->initValue_);
-    auto body_li = ComputeSeqLiveIn(op->body_->stmts_->stmts_, op->body_->yield_values_);
+    if (for_stmt) body_li.erase(for_stmt->loop_var_.get());
     for (const auto& ia : op->iter_args_) body_li.erase(ia.get());
     uc.used.insert(body_li.begin(), body_li.end());
     return uc.used;

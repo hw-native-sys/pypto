@@ -674,15 +674,9 @@ class DerivedScalarCollector : public IRVisitor {
   // loop kinds rather than `ForStmt` alone: a `while` around an allocation is
   // rejected further on, and depending on that rejection to keep this collector
   // correct would couple two checks that read independently today.
-  void VisitStmt_(const ForStmtPtr& op) override {
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
     ++loop_depth_;
-    IRVisitor::VisitStmt_(op);
-    --loop_depth_;
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    ++loop_depth_;
-    IRVisitor::VisitStmt_(op);
+    IRVisitor::VisitLoopStmt_(op);
     --loop_depth_;
   }
 
@@ -1277,10 +1271,20 @@ class GraphNodeCounter : public IRVisitor {
     if (call && IsAllocation(call) && batched_.count(op.get()) == 0) AddNodes(1, 1);
   }
 
-  void VisitStmt_(const ForStmtPtr& op) override {
-    const auto [minimum, maximum] = CountSubtree([&] { IRVisitor::VisitStmt_(op); });
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const auto launched = CountSubtree([&] { IRVisitor::VisitLoopStmt_(op); });
+    auto for_stmt = As<ForStmt>(op);
+    if (!for_stmt) {
+      CHECK_SPAN(launched.second == 0, op->span_)
+          << "Graph function '" << func_->name_
+          << "' launches tasks inside a while loop. Its iteration count is a runtime value, so the "
+             "recorded topology would be whatever the first call happened to produce. Move the loop "
+             "outside the Graph function.";
+      return;
+    }
+    const auto [minimum, maximum] = launched;
     if (maximum == 0) return;
-    auto trips = StaticTripCount(op);
+    auto trips = StaticTripCount(for_stmt);
     CHECK_SPAN(trips.has_value(), op->span_)
         << "Graph function '" << func_->name_
         << "' launches tasks inside a loop whose trip count is not a compile-time constant. The "
@@ -1288,15 +1292,6 @@ class GraphNodeCounter : public IRVisitor {
            "launch count that can differ between calls would silently replay the first call's "
            "topology. Give the loop constant bounds, or move it outside the Graph function.";
     AddNodes(SatMul(minimum, *trips), SatMul(maximum, *trips));
-  }
-
-  void VisitStmt_(const WhileStmtPtr& op) override {
-    const auto launched = CountSubtree([&] { IRVisitor::VisitStmt_(op); });
-    CHECK_SPAN(launched.second == 0, op->span_)
-        << "Graph function '" << func_->name_
-        << "' launches tasks inside a while loop. Its iteration count is a runtime value, so the "
-           "recorded topology would be whatever the first call happened to produce. Move the loop "
-           "outside the Graph function.";
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
