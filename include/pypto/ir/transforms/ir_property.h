@@ -166,6 +166,9 @@ enum class IRProperty : uint64_t {
   RuntimeScopeLifetimeValid,  ///< Orchestration operands respect runtime tensor scope lifetimes
   BackendCapabilitiesValid,   ///< All IR entities are supported by the selected backend.
   SignatureContractValid,     ///< Tensor parameter order, writable return slots, and submit argument coverage
+  AsyncSessionsMaterialized,  ///< Session operands resolve to an earlier make_session Var; after the
+                              ///< pass, submissions carry a matching completion mode, tile waits name
+                              ///< their submitting session, and endpoints match their session's window
   kCount                      ///< Sentinel (must be last)
 };
 
@@ -301,8 +304,8 @@ enum class VerificationLevel {
  * ReturnParamsExplicit, AivSplitValid, AivSplitLoweredValid, TileMemoryInferred, TileOps2D,
  * HardSyncallOccupancyValid, IterArgCarryClassified, RuntimeScopesMaterialized, DistTensorCtxMaterialized,
  * GraphBoundaryLegalized, AccToGmStoreValid, FixpipeEpilogueValid, AccCompactValid, AtomicAddDtypeValid,
- * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance, SignatureContractValid} — lightweight
- * checks that catch the most common IR errors.
+ * AccStorePhaseValid, ClosedTypeSymbols, AsyncHandleProvenance, SignatureContractValid,
+ * AsyncSessionsMaterialized} — lightweight checks that catch the most common IR errors.
  */
 const IRPropertySet& GetVerifiedProperties();
 

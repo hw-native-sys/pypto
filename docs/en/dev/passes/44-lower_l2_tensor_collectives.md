@@ -10,7 +10,7 @@ ordinary task inside the caller's own pipeline.
 It handles `pld.tensor.all_to_all_v` with a compile-time `core_num`, indexed
 all-to-all-v, and the CCU BF16 allgather path described below.
 
-The HOST rail ([`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md))
+The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
 out into one `builtin.tensor.*` chip dispatch *per device*. Each such dispatch is
 a whole extra L2 orchestration task whose only job is to submit one AIV kernel,
@@ -41,7 +41,7 @@ parameter directions into the TensorMap edges that order
 the collective task unordered.
 
 It also runs before
-[`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md), which appends
+[`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md), which appends
 the `CommCtx` arguments the kernel needs (see *ABI* below).
 
 ## Behavior

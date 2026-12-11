@@ -14,7 +14,6 @@
 
 #include <cstddef>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 #include "pypto/ir/expr.h"

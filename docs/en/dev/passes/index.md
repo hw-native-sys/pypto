@@ -86,14 +86,15 @@ Keep the English and Chinese documentation synchronized.
 | 48 | [ExpandManualPhaseFence](48-expand_manual_phase_fence.md) | Compresses profitable full-array `TaskId` dependencies in manual scopes |
 | 49 | [SynthesizeAllReduceSignals](49-synthesize_allreduce_signals.md) | Turns a host allreduce's optional signal into explicit internal signal IR |
 | 50 | [MaterializeCommDomainScopes](50-materialize_comm_domain_scopes.md) | Assembles `WindowBuffer` and `CommDomainScopeStmt` wrappers in each host orchestration body |
-| 51 | [LowerHostTensorCollectives](51-lower_host_tensor_collectives.md) | Rewrites host-level tensor collectives into internal builtin chip dispatches |
-| 52 | [MaterializeDistTensorCtx](52-materialize_dist_tensor_ctx.md) | Materializes an explicit `CommCtx` parameter and argument per `DistributedTensor` |
-| 53 | [LegalizeGraphBoundary](53-legalize_graph_boundary.md) | Hoists the boundary scalars a `Graph` body derives out to its call sites, and rejects boundaries the `host_build_graph` runtime could not record |
-| 54 | [MaterializeRuntimeScopes](54-materialize_runtime_scopes.md) | Inserts AUTO `RuntimeScopeStmt` nodes so orchestration codegen emits `SIMPLER_SCOPE` 1:1 |
-| 55 | [ClassifyIterArgCarry](55-classify_iter_arg_carry.md) | Classifies each orchestration `ForStmt` iter_arg as a trivial alias or a materialised rebind carry |
-| 56 | [InsertCommFence](56-insert_comm_fence.md) | Marks each publishing write (region `system.cacheinvalid` + `system.fence` locally, fence only for a remote write, whole-GM for an opaque one) and each wait (whole-GM `system.cacheinvalid`); the notify itself gets no marker |
-| 57 | [MaterializeValidShapeSymbols](57-materialize_valid_shape_symbols.md) | Turns each device-kernel `valid_shape` symbol the kernel cannot bind into a leading `Scalar[INDEX]` parameter, fed the caller's actual valid extent |
-| 58 | [LowerTileToBuffer](58-lower_tile_to_buffer.md) | Final conversion of selected kernels from planned Tile storage to explicit Buffer operations |
+| 51 | [MaterializeAsyncSessions](51-materialize_async_sessions.md) | Reuses `make_session` results built from the same engine and the same originating window from a dominating region, including into `if` arms and loop bodies |
+| 52 | [LowerHostTensorCollectives](52-lower_host_tensor_collectives.md) | Rewrites host-level tensor collectives into internal builtin chip dispatches |
+| 53 | [MaterializeDistTensorCtx](53-materialize_dist_tensor_ctx.md) | Materializes an explicit `CommCtx` parameter and argument per `DistributedTensor` |
+| 54 | [LegalizeGraphBoundary](54-legalize_graph_boundary.md) | Hoists the boundary scalars a `Graph` body derives out to its call sites, and rejects boundaries the `host_build_graph` runtime could not record |
+| 55 | [MaterializeRuntimeScopes](55-materialize_runtime_scopes.md) | Inserts AUTO `RuntimeScopeStmt` nodes so orchestration codegen emits `SIMPLER_SCOPE` 1:1 |
+| 56 | [ClassifyIterArgCarry](56-classify_iter_arg_carry.md) | Classifies each orchestration `ForStmt` iter_arg as a trivial alias or a materialised rebind carry |
+| 57 | [InsertCommFence](57-insert_comm_fence.md) | Marks each publishing write (region `system.cacheinvalid` + `system.fence` locally, fence only for a remote write, whole-GM for an opaque one) and each wait (whole-GM `system.cacheinvalid`); the notify itself gets no marker |
+| 58 | [MaterializeValidShapeSymbols](58-materialize_valid_shape_symbols.md) | Turns each device-kernel `valid_shape` symbol the kernel cannot bind into a leading `Scalar[INDEX]` parameter, fed the caller's actual valid extent |
+| 59 | [LowerTileToBuffer](59-lower_tile_to_buffer.md) | Final conversion of selected kernels from planned Tile storage to explicit Buffer operations |
 
 ## Outside the default pipeline
 

@@ -97,3 +97,17 @@ target_include_directories(pypto_tile_storage_plan_test PRIVATE ${CMAKE_SOURCE_D
 target_link_libraries(pypto_tile_storage_plan_test PRIVATE pypto_native_objects)
 target_compile_options(pypto_tile_storage_plan_test PRIVATE -UNDEBUG)
 add_test(NAME pypto_tile_storage_plan_test COMMAND pypto_tile_storage_plan_test)
+
+# auto_name_utils.h is header-only, so this needs neither the core library nor Python.
+# It does need libbacktrace: auto_name_utils.h includes pypto/core/error.h, which includes
+# <backtrace.h>. That header is the vendored one, reachable only through the imported
+# libbacktrace target's INTERFACE_INCLUDE_DIRECTORIES -- without the link, the compiler
+# silently resolves <backtrace.h> against its own bundled copy where one exists, and fails
+# outright where it does not. The link also carries the build-order dependency on
+# project_libbacktrace, which generates the header.
+add_executable(pypto_auto_name_reserve_test auto_name_reserve_test.cpp)
+target_include_directories(pypto_auto_name_reserve_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(pypto_auto_name_reserve_test PRIVATE libbacktrace)
+# Keep the assert-based contract checks enabled in release builds as well.
+target_compile_options(pypto_auto_name_reserve_test PRIVATE -UNDEBUG)
+add_test(NAME pypto_auto_name_reserve_test COMMAND pypto_auto_name_reserve_test)

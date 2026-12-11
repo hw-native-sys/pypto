@@ -111,3 +111,7 @@ Capacity validation adds no generated-kernel ABI change; symbolic view/slot
 sizes are checked in host orchestration. Static window declarations are now
 validated at compile time, so an existing program whose window view exceeds its
 backing allocation is rejected instead of compiling. The explicit-session GET path is described above. Tensor-level explicit completion and multi-SGE transfers are future work.
+
+## Session reuse
+
+The compiler may reuse a `pld.system.make_session` result for later calls with the same engine and the same originating window in one function — the distributed tensor the session's context was queried from, so two separate `pld.system.get_comm_ctx(w)` queries on one window share a session. A session is peer-independent, so one session can serve submissions to multiple peers. This optimization removes duplicate constructions without moving a construction site: a session created in a branch or loop remains local to that region, and sessions are not reused across lane-changing scopes or functions. The user still gets one completion event per async submission and must complete each event according to the explicit-session API contract.

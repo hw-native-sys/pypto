@@ -97,6 +97,14 @@ PropertyVerifierPtr CreateTypeCheckPropertyVerifier();
 /// Verify async handle provenance and tile GET completion on the domain-materialized program.
 PropertyVerifierPtr CreateAsyncHandleProvenanceVerifier();
 
+/// Verify the four guarantees `MaterializeAsyncSessions` establishes: every submission and
+/// completion resolves its session operand to an earlier `pld.system.make_session` result; every
+/// tile submission carries a completion mode agreeing with its event's consumer; a tile wait
+/// names the session its transfer was submitted on; and a transfer's remote endpoint resolves to
+/// the same window as its session. "Submission" means any op declaring `set_mutable_session_arg`,
+/// read from the registry, so an op added later is covered without editing this list.
+PropertyVerifierPtr CreateAsyncSessionsMaterializedPropertyVerifier();
+
 /**
  * @brief Factory function for creating no nested call property verifier
  * @return Shared pointer to NoNestedCall PropertyVerifier

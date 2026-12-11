@@ -78,6 +78,7 @@ TENSOR_OPTIMIZATION_PASSES = [
     "ExpandManualPhaseFence",
     "SynthesizeAllReduceSignals",
     "MaterializeCommDomainScopes",
+    "MaterializeAsyncSessions",
     "LowerHostTensorCollectives",
     "MaterializeDistTensorCtx",
     "Simplify",

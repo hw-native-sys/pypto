@@ -9,11 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -22,7 +22,6 @@
 
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
-#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -40,6 +39,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/utils/async_completion.h"
+#include "src/ir/transforms/utils/session_origin.h"
 
 namespace pypto {
 namespace ir {
@@ -50,6 +50,52 @@ using dist_tensor_alias::CtxInheritingArgIndex;
 using dist_tensor_alias::DistParamAliasCollector;
 using dist_tensor_alias::FunctionCtxPlan;
 using dist_tensor_alias::ResolveResultCtxs;
+
+/// Record every `Var` name reachable in a function body.
+///
+/// A synthesized CommCtx binding must collide with nothing the function already uses, and a
+/// name is taken whether an `AssignStmt` bound it, it arrived as a parameter, or it is a loop
+/// carry referenced with no defining statement a definition-only walk would see. The visitor
+/// therefore records every `Var` it reaches rather than only definitions: over-collecting can
+/// only push a synthesized name further from its base, while missing one produces a collision.
+class UsedNameCollector : public IRVisitor {
+ public:
+  explicit UsedNameCollector(std::set<std::string>* names) : names_(names) {}
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (op && op->var_) names_->insert(op->var_->name_hint_);
+    IRVisitor::VisitStmt_(op);
+  }
+
+  // VisitVarLike_, not VisitExpr_(VarPtr): an `IterArg` has its own ObjectKind and would
+  // dispatch past a Var-only override, leaving a loop carry's name unreserved and a
+  // synthesized binding free to collide with it (`.claude/rules/ir-kind-traits.md`).
+  void VisitVarLike_(const VarPtr& op) override {
+    if (op) names_->insert(op->name_hint_);
+    IRVisitor::VisitVarLike_(op);
+  }
+
+ private:
+  std::set<std::string>* names_;
+};
+
+/// The names `func` already occupies, as the `used_names` seed for
+/// `auto_name::ReserveUniqueName`. Scope is one function: a set reused across functions would
+/// reserve against an unrelated scope, which is harmless for correctness but drifts
+/// synthesized names away from their base for no reason.
+[[nodiscard]] std::set<std::string> CollectUsedNames(const FunctionPtr& func) {
+  std::set<std::string> names;
+  if (!func) return names;
+  for (const auto& param : func->params_) {
+    if (param) names.insert(param->name_hint_);
+  }
+  if (func->body_) {
+    UsedNameCollector collector(&names);
+    collector.VisitStmt(func->body_);
+  }
+  return names;
+}
 
 [[nodiscard]] bool IsDistTensor(const ExprPtr& expr) {
   return expr && As<DistributedTensorType>(expr->GetType());
@@ -65,38 +111,6 @@ using dist_tensor_alias::ResolveResultCtxs;
 
 [[nodiscard]] std::string MakeCtxParamBaseName(const VarPtr& dist_param) {
   return auto_name::GetBaseName(dist_param->name_hint_) + "_ctx";
-}
-
-class LocalNameCollector : public IRVisitor {
- public:
-  std::unordered_set<std::string> names;
-
- protected:
-  void VisitStmt_(const AssignStmtPtr& op) override {
-    if (op && op->var_) {
-      names.insert(op->var_->name_hint_);
-    }
-    IRVisitor::VisitStmt_(op);
-  }
-
-  void VisitExpr_(const VarPtr& op) override {
-    if (op) {
-      names.insert(op->name_hint_);
-    }
-    IRVisitor::VisitExpr_(op);
-  }
-};
-
-[[nodiscard]] std::string MakeUniqueName(const std::string& base_name,
-                                         std::unordered_set<std::string>* used_names) {
-  std::string name = base_name;
-  size_t suffix = 1;
-  while (used_names->count(name) != 0) {
-    name = base_name + "_" + std::to_string(suffix);
-    ++suffix;
-  }
-  used_names->insert(name);
-  return name;
 }
 
 /// Host orchestration is the one place where get_comm_ctx is a real runtime
@@ -118,20 +132,16 @@ class LocalNameCollector : public IRVisitor {
   if (func->func_type_ == FunctionType::SIMT) return plan;
   plan.returned_param_indices = return_lineage::ExplicitReturnedParamIndices(func);
   plan.IndexTupleResult(func, program);
-  std::unordered_set<std::string> used_names;
-  for (const auto& param : func->params_) {
-    used_names.insert(param->name_hint_);
-  }
-  LocalNameCollector collector;
-  collector.VisitStmt(func->body_);
-  used_names.insert(collector.names.begin(), collector.names.end());
+  std::set<std::string> used_names = CollectUsedNames(func);
+  auto_name::NameSuffixCursors name_cursors;
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     CHECK_SPAN(!IsHostOrch(func) || !IsA<CommCtxType>(param->GetType()), param->span_)
         << "HOST entry CommCtx parameters are supplied by MaterializeDistTensorCtx";
     if (!As<DistributedTensorType>(param->GetType())) continue;
-    auto ctx = std::make_shared<Var>(MakeUniqueName(MakeCtxParamBaseName(param), &used_names),
-                                     GetCommCtxType(), param->span_);
+    auto ctx = std::make_shared<Var>(
+        auto_name::ReserveUniqueName(MakeCtxParamBaseName(param), used_names, &name_cursors),
+        GetCommCtxType(), param->span_);
     plan.dist_param_indices.push_back(i);
     plan.param_to_ctx[param.get()] = ctx;
   }
@@ -162,22 +172,16 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
 
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
     current_func_ = func;
+    // session_origins_ holds a pointer into definitions_, so it is released first.
+    session_origins_.reset();
     definitions_.reset();
-    submitting_sessions_.clear();
-    handle_contexts_.reset();
-    deferred_transfers_.reset();
     current_plan_ = nullptr;
     current_alias_to_ctx_.clear();
     current_tuple_to_ctx_.clear();
     pending_prefix_.clear();
     can_emit_prefix_ = false;
-    local_ctx_names_.clear();
-    for (const auto& param : func->params_) {
-      local_ctx_names_.insert(param->name_hint_);
-    }
-    LocalNameCollector collector;
-    collector.VisitStmt(func->body_);
-    local_ctx_names_.insert(collector.names.begin(), collector.names.end());
+    local_names_ = CollectUsedNames(func);
+    local_name_cursors_.clear();
     auto it = plans_.find(func->name_);
     if (it != plans_.end()) {
       current_plan_ = &it->second;
@@ -206,10 +210,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
  protected:
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     pending_prefix_.clear();
-    // A shared Call node may be evaluated by multiple SSA definitions with different consumers.
-    current_lhs_ = op->var_.get();
     auto value = VisitExprWithPrefixSynthesis(op->value_);
-    current_lhs_ = nullptr;
     if (pending_prefix_.empty() && value.get() == op->value_.get()) return op;
 
     auto assign = op;
@@ -295,41 +296,13 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
           << (is_put ? "destination " : "source ") << DescribeDistValue(window);
-      // Standalone lowering can see an inline make_session before FlattenCallExpr.
-      // Bind it once so a later event-only wait uses the same mutable session.
-      if (current_lhs_ && !AsVarLike(call->args_[3])) {
-        auto args = call->args_;
-        auto session = std::make_shared<Var>(MakeUniqueName("urma_session", &local_ctx_names_),
-                                             args[3]->GetType(), args[3]->span_);
-        pending_prefix_.push_back(std::make_shared<AssignStmt>(session, args[3], args[3]->span_));
-        args[3] = session;
-        call = std::make_shared<Call>(call->op_, std::move(args), call->kwargs_, call->attrs_,
-                                      call->GetType(), call->span_);
-      }
-      if (current_lhs_) submitting_sessions_[current_lhs_] = call->args_[3];
-      if (!deferred_transfers_) deferred_transfers_ = CollectDeferredTileTransfers(current_func_->body_);
-      auto attrs = call->attrs_;
-      const std::string mode = deferred_transfers_->count(current_lhs_) ? "defer" : "wait";
-      auto entry = std::find_if(attrs.begin(), attrs.end(), [](const auto& attr) {
-        return attr.first == kAttrTileTransferCompletionMode;
-      });
-      if (entry != attrs.end()) {
-        entry->second = mode;
-      } else {
-        attrs.emplace_back(kAttrTileTransferCompletionMode, mode);
-      }
-      return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(attrs), call->GetType(),
-                                    call->span_);
-    }
-
-    if (IsInCoreType(current_func_->func_type_) && IsOp(call, "pld.system.wait_event") &&
-        call->args_.size() == 1) {
-      const auto producer = GetHandleDefinitions().EventProducer(op->args_[0]);
-      auto session = submitting_sessions_.find(AsVarLike(producer.identity).get());
-      if (session != submitting_sessions_.end()) {
-        return std::make_shared<Call>(call->op_, std::vector<ExprPtr>{call->args_[0], session->second},
-                                      call->kwargs_, call->attrs_, call->GetType(), call->span_);
-      }
+      // The session itself -- merging duplicates, stamping the completion mode and giving an
+      // event-only wait its submitting session -- is MaterializeAsyncSessions' responsibility
+      // and is already done by the time this runs. Naming an inline construction is not: that
+      // pass declares NoNestedCalls required, so FlattenCallExpr has already bound every
+      // inline make_session(...) operand to a temporary.
+      // What stays here is the check above, which needs this pass's context plan.
+      return call;
     }
 
     auto callee = ResolveCallee(call->op_);
@@ -442,24 +415,18 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     return *definitions_;
   }
 
-  // Trace the original get_comm_ctx queries to the same parameter identities
-  // used to lower them. A session inherits the window identity of its context.
+  // Trace the original get_comm_ctx queries to the same parameter identities used to lower
+  // them. A session inherits the window identity of its context.
+  //
+  // The walk is shared with MaterializeAsyncSessions (session_origin.h); only the identity
+  // differs. There it is the window parameter's own Var, so two sessions queried separately
+  // from one window key alike; here it is the CommCtx Var this pass is about to materialize.
   VarPtr LookupSessionCtx(const ExprPtr& session) {
-    auto source = [&](const ExprPtr& expr) -> std::pair<const Var*, VarPtr> {
-      auto call = As<Call>(expr);
-      const auto& ctx = IsOp(call, "pld.system.make_session") ? call->args_.front() : expr;
-      auto query = As<Call>(ctx);
-      if (IsOp(query, "pld.system.get_comm_ctx")) return {nullptr, LookupExistingCtx(query->args_.front())};
-      return {AsVarLike(ctx).get(), nullptr};
-    };
-    const auto [var, ctx] = source(session);
-    if (!var) return ctx;
-    if (!handle_contexts_) {
-      handle_contexts_ = GetHandleDefinitions().Values().CommonOrigins<VarPtr>(
-          [](const TypePtr& t) { return IsA<AsyncSessionType>(t) || IsA<CommCtxType>(t); }, source);
+    if (!session_origins_) {
+      session_origins_.emplace(&GetHandleDefinitions(),
+                               [this](const ExprPtr& arg) { return LookupExistingCtx(arg); });
     }
-    auto it = handle_contexts_->find(var);
-    return it == handle_contexts_->end() ? nullptr : it->second;
+    return session_origins_->Of(session);
   }
 
   ExprPtr GetCtxForArg(const ExprPtr& arg, const Span& span) {
@@ -483,8 +450,9 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     if (auto var = AsVarLike(arg)) {
       base_name = auto_name::GetBaseName(var->name_hint_);
     }
-    auto ctx =
-        std::make_shared<Var>(MakeUniqueName(base_name + "_ctx", &local_ctx_names_), GetCommCtxType(), span);
+    auto ctx = std::make_shared<Var>(
+        auto_name::ReserveUniqueName(base_name + "_ctx", local_names_, &local_name_cursors_),
+        GetCommCtxType(), span);
     auto call = OpRegistry::GetInstance().Create("pld.system.get_comm_ctx", {arg}, {}, span);
     pending_prefix_.push_back(std::make_shared<AssignStmt>(ctx, call, span));
     return ctx;
@@ -510,12 +478,12 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   std::unordered_map<const Var*, VarPtr> current_alias_to_ctx_;
   std::unordered_map<const Var*, std::vector<VarPtr>> current_tuple_to_ctx_;
   std::optional<AsyncHandleDefinitions> definitions_;
-  std::unordered_map<const Var*, ExprPtr> submitting_sessions_;
-  std::optional<std::unordered_map<const Var*, VarPtr>> handle_contexts_;
-  const Var* current_lhs_ = nullptr;
-  std::optional<std::unordered_set<const Var*>> deferred_transfers_;
+  std::optional<SessionOrigins> session_origins_;
   std::vector<StmtPtr> pending_prefix_;
-  std::unordered_set<std::string> local_ctx_names_;
+  // Names occupied by the function under rewrite, with the per-base suffix cursors that keep
+  // repeated reservations inside the pass complexity bound. Both are reset per function.
+  std::set<std::string> local_names_;
+  auto_name::NameSuffixCursors local_name_cursors_;
   bool can_emit_prefix_ = false;
 };
 

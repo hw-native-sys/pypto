@@ -2689,6 +2689,12 @@ def test_controlled_scatter_routes_each_submission_and_wait():
 
 
 def test_default_scatter_wait_uses_submitting_session():
+    # The two sessions take their contexts from *different* remote windows. They were once
+    # both built on `src`'s context, which made them interchangeable: MaterializeAsyncSessions
+    # keys reuse on (engine, originating window), so two constructions on one window collapse
+    # to one and the "distinct submitting sessions" assertion below stopped describing
+    # anything. Distinct windows keep the two sessions genuinely distinct, so the
+    # wait-to-submitter binding stays observable.
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2697,13 +2703,15 @@ def test_default_scatter_wait_uses_submitting_session():
             dst: pl.Tensor[[32], pl.FP32],
             second: pl.Tensor[[32], pl.FP32],
             src: pld.DistributedTensor[[32], pl.FP32],
+            second_src: pld.DistributedTensor[[32], pl.FP32],
             out: pl.Out[pl.Tensor[[1], pl.FP32]],
         ):
             ctx = pld.system.get_comm_ctx(src)
+            second_ctx = pld.system.get_comm_ctx(second_src)
             first_session = pld.system.make_session(ctx)
-            second_session = pld.system.make_session(ctx)
+            second_session = pld.system.make_session(second_ctx)
             pair = pld.tile.get_async(dst, 1, src, first_session)
-            second_event = pld.tile.get_async(second, 1, src, second_session)[1]
+            second_event = pld.tile.get_async(second, 1, second_src, second_session)[1]
             pair_alias = pair
             event = pair_alias[1]
             alias = event
