@@ -2455,13 +2455,75 @@ def _comm_domain_errors(program: ir.Program) -> list:
 
 @pytest.mark.parametrize("op_name", ["put_async", "get_async"])
 def test_rdma_tile_requests_one_registered_device_domain(op_name):
-    program = _apply(_build_async_window_program(op_name, 64, 64, engine="RDMA"))
-    scopes = _get_comm_domain_scopes(_get_func(program, "host_orch"))
-    assert len(scopes) == 1
-    assert list(scopes[0].engines) == ["rdma"]
-    assert len(scopes[0].slots) == 2
-    assert all(slot.memory_source == "device" for slot in scopes[0].slots)
-    ir.assert_structural_equal(program, pl.parse_program(str(program)))
+    # Text keeps the operator parameterized; both programs are independently
+    # authored @pl.program classes, with no expected IR derived from the result.
+    Before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
+               src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+        out, event = pld.tile.{op_name}(dst, peer, src, s)
+        pld.system.defer_wait_event(event, s)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, dst: pld.DistributedTensor[[16], pl.FP32],
+             src: pld.DistributedTensor[[16], pl.FP32]):
+        self.kernel(dst, src, 1)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self):
+        a = pld.alloc_window_buffer(64)
+        b = pld.alloc_window_buffer(64)
+        x = pld.window(a, [16], dtype=pl.FP32)
+        y = pld.window(b, [16], dtype=pl.FP32)
+        self.chip(x, y, device=0)
+""")
+    Expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, dst: pld.DistributedTensor[[16], pl.FP32],
+               src: pld.DistributedTensor[[16], pl.FP32], peer: pl.Scalar[pl.INT32]):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+        out, event = pld.tile.{op_name}(dst, peer, src, s)
+        pld.system.defer_wait_event(event, s)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, dst: pld.DistributedTensor[[16], pl.FP32],
+             src: pld.DistributedTensor[[16], pl.FP32]):
+        self.kernel(dst, src, 1)
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host_orch(self):
+        with pl._dump.comm_domain(
+            name="comm_d0", devices=[0], engines=["rdma"],
+            slots=[
+                pl._dump.window_buffer("a__ssa_v0_window", base="a__ssa_v0", size=64,
+                                       memory_source="device"),
+                pl._dump.window_buffer("b__ssa_v0_window", base="b__ssa_v0", size=64,
+                                       memory_source="device"),
+            ],
+        ):
+            a__ssa_v0: pl.Ptr = pl._dump.alloc_window_buffer(64, name="a")
+            b__ssa_v0: pl.Ptr = pl._dump.alloc_window_buffer(64, name="b")
+            x = pl._dump.call(
+                "pld.tensor.window", [a__ssa_v0, [16]],
+                pld.DistributedTensor[[16], pl.FP32, pl._dump.window_ref("a__ssa_v0_window")],
+                kwargs={{"dtype": pl.FP32}},
+            )
+            y = pl._dump.call(
+                "pld.tensor.window", [b__ssa_v0, [16]],
+                pld.DistributedTensor[[16], pl.FP32, pl._dump.window_ref("b__ssa_v0_window")],
+                kwargs={{"dtype": pl.FP32}},
+            )
+            self.chip(x, y, worker=0)
+""")
+    After = _apply(Before)
+    ir.assert_structural_equal(After, Expected)
 
 
 def _build_async_window_program(
