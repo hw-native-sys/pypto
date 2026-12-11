@@ -567,12 +567,30 @@ class TestInsertMxScaleAddr:
             ir.FunctionType.InCore,
         )
         program = ir.Program([func], "mx_parameters", span)
-        if local_payload:
-            after = passes.insert_mx_scale_addr()(program)
-            assert len(self._collect_calls(after, "tile.matmul_mx")) == 1
-        else:
+        if not local_payload:
             with pytest.raises(ValueError, match=f"{side} MX payload supplied as a tile parameter"):
                 passes.insert_mx_scale_addr()(program)
+            return
+
+        a, a_scale, b, b_scale = args
+        left_bind = ir.op.tile.tget_scale_addr(a_scale, a, span)
+        right_bind = ir.op.tile.tget_scale_addr(b_scale, b, span)
+        left_bound = ir.Var("left_bound", left_bind.type, span)
+        right_bound = ir.Var("right_bound", right_bind.type, span)
+        bound_mx = ir.op.tile.matmul_mx(a, left_bound, b, right_bound, span)
+        expected_body = ir.SeqStmts(
+            [
+                branch,
+                ir.AssignStmt(left_bound, left_bind, span),
+                ir.AssignStmt(right_bound, right_bind, span),
+                ir.AssignStmt(ir.Var("c", bound_mx.type, span), bound_mx, span),
+            ],
+            span,
+        )
+        expected = ir.Function("kernel", func.params, [], expected_body, span, ir.FunctionType.InCore)
+        ir.assert_structural_equal(
+            passes.insert_mx_scale_addr()(program), ir.Program([expected], "mx_parameters", span)
+        )
 
     def test_iter_arg_data_and_scale_tiles_are_accepted(self):
         """pl.range init_values carrying data/scale tiles must not InternalError."""

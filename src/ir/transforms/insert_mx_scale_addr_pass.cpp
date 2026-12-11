@@ -85,14 +85,14 @@ class MxParameterStorage : public IRVisitor {
     if (!payload_parameters_.empty()) VisitStmt(func->body_);
   }
 
-  [[nodiscard]] bool ValidPair(const VarPtr& data, const VarPtr& scale) const {
+  [[nodiscard]] bool ValidPair(const VarPtr& data, const VarPtr& scale) {
     if (payload_parameters_.empty()) return true;
     std::vector<Pair> pending{{data.get(), scale.get()}};
     std::set<Pair> visited;
     while (!pending.empty()) {
       auto [d, s] = pending.back();
       pending.pop_back();
-      if (scale_parameters_.count(s) || !visited.emplace(d, s).second) continue;
+      if (scale_parameters_.count(s) || valid_pairs_.count({d, s}) || !visited.emplace(d, s).second) continue;
       const auto di = sources_.find(d);
       const auto si = sources_.find(s);
       if (di == sources_.end() && !payload_parameters_.count(d)) continue;
@@ -109,6 +109,8 @@ class MxParameterStorage : public IRVisitor {
         for (auto value : si->second.values) pending.emplace_back(d, value);
       }
     }
+    // Only a completed walk proves every reachable pair, including cycles.
+    valid_pairs_.insert(visited.begin(), visited.end());
     return true;
   }
 
@@ -118,6 +120,7 @@ class MxParameterStorage : public IRVisitor {
     const Stmt* join;
     std::vector<const Var*> values;
   };
+  std::set<Pair> valid_pairs_;
   std::set<const Var*> scale_parameters_;
   std::set<const Var*> payload_parameters_;
   std::map<const Var*, Sources> sources_;
