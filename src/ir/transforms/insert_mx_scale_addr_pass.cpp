@@ -78,13 +78,14 @@ class MxParameterStorage : public IRVisitor {
       if (!tile) continue;
       const auto space = tile->GetMemorySpace();
       if (space == MemorySpace::Left || space == MemorySpace::Right) payload_parameters_.insert(param.get());
-      if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale)
+      if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
         scale_parameters_.insert(param.get());
+      }
     }
     if (!payload_parameters_.empty()) VisitStmt(func->body_);
   }
 
-  bool ValidPair(const VarPtr& data, const VarPtr& scale) const {
+  [[nodiscard]] bool ValidPair(const VarPtr& data, const VarPtr& scale) const {
     if (payload_parameters_.empty()) return true;
     std::vector<Pair> pending{{data.get(), scale.get()}};
     std::set<Pair> visited;
@@ -99,8 +100,9 @@ class MxParameterStorage : public IRVisitor {
       // Two results/carries of the same join take the same arm/iteration.
       if (di != sources_.end() && si != sources_.end() && di->second.join &&
           di->second.join == si->second.join) {
-        for (size_t i = 0; i < di->second.values.size(); ++i)
+        for (size_t i = 0; i < di->second.values.size(); ++i) {
           pending.emplace_back(di->second.values[i], si->second.values[i]);
+        }
       } else if (di != sources_.end() && (si == sources_.end() || !di->second.join || si->second.join)) {
         for (auto value : di->second.values) pending.emplace_back(value, s);
       } else {
