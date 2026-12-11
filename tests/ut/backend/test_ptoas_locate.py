@@ -509,6 +509,7 @@ def test_native_fp4_probe_caches_success_and_rechecks_replaced_binary(fp4_probe,
     def run(command, **kwargs):
         calls.append(command)
         source = Path(command[-1]).read_text()
+        assert "%a: !A, %as: !AS, %b: !B, %bs: !BS" in source
         assert "pto.tmatmul.mx.acc" in source and "pto.tmatmul.mx.bias" in source
         assert kwargs["timeout"] > 0
         return SimpleNamespace(returncode=0, stdout=_FP4_PROBE_CPP, stderr="")
