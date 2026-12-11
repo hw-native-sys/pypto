@@ -1457,7 +1457,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "platform" in metafunc.fixturenames:
         return
     cli = list(_parse_platform_filter(metafunc.config.getoption("--platform")) or ALL_PLATFORM_IDS)
-    def_markers = list(metafunc.definition.iter_markers(name="platforms"))
+    def_markers = _item_markers(metafunc.definition, "platforms")
     item_filter: set[str] | None = None
     if def_markers:
         item_filter = set(ALL_PLATFORM_IDS)
