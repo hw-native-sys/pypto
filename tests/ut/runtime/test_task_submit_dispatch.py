@@ -451,6 +451,7 @@ def fake_device_queue(tmp_path, monkeypatch):
         'exec bash -c "${10}"\n'
     )
     submit.chmod(0o755)
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(tmp_path))
     monkeypatch.setenv("SUBMIT_LOG", str(submit_log))
     monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PYTHONPATH", str(_ST_DIR.parent) + os.pathsep + os.getenv("PYTHONPATH", ""))
@@ -508,7 +509,9 @@ def test_device_workers_submit_once_and_bind_real_xdist_workers(
     assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
 
 
-def test_a5_workflow_runs_both_suites_in_one_allocation(tmp_path, monkeypatch, fake_device_queue):
+def test_a5_workflow_runs_both_suites_in_one_allocation(
+    tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
+):
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
     job = workflow["jobs"]["onboard-tests-a5"]
     steps = job["steps"]
@@ -517,12 +520,14 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(tmp_path, monkeypatch, f
         assert next(i for i, step in enumerate(steps) if step.get("id") == prepare) < steps.index(onboard)
 
     # Run the workflow body through real pytest/xdist/forked with a tiny mixed suite.
-    (tmp_path / "activate.sh").touch()
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
+    (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
     for name in ("vf", "reg", "cases", "vpto"):
         (tmp_path / name).mkdir()
     (tmp_path / "cases/prepared.json").write_text("[]")
     (tmp_path / "test_ops.py").write_text(
-        "import os\ndef test_operator(test_config):\n"
+        "import os\nfrom pathlib import Path\ndef test_operator(test_config, tmp_path):\n"
+        "    assert tmp_path.is_relative_to(Path(__file__).resolve().parent)\n"
         "    assert test_config.device_id == int(os.environ['TASK_DEVICE'])\n"
     )
     (tmp_path / "vpto/test_suite.py").write_text(
