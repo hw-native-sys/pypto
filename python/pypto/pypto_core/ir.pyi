@@ -445,13 +445,13 @@ class PadValue(enum.Enum):
 class CachePolicy(enum.IntEnum):
     """GM cache policy. Supported modes depend on target and transfer direction.
 
-    L2_BYPASS (legacy BYPASS) is a tile load policy. DCACHE_BYPASS selects the
-    A5 scalar DCache bypass on tensor.read/write. Values are semantic IDs.
+    DEFAULT/BYPASS retain IDs 0/1. The six A5 tile modes use semantic IDs,
+    not raw ISA encodings. KEEP and DROP are load-only. DCACHE_BYPASS applies
+    to A5 scalar GM reads and writes.
     """
 
     DEFAULT = 0
-    L2_BYPASS = 1
-    BYPASS = L2_BYPASS
+    BYPASS = 1
     NORMAL_FIRST_VICTIM = 2
     NORMAL_LAST_VICTIM = 3
     NORMAL_PERSISTENT = 4

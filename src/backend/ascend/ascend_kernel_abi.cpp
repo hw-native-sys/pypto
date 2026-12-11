@@ -51,7 +51,7 @@ class KernelAbiVisitor : public ir::IRVisitor {
         ir::IsOp(call, "tile.get_subblock_idx") || ir::IsOp(call, "buffer.get_subblock_idx");
     if (!abi_.uses_l2_bypass_load && ir::IsOp(call, "tile.load")) {
       abi_.uses_l2_bypass_load =
-          static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kL2Bypass;
+          static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)) == ir::CachePolicy::kBypass;
     }
     if (count_runtime_fifo_) {
       if (ir::IsOp(call, "tile.tpush_to_aic")) {

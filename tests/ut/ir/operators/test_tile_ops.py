@@ -10020,7 +10020,7 @@ def test_dsl_cache_rejects_unrelated_enum_types():
 def test_cache_policy_unifies_all_modes_and_keeps_legacy_values():
     assert {policy.name: int(policy) for policy in pl.CachePolicy} == {
         "DEFAULT": 0,
-        "L2_BYPASS": 1,
+        "BYPASS": 1,
         "NORMAL_FIRST_VICTIM": 2,
         "NORMAL_LAST_VICTIM": 3,
         "NORMAL_PERSISTENT": 4,
@@ -10029,7 +10029,6 @@ def test_cache_policy_unifies_all_modes_and_keeps_legacy_values():
         "NOT_ALLOC_DROP": 7,
         "DCACHE_BYPASS": 8,
     }
-    assert pl.CachePolicy.BYPASS == pl.CachePolicy.L2_BYPASS
     assert not hasattr(pl, "A2A3CachePolicy")
     assert not hasattr(pl, "A5CachePolicy")
     assert not hasattr(pl, "LoadL2Hint")

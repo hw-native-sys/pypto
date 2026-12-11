@@ -429,7 +429,7 @@ def set_cache_policy(tensor: Tensor, policy: CachePolicy) -> None:
 
     Example:
         >>> with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-        ...     pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
+        ...     pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
         ...     c = pl.matmul(a, b, out_dtype=pl.FP32)
         ...     out = pl.assemble(out, c, [0, 0])
     """

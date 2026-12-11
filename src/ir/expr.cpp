@@ -173,7 +173,7 @@ bool IsTileCachePolicy(int policy) {
 }
 
 bool IsNonAllocatingCachePolicy(CachePolicy policy) {
-  return policy == CachePolicy::kL2Bypass || policy == CachePolicy::kNotAllocKeep ||
+  return policy == CachePolicy::kBypass || policy == CachePolicy::kNotAllocKeep ||
          policy == CachePolicy::kNotAllocClean || policy == CachePolicy::kNotAllocDrop;
 }
 
@@ -181,8 +181,8 @@ std::string CachePolicyToString(CachePolicy policy) {
   switch (policy) {
     case CachePolicy::kDefault:
       return "default";
-    case CachePolicy::kL2Bypass:
-      return "l2_bypass";
+    case CachePolicy::kBypass:
+      return "bypass";
     case CachePolicy::kDCacheBypass:
       return "dcache_bypass";
     case CachePolicy::kNormalFirstVictim:
@@ -204,8 +204,8 @@ std::string CachePolicyToString(CachePolicy policy) {
 CachePolicy StringToCachePolicy(const std::string& str) {
   if (str == "default") {
     return CachePolicy::kDefault;
-  } else if (str == "bypass" || str == "l2_bypass") {
-    return CachePolicy::kL2Bypass;
+  } else if (str == "bypass") {
+    return CachePolicy::kBypass;
   } else if (str == "dcache_bypass") {
     return CachePolicy::kDCacheBypass;
   } else if (str == "normal_first_victim") {

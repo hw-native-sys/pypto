@@ -1066,7 +1066,7 @@ def _scalar_access_bundle(program):
     [
         (pl.FP32, pl.CachePolicy.DCACHE_BYPASS, "requires integer GM elements"),
         (pl.INT32, pl.CachePolicy.BYPASS, "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS"),
-        (pl.INT32, pl.CachePolicy.L2_BYPASS, "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS"),
+        (pl.INT32, pl.CachePolicy.BYPASS, "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS"),
         (
             pl.INT32,
             pl.CachePolicy.NOT_ALLOC_KEEP,

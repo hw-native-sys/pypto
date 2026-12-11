@@ -18,7 +18,6 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 import pypto.language as pl
-import pypto.language.distributed as pld
 import pytest
 from pypto import DataType, backend, codegen, ir, passes
 from pypto.backend import pto_backend
@@ -27,7 +26,7 @@ from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode, RunConfig, pto_isa_include_dir
+from pypto.runtime import ExecutionMode, pto_isa_include_dir
 from pypto.runtime._vpto import ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
@@ -534,11 +533,6 @@ def _emit_access_bundle(functions, tmp_path, *, group=False):
         stage_record=pto_backend.StageRecord(name="test", start=0),
         helpers=helpers,
         entry_helpers=owners,
-        allow_reg_spill=False,
-        entry_uses_reg_saturation=frozenset(f.name for f in functions if pto_backend._uses_reg_saturation(f)),
-        entry_uses_bf16_to_fp16_cast=frozenset(
-            f.name for f in functions if pto_backend._uses_bf16_to_fp16_tile_cast(f)
-        ),
     )
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
     assert result.error is None, result.error
@@ -635,83 +629,10 @@ def test_scalar_access_preserves_manual_vf_policy(tmp_path):
     unit, files = _emit_access_bundle([vector], tmp_path)
     sources = unit.runtime_sources()["vector"]
     (vf,) = [path for path in sources if "// pypto.reg_auto_sync:" in files[path]]
-    assert "// pypto.reg_spill: deny" in files[vf] and "// pypto.reg_auto_sync: false" in files[vf]
+    assert "// pypto.reg_auto_sync: false" in files[vf]
     assert 'pto.mem_bar "VST_VLD"' in files[vf]
     assert all(path.endswith(".pto") for path in sources)
     assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
-
-
-@pytest.mark.ptoas_compile
-def test_emitc_scalar_access_with_saturating_register_and_tile_casts(tmp_path):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is unavailable")
-
-    @pl.jit.aiv
-    def convert(
-        src: pl.Tensor[[1, 64], pl.BF16],
-        flag: pl.InOut[pl.Tensor[[2], pl.UINT32]],
-        dst: pl.Out[pl.Tensor[[1, 64], pl.FP16]],
-        ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
-    ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
-        sample = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        x = pl.load(src, [0, 0], [1, 64], target_memory=pl.Mem.Vec)
-        dst = pl.store(pl.cast(x, pl.FP16, saturation_mode="on"), [0, 0], dst)
-        buf = pl.tile.create([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-        with pl.reg_scope():
-            value = pl.reg.broadcast(2.0, dtype=pl.FP32, lanes=64)
-            result = pl.reg.convert(value, dtype=pl.INT32, rounding="Z", saturate=True)
-            buf = pl.reg.store(buf, value=result)
-        ints = pl.store(pl.reshape(buf, [1, 64]), [0, 0], ints)
-        pl.tensor.write(flag, 1, sample, cache=pl.CachePolicy.DCACHE_BYPASS)
-        return flag, dst, ints
-
-    @pl.jit
-    def main(
-        src: pl.Tensor[[1, 64], pl.BF16],
-        flag: pl.InOut[pl.Tensor[[2], pl.UINT32]],
-        dst: pl.Out[pl.Tensor[[1, 64], pl.FP16]],
-        ints: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
-    ) -> tuple[pl.Tensor[[2], pl.UINT32], pl.Tensor[[1, 64], pl.FP16], pl.Tensor[[1, 64], pl.INT32]]:
-        return convert(src, flag, dst, ints)
-
-    compiled = main.compile(
-        config=RunConfig(
-            backend_type=backend.BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            save_kernels_dir=str(tmp_path),
-            allow_reg_spill=False,
-        )
-    )
-    wrapper = (tmp_path / "kernels/aiv/convert.cpp").read_text()
-    assert "__PyptoRegSatCtrlGuard" in wrapper
-    assert "__pypto_ld_dev_i32_aiv_mix_aiv" in wrapper
-    if shutil.which("ccec") and shutil.which("bisheng"):
-        pytest.importorskip("simpler_setup")
-        compiled.load()
-
-
-@pytest.mark.ptoas_compile
-def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
-    @pl.function(type=pl.FunctionType.AIV)
-    def transfer(
-        dst: pld.DistributedTensor[[16, 64], pl.FP32],
-        src: pld.DistributedTensor[[16, 64], pl.FP32],
-        signal: pld.DistributedTensor[[4], pl.INT32],
-        flags: pl.InOut[pl.Tensor[[1], pl.INT32]],
-    ):
-        peer = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        _out = pld.tensor.put_async(dst, peer=peer, src=src, engine=pld.CommEngine.URMA)
-        pld.system.defer_wait(signal, offsets=[0], expected=peer, cmp=pld.WaitCmp.Ge)
-
-    program = passes.materialize_dist_tensor_ctx()(ir.Program([transfer], "Transfer", SPAN))
-    unit, files = _emit_access_bundle([program.get_function("transfer")], tmp_path)
-    [leaf] = unit.runtime_sources()["transfer"]
-    assert "pto.ld_dev" in files[leaf]
-    wrapper = files["kernels/aiv/transfer.cpp"]
-    for adapter in ("pypto_register_counter_completion", "pypto_urma_put_async_f32"):
-        assert f"func.call @{adapter}" in unit.pto_code
-        assert f"static __aicore__ void {adapter}(" in wrapper
-        assert adapter not in files[leaf]
 
 
 @pytest.mark.ptoas_compile

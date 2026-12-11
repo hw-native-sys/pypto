@@ -211,7 +211,7 @@ def load(
         >>> # 2D load
         >>> tile = load(tensor, offsets=[0, 0], shapes=[32, 32])
         >>> # streaming read, no cache reuse expected
-        >>> tile = load(tensor, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
+        >>> tile = load(tensor, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
     """
     if cache is not None and type(cache) not in (CachePolicy, int):
         raise TypeError("load cache must be CachePolicy")

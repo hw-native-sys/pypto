@@ -271,7 +271,7 @@ class Alt:
     assert _program_decls(prog) == [("InCoreScopeStmt", [("b", BYPASS)])]
 
     text = ir.python_print(prog)
-    assert "pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)" in text, text
+    assert "pl.set_cache_policy(b, pl.CachePolicy.BYPASS)" in text, text
     assert "pl.tensor.set_cache_policy(" not in text, text
     assert _program_decls(_reparse(prog)) == _program_decls(prog)
 
@@ -339,7 +339,10 @@ def test_l2_hint_roundtrip(load_hint, store_hint):
             return out
 
     text = ir.python_print(Hinted)
-    assert f"cache=pl.CachePolicy.{load_hint.name}" in text
+    if int(load_hint) > 1:
+        assert f"cache=pl.CachePolicy.{load_hint.name}" in text
+    else:
+        assert f"cache={int(load_hint)}" in text
     assert f"cache=pl.CachePolicy.{store_hint.name}" in text
     ir.assert_structural_equal(Hinted, _reparse(Hinted))
     ir.assert_structural_equal(Hinted, ir.deserialize(ir.serialize(Hinted)))

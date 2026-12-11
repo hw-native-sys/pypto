@@ -214,14 +214,14 @@ OpSupportResult CheckAscendCachePolicySupport(const Backend& backend, ir::CacheP
   if (!ir::IsValidCachePolicy(static_cast<int>(policy))) {
     return Unsupported(backend, "unknown cache policy " + std::to_string(static_cast<unsigned>(policy)));
   }
-  if (policy == Policy::kDefault || (!store && policy == Policy::kL2Bypass)) return Supported();
+  if (policy == Policy::kDefault || (!store && policy == Policy::kBypass)) return Supported();
   if (!backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
     return {OpSupportStatus::Unsupported,
             std::string(store ? "store" : "load") + " cache policy " + ir::CachePolicyToString(policy) +
                 " is only supported on A5; A2/A3 supports load DEFAULT/BYPASS and store DEFAULT"};
   }
   if (store &&
-      (policy == Policy::kL2Bypass || policy == Policy::kNotAllocKeep || policy == Policy::kNotAllocDrop)) {
+      (policy == Policy::kBypass || policy == Policy::kNotAllocKeep || policy == Policy::kNotAllocDrop)) {
     return Unsupported(backend, "store cache policy " + ir::CachePolicyToString(policy));
   }
   return Supported();

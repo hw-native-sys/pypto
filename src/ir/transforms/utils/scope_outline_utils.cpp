@@ -2037,7 +2037,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
       CHECK_SPAN(!IsNonAllocatingCachePolicy(static_cast<CachePolicy>(policy)) || dir == ParamDirection::In,
                  op->span_)
           << "pl.set_cache_policy(" << v->name_hint_ << ", "
-          << (static_cast<CachePolicy>(policy) == CachePolicy::kL2Bypass
+          << (static_cast<CachePolicy>(policy) == CachePolicy::kBypass
                   ? "CachePolicy.BYPASS"
                   : CachePolicyToString(static_cast<CachePolicy>(policy)))
           << ") is not allowed on a tensor this scope writes (" << ParamDirectionToString(dir)

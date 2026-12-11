@@ -1,6 +1,6 @@
 # GM Cache-Access Policy and L2 Hints
 
-Use `cache=pl.CachePolicy.L2_BYPASS` to stream a tile from global memory (GM).
+Use `cache=pl.CachePolicy.BYPASS` to stream a tile from global memory (GM).
 Use `cache=pl.CachePolicy.DCACHE_BYPASS` on an A5 scalar read or write to bypass the core’s DCache.
 Omit `cache` for an ordinary access.
 
@@ -19,9 +19,10 @@ unchanged from the DSL to codegen.
 
 ## Architecture-specific cache policies
 
-The enum has nine distinct values. `L2_BYPASS` (value 1, also spelled `BYPASS`) requests a streaming tile read without L2 allocation. `DCACHE_BYPASS` (value 8) selects an A5 scalar GM access that bypasses the issuing core’s L1 data cache (DCache). Use it on an individual `tensor.read` or `tensor.write`.
+`pl.CachePolicy` is the shared enum for both targets. Its nine members use
+semantic IDs rather than raw ISA encodings.
 
-On A2/A3, only `DEFAULT=0` and `L2_BYPASS=1` are supported. BYPASS adds the
+On A2/A3, only `DEFAULT=0` and `BYPASS=1` are supported. BYPASS adds the
 runtime-provided nocache offset to the load address; no A5 instruction mode is
 selected. Stores support DEFAULT only.
 
@@ -58,7 +59,7 @@ on A2/A3 instead of silently approximating A5 semantics.
 
 ```python
 # A2/A3 uses the runtime nocache address offset.
-streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
+streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
 
 # A5 selects a direction-specific ISA mode.
 retained = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.NORMAL_PERSISTENT)
@@ -118,7 +119,7 @@ class Demo:
     def main(self, a: pl.Tensor[[256, 128], pl.FP32], b: pl.Tensor[[128, 256], pl.FP32],
              out: pl.Out[pl.Tensor[[256, 256], pl.FP32]]) -> pl.Tensor[[256, 256], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-            pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)     # every read of b streams
+            pl.set_cache_policy(b, pl.CachePolicy.BYPASS)     # every read of b streams
             c: pl.Tensor[[256, 256], pl.FP32] = pl.matmul(a, b, out_dtype=pl.FP32)
             out = pl.assemble(out, c, [0, 0])
         return out
@@ -127,7 +128,7 @@ class Demo:
 ### Per-access kwarg
 
 ```python
-tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
+tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
 ```
 
 ## The contract
@@ -168,7 +169,7 @@ single access back into the cache inside a bypassing scope:
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP):
-    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
     hot = pl.load(b, [0, 0], [32, 32], cache=pl.CachePolicy.DEFAULT)  # cached anyway
     rest = pl.load(b, [32, 0], [32, 32])                              # BYPASS (declared)
 ```
@@ -277,7 +278,7 @@ accepts:
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
     ...
 ```
 

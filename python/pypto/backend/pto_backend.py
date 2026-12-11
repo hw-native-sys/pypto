@@ -2330,8 +2330,10 @@ class _CodegenUnit:
     allow_reg_spill: bool = True
 
     def runtime_sources(self) -> dict[str, list[str]]:
-        paths = {h.symbol: f"vpto/{self.name}/{h.symbol}.pto" for h in self.helpers}
-        return {f.name: [paths[symbol] for symbol in self.entry_helpers.get(f.name, [])] for f in self.funcs}
+        return {
+            entry: [f"vpto/{self.name}/{symbol}.pto" for symbol in symbols]
+            for entry, symbols in self.entry_helpers.items()
+        }
 
 
 @dataclass

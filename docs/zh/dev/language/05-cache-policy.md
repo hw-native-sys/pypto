@@ -1,6 +1,6 @@
 # GM 缓存访问策略与 L2 Hint
 
-用 `cache=pl.CachePolicy.L2_BYPASS` 从全局内存（GM）流式读取一个 tile。
+用 `cache=pl.CachePolicy.BYPASS` 从全局内存（GM）流式读取一个 tile。
 A5 标量读写用 `cache=pl.CachePolicy.DCACHE_BYPASS` 绕过本核 DCache。省略 `cache` 使用普通访存。
 
 该策略是*作者声明的契约（contract）*，绝不是编译器推断出来的提示（hint）。因此它必须
@@ -14,9 +14,9 @@ A5 标量读写用 `cache=pl.CachePolicy.DCACHE_BYPASS` 绕过本核 DCache。�
 
 ## 按架构区分缓存策略
 
-枚举有九个不同的值。`L2_BYPASS`（值 1，旧名 `BYPASS`）用于不在 L2 分配缓存行的 tile 读取。`DCACHE_BYPASS`（值 8）用于 A5 标量 GM 访存，绕过发起核的 L1 数据缓存（DCache）。在每条 `tensor.read` 或 `tensor.write` 上指定该策略。
+两种架构统一使用 `pl.CachePolicy`。枚举包含九个成员，其值为语义 ID，不能直接用作 ISA 编码。
 
-A2/A3 只支持 `DEFAULT=0` 和 `L2_BYPASS=1`。BYPASS 将运行时取得的 nocache offset
+A2/A3 只支持 `DEFAULT=0` 和 `BYPASS=1`。BYPASS 将运行时取得的 nocache offset
 加到 load 地址上，不选择 A5 指令模式；store 只支持 DEFAULT。
 
 A5 支持以下六种模式，由后端按 load/store 方向转换成 PTO-ISA 编码。
@@ -48,7 +48,7 @@ A2/A3 的 load DEFAULT/BYPASS 保留原实现：BYPASS 将运行时 nocache offs
 
 ```python
 # A2/A3 uses the runtime nocache address offset.
-streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
+streamed = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
 
 # A5 selects a direction-specific ISA mode.
 retained = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.NORMAL_PERSISTENT)
@@ -86,7 +86,7 @@ store 的 phase、atomic、ReLU 和量化参数保持不变。单独调用 PTOAS
 
 | 书写面 | 粒度 | 写法 | 适用场景 |
 | ------ | ---- | ---- | -------- |
-| `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内对 `t` 的每一次读取 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
+| `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内从 `t` 读取 tile 的操作 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
 | `pl.load(..., cache=policy)` | 单次读取 | load 上的一个 kwarg | Tile 编程 —— 该次访问本来就由你显式写出 |
 | `pl.store(..., cache=policy)` | 单次写入 | store 上的一个 kwarg | 显式配置 A5 store 缓存策略 |
 | `pl.tensor.read/write(..., cache=policy)` | 单个 GM 元素 | 标量访问上的关键字参数 | 在 A5 上用 `DEFAULT` 经过标量 DCache，用 `DCACHE_BYPASS` 绕过它 |
@@ -103,7 +103,7 @@ class Demo:
     def main(self, a: pl.Tensor[[256, 128], pl.FP32], b: pl.Tensor[[128, 256], pl.FP32],
              out: pl.Out[pl.Tensor[[256, 256], pl.FP32]]) -> pl.Tensor[[256, 256], pl.FP32]:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-            pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)     # every read of b streams
+            pl.set_cache_policy(b, pl.CachePolicy.BYPASS)     # every read of b streams
             c: pl.Tensor[[256, 256], pl.FP32] = pl.matmul(a, b, out_dtype=pl.FP32)
             out = pl.assemble(out, c, [0, 0])
         return out
@@ -112,7 +112,7 @@ class Demo:
 ### 单次访问的 kwarg
 
 ```python
-tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.L2_BYPASS)
+tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
 ```
 
 ## 契约
@@ -150,7 +150,7 @@ CachePolicy store 模式中显式选择。
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP):
-    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
     hot = pl.load(b, [0, 0], [32, 32], cache=pl.CachePolicy.DEFAULT)  # cached anyway
     rest = pl.load(b, [32, 0], [32, 32])                              # BYPASS (declared)
 ```
@@ -246,7 +246,7 @@ pl.set_cache_policy(b, BYPASS)                 statement, consumed at parse
 
 ```python
 with pl.at(level=pl.Level.CORE_GROUP, name_hint="mm"):
-    pl.set_cache_policy(b, pl.CachePolicy.L2_BYPASS)
+    pl.set_cache_policy(b, pl.CachePolicy.BYPASS)
     ...
 ```
 
