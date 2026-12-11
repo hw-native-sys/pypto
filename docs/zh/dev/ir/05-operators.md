@@ -627,6 +627,7 @@ SHARED，两个 kernel 中都会出现。屏障在 **`pl.pipeline` 内被拒绝*
 | `system.task_is_valid` | 测试某个 `TASK_ID` 值是否为有效（非哨兵）handle | 无；唯一位置参数是 TaskId Var |
 | `system.available_cluster_count` | 本次运行的 MIX cluster（= AIC）数，由设备读回。结果为 `Scalar[INT32]` | 无 |
 | `system.available_aiv_count` | 本次运行的独立 AIV 核数，由设备读回。结果为 `Scalar[INT32]` | 无 |
+| `system.assert` | 运行期断言。接受一个 `Scalar[BOOL]` 断言表达式；在运行期为 false 时，orchestration codegen 会发出 `rt_report_fatal(code, "%s", message)`，runtime 锁定 `SIMPLER_ERROR_INVALID_ARGS`，之后所有 submit / scope 边界都变为 no-op。必传 kwargs：`message`（字符串）和 `code`（命名 `SIMPLER_ERROR_*` 常量的 C 标识符）。供下沉 pass 在计算动态启动参数的表达式旁边加校验（RFC #2521 §12.3）。 | `message`, `code` |
 
 显式 flag 调用的结果为 `UnknownType`，并作为 `EvalStmt(Call)` 保留。
 `src_pipe` 与 `dst_pipe` 必须是不同的具体 `PipeType` 值（不能是 `ALL`）。

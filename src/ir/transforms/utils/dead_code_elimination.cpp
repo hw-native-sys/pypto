@@ -100,7 +100,10 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
         // Session initialization and completion handoff are also observable.
         validated("pld.system.make_session"), validated("pld.tensor.get_async_event"),
         validated("pld.tile.get_async"), validated("pld.tile.put_async"), validated("pld.system.wait_event"),
-        validated("pld.system.defer_wait_event")};
+        validated("pld.system.defer_wait_event"),
+        // Raises rt_report_fatal when the predicate is false: observable even
+        // though no result Var is bound.
+        validated("system.assert")};
   }();
   // A Submit launches an asynchronous task — intrinsically side-effecting
   // regardless of the kernel's body. Short-circuit so a Submit assignment is
