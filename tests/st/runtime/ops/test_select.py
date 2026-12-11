@@ -434,5 +434,82 @@ def test_nan_comparison_contract(case_run):
     case_run.assert_passed()
 
 
+def _register_select_case(dtype, torch_dtype, lanes, offset=0):
+    @pl.jit.incore
+    def body(
+        src: pl.Tensor[[1, lanes], dtype], dst: pl.Out[pl.Tensor[[7, lanes], dtype]]
+    ) -> pl.Tensor[[7, lanes], dtype]:
+        tile = pl.load(src, [0, 0], [1, lanes], target_memory=pl.Mem.Vec)
+        flat = pl.reshape(tile, [lanes])
+        result = pl.tile.full([7 * lanes], dtype=dtype, value=0)
+        with pl.reg_scope():
+            v = pl.reg.load(flat, lanes=lanes)
+            shift = pl.select(v > 1, v - 1, 0)
+            positive = pl.select(v < 0, 0, v)
+            clamp = pl.select(v < -2, -2, pl.select(v > 2, 2, v))
+            # A NaN in either operand of != selects the finite sentinel.
+            ne = pl.select(v != v, 7, v)  # noqa: PLR0124 — exercise the NaN comparison contract
+            result = pl.reg.store(result, 0, shift)
+            result = pl.reg.store(result, lanes, positive)
+            result = pl.reg.store(result, 2 * lanes, clamp)
+            result = pl.reg.store(result, 3 * lanes, ne)
+            result = pl.reg.store(result, 4 * lanes, pl.select(v == 0, v, 7))
+            result = pl.reg.store(result, 5 * lanes, pl.select(v <= 0, v, 7))
+            result = pl.reg.store(result, 6 * lanes, pl.select(v >= 0, v, 7))
+        pl.store(pl.reshape(result, [7, lanes]), [0, 0], dst)
+        return dst
+
+    @pl.jit
+    def kernel(
+        src: pl.Tensor[[1, lanes], dtype], dst: pl.Out[pl.Tensor[[7, lanes], dtype]]
+    ) -> pl.Tensor[[7, lanes], dtype]:
+        return body(src, dst)
+
+    src = _source(1, lanes, torch_dtype) + offset
+    if torch_dtype.is_floating_point and offset == 0:
+        src[:, ::7] = float("nan")
+
+    def golden(tensors):
+        v = tensors["src"]
+        return torch.cat(
+            (
+                torch.where(v > 1, v - 1, 0),
+                torch.where(v < 0, 0, v),
+                v.clamp(-2, 2),
+                torch.where(torch.isnan(v), 7, v),
+                torch.where(v == 0, v, 7),
+                torch.where(v <= 0, v, 7),
+                torch.where(v >= 0, v, 7),
+            )
+        )
+
+    def compare(actual, expected):
+        torch.testing.assert_close(actual["dst"], expected["dst"], rtol=0, atol=0, equal_nan=True)
+
+    return st.case(
+        kernel,
+        src,
+        torch.zeros(7, lanes, dtype=torch_dtype),
+        name=f"register_select_{torch_dtype}_{lanes}_{offset}",
+        golden=golden,
+        compare=compare,
+    )
+
+
+@pytest.mark.platforms("a5", reason="register select requires A5 VMI instructions")
+@st.cases(
+    _register_select_case(pl.FP32, torch.float32, 128),
+    _register_select_case(pl.FP32, torch.float32, 256, offset=12),
+    _register_select_case(pl.FP32, torch.float32, 256, offset=-12),
+    _register_select_case(pl.FP16, torch.float16, 256),
+    _register_select_case(pl.BF16, torch.bfloat16, 256),
+    _register_select_case(pl.INT32, torch.int32, 128),
+    _register_select_case(pl.INT16, torch.int16, 256),
+    _register_select_case(pl.INT8, torch.int8, 512),
+)
+def test_register_select_a5(case_run):
+    case_run.assert_passed()
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

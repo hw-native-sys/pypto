@@ -13,7 +13,7 @@ will place and schedule for you. `pl.tile.add` names an operation on a buffer yo
 placed.
 
 `pl.*` is neither. It is a **dispatcher**: it inspects the argument types and forwards to
-the tensor or tile implementation. It is not a third level, and it adds no semantics of
+the matching implementation. It is not a third level, and it adds no semantics of
 its own.
 
 That gives the rule:
@@ -33,9 +33,16 @@ still correct if the surrounding code later descends to tile level.
 
 | Namespace | Operates on | Who chooses placement |
 | --------- | ----------- | --------------------- |
-| `pl.*` | `Tensor` or `Tile` — dispatched by argument type | Depends on what it dispatched to |
+| `pl.*` | `Tensor`, `Tile`, or a register mask for `select` | Depends on what it dispatched to |
 | `pl.tensor.*` | `Tensor` (DDR) | The compiler |
 | `pl.tile.*` | `Tile` (on-chip) | You |
+
+`pl.select(condition, true_value, false_value)` dispatches on the condition. A packed
+Tile predicate from `pl.tile.cmp` or `pl.tile.cmps` calls `pl.tile.select` and
+preserves the value tile's valid extents. A MaskReg inside `pl.reg_scope()` calls
+`pl.reg.select`. At least one branch must be a tile or vector at the selected level.
+Either side can take a constant scalar. Register selection also accepts runtime
+scalars of the vector dtype. Both branches are evaluated.
 
 Three further namespaces are not levels but families:
 

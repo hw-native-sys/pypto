@@ -18,7 +18,9 @@ from pypto.ir import IRBuilder
 from pypto.ir import op as ir_op
 from pypto.ir.printer import python_print
 from pypto.ir.type import _merge_annotation_metadata  # noqa: PLC2701
+from pypto.ir.utils import use_parser_span
 from pypto.language.distributed import op as _dsl_pld
+from pypto.language.op import reg_ops
 from pypto.language.typing.dynamic import DynVar, dynamic
 from pypto.pypto_core import DataType, ir
 
@@ -103,6 +105,83 @@ OMIT_ATTR: Any = object()
 #                         be a bare ``...``, so there is nowhere to put a
 #                         prologue in the first place)
 DECORATOR_ONLY_FUNC_ATTRS: frozenset[str] = frozenset({AUTO_SCOPE_ATTR, EXTERNAL_SOURCE_ATTR})
+
+
+# Scalar-left comparisons use the second predicate after swapping the operands.
+_REG_PREDICATES: dict[type[ast.cmpop], tuple[str, str]] = {
+    ast.Eq: ("eq", "eq"),
+    ast.NotEq: ("ne", "ne"),
+    ast.Lt: ("lt", "gt"),
+    ast.LtE: ("le", "ge"),
+    ast.Gt: ("gt", "lt"),
+    ast.GtE: ("ge", "le"),
+}
+_REG_ARITHMETIC = {ast.Add: reg_ops.add, ast.Sub: reg_ops.sub, ast.Mult: reg_ops.mul, ast.Div: reg_ops.div}
+_REG_MASK_LOGIC = {ast.BitAnd: reg_ops.mask_and, ast.BitOr: reg_ops.mask_or, ast.BitXor: reg_ops.mask_xor}
+_REG_BITWISE = {
+    ast.BitAnd: reg_ops.bitwise_and,
+    ast.BitOr: reg_ops.bitwise_or,
+    ast.BitXor: reg_ops.bitwise_xor,
+    ast.LShift: reg_ops.shift_left,
+    ast.RShift: reg_ops.shift_right,
+}
+
+
+def _reg_compare(op: ast.cmpop, left: ir.Expr, right: ir.Expr, dtype: DataType, lanes: int) -> ir.Expr:
+    predicates = _REG_PREDICATES.get(type(op))
+    if predicates is None:
+        raise TypeError(f"Unsupported VecReg comparison {type(op).__name__}")
+    predicate, reversed_predicate = predicates
+    if not isinstance(left.type, ir.RegType):
+        left, right = right, left
+        predicate = reversed_predicate
+    # PTOAS 0.80 aliases ne and one. Complement ordered equality to include unordered lanes.
+    invert = dtype.is_float() and predicate == "ne"
+    if dtype.is_float():
+        predicate = "oeq" if invert else "o" + predicate
+    seed = reg_ops.full_mask(lanes=lanes)
+    compare = reg_ops.compare if isinstance(right.type, ir.RegType) else reg_ops.compares
+    mask = compare(left, right, seed, predicate=predicate)
+    return (reg_ops.mask_not(mask) if invert else mask).unwrap()
+
+
+def _as_vector(arg: ir.Expr, dtype: DataType, lanes: int) -> ir.Expr:
+    if isinstance(arg.type, ir.RegType):
+        return arg
+    if not isinstance(arg.type, ir.ScalarType):
+        raise TypeError("Register arithmetic requires VecReg or scalar operands")
+    return reg_ops.broadcast(arg, lanes=lanes, dtype=dtype).unwrap()
+
+
+def _reg_operator(
+    op: ast.operator | ast.cmpop | ast.unaryop, left: ir.Expr, right: ir.Expr | None
+) -> ir.Expr:
+    operands = (left,) if right is None else (left, right)
+    registers = [arg.type for arg in operands if isinstance(arg.type, ir.RegType)]
+    kind = type(op)
+    if any(reg.kind == ir.RegKind.MaskReg for reg in registers):
+        if len(registers) == len(operands) and all(reg.kind == ir.RegKind.MaskReg for reg in registers):
+            if isinstance(op, ast.Invert):
+                return reg_ops.mask_not(left).unwrap()
+            if kind in _REG_MASK_LOGIC and right is not None:
+                return _REG_MASK_LOGIC[kind](left, right).unwrap()
+        raise TypeError("MaskReg operands support mask logic (&, |, ^, ~ or pl.reg.mask_* operations)")
+    if any(reg.kind != ir.RegKind.VecReg for reg in registers):
+        raise TypeError("Register operators require VecReg or MaskReg operands")
+    dtype, lanes = registers[0].dtype, registers[0].shape
+    assert dtype is not None and lanes is not None  # VecReg geometry
+    if right is None:
+        if isinstance(op, ast.USub):
+            return reg_ops.neg(left).unwrap()
+        if isinstance(op, ast.Invert):
+            return reg_ops.bitwise_not(left).unwrap()
+    elif isinstance(op, ast.cmpop):
+        return _reg_compare(op, left, right, dtype, lanes)
+    elif kind in _REG_ARITHMETIC:
+        return _REG_ARITHMETIC[kind](_as_vector(left, dtype, lanes), _as_vector(right, dtype, lanes)).unwrap()
+    elif kind in _REG_BITWISE and len(registers) == 2:
+        return _REG_BITWISE[kind](left, right).unwrap()
+    raise TypeError(f"Unsupported VecReg operator {kind.__name__} for these operands")
 
 
 class ASTParser:
@@ -1913,6 +1992,18 @@ class ASTParser:
                 return False
         return True
 
+    def _parse_reg_operator(
+        self, op: ast.operator | ast.cmpop | ast.unaryop, left: ir.Expr, right: ir.Expr | None, span: ir.Span
+    ) -> ir.Expr:
+        self.regions.require_reg_scope(span)
+        with use_parser_span(span):
+            try:
+                return _reg_operator(op, left, right)
+            except (TypeError, ValueError) as exc:
+                raise ParserTypeError(
+                    concise_error_message(exc, strip_trailing_span=True), span=span
+                ) from exc
+
     def parse_binop(self, binop: ast.BinOp) -> ir.Expr:
         """Parse binary operation.
 
@@ -1935,6 +2026,9 @@ class ASTParser:
         span = self.span_tracker.get_span(binop)
         left = self.parse_expression(binop.left)
         right = self.parse_expression(binop.right)
+
+        if isinstance(left.type, ir.RegType) or isinstance(right.type, ir.RegType):
+            return self._parse_reg_operator(binop.op, left, right, span)
 
         op_map = {
             ast.Add: ir.add,
@@ -1981,6 +2075,9 @@ class ASTParser:
         left = self.parse_expression(compare.left)
         right = self.parse_expression(compare.comparators[0])
 
+        if isinstance(left.type, ir.RegType) or isinstance(right.type, ir.RegType):
+            return self._parse_reg_operator(compare.ops[0], left, right, span)
+
         op_map = {
             ast.Eq: ir.eq,
             ast.NotEq: ir.ne,
@@ -2020,6 +2117,9 @@ class ASTParser:
 
         span = self.span_tracker.get_span(unary)
         operand = self.parse_expression(unary.operand)
+
+        if isinstance(operand.type, ir.RegType):
+            return self._parse_reg_operator(unary.op, operand, None, span)
 
         op_map = {
             ast.USub: ir.neg,
@@ -2072,6 +2172,9 @@ class ASTParser:
             )
         ir_op = op_map[op_type]
         values = [self.parse_expression(v) for v in boolop.values]
+        if any(isinstance(value.type, ir.RegType) for value in values):
+            self.regions.require_reg_scope(span)
+            raise ParserTypeError("Use & or | for lane-wise MaskReg logic", span=span)
         result = values[0]
         for val in values[1:]:
             result = ir_op(result, val, span)

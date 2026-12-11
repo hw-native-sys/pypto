@@ -85,6 +85,7 @@ __all__ = [
     "col_argmin",
     "cast",
     "cmp",
+    "select",
     "and_",
     "ands",
     "or_",
@@ -117,7 +118,8 @@ from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
 from pypto.pypto_core.ir import AccPhase, AtomicType, CompactMode, PadValue, TensorLayout
 
-from ..typing import BoolLike, IntLike, Scalar, Tensor, Tile
+from ..typing import BoolLike, IntLike, Reg, Scalar, Tensor, Tile
+from . import reg_ops as _reg
 from . import tensor_ops as _tensor
 from . import tile_ops as _tile
 
@@ -145,6 +147,8 @@ def _raise_type_dispatch_error(op_name: str, *args: object) -> NoReturn:
     has_tensor = any(isinstance(a, Tensor) for a in args)
     has_tile = any(isinstance(a, Tile) for a in args)
     types = ", ".join(type(a).__name__ for a in args)
+    if op_name == "select":
+        raise TypeError(f"{qualified}: expected a MaskReg or Tile condition, got ({types})")
     if has_tensor and has_tile:
         raise TypeError(
             f"{qualified}: cannot mix Tensor and Tile arguments "
@@ -1781,6 +1785,41 @@ def cast(
         dtype = DataType(target_type) if isinstance(target_type, int) else target_type  # type: ignore[reportCallIssue]
         return Scalar(expr=_ir_core.cast(_to_scalar_expr(input), dtype))
     raise TypeError(f"pl.cast: expected Tensor, Tile, or Scalar, got {type(input).__name__}")
+
+
+@overload
+def select(
+    condition: Reg,
+    true_value: Reg | Scalar | _ir_core.Expr | int | float,
+    false_value: Reg | Scalar | _ir_core.Expr | int | float,
+) -> Reg: ...
+
+
+@overload
+def select(
+    condition: Tile,
+    true_value: Tile | Scalar | _ir_core.Expr | int | float,
+    false_value: Tile | Scalar | _ir_core.Expr | int | float,
+) -> Tile: ...
+
+
+def select(condition: object, true_value: Any, false_value: Any) -> Reg | Tile:
+    """Choose a value per lane using a register comparison or a packed Tile predicate.
+
+    At least one branch must be a vector or tile. A register scalar branch can
+    be a literal or a runtime scalar matching the vector dtype. A tile scalar
+    branch must be constant. Both branches are evaluated.
+    """
+    if isinstance(condition, Reg):
+        reg_type = condition.unwrap().type
+        if not isinstance(reg_type, _ir_core.RegType) or reg_type.kind != _ir_core.RegKind.MaskReg:
+            raise TypeError(
+                "pl.select requires a MaskReg condition. Compare first to produce a predicate mask."
+            )
+        return _reg.select(condition, true_value, false_value)
+    if isinstance(condition, Tile):
+        return _tile.select(condition, true_value, false_value)
+    _raise_type_dispatch_error("select", condition, true_value, false_value)
 
 
 @overload
