@@ -182,7 +182,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
   `ExchangeBarrier` 上（表现为挂死，而非拒绝）。因此本 pass 沿着所有可能到达的值（赋值、
   循环携带值以及 `if`/`for`/`while` 的结果；循环结果还会追溯其初值，因为零次迭代的循环
   返回的就是初值）追溯调用中按原样书写的每个操作数，并采用
-  **白名单**：参数、窗口、`tensor.create` 以及 `pl.submit` 交由运行期分配的 Out 是行主序的根；
+  **白名单**：参数、窗口及 `tensor.create` 是行主序的根；
   `reshape`、`view`、`set_validshape`、`assemble`（其目标）、collective 的结果（其目标）、
   kernel 或 `pl.submit` 的结果或其元组元素（其返回的实参）以及仅收窄静态形状 tensor 首维的切片
   会被继续追溯到其来源；其余一律拒绝，包括 `tensor.transpose` 及其他任何切片；链上任何非 ND

@@ -183,12 +183,12 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& op) override {
-    RecordCall(op->op_, op->args_, false);
+    RecordCall(op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
 
   void VisitExpr_(const SubmitPtr& op) override {
-    RecordCall(op->op_, op->args_, true);
+    RecordCall(op->op_, op->args_);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -204,44 +204,26 @@ class ScalarOffsetFactStore::Collector : public IRVisitor {
 
   struct CalleeSources {
     FunctionPtr function;
-    size_t ctx_count = 0;
-    size_t shortest_prefix = 0;
     bool malformed = false;
   };
 
-  void RecordCall(const OpPtr& op, const std::vector<ExprPtr>& args, bool is_submit) {
+  void RecordCall(const OpPtr& op, const std::vector<ExprPtr>& args) {
     auto global = As<GlobalVar>(op);
     if (!global) return;
     auto [it, inserted] = callees_.try_emplace(global->name_);
     auto& callee = it->second;
     if (inserted) {
       callee.function = program_->GetFunction(global->name_);
-      if (callee.function) {
-        const auto& params = callee.function->params_;
-        for (auto p = params.rbegin(); p != params.rend() && *p && IsA<CommCtxType>((*p)->GetType()); ++p) {
-          ++callee.ctx_count;
-        }
-        callee.shortest_prefix = params.size() - callee.ctx_count;
-      }
     }
     if (!callee.function || callee.malformed) return;
     const auto& params = callee.function->params_;
-    if (args.size() > params.size() || (!is_submit && args.size() != params.size()) ||
-        args.size() < callee.ctx_count) {
+    if (args.size() != params.size()) {
       for (const auto& param : params) RecordSource(param, nullptr);
       callee.malformed = true;
       return;
     }
 
-    // A Submit may omit runtime-allocated outputs just before its CommCtx suffix.
-    // Across all sites, visit each omitted parameter at most once, even for
-    // repeated launches with a large output gap. For Call the gap is zero.
-    const size_t prefix = args.size() - callee.ctx_count;
-    const size_t gap = params.size() - args.size();
-    for (size_t i = prefix; i < callee.shortest_prefix; ++i) RecordSource(params[i], nullptr);
-    callee.shortest_prefix = std::min(callee.shortest_prefix, prefix);
-    for (size_t i = 0; i < prefix; ++i) RecordSource(params[i], args[i]);
-    for (size_t i = prefix; i < args.size(); ++i) RecordSource(params[i + gap], args[i]);
+    for (size_t i = 0; i < args.size(); ++i) RecordSource(params[i], args[i]);
   }
 
   const Function* current_function_ = nullptr;

@@ -93,11 +93,7 @@ ProgramPtr MaterializeWrapperDirections(const ProgramPtr& program) {
 }
 
 /// Uniform view of a call-like expression's positional args for direction
-/// analysis. Both Call and Submit use identity positional mapping
-/// (args_[i] ↔ callee->params_[i]) and differ only in *coverage*: Call is
-/// exact, Submit is bounded by ``args_.size() <= params_.size()``. See the
-/// canonical statement on Submit::args_ in include/pypto/ir/expr.h for the
-/// region breakdown; this pass only needs the bound.
+/// analysis. Both kinds bind every argument positionally.
 struct CallLikeArgs {
   std::vector<ExprPtr> args;
   OpPtr op;
@@ -391,10 +387,7 @@ class CallDirectionMutator : public IRMutator {
     auto base = IRMutator::VisitExpr_(op);
     auto call = As<Call>(base);
     if (!call) return base;
-    // Call path: args_[i] ↔ params_[i] with full coverage. Submit takes a
-    // separate visitor below purely because its coverage is bounded rather
-    // than exact — its args_ still include caller-allocated Out params.
-    auto dirs = DeriveDirectionsForCallLike(call, op.get(), /*is_submit=*/false);
+    auto dirs = DeriveDirectionsForCallLike(call, op.get());
     if (!dirs) return call;
     auto new_attrs = WithArgDirectionsAttr(call->attrs_, std::move(*dirs));
     return std::make_shared<Call>(call->op_, call->args_, call->kwargs_, std::move(new_attrs),
@@ -412,13 +405,6 @@ class CallDirectionMutator : public IRMutator {
     // scalar return). Keeping the Submit makes the printer emit `pl.submit(...)`
     // — which round-trips — and post-DeriveCallDirections consumers funnel
     // through SubmitToCallView wherever they need the Call-shaped view.
-    //
-    // Submit's args_ may cover fewer than the callee's full param list, so
-    // derivation threads the bounded-coverage rule through
-    // DeriveDirectionsForCallLike via is_submit. Note the args it *does* carry
-    // include caller-allocated Out params — coverage is bounded, not
-    // direction-filtered. See the canonical statement on Submit::args_ in
-    // include/pypto/ir/expr.h.
     auto base = IRMutator::VisitExpr_(op);
     auto submit = std::static_pointer_cast<const Submit>(base);
     // SubmitToCallView yields the Call-shaped view used *only* to inspect args
@@ -429,7 +415,7 @@ class CallDirectionMutator : public IRMutator {
     // Pass the ORIGINAL Submit's pointer as the identity key so
     // first_writer_roots_ — populated by AnalyzeCall against the Submit —
     // actually matches.
-    auto dirs = DeriveDirectionsForCallLike(view, op.get(), /*is_submit=*/true);
+    auto dirs = DeriveDirectionsForCallLike(view, op.get());
     if (!dirs) return submit;
     auto new_attrs = WithArgDirectionsAttr(submit->attrs_, std::move(*dirs));
     return std::make_shared<Submit>(submit->op_, submit->args_, submit->deps_, submit->kwargs_,
@@ -438,14 +424,6 @@ class CallDirectionMutator : public IRMutator {
   }
 
   /// Shared core that derives the ArgDirection vector for a Call-shaped node.
-  /// Args use identity positional mapping in both kinds (args_[i] ↔
-  /// callee->params_[i]); the kinds differ only in coverage. The size check is
-  /// relaxed to `<=` for Submit, whose args_ need not cover every callee param
-  /// (see Submit::args_ in include/pypto/ir/expr.h). For Call we require full
-  /// positional 1:1. Directions are derived only for the args carried — which
-  /// is every arg the node has, so the result always satisfies the
-  /// ValidateArgDirectionsAttr size contract.
-  ///
   /// `identity_key` is the address of the original IR node (Call::get() or
   /// Submit::get()) used to look up first_writer_roots_; we don't key off the
   /// `call` argument here because the Submit path passes a SubmitToCallView
@@ -455,8 +433,7 @@ class CallDirectionMutator : public IRMutator {
   /// in its own kind (Call → Call, Submit → Submit) so Submit-ness is preserved
   /// across the rewrite.
   std::optional<std::vector<ArgDirection>> DeriveDirectionsForCallLike(const CallPtr& call,
-                                                                       const Expr* identity_key,
-                                                                       bool is_submit) {
+                                                                       const Expr* identity_key) {
     if (IsBuiltinOp(call->op_->name_)) {
       return std::nullopt;
     }
@@ -471,11 +448,7 @@ class CallDirectionMutator : public IRMutator {
     // (MaterializeWrapperDirections) wrote them into the signature before this
     // mutator ran, so a plain field read is correct for every callee kind.
     const auto& effective = callee->param_directions_;
-    // Submit: bounded coverage allowed (args.size() <= effective.size()).
-    // Call: full coverage required (args.size() == effective.size()).
-    const bool size_ok =
-        is_submit ? (call->args_.size() <= effective.size()) : (call->args_.size() == effective.size());
-    if (!size_ok) {
+    if (call->args_.size() != effective.size()) {
       // Safety: leave directions empty so the verify pass surfaces it clearly.
       return std::nullopt;
     }

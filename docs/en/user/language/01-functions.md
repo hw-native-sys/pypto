@@ -165,7 +165,7 @@ function, while `deps` and other dispatch metadata remain on the submission.
 
 Pass every argument to `pl.submit` and `pl.spmd_submit`, including trailing `Out` tensors.
 For a temporary output, allocate it with `pl.create_tensor(...)` and pass it explicitly.
-Omitting an output raises the compiler error `SubmitOmittedOut` (1007) before lowering.
+Omitting an output raises a parser arity error.
 
 JIT uses the specialized result metadata and fills unavailable slots from complete annotations.
 A genuinely void callee contributes no tensor result. Submit appends one TaskId after the callee values. Tensor metadata follows single-variable tuple bindings

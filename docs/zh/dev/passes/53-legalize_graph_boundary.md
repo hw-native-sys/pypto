@@ -180,11 +180,7 @@ orchestration codegen 给调用结果做别名时用的同一张「返回位 -> 
 provenance 与 codegen 不会对「这个结果指向哪块 buffer」产生分歧。这一点对边界*形参*
 和 Step C 的分配同样适用。
 
-该映射指向的实参由 `CallerSuppliedArg` 解析，它按 `ir/expr.h` 里 `Submit::args_` 契约
-划分的三个区域来取。`Submit` 合法地可以省略由 runtime 分配的 `Out` 尾巴，而它调用方
-提供的前缀仍然按位置一一对应，所以要求实参与形参数量完全相等，会让每一个这样的 launch
-都静默丢掉 provenance。落在 runtime 分配区间的形参则正确地取不到实参：那块 buffer 由
-runtime 创建，没有可继承的调用方 root。
+`CallerSuppliedArg` 按返回形参的位置取得调用方实参，`Submit` 也遵循相同规则。
 
 **调用方必须能推导外提 view 的形状。** 调用方先重建 view 再提交，Graph key 包含该边界 view 的形状和步长。留在 Graph 内的 view 仍要求 extent 和偏移在同一份录制中保持不变，因为回放会直接使用录制值。
 
@@ -316,7 +312,7 @@ runtime 中都能直接按类型解码数值。
 | launch 所在分支在同一份录制中必须固定 | 条件可读取参与 key 的标量或边界元数据。每条分支都必须符合录制节点数限制。 |
 | 任务实参里不得内联计算**逐次变化**的标量 | Step A 只上提**具名**的派生值；写在调用处的内联表达式没有名字可提、也没有边界 slot，会被冻结在首次调用的值上。回放不变的表达式会被接受 —— 冻结它是无害的 |
 | Graph 不能调用 Graph | runtime 无法在正在录制的 graph 内部再录一个 graph |
-| 调用点必须传满全部形参 | `Submit` 通常允许只传前缀、由 runtime 分配尾部 `Out` 形参；Graph 没有这种尾部 |
+| 调用点必须传满全部形参 | Graph 回放时复用调用方提供的缓冲区 |
 | 显式前驱约束外层 launch | `Submit.deps_` 传给外层 Graph 任务；这些逐次调用的任务号不进入不可变 Definition 或缓存键 |
 | launch 上不能带 dispatch predicate | graph launch 上的 predicate 既不被遵守也不被拒绝 —— runtime 静默清零它，于是区域会无条件执行 |
 | Graph launch 上不能带 SPMD 启动参数 | `core_num` 和 `sync_start` 配置录图内的 kernel，而非整个 Graph；Graph 派发会拒绝它们，避免静默忽略用户指定的启动语义。 |

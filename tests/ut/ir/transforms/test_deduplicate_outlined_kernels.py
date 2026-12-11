@@ -480,43 +480,8 @@ def test_default_pipeline_reuses_kernel_but_keeps_both_output_allocations():
     assert generated.code.count("rt_submit_aiv_task(") == 2
 
 
-def test_submit_preserves_omitted_runtime_output_and_predicate():
-    typ = ir.TensorType([16], D.FP32)
-    functions = []
-    for name in ("a", "b"):
-        output = var(name + "_out", typ)
-        functions.append(
-            ir.Function(
-                name,
-                [(output, ir.ParamDirection.Out)],
-                [typ],
-                ir.ReturnStmt([output], S),
-                S,
-                type=ir.FunctionType.InCore,
-            )
-        )
-    predicate = ir.ConstBool(True, S)
-    task_type = ir.ScalarType(D.TASK_ID)
-    body = ir.SeqStmts(
-        [
-            ir.EvalStmt(ir.Submit(ir.GlobalVar(name), [], [], {}, {}, task_type, S, predicate=predicate), S)
-            for name in ("a", "b")
-        ],
-        S,
-    )
-    functions.append(ir.Function("main", [], [], body, S, type=ir.FunctionType.Orchestration))
-    result = run(program(functions))
-    assert names(result) == {"a", "main"}
-    for dispatch in calls(result):
-        assert isinstance(dispatch, ir.Submit)
-        assert dispatch.op.name == "a" and dispatch.args == []
-        assert dispatch.predicate is predicate
-        assert dispatch.type is task_type
-
-
 @pytest.mark.parametrize("shared_symbol", [False, True])
-@pytest.mark.parametrize("omit_output", [False, True])
-def test_submit_runtime_outputs_keep_shape_distinct_callees(shared_symbol, omit_output):
+def test_submit_explicit_outputs_allow_shape_distinct_merge(shared_symbol):
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend910)
     n = var("N", ir.ScalarType(D.INDEX))
@@ -536,8 +501,7 @@ def test_submit_runtime_outputs_keep_shape_distinct_callees(shared_symbol, omit_
             )
         )
         actuals = [var(name + "_input", typ)]
-        if not omit_output:
-            actuals.append(var(name + "_output", typ))
+        actuals.append(var(name + "_output", typ))
         inputs.extend(actuals)
         task_type = ir.TupleType([typ, ir.ScalarType(D.TASK_ID)])
         dispatch = ir.Submit(ir.GlobalVar(name), actuals, [], {}, {}, task_type, S)
@@ -547,17 +511,11 @@ def test_submit_runtime_outputs_keep_shape_distinct_callees(shared_symbol, omit_
     )
     source = program(functions)
     after = run(source)
-    can_merge = shared_symbol or not omit_output
-    assert names(after) == ({"a", "main"} if can_merge else {"a", "b", "main"})
+    assert names(after) == {"a", "main"}
     with passes.PassContext([]):
         lowered = passes.convert_tensor_to_tile_ops()(after)
     for old, new in zip(calls(source), calls(lowered), strict=True):
         assert new.args == old.args and new.type is old.type
-        if omit_output:
-            callee = lowered.get_function(new.op.name)
-            assert callee is not None
-            # Runtime codegen reads the omitted shape directly from this type.
-            ir.assert_structural_equal(callee.params[-1].type, old.args[0].type)
 
 
 @pytest.mark.parametrize("left,right", [(0.0, -0.0), (1.0, 2.0)])

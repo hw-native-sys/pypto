@@ -123,7 +123,7 @@ def test_submitted_incore_constexpr_and_dispatch_metadata(spmd):
         assert launches[0].core_num is None
 
 
-def test_submit_keeps_keyword_constexpr_after_omitted_output():
+def test_submit_keeps_keyword_constexpr_with_explicit_output():
     @pl.jit.incore
     def kernel(x: pl.Tensor, out: pl.Out[pl.Tensor[[16, 32], pl.FP32]], width: pl.constexpr):
         value = pl.load(x, [0, 0], [16, width])
@@ -133,12 +133,11 @@ def test_submit_keeps_keyword_constexpr_after_omitted_output():
     @pl.jit
     def entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
         seeded, first = pl.submit(kernel, x, out, width=32)
-        result, done = pl.submit(kernel, x, width=32, deps=[first])
+        result, done = pl.submit(kernel, x, seeded, width=32, deps=[first])
         return result
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(16, 32))
-    submitted = _submissions(program)
-    assert [len(s.args) for s in submitted] == [2, 1]
+    assert len(_submissions(program)) == 2
 
 
 @pytest.mark.parametrize("named", [False, True])
@@ -255,9 +254,9 @@ def test_single_lhs_submit_projection_keeps_tensor_metadata():
     assert len(_submissions(entry.specialize(torch.empty(16, 32), torch.empty(16, 32)))) == 2
 
 
-def _assert_codegen_artifacts(entry, samples, tmp_path, *, verification_level=passes.VerificationLevel.BASIC):
+def _assert_codegen_artifacts(entry, samples, tmp_path):
     with passes.PassContext(
-        [], verification_level=verification_level, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH
+        [], verification_level=passes.VerificationLevel.BASIC, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH
     ):
         compiled = entry.compile(
             *samples,
@@ -470,26 +469,6 @@ def test_ordinary_expression_return_keeps_annotation_only_factory_captures(captu
     _assert_codegen_artifacts(entry, samples, tmp_path)
 
 
-def test_first_submission_allocates_typed_omitted_output(tmp_path, monkeypatch):
-    monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
-
-    @pl.jit.incore
-    def kernel(x: pl.Tensor, out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
-        value = pl.load(x, [0, 0], [16, 32])
-        out = pl.store(value, [0, 0], out)
-        return out
-
-    @pl.jit
-    def entry(x: pl.Tensor):
-        value, done = pl.submit(kernel, x)
-        return value
-
-    # Exercise codegen for a legacy submit whose omitted output is inferred from its annotation.
-    _assert_codegen_artifacts(
-        entry, [torch.empty(16, 32)], tmp_path, verification_level=passes.VerificationLevel.NONE
-    )
-
-
 def test_submitted_unannotated_store_expression_returns_tensor(tmp_path, monkeypatch):
     monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
 
@@ -574,80 +553,6 @@ def test_direct_submit_projection_argument_preserves_tensor_metadata(projection)
     assert ir.structural_equal(final_ir.params[0].type, expected)
 
 
-def test_first_omitted_output_uses_call_owned_constexpr_shape(tmp_path, monkeypatch):
-    monkeypatch.setenv("PTOAS_ROOT", str(tmp_path / "missing_ptoas"))
-
-    rows = 16
-    output_dtype = pl.FP32
-    output_layout = pl.ND
-
-    @pl.jit.incore
-    def kernel(
-        x: pl.Tensor,
-        out: pl.Out[pl.Tensor[[rows, _RETURN_WIDTH], output_dtype, output_layout]],
-        _RETURN_WIDTH: pl.constexpr,
-    ):
-        value = pl.load(x, [0, 0], [16, _RETURN_WIDTH])
-        out = pl.store(value, [0, 0], out)
-        return out
-
-    @pl.jit
-    def entry(x: pl.Tensor):
-        result, done = pl.submit(kernel, x, _RETURN_WIDTH=32)
-        return result
-
-    program = entry.specialize(torch.empty(16, 32))
-    outputs = [
-        param.type
-        for function in program.functions.values()
-        for param in function.params
-        if param.name_hint == "out"
-    ]
-    assert outputs and all(ir.structural_equal(typ, ir.TensorType([16, 32], pl.FP32)) for typ in outputs)
-    # Compile the legacy omitted-Out submit after checking its specialized output type.
-    _assert_codegen_artifacts(
-        entry, [torch.empty(16, 32)], tmp_path, verification_level=passes.VerificationLevel.NONE
-    )
-
-
-def test_omitted_output_uses_eager_factory_capture_even_when_global_resolves():
-    _FACTORY_ROWS = 16
-
-    @pl.jit.incore
-    def kernel(x: pl.Tensor, out: pl.Out[pl.Tensor[[_FACTORY_ROWS, 32], pl.FP32]]):
-        return pl.store(pl.load(x, [0, 0], [16, 32]), [0, 0], out)
-
-    @pl.jit
-    def entry(x: pl.Tensor):
-        value, done = pl.submit(kernel, x)
-        return value
-
-    program = entry.specialize(torch.empty(16, 32))
-    kernel_ir = program.get_function("kernel")
-    assert kernel_ir is not None
-    assert ir.structural_equal(kernel_ir.params[1].type, ir.TensorType([16, 32], pl.FP32))
-
-
-def test_omitted_output_does_not_guess_a_mixed_factory_and_constexpr_axis():
-    _FACTORY_ROWS = 16
-
-    @pl.jit.incore
-    def kernel(
-        x: pl.Tensor,
-        out: pl.Out[pl.Tensor[[_FACTORY_ROWS * _CAPTURE_WIDTH, 32], pl.FP32]],
-        _CAPTURE_WIDTH: pl.constexpr,
-    ):
-        return pl.store(pl.load(x, [0, 0], [16, 32]), [0, 0], out)
-
-    @pl.jit
-    def entry(x: pl.Tensor):
-        result, _ = pl.submit(kernel, x, _CAPTURE_WIDTH=2)
-        return result
-
-    with pytest.raises(ValueError, match="mixes call-owned and definition-owned names"):
-        entry.specialize(torch.empty(16, 32))
-
-
 def test_factory_annotation_changes_the_compiler_source_key():
     def factory(rows):
         @pl.jit.incore
@@ -659,19 +564,29 @@ def test_factory_annotation_changes_the_compiler_source_key():
     assert factory(16)._get_source_hash() != factory(64)._get_source_hash()
 
 
-def test_submit_rejects_runtime_argument_after_omitted_output():
+@pytest.mark.parametrize("trailing", [True, False])
+def test_submit_rejects_missing_runtime_argument(trailing):
     @pl.jit.incore
     def kernel(
         x: pl.Tensor, left: pl.Out[pl.Tensor[[16, 32], pl.FP32]], right: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
     ):
         return left, right
 
-    @pl.jit
-    def entry(x: pl.Tensor, supplied: pl.InOut[pl.Tensor]):
-        launch = pl.submit(kernel, x, right=supplied)
-        return launch[0]
+    if trailing:
 
-    with pytest.raises(ValueError, match="cannot skip a runtime argument"):
+        @pl.jit
+        def entry(x: pl.Tensor, supplied: pl.InOut[pl.Tensor]):
+            launch = pl.spmd_submit(kernel, x, supplied, core_num=2)
+            return launch[0]
+    else:
+
+        @pl.jit
+        def entry(x: pl.Tensor, supplied: pl.InOut[pl.Tensor]):
+            launch = pl.submit(kernel, x, right=supplied)
+            return launch[0]
+
+    missing = "right" if trailing else "left"
+    with pytest.raises(ValueError, match=f"missing runtime argument.*{missing}.*trailing Out"):
         entry.specialize(torch.empty(16, 32), torch.empty(16, 32))
 
 
@@ -786,25 +701,6 @@ def test_void_inout_submit_returns_only_task_id():
         assert isinstance(launch.type, ir.TupleType)
         assert len(launch.type.types) == 1
         assert ir.structural_equal(launch.type.types[0], ir.ScalarType(pl.TASK_ID))
-
-
-def test_omitted_output_uses_call_owned_packed_dtype():
-    format_override = pl.FP4E2M1X2
-
-    @pl.jit.incore
-    def kernel(
-        x: pl.Tensor, out: pl.Out[pl.Tensor[[16, 32], format_override]], format_override: pl.constexpr
-    ):
-        return pl.store(pl.load(x, [0, 0], [16, 32]), [0, 0], out)
-
-    @pl.jit
-    def entry(x: pl.Tensor):
-        result, _ = pl.submit(kernel, x, format_override=pl.FP32)
-        return result
-
-    (launch,) = _submissions(entry.specialize(torch.empty(16, 32)))
-    assert isinstance(launch.type, ir.TupleType)
-    assert ir.structural_equal(launch.type.types[0], ir.TensorType([16, 32], pl.FP32))
 
 
 def test_submit_task_id_projection_is_not_inferred_as_a_tensor():
@@ -1105,7 +1001,7 @@ def test_submitted_external_projects_public_results_and_task_id(tmp_path, spmd, 
 
     @pl.jit.extern(source=native, core_type="aiv")
     def kernel(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):
-        return out
+        return state, out
 
     @pl.jit.incore
     def consume(x: pl.Tensor, out: pl.Out[pl.Tensor]):
@@ -1115,7 +1011,7 @@ def test_submitted_external_projects_public_results_and_task_id(tmp_path, spmd, 
 
         @pl.jit
         def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):
-            result, done = pl.spmd_submit(kernel, x, state, out, core_num=2)
+            (_, result), done = pl.spmd_submit(kernel, x, state, out, core_num=2)
             value, finish = pl.submit(consume, result, out, deps=[done])
             return value
 
@@ -1124,15 +1020,15 @@ def test_submitted_external_projects_public_results_and_task_id(tmp_path, spmd, 
         @pl.jit
         def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):
             launch = pl.spmd_submit(kernel, x, state, out, core_num=2)
-            done = launch[1]
-            value, finish = pl.submit(consume, launch[0], out, deps=[done])
+            done = launch[2]
+            value, finish = pl.submit(consume, launch[1], out, deps=[done])
             return value
 
     elif unpack:
 
         @pl.jit
         def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):
-            result, done = pl.submit(kernel, x, state, out)
+            (_, result), done = pl.submit(kernel, x, state, out)
             value, finish = pl.submit(consume, result, out, deps=[done])
             return value
 
@@ -1141,8 +1037,8 @@ def test_submitted_external_projects_public_results_and_task_id(tmp_path, spmd, 
         @pl.jit
         def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]):
             launch = pl.submit(kernel, x, state, out)
-            done = launch[1]
-            value, finish = pl.submit(consume, launch[0], out, deps=[done])
+            done = launch[2]
+            value, finish = pl.submit(consume, launch[1], out, deps=[done])
             return value
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(4, 32), torch.empty(16, 32))
@@ -1176,7 +1072,7 @@ def test_submit_uses_complete_return_type_for_unmodeled_result():
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_submit_specializes_an_omitted_external_output(tmp_path, explicit):
+def test_submit_specializes_explicit_external_output(tmp_path, explicit):
     native = tmp_path / "submit_external.cpp"
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
@@ -1197,13 +1093,13 @@ def test_submit_specializes_an_omitted_external_output(tmp_path, explicit):
 
     @pl.jit
     def entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
-        result, done = pl.submit(producer, x)
+        result, done = pl.submit(producer, x, out)
         value, finish = pl.submit(consumer, result, out, deps=[done])
         return value
 
     program = entry.specialize(torch.empty(16, 32), torch.empty(16, 32))
     producer_launch, consumer_launch = _submissions(program)
-    assert len(producer_launch.args) == 1
+    assert len(producer_launch.args) == 2
     assert len(consumer_launch.deps) == 1
     callee = program.get_function("consumer")
     assert callee is not None
@@ -1241,34 +1137,6 @@ def test_submit_return_metadata_follows_the_selected_constexpr_branch():
     consumer = program.get_function("copy_to")
     assert consumer is not None
     assert ir.structural_equal(consumer.params[0].type, ir.TensorType([16, 32], pl.BF16))
-
-
-def test_omitted_output_uses_dynamic_axes_from_the_call_resolved_shape():
-    rows = pl.dynamic("omitted_rows")
-    shape = [rows, 32]
-
-    @pl.jit.incore
-    def producer(
-        x: pl.Tensor[[rows, 32], pl.FP32],
-        out: pl.Out[pl.Tensor[shape, pl.FP32]],
-        shape: pl.constexpr,
-    ):
-        value = pl.load(x, [0, 0], shape)
-        return pl.store(value, [0, 0], out)
-
-    @pl.jit
-    def entry(x: pl.Tensor[[rows, 32], pl.FP32]):
-        result, done = pl.submit(producer, x, shape=[8, 32])
-        return result
-
-    program = entry.specialize(torch.empty(16, 32))
-    producer_fn = program.get_function("producer")
-    assert producer_fn is not None
-    expected = ir.TensorType([8, 32], pl.FP32)
-    assert ir.structural_equal(producer_fn.params[1].type, expected)
-    (launch,) = _submissions(program)
-    assert isinstance(launch.type, ir.TupleType)
-    assert ir.structural_equal(launch.type.types[0], expected)
 
 
 def test_submit_does_not_declare_parent_extent_for_inexact_tuple_result():

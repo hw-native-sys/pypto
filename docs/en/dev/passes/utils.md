@@ -119,8 +119,7 @@ auto used = memref_collectors::CollectUsedBasePtrs(func->body_);
 `pypto::ir::scalar_offset_facts`. Construct it once from the input program.
 Its `Facts()` callbacks borrow the store and look up unique scalar definitions,
 symbolic loop starts and steps, block indices and counts, and distinct scalar
-arguments at `Call` and `Submit` sites. Submit arguments account for omitted
-outputs before trailing communication contexts. A binding or caller argument
+arguments at `Call` and `Submit` sites. A binding or caller argument
 carries facts only if its integer value is preserved in the destination dtype.
 
 `IsProvableMultipleOf` checks power-of-two alignment. `IsProvableNonNegative`

@@ -1815,7 +1815,7 @@ class Program:
         )
         task_id = ir.ScalarType(DataType.TASK_ID)
         result_type = ir.TupleType([tensor, tensor, task_id])
-        submit = ir.Submit(ir.GlobalVar("writer"), [chunk, context], [], result_type, span)
+        submit = ir.Submit(ir.GlobalVar("writer"), [chunk, allocated, context], [], result_type, span)
         outputs = ir.Var("outputs", result_type, span)
         read = ir.Call(
             ir.GlobalVar("kernel"), [ir.TupleGetItemExpr(outputs, 0, span)], ir.UnknownType(), span
@@ -1825,7 +1825,7 @@ class Program:
             ir.AssignStmt(outputs, submit, span),
             ir.EvalStmt(read, span),
         ]
-        after = self.run_program(kernel, [parent, context], statements, span, [writer])
+        after = self.run_program(kernel, [parent, allocated, context], statements, span, [writer])
         self.assert_stride(after, [288, 1])
         refined_writer = after.get_function("writer")
         assert refined_writer is not None
@@ -1838,8 +1838,8 @@ class Program:
         assert isinstance(assignment, ir.AssignStmt)
         launch = assignment.value
         assert isinstance(launch, ir.Submit)
-        assert len(launch.args) == 2
-        assert launch.args[1] is context
+        assert len(launch.args) == 3
+        assert launch.args[2] is context
         assert isinstance(launch.type, ir.TupleType)
         ir.assert_structural_equal(launch.type.types[-1], task_id)
 
@@ -1873,59 +1873,16 @@ class Program:
         )
         allocated = ir.AssignStmt(
             ir.Var("allocated", result_type, span),
-            ir.Submit(ir.GlobalVar("kernel"), contexts, [], result_type, span),
+            ir.Submit(ir.GlobalVar("kernel"), [dst, *contexts], [], result_type, span),
             span,
         )
         calls = [allocated, supplied] if allocated_first else [supplied, allocated]
         statements = [ir.AssignStmt(chunk, sliced, span), *calls]
         if pitch != 256:
             with pytest.raises(ValueError, match="one consistent static stride"):
-                self.run_program(kernel, [parent, *contexts], statements, span)
+                self.run_program(kernel, [parent, dst, *contexts], statements, span)
         else:
-            self.assert_stride(self.run_program(kernel, [parent, *contexts], statements, span), [256, 1])
-
-    @pytest.mark.parametrize("pitch", [256, 320])
-    def test_submit_allocated_out_checks_explicit_stride(self, pitch):
-        source = f"""
-@pl.program
-class Program:
-    @pl.function(type=pl.FunctionType.AIV)
-    def kernel(self, dst: pl.Out[pl.Tensor[[8, 256], pl.FP32,
-               pl.TensorView(stride=[{pitch}, 1])]]) -> pl.Tensor[[8, 256], pl.FP32]:
-        return dst
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self):
-        result, tid = pl.submit(self.kernel)
-"""
-        before = pl.parse_program(source)
-        if pitch != 256:
-            with pytest.raises(ValueError, match="explicit physical strides"):
-                passes.optimize_orch_tensors()(before)
-        else:
-            self.assert_stride(passes.optimize_orch_tensors()(before), [256, 1])
-
-    @pytest.mark.parametrize("layout", ["ND", "DN"])
-    def test_submit_allocated_out_checks_layout_only_declaration(self, layout):
-        # Runtime outputs are packed ND, regardless of the formal's view.
-        source = f"""
-@pl.program
-class Program:
-    @pl.function(type=pl.FunctionType.AIV)
-    def kernel(self, dst: pl.Out[pl.Tensor[[8, 256], pl.FP32,
-               pl.TensorView(layout=pl.{layout})]]) -> pl.Tensor[[8, 256], pl.FP32]:
-        return dst
-
-    @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self):
-        result, tid = pl.submit(self.kernel)
-"""
-        before = pl.parse_program(source)
-        if layout == "DN":
-            with pytest.raises(ValueError, match="explicit layout"):
-                passes.optimize_orch_tensors()(before)
-        else:
-            ir.assert_structural_equal(passes.optimize_orch_tensors()(before), before)
+            self.assert_stride(self.run_program(kernel, [parent, dst, *contexts], statements, span), [256, 1])
 
     @pytest.mark.parametrize("nested", [False, True])
     def test_conditional_parameter_rebinding_joins_following_use(self, storage_ir, nested):
@@ -2432,12 +2389,13 @@ class Program:
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, whole: {tensor}):
         {supplied}
-        allocated, tid = pl.submit(self.kernel)
+        allocated = pl.create_tensor([{dims}], dtype=pl.FP32)
+        result, tid = pl.submit(self.kernel, allocated)
 """
         before = pl.parse_program(source)
         ir.assert_structural_equal(passes.optimize_orch_tensors()(before), before)
 
-    def test_external_return_attribute_follows_refined_parameter(self, tmp_path):
+    def test_external_return_alias_follows_refined_parameter(self, tmp_path):
         cpp = tmp_path / "external.cpp"
         cpp.write_text('extern "C" void kernel_entry(long long* args) {}\n')
         source = """
@@ -2445,7 +2403,6 @@ class Program:
 class Program:
     @pl.function(type=pl.FunctionType.AIV, external_source="external.cpp")
     def kernel(self, dst: pl.Out[pl.Tensor[[8, 256], pl.FP32]]) -> pl.Tensor[[8, 256], pl.FP32]:
-        pl.func_attr({"external_return_params": [dst]})
         ...
 
     @pl.function(type=pl.FunctionType.Orchestration)
@@ -2464,7 +2421,7 @@ class Program:
         ir.assert_structural_equal(after, expected)
         function = after.get_function("kernel")
         assert function is not None
-        assert function.attrs["external_return_params"][0] is function.params[0]
+        assert ir.returned_param_indices(function, after) == [0]
         passes.normalize_return_order()(after)
 
     @pytest.mark.parametrize("pitch", ["dynamic", "different_callers"], ids=["dynamic", "caller-specific"])

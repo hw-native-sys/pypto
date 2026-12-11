@@ -2555,7 +2555,7 @@ def test_urma_scatter_get_compiles_with_a5_runtime(tmp_path, dtype):
     )
 
 
-def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
+def test_scatter_scratch_preserves_explicit_submit_output(tmp_path):
     @pl.program
     class P:
         @pl.function(type=pl.FunctionType.InCore)
@@ -2568,19 +2568,17 @@ def test_scatter_scratch_preserves_runtime_allocated_submit_output(tmp_path):
             return result
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, src: pld.DistributedTensor[[32], pl.FP32]):
+        def chip(self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[32], pl.FP32]]):
             with pl.manual_scope():
-                result, _tid = pl.submit(self.fetch, src)
+                result, _tid = pl.submit(self.fetch, src, dst)
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
-    # Exercise legacy omitted-Out codegen when lowering appends scatter scratch.
-    with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
-        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
     files = generate(program, str(tmp_path), skip_ptoas=True)
     orch = files["orchestration/chip.cpp"]
     assert "add_output(urma_scatter_scratch_" in orch
-    assert re.search(r"add_output\(params_t\d+_synth_out_\d+\)", orch), orch
+    assert "add_output(ext_dst)" in orch, orch
 
 
 def test_urma_scatter_get_mix_members_share_scratch_payload(tmp_path):

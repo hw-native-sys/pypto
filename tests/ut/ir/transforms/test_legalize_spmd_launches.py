@@ -109,9 +109,8 @@ def _verify(program):
 
 
 class RewriteLaunch(ir.IRMutator):
-    def __init__(self, *, supplied=2, count=None):
+    def __init__(self, *, count=None):
         super().__init__()
-        self.supplied = supplied
         self.count = count
 
     def visit_submit(self, op):
@@ -119,7 +118,7 @@ class RewriteLaunch(ir.IRMutator):
             return super().visit_submit(op)
         return ir.Submit(
             op.op,
-            list(op.args)[: self.supplied],
+            list(op.args),
             list(op.deps),
             kwargs=op.kwargs,
             attrs=op.attrs,
@@ -158,23 +157,6 @@ def test_multi_output_no_input_preserves_mapping_and_task_id():
     ir.assert_structural_equal(after, twice)
 
 
-@pytest.mark.parametrize("supplied,missing", [(0, ["a", "b"]), (1, ["b"])])
-def test_missing_outputs_name_every_unallocated_tensor(supplied, missing):
-    program = RewriteLaunch(supplied=supplied).visit_program(_prepare(_program()))
-    with pytest.raises(ValueError, match="not preallocated") as error:
-        passes.legalize_spmd_launches()(program)
-    for name in missing:
-        assert f"'{name}__ssa_v0' (parameter" in str(error.value)
-
-
-def test_positive_constant_does_not_restrict_runtime_allocated_outputs():
-    program = RewriteLaunch(
-        supplied=0, count=ir.ConstInt(4, DataType.INDEX, ir.Span.unknown())
-    ).visit_program(_prepare(_program()))
-    after = passes.legalize_spmd_launches()(program)
-    assert not _nodes(after, ir.IfStmt)
-
-
 def test_nonpositive_constant_preserves_outputs_after_simplify():
     program = RewriteLaunch(count=ir.ConstInt(0, DataType.INDEX, ir.Span.unknown())).visit_program(
         _prepare(_program())
@@ -185,7 +167,7 @@ def test_nonpositive_constant_preserves_outputs_after_simplify():
     assert any(c.op.name == ir.get_op("system.task_dummy").name for c in _nodes(after, ir.Call))
 
 
-def test_existing_positive_guard_allows_omitted_output():
+def test_existing_positive_guard_preserves_output():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
@@ -196,7 +178,8 @@ def test_existing_positive_guard_allows_omitted_output():
         def main(self, n: pl.Scalar[pl.INDEX]):
             with pl.manual_scope():
                 if n > 0:
-                    out, tid = pl.spmd_submit(self.kernel, core_num=n)
+                    out = pl.create_tensor([16], dtype=pl.FP32)
+                    out, tid = pl.spmd_submit(self.kernel, out, core_num=n)
 
     after = passes.legalize_spmd_launches()(_prepare(Program))
     assert len(_nodes(after, ir.IfStmt)) == 1
@@ -221,24 +204,6 @@ def test_arith_positive_expression_and_loop_range_need_no_guard():
     assert not _nodes(after, ir.IfStmt)
 
 
-def test_unreturned_out_must_also_be_preallocated():
-    @pl.program
-    class Program:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self, a: pl.Out[pl.Tensor[[16], pl.FP32]], hidden: pl.Out[pl.Tensor[[16], pl.FP32]]
-        ) -> pl.Tensor[[16], pl.FP32]:
-            return a
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, a: pl.Tensor[[16], pl.FP32], n: pl.Scalar[pl.INDEX]):
-            with pl.manual_scope():
-                out, tid = pl.spmd_submit(self.kernel, a, core_num=n)
-
-    with pytest.raises(ValueError, match="hidden.*parameter 1"):
-        passes.legalize_spmd_launches()(_prepare(Program))
-
-
 def test_positive_then_constraint_does_not_leak_into_else():
     @pl.program
     class Program:
@@ -249,13 +214,16 @@ def test_positive_then_constraint_does_not_leak_into_else():
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(self, n: pl.Scalar[pl.INDEX]):
             with pl.manual_scope():
+                buf = pl.create_tensor([16], dtype=pl.FP32)
                 if n > 0:
-                    a, ta = pl.spmd_submit(self.kernel, core_num=n)
+                    a, ta = pl.spmd_submit(self.kernel, buf, core_num=n)
                 else:
-                    b, tb = pl.spmd_submit(self.kernel, core_num=n)
+                    b, tb = pl.spmd_submit(self.kernel, buf, core_num=n)
 
-    with pytest.raises(ValueError, match="not preallocated"):
-        passes.legalize_spmd_launches()(_prepare(Program))
+    after = passes.legalize_spmd_launches()(_prepare(Program))
+    (outer,) = _nodes(after, ir.IfStmt)
+    assert "spmd_submit" in ir.python_print(outer.then_body.stmts)
+    assert "spmd_submit" not in ir.python_print(outer.else_body.stmts)
 
 
 def test_auto_dependencies_use_outer_task_id_for_original_buffer_consumers():
@@ -305,41 +273,6 @@ def test_composite_scalar_binding_keeps_existing_positive_proof():
     assert len(_nodes(after, ir.IfStmt)) == 1
 
 
-@pytest.mark.parametrize("count", [None, 0, -1])
-def test_omitted_outputs_before_required_inputs_are_rejected(count):
-    @pl.program
-    class Program:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            a: pl.Out[pl.Tensor[[16], pl.FP32]],
-            x: pl.Tensor[[16], pl.FP32],
-            b: pl.Out[pl.Tensor[[16], pl.FP32]],
-            y: pl.Tensor[[16], pl.FP32],
-        ) -> tuple[pl.Tensor[[16], pl.FP32], pl.Tensor[[16], pl.FP32]]:
-            return a, b
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self,
-            x: pl.Tensor[[16], pl.FP32],
-            y: pl.Tensor[[16], pl.FP32],
-            n: pl.Scalar[pl.INDEX],
-        ):
-            with pl.manual_scope():
-                (a, b), tid = pl.spmd_submit(self.kernel, x, y, core_num=n)
-
-    program = _prepare(Program)
-    if count is not None:
-        program = RewriteLaunch(count=ir.ConstInt(count, DataType.INDEX, ir.Span.unknown())).visit_program(
-            program
-        )
-    with pytest.raises(ValueError, match="not preallocated") as error:
-        passes.legalize_spmd_launches()(program)
-    assert "'a__ssa_v0' (parameter 0)" in str(error.value)
-    assert "'b__ssa_v0' (parameter 2)" in str(error.value)
-
-
 @pytest.mark.parametrize("function_type", [ir.FunctionType.AIV, ir.FunctionType.Orchestration])
 def test_ssa_contract_is_local_to_orchestration(function_type):
     """Late device IR cannot establish or invalidate the launch pass's SSA checks."""
@@ -373,7 +306,7 @@ def test_ssa_contract_is_local_to_orchestration(function_type):
         _verify(ir.Program([f for f in after.functions.values() if f.name != "reassigned"], "ssa", span))
 
 
-def _unused_nested_launch(*, submit, count=None, live=False, task_dependency=False, supplied=True):
+def _unused_nested_launch(*, submit, count=None, live=False, task_dependency=False):
     span = ir.Span.unknown()
     tensor = ir.TensorType([16], DataType.FP32)
     a = ir.Var("a", tensor, span)
@@ -391,7 +324,7 @@ def _unused_nested_launch(*, submit, count=None, live=False, task_dependency=Fal
     n = ir.Var("n", ir.ScalarType(DataType.INDEX), span)
     core_num = n if count is None else ir.ConstInt(count, DataType.INDEX, span)
     result_type = ir.TupleType([packed_type, tensor])
-    args = [a] if supplied else []
+    args = [a]
     if submit:
         result_type = ir.TupleType([packed_type, tensor, ir.ScalarType(DataType.TASK_ID)])
         launch = ir.Submit(
@@ -481,11 +414,6 @@ def test_task_dependency_keeps_launch_result_live():
 def test_unused_submit_retains_its_scheduling_result_contract():
     with pytest.raises(ValueError, match="return 0 cannot be mapped"):
         passes.legalize_spmd_launches()(_unused_nested_launch(submit=True))
-
-
-def test_unused_nested_result_still_requires_preallocated_outputs():
-    with pytest.raises(ValueError, match="not preallocated"):
-        passes.legalize_spmd_launches()(_unused_nested_launch(submit=True, supplied=False))
 
 
 if __name__ == "__main__":

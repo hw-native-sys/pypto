@@ -122,10 +122,8 @@ class Program:
     assert ir.delivered_param_indices(function, program) == [0]
 
 
-@pytest.mark.parametrize("supplied", [False, True])
-def test_submit_keeps_task_id_and_maps_only_supplied_parameters(supplied):
-    args = "source, out" if supplied else "source"
-    program = pl.parse_program(f"""
+def test_submit_keeps_task_id_and_maps_writable_parameters():
+    program = pl.parse_program("""
 @pl.program
 class Program:
     @pl.function(type=pl.FunctionType.InCore)
@@ -139,16 +137,16 @@ class Program:
              out: pl.Out[pl.Tensor[[4, 16], pl.FP32]]) -> pl.Tuple[
                  pl.Tensor[[4, 16], pl.FP32], pl.Tensor[[4, 16], pl.FP32], pl.Scalar[pl.TASK_ID]]:
         with pl.manual_scope():
-            result = pl.submit(self.kernel, {args})
+            result = pl.submit(self.kernel, source, out)
             return result
 """)
     function = program.get_function("main")
     assert function is not None
     assert ir.returned_param_indices(function, program) == [None]
-    assert ir.delivered_param_indices(function, program) == [1 if supplied else None, 0, None]
+    assert ir.delivered_param_indices(function, program) == [1, 0, None]
 
 
-def test_materialized_submit_gap_does_not_alias_context_suffix():
+def test_materialized_submit_out_precedes_context_suffix():
     @pl.program
     class Program:
         @pl.function(type=pl.FunctionType.InCore)
@@ -161,21 +159,19 @@ def test_materialized_submit_gap_does_not_alias_context_suffix():
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
-            self, data: pld.DistributedTensor[[4], pl.FP32]
+            self, data: pld.DistributedTensor[[4], pl.FP32], out: pl.Out[pl.Tensor[[4], pl.FP32]]
         ) -> pl.Tuple[pl.Tensor[[4], pl.FP32], pl.Scalar[pl.TASK_ID]]:
             with pl.manual_scope():
-                result = pl.submit(self.kernel, data)
+                result = pl.submit(self.kernel, data, out)
             return result
 
     materialized = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(Program))
     function = materialized.get_function("main")
     kernel = materialized.get_function("kernel")
     assert function is not None and kernel is not None
-    assert len(function.params) == 2
+    assert len(function.params) == 3
     assert len(kernel.params) == 3
-    # Param 1 of the kernel is an omitted Out. Arg 1 is instead the appended
-    # CommCtx, so direct positional indexing would invent caller provenance.
-    assert ir.delivered_param_indices(function, materialized) == [None, None]
+    assert ir.delivered_param_indices(function, materialized) == [1, None]
 
 
 @pytest.mark.parametrize("different", [False, True])

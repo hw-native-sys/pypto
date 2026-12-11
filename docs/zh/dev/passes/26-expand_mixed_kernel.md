@@ -102,7 +102,7 @@ active lane 共用同一份 `CoreTaskArgs` payload。因此，两个已编译 ke
 和 store。该 Pass 将内部输出存储提升为 Group 形参，由外层调用者分配，即使 Group
 不返回它也可以传递。已有完整参数的写回复用原存储。这同样覆盖 `Call`/`Submit`
 的乱序 tuple 返回、直接传入的 `pair[i]`，以及局部 tuple 别名或嵌套 tuple 投影。
-`pl.no_dep` 使用相同映射，同时考虑 Submit 的省略输出区间和尾部通信 context。
+`pl.no_dep` 使用相同的位置映射。
 被调函数的摘要只在一次归一化过程中共享，结束后释放。view 和 slice 不作为完整参数
 别名；没有调用者可见输出载体的结果会明确报错，避免生成自由变量（free variable）。
 按现有 kernel 返回约定，设备计算的标量结果需要显式 Tensor 输出。

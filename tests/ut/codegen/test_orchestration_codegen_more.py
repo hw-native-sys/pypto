@@ -1396,10 +1396,10 @@ int main() {{
                 y: pl.Tensor[[64], pl.FP32],
             ):
                 first: pl.Tensor[[64], pl.FP32] = self.kernel_add(x, y)
-                _second: pl.Tensor[[64], pl.FP32] = self.kernel_add(first, y)
+                _second, _tid = pl.submit(self.kernel_add, first, y)
 
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
-        # Legacy computed returns force lowering to allocate and name both output buffers.
+        # Start before output materialization. The pass adds an explicit buffer to both the Call and Submit.
         with passes.PassContext([], verification_level=passes.VerificationLevel.NONE):
             transformed = pm.run_passes(RepeatedAutoOutputProgram)
 

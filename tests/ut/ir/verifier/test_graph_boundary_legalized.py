@@ -139,40 +139,6 @@ def test_graph_called_from_another_graph_is_rejected():
     assert any("already recording" in d.message for d in diags)
 
 
-def test_submit_may_omit_only_an_out_tail():
-    """The Submit prefix rule covers runtime-allocated `Out` params, nothing else.
-
-    Requiring `args == params` would reject legal IR; accepting any short arg
-    list lets a missing `In` through to codegen, where it surfaces as an
-    INTERNAL_CHECK in the direction handling instead of a diagnostic here.
-    """
-    src = (
-        "@pl.program\n"
-        "class P:\n"
-        "    @pl.function(type=pl.FunctionType.InCore)\n"
-        "    def kernel(self, a: pl.Tensor[[128, 128], pl.FP32], "
-        "out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]], "
-        "scale: pl.Scalar[pl.INDEX]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
-        "        t: pl.Tile[[128, 128], pl.FP32] = pl.load(a, [0, 0], [128, 128], "
-        "target_memory=pl.MemorySpace.Vec)\n"
-        "        return pl.store(t, [0, 0], out)\n"
-        "    @pl.function(type=pl.FunctionType.Graph)\n"
-        "    def layer(self, a: pl.Tensor[[128, 128], pl.FP32], "
-        "c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
-        "        with pl.manual_scope():\n"
-        "            c, tid = pl.submit(self.kernel, a, c)\n"
-        "        return c\n"
-        "    @pl.function\n"
-        "    def main(self, a: pl.Tensor[[128, 128], pl.FP32], "
-        "c: pl.InOut[pl.Tensor[[128, 128], pl.FP32]]) -> pl.Tensor[[128, 128], pl.FP32]:\n"
-        "        self.layer(a, c)\n"
-        "        return c\n"
-    )
-    messages = [d.message for d in _graph_diags(pl.parse_program(src))]
-    # `scale` is an omitted In, not a runtime-allocated Out tail.
-    assert any("without supplying 'scale" in m for m in messages), messages
-
-
 def test_tensor_full_in_the_region_is_reported():
     """Re-derived here, not trusted from the pass that rejected it."""
     src = (
@@ -390,12 +356,11 @@ def test_a_boundary_view_offset_by_a_boundary_scalar_is_reported():
     assert any("window can differ between calls" in m for m in messages), messages
 
 
-def _graph_with_out_call(*, submit: bool, omit_output: bool = False):
-    args = "a" if omit_output else "a, c"
+def _graph_with_out_call(*, submit: bool):
     launch = (
-        f"        with pl.manual_scope():\n            result, tid = pl.submit(self.layer, {args})\n"
+        "        with pl.manual_scope():\n            result, tid = pl.submit(self.layer, a, c)\n"
         if submit
-        else f"        result = self.layer({args})\n"
+        else "        result = self.layer(a, c)\n"
     )
     return pl.parse_program(
         "@pl.program\nclass P:\n"
@@ -433,17 +398,6 @@ def test_runtime_allocated_graph_argument_is_rejected(submit):
     with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
         outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(program))
         with pytest.raises(ValueError, match="runtime-allocated Output argument"):
-            passes.legalize_graph_boundary()(outlined)
-
-
-def test_graph_submit_cannot_omit_out_storage():
-    """Allowing an Out signature must not enable an unallocated boundary tail."""
-    program = _graph_with_out_call(submit=True, omit_output=True)
-    messages = [d.message for d in _graph_diags(program)]
-    assert any("every parameter" in message for message in messages), messages
-    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        outlined = passes.outline_incore_scopes()(passes.convert_to_ssa()(program))
-        with pytest.raises(ValueError, match="every parameter must be passed"):
             passes.legalize_graph_boundary()(outlined)
 
 

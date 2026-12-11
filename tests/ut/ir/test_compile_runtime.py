@@ -619,7 +619,7 @@ def test_program_preserves_original_mx_parameters(tmp_path, multi_entry):
             assert not return_style
 
 
-def test_kernel_contract_allows_omitted_internal_out():
+def test_kernel_contract_allows_explicit_internal_out():
     from pypto._artifact_contract import ArtifactExecutionMode  # noqa: PLC0415
     from pypto.ir._compile_contract import analyze_contract  # noqa: PLC0415
 
@@ -638,7 +638,8 @@ def test_kernel_contract_allows_omitted_internal_out():
             self, a: pl.Tensor[[16, 16], pl.FP32], out: pl.Out[pl.Tensor[[16, 16], pl.FP32]]
         ) -> pl.Tensor[[16, 16], pl.FP32]:
             with pl.manual_scope():
-                scratch, first = pl.submit(self.copy, a)
+                scratch = pl.create_tensor([16, 16], dtype=pl.FP32)
+                scratch, first = pl.submit(self.copy, a, scratch)
                 out, second = pl.submit(self.copy, scratch, out, deps=[first])
             return out
 

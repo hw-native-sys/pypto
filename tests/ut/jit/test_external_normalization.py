@@ -48,7 +48,7 @@ def _specialize(tmp_path, body, *, core="aiv", public=True, contract=False, perm
         if core == "mixed"
         else f"source={str(native)!r}"
     )
-    result = "return out" if public else "..."
+    result = "return state, out" if public else "..."
     out_direction = "pl.Out[pl.Tensor]" if public else "pl.InOut[pl.Tensor]"
     path = tmp_path / "normalization_case.py"
     path.write_text(f"""import pypto.language as pl
@@ -87,7 +87,7 @@ def entry(x: pl.Tensor, state: pl.InOut[pl.Tensor], out: pl.InOut[pl.Tensor],
                 TensorEffect(1, Access.WRITE, Coverage.PARTIAL),
                 TensorEffect(2, Access.WRITE, Coverage.FULL),
             ),
-            public_returns=(ReturnBinding(2),) if public else (),
+            public_returns=(ReturnBinding(1), ReturnBinding(2)) if public else (),
             writebacks=(WritebackBinding(1), WritebackBinding(2)),
             alias_permissions=(AliasPermission(0, 1),) if permit_alias else (),
         )
@@ -210,7 +210,7 @@ def test_omitted_layout_does_not_reuse_explicit_nd_variant(tmp_path, explicit_fi
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(x: pl.Tensor[[16, 32], pl.FP32, pl.NZ]):
+    def external(x: pl.InOut[pl.Tensor[[16, 32], pl.FP32, pl.NZ]]):
         return x
 
     @pl.jit.inline
@@ -251,7 +251,7 @@ def test_omitted_layout_does_not_reuse_explicit_nd_variant(tmp_path, explicit_fi
 @pytest.mark.parametrize(
     "body",
     [
-        "out = producer(x, state, out)",
+        "state, out = producer(x, state, out)",
         "alias = state\nhelper(x, alias, out)",
         "view = pl.slice(state, [16], [0])\nhelper(pl.slice(x, [16], [0]), view, pl.slice(out, [16], [0]))",
         "alias = state\nalias = pl.create_tensor([32], dtype=pl.FP32)\nhelper(x, alias, out)",
@@ -287,7 +287,7 @@ def test_signature_variants_preserve_argument_constraints(tmp_path, difference):
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(x: pl.Tensor, y: pl.Tensor, count: pl.Scalar):
+    def external(x: pl.Tensor, y: pl.InOut[pl.Tensor], count: pl.Scalar):
         return y
 
     @pl.jit.inline
@@ -419,7 +419,7 @@ def test_branch_joined_view_extent_remains_dynamic(tmp_path):
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def consume(root: pl.Tensor, left: pl.Tensor, right: pl.Tensor):
+    def consume(root: pl.Tensor, left: pl.InOut[pl.Tensor], right: pl.Tensor):
         return left
 
     @pl.jit
@@ -460,7 +460,7 @@ def test_direct_view_return_flows_to_dependency(tmp_path, view, expected, input_
     path = tmp_path / "view_case.py"
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def external(x: pl.Tensor):
+def external(x: pl.InOut[pl.Tensor]):
     return x
 @pl.jit.inline
 def consume(x: pl.Tensor):
@@ -577,7 +577,7 @@ def test_legacy_inout_stub_assignment(tmp_path):
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(cache: pl.InOut[pl.Tensor], scales: pl.InOut[pl.Tensor]) -> pl.Tensor: ...
+    def external(cache: pl.InOut[pl.Tensor], scales: pl.InOut[pl.Tensor]) -> tuple[pl.Tensor, pl.Tensor]: ...
 
     @pl.jit.inline
     def consume(x: pl.Tensor):
@@ -585,7 +585,7 @@ def test_legacy_inout_stub_assignment(tmp_path):
 
     @pl.jit
     def entry(cache: pl.InOut[pl.Tensor], scales: pl.InOut[pl.Tensor]):
-        copied = external(cache, scales)
+        copied, scales = external(cache, scales)
         copied = consume(copied)
         return copied, scales
 
@@ -632,7 +632,7 @@ def test_chained_view_extent_is_valid_at_external_call(tmp_path, shape, operatio
     offsets = ", [0, 0]" if operation == "slice" else ""
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def external(a: pl.Tensor, b: pl.Tensor):
+def external(a: pl.InOut[pl.Tensor], b: pl.Tensor):
     return a
 @pl.jit
 def entry(x: pl.Tensor[[32, 16], pl.FP32], n: pl.Scalar[pl.INDEX]):
@@ -653,7 +653,7 @@ def test_views_of_same_runtime_count_share_extent(tmp_path):
     dim = pl.dynamic("Rows")
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(a: pl.Tensor, b: pl.Tensor):
+    def external(a: pl.InOut[pl.Tensor], b: pl.Tensor):
         return a
 
     @pl.jit.inline
@@ -684,7 +684,7 @@ def test_views_of_same_computed_dimension_share_extent(tmp_path):
     rows = pl.dynamic("Rows")
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(a: pl.Tensor, b: pl.Tensor):
+    def external(a: pl.InOut[pl.Tensor], b: pl.Tensor):
         return a
 
     @pl.jit.inline
@@ -711,7 +711,7 @@ def test_rebound_runtime_count_does_not_equate_view_extents(tmp_path, rebind):
     path = tmp_path / "independent_case.py"
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def external(a: pl.Tensor, b: pl.Tensor):
+def external(a: pl.InOut[pl.Tensor], b: pl.Tensor):
     return a
 @pl.jit
 def entry(x: pl.Tensor, count: pl.Scalar[pl.INT32], other: pl.Scalar[pl.INT32], flag: pl.Scalar[pl.BOOL]):
@@ -743,7 +743,7 @@ def test_helper_declared_scalar_type_reaches_external(tmp_path, literal):
     arguments = ("1", "2") if literal else ("n", "n")
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def external(x: pl.Tensor, count: pl.Scalar):
+def external(x: pl.InOut[pl.Tensor], count: pl.Scalar):
     return x
 @pl.jit.inline
 def helper(x: pl.Tensor, count: pl.Scalar[pl.INDEX]):
@@ -775,7 +775,7 @@ def test_constexpr_arguments_have_only_compile_time_bindings(tmp_path):
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
 
     @pl.jit.extern(source=native, core_type="aiv")
-    def external(x: pl.Tensor, count: pl.constexpr):
+    def external(x: pl.InOut[pl.Tensor], count: pl.constexpr):
         return x
 
     @pl.jit.inline
@@ -869,7 +869,7 @@ def test_bare_external_scalar_expression_types(tmp_path, setup, argument, dtype)
     path = tmp_path / "scalar_expression_case.py"
     path.write_text(f"""import pypto.language as pl
 @pl.jit.extern(source={str(native)!r}, core_type="aiv")
-def external(x: pl.Tensor, count: pl.Scalar):
+def external(x: pl.InOut[pl.Tensor], count: pl.Scalar):
     return x
 @pl.jit
 def entry(x: pl.Tensor, n: pl.Scalar[pl.INT32], flag: pl.Scalar[pl.BOOL]):
@@ -887,7 +887,8 @@ def entry(x: pl.Tensor, n: pl.Scalar[pl.INT32], flag: pl.Scalar[pl.BOOL]):
 
 
 @pytest.mark.parametrize("declaration", ["...", "return out"])
-def test_prepared_contract_cannot_change_declared_return_mapping(tmp_path, declaration):
+@pytest.mark.parametrize("readonly", [False, True])
+def test_prepared_contract_cannot_change_declared_return_mapping(tmp_path, declaration, readonly):
     native = tmp_path / "contract_return.cpp"
     native.write_text('extern "C" void kernel_entry(long long* args) {}\n')
     path = tmp_path / "contract_return_case.py"
@@ -913,9 +914,13 @@ def entry(x: pl.Tensor, out: pl.Out[pl.Tensor]):
             ParameterSpec("x", TensorSpec((16,), DataType.FP32)),
             ParameterSpec("out", TensorSpec((32,), DataType.FP32)),
         ),
-        (TensorEffect(0, Access.READ), TensorEffect(1, Access.WRITE, Coverage.FULL)),
-        public_returns=(ReturnBinding(0),),
-        writebacks=(WritebackBinding(1),),
+        (
+            TensorEffect(0, Access.READ),
+            TensorEffect(1, Access.READ) if readonly else TensorEffect(1, Access.WRITE, Coverage.FULL),
+        ),
+        public_returns=(ReturnBinding(1 if readonly else 0),),
+        writebacks=() if readonly else (WritebackBinding(1),),
     )
-    with pytest.raises(ValueError, match="contract public returns differ from its declaration"):
+    error = "contract results must match its writable" if readonly else "contract public returns differ"
+    with pytest.raises(ValueError, match=error):
         Specializer("ContractReturns", contexts).specialize()

@@ -572,7 +572,8 @@ files; include directories may contain ordinary bundled headers.
 Every tensor parameter has exactly one `TensorEffect`. Every written parameter
 has exactly one `WritebackBinding`, regardless of whether the Python callable
 returns it. `ReturnBinding` describes each public tensor return independently;
-repeated and readonly parameter returns are legal. v1 returns alias the complete
+the standalone provider schema permits repeated and readonly aliases. JIT extern
+declarations require the canonical writable tensor results. v1 returns alias the complete
 argument view, not necessarily its complete backing allocation. Fresh allocations,
 scalar device returns and arbitrary result-view expressions are not v1 results.
 
@@ -595,17 +596,17 @@ contract = KernelContract(
         TensorEffect(1, Access.READ_WRITE, Coverage.PARTIAL),
         TensorEffect(2, Access.WRITE, Coverage.FULL),
     ),
-    public_returns=(ReturnBinding(2),),
+    public_returns=(ReturnBinding(1), ReturnBinding(2)),
     writebacks=(WritebackBinding(1), WritebackBinding(2)),
 )
 plan = plan_call(contract)
 assert plan.result_parameters == (1, 2)
-assert plan.public_slots == (1,)
+assert plan.public_slots == (0, 1)
 assert plan.writeback_slots == ((1, 0), (2, 1))
 ```
 
-For a public `result = stage(x, state, out)`, the internal call returns updated
-`state` and `out`; only the latter is projected as `result`. The JIT now emits
+For `state, result = stage(x, state, out)`, the internal call returns updated
+`state` and `out`. The caller can consume either result. The JIT now emits
 those projections and writeback assignments before parsing and SSA conversion.
 Existing inline and storage analysis propagate writes through aliases while keeping
 helper-local name rebindings local. Void public calls still capture hidden updates.
@@ -616,15 +617,10 @@ The internal `SpecializeContext.external_contract` hand-off accepts a prepared
 contract for an already bound extern declaration. Its public return mapping must
 match the declaration: caller metadata is inferred before this hand-off, so a
 different mapping is rejected rather than reusing stale result metadata.
-Legacy externs derive the same
-call plan from their validated direction annotations and public return aliases.
-Partial/unknown writes become `InOut`; public return ordering, repeated aliases,
-readonly aliases, and complete Python tuple annotations retain their meaning.
-The native ABI's argument order is unchanged.
-Writeback projections retain the actual argument's descriptor type, including
-dynamic dimensions read through local aliases. Legacy InOut-only stubs with a
-bare `-> pl.Tensor` annotation expose their first InOut buffer as the public result;
-unannotated void stubs keep those writes hidden.
+Non-void JIT extern declarations expose every writable parameter, with InOut tensors
+first and Out tensors second. Each writeback retains its argument's descriptor,
+including dynamic dimensions read through local aliases. Void stubs can keep their
+writebacks internal.
 
 Calls must be standalone statements or the complete value of an assignment or
 return. Nested external calls and calls inside conditions, loop iterators, or
@@ -660,10 +656,9 @@ metadata as one that binds the result to a local before returning it.
 Slices that read the same unchanged runtime count share an extent symbol; scalar
 rebindings and uncertain control-flow joins invalidate that equality.
 
-IR prototypes use existing `external_return_params` with references to the
-function's own parameters, together with `param_directions` and return types.
-This survives parameter reconstruction and avoids guessing aliases by shape or
-output position. No new IR node or binding is needed for this representation.
+IR declarations derive returned aliases from the writable tensor parameters.
+Non-void declarations return every InOut tensor followed by every Out tensor,
+with matching dtype and shape at each position.
 See [existing extern return declarations](04-external-kernels.md).
 
 ## Partial writes, views and aliases
