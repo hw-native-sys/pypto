@@ -121,7 +121,29 @@ void RegisterSelect(Backend& backend, AscendPtoTarget target, SelectForm form) {
     auto& codegen = pto_ops_detail::AsPto(base);
     const std::string name = scalar ? "pto.tsels" : "pto.tsel";
     pto_ops_detail::CheckArity(op, name, 4);
-    codegen.Emit(name + " " + pto_ops_detail::GenerateInsOutsClause(op, codegen));
+    if (scalar) {
+      codegen.Emit(name + " " + pto_ops_detail::GenerateInsOutsClause(op, codegen));
+      return std::string{};
+    }
+
+    std::vector<std::pair<std::string, std::string>> inputs;
+    inputs.reserve(op->args_.size());
+    // Resolve all values before annotations, as in GenerateInsOutsClause.
+    for (const auto& arg : op->args_) inputs.emplace_back(codegen.GetExprAsCode(arg), "");
+    for (size_t i = 0; i < op->args_.size(); ++i) {
+      inputs[i].second = codegen.GetExprTypeAnnotation(op->args_[i]);
+    }
+    const auto dst_ssa = codegen.GetCurrentResultTarget();
+    const auto dst_type = codegen.GetCurrentResultTileBufTypeString();
+    const bool same_mlir_type =
+        !dst_type.empty() && inputs[1].second == dst_type && inputs[2].second == dst_type;
+    const bool any_subview = codegen.HasPhysicalSubviewBacking(inputs[1].first) ||
+                             codegen.HasPhysicalSubviewBacking(inputs[2].first) ||
+                             codegen.HasPhysicalSubviewBacking(dst_ssa);
+    // TSEL shares one TileData template parameter across the data operands.
+    // A subview can retain its parent's physical pitch even with matching PTO types.
+    const std::string select_op = same_mlir_type && !any_subview ? "pto.tsel" : "pto.tpartsel";
+    codegen.Emit(select_op + " " + pto_ops_detail::FormatInsOutsClause(inputs, {{dst_ssa, dst_type}}));
     return std::string{};
   });
   for (size_t i = 0; i < 4; ++i) entry.set_input_layout(i, ir::TileLayout::row_major);

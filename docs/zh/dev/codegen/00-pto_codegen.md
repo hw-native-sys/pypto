@@ -249,6 +249,7 @@ print(pto_code)
 | `tile.tpush_to_aiv(acc, split=0, dst=dst, aiv_subblockid=lane, pre_quant=..., pre_relu=...)` | A5 单 lane FIXPIPE 将整块写回转换为 `pto.tmov`，将 `src_offset` 源窗口转换为 `pto.textract`，将目标窗口转换为 `pto.tinsert`。 |
 | `tile.mark_remote_written(tile)` | 不产生指令；为寄存器分析标记对端已初始化的 UB 区间 |
 | `tile.set_validshape(tile, vr, vc)` | 发 `pto.set_validshape`；操作数是视图时报错（见下） |
+| `tile.sel(mask, src0, src1, tmp)` | 数据 tile 类型一致且均无子视图底层存储时发射 `pto.tsel`，否则发射 `pto.tpartsel` |
 | `tile.mul(lhs, rhs)` | `pto.tmul` |
 | `tile.addc(src0, src1, carry)` | `pto.taddc`（`src0 + src1 + carry`） |
 | `tile.subc(src0, src1, carry)` | `pto.tsubc`（`src0 - src1 + carry`） |
@@ -259,6 +260,10 @@ print(pto_code)
 | `tile.or_(lhs, rhs)` / `tile.ors(lhs, scalar)` | `pto.tor` / `pto.tors`；scalar 使用同位宽 signless `iN` |
 | `tile.xor(lhs, rhs, tmp)` / `tile.xors(lhs, scalar, tmp)` | `pto.txor` / `pto.txors`；scalar 使用同位宽 signless `iN` |
 | `tile.fillpad_expand(src, shape)` | `pto.tfillpad_expand ins(%src) outs(%dst)`（`shape` 元组仅用于类型推导；更大的 `dst` 及其 pad 来自结果类型） |
+
+`tile.select` 经由 `tile.sel` 下沉时使用相同的指令选择规则。
+`TSEL` 要求两个数据源和目标使用同一个原生 tile 类型。
+`TPARTSEL` 支持独立的类型，包括保留父 tile 物理行跨度的切片。
 
 **`tile.slice` / `tile.assemble` 下沉细节。** `tile.slice` 和 `tile.assemble` 的回退路径通过 `pto.subview`
 下沉，它是源 tile 的纯视图别名（不搬数据，也不会额外发 `pto.alloc_tile`）。

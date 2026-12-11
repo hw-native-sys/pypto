@@ -2292,6 +2292,8 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
     const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INDEX);
     Emit(carrier + " = pto.subview " + region_ssa + "[" + slot_ssa + ", " + zero + "] sizes [1, " +
          std::to_string(region->slot_elements) + "] : " + region->parent_type_str + " -> " + carrier_type);
+    // A direct slot handle can retain the parent tile's native dimensions.
+    if (carrier == tile_buf) fs_.subview_ssas.insert(tile_buf);
   }
   if (carrier != tile_buf) {
     Emit(tile_buf + " = pto.treshape " + carrier + " : " + carrier_type + " -> " + result_type);
@@ -2924,6 +2926,12 @@ const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::FindSubviewAncestor(
   // ancestor's pitch must opt in to following this alias.
   const auto origin = fs_.tile_view_names.find(ssa_name);
   return origin == fs_.tile_view_names.end() ? nullptr : GetSubviewMaterialization(origin->second);
+}
+
+bool PTOCodegen::HasPhysicalSubviewBacking(const std::string& ssa_name) const {
+  if (FindSubviewAncestor(ssa_name) || fs_.subview_ssas.count(ssa_name)) return true;
+  const auto origin = fs_.tile_view_names.find(ssa_name);
+  return origin != fs_.tile_view_names.end() && fs_.subview_ssas.count(origin->second) > 0;
 }
 
 void PTOCodegen::RecordGMSlotBufferSSA(const std::string& ssa, const DataType& dtype) {
