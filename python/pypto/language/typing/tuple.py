@@ -19,6 +19,8 @@ integer indexing (e.g. ``result[0]``).
 
 from typing import TYPE_CHECKING, Any
 
+from pypto.pypto_core.ir import Expr
+
 if TYPE_CHECKING:
     Tuple = tuple
 else:
@@ -59,9 +61,9 @@ else:
     class Tuple(metaclass=TupleMeta):
         """Tuple type for PyPTO Language DSL.
 
-        Used exclusively as a type annotation helper in function signatures.
-        The parser reads the AST (not the runtime value), so this class only
-        needs to make ``pl.Tuple[T1, T2, ...]`` evaluate without error.
+        Annotations retain their element descriptors. The conversion layer
+        can also wrap an existing tuple expression without emitting or
+        evaluating its producer.
 
         Annotation syntax:
             result: pl.Tuple[pl.Tensor[[64], pl.FP32], pl.Scalar[pl.INT32]]
@@ -77,9 +79,25 @@ else:
         """
 
         _types: tuple[Any, ...] = ()
+        _expr: Expr | None = None
+
+        @classmethod
+        def _runtime(cls, expr: Expr) -> "Tuple":
+            """Wrap an expression without changing its producer identity."""
+            instance = type.__call__(cls)
+            instance._expr = expr
+            return instance
+
+        def unwrap(self) -> Expr:
+            """Return the existing expression without binding or emitting it."""
+            if self._expr is None:
+                raise RuntimeError("Cannot unwrap annotation-only Tuple")
+            return self._expr
 
         def __repr__(self) -> str:
             """Return string representation."""
+            if self._expr is not None:
+                return f"Tuple(expr={self._expr})"
             inner = ", ".join(repr(t) for t in self._types)
             return f"Tuple[{inner}]"
 

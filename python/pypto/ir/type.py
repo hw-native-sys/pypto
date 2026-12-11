@@ -203,6 +203,17 @@ class TensorView(metaclass=_TensorViewMeta):
     """TensorView factory: accepts Expr or int in stride/valid_shape."""
 
 
+class _AnnotationTileView(_TileViewBase):
+    """Native-compatible view retaining which annotation layout fields were supplied.
+
+    Native views are immutable values and cannot store Python attributes. Keep
+    constructor provenance on this private Python subclass until annotation
+    conversion consumes it; it is not part of IR equality or hashing.
+    """
+
+    _explicit_layout_fields: frozenset[str]
+
+
 class _TileViewMeta(type):
     """Metaclass for TileView.
 
@@ -219,24 +230,32 @@ class _TileViewMeta(type):
         valid_shape: Sequence[Expr | int] | None = None,
         stride: Sequence[Expr | int] | None = None,
         start_offset: Expr | int | None = None,
-        blayout: TileLayout = TileLayout.row_major,
-        slayout: TileLayout = TileLayout.none_box,
-        fractal: int = 512,
+        blayout: TileLayout | None = None,
+        slayout: TileLayout | None = None,
+        fractal: int | None = None,
         pad: PadValue = PadValue.null,
         compact: CompactMode = CompactMode.null,
     ) -> "_TileViewBase":
         if isinstance(start_offset, int):
             start_offset = _normalize_expr(start_offset)
-        return _TileViewBase(
+        view = _AnnotationTileView(
             _normalize_seq(valid_shape),
             _normalize_seq(stride),
             start_offset,
-            blayout,
-            slayout,
-            fractal,
+            TileLayout.row_major if blayout is None else blayout,
+            TileLayout.none_box if slayout is None else slayout,
+            512 if fractal is None else fractal,
             pad,
             compact,
         )
+        # A value equal to a bare default can still override the enclosing
+        # tile's memory-space/shape default, e.g. fractal=512 in Mem.Acc.
+        view._explicit_layout_fields = frozenset(
+            name
+            for name, value in (("blayout", blayout), ("slayout", slayout), ("fractal", fractal))
+            if value is not None
+        )
+        return view
 
 
 class TileView(metaclass=_TileViewMeta):

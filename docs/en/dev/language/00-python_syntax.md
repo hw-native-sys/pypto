@@ -32,6 +32,44 @@ The specification is split across four pages:
 
 ## Type System
 
+### Converting Python Declarations and Values
+
+`pypto.language.typing.type_utils` is the shared conversion interface for
+executed DSL consumers. It preserves the existing IR types and facade wrappers:
+
+| Entry point | Contract |
+| ----------- | -------- |
+| `annotation_to_type(annotation)` | Convert a concrete facade annotation to its IR type, including layout and view metadata. |
+| `to_expr(value)` / `from_expr(value)` | Unwrap a facade; preserve an IR expression or a bare Python scalar unchanged. |
+| `wrap_expr(expr, type)` | Wrap an expression without evaluating or emitting its producer; registered subclasses precede base types. |
+| `from_int(value, dtype)` | Build an explicitly typed constant wrapped in `Scalar`. |
+| `to_int(value)` / `as_int(value)` | Read a static integer; reject or return `None` for a dynamic value or Boolean. |
+
+```python
+import pypto.language as pl
+from pypto.language.typing.type_utils import annotation_to_type, from_int, to_expr
+
+scalar = from_int(3, pl.INT32)
+expr = to_expr(scalar + scalar)
+tensor_type = annotation_to_type(pl.Tensor[[16, 32], pl.FP32])
+```
+
+`annotation_to_return_types` preserves `pl.Tuple[T1, T2]` as one `TupleType`
+return, while builtin `tuple[T1, T2]` describes two return slots. Tuple wrapping
+provides expression storage only; it does not perform projection or trace emission.
+`DynVar` conversion preserves object identity and the parser's program-local cache.
+Async handles (`PrefetchAsyncContext`, `AsyncEvent`, and `AsyncSession`) also
+round-trip through annotation conversion and expression wrapping without replacing
+their producer expressions.
+
+At Python runtime, `Out[T]` and `InOut[T]` retain direction metadata on a copied
+annotation instance or a subclass of a bare facade class. `param_directions`
+reads that metadata from resolved function annotations without requiring source
+text. It evaluates postponed facade annotations on Python 3.10 and later.
+`unwrap_direction` recovers the original annotation for the AST JIT's shared
+annotation resolver, preserving existing tensor recognition and specialization.
+These conversion helpers do not themselves implement a tracing frontend.
+
 ### Scalar Types
 
 ```python
@@ -259,6 +297,10 @@ tile: pl.Tile[
 - An explicit `pl.TileView()` (or one that only repeats those implicit defaults) is treated as
   semantically equivalent to the omitted form. Parser / printer roundtrips may canonicalize both
   forms to the same printed syntax.
+- Explicit layout/fractal fields remain overrides even when equal to bare constructor defaults.
+  For example, `pl.TileView(fractal=512)` in `pl.Mem.Acc` preserves `512`; omitting `fractal`
+  selects the accumulator default `1024`. Executed Python annotations follow the same rule as
+  parsed annotations.
 - `compact=pl.CompactMode.normal` represents PTO's packed transfer format for a partial boxed tile.
   PyPTO infers it for partial `tile.extract` results in L0A/L0B, so kernels normally should not set it
   directly.

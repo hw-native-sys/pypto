@@ -7,18 +7,293 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""The syntax-level type comparison the parser and the tracer share.
+"""The facade-conversion funnel — one sanctioned path for
+structural staged↔host conversion.
 
-Both frontends must accept and reject the same kernels, so the comparison
-that decides a rebind or an annotation match cannot live in one of them.
-The tile-view defaults are the parser's ``GetImplicitTileLayout`` mirror;
-the type resolver materializes them from here.
+Three axes, three tiers:
+
+  A — facade↔``ir.Expr`` (this module): ``to_expr`` / ``from_expr`` / ``wrap_expr``
+  B — host→typed-constant (the operand boundary, ``_host.coerce_host_scalar``
+      / ``const``); the *only* automatic host-literal lifting
+  C — static-fold/query (IR-tier): ``to_int`` / ``as_int``
+
+The IR tier (``ir/``, ``ir.Expr``) stays conversion-free — the funnel's
+lower edge. ``_UnwrapsToExpr`` is the canonical structural-unwrap Protocol,
+and this module owns it; the IR-op tier (``ir/op/``) sits below the
+language tier and cannot import it at module scope (the import would cycle),
+so it keeps its own local copy of the same ``unwrap`` method contract.
+
+Discipline: the funnel symbols are *defined only* here; the A-axis
+conditional unwrap and the C-axis ``isinstance(_, ConstInt)`` pattern stay
+out of ``language/typing/``'s callers (single-line mechanical patterns);
+``*_unchecked`` call sites must stay deliberate — the skipped
+``isinstance`` dispatch is the audit point.
+
+The B-axis discipline: ``to_expr`` does NOT coerce
+``int``/``float`` to ``ConstInt`` — that is the operand boundary
+(``coerce_host_scalar`` / ``from_int``), the *only* automatic
+host-literal lifting. Unifying A and B would silently reify literals
+everywhere, which the dialect forbids. ``to_expr`` is typed ``-> Expr`` (the
+"total" contract); a bare ``int``/``float`` passes through
+uncoerced at runtime — benign, since every IR op that accepts an ``Expr``
+operand also accepts a bare ``int``/``float`` via the C++ deduce tier — so
+the one ``cast`` in the passthrough branch is the explicit acknowledgment
+of that B-axis reality, not a type hole.
 """
 
 from collections.abc import Sequence
+from functools import cache
+from typing import TYPE_CHECKING, Protocol, TypeGuard, cast, get_args, get_origin, runtime_checkable
 
+from pypto.pypto_core import DataType
 from pypto.pypto_core import arith as _arith
 from pypto.pypto_core import ir as _ir
+from pypto.pypto_core.ir import Expr
+
+if TYPE_CHECKING:
+    # ``Scalar`` is the return type of ``from_int``; a top-level import would
+    # cycle (``scalar`` imports ``type_utils`` for ``to_expr``), so it is only
+    # needed for type-checking.
+    from pypto.language.typing.scalar import Scalar
+
+__all__ = [
+    "_UnwrapsToExpr",
+    # Shared with the parser's variable-type reconciliation; listing them keeps
+    # pyright's unused-function check satisfied.
+    "_tensor_types_differ_only_by_valid_shape",
+    "_tile_types_differ_only_by_unset_memory_space",
+    "annotation_to_return_slots",
+    "annotation_to_return_types",
+    "annotation_to_type",
+    "apply_result_type",
+    "as_int",
+    "from_expr",
+    "from_int",
+    "register_facade",
+    "to_expr",
+    "to_expr_unchecked",
+    "to_int",
+    "to_int_unchecked",
+    "facade_class_for_type",
+    "wrap_expr",
+]
+
+
+@runtime_checkable
+class _UnwrapsToExpr(Protocol):
+    """A facade that carries an ``ir.Expr`` accessible via ``unwrap()``.
+
+    The canonical structural-unwrap Protocol, owned by this funnel module.
+    Structural (duck-typed) — every ``Tensor``/``Tile``/``Scalar``/``Array``/
+    ``Ptr``/``DynVar``/``CommCtx`` facade satisfies it without inheritance. The
+    ``runtime_checkable`` decorator keeps ``isinstance(x, _UnwrapsToExpr)``
+    usable where a Protocol check is still wanted (e.g. ``to_expr``'s
+    dispatch).
+    """
+
+    def unwrap(self) -> Expr: ...
+
+
+# ---- Axis A — facade↔Expr (total) ---------------------------------------
+# A pure structural relabel: a facade *is* an ``Expr`` wrapper; unwrapping
+# never changes semantics. This is the safe, uniform, zero-cost axis —
+# the one with the most copy-paste (~55 sites) before the funnel.
+
+
+def to_expr(x: _UnwrapsToExpr | Expr | int | float) -> Expr:
+    """Unwrap a facade to its ``ir.Expr``; pass ``ir.Expr`` and bare host
+    primitives through unchanged (A-axis).
+
+    Leaves bare ``int``/``float`` untouched — the C++ deduce tier types
+    them by context (the B-axis discipline: ``to_expr`` must not
+    coerce literals; that is ``coerce_host_scalar`` / ``from_int``, the
+    operand boundary). Typed ``-> Expr`` (the "total" contract): a
+    bare primitive returns as-is at runtime, which every ``Expr``-accepting
+    IR op also accepts — the ``cast`` below is the explicit acknowledgment
+    of that, not a type hole.
+    """
+    if isinstance(x, _UnwrapsToExpr):
+        return x.unwrap()
+    return cast("Expr", x)
+
+
+def from_expr(expr: _UnwrapsToExpr | Expr | int | float) -> Expr:
+    """Symmetric A-axis entry: ensure ``expr`` is in ``ir.Expr`` form.
+
+    Identical to ``to_expr`` — kept for API symmetry, deliberately
+    (Python does not auto-derive the dual, so the surface cost is paid
+    with intent: "symmetry is a trap when the language doesn't
+    auto-derive the duals").
+    """
+    return to_expr(expr)
+
+
+def to_expr_unchecked(x: _UnwrapsToExpr) -> Expr:
+    """Assertion-stripped ``to_expr``.
+
+    Assumes ``x`` is a facade; skips the ``isinstance`` dispatch. A
+    mis-assumption raises ``AttributeError`` (loud, not UB). Call sites
+    must stay deliberate — the skipped dispatch is the audit point.
+    """
+    return x.unwrap()
+
+
+# ---- Axis A, type-driven — wrap_expr (total) ---------------------------
+# The reverse direction: given an ``ir.Expr`` + its (deduced) ``ir.Type``,
+# wrap it in the matching facade. Replaces the 4× ``isinstance(t,
+# ir.*Type): return Facade(expr=)`` chain. MRO-sorted registry
+# so a pybind-registered subclass (``DistributedTensorType`` ⊂
+# ``TensorType``) matches before its base — the silent-downgrade failure
+# mode the live chain had; the distributed tier inserts its
+# type via ``register_facade`` so ``typing`` never imports ``distributed``
+# (no cycle).
+
+# (``ir.Type`` subclass, facade class). Insertion order is not load-bearing
+# — ``register_facade`` inserts subclasses before bases, and ``wrap_expr``
+# scans in registry order (subclasses precede bases).
+_REGISTRY: list[tuple[type[_ir.Type], type]] = []
+
+
+def register_facade(type_cls: type[_ir.Type], facade: type) -> None:
+    """Register an ``ir.Type`` subclass → facade class for ``wrap_expr``.
+
+    The class (not a factory) is stored: ``wrap_expr`` constructs
+    ``facade(expr=...)`` and the bare-return-contract check reads the class
+    for the kind comparison. The distributed tier calls this at import time
+    to insert ``DistributedTensorType`` (before ``TensorType`` — pybind
+    registers it as a ``TensorType`` subclass, so the plain branch would
+    swallow it) and ``CommCtxType``. Idempotent. Subclasses are inserted
+    before their registered bases so the ``isinstance`` scan sees them
+    first.
+    """
+    for i, (t, _) in enumerate(_REGISTRY):
+        if t is type_cls:
+            _REGISTRY[i] = (type_cls, facade)
+            return
+    # Insert before the first registered type that type_cls is a strict
+    # subclass of, so subclasses precede bases in the scan.
+    for i, (t, _) in enumerate(_REGISTRY):
+        if type_cls is not t and issubclass(type_cls, t):
+            _REGISTRY.insert(i, (type_cls, facade))
+            return
+    _REGISTRY.append((type_cls, facade))
+
+
+@cache
+def _ensure_base_registry() -> None:
+    """Populate the base type→facade set (the live ``_call_facade`` chain).
+
+    Deferred imports break the typing↔facade cycle (facades import from
+    ``pypto_core``; ``type_utils`` is imported by them transitively).
+    ``@cache`` makes it idempotent (runs once) and does not wipe
+    distributed's ``register_facade`` additions — they land directly on
+    ``_REGISTRY``.
+    """
+    from pypto.language.typing.array import Array  # noqa: PLC0415
+    from pypto.language.typing.prefetch_handle import (  # noqa: PLC0415
+        AsyncEvent,
+        AsyncSession,
+        PrefetchAsyncContext,
+    )
+    from pypto.language.typing.ptr import Ptr  # noqa: PLC0415
+    from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
+    from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+    from pypto.language.typing.tile import Tile  # noqa: PLC0415
+
+    _REGISTRY.extend(
+        [
+            (_ir.TensorType, Tensor),
+            (_ir.TileType, Tile),
+            (_ir.ScalarType, Scalar),
+            (_ir.ArrayType, Array),
+            (_ir.PtrType, Ptr),
+            # Handle producers also pass through type-driven wrapping when
+            # operation attrs or helper returns preserve their facade kind.
+            (_ir.PrefetchAsyncContextType, PrefetchAsyncContext),
+            (_ir.AsyncEventType, AsyncEvent),
+            (_ir.AsyncSessionType, AsyncSession),
+        ]
+    )
+
+
+def facade_class_for_type(t: _ir.Type) -> type | None:
+    """The facade class ``wrap_expr`` would produce for a value of type *t*
+    (MRO-sorted registry lookup — a pybind subclass matches before its
+    base). The bare-return-contract check compares this class against the
+    declared bare facade class, so ``-> pl.Tensor`` accepts a traced
+    ``DistributedTensorType`` (the subclass) exactly like a concrete
+    ``-> pl.Tensor[[...], ...]`` would."""
+    _ensure_base_registry()
+    for type_cls, facade in _REGISTRY:
+        if isinstance(t, type_cls):
+            return facade
+    return None
+
+
+def wrap_expr(expr: Expr, t: _ir.Type) -> _UnwrapsToExpr:
+    """Wrap an ``ir.Expr`` in the facade matching its (deduced) type
+    (A-axis, type-driven).
+
+    Replaces ``marker._call_facade``'s tail + ``tuple._wrap_element`` (the
+    parser frontend's copies are its dual). MRO-sorted registry lookup: a
+    pybind subclass (``DistributedTensorType`` ⊂ ``TensorType``) matches
+    before its base — fixing the live chain's silent downgrade of a
+    distributed return to a plain ``Tensor``. ``TupleType`` is
+    special-cased (the multi-return lane).
+    """
+    _ensure_base_registry()
+    for type_cls, facade in _REGISTRY:
+        if isinstance(t, type_cls):
+            return facade(expr=expr)
+    if isinstance(t, _ir.TupleType):
+        from pypto.language.typing.tuple import Tuple  # noqa: PLC0415
+
+        # Tuple is a builtin-tuple alias for static annotations, while its
+        # runtime class implements the same expression-storage contract as
+        # the other facades. Keep heterogeneous annotation typing intact.
+        return cast(_UnwrapsToExpr, getattr(Tuple, "_runtime")(expr))
+    raise TypeError(
+        f"cannot wrap an Expr of type {t} in a facade (expected Tensor/Tile/Scalar/Array/Ptr/Tuple)"
+    )
+
+
+# ---- Axis A′ — annotation→Type (the ``wrap_expr`` dual, D-axis)
+# The reverse direction of ``wrap_expr`` at the annotation tier: an
+# annotation-mode facade (``pl.Tensor[[s], dt]``) → its ``ir.Type``. Reads
+# annotation-mode facade state (``.dtype``/``.shape``/``.memref``/``.layout``),
+# not runtime state (``.unwrap()``→``.expr``) — so the A-axis ``to_expr`` does
+# not subsume it. The funnel owns the annotation→Type path too; the parser
+# frontend's
+# ``type_resolver.resolve_param_type``/``resolve_type`` is its dual.
+# Deferred facade imports break the cycle
+# (``scalar`` imports ``type_utils`` for ``to_expr``).
+
+
+def _annotation_tensor_view(layout: object) -> _ir.TensorView | None:
+    """The third-slot layout of a ``Tensor``/``DistributedTensor`` annotation
+    → its ``TensorView`` (the AST's ``resolve_type``: a bare layout becomes
+    ``TensorView([], layout)``; a full ``pl.TensorView(...)`` passes through;
+    absent layout → ``None``). The facade stores both forms in its ``layout``
+    field (``TensorMeta.__getitem__`` routes the third slot there)."""
+    if layout is None:
+        return None
+    if isinstance(layout, _ir.TensorView):
+        return layout
+    return _ir.TensorView([], cast("_ir.TensorLayout", layout))
+
+
+def _annotation_tile_view(view: object) -> _ir.TileView | None:
+    """Return the explicit ``TileView`` carried by a Tile annotation.
+
+    Tile annotations are also used as producer result descriptors by the
+    assembly ``transmute`` intrinsic, so dropping this field would make an
+    explicit post-pass view indistinguishable from the implicit view.
+    """
+    if view is None:
+        return None
+    if isinstance(view, _ir.TileView):
+        return view
+    raise TypeError(f"invalid TileView annotation payload: {view!r}")
 
 
 def _implicit_tile_layout_from_shape(shape: Sequence[_ir.Expr | int]) -> _ir.TileLayout:
@@ -48,10 +323,9 @@ def implicit_tile_view_defaults(
     The single Python mirror of C++ ``GetImplicitTileLayout``
     (tile_view_semantics.h) — the space→layout table both frontends share.
     The parser materializes these when TileView syntax omits a field; the
-    tracer's annotation funnel (``annotation_to_type``) materializes them
-    when a field sits at the bare ``TileView()`` default, which is the
-    same convention the printer's elision uses (fields equal to the bare
-    default are indistinguishable from omitted).
+    tracer's annotation funnel (``annotation_to_type``) uses the Python
+    constructor's explicit-field metadata to distinguish omitted fields
+    from deliberate overrides equal to a bare ``TileView()`` default.
     """
     default_blayout = _implicit_tile_layout_from_shape(shape)
     default_slayout = _ir.TileLayout.none_box
@@ -79,6 +353,322 @@ def implicit_tile_view_defaults(
         default_slayout = _ir.TileLayout.col_major
         default_fractal = 32
     return default_blayout, default_slayout, default_fractal
+
+
+def _materialized_tile_view(
+    view: _ir.TileView | None,
+    shape: list[_ir.Expr],
+    memory_space: _ir.MemorySpace | None,
+) -> _ir.TileView | None:
+    """Fill omitted layout fields without overwriting explicit Python overrides.
+
+    The public TileView factory retains constructor provenance until this
+    boundary. Native views have no omission metadata, so retain the existing
+    bare-default convention for those lower-level payloads. Conversion creates
+    an ordinary native value; provenance never becomes part of IR identity.
+    """
+    if view is None:
+        return None
+    impl_blayout, impl_slayout, impl_fractal = implicit_tile_view_defaults(shape, memory_space)
+    bare = _ir.TileView()
+    explicit_fields: frozenset[str] = getattr(view, "_explicit_layout_fields", frozenset[str]())
+    return _ir.TileView(
+        valid_shape=view.valid_shape,
+        stride=view.stride,
+        start_offset=view.start_offset,
+        blayout=impl_blayout
+        if "blayout" not in explicit_fields and view.blayout == bare.blayout
+        else view.blayout,
+        slayout=impl_slayout
+        if "slayout" not in explicit_fields and view.slayout == bare.slayout
+        else view.slayout,
+        fractal=impl_fractal
+        if "fractal" not in explicit_fields and view.fractal == bare.fractal
+        else view.fractal,
+        pad=view.pad,
+        compact=view.compact,
+    )
+
+
+def _shape_dim(d: "int | _ir.Expr | Scalar") -> _ir.Expr:
+    """A shape dimension from an annotation: ints materialize as
+    ``ConstInt(INDEX)`` (the parser's dtype discipline); a ``Scalar``
+    dim is a ``DynVar`` extent symbol, unwrapped to that object's ``ir.Var``.
+    Distinct same-named objects remain independent; the parser owns
+    program-local name reconciliation."""
+    if isinstance(d, _ir.Expr):
+        return d
+    from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
+
+    if isinstance(d, Scalar):
+        return d.unwrap()
+    return _ir.ConstInt(int(d), DataType.INDEX, _ir.Span.unknown())
+
+
+def annotation_to_return_types(annotation: object) -> list[_ir.Type]:
+    """Convert a return annotation to the frontend's flat return list.
+
+    ``pl.Tuple[...]`` is a structural tuple annotation and therefore remains
+    one ``TupleType`` return. Python's builtin ``tuple[T1, T2]`` spelling is
+    the flat multi-return syntax used by the parser, so its elements become
+    individual function return types. A bare facade class (``pl.Tensor``)
+    is not accepted here — use :func:`annotation_to_return_slots`, the
+    under-specification-aware form the return-contract reconciliation
+    consumes.
+    """
+    try:
+        return [annotation_to_type(annotation)]
+    except TypeError:
+        if get_origin(annotation) is not tuple:
+            return []
+        elements = get_args(annotation)
+        if not elements or elements[-1] is Ellipsis:
+            raise TypeError("tuple return annotations must list concrete facade element types") from None
+        return [annotation_to_type(element) for element in elements]
+
+
+def _is_bare_facade_class(annotation: object) -> TypeGuard[type]:
+    """A bare facade *class* (``pl.Tensor`` unsubscripted) — the
+    under-specified annotation form."""
+    from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
+    from pypto.language.typing.array import Array  # noqa: PLC0415
+    from pypto.language.typing.ptr import Ptr  # noqa: PLC0415
+    from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
+    from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+    from pypto.language.typing.tile import Tile  # noqa: PLC0415
+
+    return isinstance(annotation, type) and issubclass(
+        annotation, (Tensor, Tile, Scalar, Array, Ptr, DistributedTensor)
+    )
+
+
+def annotation_to_return_slots(annotation: object) -> list[_ir.Type | type] | None:
+    """The declared return contract as *slots* — the under-specification-
+    aware form of :func:`annotation_to_return_types`.
+
+    A fully-concrete facade converts to its ``ir.Type``; a **bare facade
+    class** (``pl.Tensor``, unsubscripted) is kept as the class itself — an
+    under-specified slot whose shape and dtype are derived from the traced
+    body and whose *kind* is class-checked against it (typing from values:
+    a bare class states no shape, so it cannot lie — it under-specifies).
+    ``None`` means no annotation. Anything else that cannot convert raises
+    ``TypeError`` exactly like the concrete form. Bare classes are legal at
+    both granularities — the top-level ``-> pl.Tensor`` and elements of a
+    flat ``tuple[pl.Tensor, pl.Scalar[...]]`` — the parser's
+    declared-wins/absent-derives rule extended to element granularity.
+    """
+    if annotation is None:
+        return None
+    if _is_bare_facade_class(annotation):
+        top: list[_ir.Type | type] = [annotation]
+        return top
+    try:
+        return [annotation_to_type(annotation)]
+    except TypeError:
+        if get_origin(annotation) is not tuple:
+            # The old concrete form's behavior: an uninterpretable return
+            # annotation (``-> None`` resolves to ``NoneType``; a host-only
+            # annotation) is an empty contract — void, not an error.
+            return []
+        elements = get_args(annotation)
+        if not elements or elements[-1] is Ellipsis:
+            raise TypeError("tuple return annotations must list facade element types") from None
+        slots: list[_ir.Type | type] = []
+        for element in elements:
+            if _is_bare_facade_class(element):
+                slots.append(element)
+            else:
+                slots.append(annotation_to_type(element))
+        return slots
+
+
+def annotation_to_type(facade: object) -> _ir.Type:
+    """Convert an annotation-mode facade to its ``ir.Type`` (the params and
+    the return type of the tracing frontend, matching the parser frontend's
+    ``resolve_param_type``/``resolve_type``: a plain ``pl.Tensor[[s], dt]``
+    yields ``TensorType(shape, dtype)`` with no view/memref; a third-slot
+    layout ``[s, dt, pl.NZ]`` flows into the ``tensor_view``).
+
+    The ``wrap_expr`` dual (A′-axis). MRO-ordered like the
+    ``wrap_expr`` registry: ``DistributedTensor`` (a ``Tensor`` subclass via
+    pybind) is checked before ``Tensor`` or the plain branch swallows it —
+    the same silent-downgrade failure mode.
+    """
+    from pypto.language.distributed.typing import (  # noqa: PLC0415
+        CommCtx,
+        DistributedTensor,
+    )
+    from pypto.language.typing.array import Array  # noqa: PLC0415
+    from pypto.language.typing.direction import unwrap_direction  # noqa: PLC0415
+    from pypto.language.typing.prefetch_handle import (  # noqa: PLC0415
+        AsyncEvent,
+        AsyncSession,
+        PrefetchAsyncContext,
+    )
+    from pypto.language.typing.ptr import Ptr  # noqa: PLC0415
+    from pypto.language.typing.scalar import Scalar  # noqa: PLC0415
+    from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
+    from pypto.language.typing.tile import Tile  # noqa: PLC0415
+    from pypto.language.typing.tuple import Tuple  # noqa: PLC0415
+
+    facade = unwrap_direction(facade)
+    if isinstance(facade, DistributedTensor):
+        assert facade.dtype is not None
+        assert facade.shape is not None
+        return _ir.DistributedTensorType(
+            [_shape_dim(d) for d in facade.shape],
+            facade.dtype,
+            facade.memref,
+            _annotation_tensor_view(facade.layout),
+        )
+    if isinstance(facade, Tensor):
+        assert facade.dtype is not None
+        assert facade.shape is not None
+        return _ir.TensorType(
+            [_shape_dim(d) for d in facade.shape],
+            facade.dtype,
+            facade.memref,
+            _annotation_tensor_view(facade.layout),
+        )
+    if isinstance(facade, Tile):
+        assert facade.dtype is not None
+        assert facade.shape is not None
+        shape = [_shape_dim(d) for d in facade.shape]
+        return _ir.TileType(
+            shape,
+            facade.dtype,
+            facade.memref,
+            _materialized_tile_view(_annotation_tile_view(facade.tile_view), shape, facade.memory_space),
+            facade.memory_space,
+        )
+    if isinstance(facade, Scalar):
+        assert facade.dtype is not None
+        return _ir.ScalarType(facade.dtype)
+    if isinstance(facade, Array):
+        assert facade.dtype is not None and facade.extent is not None
+        return _ir.ArrayType(facade.dtype, _shape_dim(facade.extent))
+    if isinstance(facade, Ptr):
+        return _ir.PtrType()
+    if isinstance(facade, Tuple):
+        # Annotation mode: ``pl.Tuple[T1, T2, ...]`` → ``TupleType`` over
+        # the element types (the return annotation is the inspection
+        # contract). The element annotations are themselves facades.
+        elements = cast("tuple[object, ...]", getattr(cast(object, facade), "_types"))
+        return _ir.TupleType([annotation_to_type(t) for t in elements])
+    if isinstance(facade, CommCtx):
+        return _ir.CommCtxType()
+    # The parameterless kinds have no subscript form — the bare class is the
+    # parser's annotation spelling (``pld.CommCtx``, ``buf: pl.Ptr``, the
+    # ``pl.prefetch`` handles), admitted as itself (see
+    # ``is_staged_annotation`` in ``language/protocol.py``).
+    if facade is CommCtx:
+        return _ir.CommCtxType()
+    if facade is Ptr:
+        return _ir.PtrType()
+    if facade is PrefetchAsyncContext:
+        return _ir.PrefetchAsyncContextType()
+    if facade is AsyncEvent:
+        return _ir.AsyncEventType()
+    if facade is AsyncSession:
+        return _ir.AsyncSessionType()
+    raise TypeError(
+        f"cannot derive an IR type from annotation {facade!r}: expected a "
+        f"pl.Tensor/pl.Tile/pl.Scalar/pl.Array/pl.Ptr annotation"
+    )
+
+
+def apply_result_type(expr: _ir.Expr, descriptor: object) -> _ir.Expr:
+    """Copy a detached Call/Submit with an explicit stored result Type."""
+    result_type = annotation_to_type(descriptor)
+    if isinstance(expr, _ir.Call):
+        return _ir.Call(expr.op, expr.args, expr.kwargs, expr.attrs, result_type, expr.span)
+    if isinstance(expr, _ir.Submit):
+        return _ir.Submit(
+            expr.op,
+            expr.args,
+            expr.deps,
+            expr.kwargs,
+            expr.attrs,
+            result_type,
+            expr.span,
+            core_num=expr.core_num,
+            sync_start=expr.sync_start,
+            allow_early_resolve=expr.allow_early_resolve,
+            predicate=expr.predicate,
+        )
+    raise TypeError("apply_result_type expects a Call or Submit")
+
+
+# ---- Axis C — static-fold/query (partial) ------------------------------
+# An IR-tier query: "is this ``ConstInt`` (compile-time known) or dynamic?"
+# Returns ``int`` (partial — raise / ``None``), NOT an ``Expr`` — a
+# different shape from A/B, so it stays a distinct funnel entry, not folded
+# into ``to_expr``. The ``_subscript._const_int_value`` helper
+# is the richer intra-typing variant (also folds ``Neg(ConstInt)``); the
+# two may later unify.
+
+
+def to_int(x: Expr | int) -> int:
+    """Extract the compile-time int value of a ``ConstInt`` or bare ``int``
+    (C-axis). Raise ``TypeError`` otherwise — the *strict*
+    partial form; use ``as_int`` for the dual-path ``int | None`` form.
+
+    ``bool`` is excluded at runtime (a Python bool is an int subclass, but
+    a boolean is not an integer constant — the operand boundary lifts it via ``ConstBool``
+    on the B-axis, not here). The ``int`` parameter type subsumes ``bool``
+    (a Python typing limitation); the runtime guard keeps the discipline.
+    """
+    if isinstance(x, _ir.ConstInt):
+        return x.value
+    if isinstance(x, int) and not isinstance(x, bool):
+        return x
+    raise TypeError(f"expected a ConstInt or int, got {type(x).__name__}")
+
+
+def as_int(x: Expr | int) -> int | None:
+    """The dual-path C-axis query: ``to_int`` or ``None``.
+
+    For callers that branch on "statically known?" without raising (the
+    one justified exception to "strict out").
+    """
+    if isinstance(x, _ir.ConstInt):
+        return x.value
+    if isinstance(x, int) and not isinstance(x, bool):
+        return x
+    return None
+
+
+def to_int_unchecked(x: _ir.ConstInt) -> int:
+    """Assertion-stripped ``to_int``. Assumes ``x`` is a
+    ``ConstInt``; mis-assumption raises ``AttributeError``."""
+    return x.value
+
+
+# ---- Axis B — host→typed-constant (total) ------------------------------
+# ``from_int`` = ``pl.const`` (the already-sanctioned explicit-dtype
+# constructor). The canonical-dtype operand-boundary variant is
+# ``coerce_host_scalar`` (``_host.py``); the shared ``isinstance`` ladder
+# may later be factored out of the two.
+
+
+def from_int(value: int | float, dtype: DataType) -> "Scalar":
+    """The B-axis host→typed-constant path = ``pl.const``.
+
+    Lifts a host ``int``/``float``/``bool`` to a typed ``Const`` with an
+    explicit dtype — the sanctioned explicit-dtype constructor.
+    The operand-boundary variant (canonical dtypes, no explicit dtype) is
+    ``coerce_host_scalar`` (``_host.py``).
+    """
+    from pypto.language.typing.const import const  # noqa: PLC0415
+
+    return const(value, dtype)
+
+
+# ---- Syntax-level type matching (shared by both frontends) ------------
+# The rebind/annotation type-comparison seam: the AST parser and the tracing
+# Sema must accept and reject the *same* kernels, so the comparison lives in
+# the shared typing layer, never in one frontend (the sibling frontends do
+# not import each other — the parser imports the stdlib, never the reverse).
 
 
 def _const_int_value(value: object) -> int | None:
@@ -262,12 +852,3 @@ def _tensor_types_differ_only_by_valid_shape(lhs: _ir.Type | None, rhs: _ir.Type
         return _ir.TensorType(tensor_type.shape, tensor_type.dtype, tensor_type.memref, view)
 
     return _types_match(without_valid_shape(lhs), without_valid_shape(rhs))
-
-
-# ``_tile_types_differ_only_by_unset_memory_space`` is shared with the parser's
-# variable-type reconciliation; the listing keeps pyright's unused-function
-# check satisfied.
-__all__ = [
-    "_tensor_types_differ_only_by_valid_shape",
-    "_tile_types_differ_only_by_unset_memory_space",
-]
