@@ -14,7 +14,9 @@ This configuration sets up the testing environment using the internal
 harness package (migrated from pto-testing-framework).
 """
 
+import argparse
 import ast
+import dataclasses
 import inspect
 import os
 import queue
@@ -51,9 +53,12 @@ from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase  # noqa: E402
 from harness.core.test_runner import (  # noqa: E402
     TestRunner,
     _cache_key,
+    _resolve_case_dfx,
+    cleanup_inline_exec_dirs,
     configure_inline_task_submit,
     configure_prepared_cases,
     execution_summary_lines,
+    set_current_item_dfx,
     set_current_item_platform,
     shutdown_pipeline,
     start_pipeline,
@@ -63,6 +68,7 @@ from harness.core.test_runner import (  # noqa: E402
 # fixture; the tests themselves import only ``harness.st``.
 from harness.st import case_run  # noqa: E402,F401
 from pypto import LogLevel  # noqa: E402
+from pypto._target import _parse_platform  # noqa: E402
 from pypto.pypto_core import _clear_thread_log_level, _set_thread_log_level  # noqa: E402
 from pypto.pypto_core.passes import MemoryPlanner  # noqa: E402
 from pypto.runtime.runner import (  # noqa: E402
@@ -70,6 +76,7 @@ from pypto.runtime.runner import (  # noqa: E402
     _SWIMLANE_CLI_HELP,
     _SWIMLANE_FULL_LEVEL,
     _SWIMLANE_MAX_LEVEL,
+    DfxOptions,
     RunConfig,
     _parse_dump_args_cli,
 )
@@ -103,6 +110,16 @@ def setup_simpler_dependency(request):
             sys.path.insert(0, str(path))
 
 
+def _get_opt(config: Any, name: str, default: Any = None) -> Any:
+    """Read *name* from *config*, returning *default* when unregistered on stub configs."""
+    if config is None:
+        return default
+    try:
+        return config.getoption(name)
+    except (KeyError, ValueError, AttributeError):
+        return default
+
+
 def _resolve_swimlane_option(config: pytest.Config) -> int:
     """Return the requested chip-swimlane collection level.
 
@@ -110,12 +127,12 @@ def _resolve_swimlane_option(config: pytest.Config) -> int:
     ``--enable-chip-swimlane`` (full level), then the deprecated bare
     ``--enable-l2-swimlane`` (same level, with a warning). Absent means off.
     """
-    level: int | None = config.getoption("--chip-swimlane-level")
+    level: int | None = _get_opt(config, "--chip-swimlane-level", None)
     if level is not None:
         return level
-    if config.getoption("--enable-chip-swimlane"):
+    if _get_opt(config, "--enable-chip-swimlane", 0):
         return _SWIMLANE_FULL_LEVEL
-    if config.getoption("enable_l2_swimlane_deprecated"):
+    if _get_opt(config, "enable_l2_swimlane_deprecated", False):
         warnings.warn(
             "--enable-l2-swimlane is deprecated; use --enable-chip-swimlane (or --chip-swimlane-level N).",
             DeprecationWarning,
@@ -123,6 +140,17 @@ def _resolve_swimlane_option(config: pytest.Config) -> int:
         )
         return _SWIMLANE_FULL_LEVEL
     return 0
+
+
+def _session_dfx_options(config: Any) -> DfxOptions:
+    """Return session-level :class:`DfxOptions` derived from CLI flags."""
+    return DfxOptions(
+        enable_chip_swimlane=_resolve_swimlane_option(config),
+        enable_dump_args=_get_opt(config, "--dump-args", 0) or 0,
+        enable_pmu=_get_opt(config, "--enable-pmu", 0) or 0,
+        enable_dep_gen=bool(_get_opt(config, "--enable-dep-gen", False)),
+        enable_scope_stats=bool(_get_opt(config, "--enable-scope-stats", False)),
+    )
 
 
 def pytest_addoption(parser):
@@ -161,6 +189,17 @@ def pytest_addoption(parser):
         metavar="N",
         help="Reserve N cards together via task-submit and run one pytest-xdist worker per card. "
         "An existing TASK_DEVICE allocation of exactly N cards can also be used.",
+    )
+    parser.addoption(
+        "--cards-per-worker",
+        type=int,
+        default=1,
+        metavar="K",
+        help=(
+            "Cards assigned to each pytest-xdist worker when --device-workers W is used. "
+            "Reserves W * K cards via task-submit and hands each worker a disjoint slice "
+            "of K cards in TASK_DEVICE and --device (default: 1)."
+        ),
     )
     parser.addoption(
         "--device-group-size",
@@ -565,30 +604,18 @@ def _redirect_prog_build_dir(request, tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="session")
-def test_config(request, device_ids) -> RunConfig:
-    """Session-scoped fixture providing test configuration from CLI options.
-
-    Session scope means the config is created once and shared across all tests,
-    which is appropriate since CLI options don't change during a test run.
-
-    ``RunConfig.platform`` carries a single representative platform id; this
-    is only used as a fallback for legacy code paths that have not been
-    migrated to ``PTOTestCase.get_platform()``. Per-test parametrized variants
-    forward their own ``platform`` to the test case constructor and therefore
-    override this value via ``tc.get_platform()`` inside ``TestRunner``.
-    """
+def _session_test_config(request, device_ids) -> RunConfig:
+    """Private session-scoped baseline configuration built from CLI options."""
     save_kernels = request.config.getoption("--save-kernels")
-    save_kernels_dir = None
-    if save_kernels:
-        kernels_dir = request.config.getoption("--kernels-dir")
-        # If --kernels-dir is specified, use it; otherwise None will use session output directory
-        save_kernels_dir = kernels_dir
+    save_kernels_dir = request.config.getoption("--kernels-dir") if save_kernels else None
 
     platform_filter = _parse_platform_filter(request.config.getoption("--platform"))
     fallback_platform = platform_filter[0] if platform_filter else "a2a3"
+    arch, execution_mode = _parse_platform(fallback_platform)
 
     return RunConfig(
-        platform=fallback_platform,
+        arch=arch,
+        execution_mode=execution_mode,
         device_id=device_ids[0],
         save_kernels=save_kernels,
         save_kernels_dir=save_kernels_dir,
@@ -601,6 +628,25 @@ def test_config(request, device_ids) -> RunConfig:
         enable_scope_stats=request.config.getoption("--enable-scope-stats"),
         analyze_auto_scopes_for_deps=request.config.getoption("--analyze-auto-scopes-for-deps"),
         memory_planner=_parse_memory_planner(request.config.getoption("--memory-planner")),
+    )
+
+
+@pytest.fixture
+def test_config(request, _session_test_config) -> RunConfig:
+    """Per-item configuration resolving the active item's platform and DFX options."""
+    item_platform = _resolve_item_platform(request.node, request.config)
+    item_dfx = _resolve_item_dfx(request.node, request.config)
+    arch, execution_mode = _parse_platform(item_platform)
+    return dataclasses.replace(
+        _session_test_config,
+        arch=arch,
+        execution_mode=execution_mode,
+        save_kernels=_session_test_config.save_kernels or item_dfx.any(),
+        enable_chip_swimlane=item_dfx.enable_chip_swimlane,
+        enable_dump_args=item_dfx.enable_dump_args,
+        enable_pmu=item_dfx.enable_pmu,
+        enable_dep_gen=item_dfx.enable_dep_gen,
+        enable_scope_stats=item_dfx.enable_scope_stats,
     )
 
 
@@ -717,16 +763,16 @@ def _st_platform(request) -> str:
 
 
 @pytest.fixture(scope="session")
-def test_runner(test_config) -> TestRunner:
+def test_runner(_session_test_config) -> TestRunner:
     """Session-scoped fixture providing a test runner instance.
 
     Deliberately still session-scoped: module- and session-scoped fixtures in
     the suite request it, and a function-scoped runner makes those a
-    ``ScopeMismatch``. The per-item platform reaches the runner through
-    ``set_current_item_platform`` (published by :func:`pytest_runtest_setup`)
-    rather than through a differently-scoped fixture.
+    ``ScopeMismatch``. The per-item platform and DFX options reach the runner
+    through ``set_current_item_platform`` and ``set_current_item_dfx``
+    (published by :func:`pytest_runtest_setup`).
     """
-    return TestRunner(test_config)
+    return TestRunner(_session_test_config)
 
 
 @pytest.fixture
@@ -810,20 +856,32 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "without_swimlane(reason): the inverse of `swimlane` — the test must NOT run "
-        "while the record is being collected. A marker rather than an autouse fixture "
-        "because collection cannot see a fixture's skip, and the device-pool submitter "
+        "without_swimlane(reason): the test must NOT run while chip-swimlane "
+        "profiling is active. A marker rather than an autouse fixture because "
+        "collection cannot see a fixture's skip, and the device-pool submitter "
         "runs every registered case before the item loop starts.",
     )
     config.addinivalue_line(
         "markers",
-        "swimlane: the test asserts on a chip-swimlane record, so it needs "
-        "`--enable-chip-swimlane` and skips without it. CI selects the whole set "
-        "with `-m swimlane` in one flagged step, and the batched shards exclude "
-        "it — otherwise these run there only to skip, and a real skip is lost in "
-        "the noise. The skip is applied by pytest_runtest_setup, so a class that "
-        "declares its case with @st.cases needs no fixture to enforce it.",
+        "dfx(swimlane=..., dump_args=..., pmu=..., dep_gen=..., scope_stats=...): "
+        "enable one or more runtime DFX diagnostic toggles for this test item. "
+        "Stage 1 compilation stays shared with non-DFX runs while Stage 2 execution "
+        "runs in an isolated <work_dir>/runs/<dfx_tag>/ directory.",
     )
+    config.addinivalue_line(
+        "markers",
+        "isolated_process(reason=...): run this test item in an isolated forked "
+        "subprocess via pytest-forked (requires a non-empty reason).",
+    )
+    config.addinivalue_line(
+        "markers",
+        "ci_unscheduled(tier, platforms=..., reason=..., issue=...): classify a test "
+        "outside default PR scheduling (tier in {'daily', 'manual', 'quarantine'}; "
+        "requires non-empty reason, and issue when tier == 'quarantine').",
+    )
+
+    if not config.pluginmanager.hasplugin("pypto_st_isolated_process"):
+        config.pluginmanager.register(_IsolatedProcessPlugin(), name="pypto_st_isolated_process")
 
     # Set the PyPTO runtime log level independently of the per-ST-item C++ logger.
     try:
@@ -835,6 +893,281 @@ def pytest_configure(config):
             from pypto.runtime import configure_log  # noqa: PLC0415
 
             configure_log(runtime_level)  # ValueError propagates: invalid CLI value must fail fast
+
+
+_DFX_MARKER_KEYS: frozenset[str] = frozenset({"swimlane", "dump_args", "pmu", "dep_gen", "scope_stats"})
+_CI_UNSCHEDULED_TIERS: frozenset[str] = frozenset({"daily", "manual", "quarantine"})
+_CI_UNSCHEDULED_PLATFORMS: frozenset[str] = frozenset({*ALL_PLATFORM_IDS, "codegen", "host"})
+
+
+def _item_label(item: Any) -> str:
+    return getattr(item, "nodeid", None) or getattr(item, "name", "<item>")
+
+
+def _item_markers(item: Any, name: str) -> list[Any]:
+    iter_fn = getattr(item, "iter_markers", None)
+    if callable(iter_fn):
+        return list(iter_fn(name=name))
+    getter = getattr(item, "get_closest_marker", None)
+    if callable(getter):
+        mark = getter(name)
+        return [mark] if mark is not None else []
+    return []
+
+
+def _first_marker(item: Any, name: str) -> Any:
+    getter = getattr(item, "get_closest_marker", None)
+    if callable(getter):
+        return getter(name)
+    marks = _item_markers(item, name)
+    return marks[0] if marks else None
+
+
+def _normalize_dfx_kwarg(key: str, val: Any, label: str) -> int | bool:
+    """Validate and normalize one keyword value from ``@pytest.mark.dfx(...)``."""
+    if key == "swimlane":
+        if isinstance(val, bool):
+            return _SWIMLANE_FULL_LEVEL if val else 0
+        if type(val) is int and 0 <= val <= _SWIMLANE_MAX_LEVEL:
+            return val
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.dfx(swimlane=...) expects bool or int in "
+            f"1..{_SWIMLANE_MAX_LEVEL}, got {val!r}"
+        )
+    if key == "dump_args":
+        if isinstance(val, bool):
+            return 1 if val else 0
+        if type(val) is int or isinstance(val, str):
+            try:
+                return _parse_dump_args_cli(str(val) if type(val) is int else val)
+            except (argparse.ArgumentTypeError, TypeError, ValueError) as exc:
+                raise pytest.UsageError(
+                    f"{label}: @pytest.mark.dfx(dump_args=...) invalid value {val!r}: {exc}"
+                ) from exc
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.dfx(dump_args=...) expects bool, int, or str, got {val!r}"
+        )
+    if key == "pmu":
+        if isinstance(val, bool):
+            return 2 if val else 0
+        if type(val) is int and val >= 0:
+            return val
+        raise pytest.UsageError(f"{label}: @pytest.mark.dfx(pmu=...) expects bool or int >= 1, got {val!r}")
+    if not isinstance(val, bool):
+        raise pytest.UsageError(f"{label}: @pytest.mark.dfx({key}=...) expects bool, got {val!r}")
+    return val
+
+
+def _validate_dfx_marker(marker: Any, label: str) -> dict[str, int | bool]:
+    """Validate one ``@pytest.mark.dfx(...)`` marker and normalize its keyword values."""
+    if marker.args:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.dfx accepts keyword arguments only, got positional {marker.args!r}"
+        )
+    unknown = set(marker.kwargs) - _DFX_MARKER_KEYS
+    if unknown:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.dfx got unknown keyword(s) {sorted(unknown)}; "
+            f"expected subset of {sorted(_DFX_MARKER_KEYS)}"
+        )
+    norm = {key: _normalize_dfx_kwarg(key, val, label) for key, val in marker.kwargs.items()}
+    if not norm or not any(bool(v) for v in norm.values()):
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.dfx requires at least one enabled (non-zero/True) DFX option"
+        )
+    return norm
+
+
+def _resolve_item_dfx(item: Any, config: Any = None) -> DfxOptions:
+    """Resolve effective :class:`DfxOptions` for *item*: ``Case.dfx > @pytest.mark.dfx > CLI``."""
+    cfg = config if config is not None else getattr(item, "config", None)
+    base = _session_dfx_options(cfg)
+    sw = base.enable_chip_swimlane
+    da = base.enable_dump_args
+    pmu = base.enable_pmu
+    dep = base.enable_dep_gen
+    sc = base.enable_scope_stats
+    label = _item_label(item)
+
+    for marker in reversed(_item_markers(item, "dfx")):
+        norm = _validate_dfx_marker(marker, label)
+        if "swimlane" in marker.kwargs:
+            raw = marker.kwargs["swimlane"]
+            sw = (base.enable_chip_swimlane or _SWIMLANE_FULL_LEVEL) if raw is True else int(norm["swimlane"])
+        if "dump_args" in marker.kwargs:
+            raw = marker.kwargs["dump_args"]
+            da = (base.enable_dump_args or 1) if raw is True else int(norm["dump_args"])
+        if "pmu" in marker.kwargs:
+            raw = marker.kwargs["pmu"]
+            pmu = (base.enable_pmu or 2) if raw is True else int(norm["pmu"])
+        if "dep_gen" in norm:
+            dep = bool(norm["dep_gen"])
+        if "scope_stats" in norm:
+            sc = bool(norm["scope_stats"])
+
+    merged = DfxOptions(
+        enable_chip_swimlane=sw,
+        enable_dump_args=da,
+        enable_pmu=pmu,
+        enable_dep_gen=dep,
+        enable_scope_stats=sc,
+    )
+    callspec = getattr(item, "callspec", None)
+    declared = callspec.params.get("_st_case") if callspec else None
+    return _resolve_case_dfx(declared, merged) if isinstance(declared, Case) else merged
+
+
+def _validate_isolated_process_marker(marker: Any, label: str) -> str:
+    """Validate ``@pytest.mark.isolated_process(reason=...)`` and return its reason."""
+    unknown = set(marker.kwargs) - {"reason"}
+    if unknown or len(marker.args) > 1 or ("reason" in marker.kwargs and marker.args):
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.isolated_process accepts only reason=..., "
+            f"got args={marker.args!r}, kwargs={marker.kwargs!r}"
+        )
+    reason = marker.kwargs.get("reason", marker.args[0] if marker.args else None)
+    if not isinstance(reason, str) or not reason.strip():
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.isolated_process requires a non-empty reason=... string"
+        )
+    return reason.strip()
+
+
+def _parse_ci_unscheduled_marker(marker: Any, label: str) -> tuple[str, set[str] | None, str]:
+    """Validate ``@pytest.mark.ci_unscheduled(...)`` and return ``(tier, platforms, reason)``."""
+    unknown = set(marker.kwargs) - {"tier", "platforms", "reason", "issue"}
+    if unknown or len(marker.args) > 1 or ("tier" in marker.kwargs and marker.args):
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.ci_unscheduled invalid arguments args={marker.args!r}, "
+            f"kwargs={marker.kwargs!r}"
+        )
+    tier = marker.kwargs["tier"] if "tier" in marker.kwargs else (marker.args[0] if marker.args else None)
+    if not isinstance(tier, str) or tier not in _CI_UNSCHEDULED_TIERS:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.ci_unscheduled requires tier in {sorted(_CI_UNSCHEDULED_TIERS)}, "
+            f"got {tier!r}"
+        )
+    reason = marker.kwargs.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.ci_unscheduled requires a non-empty reason=... string"
+        )
+    issue = marker.kwargs.get("issue")
+    if tier == "quarantine" and (not isinstance(issue, str) or not issue.strip()):
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.ci_unscheduled(tier='quarantine') requires a non-empty issue=..."
+        )
+    if issue is not None and (not isinstance(issue, str) or not issue.strip()):
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.ci_unscheduled issue=... must be a non-empty string, got {issue!r}"
+        )
+
+    platforms: set[str] | None = None
+    if "platforms" in marker.kwargs:
+        raw_plat = marker.kwargs["platforms"]
+        if isinstance(raw_plat, str):
+            plat_list: list[Any] = [raw_plat]
+        elif isinstance(raw_plat, (tuple, list, set, frozenset)):
+            plat_list = list(raw_plat)
+        else:
+            raise pytest.UsageError(
+                f"{label}: @pytest.mark.ci_unscheduled platforms=... must be a sequence of platform ids, "
+                f"got {raw_plat!r}"
+            )
+        if not plat_list:
+            raise pytest.UsageError(f"{label}: @pytest.mark.ci_unscheduled platforms=... must not be empty")
+        bad = [p for p in plat_list if not isinstance(p, str) or p not in _CI_UNSCHEDULED_PLATFORMS]
+        if bad:
+            raise pytest.UsageError(
+                f"{label}: @pytest.mark.ci_unscheduled has unknown platform id(s) {bad}; "
+                f"expected subset of {sorted(_CI_UNSCHEDULED_PLATFORMS)}"
+            )
+        platforms = set(plat_list)
+    return tier, platforms, reason.strip()
+
+
+def _validate_st_item_markers(item: Any) -> None:
+    """Validate collection-time marker contracts on *item*."""
+    label = _item_label(item)
+    for mark in _item_markers(item, "dfx"):
+        _validate_dfx_marker(mark, label)
+    for mark in _item_markers(item, "isolated_process"):
+        _validate_isolated_process_marker(mark, label)
+    for mark in _item_markers(item, "ci_unscheduled"):
+        _parse_ci_unscheduled_marker(mark, label)
+
+
+def _ci_unscheduled_skip_reason(item: Any) -> str | None:
+    """Validate ``ci_unscheduled`` markers and return a skip reason under ``PYPTO_CI_TIER``."""
+    marks = _item_markers(item, "ci_unscheduled")
+    if not marks:
+        return None
+    label = _item_label(item)
+    parsed = [_parse_ci_unscheduled_marker(m, label) for m in marks]
+    ci_tier = os.environ.get("PYPTO_CI_TIER", "").strip()
+    if not ci_tier:
+        return None
+    if ci_tier not in {"pr", "daily", "manual"}:
+        raise pytest.UsageError(
+            f"Invalid PYPTO_CI_TIER={ci_tier!r}; expected one of 'pr', 'daily', 'manual', or unset"
+        )
+    cfg = getattr(item, "config", None)
+    callspec = getattr(item, "callspec", None)
+    params = callspec.params if callspec else {}
+    item_plat = (
+        params.get("platform")
+        or params.get("_st_platform")
+        or (_resolve_item_platform(item, cfg) if _get_opt(cfg, "--platform", None) is not None else "a2a3")
+    )
+    active_platforms = {str(item_plat)}
+    if _get_opt(cfg, "--codegen-only", False):
+        active_platforms.add("codegen")
+
+    skipped_tiers = (
+        {"daily", "manual", "quarantine"}
+        if ci_tier == "pr"
+        else ({"manual", "quarantine"} if ci_tier == "daily" else {"quarantine"})
+    )
+    for tier, platforms, reason in parsed:
+        if platforms is not None and not (active_platforms & platforms):
+            continue
+        if tier in skipped_tiers:
+            return f"ci_unscheduled ({tier}): {reason}"
+    return None
+
+
+class _IsolatedProcessPlugin:
+    """Run ``@pytest.mark.isolated_process(reason=...)`` ST items in a forked child."""
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_protocol(self, item: pytest.Item, nextitem: pytest.Item | None) -> bool | None:
+        if not _is_st_item(item):
+            return None
+        marker = item.get_closest_marker("isolated_process")
+        if marker is None:
+            return None
+        _validate_isolated_process_marker(marker, item.nodeid)
+        if (
+            _get_opt(item.config, "--codegen-only", False)
+            or getattr(getattr(item.config, "option", None), "collectonly", False)
+            or _get_opt(item.config, "--forked", False)
+            or item.get_closest_marker("forked") is not None
+        ):
+            return None
+        try:
+            import pytest_forked  # noqa: PLC0415
+        except ImportError as exc:
+            raise pytest.UsageError(
+                f"{item.nodeid}: @pytest.mark.isolated_process requires pytest-forked"
+            ) from exc
+
+        ihook = item.ihook
+        ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
+        for rep in pytest_forked.forked_run_report(item):
+            ihook.pytest_runtest_logreport(report=rep)
+        item.session._setupstate.teardown_exact(nextitem)
+        ihook.pytest_runtest_logfinish(nodeid=item.nodeid, location=item.location)
+        return True
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -938,31 +1271,35 @@ def marker_skip_reason(item: pytest.Item) -> str | None:
     Raises:
         pytest.UsageError: ``multi_card`` carries no usable device count.
     """
-    # The option is read only once its marker is present: asking every item in
-    # the session for an option it has no reason to care about fails outright
-    # against a config that exposes only the ones its own test needs.
-    if item.get_closest_marker("swimlane"):
-        if not _resolve_swimlane_option(item.config):
-            return "pass --enable-chip-swimlane to collect the record this test asserts on"
-        if item.config.getoption("--codegen-only"):
-            return "--codegen-only skips device execution, so no record is written"
+    for mark in _item_markers(item, "isolated_process"):
+        _validate_isolated_process_marker(mark, _item_label(item))
+
+    ci_skip = _ci_unscheduled_skip_reason(item)
+    if ci_skip is not None:
+        return ci_skip
+
+    if _item_markers(item, "dfx"):
+        _resolve_item_dfx(item, getattr(item, "config", None))
+        if _get_opt(getattr(item, "config", None), "--codegen-only", False):
+            return "--codegen-only skips device execution, so no DFX record is written"
 
     # The mirror image: a test that must NOT run while the record is being
     # collected. Stated as a marker rather than an autouse fixture because a
     # fixture's skip is invisible to collection, and the device-pool submitter
     # runs every registered case before the item loop starts -- so the case
     # would be compiled and put on a card for a test that then skips.
-    excluded = item.get_closest_marker("without_swimlane")
-    if excluded is not None and _resolve_swimlane_option(item.config):
+    excluded = _first_marker(item, "without_swimlane")
+    if excluded is not None:
         reason = excluded.kwargs.get("reason") or (excluded.args[0] if excluded.args else None)
-        if not reason:
+        if not isinstance(reason, str) or not reason.strip():
             raise pytest.UsageError(
-                f"{item.nodeid}: @pytest.mark.without_swimlane needs a reason explaining why "
+                f"{_item_label(item)}: @pytest.mark.without_swimlane needs a reason explaining why "
                 "this test cannot run while the swimlane record is being collected."
             )
-        return str(reason)
+        if _resolve_item_dfx(item, getattr(item, "config", None)).enable_chip_swimlane > 0:
+            return reason
 
-    witness = item.get_closest_marker("extra_swimlane")
+    witness = _first_marker(item, "extra_swimlane")
     if witness is not None and os.environ.get("PYPTO_PHASE_FENCE_EXTRA_SWIMLANE") != "1":
         label = witness.kwargs.get("label") or (witness.args[0] if witness.args else item.name)
         return (
@@ -970,16 +1307,18 @@ def marker_skip_reason(item: pytest.Item) -> str | None:
             "and run this test node by itself"
         )
 
-    cards = item.get_closest_marker("multi_card")
+    cards = _first_marker(item, "multi_card")
     if cards is not None:
         wanted = cards.kwargs.get("n") or (cards.args[0] if cards.args else None)
-        if not isinstance(wanted, int) or wanted < 2:
+        if not isinstance(wanted, int) or isinstance(wanted, bool) or wanted < 2:
             raise pytest.UsageError(
-                f"{item.nodeid}: @pytest.mark.multi_card needs an integer device count >= 2, got {wanted!r}."
+                f"{_item_label(item)}: @pytest.mark.multi_card needs an integer device count >= 2, "
+                f"got {wanted!r}."
             )
-        available = _parse_device_option(item.config.getoption("--device"))
-        if len(available) < wanted:
-            return f"needs {wanted} devices, this run has {available or 'none'}"
+        if not _get_opt(getattr(item, "config", None), "--codegen-only", False):
+            available = _parse_device_option(_get_opt(getattr(item, "config", None), "--device", "0"))
+            if len(available) < wanted:
+                return f"needs {wanted} devices, this run has {available or 'none'}"
 
     return None
 
@@ -1009,6 +1348,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
         pytest.UsageError: The marker names no/unknown platforms, or no reason.
     """
     set_current_item_platform(_resolve_item_platform(item, item.config))
+    set_current_item_dfx(_resolve_item_dfx(item, item.config))
 
     # A DFX marker has always meant "needs its collection flag and skips without
     # it", but each DFX fixture implemented that skip itself. A test that
@@ -1035,8 +1375,10 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 
 def pytest_runtest_teardown(item: pytest.Item) -> None:  # noqa: ARG001
-    """Drop the published platform so it cannot leak into the next item."""
+    """Drop the published platform, DFX, and per-item inline temp directories."""
     set_current_item_platform(None)
+    set_current_item_dfx(None)
+    cleanup_inline_exec_dirs()
 
 
 def pytest_collection_modifyitems(config, items):
@@ -1069,6 +1411,7 @@ def pytest_collection_modifyitems(config, items):
     deselected: list[pytest.Item] = []
 
     for item in items:
+        _validate_st_item_markers(item)
         item_marker = next(item.iter_markers(name="platforms"), None)
         if item_marker is not None:
             item_filter = _marker_platforms(item_marker, "platforms", item.name)
@@ -1199,6 +1542,7 @@ def _collect_declared_case(
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
+    collected: list[PTOTestCase] | None = None,
 ) -> bool:
     """Read a ``@st.cases(...)`` declaration out of this item's parametrize params.
 
@@ -1232,6 +1576,8 @@ def _collect_declared_case(
         # variants a pin excludes; this keeps the surviving one keyed by what it
         # will actually be built for.
         seen.setdefault(_cache_key(bound, bound.get_platform() or platform, session_memory_planner), bound)
+        if collected is not None:
+            collected.append(bound)
         return True
     return False
 
@@ -1241,6 +1587,7 @@ def _collect_test_case_from_item(
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
+    collected: list[PTOTestCase] | None = None,
 ) -> bool:
     """Inspect *item* and add any discovered PTOTestCase instances to *seen*.
 
@@ -1269,7 +1616,7 @@ def _collect_test_case_from_item(
     callspec = getattr(item, "callspec", None)
     params: dict[str, Any] = callspec.params if callspec else {}
 
-    if _collect_declared_case(callspec, params, seen, session_memory_planner, session_platform):
+    if _collect_declared_case(callspec, params, seen, session_memory_planner, session_platform, collected):
         return True
     module = item.module
     if module is None:
@@ -1346,6 +1693,8 @@ def _collect_test_case_from_item(
             _cache_key(instance, instance.get_platform() or platform, session_memory_planner),
             instance,
         )
+        if collected is not None:
+            collected.append(instance)
         found = True
     return found
 
@@ -1380,6 +1729,7 @@ def _discover_cases(
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
+    exec_runs: list[tuple[PTOTestCase, DfxOptions]] | None = None,
 ) -> None:
     """Fill *seen* from every collected item, and record the ones that miss.
 
@@ -1409,9 +1759,17 @@ def _discover_cases(
         if not _is_st_item(item):
             continue
         runs = not _will_not_run(item)
+        item_cases: list[PTOTestCase] = []
         found = _collect_test_case_from_item(
-            item, seen if runs else discarded, session_memory_planner, session_platform
+            item,
+            seen if runs else discarded,
+            session_memory_planner,
+            session_platform,
+            item_cases if (runs and exec_runs is not None) else None,
         )
+        if runs and exec_runs is not None and item_cases:
+            item_dfx = _resolve_item_dfx(item, session.config)
+            exec_runs.extend((tc, item_dfx) for tc in item_cases)
         if found or "test_runner" not in getattr(item, "fixturenames", ()):
             continue
         if not runs:
@@ -1502,8 +1860,9 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     platform_filter = _parse_platform_filter(session.config.getoption("--platform"))
     session_platform: str = platform_filter[0] if platform_filter else "a2a3"
     seen: dict[str, PTOTestCase] = {}  # effective cache_key → instance (deduped)
+    exec_runs: list[tuple[PTOTestCase, DfxOptions]] = []
 
-    _discover_cases(session, seen, session_memory_planner, session_platform)
+    _discover_cases(session, seen, session_memory_planner, session_platform, exec_runs)
 
     # Read the task-submit / pipeline options *before* the empty-discovery guard:
     # a suite that only creates PTOTestCases dynamically leaves ``seen`` empty yet
@@ -1597,6 +1956,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             execute_batch_size=execute_batch_size,
             execute_workers=execute_workers,
             memory_planner=session_memory_planner,
+            exec_runs=exec_runs,
         )
     finally:
         _clear_thread_log_level()

@@ -25,15 +25,22 @@ Runs card-free under ``--codegen-only``; on a device it is one small kernel in
 the batched pool.
 """
 
+import os
 from concurrent.futures import Future
 from dataclasses import dataclass
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pypto.language as pl
 import pytest
 import torch
+from pypto.runtime.runner import DfxOptions
 
 from harness import st
 from harness.core import test_runner as tr
+
+_IMPORT_PID = os.getpid()
 
 M = 16
 N = 16
@@ -164,6 +171,167 @@ class TestSharedRun:
         tr._schedule_exec_after_golden(_StubCase(1e-5, 1e-5), "dup@a2a3@default", artifact)
         with pytest.raises(AssertionError, match="disagree on tolerance"):
             tr._schedule_exec_after_golden(_StubCase(1e-3, 1e-3), "dup@a2a3@default", artifact)
+
+
+class TestDfxExecutionIsolationAndParity:
+    """Shared Stage 1 compilation + isolated Stage 2 DFX directories + test_config parity."""
+
+    def test_shared_compile_key_and_isolated_stage2_directories(self, tmp_path):
+        plain = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="dfx_shared_stage1",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        swimlane_dfx = DfxOptions(enable_chip_swimlane=4)
+        dump_dfx = DfxOptions(enable_dump_args=1, enable_scope_stats=True)
+        with_swim = plain.with_dfx(swimlane_dfx)
+        with_dump = plain.with_dfx(dump_dfx)
+
+        # Stage 1 _cache_key stays identical regardless of DfxOptions.
+        base_key = tr._cache_key(plain)
+        assert base_key == "dfx_shared_stage1@a2a3@default@buffer_ir"
+        assert tr._cache_key(with_swim) == base_key
+        assert tr._cache_key(with_dump) == base_key
+
+        assert tr._dfx_run_tag(None) == ""
+        assert tr._dfx_run_tag(DfxOptions()) == ""
+        assert tr._dfx_run_tag(swimlane_dfx) == "dfx_sw4_da0_pmu0_dep0_sc0"
+        assert tr._dfx_run_tag(dump_dfx) == "dfx_sw0_da1_pmu0_dep0_sc1"
+
+        compiled = tmp_path / base_key
+        (compiled / "kernels").mkdir(parents=True)
+        (compiled / "kernels" / "k.cpp").write_text("// kernel")
+        (compiled / "orchestration").mkdir()
+        (compiled / "orchestration" / "o.cpp").write_text("// orch")
+        (compiled / "kernel_config.py").write_text("RUNTIME_CONFIG = {}")
+        (compiled / "golden.py").write_text("RTOL = 1e-5\nATOL = 1e-5\n")
+        (compiled / "data" / "in").mkdir(parents=True)
+        (compiled / "data" / "in" / "a.pt").write_bytes(b"in")
+        (compiled / "data" / "out").mkdir(parents=True)
+        (compiled / "data" / "out" / "out.pt").write_bytes(b"out")
+        (compiled / "data" / "actual").mkdir(parents=True)
+        (compiled / "data" / "actual" / "out.pt").write_bytes(b"non_dfx_actual")
+
+        assert tr._execution_work_dir(compiled, DfxOptions()) == compiled
+        exec_dir = tr._execution_work_dir(compiled, swimlane_dfx)
+        assert exec_dir == compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0"
+        assert (exec_dir / "kernels").is_symlink()
+        assert (exec_dir / "kernel_config.py").is_symlink()
+        assert (exec_dir / "golden.py").is_file() and not (exec_dir / "golden.py").is_symlink()
+        assert (exec_dir / "data" / "in").is_symlink()
+        assert (exec_dir / "data" / "out").is_symlink()
+        assert not (exec_dir / "data" / "actual").exists()
+        assert not (exec_dir / "dfx_outputs").exists()
+
+    def test_deduplicated_dfx_runs_and_case_run_resolution(self, tmp_path, monkeypatch):
+        submitted: list[tuple[str, Path, DfxOptions]] = []
+
+        class _Pool:
+            def submit(self, _fn, _tc, exec_key, exec_artifact):
+                submitted.append((exec_key, exec_artifact.work_dir, tr._exec_dfx_by_key[exec_key]))
+                fut = Future()
+                fut.set_result(tr.RunResult(passed=True, test_name="shared_dfx"))
+                return fut
+
+        plain = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="shared_dfx",
+            platform="a2a3",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        key = tr._cache_key(plain)
+        compiled = tmp_path / key
+        compiled.mkdir(parents=True)
+        cfut: Future = Future()
+        cfut.set_result(tr.CompileArtifact(work_dir=compiled, resolved_platform="a2a3"))
+
+        monkeypatch.setattr(tr, "_execute_pool", _Pool())
+        monkeypatch.setattr(tr, "_execute_futures", {})
+        monkeypatch.setattr(tr, "_exec_dfx_by_key", {})
+        monkeypatch.setattr(tr, "_compile_futures", {key: cfut})
+        monkeypatch.setitem(tr._pipeline_ctx, "codegen_only", False)
+        monkeypatch.setitem(tr._pipeline_ctx, "cache_dir", tmp_path)
+
+        # 1) Non-DFX run executes in compiled work_dir.
+        tr.set_current_item_dfx(DfxOptions())
+        try:
+            f_plain = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            plain_run = st.CaseRun(plain, f_plain.result())
+            assert plain_run.work_dir == compiled
+
+            # 2) Three methods sharing @pytest.mark.dfx(swimlane=True) deduplicate to 1 run in runs/<tag>.
+            sw_dfx = DfxOptions(enable_chip_swimlane=4)
+            tr.set_current_item_dfx(sw_dfx)
+            f_sw1 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            f_sw2 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            f_sw3 = tr._schedule_exec_after_golden(plain, key, cfut.result())
+            assert f_sw1 is f_sw2 is f_sw3
+
+            expected_run_dir = compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0"
+            record = expected_run_dir / "dfx_outputs" / "chip_swimlane_records.json"
+            record.parent.mkdir(parents=True, exist_ok=True)
+            record.write_text("{}")
+
+            sw_run = st.CaseRun(plain, f_sw1.result())
+            assert sw_run.work_dir == expected_run_dir
+            assert sw_run.dfx("chip_swimlane_records.json") == record
+        finally:
+            tr.set_current_item_dfx(None)
+
+        assert len(submitted) == 2
+        assert submitted[0] == (key, compiled, DfxOptions())
+        assert submitted[1] == (
+            f"{key}@dfx_sw4_da0_pmu0_dep0_sc0",
+            compiled / "runs" / "dfx_sw4_da0_pmu0_dep0_sc0",
+            DfxOptions(enable_chip_swimlane=4),
+        )
+        assert tr._resolve_case_dfx(Mock(), DfxOptions(enable_pmu=2)) == DfxOptions(enable_pmu=2)
+
+    @pytest.mark.dfx(dump_args=True)
+    def test_function_scoped_test_config_matches_active_item(self, test_config, request):
+        """Function-scoped test_config resolves the exact per-item platform and DFX as test_runner."""
+        cli_dump = request.config.getoption("--dump-args") or 1
+        assert test_config.enable_dump_args == cli_dump
+        assert test_config.save_kernels is True
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="config_parity_case",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        runner = tr.TestRunner()
+        assert tr._current_item_platform["value"] == test_config.platform
+        assert tr._current_item_dfx["value"] == test_config.dfx_options()
+        assert tr._resolve_platform(runner.config.platform, case) == test_config.platform
+        assert runner._effective_dfx(case) == test_config.dfx_options()
+        assert SimpleNamespace(cfg=test_config).cfg.dfx_options().enable_dump_args == cli_dump
+
+    def test_function_scoped_test_config_default_and_codegen_parity(self, test_config):
+        case = st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="config_default_parity_case",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        runner = tr.TestRunner()
+        assert tr._current_item_platform["value"] == test_config.platform
+        assert tr._current_item_dfx["value"] == test_config.dfx_options()
+        assert tr._resolve_platform(runner.config.platform, case) == test_config.platform
+        assert runner._effective_dfx(case) == test_config.dfx_options()
+
+    @pytest.mark.isolated_process(reason="verify per-item forked subprocess isolation")
+    def test_isolated_process_runs_in_forked_child(self, request):
+        if request.config.getoption("--codegen-only"):
+            assert os.getpid() == _IMPORT_PID
+        else:
+            assert os.getpid() != _IMPORT_PID
 
 
 if __name__ == "__main__":

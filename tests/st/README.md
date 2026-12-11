@@ -453,8 +453,9 @@ Refer to existing tests for more examples:
 
 The [`conftest.py`](conftest.py) provides useful fixtures:
 
-- `test_config`: Session-scoped `RunConfig` built from CLI options
-- `test_runner`: `TestRunner` bound to this item's platform (the compile cache it consults is process-wide, so per-item instances still share compiled binaries)
+- `test_config`: Function-scoped `RunConfig` resolving the current item's active platform and effective DFX options (`Case.dfx > @pytest.mark.dfx(...) > CLI flags`), matching `test_runner` and `case_run`
+- `test_runner`: `TestRunner` bound to this item's platform and effective DFX options (Stage 1 compilation is shared across DFX and non-DFX runs, while Stage 2 DFX execution runs in isolated `<work_dir>/runs/<dfx_tag>/` directories)
+- `case_run`: Runs a declared `@st.cases(...)` `Case` and exposes numeric verification (`case_run.assert_passed()`) plus per-run DFX artifacts (`case_run.dfx(...)`, `case_run.swimlane()`)
 - `optimization_strategy`: Current optimization strategy string from `--strategy`
 - `tensor_shape`: Parameterized fixture yielding standard shapes `(64,64)`, `(128,128)`, `(256,256)`
 
@@ -472,6 +473,21 @@ def test_ascend950_specific(test_runner):
 # Expect a failure on one platform without dropping the case from the run.
 @pytest.mark.platform_xfail("a5", reason="950 layout mismatch, see #1234")
 def test_runs_everywhere_fails_on_950(test_runner):
+    ...
+
+# Enable runtime DFX collection per test or class (skips under --codegen-only).
+@pytest.mark.dfx(swimlane=True)
+def test_swimlane_profile(case_run):
+    ...
+
+# Run a stateful or multi-runtime test in an isolated forked subprocess.
+@pytest.mark.isolated_process(reason="switches ChipWorker runtime bindings")
+def test_multi_runtime(test_config):
+    ...
+
+# Classify tests scheduled outside default PR gating (enforced via PYPTO_CI_TIER).
+@pytest.mark.ci_unscheduled(tier="daily", reason="long stress run")
+def test_daily_stress(case_run):
     ...
 
 @pytest.mark.slow  # Long-running test

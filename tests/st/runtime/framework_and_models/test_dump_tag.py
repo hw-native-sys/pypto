@@ -12,7 +12,8 @@
 Selective dump has three front-ends, all backed by the same per-call
 ``dump_vars`` attr → ``Arg::dump(...)`` runtime path (the runtime latches the
 dump level host-side; no orch-body toggle since simpler#953). This file
-exercises two of them on-board:
+exercises two of them on-board through the unified ``@st.cases`` +
+``@pytest.mark.dfx(dump_args=True)`` harness contract:
 
 1. ``pl.dump_tag`` via a ``@pl.jit`` entry — ``TestDumpTag*`` below.
    A tiny ``(a + 1) * 2`` kernel built as a ``@pl.jit`` entry composed of two
@@ -27,35 +28,30 @@ exercises two of them on-board:
 
    The entry output ``c`` is intentionally never tagged.
 
-2. ``pl.submit(..., dumps=[...])`` via the ``PTOTestCase`` harness —
+2. ``pl.submit(..., dumps=[...])`` via ``st.from_legacy(...)`` —
    ``TestSubmitDumps*`` below. ``dumps=`` is the submit-side selective-dump
    surface (symmetric with ``deps=``); ``pl.dump_tag`` / ``pl.dump`` cannot be
    used here because ``@pl.jit`` has no ``pl.submit`` / ``pl.manual_scope``.
    A 2-stage submit pipeline tags only stage1, so stage2 must be filtered out.
 
-In both scenarios, with ``--dump-args`` the runtime's selective-dump filter
-retains only the tagged bindings in the manifest, so each test asserts both the
-positive (tagged present) and negative (untagged filtered) paths in one pass.
-
-Correctness always runs. Manifest validation (parsing the JSON, and for the
-dump_tag case decoding sample bytes via ``simpler_setup.tools.dump_viewer``) is
-gated behind ``--dump-args`` and ``not codegen_only``.
+Correctness classes run without DFX. Manifest classes carry
+``@pytest.mark.dfx(dump_args=True)`` (inheriting an explicit ``--dump-args``
+CLI level such as ``hybrid`` or ``full`` when supplied, or defaulting to
+``partial`` / level ``1``) and read ``case_run.dfx("args_dump/args_dump.json")``
+from their isolated Stage 2 execution directory while sharing Stage 1
+compilation with the correctness runs.
 """
 
-import dataclasses
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
 import pypto.language as pl
 import pytest
 import torch
-from harness.core.harness import PLATFORMS, DataType, PTOTestCase, TensorSpec
+from harness import st
+from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.ir.pass_manager import OptimizationStrategy
-
-_BUILD_OUTPUT_DIR = Path(__file__).resolve().parents[4] / "build_output"
-_DUMP_TAG_WORK_DIR = _BUILD_OUTPUT_DIR / "dump_tag_test"
 
 _REQUIRED_FIELDS: dict[str, type | tuple[type, ...]] = {
     "task_id": str,
@@ -108,65 +104,28 @@ def add_mul_with_dump_tags(a: pl.Tensor, c: pl.Out[pl.Tensor]):
 
 
 def _make_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    torch.manual_seed(0)
-    a = torch.randn(128, 128, dtype=torch.float32)
+    gen = torch.Generator().manual_seed(0)
+    a = torch.randn(128, 128, dtype=torch.float32, generator=gen)
     c = torch.zeros(128, 128, dtype=torch.float32)
     expected = (a + 1.0) * 2.0
     return a, c, expected
 
 
-@pytest.fixture(scope="session")
-def dump_tag_run(test_config):
-    """Run the dump_tag kernel once and return ``(work_dir, c, expected)``.
-
-    ``work_dir`` is pinned to ``build_output/dump_tag_test/`` so the
-    generated artefacts (compiled kernels, ``dfx_outputs/args_dump/``)
-    survive across pytest sessions and can be inspected directly with
-    ``python -m simpler_setup.tools.dump_viewer
-    build_output/dump_tag_test/dfx_outputs/args_dump``.
-
-    The directory is wiped at the start of each session so stale entries
-    from a previous run can't be confused with the current one. Forced
-    via ``dataclasses.replace`` on ``test_config.save_kernels_dir`` so
-    manifest validation does not have to glob the timestamped default.
-
-    Session-scoped so the (expensive) compile happens once regardless of
-    how many manifest assertions follow.
-    """
-    add_mul_with_dump_tags._cache.clear()
-
-    shutil.rmtree(_DUMP_TAG_WORK_DIR, ignore_errors=True)
-    _DUMP_TAG_WORK_DIR.mkdir(parents=True, exist_ok=True)
-    config = dataclasses.replace(test_config, save_kernels_dir=str(_DUMP_TAG_WORK_DIR))
-
-    a, c, expected = _make_inputs()
-    compiled = add_mul_with_dump_tags.compile(a, c, config=config)
-    compiled(a, c, config=config)
-    return _DUMP_TAG_WORK_DIR, c, expected
+_DUMP_A, _DUMP_C, _ = _make_inputs()
+_DUMP_TAG_CASE = st.case(
+    add_mul_with_dump_tags,
+    _DUMP_A,
+    _DUMP_C,
+    name="add_mul_with_dump_tags_128x128",
+    golden=lambda tensors: (tensors["a"] + 1.0) * 2.0,
+)
 
 
-@pytest.fixture(scope="session")
-def dump_manifest(dump_tag_run, test_config) -> tuple[list[dict], Path, Path]:
-    """Load ``args_dump.json`` and resolve the companion bin path.
-
-    Returns ``(entries, manifest_path, bin_path)``. Mirrors how
-    ``simpler_setup.tools.dump_viewer`` parses the manifest:
-    top-level is a dict with ``args`` (entry list) and ``bin_file``
-    (bin filename relative to the manifest directory).
-
-    Skips when ``--dump-args`` is not set or when ``--codegen-only`` is
-    set (no device execution means no manifest is written).
-    """
-    if not test_config.enable_dump_args:
-        pytest.skip("pass --dump-args to exercise the dump pipeline")
-    if test_config.codegen_only:
-        pytest.skip("--codegen-only skips device execution; no manifest is written")
-
-    work_dir, _, _ = dump_tag_run
-    manifest_path = work_dir / "dfx_outputs" / "args_dump" / "args_dump.json"
-    assert manifest_path.exists(), f"args_dump.json not found at {manifest_path}"
-
-    manifest = json.loads(manifest_path.read_text())
+def _load_dump_manifest(case_run: st.CaseRun) -> tuple[list[dict[str, Any]], Path, Path]:
+    """Assert *case_run* passed, load ``args_dump.json``, and resolve the bin path."""
+    case_run.assert_passed()
+    manifest_path = case_run.dfx("args_dump/args_dump.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert isinstance(manifest, dict), f"args_dump.json should hold a dict, got {type(manifest).__name__}"
     entries = manifest.get("args")
     assert isinstance(entries, list), f"args_dump.json['args'] should be a list, got {type(entries).__name__}"
@@ -176,21 +135,10 @@ def dump_manifest(dump_tag_run, test_config) -> tuple[list[dict], Path, Path]:
     assert isinstance(bin_name, str) and bin_name, (
         f"args_dump.json missing 'bin_file' key (or empty): manifest keys = {sorted(manifest)}"
     )
-    bin_path = manifest_path.parent / bin_name
-    return entries, manifest_path, bin_path
+    return entries, manifest_path, manifest_path.parent / bin_name
 
 
-class TestDumpTagCorrectness:
-    """Correctness check — always runs regardless of ``--dump-args``."""
-
-    def test_add_mul_matches_torch_reference(self, dump_tag_run):
-        _, c, expected = dump_tag_run
-        assert torch.allclose(c, expected, rtol=1e-5, atol=1e-5), (
-            f"add_mul_with_dump_tags numerical mismatch: max diff = {(c - expected).abs().max().item()}"
-        )
-
-
-def _check_two_stage_dump(entries: list[dict], level: int | bool | str) -> None:
+def _check_two_stage_dump(entries: list[dict[str, Any]], level: int | bool | str) -> None:
     """Both stages have tensor arguments, but only the first stage has dump tags."""
     manifest_tasks = {entry["task_id"] for entry in entries}
     payload_tasks = {entry["task_id"] for entry in entries if entry["bin_size"] > 0}
@@ -198,11 +146,21 @@ def _check_two_stage_dump(entries: list[dict], level: int | bool | str) -> None:
     assert len(payload_tasks) == (2 if level == 3 else 1), payload_tasks
 
 
-class TestDumpTagManifest:
-    """Manifest validation — only runs when ``--dump-args`` is enabled."""
+class TestDumpTagCorrectness:
+    """Correctness check — runs without DFX."""
 
-    def test_entries_have_required_fields(self, dump_manifest):
-        entries, manifest_path, _ = dump_manifest
+    @st.cases(_DUMP_TAG_CASE)
+    def test_add_mul_matches_torch_reference(self, case_run):
+        case_run.assert_passed()
+
+
+@pytest.mark.dfx(dump_args=True)
+class TestDumpTagManifest:
+    """Manifest validation for ``pl.dump_tag``."""
+
+    @st.cases(_DUMP_TAG_CASE)
+    def test_entries_have_required_fields(self, case_run):
+        entries, manifest_path, _ = _load_dump_manifest(case_run)
         for i, entry in enumerate(entries):
             for field, expected_type in _REQUIRED_FIELDS.items():
                 assert field in entry, f"{manifest_path}: entry[{i}] missing required field {field!r}"
@@ -217,8 +175,9 @@ class TestDumpTagManifest:
                 f"unexpected stage {entry['stage']!r} in entry[{i}]"
             )
 
-    def test_bin_offsets_fit_within_bin_file(self, dump_manifest):
-        entries, manifest_path, bin_path = dump_manifest
+    @st.cases(_DUMP_TAG_CASE)
+    def test_bin_offsets_fit_within_bin_file(self, case_run):
+        entries, manifest_path, bin_path = _load_dump_manifest(case_run)
         assert bin_path.exists(), f"bin file {bin_path} not found alongside {manifest_path}"
         bin_size = bin_path.stat().st_size
         for i, entry in enumerate(entries):
@@ -231,11 +190,12 @@ class TestDumpTagManifest:
                 f"bytes [{entry['bin_offset']}, {end}) but {bin_path.name} is only {bin_size} bytes"
             )
 
-    def test_simpler_dump_viewer_can_decode_a_sample(self, dump_manifest):
+    @st.cases(_DUMP_TAG_CASE)
+    def test_simpler_dump_viewer_can_decode_a_sample(self, case_run):
         """The simpler-provided ``dump_viewer`` parses the manifest + binary."""
         from simpler_setup.tools.dump_viewer import decode_elements, read_arg_data  # noqa: PLC0415
 
-        entries, _, bin_path = dump_manifest
+        entries, _, bin_path = _load_dump_manifest(case_run)
 
         sample = next(
             (e for e in entries if e["bin_size"] > 0 and not e.get("overwritten") and not e.get("truncated")),
@@ -258,30 +218,19 @@ class TestDumpTagManifest:
             f"decode_elements returned {len(elements)} elements, expected {min(numel, 16)}"
         )
 
-    def test_dump_tag_selection(self, dump_manifest, test_config):
+    @st.cases(_DUMP_TAG_CASE)
+    def test_dump_tag_selection(self, case_run, test_config):
         # Kernel2 consumes a rebound intermediate and writes an untagged output.
-        entries, manifest_path, _ = dump_manifest
+        entries, manifest_path, _ = _load_dump_manifest(case_run)
         _check_two_stage_dump(entries, test_config.enable_dump_args)
-        # Both tagged values must appear, which shows up as two distinct roles:
-        # ``a`` is read by kernel1 (input) and ``intermediate`` is written by it.
-        # ``intermediate`` is reported ``output`` because its only use inside
-        # kernel1 is the ``pl.store`` target — it is write-only there, and the
-        # value kernel2 later consumes is a distinct rebound Var. It read
-        # ``inout`` while the outliner declared every write-only capture
-        # ``InOut``; the dump is unchanged either way, since a write-only value
-        # is captured ``after_completion``, which is the state worth inspecting.
         roles = {e["role"] for e in entries}
         assert "input" in roles, f"{manifest_path}: missing role=input entries; have {sorted(roles)}"
         assert "output" in roles, f"{manifest_path}: missing role=output entries; have {sorted(roles)}"
 
 
 # ===========================================================================
-# pl.submit(..., dumps=[...]) — submit-side selective dump (PTOTestCase harness)
+# pl.submit(..., dumps=[...]) — submit-side selective dump
 # ===========================================================================
-#
-# ``@pl.jit`` (above) cannot express ``pl.submit`` / ``pl.manual_scope``, so the
-# submit ``dumps=`` surface is exercised through the PTOTestCase / test_runner
-# harness instead. Same runtime dump pipeline, different DSL front-end.
 
 _SUBMIT_DUMPS_ROWS = 128
 _SUBMIT_DUMPS_COLS = 128
@@ -369,67 +318,31 @@ class _SubmitDumpsPipelinePTO(PTOTestCase):
         tensors["out"][:] = (tensors["x"] + 1.0) * 2.0
 
 
+_SUBMIT_DUMPS_CASE = st.from_legacy(_SubmitDumpsPipelinePTO())
+
+
 class TestSubmitDumpsCorrectness:
-    """Numerical correctness — runs on every supported platform.
+    """Numerical correctness — runs without DFX across the active platform matrix."""
 
-    Guards that ``dumps=`` is inert to the computed result: marking args for
-    selective dump must not perturb the kernel output.
-    """
-
-    @pytest.mark.parametrize("platform", PLATFORMS)
-    def test_pipeline_correctness(self, test_runner, platform):
-        result = test_runner.run(_SubmitDumpsPipelinePTO(platform=platform))
-        assert result.passed, f"submit dumps= pipeline execution failed: {result.error}"
+    @st.cases(_SUBMIT_DUMPS_CASE)
+    def test_pipeline_correctness(self, case_run):
+        case_run.assert_passed()
 
 
-@pytest.fixture(scope="module")
-def submit_dumps_manifest_file(test_runner) -> Path:
-    """Run the submit pipeline once with --dump-args and return the manifest path."""
-    if not test_runner.config.enable_dump_args:
-        pytest.skip("pass --dump-args to validate the submit dumps= manifest")
-    if test_runner.config.codegen_only:
-        pytest.skip("--codegen-only skips device execution; no manifest is written")
-
-    pattern = "*/dfx_outputs/args_dump/args_dump.json"
-    before: set[Path] = set(_BUILD_OUTPUT_DIR.glob(pattern))
-    result = test_runner.run(_SubmitDumpsPipelinePTO())
-    assert result.passed, f"submit dumps= pipeline failed: {result.error}"
-
-    after: set[Path] = set(_BUILD_OUTPUT_DIR.glob(pattern))
-    new_files = after - before
-    assert new_files, "No args_dump.json was generated for the submit dumps= run"
-    return max(new_files, key=lambda p: p.stat().st_mtime)
-
-
-@pytest.fixture(scope="module")
-def submit_dumps_manifest(submit_dumps_manifest_file: Path) -> list[dict]:
-    """Parse ``args_dump.json`` and return the entry list (the ``args`` key)."""
-    manifest = json.loads(submit_dumps_manifest_file.read_text())
-    assert isinstance(manifest, dict), (
-        f"{submit_dumps_manifest_file}: expected a dict, got {type(manifest).__name__}"
-    )
-    entries = manifest.get("args")
-    assert isinstance(entries, list) and entries, (
-        f"{submit_dumps_manifest_file}: 'args' missing or empty — dump pipeline produced no entries"
-    )
-    return entries
-
-
-@pytest.mark.inline_case(
-    reason="the fixture runs the case itself and both tests read the artifact it wrote; "
-    "declaring it made the shared device run fail in CI under --dump-args -- all-zero "
-    "outputs on one run, a poisoned chip lane on another -- while passing locally. Two "
-    "cases in a step that never reaches the batched shard is not worth that."
-)
+@pytest.mark.dfx(dump_args=True)
 class TestSubmitDumpsManifest:
-    """Manifest validation for ``dumps=`` — only runs when ``--dump-args`` is enabled."""
+    """Manifest validation for ``dumps=``."""
 
-    def test_submit_dump_selection(self, submit_dumps_manifest, test_config):
-        _check_two_stage_dump(submit_dumps_manifest, test_config.enable_dump_args)
+    @st.cases(_SUBMIT_DUMPS_CASE)
+    def test_submit_dump_selection(self, case_run, test_config):
+        entries, _, _ = _load_dump_manifest(case_run)
+        _check_two_stage_dump(entries, test_config.enable_dump_args)
 
-    def test_dumped_roles_cover_input_and_inout(self, submit_dumps_manifest):
+    @st.cases(_SUBMIT_DUMPS_CASE)
+    def test_dumped_roles_cover_input_and_inout(self, case_run):
         """``dumps=[x, scratch]`` dumps one input (x) and one inout (scratch) slot."""
-        roles = {e["role"] for e in submit_dumps_manifest}
+        entries, _, _ = _load_dump_manifest(case_run)
+        roles = {e["role"] for e in entries}
         assert "input" in roles, f"missing role=input entries; have {sorted(roles)}"
         assert "inout" in roles, f"missing role=inout entries; have {sorted(roles)}"
 

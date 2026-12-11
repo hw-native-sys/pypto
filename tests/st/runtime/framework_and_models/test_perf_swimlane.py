@@ -87,7 +87,7 @@ class _MatmulPTO(PTOTestCase):
 _MATMUL_CASE = st.from_legacy(_MatmulPTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestSwimlaneOutput:
     """Validate the structure and content of chip_swimlane_records.json."""
 

@@ -203,7 +203,7 @@ class TestManualScopePipeline:
 _MANUAL_SCOPE_CASE = st.from_legacy(_ManualScopePipelinePTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestManualScopeSwimlane:
     """Validate the on-board execution graph encoded in the swimlane JSON.
 
@@ -487,7 +487,7 @@ _PHASE_FENCE_CASE = st.from_legacy(_PhaseFenceManualScopePTO())
 _PHASE_FENCE_AUTO_CASE = st.from_legacy(_PhaseFenceAutoPTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestPhaseFenceSwimlane:
     """Validate the manual-scope phase-fence ordering in the runtime swimlane.
 
@@ -541,7 +541,7 @@ class TestPhaseFenceSwimlane:
         )
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestPhaseFenceAutoSwimlane:
     """Basic runtime validation for the auto-scope phase-fence control case."""
 
@@ -680,7 +680,7 @@ class TestBranchChainManualScope:
 _BRANCH_CHAIN_CASE = st.from_legacy(_BranchChainManualScopePTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestBranchChainSwimlane:
     """Validate per-branch linear chain + cross-branch parallelism."""
 
@@ -891,7 +891,7 @@ class _OriginalKVProjOuterParallelPTO(PTOTestCase):
 _ORIGINAL_KV_PROJ_CASE = st.from_legacy(_OriginalKVProjOuterParallelPTO())
 
 
-@pytest.mark.swimlane
+@pytest.mark.dfx(swimlane=True)
 class TestOriginalKVProjOuterParallelSwimlane:
     """Validate that the original kv_proj case emits a basic swimlane artifact."""
 

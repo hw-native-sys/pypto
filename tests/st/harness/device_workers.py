@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Run a system-test selection with one physical device per pytest-xdist worker."""
+"""Run a system-test selection with isolated device slice(s) per pytest-xdist worker."""
 
 import os
 import shlex
@@ -29,10 +29,23 @@ def allocated_devices(raw: str, count: int) -> list[int]:
     raise pytest.UsageError(f"Expected {count} distinct device IDs in TASK_DEVICE, got {raw!r}")
 
 
+def partition_allocation(raw: str, workers: int, cards_per_worker: int = 1) -> list[list[int]]:
+    """Split *raw* ``TASK_DEVICE`` allocation into *workers* disjoint slices of *cards_per_worker*."""
+    if workers < 1:
+        raise pytest.UsageError("--device-workers must be positive")
+    if cards_per_worker < 1:
+        raise pytest.UsageError("--cards-per-worker must be positive")
+    devices = allocated_devices(raw, workers * cards_per_worker)
+    return [devices[i * cards_per_worker : (i + 1) * cards_per_worker] for i in range(workers)]
+
+
 def run(config: pytest.Config, project_root: Path) -> int | None:
     count = config.getoption("--device-workers")
     if count < 1:
         raise pytest.UsageError("--device-workers must be positive")
+    cards_per_worker = config.getoption("--cards-per-worker")
+    if cards_per_worker < 1:
+        raise pytest.UsageError("--cards-per-worker must be positive")
     if any(
         config.getoption(opt, False)
         for opt in (
@@ -56,8 +69,9 @@ def run(config: pytest.Config, project_root: Path) -> int | None:
             )
         return None
     if hasattr(config, "workerinput"):
-        # execnet gives each child only its card, including subprocesses it starts.
-        config.option.device = str(allocated_devices(os.environ.get("TASK_DEVICE", ""), 1)[0])
+        # execnet gives each child only its card slice, including subprocesses it starts.
+        worker_cards = allocated_devices(os.environ.get("TASK_DEVICE", ""), cards_per_worker)
+        config.option.device = ",".join(str(card) for card in worker_cards)
         return None
     if not config.pluginmanager.hasplugin("xdist"):
         raise pytest.UsageError("--device-workers requires pytest-xdist")
@@ -68,36 +82,48 @@ def run(config: pytest.Config, project_root: Path) -> int | None:
             "--device-workers runs the device phase; prepare with --collect-only --prepared-cases first "
             "and omit --execute-via-task-submit and --precompile-workers during execution"
         )
-    if (
-        config.getoption("--device") != "0"
-        or config.getoption("--device-group-size") not in (0, 1)
-        or config.getoption("--task-submit-device") != "auto"
+    task_submit_device = (config.getoption("--task-submit-device") or "").strip()
+    if not task_submit_device:
+        raise pytest.UsageError("--task-submit-device must not be empty")
+    if config.getoption("--device") != "0" or config.getoption("--device-group-size") not in (
+        0,
+        cards_per_worker,
     ):
         raise pytest.UsageError("--device-workers assigns devices from TASK_DEVICE; omit device overrides")
 
     allocation = os.environ.get("TASK_DEVICE")
+    from_task_submit = os.environ.pop("PYPTO_TASK_SUBMIT_ALLOCATED", None) == "1"
+    if allocation and not from_task_submit and task_submit_device != "auto":
+        raise pytest.UsageError(
+            "--device-workers cannot apply --task-submit-device when TASK_DEVICE is already set"
+        )
     if allocation:
-        devices = allocated_devices(allocation, count)
+        groups = partition_allocation(allocation, count, cards_per_worker)
         config.option.dist = "load"
-        config.option.tx = [f"popen//env:TASK_DEVICE={card}" for card in devices]
+        config.option.tx = [
+            f"popen//env:TASK_DEVICE={','.join(str(card) for card in group)}" for group in groups
+        ]
         config.option.maxworkerrestart = 0
         return None
 
+    total_cards = count * cards_per_worker
     # Keep the caller's relative selectors and literal argv, even when invoked
     # outside the checkout root. A broken allocation must never submit recursively.
     pytest_cmd = shlex.join([sys.executable, "-m", "pytest", *config.invocation_params.args])
     cwd = shlex.quote(str(config.invocation_params.dir))
     child = activated_shell_command(
-        project_root, f'cd {cwd} && : "${{TASK_DEVICE:?missing allocation}}" && exec {pytest_cmd}'
+        project_root,
+        f'cd {cwd} && : "${{TASK_DEVICE:?missing allocation}}" '
+        f"&& PYPTO_TASK_SUBMIT_ALLOCATED=1 exec {pytest_cmd}",
     )
     try:
         return subprocess.run(
             [
                 "task-submit",
                 "--device",
-                "auto",
+                task_submit_device,
                 "--device-num",
-                str(count),
+                str(total_cards),
                 "--timeout",
                 str(config.getoption("--task-queue-timeout")),
                 "--max-time",
