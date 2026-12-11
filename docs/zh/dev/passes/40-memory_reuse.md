@@ -129,6 +129,7 @@ program_optimized = reuse_pass(program)
   | ---- | ---- | ----------------------- |
   | `tile.recip`、`tile.rsqrt` | `not_inplace_safe` | 高精度路径在写输出时读取输入**和** tmp scratch |
   | `tile.row_sum` / `row_max` / `row_min` | `not_inplace_safe` | `TROW*` 在写规约输出 `[M, 1]` 时读取整行输入 + tmp scratch |
+  | `tile.col_sum`（A5，二叉树规约） | 输出与 `tmp`（操作数 1）的字节范围必须分离 | `TCOLSUM` 分组处理各列，每组复用临时缓冲区中的相同行。如果 `dst` 与 `tmp` 重叠，后续分组会覆盖先前写好的列和。 |
   | `tile.mrgsort_format1` | `not_inplace_safe` | 归并排序 intrinsic 要求 `src != dst` |
   | `tile.move` | `not_inplace_safe` | `TMOV` 要求源和目标地址不同；baked-address PTO codegen 会拒绝残留的同地址 move，而不是静默把它当成 no-op |
   | `tile.rem`、`tile.rems`、`tile.fmod`、`tile.fmods` | `not_inplace_safe` | remainder 内核在仍需读取原始被除数时，会先向 `dst` 写入中间商或余数；若 `dst` 与该输入复用，最终符号修正或减法会读取已被覆盖的数据。此外，A2/A3 的 `tile.rem` / `tile.rems` codegen 会拒绝 scratch `tmp` MemRef 与任一仍存活的 tile source（被除数，以及 `tile.rem` 的除数）重叠，包括重叠 subview；A5 不消费该 scratch 操作数 |
