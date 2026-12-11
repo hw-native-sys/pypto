@@ -40,6 +40,7 @@
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
 #include "pypto/ir/type.h"
@@ -833,6 +834,8 @@ void OrchestrationStmtCodegen::EmitPredicateHint(const std::string& task_var, co
   INTERNAL_CHECK_SPAN(read->args_.size() >= 2, read->span_)
       << "tensor.read in a dispatch predicate must have a tensor and an index list";
 
+  CHECK_SPAN(!op_predicates::IsDCacheBypassRead(read), read->span_)
+      << "Scalar DCache bypass requires an A5 device kernel";
   // tensor.read(tensor, MakeTuple(i0, i1, ...)) — arg 0 is the tensor, arg 1
   // is the per-axis index list (a MakeTuple, or a single index expression for
   // a rank-1 read).

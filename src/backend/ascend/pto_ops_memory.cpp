@@ -50,6 +50,7 @@
 #include "pypto/ir/transforms/utils/acc_nz_store.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/vec_nz_store.h"
@@ -121,6 +122,7 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
     case ir::CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
     case ir::CachePolicy::kDefault:
+    case ir::CachePolicy::kDCacheBypass:
       break;
   }
   INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
@@ -1014,6 +1016,39 @@ static std::string GetTensorElementOffsetSSA(const ir::MakeTuplePtr& indices, co
   return codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
 }
 
+// VPTO's DEV operations take a signless integer and an offset in elements.
+static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, const std::string& base,
+                                   const std::string& offset, std::string value, const std::string& result) {
+  CHECK(cg.GetBackend().RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass)
+      << "Scalar DCache bypass requires an A5 device kernel";
+  const auto type = cg.GetTypeString(dtype);
+  const auto bits = "i" + std::to_string(dtype.GetBit());
+  const auto pointer = "!pto.ptr<" + bits + ">";
+  auto address = base;
+  if (type != bits) {
+    address = cg.NewTemp();
+    cg.Emit(address + " = pto.castptr " + base + " : !pto.ptr<" + type + "> -> " + pointer);
+  }
+  const bool load = value.empty();
+  const auto loaded = load && type != bits ? cg.NewTemp() : result;
+  if (!load && type != bits) {
+    auto converted = cg.NewTemp();
+    cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
+    value = converted;
+  }
+  const auto symbol = cg.RegisterScalarAccess(bits, load);
+  const auto args = address + ", " + offset;
+  const auto params = pointer + ", index";
+  if (load) {
+    cg.Emit(loaded + " = func.call @" + symbol + "(" + args + ") : (" + params + ") -> " + bits);
+  } else {
+    cg.Emit("func.call @" + symbol + "(" + args + ", " + value + ") : (" + params + ", " + bits + ") -> ()");
+  }
+  if (load && type != bits) {
+    cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
+  }
+}
+
 static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& codegen = AsPto(codegen_base);
   INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_)
@@ -1042,6 +1077,13 @@ static std::string MakeTensorReadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
   std::ostringstream oss;
+  if (ir::op_predicates::IsDCacheBypassRead(op)) {
+    // Cast and comparison visitors can evaluate a load without an assignment LHS.
+    if (result.empty()) result = codegen.NewTemp();
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, src, off, "", result);
+    codegen.SetCurrentExprValue(result);
+    return "";
+  }
   oss << result << " = pto.load " << src << "[" << off << "]";
   if (!src_type.empty()) {
     oss << " : " << src_type;
@@ -1076,15 +1118,19 @@ static std::string MakeTensorWriteCodegenPTO(const CallPtr& op, codegen::Codegen
 
   std::string off = GetTensorElementOffsetSSA(indices_tuple, tensor_type_ptr, codegen);
 
-  std::ostringstream oss;
-  oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
-  if (!tensor_type_str.empty() || !value_type.empty()) {
-    oss << " : ";
-    if (!tensor_type_str.empty()) oss << tensor_type_str;
-    oss << ", index, ";
-    if (!value_type.empty()) oss << value_type;
+  if (ir::op_predicates::IsDCacheBypassWrite(op)) {
+    EmitScalarDeviceAccess(codegen, tensor_type_ptr->dtype_, tensor, off, value, "");
+  } else {
+    std::ostringstream oss;
+    oss << "pto.store " << value << ", " << tensor << "[" << off << "]";
+    if (!tensor_type_str.empty() || !value_type.empty()) {
+      oss << " : ";
+      if (!tensor_type_str.empty()) oss << tensor_type_str;
+      oss << ", index, ";
+      if (!value_type.empty()) oss << value_type;
+    }
+    codegen.Emit(oss.str());
   }
-  codegen.Emit(oss.str());
 
   auto result_var = codegen.GetCurrentResultVar();
   if (result_var != nullptr) {
@@ -1350,12 +1396,20 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
   reg("tile.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
     return MakeTileWriteCodegenPTO(op, codegen);
   });
-  reg("tensor.read", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTensorReadCodegenPTO(op, codegen);
-  });
-  reg("tensor.write", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeTensorWriteCodegenPTO(op, codegen);
-  });
+  auto register_scalar_access = [&](const char* name, BackendCodegenFunc fn) {
+    if (!ShouldRegister(exclude_ops, name)) return;
+    backend.RegisterOp(name)
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          if (call->GetKwarg<int>("cache") == static_cast<int>(ir::CachePolicy::kDCacheBypass) &&
+              !backend.RequireExtension<AscendTargetSpec>().supports_scalar_dcache_bypass) {
+            return {OpSupportStatus::Unsupported, "Scalar DCache bypass requires an A5 device kernel"};
+          }
+          return {OpSupportStatus::Supported, ""};
+        })
+        .f_codegen(std::move(fn));
+  };
+  register_scalar_access("tensor.read", MakeTensorReadCodegenPTO);
+  register_scalar_access("tensor.write", MakeTensorWriteCodegenPTO);
 
   // ``tensor.view`` (RFC #1300 section 3.3): pure metadata reinterpret over the
   // same physical buffer. A compiler pass may prepend a view at the top of an

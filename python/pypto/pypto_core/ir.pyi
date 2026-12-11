@@ -445,8 +445,9 @@ class PadValue(enum.Enum):
 class CachePolicy(enum.IntEnum):
     """GM cache policy. Supported modes depend on target and transfer direction.
 
-    DEFAULT/BYPASS retain IDs 0/1. The six A5 modes use semantic IDs,
-    not raw ISA encodings. KEEP and DROP are load-only.
+    DEFAULT/BYPASS retain IDs 0/1. The six A5 tile modes use semantic IDs,
+    not raw ISA encodings. KEEP and DROP are load-only. DCACHE_BYPASS applies
+    to A5 scalar GM reads and writes.
     """
 
     DEFAULT = 0
@@ -457,6 +458,7 @@ class CachePolicy(enum.IntEnum):
     NOT_ALLOC_KEEP = 5
     NOT_ALLOC_CLEAN = 6
     NOT_ALLOC_DROP = 7
+    DCACHE_BYPASS = 8
 
 class CompactMode(enum.Enum):
     """Partial-tile compact mode enumeration."""

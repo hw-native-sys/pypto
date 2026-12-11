@@ -68,6 +68,17 @@ class TestInterleavedIsReported:
         assert "16 x INT32" in message
         assert "24 concurrent blocks (" in message
 
+    def test_bypass_writes_do_not_dirty_a_shared_cache_line(self):
+        @pl.program
+        class Prog:
+            @pl.function
+            def main(self, out: pl.Out[pl.Tensor[[N], pl.INT32]]) -> pl.Tensor[[N], pl.INT32]:
+                with pl.spmd(BLOCKS):
+                    pl.write(out, pl.get_block_idx(), 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+                return out
+
+        assert not _warnings(Prog)
+
     def test_block_owns_half_a_line(self):
         """A clean power-of-two stride that is still under 64 bytes."""
 

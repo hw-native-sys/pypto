@@ -1056,6 +1056,136 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     assert "!pto.ptr<f32>" in store_scalar
 
 
+def _scalar_access_bundle(program):
+    return PTOCodegen().generate_bundle(_run_default_passes(program))
+
+
+@pytest.mark.parametrize("op", ["read", "write"])
+@pytest.mark.parametrize(
+    ("dtype", "policy", "message"),
+    [
+        (pl.FP32, pl.CachePolicy.DCACHE_BYPASS, "requires integer GM elements"),
+        (pl.INT32, pl.CachePolicy.BYPASS, "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS"),
+        (pl.INT32, pl.CachePolicy.BYPASS, "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS"),
+        (
+            pl.INT32,
+            pl.CachePolicy.NOT_ALLOC_KEEP,
+            "supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS",
+        ),
+    ],
+)
+def test_scalar_cache_policy_rejects_unsupported_access(op, dtype, policy, message):
+    span = ir.Span.unknown()
+    tensor = ir.Var("data", ir.TensorType([1], dtype), span)
+    value = ir.Var("value", ir.ScalarType(dtype), span)
+    with pytest.raises(ValueError, match=message):
+        if op == "read":
+            ir.op.tensor.read(tensor, [0], cache=int(policy))
+        else:
+            ir.op.tensor.write(tensor, [0], value, cache=int(policy))
+
+
+def test_scalar_cache_policy_selects_each_access_in_one_kernel():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def copy(flags: pl.InOut[pl.Tensor[[4], pl.INT32]]):
+        cached = pl.read(flags, 0)
+        pl.tensor.write(flags, 1, cached, cache=pl.CachePolicy.DEFAULT)
+        fresh = pl.tensor.read(flags, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.write(flags, 3, fresh, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    program = ir.Program([copy], "Copy", ir.Span.unknown())
+    text = program.as_python()
+    assert "cache=pl.CachePolicy.DCACHE_BYPASS" in text
+    mlir = _scalar_access_bundle(pl.parse_program(text)).caller_source
+    for instruction in ("pto.load ", "pto.store ", "func.call @__pypto_ld_dev", "func.call @__pypto_st_dev"):
+        assert mlir.count(instruction) == 1
+
+
+@pytest.mark.parametrize("core", [pl.FunctionType.AIV, pl.FunctionType.AIC])
+def test_scalar_device_access_preserves_loop_reads(core):
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=core)
+    def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
+        while pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS) == 0 and pl.get_block_idx() == 0:
+            pl.tensor.write(out, 1, 42, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    mlir = _scalar_access_bundle(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown())).caller_source
+    loop = mlir.index("scf.while")
+    load = mlir.index("func.call @__pypto_ld_dev")
+    condition = mlir.index("scf.condition", load)
+    store = mlir.index("func.call @__pypto_st_dev")
+    refresh = mlir.index("func.call @__pypto_ld_dev", load + 1)
+    assert load < loop < condition < store < refresh < mlir.index("scf.yield", refresh)
+
+
+def test_scalar_device_poll_inline_view_uses_next_offset():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def poll_view(flags: pl.Tensor[[8], pl.INT32]):
+        i = 0
+        while (
+            pl.tensor.read(pl.tensor.view(flags, [8 - i], offsets=[i]), 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+            == 0
+        ):
+            i = (i + 1) % 8
+
+    mlir = _scalar_access_bundle(ir.Program([poll_view], "PollView", ir.Span.unknown())).caller_source
+    first, refresh = [m.start() for m in re.finditer("func.call @__pypto_ld_dev", mlir)]
+    loop = mlir.index("scf.while")
+    assert first < loop < mlir.index("scf.condition", loop) < refresh < mlir.index("scf.yield", refresh)
+
+
+def test_payload_tile_load_follows_scalar_poll_and_fence():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def consume(
+        flag: pl.Tensor[[1], pl.INT32],
+        payload: pl.Tensor[[1, 32], pl.FP32],
+        out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+    ):
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        while ready == 0:
+            ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.system.fence()
+        out[0:1, 0:32] = pl.add(payload, payload)
+
+    mlir = _scalar_access_bundle(ir.Program([consume], "Consume", ir.Span.unknown())).caller_source
+    assert (
+        mlir.rindex("func.call @__pypto_ld_dev")
+        < mlir.index("pto.fence.barrier_all")
+        < mlir.index("pto.tload")
+    )
+
+
+def test_scalar_device_poll_break_exits_before_next_load():
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def poll_bounded(flags: pl.Tensor[[8], pl.INT32]):
+        i = 0
+        while pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
+            i = i + 1
+            if i == 8:
+                break
+
+    mlir = _scalar_access_bundle(ir.Program([poll_bounded], "PollBounded", ir.Span.unknown())).caller_source
+    loop = mlir.index("scf.while")
+    enter = mlir.index("scf.condition", loop)
+    load = mlir.index("func.call @__pypto_ld_dev")
+    assert enter < load < mlir.index("scf.yield", load)
+    assert mlir.count("func.call @__pypto_ld_dev") == 1
+
+
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])
 def test_scalar_pointer_load_store_ptoas(tmp_path, dtype):
     """Tensor scalar accesses emit the explicit PTOAS pointer offset type."""

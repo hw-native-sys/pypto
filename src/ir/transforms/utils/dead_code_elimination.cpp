@@ -112,6 +112,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   const auto call = As<Call>(value);
   // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
   if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
+  // A peer can observe a flag store even when its result alias is unused.
+  if (op_predicates::IsDCacheBypassWrite(call)) return true;
   // Destination-passing MX loads update the underlying tile even if the alias is unused.
   if (op_predicates::IsMxScaleGather(call)) return true;
   const auto name = GetStmtOpName(stmt);

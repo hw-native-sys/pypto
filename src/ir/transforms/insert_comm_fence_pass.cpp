@@ -391,7 +391,9 @@ class KernelCacheAccess : public OperandVisitor {
              IsOp(call, "pld.system.defer_wait_event") || IsOp(call, "pld.system.make_session") ||
              IsOp(call, "pld.system.get_comm_ctx") || IsOp(call, "pld.system.rank") ||
              IsOp(call, "pld.system.nranks") || IsOp(call, "pld.system.wait"));
-        cached_payload |= scalar || (distributed && !transport);
+        cached_payload |= (scalar && !op_predicates::IsDCacheBypassRead(call) &&
+                           !op_predicates::IsDCacheBypassWrite(call)) ||
+                          (distributed && !transport);
       }
       may_access |= scalar ||
                     (distributed && !IsOp(call, "pld.system.get_comm_ctx") &&

@@ -803,13 +803,15 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // ========================================================================
 
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
+  bundle_output_ = false;
   separate_vf_ = false;
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
 }
 
 PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit_tile_addr,
-                                            bool emit_source_loc) {
-  separate_vf_ = true;
+                                            bool emit_source_loc, bool diagnostic_only) {
+  bundle_output_ = true;
+  separate_vf_ = !diagnostic_only;
   auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc);
   return {std::move(caller), vf_helpers_, entry_helpers_};
 }
@@ -825,9 +827,43 @@ void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
   }
 }
 
+std::string PTOCodegen::RegisterScalarAccess(const std::string& bits, bool load) {
+  CHECK(bundle_output_) << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
+  const bool cube = IsAICFunction();
+  const std::string core = cube ? "aic" : "aiv";
+  const std::string name = std::string("__pypto_") + (load ? "ld_dev_" : "st_dev_") + bits + "_" + core;
+  const auto symbol = name + "_mix_" + core;
+  RecordEntryHelperUse(name);
+  if (scalar_access_declarations_.count(symbol)) return symbol;
+
+  const auto ptr = "!pto.ptr<" + bits + ">";
+  const auto result = load ? " -> " + bits : "";
+  scalar_access_declarations_.emplace(symbol,
+                                      "(" + ptr + ", index" + (load ? "" : ", " + bits) + ")" + result);
+  VFHelper helper;
+  helper.kind = "scalar";
+  helper.symbol = name;
+  helper.adapter_symbol = symbol;
+  std::ostringstream source;
+  source
+      << R"(module attributes {pto.target_arch = "a5", pto.backend = "vpto", pto.kernel_kind = #pto.kernel_kind<)"
+      << (cube ? "cube" : "vector") << ">} {\n  func.func @" << name << "(%p: " << ptr << ", %i: index"
+      << (load ? "" : ", %v: " + bits) << ")" << result << " attributes {pto.aicore} {\n    ";
+  if (load) {
+    source << "%v = pto.ld_dev %p[%i] : " << ptr << ", index -> " << bits << "\n    return %v : " << bits;
+  } else {
+    source << "pto.st_dev %v, %p[%i] : " << ptr << ", index, " << bits << "\n    return";
+  }
+  source << "\n  }\n}\n";
+  helper.source = source.str();
+  vf_helpers_.push_back(std::move(helper));
+  return symbol;
+}
+
 std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
   ir::return_lineage::ScopedTraceCache lineage_cache;
   vf_helpers_.clear();
+  scalar_access_declarations_.clear();
   c2v_release_symbols_.clear();
   vf_program_ = program;
   // A separately emitted unit shares Function/Var identities with its full
@@ -890,12 +926,19 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   class NativeHelperDetector : public ir::IRVisitor {
    public:
     bool found = false;
+    bool manual_sync = false;
 
    protected:
-    void VisitStmt_(const ir::RegScopeStmtPtr&) override { found = true; }
+    void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
+      found = true;
+      manual_sync |= !scope->AutoSync();
+    }
     void VisitStmt_(const ir::SimtLaunchStmtPtr&) override { found = true; }
   } detector;
   detector.VisitProgram(program);
+  // A manual RegScope carries its own PTOAS synchronization option, so even
+  // a diagnostic bundle needs the individual helper modules in this case.
+  separate_vf_ |= bundle_output_ && detector.manual_sync;
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
   if (detector.found && !separate_vf_) stream_ << ", pto.backend = \"vpto\"";
   stream_ << "} {\n";
@@ -939,12 +982,15 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   EmitDeferredCompletionAdapterDeclaration();
   EmitUrmaTransferAdapterDeclarations();
+  for (const auto& [symbol, signature] : scalar_access_declarations_) {
+    stream_ << "  func.func private @" << symbol << signature << "\n";
+  }
   for (const auto& helper : vf_helpers_) {
     for (const auto& [gvar, func] : program->functions_) {
       CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
           << "Reserved VF helper/adapter symbol: " << func->name_;
     }
-    EmitVFAdapter(helper);
+    if (helper.kind != "scalar") EmitVFAdapter(helper);
   }
 
   stream_ << "}\n";

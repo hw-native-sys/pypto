@@ -65,7 +65,7 @@ using DeserializerContext = serialization::detail::DeserializerContext;
 /// error, not an internal invariant: fail at the boundary with the value in
 /// hand rather than letting an unknown policy reach a pass or codegen.
 static void CheckCachePolicyValue(int policy, const std::string& context) {
-  CHECK(IsValidCachePolicy(policy)) << context << " has unknown CachePolicy value " << policy;
+  CHECK(IsTileCachePolicy(policy)) << context << " has unknown CachePolicy value " << policy;
 }
 
 static std::vector<std::string> DeserializeLeadingComments(const msgpack::object& fields_obj) {

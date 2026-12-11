@@ -84,7 +84,7 @@ std::vector<ir::VarPtr> CollectTensorShapeDynVars(const ir::FunctionPtr& func);
 /// caller retains storage handles for PTOAS sync; the separate VPTO helper
 /// receives UB/GM pointers. Effects conservatively cover the entire storage.
 struct VFHelper {
-  /// Execution family; both VF and SIMT exports use the device helper bundle.
+  /// "vf", "simt", or "scalar" (native device access).
   std::string kind = "vf";
   std::string symbol;
   std::string adapter_symbol;
@@ -184,10 +184,10 @@ class PTOCodegen : public CodegenBase {
   std::string Generate(const ir::ProgramPtr& program, bool emit_tile_addr = true,
                        bool emit_source_loc = true);
 
-  /// Separate explicit RegScopes into A5/AIV no-Bridge helpers for execution.
-  /// Generate() retains the combined typed-VMI diagnostic representation.
+  /// Return all PTO modules. Diagnostics keep VF/SIMT regions in the combined
+  /// listing, without requiring the executable helper ABI or physical Tile addresses.
   PTOCodegenBundle GenerateBundle(const ir::ProgramPtr& program, bool emit_tile_addr = true,
-                                  bool emit_source_loc = true);
+                                  bool emit_source_loc = true, bool diagnostic_only = false);
 
   // CodegenBase interface (unified API for operator codegen callbacks)
   [[nodiscard]] std::string GetCurrentResultTarget() const override;
@@ -916,6 +916,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Check if the current function is an AIC (Cube) function
    */
   [[nodiscard]] bool IsAICFunction() const;
+  std::string RegisterScalarAccess(const std::string& bits, bool load);
 
   /**
    * @brief Check if the current function is an AIV (Vector) function
@@ -972,6 +973,8 @@ class PTOCodegen : public CodegenBase {
   ir::ExprPtr squeeze_destination_;
   std::string squeeze_cursor_;
   std::string squeeze_pointer_type_;
+  std::map<std::string, std::string> scalar_access_declarations_;
+  bool bundle_output_ = false;
   bool separate_vf_ = false;
   bool supported_vf_entries_ = false;
   std::vector<VFHelper> vf_helpers_;

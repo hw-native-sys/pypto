@@ -13,7 +13,7 @@
  * @file warning_scalar_write_line_shared.cpp
  * @brief Warn when concurrent task instances may `pl.write` into one 64-byte line.
  *
- * `tensor.write` lowers to `pto.store`, which PTOAS emits as a plain
+ * A cached `tensor.write` lowers to `pto.store`, which PTOAS emits as a plain
  * cacheable store through a `__gm__` pointer plus ONE whole-cache
  * `dcci(0, ENTIRE_DATA_CACHE)` at the function tail. The store lands in the
  * issuing core's data cache and reaches GM only at kernel exit, written back a
@@ -103,6 +103,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/diagnostic_check_registry.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -115,8 +116,7 @@ namespace {
 /// Warning error code (1000+ range for warnings; see warning_unused_var.cpp).
 constexpr int kScalarWriteLineSharedCode = 1004;
 
-/// Write-back granularity of the AI core's scalar data cache, and the only
-/// granularity at which a scalar store reaches GM.
+/// Write-back granularity of the AI core's scalar data cache.
 constexpr int64_t kCacheLineBytes = 64;
 
 /// Instance dimensions tracked at once (nested `pl.parallel` / `pl.spmd`).
@@ -463,7 +463,10 @@ class ScalarWriteVisitor : public IRVisitor {
 
   void VisitExpr_(const CallPtr& op) override {
     IRVisitor::VisitExpr_(op);
-    if (contexts_.empty() || !IsOp(op, "tensor.write") || op->args_.size() != 3) return;
+    if (contexts_.empty() || !IsOp(op, "tensor.write") || op_predicates::IsDCacheBypassWrite(op) ||
+        op->args_.size() != 3) {
+      return;
+    }
 
     auto dst = AsVarLike(op->args_[0]);
     if (!dst || IsScopeLocal(dst.get())) return;  // instance-private buffer

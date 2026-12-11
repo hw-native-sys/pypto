@@ -105,6 +105,8 @@ std::vector<BackendCapability> GetAscendCapabilities(const Backend& backend) {
   add(backend.GetOpInfo("system.get_buf"), ascend_capabilities::kManualBufferToken, "Manual buffer tokens");
   add(backend.GetOpInfo("tile.tpush_to_aiv_direct"), ascend_capabilities::kDirectPeerPush,
       "Direct push to a peer tile");
+  add(spec.supports_scalar_dcache_bypass, ascend_capabilities::kScalarDCacheBypass,
+      "Scalar GM DCache bypass");
   add(spec.supports_extended_cache_policy, ascend_capabilities::kExtendedCachePolicy,
       "Extended GM cache policies");
   add(spec.supports_atomic_add_bf16, ascend_capabilities::kAtomicAddBf16,
@@ -206,7 +208,10 @@ OpSupportResult CheckAscendFunctionSupport(const Backend& backend, const ir::Fun
 
 OpSupportResult CheckAscendCachePolicySupport(const Backend& backend, ir::CachePolicy policy, bool store) {
   using Policy = ir::CachePolicy;
-  if (static_cast<unsigned>(policy) > static_cast<unsigned>(Policy::kNotAllocDrop)) {
+  if (policy == Policy::kDCacheBypass) {
+    return Unsupported(backend, "CachePolicy.DCACHE_BYPASS requires a scalar tensor.read or tensor.write");
+  }
+  if (!ir::IsValidCachePolicy(static_cast<int>(policy))) {
     return Unsupported(backend, "unknown cache policy " + std::to_string(static_cast<unsigned>(policy)));
   }
   if (policy == Policy::kDefault || (!store && policy == Policy::kBypass)) return Supported();

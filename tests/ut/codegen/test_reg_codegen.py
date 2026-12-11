@@ -1385,12 +1385,17 @@ def test_gather_rejects_unsupported_lanes_or_index_width(lanes, dtype):
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
 @pytest.mark.parametrize(
     "direction,policy",
-    [("load", policy) for policy in pl.CachePolicy if int(policy) >= 2]
+    [
+        ("load", policy)
+        for policy in pl.CachePolicy
+        if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+    ]
     + [("load", pl.CachePolicy.BYPASS)]
     + [
         ("store", policy)
         for policy in pl.CachePolicy
-        if int(policy) >= 2 and policy not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
+        if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+        and policy not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
     ],
 )
 @pytest.mark.ptoas_compile

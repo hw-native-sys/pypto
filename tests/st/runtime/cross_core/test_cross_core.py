@@ -61,7 +61,11 @@ SLOTNUM_LOCAL_SLOT_NUM = 4
 SLOTNUM_BUFFER_SIZE = SLOTNUM_SLOT_SIZE * SLOTNUM_LOCAL_SLOT_NUM
 
 
-_LOAD_POLICIES = [policy for policy in pl.CachePolicy if int(policy) >= 2]
+_LOAD_POLICIES = [
+    policy
+    for policy in pl.CachePolicy
+    if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+]
 _STORE_POLICIES = [
     policy
     for policy in _LOAD_POLICIES

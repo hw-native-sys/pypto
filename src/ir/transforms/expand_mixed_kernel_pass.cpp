@@ -2527,6 +2527,11 @@ class SyncPlacementValidator : public IRVisitor {
           << call->op_->name_ << " in a mixed kernel requires core_type=KernelType.AIC or "
           << "KernelType.AIV; an unpinned named event cannot be duplicated";
     }
+    if (op_predicates::IsDCacheBypassWrite(call)) {
+      CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
+          << "A DCache-bypassing tensor.write in a mixed kernel requires a single publishing core. "
+          << "Use an explicitly typed AIC or AIV function, or publish inside pl.split_aiv.";
+    }
     if (core_affinity::IsBufferToken(call)) {
       CHECK_SPAN(ClassifyPlacedCall(call, placement_) != CoreAffinity::SHARED, call->span_)
           << call->op_->name_ << " on PIPE_MTE2 in a mixed kernel requires a single owning core. "

@@ -10,10 +10,13 @@
 """Separate VF execution bundles preserve caller storage and diagnostic codegen."""
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import textwrap
 from contextlib import ExitStack, nullcontext
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -24,7 +27,7 @@ from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode
+from pypto.runtime import ExecutionMode, pto_isa_include_dir
 from pypto.runtime._vpto import ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
@@ -510,6 +513,140 @@ def mixed_local_program():
     assert vector is not None
     cube = ir.Function("cube", [], [], ir.SeqStmts([], SPAN), SPAN, type=ir.FunctionType.AIC)
     return ir.Program([cube, vector], "MixedLocal", SPAN)
+
+
+def _emit_access_bundle(functions, tmp_path, *, group=False):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    program = ir.Program(functions, "MixedAccess", SPAN)
+    source, helpers, owners = _generate_pto_bundle(
+        program,
+        skip_ptoas=False,
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        emit_source_loc=False,
+        is_group=group,
+    )
+    unit = pto_backend._CodegenUnit(
+        name=program.name,
+        pto_code=source,
+        funcs=functions,
+        is_group=group,
+        stage_record=pto_backend.StageRecord(name="test", start=0),
+        helpers=helpers,
+        entry_helpers=owners,
+    )
+    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
+    assert result.error is None, result.error
+    if os.environ.get("ASCEND_HOME_PATH") and shutil.which("ccec") and shutil.which("bisheng"):
+        compiler_module = pytest.importorskip("pypto.runtime.kernel_compiler")
+        compiler = compiler_module.KernelCompiler("a5")
+        for func in functions:
+            core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
+            wrapper = f"kernels/{core}/{func.name}.cpp"
+            sources = unit.runtime_sources()[func.name]
+            for name in [wrapper, *sources]:
+                path = tmp_path / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(result.files[name])
+            image = compiler.compile_incore(
+                str(tmp_path / wrapper),
+                core_type=core,
+                pto_isa_root=str(Path(pto_isa_include_dir()).parent),
+                runtime_name="tensormap_and_ringbuffer",
+                vpto_sources=[str(tmp_path / name) for name in sources],
+            )
+            assert image.startswith(b"\x7fELF")
+    return unit, result.files
+
+
+def _compile_scalar_helper(helper, tmp_path):
+    source = tmp_path / "kernel.pto"
+    output = tmp_path / "kernel.ll"
+    source.write_text(helper.source)
+    pto_backend._run_ptoas(
+        str(source), str(output), ptoas_flags=["--pto-level=level3", "--emit-vpto-llvm-ir"]
+    )
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("core", ["AIV", "AIC"])
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("signed", [True, False])
+def test_scalar_device_helper_integer_widths(core, width, signed, tmp_path):
+    dtype = f"{'INT' if signed else 'UINT'}{width}"
+    program = pl.parse_program(f"""
+@pl.program
+class Width:
+    @pl.function(type=pl.FunctionType.{core})
+    def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
+        value = pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
+""")
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    unit, _ = _emit_access_bundle([program.get_function("copy")], tmp_path)
+    load, store = unit.helpers
+    assert load.kind == store.kind == "scalar"
+    assert "pto.ld_dev" in load.source and "pto.st_dev" in store.source
+    for helper in (load, store):
+        assert f"func.call @{helper.adapter_symbol}(" in unit.pto_code
+    assert f"call i64 @llvm.hivm.LD.DEV.u{width}.GM" in _compile_scalar_helper(load, tmp_path)
+    assert f"call void @llvm.hivm.ST.DEV.u{width}" in _compile_scalar_helper(store, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_keeps_peer_reservations_in_one_module(tmp_path):
+    @pl.function(type=pl.FunctionType.AIC)
+    def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        peer = pl.import_peer_buffer(name="slot", peer_func="vector")
+        pl.tensor.write(flags, 0, peer, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        base = pl.reserve_buffer(name="slot", size=256, base=256)
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 1, observed + base, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    unit, files = _emit_access_bundle([cube, vector], tmp_path, group=True)
+    assert "pto.reserve_buffer" in unit.pto_code and "peer_func = @vector" in unit.pto_code
+    for name, sources in unit.runtime_sources().items():
+        core = "aic" if name == "cube" else "aiv"
+        assert len(sources) == (1 if name == "cube" else 2)
+        for path in sources:
+            assert path.endswith(f"_{core}.pto")
+            assert files[path].startswith("// pypto.device_callable: scalar ")
+            assert f"_mix_{core}(" in files[f"kernels/{core}/{name}.cpp"]
+
+
+@pytest.mark.ptoas_compile
+def test_scalar_access_preserves_manual_vf_policy(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        observed = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        with pl.reg_scope(auto_sync=False):
+            pl.reg.mem_bar("VST_VLD")
+        pl.tensor.write(flags, 1, observed, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    unit, files = _emit_access_bundle([vector], tmp_path)
+    sources = unit.runtime_sources()["vector"]
+    (vf,) = [path for path in sources if "// pypto.reg_auto_sync:" in files[path]]
+    assert "// pypto.reg_auto_sync: false" in files[vf]
+    assert 'pto.mem_bar "VST_VLD"' in files[vf]
+    assert all(path.endswith(".pto") for path in sources)
+    assert sum(files[p].startswith("// pypto.device_callable: scalar ") for p in sources) == 2
+
+
+@pytest.mark.ptoas_compile
+def test_single_aiv_group_with_scalar_access(tmp_path):
+    @pl.function(type=pl.FunctionType.AIV)
+    def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
+        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+    unit, files = _emit_access_bundle([vector], tmp_path, group=True)
+    load, store = unit.runtime_sources()["vector"]
+    assert "pto.ld_dev" in files[load] and "pto.st_dev" in files[store]
+    assert "vector(" in files["kernels/aiv/vector.cpp"]
 
 
 @pytest.mark.ptoas_compile
@@ -1548,6 +1685,8 @@ def test_manual_scope_bundle_policy_and_barrier(tmp_path):
     assert len(bundle.helpers) == 1
     assert bundle.helpers[0].source.startswith("// pypto.reg_auto_sync: false\n")
     assert bundle.helpers[0].source.count('pto.mem_bar "VST_VLD"') == 1
+    review = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False, diagnostic_only=True)
+    assert [h.source for h in review.helpers] == [bundle.helpers[0].source]
     compile_vf_bundle(bundle, tmp_path)
     llvm = (tmp_path / "helper_0.ll").read_text()
     assert "llvm.hivm.mem.bar" in llvm

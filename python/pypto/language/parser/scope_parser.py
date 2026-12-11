@@ -306,6 +306,12 @@ class ScopeParser:
             raise ParserSyntaxError("Expected CachePolicy")
         policy = extract_enum_value(policy_node, CACHE_POLICY_MAP, "CachePolicy", "pl.CachePolicy")
 
+        if policy == ir.CachePolicy.DCACHE_BYPASS:
+            raise ParserSyntaxError(
+                "CachePolicy.DCACHE_BYPASS applies only to scalar tensor.read/write",
+                span=self.services.span_tracker.get_span(policy_node),
+            )
+
         # Resolved against the bindings live *at the scope*, not inside it: the
         # declaration names a tensor the scope body captures from outside, which
         # is exactly what the scope outliner later resolves to an outlined

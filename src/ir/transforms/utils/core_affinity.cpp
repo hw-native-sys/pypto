@@ -22,6 +22,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 #include "src/ir/transforms/expand_mixed_kernel/resident_mat.h"
 
@@ -82,7 +83,7 @@ bool IsNoDuplicateCall(const CallPtr& call) {
   if (!opnode) return false;
   auto& registry = OpRegistry::GetInstance();
   if (!registry.IsRegistered(opnode->name_)) return false;
-  return registry.GetEntry(opnode->name_).IsNoDuplicate();
+  return registry.GetEntry(opnode->name_).IsNoDuplicate() || op_predicates::IsDCacheBypassWrite(call);
 }
 
 /// True when `call` is one of the zero-operand pipe barriers (`system.bar_*`).

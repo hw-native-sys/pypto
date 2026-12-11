@@ -829,8 +829,10 @@ enum class CachePolicy : uint8_t {
   kNotAllocKeep = 5,
   kNotAllocClean = 6,
   kNotAllocDrop = 7,
+  kDCacheBypass = 8,  ///< A5 scalar GM read/write bypassing the issuing core's DCache
 };
 
+bool IsTileCachePolicy(int policy);
 bool IsValidCachePolicy(int policy);
 bool IsNonAllocatingCachePolicy(CachePolicy policy);
 

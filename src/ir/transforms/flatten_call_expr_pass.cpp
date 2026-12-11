@@ -10,9 +10,11 @@
  */
 
 #include <any>
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -20,13 +22,16 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -34,6 +39,19 @@ namespace pypto {
 namespace ir {
 
 namespace {
+
+class PollLoadFinder : public IRVisitor {
+ public:
+  bool found = false;
+
+ protected:
+  void VisitExpr_(const VarPtr&) override {}
+  void VisitExpr_(const IterArgPtr&) override {}
+  void VisitExpr_(const CallPtr& call) override {
+    if (op_predicates::IsDCacheBypassRead(call)) found = true;
+    if (!found) IRVisitor::VisitExpr_(call);
+  }
+};
 
 /**
  * @brief Mutator that flattens nested call expressions into three-address code
@@ -79,7 +97,12 @@ class FlattenCallExprMutator : public IRMutator {
   // in the current body, rebuild the Var, and strand loop/header references.
   // Preserve both variable identities and their embedded shape expressions.
   ExprPtr VisitExpr_(const VarPtr& op) override { return op; }
-  ExprPtr VisitExpr_(const IterArgPtr& op) override { return op; }
+  ExprPtr VisitExpr_(const IterArgPtr& op) override {
+    // Backedge values are simultaneous. An incoming IterArg can itself be
+    // another carry's yielded value, so substitute exactly once.
+    auto it = condition_inputs_.find(op.get());
+    return it == condition_inputs_.end() ? ExprPtr(op) : it->second;
+  }
   ExprPtr VisitExpr_(const CallPtr& op) override;
   ExprPtr VisitExpr_(const SubmitPtr& op) override;
   ExprPtr VisitExpr_(const MakeTuplePtr& op) override;
@@ -138,6 +161,7 @@ class FlattenCallExprMutator : public IRMutator {
  private:
   bool preserve_while_conditions_;
   int temp_var_counter_ = 0;
+  std::unordered_map<const IterArg*, ExprPtr> condition_inputs_;
   std::vector<StmtPtr> pending_stmts_;
 
   /**
@@ -338,6 +362,34 @@ StmtPtr FlattenCallExprMutator::VisitStmt_(const WhileStmtPtr& op) {
   // move loop-carried IterArgs out of scope. Preserve the whole expression,
   // including nested lane operations and scalar expressions around them.
   auto new_condition = op->condition_;
+  PollLoadFinder poll;
+  if (!preserve_while_conditions_) poll.VisitExpr(new_condition);
+  if (poll.found) {
+    // Materialize the first test before entry and refresh it on each backedge.
+    // Ordinary assignment lowering then handles every operand, including views.
+    auto loop = MutableCopy(op);
+    auto body = VisitControlFlowBody(op->body_);
+    for (const auto& arg : op->iter_args_) condition_inputs_[arg.get()] = arg->initValue_;
+    auto first_test = BindToTemp(VisitExpr(new_condition));
+    auto outer_pending = std::exchange(pending_stmts_, {});
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      condition_inputs_[op->iter_args_[i].get()] = body->yield_values_[i];
+    }
+    auto next_test = BindToTemp(VisitExpr(new_condition));
+    condition_inputs_.clear();
+    body = transform_utils::AppendInTrailingScope(body, pending_stmts_);
+    pending_stmts_ = std::move(outer_pending);
+    auto predicate =
+        std::make_shared<IterArg>(GenerateTempVarName(), first_test->GetType(), first_test, op->span_);
+    loop->condition_ = predicate;
+    loop->iter_args_.push_back(predicate);
+    loop->return_vars_.push_back(
+        std::make_shared<Var>(GenerateTempVarName(), predicate->GetType(), op->span_));
+    auto yields = body->yield_values_;
+    yields.push_back(next_test);
+    loop->body_ = body->WithYieldValues(std::move(yields));
+    return loop;
+  }
   if (!preserve_while_conditions_) {
     new_condition = VisitExpr(new_condition);
     if (As<Call>(new_condition)) new_condition = ExtractCallToTemp(new_condition);
@@ -508,6 +560,13 @@ ExprPtr FlattenCallExprMutator::VisitExpr_(const CallPtr& op) {
     auto value = FlattenArgument(arg);
     changed |= value != arg;
     new_args.push_back(std::move(value));
+  }
+
+  // View result shapes and strides also refer to condition operands. Rebuild
+  // the descriptor from the initial or yielded coordinates before binding it.
+  if (changed && !condition_inputs_.empty() && IsOp(op, "tensor.view")) {
+    return transform_utils::RebuildRegisteredCall(op, new_args,
+                                                  [this](const ExprPtr& expr) { return VisitExpr(expr); });
   }
 
   std::vector<std::pair<std::string, std::any>> new_attrs;

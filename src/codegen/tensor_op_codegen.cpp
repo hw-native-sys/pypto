@@ -26,6 +26,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -105,6 +106,8 @@ REGISTER_ORCHESTRATION_OP(tensor_create, ("tensor.create")) {
 }
 
 REGISTER_ORCHESTRATION_OP(tensor_read, ("tensor.read")) {
+  CHECK_SPAN(!op_predicates::IsDCacheBypassRead(op), op->span_)
+      << "Scalar DCache bypass requires an A5 device kernel";
   // tensor.read(tensor, indices_tuple) -> scalar value
   //
   // Emit a call to the runtime's get_tensor_data<T>(tensor, ndims, indices).
@@ -162,6 +165,8 @@ REGISTER_ORCHESTRATION_OP(tensor_read, ("tensor.read")) {
 }
 
 REGISTER_ORCHESTRATION_OP(tensor_write, ("tensor.write")) {
+  CHECK_SPAN(!op_predicates::IsDCacheBypassWrite(op), op->span_)
+      << "Scalar DCache bypass requires an A5 device kernel";
   // tensor.write(tensor, indices_tuple, value) -> write scalar value to tensor at indices
   //
   // Emit a call to the runtime's set_tensor_data<T>(tensor, ndims, indices, value).
