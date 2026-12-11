@@ -621,9 +621,7 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
     BindTensorView(view.parameter, NewNamedTemp(view.parameter->name_hint_ + "_view"));
   }
   stream_ << ")";
-  if (native_device_entry_) {
-    stream_ << " attributes {pto.aicore}";
-  } else if (func->func_type_ == ir::FunctionType::AIC) {
+  if (func->func_type_ == ir::FunctionType::AIC) {
     stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
   } else if (func->func_type_ == ir::FunctionType::AIV) {
     stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";

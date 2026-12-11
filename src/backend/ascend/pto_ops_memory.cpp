@@ -1036,29 +1036,13 @@ static void EmitScalarDeviceAccess(codegen::PTOCodegen& cg, DataType dtype, cons
     cg.Emit(converted + " = builtin.unrealized_conversion_cast " + value + " : " + type + " to " + bits);
     value = converted;
   }
-  const auto operand = address + "[" + offset + "] : " + pointer + ", index";
-  if (!cg.IsNativeDeviceEntry()) {
-    const auto symbol = cg.RegisterScalarAccess(bits, load);
-    const auto args = address + ", " + offset;
-    const auto params = pointer + ", index";
-    if (load) {
-      cg.Emit(loaded + " = func.call @" + symbol + "(" + args + ") : (" + params + ") -> " + bits);
-    } else {
-      cg.Emit("func.call @" + symbol + "(" + args + ", " + value + ") : (" + params + ", " + bits +
-              ") -> ()");
-    }
-  } else if (load) {
-    cg.Emit(loaded + " = pto.ld_dev " + operand + " -> " + bits);
-    // PTOAS 0.80/0.81 model ld_dev as a plain read. Keep each polling sample
-    // observable to the compiler. Bisheng emits no instruction for the barrier.
-    auto sample = loaded;
-    if (dtype.GetBit() < 64) {
-      sample = cg.NewTemp();
-      cg.Emit(sample + " = arith.extui " + loaded + " : " + bits + " to i64");
-    }
-    cg.Emit(R"(llvm.inline_asm has_side_effects "", "l,~{memory}" )" + sample + " : (i64) -> ()");
+  const auto symbol = cg.RegisterScalarAccess(bits, load);
+  const auto args = address + ", " + offset;
+  const auto params = pointer + ", index";
+  if (load) {
+    cg.Emit(loaded + " = func.call @" + symbol + "(" + args + ") : (" + params + ") -> " + bits);
   } else {
-    cg.Emit("pto.st_dev " + value + ", " + operand + ", " + bits);
+    cg.Emit("func.call @" + symbol + "(" + args + ", " + value + ") : (" + params + ", " + bits + ") -> ()");
   }
   if (load && type != bits) {
     cg.Emit(result + " = builtin.unrealized_conversion_cast " + loaded + " : " + bits + " to " + type);
@@ -1579,19 +1563,7 @@ void RegisterMemoryOps(Backend& backend, AscendPtoTarget pto_target,
     auto& codegen = AsPto(codegen_base);
     INTERNAL_CHECK_SPAN(op->args_.empty(), op->span_)
         << "system.fence takes no arguments, got " << op->args_.size();
-    if (codegen.IsNativeDeviceEntry()) {
-      // Match the GM pipe drains and DDR data barrier used by PTOAS EmitC.
-      if (codegen.IsAICFunction()) {
-        for (auto pipe : {"PIPE_MTE2", "PIPE_MTE3", "PIPE_FIX"}) {
-          codegen.Emit(std::string("pto.barrier #pto.pipe<") + pipe + ">");
-        }
-      } else {
-        codegen.Emit("pto.barrier #pto.pipe<PIPE_ALL>");
-      }
-      codegen.Emit("pto.dsb \"DDR\"");
-    } else {
-      codegen.Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
-    }
+    codegen.Emit("pto.fence.barrier_all #pto.fence_scope<gm>");
     return std::string("");
   });
 

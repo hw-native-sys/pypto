@@ -432,7 +432,6 @@ the flag set to zero and launch the producer and consumer on separate cores.
 ```python
 @pl.jit.incore(level=pl.Level.AIC)
 def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
-    pl.func_attr({"pto_backend": "vpto"})
     pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.DCACHE_BYPASS)
     pl.system.fence()
     pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -440,7 +439,6 @@ def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
 
 @pl.jit.incore(level=pl.Level.AIV)
 def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
-    pl.func_attr({"pto_backend": "vpto"})
     ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
     while ready == 0:
         ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -449,19 +447,10 @@ def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], o
     pl.tensor.write(out, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
 ```
 
-The function attribute `pto_backend="vpto"` selects whole-kernel VPTO compilation
-for each annotated A5 AIC or AIV entry. The outer loop consumes the result of
-`pto.ld_dev` directly. PTOAS 0.80
-and 0.81 lower the body to LLVM, including `pto.st_dev` and explicit fences.
-At the device boundary, `kernel_entry` unpacks the Simpler task arguments and
-calls the linked body using the device function ABI.
-
-The default `pto_backend="emitc"` supports cross-core peer buffers, distributed
-runtime adapters and separately compiled register/SIMT helpers. PyPTO
-keeps those dependencies in the EmitC caller and emits a typed device call for
-each access. The linked scalar function contains the native VPTO load or store.
-An ordinary EmitC kernel and a whole VPTO polling kernel can also be submitted
-as separate tasks in the same orchestration.
+EmitC generates the kernel entry, loop and fences. Each bypass access calls a typed device function with the
+GM pointer and element offset. A store also passes the value, and a load returns a scalar to the caller.
+PTOAS lowers the helper’s `pto.ld_dev` or `pto.st_dev` to LLVM. Bisheng compiles the helper and links it
+with the EmitC caller.
 
 ## See Also
 

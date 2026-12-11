@@ -1169,7 +1169,8 @@ def test_actual_compilation_inherits_runtime_injection(compiler_module, monkeypa
     assert compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path)) == device_elf()
 
 
-def test_native_vpto_abi_preserves_other_function_annotations():
+def test_scalar_helper_preserves_caller_control_and_other_function_annotations():
+    ctrl = "  call void @llvm.hivm.SET.CTRL(i64 %1)\n"
     text = (
         "!hivm.annotations = !{!1, !2, !3, !4}\n"
         '!1 = !{ptr @body_mix_aiv, !"kernel", i32 1}\n'
@@ -1177,7 +1178,7 @@ def test_native_vpto_abi_preserves_other_function_annotations():
         '!3 = !{ptr @vf, !"vector", i32 1}\n'
         '!4 = !{ptr @another_entry, !"kernel", i32 1}\n'
     )
-    assert device_callable_llvm(text, "body_mix_aiv") == text.replace("!{!1, !2, !3, !4}", "!{!3, !4}")
+    assert device_callable_llvm(ctrl + text, "body_mix_aiv") == text.replace("!{!1, !2, !3, !4}", "!{!3, !4}")
     with pytest.raises(ValueError, match="launch annotation"):
         device_callable_llvm(text, "body_mix_aic")
 

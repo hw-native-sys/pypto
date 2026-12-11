@@ -52,7 +52,6 @@ DEVICE_FLAGS = (
 # Generated VF source comments carry compile policy into artifact replay.
 # Only marked A5 RegScope helpers receive the zero-VF-stack Bisheng guard.
 REG_SPILL_DENY_MARKER = "// pypto.reg_spill: deny"
-LLVM_REG_SPILL_DENY_MARKER = "; pypto.reg_spill: deny"
 REG_SPILL_GUARD_FLAG = "--cce-disable-vf-stack-reserved-ubuf"
 
 REG_AUTO_SYNC_PREFIX = "// pypto.reg_auto_sync:"
@@ -82,7 +81,6 @@ def snapshot_sources(sources: tuple[str, ...]) -> tuple[str, ...]:
 
 
 class DeviceCallable(NamedTuple):
-    kind: str
     symbol: str
     level: str
     sync_flag: str
@@ -94,13 +92,13 @@ def device_callable_header(source: str) -> DeviceCallable | None:
     if not header.startswith("// pypto.device_callable:"):
         return None
     match = re.fullmatch(
-        r"// pypto.device_callable: (aicore|scalar) ([a-zA-Z_][a-zA-Z_0-9]*) "
+        r"// pypto.device_callable: scalar ([a-zA-Z_][a-zA-Z_0-9]*) "
         r"(level[23]) (--enable-insert-sync|--enable-bufid_sync) (dump|quiet)",
         header,
     )
     if match is None:
         raise ValueError(f"Invalid device callable header {header!r}")
-    return DeviceCallable(match[1], match[2], match[3], match[4], match[5] == "dump")
+    return DeviceCallable(match[1], match[2], match[3], match[4] == "dump")
 
 
 def ptoas_flags_for_source(source_text: str, *, emit_llvm: bool = False) -> tuple[str, ...]:
@@ -179,8 +177,8 @@ def prepare_llvm_for_bisheng(text: str) -> str:
     return text
 
 
-def device_callable_llvm(text: str, symbol: str, *, scalar_access: bool = False) -> str:
-    """Give the VPTO entry a device-function ABI for the Simpler wrapper.
+def device_callable_llvm(text: str, symbol: str) -> str:
+    """Make the scalar VPTO helper callable from the EmitC kernel.
 
     A launch entry obtains its arguments from PARA_BASE and terminates the core
     with END. Bisheng emits the regular register-call ABI and RET when these two
@@ -202,15 +200,12 @@ def device_callable_llvm(text: str, symbol: str, *, scalar_access: bool = False)
         raise ValueError(f"Unreferenced PTOAS launch annotation for {symbol}")
     kept = ", ".join(ref for ref in refs if ref not in tags)
     text = text[: annotations.start(1)] + kept + text[annotations.end(1) :]
-    if scalar_access:
-        # A leaf containing only LD_DEV or ST_DEV never consumes the launch
-        # entry's vector conversion mode. Preserve the caller's live CTRL[60].
-        # Removing the void write keeps LLVM's numbered SSA values intact.
-        text, writes = re.subn(
-            r"^  call void @llvm\.hivm\.SET\.CTRL\(i64 %\d+\)\n", "", text, flags=re.MULTILINE
-        )
-        if writes != 1:
-            raise ValueError(f"Unexpected PTOAS scalar access CTRL prologue for {symbol}")
+    # A leaf containing only LD_DEV or ST_DEV never consumes the launch
+    # entry's vector conversion mode. Preserve the caller's live CTRL[60].
+    # Removing the void write keeps LLVM's numbered SSA values intact.
+    text, writes = re.subn(r"^  call void @llvm\.hivm\.SET\.CTRL\(i64 %\d+\)\n", "", text, flags=re.MULTILINE)
+    if writes != 1:
+        raise ValueError(f"Unexpected PTOAS scalar access CTRL prologue for {symbol}")
     return prepare_llvm_for_bisheng(text)
 
 
@@ -219,45 +214,35 @@ def source_paths(value: object) -> tuple[str, ...]:
     if value is None:
         return ()
     if not isinstance(value, (list, tuple)):
-        raise ValueError("vpto_sources must be a list of VPTO source paths")
+        raise ValueError("vpto_sources must be a list of .pto source paths")
     paths: list[str] = []
     for path in cast(Sequence[object], value):
-        if not isinstance(path, (str, Path)) or Path(path).suffix not in (".pto", ".ll"):
-            raise ValueError(f"vpto_sources requires .pto or .ll files, got {path!r}")
+        if not isinstance(path, (str, Path)) or Path(path).suffix != ".pto":
+            raise ValueError(f"vpto_sources requires .pto files, got {path!r}")
         paths.append(str(path))
     if len(paths) != len(set(paths)):
         raise ValueError("vpto_sources contains duplicate paths")
     return tuple(paths)
 
 
-def native_device_flags(core_type: str, source: str) -> tuple[str, ...]:
-    arch = "dav-c310-cube" if core_type == "aic" else "dav-c310-vec"
-    spill = (
-        (REG_SPILL_GUARD_FLAG,)
-        if (LLVM_REG_SPILL_DENY_MARKER in source.splitlines() or REG_SPILL_DENY_MARKER in source.splitlines())
-        else ()
-    )
-    return (f"--cce-aicore-arch={arch}", *DEVICE_FLAGS[1:], *spill)
-
-
 def validate_target(
     platform: str, core_type: str, sources: tuple[str, ...] = (), snapshot: tuple[str, ...] | None = None
 ) -> None:
-    """LLVM device functions can link on either core. VF/SIMT PTO requires AIV."""
+    """Scalar helpers support AIC and AIV. VF/SIMT helpers require AIV."""
     if (
         platform == "a5"
         and core_type == "aic"
         and sources
         and all(
-            Path(path).suffix == ".ll"
-            or device_callable_header(snapshot[i] if snapshot is not None else Path(path).read_text())
+            device_callable_header(snapshot[i] if snapshot is not None else Path(path).read_text())
             for i, path in enumerate(sources)
         )
     ):
         return
     if platform != "a5" or core_type != "aiv":
         raise ValueError(
-            f"VPTO helpers require platform='a5' and core_type='aiv', got {platform!r}/{core_type!r}. "
+            "VPTO helpers require A5. VF/SIMT require AIV, scalar helpers support AIC and AIV. "
+            f"Got {platform!r}/{core_type!r}. "
             "The a5sim platform is CPU simulation and cannot execute VPTO device objects."
         )
 

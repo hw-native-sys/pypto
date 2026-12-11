@@ -27,7 +27,7 @@ from pypto.backend.pto_backend import _generate_pto_bundle
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
 from pypto.language.parser import parse_program
-from pypto.runtime import ExecutionMode, RunConfig
+from pypto.runtime import ExecutionMode, RunConfig, pto_isa_include_dir
 from pypto.runtime._vpto import ptoas_flags_for_source
 from pypto.runtime.debug.pto_rebuild import rebuild_kernel_cpp_from_pto
 from test_reg_codegen import SPAN, build_kernel, compile_review_pto
@@ -68,35 +68,6 @@ def compile_vf_bundle(bundle, tmp_path):
         )
         assert result.returncode == 0, f"{path}\n{source}\n{result.stderr}"
         assert output.is_file() and output.stat().st_size > 0
-
-
-@pytest.mark.ptoas_compile
-def test_scalar_flag_poll_stays_in_native_body_with_reg_scope(tmp_path):
-    @pl.function(type=pl.FunctionType.AIV)
-    def kernel(flags: pl.InOut[pl.Tensor[[2], pl.INT32]], out: pl.Out[pl.Tensor[[1, 64], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
-        ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        while ready == 0:
-            ready = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        dst: pl.Tile[[1, 64], pl.INT32, pl.Mem.Vec, pl.TileView(valid_shape=[1, 64], stride=[64, 1])] = (
-            pl.tile.create([1, 64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-        )
-        with pl.reg_scope():
-            value = pl.reg.broadcast(ready, dtype=pl.INT32, lanes=64)
-            filled = pl.reg.store(dst, value=value)
-        pl.store(filled, [0, 0], out)
-        pl.system.fence()
-        pl.tensor.write(flags, 1, ready, cache=pl.CachePolicy.DCACHE_BYPASS)
-
-    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(ir.Program([kernel], "Poll", SPAN))
-    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
-    compile_vf_bundle(bundle, tmp_path)
-    (entry,) = bundle.helpers
-    assert entry.kind == "aicore" and "pto.ld_dev" not in bundle.caller_source
-    first, refresh = [m.start() for m in re.finditer(r"pto\.ld_dev", entry.source)]
-    assert first < entry.source.index("scf.while") < refresh < entry.source.index("pto.vecscope")
-    assert entry.source.index("pto.vecscope") < entry.source.index("pto.st_dev")
-    assert "llvm.hivm.LD.DEV" in (tmp_path / "helper_0.ll").read_text()
 
 
 @pytest.mark.ptoas_compile
@@ -572,11 +543,8 @@ def _emit_access_bundle(functions, tmp_path, *, group=False):
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
     assert result.error is None, result.error
     if shutil.which("ccec") and shutil.which("bisheng"):
-        pytest.importorskip("simpler_setup")
-        from pypto.runtime import pto_isa_include_dir  # noqa: PLC0415
-        from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-        compiler = KernelCompiler("a5")
+        compiler_module = pytest.importorskip("pypto.runtime.kernel_compiler")
+        compiler = compiler_module.KernelCompiler("a5")
         for func in functions:
             core = "aic" if func.func_type == pl.FunctionType.AIC else "aiv"
             wrapper = f"kernels/{core}/{func.name}.cpp"
@@ -594,6 +562,41 @@ def _emit_access_bundle(functions, tmp_path, *, group=False):
             )
             assert image.startswith(b"\x7fELF")
     return unit, result.files
+
+
+def _compile_scalar_helper(helper, tmp_path):
+    source = tmp_path / "kernel.pto"
+    output = tmp_path / "kernel.ll"
+    source.write_text(helper.source)
+    pto_backend._run_ptoas(
+        str(source), str(output), ptoas_flags=["--pto-level=level3", "--emit-vpto-llvm-ir"]
+    )
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("core", ["AIV", "AIC"])
+@pytest.mark.parametrize("width", [8, 16, 32, 64])
+@pytest.mark.parametrize("signed", [True, False])
+def test_scalar_device_helper_integer_widths(core, width, signed, tmp_path):
+    dtype = f"{'INT' if signed else 'UINT'}{width}"
+    program = pl.parse_program(f"""
+@pl.program
+class Width:
+    @pl.function(type=pl.FunctionType.{core})
+    def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
+        value = pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS)
+        pl.tensor.write(flags, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
+""")
+    program = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    unit, _ = _emit_access_bundle([program.get_function("copy")], tmp_path)
+    load, store = unit.helpers
+    assert load.kind == store.kind == "scalar"
+    assert "pto.ld_dev" in load.source and "pto.st_dev" in store.source
+    for helper in (load, store):
+        assert f"func.call @{helper.adapter_symbol}(" in unit.pto_code
+    assert f"call i64 @llvm.hivm.LD.DEV.u{width}.GM" in _compile_scalar_helper(load, tmp_path)
+    assert f"call void @llvm.hivm.ST.DEV.u{width}" in _compile_scalar_helper(store, tmp_path)
 
 
 @pytest.mark.ptoas_compile
@@ -711,111 +714,17 @@ def test_scalar_access_with_deferred_and_urma_adapters(tmp_path):
         assert adapter not in files[leaf]
 
 
-@pytest.mark.parametrize("diagnostic_only", [False, True])
-def test_kernel_backend_is_selected_by_function_attribute(diagnostic_only):
-    @pl.function(type=pl.FunctionType.AIV)
-    def native(out: pl.Out[pl.Tensor[[1], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
-        pl.tensor.write(out, [0], pl.const(7, pl.INT32))
-
-    @pl.function(type=pl.FunctionType.AIV)
-    def ordinary(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
-        word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.DCACHE_BYPASS)
-
-    bundle = codegen.PTOCodegen().generate_bundle(
-        ir.Program([native, ordinary], "Entries", SPAN), diagnostic_only=diagnostic_only
-    )
-    assert [h.symbol for h in bundle.helpers if h.kind == "aicore"] == ["native"]
-    assert "func.func @ordinary(" in bundle.caller_source
-    assert "func.call @__pypto_ld_dev" in bundle.caller_source
-    assert "func.func @native(" not in bundle.caller_source
-
-
 @pytest.mark.ptoas_compile
-def test_single_aiv_group_with_native_access(tmp_path):
+def test_single_aiv_group_with_scalar_access(tmp_path):
     @pl.function(type=pl.FunctionType.AIV)
     def vector(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
         word = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
         pl.tensor.write(flags, 1, word, cache=pl.CachePolicy.DCACHE_BYPASS)
 
     unit, files = _emit_access_bundle([vector], tmp_path, group=True)
-    [body] = unit.runtime_sources()["vector"]
-    assert "pto.ld_dev" in files[body] and "pto.st_dev" in files[body]
-    assert "// pypto.reg_spill: deny" in files[body].splitlines()
-    assert ' __asm__("vector_mix_aiv")' in files["kernels/aiv/vector.cpp"]
-
-
-@pytest.mark.ptoas_compile
-def test_native_entry_pass_dumps(tmp_path):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is unavailable")
-
-    @pl.function(type=pl.FunctionType.AIV)
-    def publish(flags: pl.InOut[pl.Tensor[[1], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
-        pl.tensor.write(flags, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
-
-    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([publish], "Publish", SPAN))
-    unit = pto_backend._CodegenUnit(
-        name="Publish",
-        pto_code=bundle.caller_source,
-        funcs=[publish],
-        is_group=False,
-        stage_record=pto_backend.StageRecord(name="test", start=0),
-        helpers=tuple(bundle.helpers),
-        entry_helpers=bundle.entry_helpers,
-    )
-    ptoas = pto_backend._PTOASOptions(dump_passes=True)
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False, ptoas=ptoas)
-    assert result.error is None, result.error
-    if not shutil.which("bisheng"):
-        pytest.skip("Bisheng is unavailable")
-    pytest.importorskip("simpler_setup")
-    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
-
-    [name] = unit.runtime_sources()["publish"]
-    source = tmp_path / name
-    source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_text(result.files[name])
-    KernelCompiler("a5")._compile_vpto_helpers((str(source),), tmp_path)
-    assert list((tmp_path / "ptoas_passes" / "Publish" / "publish").rglob("*.mlir"))
-
-
-@pytest.mark.ptoas_compile
-def test_group_registers_native_aic_and_emitc_aiv_with_vf(tmp_path):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is unavailable")
-
-    @pl.function(type=pl.FunctionType.AIC)
-    def cube(flags: pl.InOut[pl.Tensor[[2], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
-        value = pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
-        pl.tensor.write(flags, 1, value, cache=pl.CachePolicy.DCACHE_BYPASS)
-
-    vector = build_kernel().get_function("register_kernel")
-    assert vector is not None
-    program = ir.Program([cube, vector], "Mixed", SPAN)
-    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
-    unit = pto_backend._CodegenUnit(
-        name="Mixed",
-        pto_code=bundle.caller_source,
-        funcs=[cube, vector],
-        is_group=True,
-        stage_record=pto_backend.StageRecord(name="test", start=0),
-        helpers=tuple(bundle.helpers),
-        entry_helpers=bundle.entry_helpers,
-    )
-    result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=False)
-    assert result.error is None, result.error
-    deps = unit.runtime_sources()
-    assert deps["cube"] == ["vpto/Mixed/cube.pto"]
-    assert len(deps["register_kernel"]) == 1 and deps["register_kernel"][0].endswith(".pto")
-    assert result.files[deps["cube"][0]].startswith("// pypto.device_callable: aicore cube_mix_aic ")
-    assert "pto.ld_dev" in result.files[deps["cube"][0]]
-    assert ' __asm__("cube_mix_aic")' in result.files["kernels/aic/cube.cpp"]
-    assert "__pypto_native_body" not in result.files["kernels/aiv/register_kernel.cpp"]
+    load, store = unit.runtime_sources()["vector"]
+    assert "pto.ld_dev" in files[load] and "pto.st_dev" in files[store]
+    assert "vector(" in files["kernels/aiv/vector.cpp"]
 
 
 @pytest.mark.ptoas_compile

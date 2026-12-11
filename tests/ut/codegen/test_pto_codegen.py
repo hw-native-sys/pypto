@@ -1056,14 +1056,8 @@ def test_pto_codegen_lowered_mixed_store_keeps_ptr():
     assert "!pto.ptr<f32>" in store_scalar
 
 
-def _compile_native_llvm(mlir, tmp_path):
-    source = tmp_path / "kernel.pto"
-    output = tmp_path / "kernel.ll"
-    source.write_text(mlir)
-    pto_backend._run_ptoas(
-        str(source), str(output), ptoas_flags=["--pto-level=level3", "--emit-vpto-llvm-ir"]
-    )
-    return output.read_text()
+def _scalar_access_bundle(program):
+    return PTOCodegen().generate_bundle(_run_default_passes(program))
 
 
 @pytest.mark.parametrize("op", ["read", "write"])
@@ -1097,7 +1091,6 @@ def test_scalar_cache_policy_selects_each_access_in_one_kernel():
 
     @pl.function(type=pl.FunctionType.AIV)
     def copy(flags: pl.InOut[pl.Tensor[[4], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
         cached = pl.read(flags, 0)
         pl.tensor.write(flags, 1, cached, cache=pl.CachePolicy.DEFAULT)
         fresh = pl.tensor.read(flags, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -1106,68 +1099,36 @@ def test_scalar_cache_policy_selects_each_access_in_one_kernel():
     program = ir.Program([copy], "Copy", ir.Span.unknown())
     text = program.as_python()
     assert "cache=pl.CachePolicy.DCACHE_BYPASS" in text
-    mlir = _generate_default_mlir(pl.parse_program(text))
-    for instruction in ("pto.load ", "pto.store ", "pto.ld_dev ", "pto.st_dev "):
+    mlir = _scalar_access_bundle(pl.parse_program(text)).caller_source
+    for instruction in ("pto.load ", "pto.store ", "func.call @__pypto_ld_dev", "func.call @__pypto_st_dev"):
         assert mlir.count(instruction) == 1
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("core", ["AIV", "AIC"])
-@pytest.mark.parametrize("width", [8, 16, 32, 64])
-@pytest.mark.parametrize("signed", [True, False])
-def test_native_scalar_device_integer_widths(core, width, signed, tmp_path):
-    backend.reset_for_testing()
-    backend.set_backend_type(BackendType.Ascend950)
-    dtype = f"{'INT' if signed else 'UINT'}{width}"
-    program = pl.parse_program(f"""
-@pl.program
-class Width:
-    @pl.function(type=pl.FunctionType.{core})
-    def copy(self, flags: pl.InOut[pl.Tensor[[8], pl.{dtype}]], i: pl.Scalar[pl.INDEX]):
-        pl.func_attr({{"pto_backend": "vpto"}})
-        value = pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS)
-        pl.tensor.write(flags, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
-""")
-    mlir = _generate_default_mlir(program)
-    assert "pto.ld_dev" in mlir and "pto.st_dev" in mlir
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is unavailable")
-    llvm = _compile_native_llvm(mlir, tmp_path)
-    assert f"call i64 @llvm.hivm.LD.DEV.u{width}.GM" in llvm
-    assert f"call void @llvm.hivm.ST.DEV.u{width}" in llvm
-
-
 @pytest.mark.parametrize("core", [pl.FunctionType.AIV, pl.FunctionType.AIC])
-def test_scalar_device_access_preserves_loop_reads(core, tmp_path):
+def test_scalar_device_access_preserves_loop_reads(core):
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
     @pl.function(type=core)
     def copy_flags(flags: pl.Tensor[[8], pl.INT32], out: pl.Out[pl.Tensor[[8], pl.INT32]]):
-        pl.func_attr({"pto_backend": "vpto"})
         while pl.tensor.read(flags, 0, cache=pl.CachePolicy.DCACHE_BYPASS) == 0 and pl.get_block_idx() == 0:
             pl.tensor.write(out, 1, 42, cache=pl.CachePolicy.DCACHE_BYPASS)
 
-    mlir = _generate_default_mlir(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown()))
+    mlir = _scalar_access_bundle(ir.Program([copy_flags], "CopyFlags", ir.Span.unknown())).caller_source
     loop = mlir.index("scf.while")
-    load = mlir.index("pto.ld_dev")
+    load = mlir.index("func.call @__pypto_ld_dev")
     condition = mlir.index("scf.condition", load)
-    store = mlir.index("pto.st_dev")
-    refresh = mlir.index("pto.ld_dev", load + 1)
+    store = mlir.index("func.call @__pypto_st_dev")
+    refresh = mlir.index("func.call @__pypto_ld_dev", load + 1)
     assert load < loop < condition < store < refresh < mlir.index("scf.yield", refresh)
-    assert 'pto.backend = "vpto"' in mlir and "pto.aicore" in mlir
-    if find_ptoas_binary() is not None:
-        llvm = _compile_native_llvm(mlir, tmp_path)
-        assert "llvm.hivm.LD.DEV" in llvm and "llvm.hivm.ST.DEV" in llvm
 
 
-def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
+def test_scalar_device_poll_inline_view_uses_next_offset():
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
     @pl.function(type=pl.FunctionType.AIV)
     def poll_view(flags: pl.Tensor[[8], pl.INT32]):
-        pl.func_attr({"pto_backend": "vpto"})
         i = 0
         while (
             pl.tensor.read(pl.tensor.view(flags, [8 - i], offsets=[i]), 0, cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -1175,15 +1136,13 @@ def test_scalar_device_poll_inline_view_uses_next_offset(tmp_path):
         ):
             i = (i + 1) % 8
 
-    mlir = _generate_default_mlir(ir.Program([poll_view], "PollView", ir.Span.unknown()))
-    first, refresh = [m.start() for m in re.finditer("pto.ld_dev", mlir)]
+    mlir = _scalar_access_bundle(ir.Program([poll_view], "PollView", ir.Span.unknown())).caller_source
+    first, refresh = [m.start() for m in re.finditer("func.call @__pypto_ld_dev", mlir)]
     loop = mlir.index("scf.while")
     assert first < loop < mlir.index("scf.condition", loop) < refresh < mlir.index("scf.yield", refresh)
-    if find_ptoas_binary() is not None:
-        assert _compile_native_llvm(mlir, tmp_path).count("call i64 @llvm.hivm.LD.DEV") == 2
 
 
-def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
+def test_payload_tile_load_follows_scalar_poll_and_fence():
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
@@ -1193,41 +1152,38 @@ def test_payload_tile_load_follows_scalar_poll_and_fence(tmp_path):
         payload: pl.Tensor[[1, 32], pl.FP32],
         out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
     ):
-        pl.func_attr({"pto_backend": "vpto"})
         ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
         while ready == 0:
             ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
         pl.system.fence()
         out[0:1, 0:32] = pl.add(payload, payload)
 
-    mlir = _generate_default_mlir(ir.Program([consume], "Consume", ir.Span.unknown()))
-    assert mlir.rindex("pto.ld_dev") < mlir.index('pto.dsb "DDR"') < mlir.index("pto.tload")
-    if find_ptoas_binary() is not None:
-        llvm = _compile_native_llvm(mlir, tmp_path)
-        assert llvm.count("call i64 @llvm.hivm.LD.DEV") == 2
+    mlir = _scalar_access_bundle(ir.Program([consume], "Consume", ir.Span.unknown())).caller_source
+    assert (
+        mlir.rindex("func.call @__pypto_ld_dev")
+        < mlir.index("pto.fence.barrier_all")
+        < mlir.index("pto.tload")
+    )
 
 
-def test_scalar_device_poll_break_exits_before_next_load(tmp_path):
+def test_scalar_device_poll_break_exits_before_next_load():
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
     @pl.function(type=pl.FunctionType.AIV)
     def poll_bounded(flags: pl.Tensor[[8], pl.INT32]):
-        pl.func_attr({"pto_backend": "vpto"})
         i = 0
         while pl.tensor.read(flags, i, cache=pl.CachePolicy.DCACHE_BYPASS) == 0:
             i = i + 1
             if i == 8:
                 break
 
-    mlir = _generate_default_mlir(ir.Program([poll_bounded], "PollBounded", ir.Span.unknown()))
+    mlir = _scalar_access_bundle(ir.Program([poll_bounded], "PollBounded", ir.Span.unknown())).caller_source
     loop = mlir.index("scf.while")
     enter = mlir.index("scf.condition", loop)
-    load = mlir.index("pto.ld_dev")
+    load = mlir.index("func.call @__pypto_ld_dev")
     assert enter < load < mlir.index("scf.yield", load)
-    assert mlir.count("pto.ld_dev") == 1
-    if find_ptoas_binary() is not None:
-        _compile_native_llvm(mlir, tmp_path)
+    assert mlir.count("func.call @__pypto_ld_dev") == 1
 
 
 @pytest.mark.parametrize("dtype", [DataType.FP32, DataType.INT32, DataType.UINT32, DataType.INT64])

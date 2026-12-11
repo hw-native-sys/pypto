@@ -29,7 +29,6 @@ def _compile_poll(core, directory):
         result: pl.Out[pl.Tensor[[2], pl.INT32]],
         payload: pl.Scalar[pl.INT32],
     ) -> tuple[pl.Tensor[[3], pl.INT32], pl.Tensor[[2], pl.INT32]]:
-        pl.func_attr({"pto_backend": "vpto"})
         if pl.get_block_idx() == 0:
             # The consumer takes its first sample before allowing the producer to publish.
             entered = pl.tensor.read(flags, 2, cache=pl.CachePolicy.DCACHE_BYPASS)
