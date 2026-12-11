@@ -555,12 +555,22 @@ class TestInsertMxScaleAddr:
             [data_phi, scale_phi],
             span,
         )
-        args = (data_phi, scale_phi, rhs, sb) if side == "left" else (lhs, sa, data_phi, scale_phi)
+        # A later scale-only join must preserve correlation at the earlier pair join.
+        choose_scale = ir.Var("choose_scale", flag.type, span)
+        selected_scale = ir.Var("selected_scale", scale.type, span)
+        scale_branch = ir.IfStmt(
+            choose_scale,
+            ir.ControlFlowBody([], [scale_phi], span, span),
+            ir.ControlFlowBody([], [scale], span, span),
+            [selected_scale],
+            span,
+        )
+        args = (data_phi, selected_scale, rhs, sb) if side == "left" else (lhs, sa, data_phi, selected_scale)
         mx = ir.op.tile.matmul_mx(*args, span)
-        body = ir.SeqStmts([branch, ir.AssignStmt(ir.Var("c", mx.type, span), mx, span)], span)
+        body = ir.SeqStmts([branch, scale_branch, ir.AssignStmt(ir.Var("c", mx.type, span), mx, span)], span)
         func = ir.Function(
             "kernel",
-            [lhs, sa, rhs, sb, data_panel, scale_panel, flag],
+            [lhs, sa, rhs, sb, data_panel, scale_panel, flag, choose_scale],
             [],
             body,
             span,
@@ -581,6 +591,7 @@ class TestInsertMxScaleAddr:
         expected_body = ir.SeqStmts(
             [
                 branch,
+                scale_branch,
                 ir.AssignStmt(left_bound, left_bind, span),
                 ir.AssignStmt(right_bound, right_bind, span),
                 ir.AssignStmt(ir.Var("c", bound_mx.type, span), bound_mx, span),

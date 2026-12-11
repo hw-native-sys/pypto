@@ -96,14 +96,17 @@ class MxParameterStorage : public IRVisitor {
       const auto di = sources_.find(d);
       const auto si = sources_.find(s);
       if (di == sources_.end() && !payload_parameters_.count(d)) continue;
-      if (di == sources_.end() && si == sources_.end()) return false;
+      const size_t data_order = di == sources_.end() ? 0 : di->second.order;
+      const size_t scale_order = si == sources_.end() ? 0 : si->second.order;
+      if (data_order == 0 && scale_order == 0) return false;
       // Two results/carries of the same join take the same arm/iteration.
-      if (di != sources_.end() && si != sources_.end() && di->second.join &&
-          di->second.join == si->second.join) {
+      // Expand the later definition first so an intervening join on one
+      // operand cannot destroy this correlation at an earlier common join.
+      if (data_order == scale_order) {
         for (size_t i = 0; i < di->second.values.size(); ++i) {
           pending.emplace_back(di->second.values[i], si->second.values[i]);
         }
-      } else if (di != sources_.end() && (si == sources_.end() || !di->second.join || si->second.join)) {
+      } else if (data_order > scale_order) {
         for (auto value : di->second.values) pending.emplace_back(value, s);
       } else {
         for (auto value : si->second.values) pending.emplace_back(d, value);
@@ -117,9 +120,10 @@ class MxParameterStorage : public IRVisitor {
  private:
   using Pair = std::pair<const Var*, const Var*>;
   struct Sources {
-    const Stmt* join;
+    size_t order;
     std::vector<const Var*> values;
   };
+  size_t next_order_ = 1;
   std::set<Pair> valid_pairs_;
   std::set<const Var*> scale_parameters_;
   std::set<const Var*> payload_parameters_;
@@ -130,29 +134,35 @@ class MxParameterStorage : public IRVisitor {
   void VisitStmt_(const AssignStmtPtr& op) override {
     if (!As<TileType>(op->var_->GetType())) return;
     if (auto src = AsVarLike(op_predicates::GetBufferAliasSource(op->value_))) {
-      sources_[op->var_.get()] = {nullptr, {src.get()}};
+      sources_[op->var_.get()] = {next_order_++, {src.get()}};
     }
   }
 
   void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    const size_t order = next_order_++;
     for (size_t i = 0; i < op->return_vars_.size(); ++i) {
       if (!As<TileType>(op->return_vars_[i]->GetType())) continue;
-      sources_[op->return_vars_[i].get()] = {op.get(),
+      sources_[op->return_vars_[i].get()] = {order,
                                              {AsVarLike(op->then_body_->yield_values_[i]).get(),
                                               AsVarLike(op->else_body_->yield_values_[i]).get()}};
     }
-    IRVisitor::VisitStmt_(op);
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const size_t order = next_order_++;
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
       const auto& arg = op->iter_args_[i];
       if (!As<TileType>(arg->GetType())) continue;
       sources_[arg.get()] = {
-          op.get(), {AsVarLike(arg->initValue_).get(), AsVarLike(op->body_->yield_values_[i]).get()}};
-      if (i < op->return_vars_.size()) sources_[op->return_vars_[i].get()] = {nullptr, {arg.get()}};
+          order, {AsVarLike(arg->initValue_).get(), AsVarLike(op->body_->yield_values_[i]).get()}};
     }
     IRVisitor::VisitLoopStmt_(op);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      if (As<TileType>(op->return_vars_[i]->GetType())) {
+        sources_[op->return_vars_[i].get()] = {next_order_++, {op->iter_args_[i].get()}};
+      }
+    }
   }
 };
 
