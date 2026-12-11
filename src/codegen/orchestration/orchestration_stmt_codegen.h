@@ -583,6 +583,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
   bool require_task_completion_{false};
   KernelRegistrations* registrations_;
   std::unordered_map<const ir::Var*, std::string> emit_name_map_;
+  // Synthetic Vars whose raw pointers key emit_name_map_ must outlive it: a
+  // freed address reused by another Var would resolve to the previous name.
+  std::vector<ir::VarPtr> retained_synthetic_vars_;
   // Only Graph boundary scalars are wrappers; body-local scalars hold values.
   std::unordered_map<const ir::Var*, size_t> graph_scalar_params_;
   // Value reads freeze host computation into a Graph definition. Its caller
