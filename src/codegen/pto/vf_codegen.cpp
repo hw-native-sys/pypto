@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 
 namespace pypto::codegen {
@@ -98,7 +99,7 @@ bool PTOCodegen::TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result
   bound_vf_regions_.push_back(scope);
   for (const auto& [borrowed, actual] : borrowed_args) {
     BindVarToMlir(borrowed, GetExprAsCode(actual));
-    if (auto var = ir::AsVarLike(actual)) fs_.tile_aliases[borrowed.get()] = var;
+    if (auto var = ir::AsVarLike(actual)) fs_->tile.tile_aliases[borrowed.get()] = var;
   }
   // Logical capture discovery belongs to OutlineRegScopes. The existing VMI
   // emitter now sees declaration arguments bound to the final caller storage.
@@ -106,27 +107,27 @@ bool PTOCodegen::TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result
   // Unused Tile captures may have no owner in the retained region. Erase their
   // raw-pointer keys before borrowed_args dies and an allocator can reuse them.
   for (const auto& [borrowed, actual] : borrowed_args) {
-    fs_.tile_aliases.erase(borrowed.get());
-    fs_.var_to_mlir.erase(borrowed.get());
+    fs_->tile.tile_aliases.erase(borrowed.get());
+    fs_->core.var_to_mlir.erase(borrowed.get());
   }
   auto aliases = ir::VFReturnedArguments(function, call);
   if (result && aliases.size() == 1) {
     BindVarToMlir(result, GetExprAsCode(aliases[0]));
-    if (auto source = ir::AsVarLike(aliases[0])) fs_.tile_aliases[result.get()] = source;
+    if (auto source = ir::AsVarLike(aliases[0])) fs_->tile.tile_aliases[result.get()] = source;
   } else if (result) {
-    fs_.tuple_result_aliases[result.get()] = std::move(aliases);
+    fs_->tile.tuple_result_aliases[result.get()] = std::move(aliases);
   }
   return true;
 }
 
 void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   CHECK_SPAN(backend_->GetExtension<backend::AscendRegSpec>() != nullptr &&
-                 fs_.current_function->func_type_ == ir::FunctionType::AIV,
+                 fs_->core.current_function->func_type_ == ir::FunctionType::AIV,
              scope->span_)
       << "VF execution requires an A5 AIV function";
   CHECK_SPAN(supported_vf_entries_, scope->span_)
       << "VF execution does not support grouped/peer functions other than one AIC/AIV pair";
-  CHECK_SPAN(emit_tile_addr_ && !fs_.buffer_ir, scope->span_)
+  CHECK_SPAN(emit_tile_addr_ && !fs_->core.buffer_ir, scope->span_)
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
@@ -157,15 +158,15 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   auto resolve = [&](ir::VarPtr var) {
     std::vector<ir::VarPtr> path;
     std::set<const ir::Var*> seen;
-    while (operands.aliases.count(var.get()) || fs_.tile_aliases.count(var.get())) {
+    while (operands.aliases.count(var.get()) || fs_->tile.tile_aliases.count(var.get())) {
       if (auto it = roots.find(var.get()); it != roots.end()) {
         var = it->second;
         break;
       }
       CHECK_SPAN(seen.insert(var.get()).second, scope->span_) << "Cyclic register Tile alias";
       path.push_back(var);
-      var =
-          operands.aliases.count(var.get()) ? operands.aliases.at(var.get()) : fs_.tile_aliases.at(var.get());
+      var = operands.aliases.count(var.get()) ? operands.aliases.at(var.get())
+                                              : fs_->tile.tile_aliases.at(var.get());
     }
     for (const auto& item : path) roots[item.get()] = var;
     return var;
@@ -175,12 +176,13 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   helper.emit_source_loc_ = emit_source_loc_;
   helper.inside_reg_scope_ = true;
   helper.micro_reg_scope_ = operands.micro;
-  helper.fs_.current_function = fs_.current_function;
-  helper.fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
-  helper.fs_.constants_indent = "    ";
+  helper.fs_->core.current_function = fs_->core.current_function;
+  helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
+  helper.fs_->core.constants_indent = "    ";
   helper.indent_level_ = 2;
   VFHelper artifact;
-  artifact.symbol = "__pypto_vf_" + fs_.current_function->name_ + "_" + std::to_string(vf_helpers_.size());
+  artifact.symbol =
+      "__pypto_vf_" + fs_->core.current_function->name_ + "_" + std::to_string(vf_helpers_.size());
   artifact.adapter_symbol = artifact.symbol + "_tile_adapter";
   std::vector<std::string> arguments;
   std::map<const ir::Var*, size_t> captures;
@@ -212,8 +214,8 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     CHECK_SPAN(!operands.var_defs.count(root.get()), call->span_)
         << "VF Tile storage must be defined outside RegScope";
     const auto handle = GetExprAsCode(root);
-    const auto fifo = fs_.c2v_views.find(handle);
-    const bool borrowed = fifo != fs_.c2v_views.end();
+    const auto fifo = fs_->cross_core.c2v_views.find(handle);
+    const bool borrowed = fifo != fs_->cross_core.c2v_views.end();
     const auto allocation = tile->memref_.value_or(nullptr);
     CHECK_SPAN(borrowed || allocation, call->span_)
         << "VF capture requires planned local UB or a contiguous view of a known AIV C2V receive";
@@ -226,11 +228,11 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
         << "Cannot prove register offset bounds or static VF capture address";
     if (borrowed) {
       const auto& view = fifo->second;
-      const auto pipe = fs_.c2v_buffers.find(view.pipe);
-      CHECK_SPAN(pipe != fs_.c2v_buffers.end(), call->span_)
+      const auto pipe = fs_->cross_core.c2v_buffers.find(view.pipe);
+      CHECK_SPAN(pipe != fs_->cross_core.c2v_buffers.end(), call->span_)
           << "VF C2V capture requires an initialized pipe with a reserved local Vec buffer covering its ring";
       const auto storage_bytes =
-          ir::cross_core_pipe::TryGetTileSlotSizeBytes(fs_.ssa_to_tile_type.at(view.received));
+          ir::cross_core_pipe::TryGetTileSlotSizeBytes(fs_->tile.ssa_to_tile_type.at(view.received));
       const auto access = ir::As<ir::TileType>(target->GetType());
       const auto view_bytes = ir::cross_core_pipe::TryGetTileSlotSizeBytes(access);
       const auto element_bytes = static_cast<int64_t>(access->dtype_.GetByte());
@@ -252,11 +254,11 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
       Capture capture{tile, tile->dtype_, {}, 0};
       if (borrowed) {
         const auto& view = fifo->second;
-        reservations.emplace(view.pipe, fs_.c2v_buffers.at(view.pipe).reservation);
+        reservations.emplace(view.pipe, fs_->cross_core.c2v_buffers.at(view.pipe).reservation);
         capture.received = view.received;
-        fs_.vf_received_tiles.insert(view.received);
+        fs_->cross_core.vf_received_tiles.insert(view.received);
         capture.offset = view.byte_offset;
-        capture.base_dtype = fs_.ssa_to_tile_type.at(view.received)->dtype_;
+        capture.base_dtype = fs_->tile.ssa_to_tile_type.at(view.received)->dtype_;
         arguments.push_back(view.received);
         artifact.caller_parameter_types.push_back(GetSSATileBufType(view.received));
       } else {
@@ -315,7 +317,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     if (fresh) {
       artifact.parameter_types.push_back("!pto.ptr<" + element + ", ub>");
       artifact.parameter_indices.push_back(caller);
-      helper.fs_.used_ssa_names.insert(argument);
+      helper.fs_->core.used_ssa_names.insert(argument);
     }
     // A FIFO parameter is always the canonical receive handle, even when the
     // first use is a slice. The VMI emitter separately adds TileView.start_offset.
@@ -360,7 +362,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     // Reserve manually spelled parameters before body emission, just as the
     // normal function emitter does. Local DSL names may also be argN/captureN.
     const auto argument_name = "arg" + std::to_string(artifact.parameter_types.size());
-    helper.fs_.used_ssa_names.insert(argument_name);
+    helper.fs_->core.used_ssa_names.insert(argument_name);
     helper.BindVarToMlir(var, "%" + argument_name);
     artifact.parameter_indices.push_back(arguments.size());
     artifact.capture_base_indices.push_back(-1);
@@ -395,7 +397,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
                     "module attributes {pto.target_arch = \"a5\", pto.backend = \"vpto\"} {\n"
                     "  func.func @" +
                     artifact.symbol + "(" + signature + ") attributes {pto.aiv} {\n" +
-                    helper.fs_.constants_section.str() + helper.stream_.str() + "  }\n}\n";
+                    helper.fs_->core.constants_section.str() + helper.stream_.str() + "  }\n}\n";
   // The adapter's PIPE_V/effect contract lets PTOAS place dependencies here.
   // The A5 VF exits after its register instructions complete; this models the
   // caller boundary, not VF-internal UB hazards. Kernel-tail sync stays enabled.
@@ -412,9 +414,12 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
 }
 
 void PTOCodegen::EmitVFC2VRelease(const ir::ExprPtr& tile) {
-  if (fs_.vf_received_tiles.empty()) return;
-  const auto view = fs_.c2v_views.find(GetExprAsCode(tile));
-  if (view == fs_.c2v_views.end() || !fs_.vf_received_tiles.count(view->second.received)) return;
+  if (fs_->cross_core.vf_received_tiles.empty()) return;
+  const auto view = fs_->cross_core.c2v_views.find(GetExprAsCode(tile));
+  if (view == fs_->cross_core.c2v_views.end() ||
+      !fs_->cross_core.vf_received_tiles.count(view->second.received)) {
+    return;
+  }
   const auto& received = view->second.received;
   const auto type = GetSSATileBufType(received);
   auto [symbol, inserted] = c2v_release_symbols_.try_emplace(type);

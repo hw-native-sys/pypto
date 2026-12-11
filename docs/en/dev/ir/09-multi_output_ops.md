@@ -195,8 +195,8 @@ var, checks it carries the MemRef `InitMemRef` assigned, and emits its
 emission is idempotent, so those statements then skip re-emitting.
 
 The element bindings are indexed once per function on entry
-(`fs_.tuple_element_index`), so resolving them is a map lookup rather than a
-body rescan per call.
+(`fs_->tile.tuple_element_index`). Each call resolves them with a map lookup
+and avoids rescanning the function body.
 
 ## Adding a multi-output operator
 

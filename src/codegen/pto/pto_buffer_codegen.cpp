@@ -59,6 +59,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/backend/ascend/pto_ops_internal.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 
@@ -570,22 +571,22 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   }
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/true, raw_parameters);
 
-  fs_.Reset();
+  fs_->Reset();
   if (preflight.has_slots) {
     ir::CanonicalSlotCollector slots;
     slots.VisitFunction(func);
     CHECK_SPAN(slots.unsupported_bases.empty(), func->span_)
         << "Direct Buffer slot selection requires a bounded constant or a canonical nonnegative loop index";
-    fs_.unsigned_slot_remainders = std::move(slots.remainders);
+    fs_->core.unsigned_slot_remainders = std::move(slots.remainders);
   }
-  fs_.buffer_ir = true;
-  fs_.current_function = func;
-  fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  fs_->core.buffer_ir = true;
+  fs_->core.current_function = func;
+  fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
   stream_ << "  func.func @" << func->name_ << "(";
   for (size_t i = 0; i < parameters.abi_order.size(); ++i) {
     const auto& param = parameters.abi_order[i];
     const std::string name = "%arg" + std::to_string(i);
-    fs_.used_ssa_names.insert(name.substr(1));
+    fs_->core.used_ssa_names.insert(name.substr(1));
     BindVarToMlir(param, name);
     if (i != 0) stream_ << ", ";
     stream_ << name << ": ";
@@ -604,17 +605,17 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   bool has_parameters = !parameters.abi_order.empty();
   const auto append_identity = [&](std::string& binding, const char* name) {
     binding = std::string("%") + name;
-    fs_.used_ssa_names.insert(name);
+    fs_->core.used_ssa_names.insert(name);
     if (has_parameters) stream_ << ", ";
     stream_ << binding << ": i32";
     has_parameters = true;
   };
   if (abi.uses_spmd_block_ops) {
-    append_identity(fs_.spmd_block_idx_arg, "__pypto_spmd_block_idx");
-    append_identity(fs_.spmd_block_num_arg, "__pypto_spmd_block_num");
+    append_identity(fs_->abi.spmd_block_idx_arg, "__pypto_spmd_block_idx");
+    append_identity(fs_->abi.spmd_block_num_arg, "__pypto_spmd_block_num");
   }
   if (abi.uses_subblock_param) {
-    append_identity(fs_.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
+    append_identity(fs_->abi.spmd_subblock_idx_arg, "__pypto_spmd_subblock_idx");
   }
   // Reserve every ABI name before assigning view names.
   for (const auto& view : parameters.views) {
@@ -628,14 +629,14 @@ void PTOCodegen::GenerateBufferFunction(const ir::FunctionPtr& func) {
   }
   stream_ << " {\n";
   ++indent_level_;
-  fs_.constants_indent = GetIndent();
+  fs_->core.constants_indent = GetIndent();
   auto saved_stream = std::move(stream_);
-  stream_ = std::move(fs_.body_section);
+  stream_ = std::move(fs_->core.body_section);
   EmitMakeTensorViews(parameters.views);
   if (func->body_) VisitStmt(func->body_);
   const std::string body = stream_.str();
   stream_ = std::move(saved_stream);
-  stream_ << fs_.constants_section.str() << body << GetIndent() << "return\n";
+  stream_ << fs_->core.constants_section.str() << body << GetIndent() << "return\n";
   --indent_level_;
   stream_ << "  }\n";
 }
@@ -675,7 +676,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer receive storage requires an SSA result";
     const auto name = NewNamedTemp(result->name_hint_);
     BindVarToMlir(result, name);
-    fs_.current_result_buf = name;
+    fs_->tile.current_result_buf = name;
     if (ir::IsOp(call, "buffer.peer_reserve")) {
       backend::pto_ops_detail::EmitPeerReserve(call, *this);
     } else {
@@ -689,7 +690,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
       }
       backend::pto_ops_detail::EmitBufferPeerTransport(call, *this, valid);
     }
-    fs_.current_result_buf.clear();
+    fs_->tile.current_result_buf.clear();
   } else if (ir::IsOp(call, "buffer.peer_reserve_addr")) {
     INTERNAL_CHECK_SPAN(result, call->span_) << "Buffer reserve address requires an SSA result";
     BindVarToMlir(result, GetExprAsCode(call->args_[0]));
@@ -903,7 +904,7 @@ bool PTOCodegen::TryEmitBufferCall(const ir::CallPtr& call, const ir::VarPtr& re
     }
     Emit(line.str());
   }
-  fs_.current_expr_value.clear();
+  fs_->core.current_expr_value.clear();
   return true;
 }
 

@@ -80,6 +80,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
@@ -758,13 +759,16 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
 // Constructors
 // ========================================================================
 
-PTOCodegen::PTOCodegen() : backend_(backend::GetBackend()) {
+PTOCodegen::PTOCodegen() : fs_(std::make_unique<FunctionState>()), backend_(backend::GetBackend()) {
   CHECK(backend_ != nullptr) << "PTOCodegen requires a configured backend";
 }
 
-PTOCodegen::PTOCodegen(const backend::Backend* backend) : backend_(backend) {
+PTOCodegen::PTOCodegen(const backend::Backend* backend)
+    : fs_(std::make_unique<FunctionState>()), backend_(backend) {
   CHECK(backend != nullptr) << "Backend cannot be null";
 }
+
+PTOCodegen::~PTOCodegen() = default;
 
 ir::scalar_offset_facts::ScalarOffsetFacts PTOCodegen::GetScalarOffsetFacts() {
   if (!scalar_offset_facts_) {
@@ -815,8 +819,8 @@ PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit
 }
 
 void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
-  INTERNAL_CHECK(fs_.current_function) << "Internal error: helper use requires a current entry";
-  const auto& function = fs_.current_function;
+  INTERNAL_CHECK(fs_->core.current_function) << "Internal error: helper use requires a current entry";
+  const auto& function = fs_->core.current_function;
   const auto entry = entry_helpers_.find(function->name_);
   INTERNAL_CHECK_SPAN(entry != entry_helpers_.end(), function->span_)
       << "Internal error: helper use requires an emitted InCore entry: " << function->name_;
@@ -870,10 +874,10 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   current_span_ = nullptr;
   stream_.str("");
   stream_.clear();
-  fs_.constants_section.str("");
-  fs_.constants_section.clear();
-  fs_.body_section.str("");
-  fs_.body_section.clear();
+  fs_->core.constants_section.str("");
+  fs_->core.constants_section.clear();
+  fs_->core.body_section.str("");
+  fs_->core.body_section.clear();
   gm_slot_buffer_offsets_.clear();
   needs_deferred_completion_adapter_ = false;
   urma_adapter_signatures_.clear();
@@ -1118,9 +1122,9 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
     GenerateBufferFunction(func);
     return;
   }
-  fs_.Reset();
-  fs_.current_function = func;
-  fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
+  fs_->Reset();
+  fs_->core.current_function = func;
+  fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(func->body_, func->params_);
 
   // Collect storage potentially affected by set_validshape before emission.
   // Loop backedges and phi aliases cannot be resolved from the current
@@ -1146,8 +1150,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       }
     } updates;
     updates.VisitStmt(func->body_);
-    fs_.cube_validity_mutated_bases = std::move(updates.bases);
-    fs_.has_unbound_validity_update = updates.has_unbound;
+    fs_->shape.cube_validity_mutated_bases = std::move(updates.bases);
+    fs_->shape.has_unbound_validity_update = updates.has_unbound;
   }
 
   std::map<const ir::Var*, ir::VarPtr> mx_scale_payloads;
@@ -1295,7 +1299,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       std::vector<ir::MemRefPtr> refs;
     };
     std::map<const ir::Var*, DataFootprint> footprints;
-    fs_.mx_scale_subview_data = collector.data_subviews;
+    fs_->tile.mx_scale_subview_data = collector.data_subviews;
     if (!collector.all_bindings.empty()) {
       for (const auto& [scale, data] : collector.all_bindings) {
         auto [it, inserted] = footprints.try_emplace(data.get());
@@ -1324,7 +1328,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
           }
         }
         if (footprint.has_subview) {
-          fs_.mx_scale_subview_data.insert(data.get());
+          fs_->tile.mx_scale_subview_data.insert(data.get());
           footprint.unknown |= footprint.refs.empty();
         } else {
           // Preserve the existing precise MemRef comparison for ordinary data
@@ -1506,7 +1510,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   {
     TupleConsumerCollector collector(vf_program_);
     collector.VisitStmt(func->body_);
-    fs_.tuple_element_index = collector.Take();
+    fs_->tile.tuple_element_index = collector.Take();
   }
 
   // Collect dyn-dim Vars from tensor-parameter shapes once. The same list
@@ -1538,7 +1542,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       if (param_name.empty()) param_name = param->name_hint_;
       for (const auto& valid_var : valid_vars) {
         if (shape_bound.count(valid_var.get()) == 0) {
-          fs_.valid_shape_symbol_origin.emplace(valid_var.get(), param_name);
+          fs_->views.valid_shape_symbol_origin.emplace(valid_var.get(), param_name);
         }
       }
     }
@@ -1546,57 +1550,57 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   // Reserve %argN names upfront so NewNamedTemp never collides with them
   for (size_t i = 0; i < func->params_.size(); i++) {
-    fs_.used_ssa_names.insert("arg" + std::to_string(i));
+    fs_->core.used_ssa_names.insert("arg" + std::to_string(i));
   }
   // Reserve extra %argN slots for generated trailing signature args
   // (``dyn_vars`` computed at the top of GenerateFunction). Explicit
   // CommCtxType params are already included in func->params_.
   for (size_t i = 0; i < dyn_vars.size(); i++) {
-    fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + i));
+    fs_->core.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + i));
   }
 
-  fs_.tile_storage_plan = std::make_shared<const TileStoragePlan>(
+  fs_->tile.tile_storage_plan = std::make_shared<const TileStoragePlan>(
       PrepareTileStorage(*func, emit_tile_addr_, mx_scale_payloads,
                          [this](DataType dtype) { CheckIncoreDataTypeSupport(dtype); }));
-  const auto& storage = *fs_.tile_storage_plan;
-  fs_.var_to_memref = storage.var_to_memref;
+  const auto& storage = *fs_->tile.tile_storage_plan;
+  fs_->tile.var_to_memref = storage.var_to_memref;
 
   // Hidden parameters must match the arguments forwarded by the Python wrapper.
   const auto abi = backend::AnalyzeAscendKernelAbi(func, *backend_);
   const auto& ffts_workspace_vars = storage.ffts_workspace_vars;
   const auto parameters = PrepareEntryParameters(*func, /*buffer_ir=*/false, ffts_workspace_vars);
   if (abi.uses_sdma_workspace) {
-    fs_.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
+    fs_->core.used_ssa_names.insert("arg" + std::to_string(func->params_.size() + dyn_vars.size()));
   }
   if (abi.uses_raw_dispatch_args) {
-    fs_.used_ssa_names.insert("__pypto_deferred_raw_args");
+    fs_->core.used_ssa_names.insert("__pypto_deferred_raw_args");
   }
   if (abi.uses_l2_cache_offset) {
-    fs_.used_ssa_names.insert("__pypto_l2_cache_offset");
+    fs_->core.used_ssa_names.insert("__pypto_l2_cache_offset");
   }
   if (abi.uses_spmd_block_ops) {
-    fs_.used_ssa_names.insert("__pypto_spmd_block_idx");
-    fs_.used_ssa_names.insert("__pypto_spmd_block_num");
+    fs_->core.used_ssa_names.insert("__pypto_spmd_block_idx");
+    fs_->core.used_ssa_names.insert("__pypto_spmd_block_num");
   }
   if (abi.uses_subblock_param) {
-    fs_.used_ssa_names.insert("__pypto_spmd_subblock_idx");
+    fs_->core.used_ssa_names.insert("__pypto_spmd_subblock_idx");
   }
 
   // Allocate SSA names in assignment order, sharing the representative's original
   // handle for every member of an address-less storage group.
-  fs_.storage_group_names.resize(storage.storage_groups.size());
+  fs_->tile.storage_group_names.resize(storage.storage_groups.size());
   for (const auto& entry : storage.tile_var_allocs) {
     std::string ssa_name;
     if (emit_tile_addr_) {
       ssa_name = NewNamedTemp(entry.var->name_hint_);
     } else {
-      auto& shared = fs_.storage_group_names[entry.storage_group_index];
+      auto& shared = fs_->tile.storage_group_names[entry.storage_group_index];
       if (shared.empty()) shared = NewNamedTemp(entry.var->name_hint_);
       ssa_name = shared;
     }
     BindVarToMlir(entry.var, ssa_name);
     RegisterTileBufType(ssa_name, entry.alloc_spec.type_str, entry.tile_type);
-    fs_.memref_to_mlir.try_emplace(entry.base_ptr, ssa_name);
+    fs_->tile.memref_to_mlir.try_emplace(entry.base_ptr, ssa_name);
   }
 
   // ``dyn_vars`` was computed at the top of GenerateFunction; it carries the
@@ -1656,7 +1660,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       << " DistributedTensor params but " << comm_ctx_params.size()
       << " CommCtxType params; run MaterializeDistTensorCtx before PTO codegen";
   for (size_t i = 0; i < dist_tensor_params.size(); ++i) {
-    fs_.dist_tensor_to_ctx[GetVarKey(dist_tensor_params[i])] = GetVarName(comm_ctx_params[i]);
+    fs_->abi.dist_tensor_to_ctx[GetVarKey(dist_tensor_params[i])] = GetVarName(comm_ctx_params[i]);
   }
 
   // Append trailing index parameters for each unique dynamic dimension variable
@@ -1674,8 +1678,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (abi.uses_raw_dispatch_args) {
     if (!first_param) stream_ << ", ";
     first_param = false;
-    fs_.deferred_completion_raw_args_ssa = "%__pypto_deferred_raw_args";
-    stream_ << fs_.deferred_completion_raw_args_ssa << ": !pto.ptr<i64>";
+    fs_->abi.deferred_completion_raw_args_ssa = "%__pypto_deferred_raw_args";
+    stream_ << fs_->abi.deferred_completion_raw_args_ssa << ": !pto.ptr<i64>";
   }
 
   // Append the hidden SDMA workspace pointer after user-derived arguments and
@@ -1683,8 +1687,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   if (abi.uses_sdma_workspace) {
     if (!first_param) stream_ << ", ";
     first_param = false;
-    fs_.sdma_workspace_arg_ssa = "%arg" + std::to_string(next_arg_idx++);
-    stream_ << fs_.sdma_workspace_arg_ssa << ": !pto.ptr<i8>";
+    fs_->abi.sdma_workspace_arg_ssa = "%arg" + std::to_string(next_arg_idx++);
+    stream_ << fs_->abi.sdma_workspace_arg_ssa << ": !pto.ptr<i8>";
   }
 
   // Append the device L2 no-cache alias offset after the SDMA workspace and
@@ -1693,8 +1697,8 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // Python wrapper mirrors this exact order.
   if (abi.uses_l2_cache_offset) {
     if (!first_param) stream_ << ", ";
-    fs_.l2_cache_offset_arg = "%__pypto_l2_cache_offset";
-    stream_ << fs_.l2_cache_offset_arg << ": i64";
+    fs_->abi.l2_cache_offset_arg = "%__pypto_l2_cache_offset";
+    stream_ << fs_->abi.l2_cache_offset_arg << ": i64";
   }
 
   // Append SPMD identity params after the dynamic-dim and SDMA workspace args,
@@ -1704,13 +1708,13 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // Named SSAs make the synthetic origin obvious in the emitted MLIR and let
   // lowerings refer to them via PTOCodegen::GetSpmd{Block,Subblock}*ArgSSA().
   if (abi.uses_spmd_block_ops) {
-    fs_.spmd_block_idx_arg = "%__pypto_spmd_block_idx";
-    fs_.spmd_block_num_arg = "%__pypto_spmd_block_num";
-    stream_ << ", " << fs_.spmd_block_idx_arg << ": i32, " << fs_.spmd_block_num_arg << ": i32";
+    fs_->abi.spmd_block_idx_arg = "%__pypto_spmd_block_idx";
+    fs_->abi.spmd_block_num_arg = "%__pypto_spmd_block_num";
+    stream_ << ", " << fs_->abi.spmd_block_idx_arg << ": i32, " << fs_->abi.spmd_block_num_arg << ": i32";
   }
   if (abi.uses_subblock_param) {
-    fs_.spmd_subblock_idx_arg = "%__pypto_spmd_subblock_idx";
-    stream_ << ", " << fs_.spmd_subblock_idx_arg << ": i32";
+    fs_->abi.spmd_subblock_idx_arg = "%__pypto_spmd_subblock_idx";
+    stream_ << ", " << fs_->abi.spmd_subblock_idx_arg << ": i32";
   }
 
   stream_ << ")";
@@ -1727,7 +1731,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
   stream_ << " {\n";
   indent_level_++;
-  fs_.constants_indent = GetIndent();
+  fs_->core.constants_indent = GetIndent();
 
   // Reserve address constants in IR order, including offsets of shared storage.
   if (emit_tile_addr_) {
@@ -1793,7 +1797,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   }
 
   auto saved_stream = std::move(stream_);
-  stream_ = std::move(fs_.body_section);
+  stream_ = std::move(fs_->core.body_section);
 
   // Vec Tile arguments denote caller-owned UB storage. Build the materialized
   // handle PTOAS needs for both tile ops and tile_buf_addr.
@@ -1826,9 +1830,9 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // A later textual update may execute before an insertion on a loop backedge.
   // Check every potentially nonempty update to the consumed descriptor. An
   // aligned write in another branch must not erase an unsafe possibility.
-  for (const auto& node : fs_.shape_nodes) {
-    const auto insert = fs_.nz_insert_sources.find(node.descriptor);
-    if (insert == fs_.nz_insert_sources.end()) continue;
+  for (const auto& node : fs_->shape.shape_nodes) {
+    const auto insert = fs_->shape.nz_insert_sources.find(node.descriptor);
+    if (insert == fs_->shape.nz_insert_sources.end()) continue;
     const auto& [column_block, span] = insert->second;
     CHECK_SPAN(backend::IsValidA5NZInsertWindow(node.shape, column_block), span)
         << "tile.assemble: A5 NZ Vec->Mat insertion requires every valid column update for a potentially "
@@ -1836,12 +1840,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         << column_block << ", spanning at most " << backend::kMaxA5NZInsertPanels << " NZ panels";
   }
 
-  if (!fs_.vf_received_tiles.empty()) {
-    CHECK_SPAN(!fs_.has_explicit_pipe_flags, func->span_)
+  if (!fs_->cross_core.vf_received_tiles.empty()) {
+    CHECK_SPAN(!fs_->tile.has_explicit_pipe_flags, func->span_)
         << "VF C2V capture requires automatic caller synchronization; explicit pipe flags disable it";
     // EVENT insertion still orders the GM store before TFREE in a caller with manual tokens.
     // The Buffer-ID allocator skips that caller, leaving the FIFO credit unprotected.
-    CHECK_SPAN(!fs_.has_manual_buffer_tokens ||
+    CHECK_SPAN(!fs_->tile.has_manual_buffer_tokens ||
                    !func->GetAttr<bool>(ir::cross_core_pipe::kAttrPtoasBufferIdSync, false),
                func->span_)
         << "VF C2V capture with manual buffer tokens requires sync_strategy=passes.AutoSyncStrategy.EVENT "
@@ -1860,7 +1864,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
 
   stream_ = std::move(saved_stream);
 
-  stream_ << fs_.constants_section.str();
+  stream_ << fs_->core.constants_section.str();
   stream_ << prologue_content;
   stream_ << body_content;
   stream_ << GetIndent() << "return\n";
@@ -1883,9 +1887,9 @@ std::string PTOCodegen::GetTensorViewLayoutAttr(ir::TensorLayout layout) {
 void PTOCodegen::EmitMakeTensorViews(const std::vector<TensorParameterView>& views) {
   for (const auto& view : views) {
     const auto& param = view.parameter;
-    SpanScope param_loc(this, ParameterPrologueSpan(*fs_.current_function, *param));
+    SpanScope param_loc(this, ParameterPrologueSpan(*fs_->core.current_function, *param));
     const auto& tensor_type = view.type;
-    const auto& tensor_view = fs_.tensor_to_view.at(GetVarKey(param));
+    const auto& tensor_view = fs_->views.tensor_to_view.at(GetVarKey(param));
     const size_t rank = tensor_type->shape_.size();
     auto emit_index = [&](const ExprPtr& expr) {
       if (const auto constant = As<ir::ConstInt>(expr)) {
@@ -1992,12 +1996,12 @@ PTOCodegen::AllocTileOperands PTOCodegen::EmitAllocTileOperands(const TileAllocS
 }
 
 void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
-  fs_.multi_buffer_regions.clear();
-  fs_.multi_buffer_region_order.clear();
+  fs_->multi_buffer.multi_buffer_regions.clear();
+  fs_->multi_buffer.multi_buffer_region_order.clear();
 
-  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, func->span_)
+  INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, func->span_)
       << "Internal error: multi-buffer planning requires a tile storage plan";
-  const auto& storage = *fs_.tile_storage_plan;
+  const auto& storage = *fs_->tile.tile_storage_plan;
   if (emit_tile_addr_ && !storage.has_software_pipeline_slots) return;
 
   bool use_addressed_slots = false;
@@ -2035,7 +2039,7 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
   // trip counts (#1519). Parent subviews keep alias identity without relying
   // on the affected multi-tile startup/drain event calculation.
   if (emit_tile_addr_ && !colive_collector.bases.empty()) use_addressed_slots = true;
-  if (emit_tile_addr_) fs_.unsigned_slot_remainders = std::move(canonical_collector.remainders);
+  if (emit_tile_addr_) fs_->core.unsigned_slot_remainders = std::move(canonical_collector.remainders);
 
   /// One allocation's slots, accumulated over every tile bound to it. `blocker`
   /// is empty while the allocation can still become a region, and otherwise says
@@ -2243,15 +2247,15 @@ void PTOCodegen::PlanMultiBufferRegions(const FunctionPtr& func) {
       region.parent_type_str = flat_type(static_cast<int64_t>(region.count), region.slot_elements);
     }
 
-    fs_.multi_buffer_regions.emplace(base, std::move(region));
-    fs_.multi_buffer_region_order.push_back(base);
+    fs_->multi_buffer.multi_buffer_regions.emplace(base, std::move(region));
+    fs_->multi_buffer.multi_buffer_region_order.push_back(base);
   }
 }
 
 const PTOCodegen::MultiBufferRegion* PTOCodegen::GetMultiBufferRegion(const ir::MemRefPtr& memref) const {
-  if (!memref || fs_.multi_buffer_regions.empty()) return nullptr;
-  auto it = fs_.multi_buffer_regions.find(memref->base_.get());
-  return it != fs_.multi_buffer_regions.end() ? &it->second : nullptr;
+  if (!memref || fs_->multi_buffer.multi_buffer_regions.empty()) return nullptr;
+  auto it = fs_->multi_buffer.multi_buffer_regions.find(memref->base_.get());
+  return it != fs_->multi_buffer.multi_buffer_regions.end() ? &it->second : nullptr;
 }
 
 bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::string& tile_buf,
@@ -2281,7 +2285,7 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
     CHECK_SPAN(scalar_type && (scalar_type->dtype_.IsInt() || scalar_type->dtype_ == DataType::INDEX), span)
         << "A slot index must be an integer or index expression, got "
         << (scalar_type ? GetTypeString(scalar_type->dtype_) : std::string("a non-scalar"));
-    if (fs_.unsigned_slot_remainders.count(slot_index.get()) != 0) {
+    if (fs_->core.unsigned_slot_remainders.count(slot_index.get()) != 0) {
       auto mod = As<ir::FloorMod>(slot_index);
       ExprPtr induction = mod->left_;
       int64_t offset = 0;
@@ -2290,14 +2294,14 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
         induction = add->left_;
       }
       const auto key = std::make_tuple(induction.get(), offset, As<ir::ConstInt>(mod->right_)->value_);
-      auto found = fs_.slot_index_ssa.find(key);
-      if (found != fs_.slot_index_ssa.end()) {
+      auto found = fs_->multi_buffer.slot_index_ssa.find(key);
+      if (found != fs_->multi_buffer.slot_index_ssa.end()) {
         slot_ssa = found->second;
       } else {
         // The scalar emitter owns operand conversion and the proven unsigned
         // spelling; keep only slot-expression deduplication here.
         slot_ssa = GetExprAsCode(slot_index);
-        fs_.slot_index_ssa.emplace(key, slot_ssa);
+        fs_->multi_buffer.slot_index_ssa.emplace(key, slot_ssa);
       }
     } else {
       slot_ssa = GetExprAsCode(slot_index);
@@ -2322,18 +2326,18 @@ bool PTOCodegen::TryEmitMultiTileGet(const ir::TileTypePtr& type, const std::str
     Emit(carrier + " = pto.subview " + region_ssa + "[" + slot_ssa + ", " + zero + "] sizes [1, " +
          std::to_string(region->slot_elements) + "] : " + region->parent_type_str + " -> " + carrier_type);
     // A direct slot handle can retain the parent tile's native dimensions.
-    if (carrier == tile_buf) fs_.subview_ssas.insert(tile_buf);
+    if (carrier == tile_buf) fs_->tile.subview_ssas.insert(tile_buf);
   }
   if (carrier != tile_buf) {
     Emit(tile_buf + " = pto.treshape " + carrier + " : " + carrier_type + " -> " + result_type);
   }
-  fs_.ssa_to_tile_buf_type[tile_buf] = result_type;
+  fs_->tile.ssa_to_tile_buf_type[tile_buf] = result_type;
   return true;
 }
 
 void PTOCodegen::EmitMultiBufferRegionAllocs() {
-  for (const ir::Var* base : fs_.multi_buffer_region_order) {
-    const MultiBufferRegion& region = fs_.multi_buffer_regions.at(base);
+  for (const ir::Var* base : fs_->multi_buffer.multi_buffer_region_order) {
+    const MultiBufferRegion& region = fs_->multi_buffer.multi_buffer_regions.at(base);
     // PyPTO owns a fixed region base; PTOAS planner mode omits the address.
     // Both extents are static and shared by every slot.
     // Region declarations are synthesized from the whole allocation rather than
@@ -2357,7 +2361,8 @@ void PTOCodegen::EmitMultiBufferRegionAllocs() {
 }
 
 ir::VarPtr PTOCodegen::FindMultiTileInputAlias(const AssignStmtPtr& stmt) const {
-  if (!emit_tile_addr_ || !fs_.tile_storage_plan || !fs_.tile_storage_plan->has_software_pipeline_slots) {
+  if (!emit_tile_addr_ || !fs_->tile.tile_storage_plan ||
+      !fs_->tile.tile_storage_plan->has_software_pipeline_slots) {
     return nullptr;
   }
   auto result_type = ir::GetTileTypeWithMemRef(stmt->var_->GetType());
@@ -2397,13 +2402,13 @@ ir::VarPtr PTOCodegen::FindMultiTileInputAlias(const AssignStmtPtr& stmt) const 
 void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
                                      const std::shared_ptr<const ir::TileType>& tile_type) {
   auto var_key = GetVarKey(tile_var);
-  if (!fs_.emitted_tile_alloc_vars.insert(var_key).second) {
+  if (!fs_->tile.emitted_tile_alloc_vars.insert(var_key).second) {
     return;
   }
 
-  auto mlir_it = fs_.var_to_mlir.find(var_key);
-  INTERNAL_CHECK_SPAN(mlir_it != fs_.var_to_mlir.end(), tile_var->span_)
-      << "Tile var " << tile_var->name_hint_ << " not found in fs_.var_to_mlir";
+  auto mlir_it = fs_->core.var_to_mlir.find(var_key);
+  INTERNAL_CHECK_SPAN(mlir_it != fs_->core.var_to_mlir.end(), tile_var->span_)
+      << "Tile var " << tile_var->name_hint_ << " not found in fs_->core.var_to_mlir";
   std::string tile_buf = mlir_it->second;
 
   // Views derived from caller-owned Vec Tiles retain the parameter backing.
@@ -2413,20 +2418,20 @@ void PTOCodegen::EmitAllocTileForVar(const ir::VarPtr& tile_var,
 
   // In PTOAS mode several vars may share one handle (in-place aliasing); emit
   // the alloc_tile only once per handle so the shared buffer has a single def.
-  if (IsTileViewName(tile_buf) || !fs_.emitted_tile_alloc_names.insert(tile_buf).second) {
+  if (IsTileViewName(tile_buf) || !fs_->tile.emitted_tile_alloc_names.insert(tile_buf).second) {
     return;
   }
-  fs_.tile_alloc_scope[tile_buf] = fs_.tile_alloc_scope_stack.back();
+  fs_->tile.tile_alloc_scope[tile_buf] = fs_->tile.tile_alloc_scope_stack.back();
 
   // A slot of a declared multi-slot allocation is taken from its region rather
   // than allocated: one `pto.alloc_multi_tile` backs all N, and this use selects
   // one. Allocations with no eligible region keep ordinary addressed alloc_tile
   // lowering. An unsupported unaddressed declaration has already been rejected
   // by PlanMultiBufferRegions.
-  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, tile_var->span_)
+  INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, tile_var->span_)
       << "Internal error: alloc_tile requires a tile storage plan";
-  const auto* entry = fs_.tile_storage_plan->FindTileVarAlloc(tile_var.get());
-  const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+  const auto* entry = fs_->tile.tile_storage_plan->FindTileVarAlloc(tile_var.get());
+  const auto& phis = fs_->tile.tile_storage_plan->if_return_tile_allocs;
   const auto phi = phis.find(tile_var.get());
   INTERNAL_CHECK_SPAN(entry || phi != phis.end(), tile_var->span_)
       << "Internal error: missing tile allocation plan for " << tile_var->name_hint_;
@@ -2462,22 +2467,23 @@ std::string PTOCodegen::GetIndent() const { return std::string(static_cast<size_
 
 void PTOCodegen::IncreaseIndent() {
   indent_level_++;
-  const size_t scope = ++fs_.next_tile_alloc_scope;
-  fs_.tile_alloc_scope_stack.push_back(scope);
-  fs_.active_tile_alloc_scopes.insert(scope);
+  const size_t scope = ++fs_->tile.next_tile_alloc_scope;
+  fs_->tile.tile_alloc_scope_stack.push_back(scope);
+  fs_->tile.active_tile_alloc_scopes.insert(scope);
 }
 
 void PTOCodegen::DecreaseIndent() {
-  INTERNAL_CHECK(fs_.tile_alloc_scope_stack.size() > 1) << "Internal error: unbalanced MLIR region exit";
-  fs_.active_tile_alloc_scopes.erase(fs_.tile_alloc_scope_stack.back());
-  fs_.tile_alloc_scope_stack.pop_back();
+  INTERNAL_CHECK(fs_->tile.tile_alloc_scope_stack.size() > 1)
+      << "Internal error: unbalanced MLIR region exit";
+  fs_->tile.active_tile_alloc_scopes.erase(fs_->tile.tile_alloc_scope_stack.back());
+  fs_->tile.tile_alloc_scope_stack.pop_back();
   indent_level_--;
 }
 
 std::string PTOCodegen::GetOrEmitConstant(int64_t value, DataType dt) {
   auto key = std::make_pair(value, dt.Code());
-  auto it = fs_.emitted_numeric_constants.find(key);
-  if (it != fs_.emitted_numeric_constants.end()) return it->second;
+  auto it = fs_->core.emitted_numeric_constants.find(key);
+  if (it != fs_->core.emitted_numeric_constants.end()) return it->second;
 
   std::string mlir_type = GetTypeString(dt);
   // MLIR's arith.constant requires signless integer return types (upstream
@@ -2500,8 +2506,8 @@ std::string PTOCodegen::GetOrEmitConstant(int64_t value, DataType dt) {
   }
 
   std::string name;
-  if (!fs_.used_ssa_names.count(ssa_id)) {
-    fs_.used_ssa_names.insert(ssa_id);
+  if (!fs_->core.used_ssa_names.count(ssa_id)) {
+    fs_->core.used_ssa_names.insert(ssa_id);
     name = "%" + ssa_id;
   } else {
     name = NewTemp();
@@ -2509,15 +2515,16 @@ std::string PTOCodegen::GetOrEmitConstant(int64_t value, DataType dt) {
 
   if (is_unsigned) {
     std::string signless_name = NewTemp();
-    fs_.constants_section << fs_.constants_indent << signless_name << " = arith.constant " << value << " : "
-                          << signless_type << "\n";
-    fs_.constants_section << fs_.constants_indent << name << " = builtin.unrealized_conversion_cast "
-                          << signless_name << " : " << signless_type << " to " << mlir_type << "\n";
+    fs_->core.constants_section << fs_->core.constants_indent << signless_name << " = arith.constant "
+                                << value << " : " << signless_type << "\n";
+    fs_->core.constants_section << fs_->core.constants_indent << name
+                                << " = builtin.unrealized_conversion_cast " << signless_name << " : "
+                                << signless_type << " to " << mlir_type << "\n";
   } else {
-    fs_.constants_section << fs_.constants_indent << name << " = arith.constant " << value << " : "
-                          << mlir_type << "\n";
+    fs_->core.constants_section << fs_->core.constants_indent << name << " = arith.constant " << value
+                                << " : " << mlir_type << "\n";
   }
-  fs_.emitted_numeric_constants[key] = name;
+  fs_->core.emitted_numeric_constants[key] = name;
   return name;
 }
 
@@ -2525,31 +2532,31 @@ std::string PTOCodegen::GetOrEmitConstant(double value, DataType dt) {
   int64_t bits;
   std::memcpy(&bits, &value, sizeof(bits));
   auto key = std::make_pair(bits, dt.Code());
-  auto it = fs_.emitted_numeric_constants.find(key);
-  if (it != fs_.emitted_numeric_constants.end()) return it->second;
+  auto it = fs_->core.emitted_numeric_constants.find(key);
+  if (it != fs_->core.emitted_numeric_constants.end()) return it->second;
 
   std::string mlir_type = GetTypeString(dt);
   std::string ssa_id = "cst";
-  if (!fs_.emitted_numeric_constants.empty()) {
-    ssa_id += "_" + std::to_string(fs_.emitted_numeric_constants.size());
+  if (!fs_->core.emitted_numeric_constants.empty()) {
+    ssa_id += "_" + std::to_string(fs_->core.emitted_numeric_constants.size());
   }
   std::string name;
-  if (!fs_.used_ssa_names.count(ssa_id)) {
-    fs_.used_ssa_names.insert(ssa_id);
+  if (!fs_->core.used_ssa_names.count(ssa_id)) {
+    fs_->core.used_ssa_names.insert(ssa_id);
     name = "%" + ssa_id;
   } else {
     name = NewTemp();
   }
-  fs_.constants_section << fs_.constants_indent << name << " = arith.constant "
-                        << FormatFloatConstant(value, dt) << " : " << mlir_type << "\n";
-  fs_.emitted_numeric_constants[key] = name;
+  fs_->core.constants_section << fs_->core.constants_indent << name << " = arith.constant "
+                              << FormatFloatConstant(value, dt) << " : " << mlir_type << "\n";
+  fs_->core.emitted_numeric_constants[key] = name;
   return name;
 }
 
 std::string PTOCodegen::GetTileBufForMemRef(const MemRefPtr& memref) const {
   INTERNAL_CHECK(memref != nullptr) << "Internal error: null MemRef passed to GetTileBufForMemRef";
-  auto it = fs_.memref_to_mlir.find(memref->base_.get());
-  INTERNAL_CHECK_SPAN(it != fs_.memref_to_mlir.end(), memref->span_)
+  auto it = fs_->tile.memref_to_mlir.find(memref->base_.get());
+  INTERNAL_CHECK_SPAN(it != fs_->tile.memref_to_mlir.end(), memref->span_)
       << "Internal error: no MLIR mapping for MemRef base '" << memref->base_->name_hint_ << "'";
   return it->second;
 }
@@ -2557,22 +2564,22 @@ std::string PTOCodegen::GetTileBufForMemRef(const MemRefPtr& memref) const {
 bool PTOCodegen::IsParameterBackedTile(const std::shared_ptr<const ir::TileType>& tile_type) const {
   // Pipe-owned handles can legitimately omit MemRef; they are not Tile
   // parameters and must continue through their existing handle-based path.
-  if (!fs_.tile_storage_plan || !tile_type || !tile_type->memref_) return false;
+  if (!fs_->tile.tile_storage_plan || !tile_type || !tile_type->memref_) return false;
   auto memref = *tile_type->memref_;
-  return memref && fs_.tile_storage_plan->IsParameterBackedBase(memref->base_.get());
+  return memref && fs_->tile.tile_storage_plan->IsParameterBackedBase(memref->base_.get());
 }
 
 std::string PTOCodegen::AllocNewTileBuf(const std::string& tile_buf_type_string, const std::string& name_hint,
                                         const std::string& addr_ssa, const std::string& valid_row_ssa,
                                         const std::string& valid_col_ssa) {
   std::string name = NewNamedTemp(name_hint);
-  fs_.extra_alloc_tiles.push_back(
-      FunctionState::ExtraAllocTile{name, tile_buf_type_string, addr_ssa, valid_row_ssa, valid_col_ssa});
-  fs_.ssa_to_tile_buf_type[name] = tile_buf_type_string;
+  fs_->tile.extra_alloc_tiles.push_back(FunctionState::TileStorageState::ExtraAllocTile{
+      name, tile_buf_type_string, addr_ssa, valid_row_ssa, valid_col_ssa});
+  fs_->tile.ssa_to_tile_buf_type[name] = tile_buf_type_string;
   // Head declarations are ordinary allocations too; branch producers may
   // reuse this handle without going through EmitAllocTileForVar again.
   RegisterMutableTileName(name);
-  fs_.tile_alloc_scope[name] = 0;
+  fs_->tile.tile_alloc_scope[name] = 0;
   return name;
 }
 
@@ -2580,21 +2587,21 @@ std::string PTOCodegen::TryGetSharedTileBufHandle(const std::shared_ptr<const ir
                                                   const std::string& expected_type,
                                                   const ir::VarPtr& then_value,
                                                   const ir::VarPtr& else_value) const {
-  if (emit_tile_addr_ || !fs_.tile_storage_plan || !tile_type || !tile_type->memref_.has_value()) {
+  if (emit_tile_addr_ || !fs_->tile.tile_storage_plan || !tile_type || !tile_type->memref_.has_value()) {
     return "";
   }
   auto memref = ir::GetDefinedMemRef(tile_type);
   const std::string ident = MemRefIdentityKey(memref);
-  const auto& groups = fs_.tile_storage_plan->identity_to_group;
+  const auto& groups = fs_->tile.tile_storage_plan->identity_to_group;
   const auto it = groups.find(ident);
   if (it == groups.end()) return "";
-  const auto& canonical = fs_.storage_group_names[it->second];
+  const auto& canonical = fs_->tile.storage_group_names[it->second];
   // A mixed-type identity must never re-type the shared SSA. A view also
   // requires exact common yield identity, rather than just shared storage.
   // Its definition must dominate this if: function-wide emitted-name dedup
   // contains allocations from completed sibling regions, which cannot be reused.
   // Before declaration, the pre-populated type may come from another alias.
-  if (fs_.tile_storage_plan->IsMixedTypeIdentity(ident) || fs_.tile_view_scope.count(canonical)) {
+  if (fs_->tile.tile_storage_plan->IsMixedTypeIdentity(ident) || fs_->tile.tile_view_scope.count(canonical)) {
     const auto memory_space = tile_type->GetMemorySpace();
     if (!memory_space.has_value()) return "";
     // InitMemRef may inherit only the then arm's storage. That does not prove
@@ -2609,8 +2616,8 @@ std::string PTOCodegen::TryGetSharedTileBufHandle(const std::shared_ptr<const ir
           MemRefIdentityKey(ir::GetDefinedMemRef(value_tile)) != ident) {
         return "";
       }
-      auto source = fs_.var_to_mlir.find(GetVarKey(value));
-      if (source == fs_.var_to_mlir.end()) return "";
+      auto source = fs_->core.var_to_mlir.find(GetVarKey(value));
+      if (source == fs_->core.var_to_mlir.end()) return "";
       if (shared_handle.empty()) {
         shared_handle = source->second;
       } else if (shared_handle != source->second) {
@@ -2629,97 +2636,100 @@ std::string PTOCodegen::TryGetSharedTileBufHandle(const std::shared_ptr<const ir
 }
 
 bool PTOCodegen::HasDominatingTileDescriptor(const std::string& name) const {
-  const auto alloc_scope = fs_.tile_alloc_scope.find(name);
-  const auto view_scope = fs_.tile_view_scope.find(name);
-  return (alloc_scope != fs_.tile_alloc_scope.end() &&
-          fs_.active_tile_alloc_scopes.count(alloc_scope->second)) ||
-         (view_scope != fs_.tile_view_scope.end() && fs_.active_tile_alloc_scopes.count(view_scope->second));
+  const auto alloc_scope = fs_->tile.tile_alloc_scope.find(name);
+  const auto view_scope = fs_->tile.tile_view_scope.find(name);
+  return (alloc_scope != fs_->tile.tile_alloc_scope.end() &&
+          fs_->tile.active_tile_alloc_scopes.count(alloc_scope->second)) ||
+         (view_scope != fs_->tile.tile_view_scope.end() &&
+          fs_->tile.active_tile_alloc_scopes.count(view_scope->second));
 }
 
 void PTOCodegen::DeclareTileBufAtHead(const std::string& ssa_name, const TileAllocSpec& spec,
                                       const ir::Span& span) {
   // Both arms may yield the same dominating view. Its SSA is already defined
   // by the view op; reuse it without staging a second alloc_tile or copying it.
-  if (fs_.tile_view_scope.count(ssa_name)) {
+  if (fs_->tile.tile_view_scope.count(ssa_name)) {
     INTERNAL_CHECK_SPAN(HasDominatingTileDescriptor(ssa_name), span)
         << "Internal error: shared view must dominate if";
     return;
   }
-  if (!fs_.emitted_tile_alloc_names.insert(ssa_name).second) {
+  if (!fs_->tile.emitted_tile_alloc_names.insert(ssa_name).second) {
     return;  // already declared — in the head, or inline earlier in the body
   }
   const auto fields = EmitAllocTileOperands(spec, &span);
-  fs_.extra_alloc_tiles.push_back(FunctionState::ExtraAllocTile{ssa_name, fields.type_str, fields.addr_ssa,
-                                                                fields.valid_row_ssa, fields.valid_col_ssa});
+  fs_->tile.extra_alloc_tiles.push_back(FunctionState::TileStorageState::ExtraAllocTile{
+      ssa_name, fields.type_str, fields.addr_ssa, fields.valid_row_ssa, fields.valid_col_ssa});
   RegisterTileBufType(ssa_name, fields.type_str, fields.tile_type);
   RegisterMutableTileName(ssa_name);
-  fs_.tile_alloc_scope[ssa_name] = 0;
+  fs_->tile.tile_alloc_scope[ssa_name] = 0;
 }
 
-void PTOCodegen::SetCurrentResultBuf(const std::string& buf) { fs_.current_result_buf = buf; }
+void PTOCodegen::SetCurrentResultBuf(const std::string& buf) { fs_->tile.current_result_buf = buf; }
 
 void PTOCodegen::RegisterTileBufType(const std::string& ssa_name, const std::string& type_string,
                                      const std::shared_ptr<const ir::TileType>& tile_type) {
-  fs_.ssa_to_tile_buf_type[ssa_name] = type_string;
-  if (tile_type) fs_.ssa_to_tile_type[ssa_name] = tile_type;
+  fs_->tile.ssa_to_tile_buf_type[ssa_name] = type_string;
+  if (tile_type) fs_->tile.ssa_to_tile_type[ssa_name] = tile_type;
 }
 
 std::string PTOCodegen::GetSSATileBufType(const std::string& ssa_name) const {
-  auto it = fs_.ssa_to_tile_buf_type.find(ssa_name);
-  return it != fs_.ssa_to_tile_buf_type.end() ? it->second : std::string{};
+  auto it = fs_->tile.ssa_to_tile_buf_type.find(ssa_name);
+  return it != fs_->tile.ssa_to_tile_buf_type.end() ? it->second : std::string{};
 }
 
 void PTOCodegen::RegisterTileViewName(const std::string& ssa_name, const std::string& reshape_source) {
-  if (auto view = fs_.c2v_views.find(reshape_source); view != fs_.c2v_views.end()) {
-    const auto target = fs_.ssa_to_tile_type.find(ssa_name);
-    if (target != fs_.ssa_to_tile_type.end()) {
+  if (auto view = fs_->cross_core.c2v_views.find(reshape_source); view != fs_->cross_core.c2v_views.end()) {
+    const auto target = fs_->tile.ssa_to_tile_type.find(ssa_name);
+    if (target != fs_->tile.ssa_to_tile_type.end()) {
       const auto& layout = target->second->tile_view_;
       if (!layout ||
           (layout->blayout == ir::TileLayout::row_major && layout->slayout == ir::TileLayout::none_box &&
            layout->compact == ir::CompactMode::null)) {
-        fs_.c2v_views[ssa_name] = view->second;
+        fs_->cross_core.c2v_views[ssa_name] = view->second;
       }
     }
   }
   // Fresh views define SSA descriptors but are not alloc_tile declarations.
   // Keep their dominance separate so allocation hoisting cannot redeclare a
   // view at the function head. Address-backed views keep their alloc scope.
-  if (!fs_.tile_alloc_scope.count(ssa_name)) {
-    fs_.tile_view_scope.try_emplace(ssa_name, fs_.tile_alloc_scope_stack.back());
+  if (!fs_->tile.tile_alloc_scope.count(ssa_name)) {
+    fs_->tile.tile_view_scope.try_emplace(ssa_name, fs_->tile.tile_alloc_scope_stack.back());
   }
-  const auto source = fs_.tile_view_names.find(reshape_source);
-  fs_.tile_view_names[ssa_name] = source != fs_.tile_view_names.end()
-                                      ? source->second
-                                      : (reshape_source.empty() ? ssa_name : reshape_source);
+  const auto source = fs_->tile.tile_view_names.find(reshape_source);
+  fs_->tile.tile_view_names[ssa_name] = source != fs_->tile.tile_view_names.end()
+                                            ? source->second
+                                            : (reshape_source.empty() ? ssa_name : reshape_source);
 }
 
 bool PTOCodegen::IsTileViewName(const std::string& ssa_name) const {
-  return fs_.tile_view_names.count(ssa_name) > 0;
+  return fs_->tile.tile_view_names.count(ssa_name) > 0;
 }
 
 void PTOCodegen::RequireNZInsertSourceAlignment(const std::string& ssa_name, const ir::Span& span,
                                                 int64_t column_block) {
-  fs_.nz_insert_sources.emplace(ssa_name, FunctionState::NZInsertAlignment{column_block, span});
+  fs_->shape.nz_insert_sources.emplace(
+      ssa_name, FunctionState::TileShapeCheckState::NZInsertAlignment{column_block, span});
 }
 
 void PTOCodegen::RequireNZInsertShape(const std::string& ssa_name, NZInsertShape requirement) {
-  fs_.scaled_insert_shapes.push_back({ssa_name, std::move(requirement), fs_.shape_position});
+  fs_->shape.scaled_insert_shapes.push_back({ssa_name, std::move(requirement), fs_->shape.shape_position});
 }
 
 void PTOCodegen::RecordTileValidShapeUpdate(const std::string& ssa_name, const ir::ExprPtr& rows,
                                             const ir::ExprPtr& cols) {
-  RecordWindowEmptiness(fs_.descriptor_update_emptiness, ssa_name, {rows, cols});
+  RecordWindowEmptiness(fs_->shape.descriptor_update_emptiness, ssa_name, {rows, cols});
   RecordTileShapeDefinition(ssa_name, {rows, cols});
 }
 
 void PTOCodegen::RecordTileShapeDefinition(const std::string& descriptor, std::vector<ir::ExprPtr> shape) {
-  fs_.shape_nodes.push_back({descriptor, std::move(shape), {fs_.shape_position}});
-  fs_.shape_position = fs_.shape_nodes.size() - 1;
+  fs_->shape.shape_nodes.push_back({descriptor, std::move(shape), {fs_->shape.shape_position}});
+  fs_->shape.shape_position = fs_->shape.shape_nodes.size() - 1;
 }
 
 void PTOCodegen::RequireFixpipeMoveShape(const ir::ExprPtr& acc, const ir::Span& span) {
-  fs_.writeback_shapes.push_back(
-      {GetExprAsCode(acc), ir::GetValidShape(As<ir::TileType>(acc->GetType())), span, fs_.shape_position});
+  fs_->shape.writeback_shapes.push_back({GetExprAsCode(acc),
+                                         ir::GetValidShape(As<ir::TileType>(acc->GetType())), span,
+                                         fs_->shape.shape_position});
 }
 
 std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::string& descriptor,
@@ -2732,7 +2742,7 @@ std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::strin
     const size_t current = pending.back();
     pending.pop_back();
     if (!visited.insert(current).second) continue;
-    const auto& node = fs_.shape_nodes[current];
+    const auto& node = fs_->shape.shape_nodes[current];
     if (node.descriptor == descriptor) {
       // This definition supersedes earlier writes to the same descriptor on this path.
       definitions.push_back(current);
@@ -2740,7 +2750,7 @@ std::vector<size_t> PTOCodegen::GetReachingTileShapeDefinitions(const std::strin
       // The codegen-time query must also consider unfinished loop backedges.
       // A dominating update in this iteration stops the walk before the header.
       if (has_undefined_path &&
-          (node.predecessors.empty() || fs_.cube_shape_open_loop_headers.count(current))) {
+          (node.predecessors.empty() || fs_->shape.cube_shape_open_loop_headers.count(current))) {
         *has_undefined_path = true;
       }
       pending.insert(pending.end(), node.predecessors.begin(), node.predecessors.end());
@@ -2753,17 +2763,18 @@ std::shared_ptr<const ir::TileType> PTOCodegen::GetStaticCubeOperandType(const i
   auto tile = As<ir::TileType>(operand->GetType());
   if (!tile) return nullptr;
   const auto ref = tile->memref_.value_or(nullptr);
-  const bool may_be_mutated =
-      fs_.has_unbound_validity_update || (ref && fs_.cube_validity_mutated_bases.count(ref->base_.get()));
+  const bool may_be_mutated = fs_->shape.has_unbound_validity_update ||
+                              (ref && fs_->shape.cube_validity_mutated_bases.count(ref->base_.get()));
   auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   if (may_be_mutated) {
     bool undefined = false;
     const auto definitions =
-        GetReachingTileShapeDefinitions(GetExprAsCode(operand), fs_.shape_position, &undefined);
+        GetReachingTileShapeDefinitions(GetExprAsCode(operand), fs_->shape.shape_position, &undefined);
     if (undefined || definitions.empty()) return nullptr;
-    view.valid_shape = fs_.shape_nodes[definitions.front()].shape;
+    view.valid_shape = fs_->shape.shape_nodes[definitions.front()].shape;
     for (size_t pos : definitions) {
-      if (!ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape, fs_.shape_nodes[pos].shape)) {
+      if (!ir::tile_view_semantics::ShapeExprListsEquivalent(view.valid_shape,
+                                                             fs_->shape.shape_nodes[pos].shape)) {
         return nullptr;
       }
     }
@@ -2777,10 +2788,11 @@ std::shared_ptr<const ir::TileType> PTOCodegen::GetStaticCubeOperandType(const i
 }
 
 void PTOCodegen::ValidateFixpipeWritebackShapes() const {
-  for (const auto& move : fs_.writeback_shapes) {
+  for (const auto& move : fs_->shape.writeback_shapes) {
     for (const size_t pos : GetReachingTileShapeDefinitions(move.descriptor, move.position)) {
-      CHECK_SPAN(ir::tile_view_semantics::ShapeExprListsEquivalent(fs_.shape_nodes[pos].shape, move.expected),
-                 move.span)
+      CHECK_SPAN(
+          ir::tile_view_semantics::ShapeExprListsEquivalent(fs_->shape.shape_nodes[pos].shape, move.expected),
+          move.span)
           << "FIXPIPE writeback requires the live Acc valid shape to match the source handle; "
              "pass the handle returned by tile.set_validshape";
     }
@@ -2788,10 +2800,10 @@ void PTOCodegen::ValidateFixpipeWritebackShapes() const {
 }
 
 void PTOCodegen::ValidateFixpipeInsertShapes() const {
-  for (const auto& insert : fs_.scaled_insert_shapes) {
+  for (const auto& insert : fs_->shape.scaled_insert_shapes) {
     const auto& req = insert.requirement;
     for (const size_t pos : GetReachingTileShapeDefinitions(insert.descriptor, insert.position)) {
-      const auto& shape = fs_.shape_nodes[pos].shape;
+      const auto& shape = fs_->shape.shape_nodes[pos].shape;
       INTERNAL_CHECK_SPAN(shape.size() == 2, req.span) << "Internal error: expected rank-2 Acc shape";
       const auto width = As<ir::ConstInt>(shape[1]);
       CHECK_SPAN(width && width->value_ % req.column_block == 0, req.span)
@@ -2809,11 +2821,11 @@ void PTOCodegen::ValidateFixpipeInsertShapes() const {
 }
 
 void PTOCodegen::RegisterMutableTileName(const std::string& ssa_name) {
-  fs_.mutable_tile_names.insert(ssa_name);
+  fs_->tile.mutable_tile_names.insert(ssa_name);
 }
 
 bool PTOCodegen::IsMutableTileName(const std::string& ssa_name) const {
-  return fs_.mutable_tile_names.count(ssa_name) > 0;
+  return fs_->tile.mutable_tile_names.count(ssa_name) > 0;
 }
 
 std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
@@ -2823,41 +2835,67 @@ std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
     const auto update = updates.find(key);
     return update != updates.end() && update->second != empty;
   };
-  if (may_change(fs_.descriptor_update_emptiness, descriptor) ||
-      (fs_.inside_repeating_shape_loop && fs_.tile_storage_plan &&
-       may_change(fs_.tile_storage_plan->valid_shape_update_emptiness, dtype.Code()))) {
+  if (may_change(fs_->shape.descriptor_update_emptiness, descriptor) ||
+      (fs_->shape.inside_repeating_shape_loop && fs_->tile.tile_storage_plan &&
+       may_change(fs_->tile.tile_storage_plan->valid_shape_update_emptiness, dtype.Code()))) {
     return std::nullopt;
   }
   return empty;
 }
 
 void PTOCodegen::RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe) {
-  fs_.tpop_tile_names.insert(ssa_name);
-  auto type = fs_.ssa_to_tile_type.find(ssa_name);
-  if (c2v_pipe >= 0 && separate_vf_ && type != fs_.ssa_to_tile_type.end()) {
+  fs_->tile.tpop_tile_names.insert(ssa_name);
+  auto type = fs_->tile.ssa_to_tile_type.find(ssa_name);
+  if (c2v_pipe >= 0 && separate_vf_ && type != fs_->tile.ssa_to_tile_type.end()) {
     const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*type->second);
     if (layout.blayout == ir::TileLayout::row_major && layout.slayout == ir::TileLayout::none_box &&
         layout.compact == ir::CompactMode::null) {
-      fs_.c2v_views[ssa_name] = {ssa_name, c2v_pipe, 0};
+      fs_->cross_core.c2v_views[ssa_name] = {ssa_name, c2v_pipe, 0};
     }
   }
 }
 
+void PTOCodegen::RecordExplicitPipeFlag() { fs_->tile.has_explicit_pipe_flags = true; }
+
+void PTOCodegen::RecordManualBufferToken() { fs_->tile.has_manual_buffer_tokens = true; }
+
+void PTOCodegen::RecordVecReservation(const std::string& handle, int base, int size) {
+  fs_->cross_core.vec_reservations[handle] = {base, static_cast<int64_t>(base) + size};
+}
+
+void PTOCodegen::RecordC2VByteQuantPipe(int pipe_id) { fs_->cross_core.c2v_byte_quant_pipes.insert(pipe_id); }
+
+bool PTOCodegen::IsC2VByteQuantPipe(int pipe_id) const {
+  return fs_->cross_core.c2v_byte_quant_pipes.count(pipe_id);
+}
+
+void PTOCodegen::RecordC2VPipeDtype(int pipe_id, DataType dtype) {
+  fs_->cross_core.c2v_payload_dtypes.insert_or_assign(pipe_id, dtype);
+}
+
+std::optional<DataType> PTOCodegen::GetC2VPipeDtype(int pipe_id) const {
+  auto found = fs_->cross_core.c2v_payload_dtypes.find(pipe_id);
+  if (found == fs_->cross_core.c2v_payload_dtypes.end()) {
+    return std::nullopt;
+  }
+  return found->second;
+}
+
 void PTOCodegen::RecordC2VBuffer(int pipe, const std::string& handle, int slot_size, int slot_count) {
-  const auto it = fs_.vec_reservations.find(handle);
-  if (it != fs_.vec_reservations.end() && slot_count > 0 &&
+  const auto it = fs_->cross_core.vec_reservations.find(handle);
+  if (it != fs_->cross_core.vec_reservations.end() && slot_count > 0 &&
       static_cast<int64_t>(slot_size) * slot_count <= it->second.second - it->second.first) {
-    fs_.c2v_buffers[pipe] = {it->second, slot_size};
+    fs_->cross_core.c2v_buffers[pipe] = {it->second, slot_size};
   } else {
-    fs_.c2v_buffers.erase(pipe);
+    fs_->cross_core.c2v_buffers.erase(pipe);
   }
 }
 
 bool PTOCodegen::IsLocallyBoundTileName(const std::string& ssa_name) const {
-  const auto source = fs_.tile_view_names.find(ssa_name);
-  const auto& root = source == fs_.tile_view_names.end() ? ssa_name : source->second;
-  return IsMutableTileName(root) || fs_.tpop_tile_names.count(root) > 0 ||
-         fs_.locally_bound_subview_names.count(root) > 0;
+  const auto source = fs_->tile.tile_view_names.find(ssa_name);
+  const auto& root = source == fs_->tile.tile_view_names.end() ? ssa_name : source->second;
+  return IsMutableTileName(root) || fs_->tile.tpop_tile_names.count(root) > 0 ||
+         fs_->tile.locally_bound_subview_names.count(root) > 0;
 }
 
 void PTOCodegen::EmitCubeGuard(const std::string& predicate, const std::string& reason) {
@@ -2916,8 +2954,9 @@ void PTOCodegen::CheckCubeInstruction(const ir::CallPtr& op, size_t lhs, size_t 
         addr = next;
         root = view->source_ssa;
       }
-      auto it = fs_.ssa_to_tile_type.find(root);
-      if (emit_tile_addr_ && it != fs_.ssa_to_tile_type.end() && it->second->memref_.value_or(nullptr)) {
+      auto it = fs_->tile.ssa_to_tile_type.find(root);
+      if (emit_tile_addr_ && it != fs_->tile.ssa_to_tile_type.end() &&
+          it->second->memref_.value_or(nullptr)) {
         const auto base = ir::GetDefinedMemRef(it->second)->byte_offset_;
         const auto sum = NewTemp();
         Emit(sum + " = arith.addi " + addr + ", " + EmitCastToI64(base, GetExprAsCode(base)) + " : i64");
@@ -3099,8 +3138,8 @@ PTOCodegen::TupleOutput PTOCodegen::PrepareTileDestination(const ir::VarPtr& var
   TupleOutput output{storage, GetSSATileBufType(storage), var, tile_type};
   if (emit_tile_addr_) return output;
 
-  const auto actual = fs_.ssa_to_tile_type.find(storage);
-  INTERNAL_CHECK_SPAN(actual != fs_.ssa_to_tile_type.end(), var->span_)
+  const auto actual = fs_->tile.ssa_to_tile_type.find(storage);
+  INTERNAL_CHECK_SPAN(actual != fs_->tile.ssa_to_tile_type.end(), var->span_)
       << "Internal error: missing physical type for tile destination " << storage;
   const auto src = ExtractTileTypeInfo(*actual->second, GetTypeString(actual->second->dtype_));
   const auto dst = ExtractTileTypeInfo(*tile_type, GetTypeString(tile_type->dtype_));
@@ -3146,7 +3185,7 @@ PTOCodegen::TupleOutput PTOCodegen::PrepareTileDestination(const ir::VarPtr& var
 
 void PTOCodegen::RegisterSubviewMaterialization(const std::string& subview_ssa,
                                                 const SubviewMaterializationInfo& info) {
-  fs_.subview_materializations[subview_ssa] = info;
+  fs_->tile.subview_materializations[subview_ssa] = info;
   // Definitions precede uses, so cache contiguous ancestry as each subview is
   // emitted. Cropping columns across multiple rows retains the parent's pitch;
   // reshaping that descriptor to the packed window size is illegal in PTOAS.
@@ -3156,40 +3195,40 @@ void PTOCodegen::RegisterSubviewMaterialization(const std::string& subview_ssa,
   const bool contiguous = info.view_rows == 1 || (info.source_cols > 0 && info.view_cols == info.source_cols);
   // A flattened VF address can describe dense windows with a known start.
   // Preserve the receive itself so aliases use the same symbolic VMI pointer.
-  auto parent = fs_.c2v_views.find(info.source_ssa);
-  if (contiguous && parent != fs_.c2v_views.end() && info.source_cols > 0) {
+  auto parent = fs_->cross_core.c2v_views.find(info.source_ssa);
+  if (contiguous && parent != fs_->cross_core.c2v_views.end() && info.source_cols > 0) {
     const auto row = As<ir::ConstInt>(info.row_offset);
     const auto col = As<ir::ConstInt>(info.col_offset);
     int64_t elements;
     if (row && col && row->value_ >= 0 && col->value_ >= 0 &&
         !__builtin_mul_overflow(row->value_, info.source_cols, &elements) &&
         !__builtin_add_overflow(elements, col->value_, &elements)) {
-      const auto& type = fs_.ssa_to_tile_type.at(info.source_ssa);
+      const auto& type = fs_->tile.ssa_to_tile_type.at(info.source_ssa);
       auto bytes = ir::storage_size::StaticLogicalOffsetToByte(elements, type->dtype_);
       if (bytes &&
           *bytes <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max() - parent->second.byte_offset)) {
-        fs_.c2v_views[subview_ssa] = {parent->second.received, parent->second.pipe,
-                                      parent->second.byte_offset + static_cast<int64_t>(*bytes)};
+        fs_->cross_core.c2v_views[subview_ssa] = {parent->second.received, parent->second.pipe,
+                                                  parent->second.byte_offset + static_cast<int64_t>(*bytes)};
       }
     }
   }
   if (contiguous && IsLocallyBoundTileName(info.source_ssa)) {
-    fs_.locally_bound_subview_names.insert(subview_ssa);
+    fs_->tile.locally_bound_subview_names.insert(subview_ssa);
   } else {
-    fs_.locally_bound_subview_names.erase(subview_ssa);
+    fs_->tile.locally_bound_subview_names.erase(subview_ssa);
   }
 }
 
 PTOCodegen::SubviewMaterializationInfo* PTOCodegen::GetSubviewMaterialization(
     const std::string& subview_ssa) {
-  auto it = fs_.subview_materializations.find(subview_ssa);
-  return it != fs_.subview_materializations.end() ? &it->second : nullptr;
+  auto it = fs_->tile.subview_materializations.find(subview_ssa);
+  return it != fs_->tile.subview_materializations.end() ? &it->second : nullptr;
 }
 
 const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::GetSubviewMaterialization(
     const std::string& subview_ssa) const {
-  auto it = fs_.subview_materializations.find(subview_ssa);
-  return it != fs_.subview_materializations.end() ? &it->second : nullptr;
+  auto it = fs_->tile.subview_materializations.find(subview_ssa);
+  return it != fs_->tile.subview_materializations.end() ? &it->second : nullptr;
 }
 
 const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::FindSubviewAncestor(
@@ -3199,28 +3238,42 @@ const PTOCodegen::SubviewMaterializationInfo* PTOCodegen::FindSubviewAncestor(
   // chains, including fixed-address reshapes whose own alloc_tile is emitted.
   // Keep the regular materialization lookup exact; consumers that need the
   // ancestor's pitch must opt in to following this alias.
-  const auto origin = fs_.tile_view_names.find(ssa_name);
-  return origin == fs_.tile_view_names.end() ? nullptr : GetSubviewMaterialization(origin->second);
+  const auto origin = fs_->tile.tile_view_names.find(ssa_name);
+  return origin == fs_->tile.tile_view_names.end() ? nullptr : GetSubviewMaterialization(origin->second);
 }
 
 bool PTOCodegen::HasPhysicalSubviewBacking(const std::string& ssa_name) const {
-  if (FindSubviewAncestor(ssa_name) || fs_.subview_ssas.count(ssa_name)) return true;
-  const auto origin = fs_.tile_view_names.find(ssa_name);
-  return origin != fs_.tile_view_names.end() && fs_.subview_ssas.count(origin->second) > 0;
+  if (FindSubviewAncestor(ssa_name) || fs_->tile.subview_ssas.count(ssa_name)) return true;
+  const auto origin = fs_->tile.tile_view_names.find(ssa_name);
+  return origin != fs_->tile.tile_view_names.end() && fs_->tile.subview_ssas.count(origin->second) > 0;
 }
 
 void PTOCodegen::RecordGMSlotBufferSSA(const std::string& ssa, const DataType& dtype) {
   CHECK(dtype == DataType::FP32) << "__gm_pipe_buffer must use FP32 elements, got " << dtype.ToString();
-  fs_.gm_slot_buffer_ssa = ssa;
-  fs_.gm_slot_buffer_dtype = dtype;
+  fs_->cross_core.gm_slot_buffer_ssa = ssa;
+  fs_->cross_core.gm_slot_buffer_dtype = dtype;
 }
 
-std::string PTOCodegen::GetGMSlotBufferSSA() const { return fs_.gm_slot_buffer_ssa; }
+std::string PTOCodegen::GetGMSlotBufferSSA() const { return fs_->cross_core.gm_slot_buffer_ssa; }
+
+std::string PTOCodegen::GetSdmaWorkspaceArgSSA() const { return fs_->abi.sdma_workspace_arg_ssa; }
+
+std::string PTOCodegen::GetL2CacheOffsetArgSSA() const { return fs_->abi.l2_cache_offset_arg; }
+
+std::string PTOCodegen::GetDeferredCompletionRawArgsSSA() const {
+  return fs_->abi.deferred_completion_raw_args_ssa;
+}
+
+std::string PTOCodegen::GetSpmdBlockIdxArgSSA() const { return fs_->abi.spmd_block_idx_arg; }
+
+std::string PTOCodegen::GetSpmdBlockNumArgSSA() const { return fs_->abi.spmd_block_num_arg; }
+
+std::string PTOCodegen::GetSpmdSubblockIdxArgSSA() const { return fs_->abi.spmd_subblock_idx_arg; }
 
 std::string PTOCodegen::GetCommCtxSSAFor(const ir::Var* dist_var) const {
   if (dist_var == nullptr) return "";
-  auto it = fs_.dist_tensor_to_ctx.find(dist_var);
-  if (it != fs_.dist_tensor_to_ctx.end()) return it->second;
+  auto it = fs_->abi.dist_tensor_to_ctx.find(dist_var);
+  if (it != fs_->abi.dist_tensor_to_ctx.end()) return it->second;
   if (auto iter_arg = dynamic_cast<const ir::IterArg*>(dist_var)) {
     if (auto init_var = AsVarLike(iter_arg->initValue_)) return GetCommCtxSSAFor(init_var.get());
   }
@@ -3229,17 +3282,17 @@ std::string PTOCodegen::GetCommCtxSSAFor(const ir::Var* dist_var) const {
 
 void PTOCodegen::RegisterCommCtxFor(const ir::VarPtr& dist_var, const std::string& ctx_ssa) {
   if (!dist_var || ctx_ssa.empty()) return;
-  fs_.dist_tensor_to_ctx[GetVarKey(dist_var)] = ctx_ssa;
+  fs_->abi.dist_tensor_to_ctx[GetVarKey(dist_var)] = ctx_ssa;
 }
 
 std::string PTOCodegen::GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask) {
-  if (fs_.gm_slot_buffer_ssa.empty()) {
+  if (fs_->cross_core.gm_slot_buffer_ssa.empty()) {
     return "";
   }
 
   const auto key = std::make_pair(pipe_id, dir_mask);
-  auto it = fs_.gm_slot_buffer_region_by_pipe.find(key);
-  if (it != fs_.gm_slot_buffer_region_by_pipe.end()) {
+  auto it = fs_->cross_core.gm_slot_buffer_region_by_pipe.find(key);
+  if (it != fs_->cross_core.gm_slot_buffer_region_by_pipe.end()) {
     return it->second;
   }
 
@@ -3249,36 +3302,37 @@ std::string PTOCodegen::GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask) {
       << dir_mask;
   const int64_t byte_offset = offset_it->second;
 
-  std::string region_ssa = fs_.gm_slot_buffer_ssa;
+  std::string region_ssa = fs_->cross_core.gm_slot_buffer_ssa;
   if (byte_offset != 0) {
-    const auto element_bytes = static_cast<int64_t>((fs_.gm_slot_buffer_dtype.GetBit() + 7) / 8);
-    CHECK(element_bytes > 0) << "Unsupported __gm_pipe_buffer dtype: " << fs_.gm_slot_buffer_dtype.ToString();
+    const auto element_bytes = static_cast<int64_t>((fs_->cross_core.gm_slot_buffer_dtype.GetBit() + 7) / 8);
+    CHECK(element_bytes > 0) << "Unsupported __gm_pipe_buffer dtype: "
+                             << fs_->cross_core.gm_slot_buffer_dtype.ToString();
     CHECK(byte_offset % element_bytes == 0)
-        << "GM slot buffer byte offset must be aligned to " << fs_.gm_slot_buffer_dtype.ToString()
+        << "GM slot buffer byte offset must be aligned to " << fs_->cross_core.gm_slot_buffer_dtype.ToString()
         << " elements, got " << byte_offset;
     const int64_t elem_offset = byte_offset / element_bytes;
     std::string offset_ssa = GetOrEmitConstant(elem_offset, DataType::INDEX);
     region_ssa = NewTemp();
-    const std::string elem_type = GetTypeString(fs_.gm_slot_buffer_dtype);
-    Emit(region_ssa + " = pto.addptr " + fs_.gm_slot_buffer_ssa + ", " + offset_ssa + " : <" + elem_type +
-         ">, index -> <" + elem_type + ">");
+    const std::string elem_type = GetTypeString(fs_->cross_core.gm_slot_buffer_dtype);
+    Emit(region_ssa + " = pto.addptr " + fs_->cross_core.gm_slot_buffer_ssa + ", " + offset_ssa + " : <" +
+         elem_type + ">, index -> <" + elem_type + ">");
   }
 
-  fs_.gm_slot_buffer_region_by_pipe[key] = region_ssa;
+  fs_->cross_core.gm_slot_buffer_region_by_pipe[key] = region_ssa;
   return region_ssa;
 }
 
 bool PTOCodegen::IsAICFunction() const {
-  return fs_.current_function && fs_.current_function->func_type_ == ir::FunctionType::AIC;
+  return fs_->core.current_function && fs_->core.current_function->func_type_ == ir::FunctionType::AIC;
 }
 
 bool PTOCodegen::IsAIVFunction() const {
-  return fs_.current_function && fs_.current_function->func_type_ == ir::FunctionType::AIV;
+  return fs_->core.current_function && fs_->core.current_function->func_type_ == ir::FunctionType::AIV;
 }
 
 bool PTOCodegen::IsDualAivDispatchFunction() const {
-  return fs_.current_function && fs_.current_function->HasAttr(ir::kAttrDualAivDispatch) &&
-         fs_.current_function->GetAttr<bool>(ir::kAttrDualAivDispatch, false);
+  return fs_->core.current_function && fs_->core.current_function->HasAttr(ir::kAttrDualAivDispatch) &&
+         fs_->core.current_function->GetAttr<bool>(ir::kAttrDualAivDispatch, false);
 }
 
 void PTOCodegen::EmitExtraAllocTiles() {
@@ -3287,8 +3341,8 @@ void PTOCodegen::EmitExtraAllocTiles() {
   EmitMultiBufferRegionAllocs();
   // These allocations are hoisted out of the body (e.g. reshape outputs), so no
   // single statement owns them; the function is the closest true source.
-  SpanScope func_loc(this, fs_.current_function ? &fs_.current_function->span_ : nullptr);
-  for (const auto& alloc : fs_.extra_alloc_tiles) {
+  SpanScope func_loc(this, fs_->core.current_function ? &fs_->core.current_function->span_ : nullptr);
+  for (const auto& alloc : fs_->tile.extra_alloc_tiles) {
     std::ostringstream line;
     line << alloc.name << " = pto.alloc_tile";
     if (emit_tile_addr_ && !alloc.addr_ssa.empty()) {
@@ -3313,7 +3367,7 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   // Never reuse a scalar SSA defined inside a sibling/nested control-flow
   // region. Within each straight-line body all ring accesses share one index.
   const bool region_boundary = !As<ir::AssignStmt>(stmt) && !As<ir::EvalStmt>(stmt);
-  if (region_boundary) fs_.slot_index_ssa.clear();
+  if (region_boundary) fs_->multi_buffer.slot_index_ssa.clear();
   // Defensive: the first-class SplitAivScopeStmt region is consumed and erased
   // by LowerAutoVectorSplit (pass 23), well before codegen. There is no
   // ScopeStmt handler here, so a survivor would be silently unwrapped by the
@@ -3328,33 +3382,35 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   SpanScope stmt_loc(this, &stmt->span_);
   if (const auto for_loop = As<ir::ForStmt>(stmt); for_loop || As<ir::WhileStmt>(stmt)) {
     const auto trip_count = for_loop ? ir::transform_utils::EvalConstTripCount(for_loop) : std::nullopt;
-    const size_t entry = fs_.shape_position;
-    const size_t header = fs_.shape_nodes.size();
-    const size_t first_writeback = fs_.writeback_shapes.size();
-    const size_t first_insert = fs_.scaled_insert_shapes.size();
-    fs_.shape_nodes.push_back({{}, {}, {entry}});
-    fs_.shape_position = header;
-    const bool outer_repeating = fs_.inside_repeating_shape_loop;
-    fs_.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
-    fs_.cube_shape_open_loop_headers.insert(header);
+    const size_t entry = fs_->shape.shape_position;
+    const size_t header = fs_->shape.shape_nodes.size();
+    const size_t first_writeback = fs_->shape.writeback_shapes.size();
+    const size_t first_insert = fs_->shape.scaled_insert_shapes.size();
+    fs_->shape.shape_nodes.push_back({{}, {}, {entry}});
+    fs_->shape.shape_position = header;
+    const bool outer_repeating = fs_->shape.inside_repeating_shape_loop;
+    fs_->shape.inside_repeating_shape_loop = outer_repeating || !trip_count || *trip_count > 1;
+    fs_->shape.cube_shape_open_loop_headers.insert(header);
     ir::IRVisitor::VisitStmt(stmt);
-    fs_.cube_shape_open_loop_headers.erase(header);
-    fs_.inside_repeating_shape_loop = outer_repeating;
+    fs_->shape.cube_shape_open_loop_headers.erase(header);
+    fs_->shape.inside_repeating_shape_loop = outer_repeating;
     if (trip_count == 0) {
-      fs_.shape_position = entry;
-      while (fs_.writeback_shapes.size() > first_writeback) fs_.writeback_shapes.pop_back();
-      while (fs_.scaled_insert_shapes.size() > first_insert) fs_.scaled_insert_shapes.pop_back();
+      fs_->shape.shape_position = entry;
+      while (fs_->shape.writeback_shapes.size() > first_writeback) fs_->shape.writeback_shapes.pop_back();
+      while (fs_->shape.scaled_insert_shapes.size() > first_insert) {
+        fs_->shape.scaled_insert_shapes.pop_back();
+      }
     } else {
-      if ((!trip_count || *trip_count > 1) && fs_.shape_position != header) {
-        fs_.shape_nodes[header].predecessors.push_back(fs_.shape_position);
+      if ((!trip_count || *trip_count > 1) && fs_->shape.shape_position != header) {
+        fs_->shape.shape_nodes[header].predecessors.push_back(fs_->shape.shape_position);
       }
       // A dynamic loop can exit without executing the body.
-      if (!trip_count) fs_.shape_position = header;
+      if (!trip_count) fs_->shape.shape_position = header;
     }
   } else {
     ir::IRVisitor::VisitStmt(stmt);
   }
-  if (region_boundary) fs_.slot_index_ssa.clear();
+  if (region_boundary) fs_->multi_buffer.slot_index_ssa.clear();
 }
 
 void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
@@ -3380,18 +3436,18 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   if (TryEmitVFCall(call, op->var_)) return;
   auto rhs_var = AsVarLike(op->value_);
   if (rhs_var && As<ir::TupleType>(op->var_->GetType())) {
-    auto it = fs_.tuple_result_aliases.find(rhs_var.get());
-    if (it != fs_.tuple_result_aliases.end()) {
-      fs_.tuple_result_aliases[op->var_.get()] = it->second;
+    auto it = fs_->tile.tuple_result_aliases.find(rhs_var.get());
+    if (it != fs_->tile.tuple_result_aliases.end()) {
+      fs_->tile.tuple_result_aliases[op->var_.get()] = it->second;
       // A tuple can also carry a native SSA result alongside its borrowed fields.
-      auto ssa = fs_.var_to_mlir.find(rhs_var.get());
-      if (ssa != fs_.var_to_mlir.end()) BindVarToMlir(op->var_, ssa->second);
+      auto ssa = fs_->core.var_to_mlir.find(rhs_var.get());
+      if (ssa != fs_->core.var_to_mlir.end()) BindVarToMlir(op->var_, ssa->second);
       return;
     }
   }
   if (auto item = ir::As<ir::TupleGetItemExpr>(op->value_)) {
-    auto it = fs_.tuple_result_aliases.find(AsVarLike(item->tuple_).get());
-    if (it != fs_.tuple_result_aliases.end()) {
+    auto it = fs_->tile.tuple_result_aliases.find(AsVarLike(item->tuple_).get());
+    if (it != fs_->tile.tuple_result_aliases.end()) {
       const auto& fields = it->second;
       INTERNAL_CHECK_SPAN(item->index_ >= 0 && static_cast<size_t>(item->index_) < fields.size(), op->span_)
           << "Internal error: tuple result projection out of bounds";
@@ -3406,10 +3462,10 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     }
   }
   if (TryEmitRegCall(call, op->var_)) return;
-  if (fs_.buffer_ir && TryEmitBufferCall(call, op->var_)) return;
+  if (fs_->core.buffer_ir && TryEmitBufferCall(call, op->var_)) return;
   const bool is_set_validshape = ir::IsOp(call, "tile.set_validshape");
   const auto* entry =
-      fs_.tile_storage_plan ? fs_.tile_storage_plan->FindTileVarAlloc(op->var_.get()) : nullptr;
+      fs_->tile.tile_storage_plan ? fs_->tile.tile_storage_plan->FindTileVarAlloc(op->var_.get()) : nullptr;
   const bool alias_result_to_in_place_input = entry && entry->aliases_in_place_input;
   const bool alias_array_update_to_input = ShouldAliasArrayUpdateResultToInput(op);
   const auto multi_tile_alias = FindMultiTileInputAlias(op);
@@ -3425,7 +3481,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       const auto target = NewNamedTemp(op->var_->name_hint_ + "_slot_view");
       Emit(target + " = pto.treshape " + source + " : " + source_type + " -> " + target_type);
       BindVarToMlir(op->var_, target);
-      fs_.ssa_to_tile_buf_type[target] = target_type;
+      fs_->tile.ssa_to_tile_buf_type[target] = target_type;
     }
   }
 
@@ -3447,7 +3503,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   if (call) {
     if (backend_ != nullptr && backend_->GetOpInfo(call->op_->name_) != nullptr) {
       auto aliases = ir::TupleResultAliasOperands(call);
-      if (!aliases.empty()) fs_.tuple_result_aliases[op->var_.get()] = std::move(aliases);
+      if (!aliases.empty()) fs_->tile.tuple_result_aliases[op->var_.get()] = std::move(aliases);
       std::string result_buf =
           op->var_->name_hint_;  // Seed for readable MLIR names when no tile buffer exists.
       std::shared_ptr<const TileType> result_tile_type;
@@ -3458,9 +3514,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
               << "Internal error: " << call->op_->name_ << " result must alias the input tile SSA";
           BindVarToMlir(op->var_, result_buf);
         } else {
-          // Prefer per-var SSA name from fs_.var_to_mlir (set during per-var alloc binding)
-          auto var_it = fs_.var_to_mlir.find(GetVarKey(op->var_));
-          if (var_it != fs_.var_to_mlir.end()) {
+          // Prefer per-var SSA name from fs_->core.var_to_mlir (set during per-var alloc binding)
+          auto var_it = fs_->core.var_to_mlir.find(GetVarKey(op->var_));
+          if (var_it != fs_->core.var_to_mlir.end()) {
             result_buf = var_it->second;
           } else {
             result_buf = GetTileBufForMemRef(ir::GetDefinedMemRef(tile_type));
@@ -3506,13 +3562,13 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       } else {
         // Pre-allocate a %-prefixed SSA name for non-tile backend ops (e.g., scalar
         // results like tile.getval, or i32 results like reserve_buffer / import_peer_buffer).
-        // Register it in fs_.var_to_mlir so subsequent expressions can resolve the variable.
+        // Register it in fs_->core.var_to_mlir so subsequent expressions can resolve the variable.
         result_buf = NewNamedTemp(op->var_->name_hint_);
         BindVarToMlir(op->var_, result_buf);
       }
-      fs_.current_result_var = op->var_;
-      fs_.current_result_buf = result_buf;
-      fs_.current_result_tile_type = result_tile_type;
+      fs_->tile.current_result_var = op->var_;
+      fs_->tile.current_result_buf = result_buf;
+      fs_->tile.current_result_tile_type = result_tile_type;
       bool elide_move = false;
       if (!emit_tile_addr_ && result_tile_type && result_tile_type->memref_.has_value() &&
           !is_set_validshape && !ir::IsOp(call, "tile.extract") &&
@@ -3525,8 +3581,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
           const std::string source = GetExprAsCode(call->args_[0]);
           const auto source_type = ir::GetTileTypeWithMemRef(call->args_[0]->GetType());
           auto origin = [this](const std::string& ssa) {
-            const auto view = fs_.tile_view_names.find(ssa);
-            return view == fs_.tile_view_names.end() ? ssa : view->second;
+            const auto view = fs_->tile.tile_view_names.find(ssa);
+            return view == fs_->tile.tile_view_names.end() ? ssa : view->second;
           };
           // Record no-op identity before selecting a typed target. A view has
           // another SSA name but can still denote exactly the same value and
@@ -3539,17 +3595,18 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
           if (elide_move) storage = source;
         }
         const auto destination = PrepareTileDestination(op->var_, storage, call->op_->name_);
-        fs_.current_result_buf = destination.name;
+        fs_->tile.current_result_buf = destination.name;
       }
       if (!elide_move) VisitExpr(op->value_);
       // If codegen changed the result buffer (e.g., reshape allocated a new tile),
       // update variable mapping so subsequent references use the new buffer
-      if (!fs_.current_result_buf.empty() && (is_set_validshape || fs_.current_result_buf != result_buf)) {
-        BindVarToMlir(op->var_, fs_.current_result_buf);
+      if (!fs_->tile.current_result_buf.empty() &&
+          (is_set_validshape || fs_->tile.current_result_buf != result_buf)) {
+        BindVarToMlir(op->var_, fs_->tile.current_result_buf);
       }
-      fs_.current_result_var.reset();
-      fs_.current_result_buf.clear();
-      fs_.current_result_tile_type = nullptr;
+      fs_->tile.current_result_var.reset();
+      fs_->tile.current_result_buf.clear();
+      fs_->tile.current_result_tile_type = nullptr;
       return;
     }
   }
@@ -3572,7 +3629,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     if (As<TileType>(op->var_->GetType()) && As<TileType>(rhs_var->GetType())) {
       // Keep this provenance even for emit_tile_addr_ codegen. RegScope may
       // occur later in the function and needs to canonicalize this alias.
-      fs_.tile_aliases[op->var_.get()] = rhs_var;
+      fs_->tile.tile_aliases[op->var_.get()] = rhs_var;
     }
     if (ir::AsTensorTypeLike(op->var_->GetType())) {
       const std::string view = TryGetTensorView(rhs_var);
@@ -3613,7 +3670,7 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     }
   }
 
-  fs_.current_expr_value = "";
+  fs_->core.current_expr_value = "";
   VisitExpr(op->value_);
   // Bind plain Reg aliases as well as scalar/index/CommCtx results.
   // Subsequent expressions can look up
@@ -3626,8 +3683,8 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
   const auto& var_type = op->var_->GetType();
   if ((As<ScalarType>(var_type) || As<ir::RegType>(var_type) || As<CommCtxType>(var_type) ||
        As<ir::AsyncSessionType>(var_type) || As<ir::AsyncEventType>(var_type)) &&
-      !fs_.current_expr_value.empty()) {
-    BindVarToMlir(op->var_, fs_.current_expr_value);
+      !fs_->core.current_expr_value.empty()) {
+    BindVarToMlir(op->var_, fs_->core.current_expr_value);
   }
 }
 
@@ -3639,7 +3696,7 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
   if (TryEmitVFCall(op)) return;
   if (TryEmitSimtCall(op)) return;
   if (TryEmitRegCall(op, nullptr)) return;
-  if (fs_.buffer_ir && TryEmitBufferCall(op)) return;
+  if (fs_->core.buffer_ir && TryEmitBufferCall(op)) return;
   const std::string& op_name = op->op_->name_;
 
   CHECK(backend_ != nullptr) << "Backend must not be null; use PTOCodegen(backend) or default backend";
@@ -3665,17 +3722,17 @@ void PTOCodegen::VisitExpr_(const CallPtr& op) {
 // CodegenBase interface and PTO-specific helper methods
 // ========================================================================
 
-std::string PTOCodegen::GetCurrentResultTarget() const { return fs_.current_result_buf; }
+std::string PTOCodegen::GetCurrentResultTarget() const { return fs_->tile.current_result_buf; }
 
 ir::VarPtr PTOCodegen::FindFunctionParam(const std::string& name) const {
-  if (!fs_.current_function) return nullptr;
-  for (const auto& param : fs_.current_function->params_) {
+  if (!fs_->core.current_function) return nullptr;
+  for (const auto& param : fs_->core.current_function->params_) {
     if (param->name_hint_ == name) return param;
   }
   return nullptr;
 }
 
-ir::VarPtr PTOCodegen::GetCurrentResultVar() const { return fs_.current_result_var; }
+ir::VarPtr PTOCodegen::GetCurrentResultVar() const { return fs_->tile.current_result_var; }
 
 std::string PTOCodegen::EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span) {
   const auto tile = As<ir::TileType>(data->GetType());
@@ -3686,7 +3743,7 @@ std::string PTOCodegen::EmitMxScaleAddress(const ir::VarPtr& data, const ir::Spa
   const auto name = LookupVarName(data);
   std::string address;
   if (ref && ref->byte_offset_ && !IsParameterBackedTile(tile) &&
-      !fs_.mx_scale_subview_data.count(data.get()) && !FindSubviewAncestor(name)) {
+      !fs_->tile.mx_scale_subview_data.count(data.get()) && !FindSubviewAncestor(name)) {
     if (auto offset = As<ir::ConstInt>(ref->byte_offset_)) {
       return GetOrEmitConstant(offset->value_ >> shift, DataType::INT64);
     }
@@ -3711,8 +3768,8 @@ std::vector<ir::VarPtr> PTOCodegen::ResolveTupleResultElements(const ir::VarPtr&
                                                                size_t arity) const {
   INTERNAL_CHECK(tuple_var) << "Internal error: ResolveTupleResultElements requires non-null tuple_var";
   std::vector<ir::VarPtr> elements(arity, nullptr);
-  const auto it = fs_.tuple_element_index.find(tuple_var.get());
-  if (it == fs_.tuple_element_index.end()) return elements;
+  const auto it = fs_->tile.tuple_element_index.find(tuple_var.get());
+  if (it == fs_->tile.tuple_element_index.end()) return elements;
   const size_t resolved = std::min(arity, it->second.size());
   std::copy_n(it->second.begin(), resolved, elements.begin());
   return elements;
@@ -3773,6 +3830,8 @@ std::string PTOCodegen::LocSuffix() const {
          std::to_string(column) + ")";
 }
 
+void PTOCodegen::SetCurrentExprValue(std::string value) { fs_->core.current_expr_value = std::move(value); }
+
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
   if (auto item = As<ir::TupleGetItemExpr>(expr);
       item && (ir::IsVecRegType(item->GetType()) || ir::IsMaskRegType(item->GetType()))) {
@@ -3795,10 +3854,10 @@ std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
   }
 
   // Fall back to visitor pattern for complex expressions (arithmetic, comparisons)
-  fs_.current_expr_value = "";
+  fs_->core.current_expr_value = "";
   VisitExpr(expr);
-  std::string result = fs_.current_expr_value;
-  fs_.current_expr_value = "";
+  std::string result = fs_->core.current_expr_value;
+  fs_->core.current_expr_value = "";
   if (!result.empty()) {
     return result;
   }
@@ -3830,41 +3889,41 @@ void PTOCodegen::CheckExprVarsBound(const std::vector<ir::ExprPtr>& exprs, const
     collector.VisitExpr(expr);
   }
   for (const auto* var : collector.var_uses) {
-    CHECK_SPAN(fs_.var_to_mlir.count(var) != 0, span)
+    CHECK_SPAN(fs_->core.var_to_mlir.count(var) != 0, span)
         << context << " depends on unbound symbol '" << var->name_hint_
         << "'; pass a scalar, loop, or physical tensor-shape value that is available in the kernel";
   }
 }
 
 void PTOCodegen::BindVarToMlir(const VarPtr& var, const std::string& mlir_name) {
-  fs_.var_to_mlir[GetVarKey(var)] = mlir_name;
+  fs_->core.var_to_mlir[GetVarKey(var)] = mlir_name;
 }
 
 void PTOCodegen::BindTensorView(const VarPtr& var, const std::string& tensor_view_name) {
-  fs_.tensor_to_view[GetVarKey(var)] = tensor_view_name;
+  fs_->views.tensor_to_view[GetVarKey(var)] = tensor_view_name;
 }
 
 void PTOCodegen::BindVarToMemRef(const VarPtr& var, const ir::Var* base_ptr) {
-  fs_.var_to_memref[GetVarKey(var)] = base_ptr;
+  fs_->tile.var_to_memref[GetVarKey(var)] = base_ptr;
 }
 
 std::string PTOCodegen::LookupVarName(const VarPtr& var) const {
   auto key = GetVarKey(var);
-  auto it = fs_.var_to_mlir.find(key);
-  if (it != fs_.var_to_mlir.end()) {
+  auto it = fs_->core.var_to_mlir.find(key);
+  if (it != fs_->core.var_to_mlir.end()) {
     return it->second;
   }
-  auto memref_it = fs_.var_to_memref.find(key);
-  if (memref_it != fs_.var_to_memref.end()) {
-    auto mlir_it = fs_.memref_to_mlir.find(memref_it->second);
-    if (mlir_it != fs_.memref_to_mlir.end()) {
+  auto memref_it = fs_->tile.var_to_memref.find(key);
+  if (memref_it != fs_->tile.var_to_memref.end()) {
+    auto mlir_it = fs_->tile.memref_to_mlir.find(memref_it->second);
+    if (mlir_it != fs_->tile.memref_to_mlir.end()) {
       return mlir_it->second;
     }
   }
   if (auto tile_type = ir::GetTileTypeWithMemRef(var->GetType())) {
     return GetTileBufForMemRef(ir::GetDefinedMemRef(tile_type));
   }
-  for (const auto& [mapped_var, mlir_name] : fs_.var_to_mlir) {
+  for (const auto& [mapped_var, mlir_name] : fs_->core.var_to_mlir) {
     if (mapped_var && mapped_var->name_hint_ == var->name_hint_) {
       return mlir_name;
     }
@@ -3873,8 +3932,8 @@ std::string PTOCodegen::LookupVarName(const VarPtr& var) const {
 }
 
 std::string PTOCodegen::DescribeUnbindableSymbol(const VarPtr& var) const {
-  auto origin = fs_.valid_shape_symbol_origin.find(GetVarKey(var));
-  if (origin != fs_.valid_shape_symbol_origin.end()) {
+  auto origin = fs_->views.valid_shape_symbol_origin.find(GetVarKey(var));
+  if (origin != fs_->views.valid_shape_symbol_origin.end()) {
     return "it appears only in the valid_shape of parameter '" + origin->second +
            "', and MaterializeValidShapeSymbols did not turn it into a parameter (that pass runs "
            "last in the Default strategy — a custom pass list that omits it leaves the symbol "
@@ -3891,7 +3950,7 @@ std::string PTOCodegen::GetVarName(const VarPtr& var) const {
   std::string name = LookupVarName(var);
   CHECK_SPAN(!name.empty(), var->span_)
       << "PTO codegen cannot materialize symbol '" << var->name_hint_ << "' in function '"
-      << (fs_.current_function ? fs_.current_function->name_ : "<unknown>")
+      << (fs_->core.current_function ? fs_->core.current_function->name_ : "<unknown>")
       << "': " << DescribeUnbindableSymbol(var)
       << ". Pass the extent as a pl.Scalar[pl.INDEX] parameter and use it in "
          "pl.load(..., valid_shape=[...]) instead of naming it in the parameter's "
@@ -3900,11 +3959,11 @@ std::string PTOCodegen::GetVarName(const VarPtr& var) const {
 }
 
 std::string PTOCodegen::NewTemp() {
-  std::string name = std::to_string(fs_.temp_counter++);
-  while (fs_.used_ssa_names.count(name)) {
-    name = std::to_string(fs_.temp_counter++);
+  std::string name = std::to_string(fs_->core.temp_counter++);
+  while (fs_->core.used_ssa_names.count(name)) {
+    name = std::to_string(fs_->core.temp_counter++);
   }
-  fs_.used_ssa_names.insert(name);
+  fs_->core.used_ssa_names.insert(name);
   return "%" + name;
 }
 
@@ -3922,8 +3981,8 @@ std::string PTOCodegen::NewNamedTemp(const std::string& name) {
     }
   }
 
-  if (!sanitized.empty() && fs_.used_ssa_names.find(sanitized) == fs_.used_ssa_names.end()) {
-    fs_.used_ssa_names.insert(sanitized);
+  if (!sanitized.empty() && fs_->core.used_ssa_names.find(sanitized) == fs_->core.used_ssa_names.end()) {
+    fs_->core.used_ssa_names.insert(sanitized);
     return "%" + sanitized;
   }
   return NewTemp();
@@ -3938,13 +3997,13 @@ void PTOCodegen::RegisterTensorView(const VarPtr& var, const std::string& tensor
 }
 
 void PTOCodegen::RegisterBasePtr(const VarPtr& var, const std::string& ptr_name, bool window_origin) {
-  if (window_origin) fs_.window_origins.insert(ptr_name);
-  if (var && !ptr_name.empty()) fs_.tensor_to_base_ptr[GetVarKey(var)] = ptr_name;
+  if (window_origin) fs_->views.window_origins.insert(ptr_name);
+  if (var && !ptr_name.empty()) fs_->views.tensor_to_base_ptr[GetVarKey(var)] = ptr_name;
 }
 
 std::string PTOCodegen::GetTensorBasePtr(const VarPtr& tensor) const {
-  auto it = fs_.tensor_to_base_ptr.find(GetVarKey(tensor));
-  if (it != fs_.tensor_to_base_ptr.end()) return it->second;
+  auto it = fs_->views.tensor_to_base_ptr.find(GetVarKey(tensor));
+  if (it != fs_->views.tensor_to_base_ptr.end()) return it->second;
   // For IterArg, follow initValue_ to the original tensor parameter (mirrors GetOrCreateTensorView).
   if (auto iter_arg = As<ir::IterArg>(tensor)) {
     if (auto init_var = AsVarLike(iter_arg->initValue_)) return GetTensorBasePtr(init_var);
@@ -3961,8 +4020,8 @@ int64_t PTOCodegen::GetConstIntValue(const ExprPtr& expr) const {
 }
 
 std::string PTOCodegen::TryGetTensorView(const VarPtr& tensor_var) const {
-  auto it = fs_.tensor_to_view.find(GetVarKey(tensor_var));
-  if (it != fs_.tensor_to_view.end()) return it->second;
+  auto it = fs_->views.tensor_to_view.find(GetVarKey(tensor_var));
+  if (it != fs_->views.tensor_to_view.end()) return it->second;
   // For IterArg, follow initValue_ chain to the original tensor parameter.
   if (auto iter_arg = As<ir::IterArg>(tensor_var)) {
     if (auto init_var = As<ir::Var>(iter_arg->initValue_)) return TryGetTensorView(init_var);
@@ -3995,9 +4054,9 @@ std::string PTOCodegen::GetTensorViewTypeString(const ir::TensorType* tensor_typ
 
 std::string PTOCodegen::GetTileBufTypeString(const ir::Var* base_ptr) const {
   INTERNAL_CHECK(base_ptr != nullptr) << "Internal error: null base_ptr passed to GetTileBufTypeString";
-  INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, base_ptr->span_)
+  INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, base_ptr->span_)
       << "Internal error: tile type lookup by MemRef requires a tile storage plan";
-  const auto& types = fs_.tile_storage_plan->memref_to_tile_type;
+  const auto& types = fs_->tile.tile_storage_plan->memref_to_tile_type;
   auto tile_it = types.find(base_ptr);
   INTERNAL_CHECK_SPAN(tile_it != types.end(), base_ptr->span_)
       << "Internal error: missing tile type for base Ptr '" << base_ptr->name_hint_ << "'";
@@ -4012,8 +4071,9 @@ std::string PTOCodegen::GetTileBufTypeString(const ir::Var* base_ptr) const {
 }
 
 bool PTOCodegen::UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const {
-  return emit_tile_addr_ && fs_.tile_storage_plan && fs_.tile_storage_plan->has_software_pipeline_slots &&
-         tile->memref_ && GetMultiBufferRegion(*tile->memref_);
+  return emit_tile_addr_ && fs_->tile.tile_storage_plan &&
+         fs_->tile.tile_storage_plan->has_software_pipeline_slots && tile->memref_ &&
+         GetMultiBufferRegion(*tile->memref_);
 }
 
 std::string PTOCodegen::GetTileBufTypeStringFromTileType(
@@ -4079,10 +4139,10 @@ std::string PTOCodegen::GetExprTypeAnnotation(const ir::ExprPtr& expr) {
   if (auto var = As<ir::Var>(expr)) {
     auto key = GetVarKey(var);
     // Primary lookup: SSA name → tile_buf type (covers root allocs AND view results)
-    auto mlir_it = fs_.var_to_mlir.find(key);
-    if (mlir_it != fs_.var_to_mlir.end()) {
-      auto ssa_it = fs_.ssa_to_tile_buf_type.find(mlir_it->second);
-      if (ssa_it != fs_.ssa_to_tile_buf_type.end()) {
+    auto mlir_it = fs_->core.var_to_mlir.find(key);
+    if (mlir_it != fs_->core.var_to_mlir.end()) {
+      auto ssa_it = fs_->tile.ssa_to_tile_buf_type.find(mlir_it->second);
+      if (ssa_it != fs_->tile.ssa_to_tile_buf_type.end()) {
         return ssa_it->second;
       }
     }
@@ -4095,8 +4155,8 @@ std::string PTOCodegen::GetExprTypeAnnotation(const ir::ExprPtr& expr) {
       }
     }
     // Fallback: var → memref → root alloc type
-    auto memref_it = fs_.var_to_memref.find(key);
-    if (memref_it != fs_.var_to_memref.end()) {
+    auto memref_it = fs_->tile.var_to_memref.find(key);
+    if (memref_it != fs_->tile.var_to_memref.end()) {
       return GetTileBufTypeString(memref_it->second);
     }
     if (auto scalar_type = As<ScalarType>(var->GetType())) {
@@ -4105,18 +4165,18 @@ std::string PTOCodegen::GetExprTypeAnnotation(const ir::ExprPtr& expr) {
   }
   if (auto iter_arg = As<ir::IterArg>(expr)) {
     auto key = GetVarKey(std::dynamic_pointer_cast<const ir::Var>(iter_arg));
-    auto mlir_it = fs_.var_to_mlir.find(key);
-    if (mlir_it != fs_.var_to_mlir.end()) {
-      auto ssa_it = fs_.ssa_to_tile_buf_type.find(mlir_it->second);
-      if (ssa_it != fs_.ssa_to_tile_buf_type.end()) {
+    auto mlir_it = fs_->core.var_to_mlir.find(key);
+    if (mlir_it != fs_->core.var_to_mlir.end()) {
+      auto ssa_it = fs_->tile.ssa_to_tile_buf_type.find(mlir_it->second);
+      if (ssa_it != fs_->tile.ssa_to_tile_buf_type.end()) {
         return ssa_it->second;
       }
     }
     if (auto tile_type = ir::GetTileTypeWithMemRef(iter_arg->GetType())) {
       return GetTileBufTypeStringFromTileType(tile_type);
     }
-    auto memref_it = fs_.var_to_memref.find(key);
-    if (memref_it != fs_.var_to_memref.end()) {
+    auto memref_it = fs_->tile.var_to_memref.find(key);
+    if (memref_it != fs_->tile.var_to_memref.end()) {
       return GetTileBufTypeString(memref_it->second);
     }
     if (auto scalar_type = As<ScalarType>(iter_arg->GetType())) {
@@ -4142,14 +4202,14 @@ std::string PTOCodegen::GetExprTypeAnnotation(const ir::ExprPtr& expr) {
 
 std::string PTOCodegen::GetCurrentResultTileBufTypeString() const {
   // A planned slot view can have a more specific type than its backing allocation.
-  if (!fs_.current_result_buf.empty()) {
-    auto ssa_it = fs_.ssa_to_tile_buf_type.find(fs_.current_result_buf);
-    if (ssa_it != fs_.ssa_to_tile_buf_type.end()) {
+  if (!fs_->tile.current_result_buf.empty()) {
+    auto ssa_it = fs_->tile.ssa_to_tile_buf_type.find(fs_->tile.current_result_buf);
+    if (ssa_it != fs_->tile.ssa_to_tile_buf_type.end()) {
       return ssa_it->second;
     }
   }
-  if (fs_.current_result_tile_type) {
-    if (const auto& memref = fs_.current_result_tile_type->memref_) {
+  if (fs_->tile.current_result_tile_type) {
+    if (const auto& memref = fs_->tile.current_result_tile_type->memref_) {
       return GetTileBufTypeString((*memref)->base_.get());
     }
   }
@@ -4157,19 +4217,23 @@ std::string PTOCodegen::GetCurrentResultTileBufTypeString() const {
 }
 
 std::string PTOCodegen::GetCurrentResultTileBufTypeStringFromTileType() const {
-  if (fs_.current_result_tile_type && fs_.current_result_tile_type->memref_.has_value()) {
-    return GetTileBufTypeStringFromTileType(fs_.current_result_tile_type);
+  if (fs_->tile.current_result_tile_type && fs_->tile.current_result_tile_type->memref_.has_value()) {
+    return GetTileBufTypeStringFromTileType(fs_->tile.current_result_tile_type);
   }
   return "";
 }
 
+std::shared_ptr<const ir::TileType> PTOCodegen::GetCurrentResultTileType() const {
+  return fs_->tile.current_result_tile_type;
+}
+
 std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOperands(
     bool include_full_extent) {
-  if (!fs_.current_result_tile_type) {
+  if (!fs_->tile.current_result_tile_type) {
     return {"", ""};
   }
 
-  const auto& tile_view = fs_.current_result_tile_type->tile_view_;
+  const auto& tile_view = fs_->tile.current_result_tile_type->tile_view_;
   if (!tile_view && !include_full_extent) {
     return {"", ""};
   }
@@ -4187,7 +4251,7 @@ std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOp
   }
   bool valid_shape_matches_shape = !valid_row_expr && !valid_col_expr;
   if (valid_row_expr && valid_col_expr) {
-    const auto& shape = fs_.current_result_tile_type->shape_;
+    const auto& shape = fs_->tile.current_result_tile_type->shape_;
     ExprPtr shape_row_expr;
     ExprPtr shape_col_expr;
     if (shape.size() >= 2) {
@@ -4230,7 +4294,7 @@ std::pair<std::string, std::string> PTOCodegen::GetCurrentResultTpopValidShapeOp
       return ssa;
     }
 
-    const auto& shape = fs_.current_result_tile_type->shape_;
+    const auto& shape = fs_->tile.current_result_tile_type->shape_;
     ExprPtr shape_dim;
     if (shape.size() >= 2 && dim_idx < shape.size()) {
       shape_dim = shape[dim_idx];
