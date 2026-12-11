@@ -99,8 +99,9 @@ PR 对工作流 YAML、复合 action 和 `ci_control.py prepare` 的修改会和
 等待 GitHub 更新状态，之后可再次评论来重试中断的请求。命令失败时会在 PR 下回复原因和日志链接。
 编辑已有评论不会触发新请求。
 
-Full CI 复用已验证的 lint 结果。纯文档 PR 也运行核心测试。测试范围包括 wheel 预热、单元、示例、
-代码生成、系统、分布式、pypto-lib、A5 板上测试及模拟器测试。Wheel 预热失败时测试作业可自行构建。
+Full CI 复用已验证的 lint 结果。纯文档 PR 也运行核心测试。测试范围包括单元、示例、
+代码生成、系统、分布式、pypto-lib、A5 板上测试及模拟器测试；自托管测试作业在初始化阶段直接通过各 runner
+宿主机的本地缓存构建或复用 wheel，不再运行独立的 wheel 预热作业。
 文档变更会启用 `docs-examples`。变更 `PTOAS_VERSION` 时，`serving-guard-a2a3` 和
 `serving-guard-a5` 都须通过。它们向 `hw-native-sys/pypto-serving@main` 传入被测 PyPTO 合并
 SHA，分别在 `npu-xp` 上选择 `unit-tests`、在 `npu-a5` 上选择 `v41-a5-smoke`。变更分类比较
@@ -110,7 +111,7 @@ SHA，分别在 `npu-xp` 上选择 `unit-tests`、在 `npu-a5` 上选择 `v41-a5
 
 GitHub 直接在 PR 下展示 full 工作流的作业检查和日志链接。`ci/full` 是 PR head 上的必需提交状态。
 命令处理器和状态发布器在 GitHub 托管 runner 上加载 `main` 中的代码。PR 测试作业使用只读权限和
-`cache-mode: read`，wheel 产物在同一次运行内传递。PR 工作流可选择的自托管 runner 由仓库的
+`cache-mode: read`，并在初始化阶段使用宿主机本地 wheel 缓存，不再跨作业传递 wheel 产物。PR 工作流可选择的自托管 runner 由仓库的
 runner 访问策略决定。
 
 `CI Full Status` 核实绑定的运行 ID 和 attempt、PR head 及合并提交的父节点，并检查 GitHub

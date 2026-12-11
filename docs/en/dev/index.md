@@ -116,9 +116,10 @@ can retry an interrupted request. A failed command receives a reply with the rea
 to the command logs. Editing an old comment does not start a new request.
 
 Full CI reuses the verified lint result. Core tests run even for documentation-only PRs.
-The suite includes wheel warm-up, unit, example, codegen, system, distributed, pypto-lib, A5
-onboard and simulator tests. A failed wheel warm-up is advisory because test jobs can build
-locally. `docs-examples` applies to docs changes. A `PTOAS_VERSION` change requires both
+The suite includes unit, example, codegen, system, distributed, pypto-lib, A5 onboard and
+simulator tests; self-hosted test jobs build or reuse wheels through each runner host's local
+cache during job setup rather than running separate wheel warm-up jobs. `docs-examples` applies
+to docs changes. A `PTOAS_VERSION` change requires both
 `serving-guard-a2a3` and `serving-guard-a5`. They call `hw-native-sys/pypto-serving@main`
 with the tested PyPTO merge SHA and select `unit-tests` on `npu-xp` and `v41-a5-smoke` on
 `npu-a5`, respectively. Classification compares pinned commits and enables conditional tests
@@ -129,7 +130,8 @@ conservatively if the file list is unavailable or capped.
 GitHub attaches the full workflow's job checks and log links directly to the PR. `ci/full`
 is the required commit status on the PR head. The command and the publishers load their
 own code from `main` on GitHub-hosted runners. PR test jobs use read-only permissions and
-`cache-mode: read`. Wheel artifacts stay within the run. Runner access policies govern which
+`cache-mode: read`, and rely on each runner host's local wheel cache during setup rather than
+cross-job wheel artifacts. Runner access policies govern which
 self-hosted runners a PR-authored workflow can target.
 
 `CI Full Status` verifies the bound run ID and attempt, the PR head and the merge parents.

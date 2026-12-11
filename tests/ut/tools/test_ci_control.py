@@ -127,9 +127,10 @@ def test_required_core_results_block_merge(control, needs, job, result):
         control.aggregate(needs)
 
 
-@pytest.mark.parametrize("job", ["prebuild-wheels", "prebuild-wheels-github"])
-def test_warmup_failure_does_not_hide_successful_tests(control, needs, job):
-    needs[job]["result"] = "failure"
+@pytest.mark.parametrize("job", ["pre-commit", "clang-tidy"])
+def test_optional_lint_ancestors_are_mediated_by_lint_gate(control, needs, job):
+    assert control.OPTIONAL == {"pre-commit", "clang-tidy"}
+    needs[job]["result"] = "skipped"
     control.aggregate(needs)
 
 
@@ -1502,20 +1503,12 @@ def test_command_feedback_permission_is_separate_from_routing_and_dispatch():
 def test_pr_jobs_cannot_write_github_caches():
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())
     assert workflow["cache-mode"] == "read"
+    assert "prebuild-wheels" not in workflow["jobs"]
+    assert "prebuild-wheels-github" not in workflow["jobs"]
     for job in workflow["jobs"].values():
         assert job.get("cache-mode", "read") in {"read", "none"}
-    producer = workflow["jobs"]["prebuild-wheels-github"]
-    upload = next(s for s in producer["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
-    assert "github.run_attempt" in upload["with"]["name"]
-    for name in ("unit-tests", "system-tests-a5sim"):
-        downloads = [
-            s
-            for s in workflow["jobs"][name]["steps"]
-            if s.get("uses", "").startswith("actions/download-artifact@")
-        ]
-        assert len(downloads) == 1
-        assert downloads[0]["with"]["name"] == "${{ needs.prebuild-wheels-github.outputs.artifact_name }}"
-        assert "run-id" not in downloads[0]["with"]
+        for step in job.get("steps", []):
+            assert not step.get("uses", "").startswith("actions/cache/save@")
 
 
 def test_full_rerun_concurrency_is_scoped_to_original_request():
@@ -1671,6 +1664,7 @@ def test_passing_jobs_must_have_called_the_pinned_pr_workflow(control, pr_run, f
     "job,passes",
     [
         ("full / prebuild-wheels (3.11)", True),
+        ("full / prebuild-wheels-github", True),
         ("full / new-pr-test", False),
     ],
 )
@@ -2611,7 +2605,7 @@ def test_full_workflow_reuses_lint_without_running_it():
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
     assert "reuse_lint != 'true'" in jobs["pre-commit"]["if"]
     assert "reuse_lint != 'true'" in jobs["clang-tidy"]["if"]
-    for name in ("unit-tests", "system-tests", "system-tests-direct", "prebuild-wheels-github"):
+    for name in ("unit-tests", "system-tests", "system-tests-direct", "system-tests-a5sim"):
         assert "lint-gate" in jobs[name]["needs"]
         assert "pre-commit" not in jobs[name]["needs"]
         assert "clang-tidy" not in jobs[name]["needs"]
@@ -3649,6 +3643,101 @@ def test_a5_distributed_requires_its_own_comment(control):
         assert checkout["persist-credentials"] is False
     assert jobs["result"]["if"].startswith("always()")
     assert set(jobs["result"]["needs"]) == {"changes", "toolchain", "onboard-tests-a5-distributed"}
+
+
+def test_setup_ci_job_scopes_wheel_build_parallel_level(tmp_path):
+    action = yaml.safe_load((ROOT / ".github/actions/setup-ci-job/action.yml").read_text())
+    wheel_input = action["inputs"]["wheel-build-parallel-level"]
+    assert wheel_input["default"] == "32"
+    assert wheel_input["required"] is False
+    build_step = next(
+        step for step in action["runs"]["steps"] if step.get("name") == "Build and install pypto (+ simpler)"
+    )
+    assert build_step["env"]["WHEEL_BUILD_PARALLEL_LEVEL"] == "${{ inputs.wheel-build-parallel-level }}"
+    script = build_step["run"]
+    start = script.index("ensure_slot() {")
+    end = script.index("\ninstall_slot() {", start)
+    ensure_slot_fn = script[start:end]
+    harness = f"""
+set -euo pipefail
+export CMAKE_BUILD_PARALLEL_LEVEL=16
+export WHEEL_BUILD_PARALLEL_LEVEL="${{TEST_WHEEL_PARALLEL:-}}"
+cache_ready=true
+wheel_cache="{tmp_path / "wheels"}"
+mkdir -p "$wheel_cache"
+py_build_wheel() {{
+  env | grep '^CMAKE_BUILD_PARALLEL_LEVEL=' > "{tmp_path / "seen_parallel"}"
+  touch "$1/dummy-0.1.0-py3-none-any.whl"
+}}
+{ensure_slot_fn}
+ensure_slot "$wheel_cache/slot-a" .
+printf '%s\\n' "$CMAKE_BUILD_PARALLEL_LEVEL" > "{tmp_path / "after_parallel"}"
+"""
+    res = subprocess.run(
+        ["bash", "-c", harness],
+        env={**os.environ, "TEST_WHEEL_PARALLEL": "32"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    assert (tmp_path / "seen_parallel").read_text().strip() == "CMAKE_BUILD_PARALLEL_LEVEL=32"
+    assert (tmp_path / "after_parallel").read_text().strip() == "16"
+
+    res_fallback = subprocess.run(
+        ["bash", "-c", harness.replace("slot-a", "slot-b")],
+        env={**os.environ, "TEST_WHEEL_PARALLEL": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_fallback.returncode == 0, res_fallback.stderr
+    assert (tmp_path / "seen_parallel").read_text().strip() == "CMAKE_BUILD_PARALLEL_LEVEL=16"
+    assert (tmp_path / "after_parallel").read_text().strip() == "16"
+
+
+def test_self_hosted_cpu_migrations_and_parallelism():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
+
+    ut = jobs["unit-tests"]
+    assert ut["runs-on"] == ["self-hosted", "linux", "cpu"]
+    assert ut["needs"] == ["changes", "lint-gate"]
+    assert ut["permissions"] == {"contents": "read"}
+    assert ut["defaults"]["run"]["working-directory"] == "ut-checkout"
+    assert "needs.changes.outputs.docs_only != 'true'" in ut["if"]
+    assert not any(key.startswith("PTOAS_") for key in ut["env"])
+    ut_setup = next(s for s in ut["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")["with"]
+    assert ut_setup["needs-device"] == "false"
+    assert ut_setup["install-toolchain"] == "false"
+    assert ut_setup["install-ptoas"] == "false"
+    assert ut_setup["toolchain"] == "bundle"
+    assert "-p pytest_ci_progress --tb=short -rfE" in ut["steps"][-1]["run"]
+
+    a5sim = jobs["system-tests-a5sim"]
+    assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
+    assert a5sim["needs"] == ["changes", "toolchain", "lint-gate"]
+    assert a5sim["permissions"] == {"contents": "read"}
+    assert a5sim["defaults"]["run"]["working-directory"] == "a5sim-checkout"
+    a5sim_setup = next(s for s in a5sim["steps"] if s.get("uses") == "./.github/actions/setup-ci-job")["with"]
+    assert a5sim_setup["needs-device"] == "false"
+    assert a5sim_setup["toolchain"] == "bundle"
+    assert a5sim_setup["runtime-targets"] == "build_package_sim"
+    test_steps = [s for s in a5sim["steps"] if "run" in s]
+    assert len(test_steps) == 7
+    for step in test_steps:
+        assert "source activate.sh" in step["run"]
+        assert "-n 16" in step["run"]
+        assert "-p pytest_ci_progress --tb=short -rfE" in step["run"]
+        if "--forked" in step["run"]:
+            assert "--precompile-workers" not in step["run"]
+
+    docs_setup = next(
+        s for s in jobs["docs-examples"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
+    )["with"]
+    assert docs_setup["toolchain"] == "bundle"
+
+    compile_step = next(s for s in jobs["pypto-lib-compile"]["steps"] if s.get("id") == "compile")
+    assert "--jobs 16" in compile_step["run"]
 
 
 if __name__ == "__main__":
