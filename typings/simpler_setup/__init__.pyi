@@ -12,6 +12,7 @@ Only the surface pypto consumes is stubbed. Delete this directory when
 simpler_setup ships its own annotations/stubs.
 """
 
+from .elf_parser import ExtractedText, extract_text_section
 from .kernel_compiler import KernelCompiler
 
-__all__ = ["KernelCompiler"]
+__all__ = ["ExtractedText", "KernelCompiler", "extract_text_section"]

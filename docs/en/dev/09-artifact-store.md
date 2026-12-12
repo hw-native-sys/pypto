@@ -266,8 +266,9 @@ the parent without live IR. Persist supported individual children instead.
    the store publish ready output.
 4. Load the versioned `binary_manifest.json` and validate every child before
    constructing any callable. Records include relative binary paths, sizes,
-   SHA-256 digests, platform, runtime configuration, function IDs, signatures,
-   and diagnostic names. Distributed parents list their complete chip set.
+   SHA-256 digests, hardware `.text` alignments, platform, runtime
+   configuration, function IDs, signatures, and diagnostic names. Distributed
+   parents list their complete chip set.
 5. Reconstruct callables from bytes. Ready loading does not resolve PTO-ISA,
    construct a compiler, acquire a writable cache lock, rewrite headers, execute
    `kernel_config.py`, or write binary-context stamps or bytecode. It still

@@ -692,12 +692,14 @@ def test_persistent_kernel_build_restore_and_binary_validation(
             pto_isa_revision="b" * 40,
         ),
     )
+    from pypto.runtime.elf_parser import wrap_extracted_text  # noqa: PLC0415
+
     built = []
 
     def kernel_binary(kernel, *args, **kwargs):
         built.append(kernel)
         assert Path(kernel["source"]).is_file()
-        return b"fake ELF", b"fake device bytes"
+        return b"fake ELF", wrap_extracted_text(b"fake device bytes", 16)
 
     monkeypatch.setattr(device_runner, "_compile_single_kernel", kernel_binary)
     monkeypatch.setattr(device_runner, "_compile_single_orchestration", lambda *a, **kw: b"fake orch bytes")

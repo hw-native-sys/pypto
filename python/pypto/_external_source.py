@@ -123,9 +123,22 @@ def kernel_binary_cache_path(
     suffix = f"_{platform}"
     if external:
         resolved_pto_isa_root = Path(pto_isa_root).resolve()
+        pkg_inc = resolved_pto_isa_root / "pkg_inc"
+        pto_isa_dirs = (
+            (
+                resolved_pto_isa_root / "include",
+                resolved_pto_isa_root / "include" / "pto",
+                pkg_inc,
+                pkg_inc / "pto",
+            )
+            if not platform.endswith("sim") and pkg_inc.is_dir()
+            else (
+                resolved_pto_isa_root / "include",
+                resolved_pto_isa_root / "include" / "pto",
+            )
+        )
         resolved_include_dirs = (
-            resolved_pto_isa_root / "include",
-            resolved_pto_isa_root / "include" / "pto",
+            *pto_isa_dirs,
             *(Path(path).resolve() for path in include_dirs),
         )
         fingerprint = external_source_digest(

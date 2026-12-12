@@ -27,13 +27,17 @@ from pypto.jit._artifact_manifest import (
     encode_manifest,
 )
 
+from .elf_parser import extracted_text_alignment, validate_text_alignment, wrap_extracted_text
+
 BINARY_MANIFEST = "binary_manifest.json"
 # Schema 2 certifies that hardware kernel entries were checked before .text extraction.
 # Schema 3 (Simpler #3262) rejects all schema-2 manifests and requires a rebuild.
 # The retired A5 HOST_BUILD_GRAPH_EXPERIMENTAL option recorded "host_build_graph"
 # for the original scheduler. After #3262, that same name identifies the former
 # "percounter" implementation, so the runtime name alone cannot identify the ABI.
-_BINARY_SCHEMA = 3
+# Schema 4 (Simpler #3518) records and requires validated ELF/Mach-O .text alignment
+# on every hardware kernel entry so CoreCallable carries binary_align for onboard upload.
+_BINARY_SCHEMA = 4
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
 
@@ -68,13 +72,17 @@ def _encode_signature(value: Any) -> list[str]:
     return _signature([v if isinstance(v, str) else v.name for v in value])
 
 
-def _save_bytes(root: Path, name: str, data: bytes) -> dict[str, Any]:
+def _save_bytes(root: Path, name: str, data: bytes, *, alignment: int | None = None) -> dict[str, Any]:
     if not data:
         raise ValueError(f"Empty prebuilt binary: {name}")
+    raw = bytes(data)
     path = root / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    return {"path": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    path.write_bytes(raw)
+    record: dict[str, Any] = {"path": name, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+    if alignment is not None:
+        record["alignment"] = validate_text_alignment(alignment)
+    return record
 
 
 def write_chip_binaries(
@@ -89,14 +97,27 @@ def write_chip_binaries(
     ccu_modules: list[bytes] | None = None,
 ) -> None:
     """Record final device bytes in a private build, after successful compilation."""
-    # Keep every registration while storing identical immutable bytes once.
-    binaries: dict[bytes, dict[str, Any]] = {}
+    require_alignment = not platform.endswith("sim")
+    # Keep every registration while storing identical (bytes, alignment) payloads once.
+    binaries: dict[tuple[bytes, int | None], dict[str, Any]] = {}
     kernel_records: list[dict[str, Any]] = []
     for kernel, binary in kernels:
-        binary_record = binaries.get(binary)
+        alignment = extracted_text_alignment(binary)
+        if require_alignment and alignment is None:
+            raise TypeError("Hardware prebuilt kernels require ExtractedText with alignment metadata")
+        if not require_alignment and alignment is not None:
+            raise TypeError("Simulator prebuilt kernels must not carry hardware text alignment metadata")
+        raw = bytes(binary)
+        binary_key = (raw, alignment)
+        binary_record = binaries.get(binary_key)
         if binary_record is None:
-            binary_record = _save_bytes(directory, f"prebuilt/kernel_{len(binaries)}.bin", binary)
-            binaries[binary] = binary_record
+            binary_record = _save_bytes(
+                directory,
+                f"prebuilt/kernel_{len(binaries)}.bin",
+                raw,
+                alignment=alignment,
+            )
+            binaries[binary_key] = binary_record
         entry = {
             "func_id": kernel["func_id"],
             "name": kernel.get("name", str(kernel["func_id"])),
@@ -262,47 +283,65 @@ def _read_json(root: Path) -> dict[str, Any]:
     return record_map
 
 
+_BinaryCacheKey = tuple[Path, int | None]
+
+
 def _binary(
     root: Path,
     record: Any,
     validated_files: dict[Path, dict[str, Any]] | None,
-    cache: dict[Path, tuple[bytes, str]],
+    cache: dict[_BinaryCacheKey, tuple[bytes, str]],
+    *,
+    require_alignment: bool = False,
 ) -> bytes:
     if not isinstance(record, dict):
         raise ValueError(f"Invalid prebuilt binary record in {root}")
     record_map = cast("dict[str, Any]", record)
-    if set(record_map) != {"path", "size", "sha256"}:
+    expected_keys = (
+        {"path", "size", "sha256", "alignment"} if require_alignment else {"path", "size", "sha256"}
+    )
+    if set(record_map) != expected_keys:
         raise ValueError(f"Invalid prebuilt binary record in {root}")
+    alignment: int | None = None
+    if require_alignment:
+        try:
+            alignment = validate_text_alignment(record_map["alignment"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid prebuilt binary alignment: {record_map['alignment']!r}") from exc
     if type(record_map["size"]) is not int or record_map["size"] <= 0:
         raise ValueError(f"Invalid prebuilt binary size: {record_map['size']!r}")
     path = _relative_file(root, record_map["path"])
     if path.stat().st_size != record_map["size"]:
         raise ValueError(f"Prebuilt binary size mismatch: {path}")
-    cached = cache.get(path)
-    data = cached[0] if cached is not None else path.read_bytes()
-    if len(data) != record_map["size"]:
+    cache_key: _BinaryCacheKey = (path, alignment)
+    cached = cache.get(cache_key)
+    raw = bytes(cached[0]) if cached is not None else path.read_bytes()
+    if len(raw) != record_map["size"]:
         raise ValueError(f"Prebuilt binary size mismatch: {path}")
     # Attachment already hashed the immutable payload. Match the inner record
     # against that verified inventory instead of hashing the same bytes again.
     entry = validated_files.get(path) if validated_files is not None else None
-    if validated_files is not None and (entry is None or entry["size"] != len(data)):
+    if validated_files is not None and (entry is None or entry["size"] != len(raw)):
         raise ValueError(f"Prebuilt binary is absent from the validated inventory: {path}")
     digest = (
         entry["sha256"]
         if entry is not None
-        else (cached[1] if cached is not None else hashlib.sha256(data).hexdigest())
+        else (cached[1] if cached is not None else hashlib.sha256(raw).hexdigest())
     )
     if digest != record_map["sha256"]:
         raise ValueError(f"Prebuilt binary digest mismatch: {path}")
-    cache[path] = (data, digest)
-    return data
+    if cached is not None:
+        return cached[0]
+    payload = wrap_extracted_text(raw, alignment) if alignment is not None else raw
+    cache[cache_key] = (payload, digest)
+    return payload
 
 
 def _read_ccu_modules(
     root: Path,
     record: dict[str, Any],
     validated_files: dict[Path, dict[str, Any]] | None,
-    binary_cache: dict[Path, tuple[bytes, str]],
+    binary_cache: dict[_BinaryCacheKey, tuple[bytes, str]],
 ) -> None:
     """Validate each native module before assembling any callable."""
     modules = record.get("ccu_modules", [])
@@ -318,7 +357,7 @@ def _read_chip(
     root: Path, platform: str, validated_files: dict[Path, dict[str, Any]] | None
 ) -> dict[str, Any]:
     record = _read_json(root)
-    binary_cache: dict[Path, tuple[bytes, str]] = {}
+    binary_cache: dict[_BinaryCacheKey, tuple[bytes, str]] = {}
     if set(record) - {"ccu_modules"} != {
         "schema",
         "platform",
@@ -349,7 +388,13 @@ def _read_chip(
             raise ValueError(f"Invalid prebuilt orchestration {name}: {root}")
     _signature(orch["signature"])
     orch["binary"] = _binary(root, orch["binary"], validated_files, binary_cache)
-    _read_kernels(root, record["kernels"], validated_files, binary_cache)
+    _read_kernels(
+        root,
+        record["kernels"],
+        validated_files,
+        binary_cache,
+        require_alignment=not platform.endswith("sim"),
+    )
     _read_ccu_modules(root, record, validated_files, binary_cache)
     return record
 
@@ -358,7 +403,9 @@ def _read_kernels(
     root: Path,
     kernels_list: Any,
     validated_files: dict[Path, dict[str, Any]] | None,
-    binary_cache: dict[Path, tuple[bytes, str]],
+    binary_cache: dict[_BinaryCacheKey, tuple[bytes, str]],
+    *,
+    require_alignment: bool = False,
 ) -> None:
     if not isinstance(kernels_list, list):
         raise ValueError(f"Invalid prebuilt kernel list: {root}")
@@ -378,7 +425,13 @@ def _read_kernels(
         if not isinstance(kernel["name"], str) or not kernel["name"]:
             raise ValueError(f"Invalid prebuilt kernel name: {root}")
         _signature(kernel["signature"])
-        kernel["binary"] = _binary(root, kernel["binary"], validated_files, binary_cache)
+        kernel["binary"] = _binary(
+            root,
+            kernel["binary"],
+            validated_files,
+            binary_cache,
+            require_alignment=require_alignment,
+        )
     _check_binary_policies(root, policies)
 
 

@@ -316,5 +316,47 @@ def test_unknown_binary_policy_fails_before_compilation(tmp_path, device_runner)
     assert not compiler.calls
 
 
+def test_hardware_external_cache_tracks_ascend_incore_headers_without_affecting_sim(tmp_path, device_runner):
+    pto_isa_root = tmp_path / "pto-isa"
+    (pto_isa_root / "include").mkdir(parents=True)
+    ascend_inc = tmp_path / "ascend" / "include"
+    ascend_inc.mkdir(parents=True)
+    ascend_header = ascend_inc / "ascend_rdma_dev.h"
+    ascend_header.write_text("constexpr int DEV_VER = 1;\n")
+
+    source_with_ascend = tmp_path / "with_ascend.cpp"
+    source_with_ascend.write_text('#include "ascend_rdma_dev.h"\n')
+    source_without_ascend = tmp_path / "plain.cpp"
+    source_without_ascend.write_text("constexpr int PLAIN = 1;\n")
+
+    compiler = _Compiler()
+    compiler.get_ascend_incore_include_dirs = lambda: [str(ascend_inc)]  # type: ignore[attr-defined]
+    compiler_no_ascend = _Compiler()
+
+    plain_kernel = _kernel(source_without_ascend, "aiv", 0)
+    assert device_runner._kernel_cache_file(
+        tmp_path / "cache", plain_kernel, "a5", str(pto_isa_root), "runtime", compiler
+    ) == device_runner._kernel_cache_file(
+        tmp_path / "cache", plain_kernel, "a5", str(pto_isa_root), "runtime", compiler_no_ascend
+    )
+
+    ascend_kernel = _kernel(source_with_ascend, "aiv", 0)
+    hw_before = device_runner._kernel_cache_file(
+        tmp_path / "cache", ascend_kernel, "a5", str(pto_isa_root), "runtime", compiler
+    )
+    sim_before = device_runner._kernel_cache_file(
+        tmp_path / "cache", ascend_kernel, "a5sim", str(pto_isa_root), "runtime", compiler
+    )
+    ascend_header.write_text("constexpr int DEV_VER = 2;\n")
+    hw_after = device_runner._kernel_cache_file(
+        tmp_path / "cache", ascend_kernel, "a5", str(pto_isa_root), "runtime", compiler
+    )
+    sim_after = device_runner._kernel_cache_file(
+        tmp_path / "cache", ascend_kernel, "a5sim", str(pto_isa_root), "runtime", compiler
+    )
+    assert hw_after != hw_before
+    assert sim_after == sim_before
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

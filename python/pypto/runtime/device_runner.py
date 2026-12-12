@@ -31,7 +31,9 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import hashlib
 import importlib.util
+import json
 import logging
 import os
 import shutil
@@ -42,7 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -57,7 +59,12 @@ from ._binary_cache import (
     record_binary_context,
 )
 from ._callable_identity import callable_display_name, register_callable_identity
-from .elf_parser import extract_text_section
+from .elf_parser import (
+    extract_text_section,
+    extracted_text_alignment,
+    validate_text_alignment,
+    wrap_extracted_text,
+)
 from .kernel_compiler import KernelCompiler
 from .pto_isa import ensure_pto_isa_root
 from .task_interface import (
@@ -83,7 +90,13 @@ def _save_binary(data: bytes, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
     try:
-        os.write(fd, data)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            chunk = os.write(fd, view[written:])
+            if chunk <= 0:
+                raise OSError(f"Short write while saving binary cache file: {path}")
+            written += chunk
         os.close(fd)
         fd = -1
         os.replace(tmp_name, path)
@@ -102,6 +115,62 @@ def _load_binary(path: Path) -> bytes | None:
     try:
         return path.read_bytes()
     except Exception:
+        return None
+
+
+def _save_kernel_cache(data: bytes, path: Path, *, require_alignment: bool) -> None:
+    """Persist a compiled kernel binary and, for hardware targets, its ELF text alignment sidecar.
+
+    Hardware ``CoreCallable`` uploads require the ``.text`` section's ``sh_addralign``
+    via ``ExtractedText`` (Simpler #3518). Keeping ``path`` as raw ``.text`` bytes
+    preserves existing byte-cache consumers while the ``.align`` sidecar binds the
+    extracted alignment to the SHA-256 digest of *data*.
+    """
+    raw = bytes(data)
+    if not require_alignment:
+        _save_binary(raw, path)
+        return
+    alignment = extracted_text_alignment(data)
+    if alignment is None:
+        raise TypeError("Hardware kernel binary cache requires ExtractedText with alignment metadata")
+    sidecar_path = path.with_suffix(".align")
+    sidecar_bytes = (
+        json.dumps(
+            {"alignment": alignment, "sha256": hashlib.sha256(raw).hexdigest()},
+            sort_keys=True,
+        )
+        + "\n"
+    ).encode("utf-8")
+    _save_binary(sidecar_bytes, sidecar_path)
+    try:
+        _save_binary(raw, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            sidecar_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_kernel_cache(path: Path, *, require_alignment: bool) -> bytes | None:
+    """Load a cached kernel binary, restoring hardware ``ExtractedText`` alignment when required."""
+    raw = _load_binary(path)
+    if raw is None:
+        return None
+    if not require_alignment:
+        return raw
+    align_raw = _load_binary(path.with_suffix(".align"))
+    if align_raw is None:
+        return None
+    try:
+        loaded: Any = json.loads(align_raw.decode("utf-8"))
+        if not isinstance(loaded, dict):
+            return None
+        metadata = cast("dict[str, Any]", loaded)
+        if set(metadata) != {"alignment", "sha256"}:
+            return None
+        if metadata["sha256"] != hashlib.sha256(raw).hexdigest():
+            return None
+        return wrap_extracted_text(raw, validate_text_alignment(metadata["alignment"]))
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return None
 
 
@@ -145,10 +214,16 @@ def _kernel_cache_file(
     helper_snapshot: tuple[str, ...] | None = None,
 ) -> Path:
     """Return a collision-free cache path for one compiled kernel binary."""
-    include_dirs = []
+    include_dirs: list[str] = []
     if kernel.get("external", False) or kernel.get("builtin", False):
+        ascend_dirs: list[str] = []
+        if not platform.endswith("sim"):
+            get_ascend = getattr(compiler, "get_ascend_incore_include_dirs", None)
+            if callable(get_ascend):
+                ascend_dirs = cast("list[str]", get_ascend())
         include_dirs = [
             *compiler.get_incore_include_dirs(),
+            *ascend_dirs,
             *compiler.get_kernel_include_dirs(runtime_name),
             *(kernel.get("extra_include_dirs") or ()),
         ]
@@ -401,7 +476,7 @@ def _compile_single_kernel(
         _save_binary(raw, output_file)
 
     if cache_file is not None:
-        _save_binary(kernel_bin, cache_file)
+        _save_kernel_cache(kernel_bin, cache_file, require_alignment=not platform.endswith("sim"))
 
     return raw, kernel_bin
 
@@ -693,7 +768,11 @@ def _compile_and_assemble_locked(
             compiler,
         )
         # GENERATED carries source identity, not proof for inherited mutable binaries.
-        cached_bin = None if save_prebuilt else _load_binary(cache_file)
+        cached_bin = (
+            None
+            if save_prebuilt
+            else _load_kernel_cache(cache_file, require_alignment=not platform.endswith("sim"))
+        )
         if cached_bin is not None:
             return cached_bin
 

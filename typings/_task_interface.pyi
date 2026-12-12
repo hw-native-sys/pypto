@@ -24,7 +24,7 @@ Nanobind bindings for task_interface (DataType, Buffer/Tensor wire ABI, ChipTens
 import enum
 from collections.abc import Sequence
 
-__build_commit__: str = "6e383fc57c12a8bd4dce045289b8b4f5d55a15f1"
+__build_commit__: str = "06b4b132dbf0e8a735b02cfbc53ab5c466003855"
 
 class DataType(enum.Enum):
     FLOAT32 = 0
@@ -354,7 +354,7 @@ class CoreCallable:
     @staticmethod
     def build(signature: Sequence[ArgDirection], binary: bytes) -> CoreCallable:
         """
-        Build a CoreCallable from a signature list and binary bytes. The dump maps signature entry i to payload slot i positionally.
+        Build a CoreCallable from a signature list and binary bytes. Hardware kernels require the result of extract_text_section(); simulator shared libraries use plain bytes. The dump maps signature entry i to payload slot i positionally.
         """
 
     def sig(self, i: int) -> ArgDirection:
@@ -367,6 +367,10 @@ class CoreCallable:
     @property
     def binary_size(self) -> int:
         """Size of the binary payload in bytes."""
+
+    @property
+    def binary_align(self) -> int:
+        """Effective hardware code alignment in bytes, or 0 for input without extracted alignment."""
 
     def buffer_ptr(self) -> int:
         """Return the memory address of the underlying buffer."""
@@ -431,9 +435,10 @@ class ChipCallable:
 
     def child_offset(self, i: int) -> int:
         """
-        Return the byte offset of child i within storage (must be multiple of 64).
+        Return the byte offset of child i's CoreCallable object from the start of ChipCallable storage.
         """
 
+    def _with_calendar_pgo_disabled(self) -> ChipCallable: ...
     def buffer_ptr(self) -> int:
         """Return the memory address of the underlying buffer."""
 
@@ -472,6 +477,14 @@ class CallConfig:
     def enable_chip_swimlane(self) -> int: ...
     @enable_chip_swimlane.setter
     def enable_chip_swimlane(self, arg: object, /) -> None: ...
+    @property
+    def enable_core_swimlane(self) -> int: ...
+    @enable_core_swimlane.setter
+    def enable_core_swimlane(self, arg: object, /) -> None: ...
+    @property
+    def core_swimlane_ring_size_mib(self) -> int: ...
+    @core_swimlane_ring_size_mib.setter
+    def core_swimlane_ring_size_mib(self, arg: int, /) -> None: ...
     @property
     def enable_dump_args(self) -> int: ...
     @enable_dump_args.setter
@@ -565,6 +578,8 @@ MAILBOX_FRAME_SIZE: int = 65536
 MAILBOX_OFF_ERROR_MSG: int = 65280
 
 MAILBOX_ERROR_MSG_SIZE: int = 256
+
+MAILBOX_ERROR_DEFERRED: int = 2
 
 MAILBOX_STATE_VALUES: dict = ...
 

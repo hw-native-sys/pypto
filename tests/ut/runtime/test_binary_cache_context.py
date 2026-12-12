@@ -30,6 +30,7 @@ from pypto.runtime._binary_cache import (
     record_binary_context,
 )
 from pypto.runtime._prebuilt import BINARY_MANIFEST, prepare_prebuilt, read_prebuilt
+from pypto.runtime.elf_parser import extracted_text_alignment
 
 _RUNTIME_OLD = "a" * 40
 _RUNTIME_NEW = "b" * 40
@@ -242,7 +243,11 @@ def test_record_binary_context_writes_schema_and_cleans_temp_file(tmp_path: Path
     record_binary_context(tmp_path, context)
 
     stamp = binary_context_path(tmp_path)
-    assert json.loads(stamp.read_text(encoding="utf-8")) == {"context": context.to_dict(), "files": {}}
+    assert json.loads(stamp.read_text(encoding="utf-8")) == {
+        "context": context.to_dict(),
+        "files": {},
+        "alignments": {},
+    }
     assert not list(stamp.parent.glob(f"{stamp.name}.*.tmp"))
 
 
@@ -396,11 +401,16 @@ def test_old_raw_cache_rebuilds_through_entry_validation(
         assert not binary_context_path(tmp_path).exists()
     else:
         device_runner._compile_and_assemble(tmp_path, "a5")
-        assert core_build.call_args.kwargs["binary"] == b"\x10" * 24
+        first_binary = core_build.call_args.kwargs["binary"]
+        assert first_binary == b"\x10" * 24
+        assert extracted_text_alignment(first_binary) == 4
         assert raw_cache.read_bytes() == b"\x10" * 24
-        # A new stamp authorizes reuse of the checked bytes on the second load.
+        # A new stamp authorizes reuse of the checked bytes and their alignment on the second load.
         device_runner._compile_and_assemble(tmp_path, "a5")
         assert core_build.call_count == 2
+        second_binary = core_build.call_args.kwargs["binary"]
+        assert second_binary == b"\x10" * 24
+        assert extracted_text_alignment(second_binary) == 4
     compiler.compile_incore.assert_called_once()
 
 
@@ -732,6 +742,109 @@ def test_old_stamp_requires_rebuild(tmp_path: Path) -> None:
     stamp.write_text(json.dumps(_context(schema=1).to_dict()))
     assert prepare_binary_context(tmp_path, _context()) == 1
     assert not binary.exists()
+
+
+@pytest.mark.parametrize("damage", ["tampered", "missing"])
+def test_damaged_alignment_sidecar_invalidates_paired_hardware_cache_entry(
+    device_runner, device_elf, monkeypatch, tmp_path: Path, damage: str
+) -> None:
+    """Corrupting or deleting cache/*.align must evict the paired stripped .bin and re-extract alignment."""
+    import struct  # noqa: PLC0415
+
+    chip_build = Mock(return_value=object())
+    context = replace(_stub_assembly(device_runner, monkeypatch, tmp_path, chip_build), platform="a5")
+    monkeypatch.setattr(device_runner, "_current_binary_context", Mock(return_value=context))
+    source = _touch(tmp_path / "kernels/kernel.cpp", b"// kernel")
+    with (tmp_path / "kernel_config.py").open("a") as stream:
+        stream.write(f"KERNELS = [dict(func_id=3, core_type='aiv', source={str(source)!r})]\n")
+    image = bytearray(device_elf(text=b"\x20" * 32))
+    section_offset = struct.unpack_from("<Q", image, 40)[0]
+    struct.pack_into("<Q", image, section_offset + 128 + 48, 64)
+    compiler = SimpleNamespace(compile_incore=Mock(return_value=bytes(image)))
+    raw_cache = tmp_path / "cache/kernel.bin"
+    core_build = Mock(return_value=object())
+    monkeypatch.setattr(device_runner, "KernelCompiler", Mock(return_value=compiler))
+    monkeypatch.setattr(device_runner, "_kernel_cache_file", Mock(return_value=raw_cache))
+    monkeypatch.setattr(device_runner, "CoreCallable", SimpleNamespace(build=core_build))
+
+    device_runner._compile_and_assemble(tmp_path, "a5")
+    assert extracted_text_alignment(core_build.call_args.kwargs["binary"]) == 64
+    align_sidecar = raw_cache.with_suffix(".align")
+    assert align_sidecar.is_file()
+
+    # Damage the alignment sidecar; prepare_binary_context must evict raw_cache,
+    # and _compile_single_kernel must re-extract alignment 64 from the validated .o sidecar.
+    if damage == "tampered":
+        metadata = json.loads(align_sidecar.read_text(encoding="utf-8"))
+        metadata["alignment"] = 16
+        align_sidecar.write_text(json.dumps(metadata, sort_keys=True) + "\n", encoding="utf-8")
+    else:
+        align_sidecar.unlink()
+    device_runner._compile_and_assemble(tmp_path, "a5")
+    assert compiler.compile_incore.call_count == 1
+    assert extracted_text_alignment(core_build.call_args.kwargs["binary"]) == 64
+
+
+def test_hardware_assembly_reuses_cached_orchestration_without_alignment_sidecar(
+    device_runner, monkeypatch, tmp_path: Path
+) -> None:
+    """Hardware cache/orch_*.bin is a shared library and must hit without a .align sidecar."""
+    from pypto.runtime.elf_parser import wrap_extracted_text  # noqa: PLC0415
+
+    context = replace(
+        _stub_assembly(device_runner, monkeypatch, tmp_path, Mock(return_value=object())), platform="a5"
+    )
+    monkeypatch.setattr(device_runner, "_current_binary_context", Mock(return_value=context))
+    source = _touch(tmp_path / "kernels/kernel.cpp", b"// kernel")
+    with (tmp_path / "kernel_config.py").open("a") as stream:
+        stream.write(f"KERNELS = [dict(func_id=3, core_type='aiv', source={str(source)!r})]\n")
+    kernel_cache = tmp_path / "cache/kernel.bin"
+    device_runner._save_kernel_cache(
+        wrap_extracted_text(b"verified kernel", 32), kernel_cache, require_alignment=True
+    )
+    orchestration = _touch(tmp_path / "cache/orch_main.bin", b"verified orchestration")
+    record_binary_context(tmp_path, context)
+    compile_kernel = Mock(side_effect=AssertionError("verified hardware kernel must not be recompiled"))
+    monkeypatch.setattr(device_runner, "_kernel_cache_file", Mock(return_value=kernel_cache))
+    monkeypatch.setattr(device_runner, "_compile_single_kernel", compile_kernel)
+    core_build = Mock(return_value=object())
+    monkeypatch.setattr(device_runner, "CoreCallable", SimpleNamespace(build=core_build))
+
+    device_runner._compile_and_assemble(tmp_path, "a5")
+
+    compile_kernel.assert_not_called()
+    device_runner._compile_single_orchestration.assert_not_called()
+    assert orchestration.read_bytes() == b"verified orchestration"
+    assert not orchestration.with_suffix(".align").exists()
+    assert extracted_text_alignment(core_build.call_args.kwargs["binary"]) == 32
+
+
+def test_save_binary_completes_partial_writes_and_rejects_zero_write(
+    device_runner, monkeypatch, tmp_path: Path
+) -> None:
+    """_save_binary must loop across partial os.write chunks and fail closed on zero progress."""
+    real_write = device_runner.os.write
+    chunks: list[int] = []
+
+    def chunked_write(fd: int, data: bytes | memoryview) -> int:
+        view = memoryview(data)
+        chunk = real_write(fd, view[:7])
+        chunks.append(chunk)
+        return chunk
+
+    monkeypatch.setattr(device_runner.os, "write", chunked_write)
+    payload = b"0123456789abcdef0123456789"
+    target = tmp_path / "cache" / "chunked.bin"
+    device_runner._save_binary(payload, target)
+    assert target.read_bytes() == payload
+    assert len(chunks) > 1
+
+    monkeypatch.setattr(device_runner.os, "write", lambda fd, data: 0)
+    failed = tmp_path / "cache" / "short.bin"
+    with pytest.raises(OSError, match="Short write"):
+        device_runner._save_binary(payload, failed)
+    assert not failed.exists()
+    assert not list((tmp_path / "cache").glob("short.bin.*.tmp"))
 
 
 if __name__ == "__main__":

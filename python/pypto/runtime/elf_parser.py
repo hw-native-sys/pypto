@@ -15,8 +15,97 @@ Pure Python implementation — no external dependencies.
 import logging
 import struct
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+MAX_TEXT_ALIGNMENT = 1 << 20
+
+
+def validate_text_alignment(alignment: Any) -> int:
+    """Validate power-of-two text section alignment in ``[1, MAX_TEXT_ALIGNMENT]``.
+
+    Args:
+        alignment: Candidate byte alignment parsed from an object header or manifest.
+
+    Returns:
+        Validated integer alignment in bytes.
+
+    Raises:
+        TypeError: If *alignment* is not an exact ``int`` (booleans are rejected).
+        ValueError: If *alignment* is outside ``[1, MAX_TEXT_ALIGNMENT]`` or not a power of two.
+    """
+    if type(alignment) is not int:
+        raise TypeError(f"Text alignment must be an int, got {type(alignment).__name__}")
+    if alignment < 1 or alignment > MAX_TEXT_ALIGNMENT or (alignment & (alignment - 1)) != 0:
+        raise ValueError(
+            f"Text alignment {alignment} must be a power of two within [1, {MAX_TEXT_ALIGNMENT}]"
+        )
+    return alignment
+
+
+class ExtractedText(bytes):
+    """Fallback ``bytes`` carrier with read-only section alignment for compiler-only environments.
+
+    When ``simpler_setup`` is installed, :func:`wrap_extracted_text` constructs
+    ``simpler_setup.elf_parser.ExtractedText`` instead because Simpler's C++
+    ``CoreCallable.build`` checks exact Python type identity against that class
+    before recording ``binary_align`` for onboard upload.
+    """
+
+    _alignment: int
+
+    def __new__(cls, *args: object, **kwargs: object) -> "ExtractedText":
+        raise TypeError("Use extract_text_section() or wrap_extracted_text() to create ExtractedText")
+
+    @property
+    def alignment(self) -> int:
+        """Read-only section alignment in bytes."""
+        return self._alignment
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError("ExtractedText metadata is read-only")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("ExtractedText metadata is read-only")
+
+    @classmethod
+    def _from_bytes(cls, data: bytes, alignment: int) -> "ExtractedText":
+        checked = validate_text_alignment(alignment)
+        obj = bytes.__new__(cls, data)
+        object.__setattr__(obj, "_alignment", checked)
+        return obj
+
+
+def wrap_extracted_text(data: bytes, alignment: int) -> bytes:
+    """Attach validated ELF/Mach-O text alignment metadata to extracted code bytes.
+
+    Args:
+        data: Raw ``.text`` or ``__text`` section payload.
+        alignment: Power-of-two section alignment in ``[1, MAX_TEXT_ALIGNMENT]``.
+
+    Returns:
+        ``simpler_setup.elf_parser.ExtractedText`` when ``simpler_setup`` is importable,
+        otherwise :class:`ExtractedText`. Both are ``bytes`` subclasses exposing ``.alignment``.
+    """
+    checked = validate_text_alignment(alignment)
+    raw = bytes(data)
+    try:
+        from simpler_setup.elf_parser import ExtractedText as _SimplerExtractedText  # noqa: PLC0415
+    except ImportError:
+        return ExtractedText._from_bytes(raw, checked)
+    return _SimplerExtractedText._from_bytes(raw, checked)
+
+
+def extracted_text_alignment(data: object) -> int | None:
+    """Return validated hardware text alignment attached to *data*, or ``None`` for plain bytes."""
+    if type(data) is bytes or not isinstance(data, bytes):
+        return None
+    alignment = getattr(data, "alignment", None)
+    if alignment is None:
+        return None
+    return validate_text_alignment(alignment)
+
 
 # ELF Magic Numbers
 ELFMAG0 = 0x7F
@@ -177,8 +266,20 @@ def extract_text_section(obj_input: str | Path | bytes) -> bytes:
     raise ValueError(f"Not a valid ELF or Mach-O file: {source_name}")
 
 
+def _parse_elf_text_alignment(sh_addralign: int, source_name: str) -> int:
+    """Normalize ELF64 ``sh_addralign`` (where 0 means 1-byte aligned) and reject invalid values."""
+    if sh_addralign == 0:
+        return 1
+    if sh_addralign > MAX_TEXT_ALIGNMENT or (sh_addralign & (sh_addralign - 1)) != 0:
+        raise ValueError(
+            f"Invalid ELF: .text sh_addralign ({sh_addralign}) must be 0 or a power of two "
+            f"<= {MAX_TEXT_ALIGNMENT} in {source_name}"
+        )
+    return sh_addralign
+
+
 def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
-    """Extract .text section from ELF64 data."""
+    """Extract .text section and sh_addralign from ELF64 data."""
     if len(elf_data) < 64:
         raise ValueError(f"Data too small to be a valid ELF: {source_name}")
 
@@ -204,15 +305,19 @@ def _extract_text_elf64(elf_data: bytes, source_name: str) -> bytes:
 
         section_name = _extract_cstring(strtab, sh_name)
         if section_name == ".text":
+            sh_addralign = struct.unpack("<Q", elf_data[section_offset + 48 : section_offset + 56])[0]
+            text_align = _parse_elf_text_alignment(sh_addralign, source_name)
             text_data = elf_data[sh_offset : sh_offset + sh_size]
-            logger.debug(f"Loaded .text section from {source_name} (size: {sh_size} bytes)")
-            return text_data
+            logger.debug(
+                f"Loaded .text section from {source_name} (size: {sh_size} bytes, align: {text_align})"
+            )
+            return wrap_extracted_text(text_data, text_align)
 
     raise ValueError(f".text section not found in: {source_name}")
 
 
 def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
-    """Extract __text section from Mach-O 64-bit data."""
+    """Extract __text section and alignment from Mach-O 64-bit data."""
     if len(data) < 32:
         raise ValueError(f"Data too small to be a valid Mach-O: {source_name}")
 
@@ -235,9 +340,19 @@ def _extract_text_macho64(data: bytes, source_name: str) -> bytes:
                 if sectname == "__text":
                     s_size = struct.unpack("<Q", data[sect_off + 40 : sect_off + 48])[0]
                     s_offset = struct.unpack("<I", data[sect_off + 48 : sect_off + 52])[0]
+                    s_align_log2 = struct.unpack("<I", data[sect_off + 52 : sect_off + 56])[0]
+                    if s_align_log2 > 20:
+                        raise ValueError(
+                            f"Invalid Mach-O: __text align exponent ({s_align_log2}) "
+                            f"exceeds 20 in {source_name}"
+                        )
+                    text_align = 1 << s_align_log2
                     text_data = data[s_offset : s_offset + s_size]
-                    logger.debug(f"Loaded __text section from {source_name} (size: {s_size} bytes)")
-                    return text_data
+                    logger.debug(
+                        f"Loaded __text section from {source_name} "
+                        f"(size: {s_size} bytes, align: {text_align})"
+                    )
+                    return wrap_extracted_text(text_data, text_align)
 
         offset += cmdsize
 
