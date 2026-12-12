@@ -136,6 +136,7 @@ def test_concurrent_jobs_preserve_each_pinned_wheel(tmp_path: Path, same_pin: bo
 @pytest.mark.parametrize(
     ("install", "targets", "runtime", "needs_hccp"),
     [
+        ("true", "build_package_a2a3;build_package_sim", "sim-onboard-cann", True),
         ("true", "build_package_sim;build_package_a2a3", "sim", True),
         ("true", "", "sim-onboard-cann", True),
         ("true", "", "sim", False),
@@ -165,6 +166,7 @@ def test_hccp_preparation(tmp_path: Path, install: str, targets: str, runtime: s
             "-c",
             'git() { [[ "$*" == *"rev-parse HEAD" ]] && echo 0123456789abcdef; }\n'
             + script
+            + "if [[ -d runtime/build ]]; then printenv PTO_HCCP_INCLUDE_DIR; fi\n"
             + 'echo "$simpler_rt"\n',
         ],
         cwd=tmp_path,
@@ -180,7 +182,9 @@ def test_hccp_preparation(tmp_path: Path, install: str, targets: str, runtime: s
         timeout=10,
         check=True,
     )
-    assert result.stdout.strip() == runtime + ("-hccp0123456789ab" if needs_hccp else "")
+    # The wheel builder runs in this step, before GitHub applies GITHUB_ENV.
+    expected = ["/test/include", f"{runtime}-hccp0123456789ab"] if needs_hccp else [runtime]
+    assert result.stdout.splitlines() == expected
     assert github_env.read_text() == ("PTO_HCCP_INCLUDE_DIR=/test/include\n" if needs_hccp else "")
     assert (tmp_path / "runtime/build").exists() == needs_hccp
 
