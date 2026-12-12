@@ -161,27 +161,24 @@ def _golden_y(x: torch.Tensor) -> torch.Tensor:
     return (xf * inv).to(torch.bfloat16)
 
 
-def _parity_case(key: str):
-    """One repro kernel: per-token row-normalize, compared against the torch golden.
+def _make_x() -> torch.Tensor:
+    gen = torch.Generator().manual_seed(0)
+    return (torch.randn(T, C, generator=gen) * 0.5 + 2.0).to(torch.bfloat16)
 
-    ``dummy_out`` is an output of the kernel but nothing checks it — the dummy
-    matmul exists only to engage the UP_DOWN split — so its golden is all-NaN,
-    which ``validate_golden`` treats as don't-care. That states the contract
-    rather than leaving the buffer silently compared against zeros.
-    """
-    torch.manual_seed(0)
-    x = (torch.randn(T, C) * 0.5 + 2.0).to(torch.bfloat16)  # strictly positive -> stable recip
-    y = torch.zeros(T, C, dtype=torch.bfloat16)
-    dummy_out = torch.zeros(NTASK * MM_M, MM_N, dtype=torch.bfloat16)
+
+def _parity_case(key: str):
+    """One repro kernel: per-token row-normalize, compared against the torch golden."""
     return st.case(
         _KERNELS[key],
-        x,
-        y,
-        dummy_out,
+        inputs={
+            "x": st.tensor((T, C), torch.bfloat16, init=_make_x),
+            "y": st.zeros((T, C), torch.bfloat16),
+            "dummy_out": st.zeros((NTASK * MM_M, MM_N), torch.bfloat16),
+        },
         name=f"split_reduce_parity_{key}",
-        golden=lambda _: {
-            "y": _golden_y(x),
-            "dummy_out": torch.full_like(dummy_out, float("nan")),
+        golden=lambda t: {
+            "y": _golden_y(t["x"]),
+            "dummy_out": torch.full_like(t["dummy_out"], float("nan")),
         },
         rtol=1.0 / 128,
         atol=1e-2,

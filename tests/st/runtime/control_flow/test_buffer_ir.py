@@ -232,11 +232,21 @@ _PROGRAMS = {
     "nested": _nested_entry,
     "fanout": _fanout_entry,
 }
-_GRID = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
-_A = (_GRID.remainder(29) - 14) / 8
-_B = (_GRID.remainder(17) + 1) / 16
-_LOOP_CONFIG = torch.tensor([[0, 0], [1, 0], [2, 1], [3, 1]], dtype=torch.int64)
-_NESTED_CONFIG = torch.tensor([[0, 3], [1, 2], [2, 0], [2, 3]], dtype=torch.int64)
+
+
+def _make_a() -> torch.Tensor:
+    grid = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
+    return (grid.remainder(29) - 14) / 8
+
+
+def _make_b() -> torch.Tensor:
+    grid = torch.arange(_ROWS * _COLS, dtype=torch.float32).reshape(_ROWS, _COLS)
+    return (grid.remainder(17) + 1) / 16
+
+
+def _make_config(kind: str) -> torch.Tensor:
+    rows = [[0, 3], [1, 2], [2, 0], [2, 3]] if kind == "nested" else [[0, 0], [1, 0], [2, 1], [3, 1]]
+    return torch.tensor(rows, dtype=torch.int64)
 
 
 @st.cases(
@@ -244,11 +254,13 @@ _NESTED_CONFIG = torch.tensor([[0, 3], [1, 2], [2, 0], [2, 3]], dtype=torch.int6
         pytest.param(
             st.case(
                 program,
-                _A,
-                _B,
-                _NESTED_CONFIG if kind == "nested" else _LOOP_CONFIG,
-                torch.full((_CASES * _BAND, 64), -777.0),
-                torch.full((_CASES * _BAND, 64), -555.0),
+                inputs={
+                    "a": st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
+                    "b": st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
+                    "config": st.tensor((_CASES, 2), torch.int64, init=lambda kind=kind: _make_config(kind)),
+                    "out": st.full((_CASES * _BAND, 64), -777.0, torch.float32),
+                    "saved": st.full((_CASES * _BAND, 64), -555.0, torch.float32),
+                },
                 name=f"buffer_{kind}_{planner.name.lower()}",
                 golden=lambda tensors, kind=kind: _golden(kind, tensors),
                 rtol=1e-6,

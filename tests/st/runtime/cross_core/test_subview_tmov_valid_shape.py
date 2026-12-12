@@ -53,18 +53,16 @@ def _cube_slice_case():
     Compiling alone reproduces the ptoas non-mat tmov rejection if present;
     running proves the sliced sub-column result as well.
     """
-    torch.manual_seed(0)
-    x = torch.randn((M, K), dtype=torch.bfloat16)
-    w = torch.randn((N, K), dtype=torch.float32)
-    out = torch.zeros((M, SUB), dtype=torch.float32)
     # out = 2 * (x_f @ w^T)[:, :SUB]; columns 0..SUB-1 are within w_s valid 24 rows.
     return st.case(
         cube_slice,
-        x,
-        w,
-        out,
+        inputs={
+            "x": st.randn((M, K), torch.bfloat16, seed=0),
+            "w": st.randn((N, K), torch.float32, seed=1),
+            "out": st.zeros((M, SUB), torch.float32),
+        },
         name="cube_slice_subcolumn",
-        golden=lambda _: 2.0 * (x.float() @ w.t())[:, :SUB],
+        golden=lambda t: 2.0 * (t["x"].float() @ t["w"].t())[:, :SUB],
         rtol=2e-2,
         atol=2e-2,
     )

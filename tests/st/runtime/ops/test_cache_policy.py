@@ -47,7 +47,7 @@ def _inputs(transposed_weight: bool):
     x = torch.randint(-4, 5, (M, K), generator=generator).to(torch.float16)
     w_shape = (N, K) if transposed_weight else (K, N)
     w = torch.randint(-4, 5, w_shape, generator=generator).to(torch.float16)
-    return x, w, torch.zeros((M, N), dtype=torch.float32)
+    return {"x": x, "w": w, "out": torch.zeros((M, N), dtype=torch.float32)}
 
 
 def _golden_transposed(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -108,7 +108,7 @@ def _cache_policy_case(cache, planner, scope):
     return pytest.param(
         st.case(
             scope_kernel if scope else per_load,
-            *_inputs(transposed_weight=not scope),
+            inputs=lambda: _inputs(transposed_weight=not scope),
             name=f"cache_{cache.name}_{surface}_{planner.name}",
             golden=_golden if scope else _golden_transposed,
             rtol=0.0,

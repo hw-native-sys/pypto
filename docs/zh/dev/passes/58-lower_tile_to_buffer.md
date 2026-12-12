@@ -490,7 +490,8 @@ valid extent，包括带地址规划器下运行时窗口部分重叠时的失�
 转换显式及自动分块的 cube 内核，覆盖三种 `init_cond` 形式和转置操作数，并在三种规划器、
 两个目标上原生编译生成的 PTO。
 
-数值系统测试应在公开 `@pl.jit` 入口上使用 `st.case(...)` 声明纯工作负载与期望结果，并通过测试函数、测试类或
+数值系统测试应在公开 `@pl.jit` 入口上使用 `st.case(kernel, inputs=..., golden=...)`（配合按参数名索引的
+`inputs={"a": ...}` 零分配描述符 `st.randn` / `st.zeros` 或延迟回调 `inputs=lambda: {"a": ...}`）声明纯工作负载与期望结果，并通过测试函数、测试类或
 `pytest.param(..., marks=...)` 上的 `@pytest.mark.compile(enable_buffer_ir=True, memory_planner=...)`
 配置编译选项（`enable_buffer_ir` 默认为 `True`）。
 测试框架 (Harness) 会在内联及预编译工作线程内部应用该标记；仅在测试线程外层设置

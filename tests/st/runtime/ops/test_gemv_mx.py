@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 
 _REQUIRED_TORCH_DTYPES = ("float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu")
 if not all(hasattr(torch, name) for name in _REQUIRED_TORCH_DTYPES):
@@ -99,7 +98,7 @@ def _matmul_mx_entry(
     return _matmul_mx_kernel(a, a_scale, b, b_scale, bias, out_acc, out_bias)
 
 
-def _mx_specs(m):
+def _mx_inputs(m: int) -> dict[str, torch.Tensor]:
     groups = K // MX_GROUP_SIZE
     a = (torch.arange(m * K).reshape(m, K) % 13 - 6).to(torch.float8_e4m3fn)
     b = (torch.arange(K * N).reshape(K, N) % 11 - 5).to(torch.float8_e5m2)
@@ -126,15 +125,13 @@ def _mx_specs(m):
         .reshape(groups, N)
     )
     bias = (torch.arange(N, dtype=torch.float32) % 7 - 3).reshape(1, N)
-    return [
-        TensorSpec("a", [m, K], DataType.FP8E4M3FN, init_value=a),
-        TensorSpec("a_scale", [m, groups], DataType.FP8E8M0, init_value=a_scale.view(torch.float8_e8m0fnu)),
-        TensorSpec("b", [K, N], DataType.FP8E5M2, init_value=b),
-        TensorSpec("b_scale", [groups, N], DataType.FP8E8M0, init_value=b_scale.view(torch.float8_e8m0fnu)),
-        TensorSpec("bias", [1, N], DataType.FP32, init_value=bias),
-        TensorSpec("out_acc", [m, N], DataType.FP32, is_output=True),
-        TensorSpec("out_bias", [m, N], DataType.FP32, is_output=True),
-    ]
+    return {
+        "a": a,
+        "a_scale": a_scale.view(torch.float8_e8m0fnu),
+        "b": b,
+        "b_scale": b_scale.view(torch.float8_e8m0fnu),
+        "bias": bias,
+    }
 
 
 def _mx_golden(tensors):
@@ -166,13 +163,13 @@ def _mx_golden(tensors):
 
 
 @pytest.mark.platforms("a5")
-@st.cases(st.case(_gemv_mx_entry, tensors=_mx_specs(1), golden=_mx_golden, rtol=0.0, atol=0.0))
+@st.cases(st.case(_gemv_mx_entry, inputs=lambda: _mx_inputs(1), golden=_mx_golden, rtol=0.0, atol=0.0))
 def test_gemv_mx_phased_and_biased(case_run):
     case_run.assert_passed()
 
 
 @pytest.mark.platforms("a5")
-@st.cases(st.case(_matmul_mx_entry, tensors=_mx_specs(M), golden=_mx_golden, rtol=0.0, atol=0.0))
+@st.cases(st.case(_matmul_mx_entry, inputs=lambda: _mx_inputs(M), golden=_mx_golden, rtol=0.0, atol=0.0))
 def test_matmul_mx_phased_and_biased(case_run):
     case_run.assert_passed()
 

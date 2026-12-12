@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from pypto.runtime.tensor_spec import ScalarSpec
 
 
 @pl.jit
@@ -41,24 +40,36 @@ def _quant_carried_column(
 
 
 def _cases():
-    src = (torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64) % 11) - 5
-    left = torch.tensor([[0.5], [-1.0], [1.0], [1.5], [2.0]])
-    right = torch.tensor([[2.0], [1.0], [-2.0], [0.5], [0.25]])
-    factor = torch.tensor([[0.5], [-1.0], [1.0], [2.0], [1.0]])
     for n in (0, 2):
-        selected = left * 2.0 if n else right
-        expected = (src * selected * right.pow(n) * factor.pow(n + 1)).round().clamp(-128, 127).to(torch.int8)
+
+        def _inputs(n_val=n):
+            src = (torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64) % 11) - 5
+            left = torch.tensor([[0.5], [-1.0], [1.0], [1.5], [2.0]])
+            right = torch.tensor([[2.0], [1.0], [-2.0], [0.5], [0.25]])
+            factor = torch.tensor([[0.5], [-1.0], [1.0], [2.0], [1.0]])
+            return {
+                "src": src,
+                "left": left,
+                "right": right,
+                "factor": factor,
+                "out": torch.empty_like(src, dtype=torch.int8),
+                "n": n_val,
+            }
+
+        def _golden(t, n_val=n):
+            selected = t["left"] * 2.0 if n_val else t["right"]
+            return (
+                (t["src"] * selected * t["right"].pow(n_val) * t["factor"].pow(n_val + 1))
+                .round()
+                .clamp(-128, 127)
+                .to(torch.int8)
+            )
+
         yield st.case(
             _quant_carried_column,
-            src,
-            left,
-            right,
-            factor,
-            torch.empty_like(src, dtype=torch.int8),
-            n,
+            inputs=_inputs,
             name=f"row_coefficient_loop_{n}_trips",
-            scalars=[ScalarSpec("n", n)],
-            golden=lambda _t, expected=expected: expected,
+            golden=_golden,
             rtol=0,
             atol=0,
         )
@@ -94,23 +105,30 @@ def _quant_carried_window(
 
 
 def _window_cases():
-    src = (torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64) % 31) - 15
-    table = ((torch.arange(64, dtype=torch.float32).reshape(8, 8) % 13) - 6) * 0.125
-    fallback = torch.tensor([[2.0], [-1.0], [0.5], [1.0], [1.5]])
-    column = 2.0 * table[2:7, 3:4]
     for n in (0, 1):
-        scale = column.pow(3) if n else column * fallback
-        expected = (src * scale).round().clamp(-128, 127).to(torch.int8)
+
+        def _inputs(n_val=n):
+            src = (torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64) % 31) - 15
+            table = ((torch.arange(64, dtype=torch.float32).reshape(8, 8) % 13) - 6) * 0.125
+            fallback = torch.tensor([[2.0], [-1.0], [0.5], [1.0], [1.5]])
+            return {
+                "src": src,
+                "table": table,
+                "fallback": fallback,
+                "out": torch.empty_like(src, dtype=torch.int8),
+                "n": n_val,
+            }
+
+        def _golden(t, n_val=n):
+            column = 2.0 * t["table"][2:7, 3:4]
+            scale = column.pow(3) if n_val else column * t["fallback"]
+            return (t["src"] * scale).round().clamp(-128, 127).to(torch.int8)
+
         yield st.case(
             _quant_carried_window,
-            src,
-            table,
-            fallback,
-            torch.empty_like(src, dtype=torch.int8),
-            n,
+            inputs=_inputs,
             name=f"computed_column_window_loop_{n}_trips",
-            scalars=[ScalarSpec("n", n)],
-            golden=lambda _t, expected=expected: expected,
+            golden=_golden,
             rtol=0,
             atol=0,
         )

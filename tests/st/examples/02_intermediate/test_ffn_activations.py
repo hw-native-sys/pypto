@@ -27,40 +27,56 @@ SHAPE = (64, 64)
 TOL = {"rtol": 3e-3, "atol": 3e-3}
 
 
+def _seeded_randn_n(count: int) -> tuple[torch.Tensor, ...]:
+    """Draw *count* ``SHAPE`` FP32 tensors sequentially from one seed-0 generator."""
+    gen = torch.Generator().manual_seed(0)
+    return tuple(torch.randn(SHAPE, dtype=torch.float32, generator=gen) for _ in range(count))
+
+
 def _ungated_case(kernel, name, activation):
     """FFN whose gate projection feeds one activation: activation(hidden @ gate) @ down."""
-    torch.manual_seed(0)
-    hidden = torch.randn(*SHAPE, dtype=torch.float32)
-    gate = torch.randn(*SHAPE, dtype=torch.float32)
-    down = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros(*SHAPE, dtype=torch.float32)
     return st.case(
         kernel,
-        hidden,
-        gate,
-        down,
-        output,
+        inputs={
+            "hidden_states": st.tensor(SHAPE, torch.float32),
+            "gate_proj_weight": st.tensor(SHAPE, torch.float32),
+            "down_proj_weight": st.tensor(SHAPE, torch.float32),
+            ("hidden_states", "gate_proj_weight", "down_proj_weight"): lambda: _seeded_randn_n(3),
+            "output": st.zeros(SHAPE, torch.float32),
+        },
         name=name,
-        golden=lambda _: activation(hidden @ gate) @ down,
+        golden=lambda t: activation(t["hidden_states"] @ t["gate_proj_weight"]) @ t["down_proj_weight"],
         **TOL,
     )
 
 
 def _swiglu_case():
     """FFN + SwiGLU: (gate_out * sigmoid(gate_out) * up_out) @ down."""
-    torch.manual_seed(0)
-    hidden = torch.randn(*SHAPE, dtype=torch.float32)
-    gate = torch.randn(*SHAPE, dtype=torch.float32)
-    up = torch.randn(*SHAPE, dtype=torch.float32)
-    down = torch.randn(*SHAPE, dtype=torch.float32)
-    output = torch.zeros(*SHAPE, dtype=torch.float32)
 
-    def golden(_):
-        gate_out = hidden @ gate
-        up_out = hidden @ up
-        return (gate_out * torch.sigmoid(gate_out) * up_out) @ down
+    def golden(t):
+        gate_out = t["hidden_states"] @ t["gate_proj_weight"]
+        up_out = t["hidden_states"] @ t["up_proj_weight"]
+        return (gate_out * torch.sigmoid(gate_out) * up_out) @ t["down_proj_weight"]
 
-    return st.case(ffn_swiglu, hidden, gate, up, down, output, name="ffn_swiglu_64x64", golden=golden, **TOL)
+    return st.case(
+        ffn_swiglu,
+        inputs={
+            "hidden_states": st.tensor(SHAPE, torch.float32),
+            "gate_proj_weight": st.tensor(SHAPE, torch.float32),
+            "up_proj_weight": st.tensor(SHAPE, torch.float32),
+            "down_proj_weight": st.tensor(SHAPE, torch.float32),
+            (
+                "hidden_states",
+                "gate_proj_weight",
+                "up_proj_weight",
+                "down_proj_weight",
+            ): lambda: _seeded_randn_n(4),
+            "output": st.zeros(SHAPE, torch.float32),
+        },
+        name="ffn_swiglu_64x64",
+        golden=golden,
+        **TOL,
+    )
 
 
 @st.cases(

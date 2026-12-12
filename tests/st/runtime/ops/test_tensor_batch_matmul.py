@@ -529,10 +529,13 @@ def _offset_batch_matmul_case(batch_shape: list[int], m: int, k: int, n: int, pl
     ) -> pl.Tensor[output_shape, pl.FP32]:
         return body(a, b, c)
 
-    generator = torch.Generator().manual_seed(2872)
-    a = torch.randint(-3, 4, a_shape, generator=generator).float()
-    b = torch.randint(-3, 4, b_shape, generator=generator).float()
-    c = torch.full(output_shape, -12345.0)
+    def _make_inputs():
+        generator = torch.Generator().manual_seed(2872)
+        a = torch.randint(-3, 4, a_shape, generator=generator).float()
+        b = torch.randint(-3, 4, b_shape, generator=generator).float()
+        c = torch.full(output_shape, -12345.0)
+        return {"a": a, "b": b, "c": c}
+
     window = tuple(slice(1, size + 1) for size in batch_shape) + (slice(16, m + 16), slice(32, n + 32))
 
     def golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -544,9 +547,7 @@ def _offset_batch_matmul_case(batch_shape: list[int], m: int, k: int, n: int, pl
     return pytest.param(
         st.case(
             kernel,
-            a,
-            b,
-            c,
+            inputs=_make_inputs,
             name=f"batch_matmul_nd_offsets_{label}_{planner.name.lower()}",
             golden=golden,
             rtol=0.0,

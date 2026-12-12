@@ -40,8 +40,10 @@ def _copy_entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 def _case(planner=passes.MemoryPlanner.PYPTO, enabled=True, l0c_db=None, platform="a2a3"):
     raw = st.case(
         _copy_entry,
-        torch.arange(512, dtype=torch.float32).reshape(16, 32),
-        torch.zeros(16, 32),
+        inputs={
+            "a": st.arange(512, dtype=torch.float32, shape=(16, 32)),
+            "out": st.zeros((16, 32), torch.float32),
+        },
         name="representation_case",
         golden=lambda tensors: tensors["a"],
     )

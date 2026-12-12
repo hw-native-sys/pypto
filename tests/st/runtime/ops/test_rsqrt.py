@@ -338,11 +338,7 @@ def _compare_a5_rsqrt_ulp(actual: dict[str, torch.Tensor], expected: dict[str, t
         st.case(
             kernel,
             name=f"a5_rsqrt_{entry}_precision_ulp",
-            tensors=[
-                TensorSpec("x", [M, N], DataType.FP32, init_value=_a5_rounding_inputs),
-                TensorSpec("precise", [M, N], DataType.FP32, is_output=True),
-                TensorSpec("default", [M, N], DataType.FP32, is_output=True),
-            ],
+            inputs={"x": st.tensor((M, N), torch.float32, init=_a5_rounding_inputs)},
             golden=_a5_rsqrt_golden,
             compare=_compare_a5_rsqrt_ulp,
         )
