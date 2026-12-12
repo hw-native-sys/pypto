@@ -14,4 +14,6 @@ simpler_setup ships its own annotations/stubs.
 
 from .kernel_compiler import KernelCompiler
 
-__all__ = ["KernelCompiler"]
+def extract_text_section(obj_input: bytes) -> bytes: ...
+
+__all__ = ["KernelCompiler", "extract_text_section"]

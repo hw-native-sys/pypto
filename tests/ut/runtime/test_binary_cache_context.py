@@ -148,7 +148,7 @@ def test_pre_entry_validation_cache_is_invalidated(tmp_path, platform):
 @pytest.mark.parametrize("entry", [0x1000, 0x1008])
 @pytest.mark.parametrize("cached", [False, True])
 def test_device_entry_checked_before_extraction_and_cache_publication(
-    device_runner, device_elf, tmp_path, entry, cached
+    device_runner, device_elf, simpler_elf, tmp_path, entry, cached
 ):
     """Both freshly linked and source-adjacent ELFs must pass the same check."""
     source = _touch(tmp_path / "kernel.cpp", b"// generated")
@@ -163,6 +163,8 @@ def test_device_entry_checked_before_extraction_and_cache_publication(
     if entry == 0x1000:
         raw, code = device_runner._compile_single_kernel(*args, cache_dir=cache)
         assert raw == image
+        assert type(code) is simpler_elf.ExtractedText
+        assert code.alignment == 4
         assert code == b"\x10" * 24
         assert len(list(cache.glob("*.bin"))) == 1
     else:
@@ -363,7 +365,7 @@ def _stub_assembly(device_runner, monkeypatch, tmp_path: Path, chip_build: Mock)
 
 @pytest.mark.parametrize("entry", [0x1000, 0x1008])
 def test_old_raw_cache_rebuilds_through_entry_validation(
-    device_runner, device_elf, monkeypatch, tmp_path, entry
+    device_runner, device_elf, simpler_elf, monkeypatch, tmp_path, entry
 ):
     """A matching legacy digest cannot bypass validation or reach CoreCallable."""
     chip_build = Mock(return_value=object())
@@ -375,12 +377,12 @@ def test_old_raw_cache_rebuilds_through_entry_validation(
         stream.write(f"KERNELS = [dict(func_id=3, core_type='aiv', source={str(source)!r})]\n")
     raw_cache = _touch(tmp_path / "cache/kernel.bin", b"old unchecked raw code")
     sidecar = _touch(source.with_suffix(".o"), device_elf(entry=0x1008))
-    record_binary_context(tmp_path, replace(context, schema=2))
+    record_binary_context(tmp_path, replace(context, schema=3))
 
     def compile_image(*args, **kwargs):
         assert not raw_cache.exists()
         assert not sidecar.exists()
-        return device_elf(entry=entry)
+        return device_elf(entry=entry, alignment=256)
 
     compiler = SimpleNamespace(compile_incore=Mock(side_effect=compile_image))
     core_build = Mock(return_value=object())
@@ -397,10 +399,13 @@ def test_old_raw_cache_rebuilds_through_entry_validation(
     else:
         device_runner._compile_and_assemble(tmp_path, "a5")
         assert core_build.call_args.kwargs["binary"] == b"\x10" * 24
-        assert raw_cache.read_bytes() == b"\x10" * 24
+        assert raw_cache.read_bytes() == device_elf(alignment=256)
         # A new stamp authorizes reuse of the checked bytes on the second load.
         device_runner._compile_and_assemble(tmp_path, "a5")
         assert core_build.call_count == 2
+        for call in core_build.call_args_list:
+            assert type(call.kwargs["binary"]) is simpler_elf.ExtractedText
+            assert call.kwargs["binary"].alignment == 256
     compiler.compile_incore.assert_called_once()
 
 
@@ -593,7 +598,9 @@ def test_prebuilt_records_final_bytes_only_after_complete_assembly(
     with (tmp_path / "kernel_config.py").open("a") as stream:
         stream.write("KERNELS = [dict(func_id=3, name='final', source='kernel.cpp')]\n")
     monkeypatch.setattr(device_runner, "_kernel_cache_file", Mock(return_value=tmp_path / "cache.bin"))
-    monkeypatch.setattr(device_runner, "_compile_single_kernel", Mock(return_value=(3, b"stripped kernel")))
+    monkeypatch.setattr(
+        device_runner, "_compile_single_kernel", Mock(return_value=(b"kernel.so", b"kernel.so"))
+    )
     monkeypatch.setattr(device_runner, "CoreCallable", SimpleNamespace(build=Mock(return_value=object())))
     if fail:
         with pytest.raises(RuntimeError, match="assembly failed"):
@@ -602,7 +609,7 @@ def test_prebuilt_records_final_bytes_only_after_complete_assembly(
     else:
         device_runner._compile_and_assemble(tmp_path, "a2a3sim", save_prebuilt=True)
         record = read_prebuilt(tmp_path, "a2a3sim", BuildKind.SINGLE_CHIP)["."]
-        assert record["kernels"][0]["binary"] == b"stripped kernel"
+        assert record["kernels"][0]["binary"] == b"kernel.so"
         assert record["orchestration"]["binary"] == b"orchestration binary"
 
 
@@ -644,7 +651,7 @@ def test_ready_promotion_ignores_inherited_mutable_binaries(device_runner, monke
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a2a3"])
 def test_ready_compiler_retains_only_one_copy_of_final_binaries(
-    device_runner, monkeypatch, tmp_path, device_elf, platform
+    device_runner, monkeypatch, tmp_path, device_elf, simpler_elf, platform
 ):
     compile_orchestration = device_runner._compile_single_orchestration
     _stub_assembly(device_runner, monkeypatch, tmp_path, Mock(return_value=object()))
@@ -663,7 +670,9 @@ def test_ready_compiler_retains_only_one_copy_of_final_binaries(
     monkeypatch.setattr(device_runner, "_compile_single_orchestration", compile_orchestration)
     prepare_prebuilt(tmp_path, platform, BuildKind.SINGLE_CHIP)
     records = read_prebuilt(tmp_path, platform, BuildKind.SINGLE_CHIP)["."]
-    assert records["kernels"][0]["binary"] == kernel
+    assert records["kernels"][0]["binary"] == (
+        kernel if platform.endswith("sim") else device_elf(text=kernel)
+    )
     assert records["orchestration"]["binary"] == orchestration
     files = {str(p.relative_to(tmp_path)): p.stat().st_size for p in tmp_path.rglob("*") if p.is_file()}
     assert set(files) == {

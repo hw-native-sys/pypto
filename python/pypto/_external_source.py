@@ -106,6 +106,15 @@ def external_source_digest(
     return digest.hexdigest()
 
 
+def pto_isa_include_dirs(root: str | Path) -> list[Path]:
+    """Keep kernel compilation and external header fingerprints in search order."""
+    roots = [Path(root) / "include"]
+    package = Path(root) / "pkg_inc"
+    if package.is_dir():
+        roots.append(package)
+    return [path for base in roots for path in (base, base / "pto")]
+
+
 def kernel_binary_cache_path(
     cache_dir: str | Path,
     *,
@@ -124,8 +133,7 @@ def kernel_binary_cache_path(
     if external:
         resolved_pto_isa_root = Path(pto_isa_root).resolve()
         resolved_include_dirs = (
-            resolved_pto_isa_root / "include",
-            resolved_pto_isa_root / "include" / "pto",
+            *pto_isa_include_dirs(resolved_pto_isa_root),
             *(Path(path).resolve() for path in include_dirs),
         )
         fingerprint = external_source_digest(
@@ -148,4 +156,5 @@ __all__ = [
     "encode_external_include_dirs",
     "external_source_digest",
     "kernel_binary_cache_path",
+    "pto_isa_include_dirs",
 ]

@@ -790,15 +790,12 @@ Ordinary extern validation does not impose the VPTO helper prohibition on other
 allocated sections, such as AscendC block-local storage. VPTO's additional
 self-contained-image checks remain enabled for helper builds.
 
-Mutable binary-cache contexts use schema 3: older stamps invalidate both raw
-payloads and cached ELF sidecars, even when their hashes match. Published
-`BINARY_READY` manifests also use schema 3, including distributed parent and
-child manifests (bumped from schema 2 when Simpler #3262 made an A5 HBG
-manifest's recorded runtime name ambiguous across the retired/renamed
-implementations; see `docs/en/dev/codegen/02-kernel_wrapper.md`). Older
-prebuilt manifests are rejected before callable construction; rebuild those
-artifacts from source. Raw bytes alone cannot prove where their original ELF
-entry was located. New, validated cache entries remain reusable.
+Mutable binary caches and `BINARY_READY` manifests use schema 4, including
+distributed parent and child manifests. Hardware kernels retain their linked
+ELF so Simpler can recover the alignment of `.text` from `sh_addralign` on
+every load. Two kernels with identical code may require different alignments.
+Simulator kernels retain their shared libraries. Older cache stamps invalidate
+cached payloads and sidecars. Rebuild older prebuilt artifacts from source.
 
 ## Versions and cache identity
 

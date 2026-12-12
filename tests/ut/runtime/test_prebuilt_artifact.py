@@ -146,7 +146,7 @@ def _spec(kind=BuildKind.SINGLE_CHIP):
 
 
 @pytest.fixture
-def fake_runtime(monkeypatch):
+def fake_runtime(monkeypatch, device_elf):
     task_interface: Any = ModuleType("simpler.task_interface")
     task_interface.ArgDirection = Direction
     task_interface.CoreCallable = SimpleNamespace(build=Mock(side_effect=lambda **kwargs: kwargs))
@@ -170,7 +170,7 @@ def fake_runtime(monkeypatch):
             root,
             platform,
             config.ORCHESTRATION,
-            [(k, b"kernel bytes") for k in config.KERNELS],
+            [(k, b"kernel bytes" if platform.endswith("sim") else device_elf()) for k in config.KERNELS],
             b"orchestration bytes",
             "test_runtime",
             config.RUNTIME_CONFIG,
@@ -308,7 +308,7 @@ def test_invalid_prebuilt_fails_before_any_callable(tmp_path, fake_runtime, dama
 
 
 def test_legacy_experimental_hbg_prebuilt_rejected_by_schema_not_name(tmp_path, fake_runtime):
-    """Schema 3 rejects binaries for the retired A5 scheduler even when their
+    """Current manifests reject binaries for the retired A5 scheduler even when their
     manifest records the current runtime name, ``host_build_graph``.
     """
     _chip(tmp_path)
@@ -338,11 +338,12 @@ def test_distributed_manifest_must_cover_every_child(tmp_path, fake_runtime):
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
+@pytest.mark.parametrize("schema", [1, 3])
 @pytest.mark.parametrize("legacy_manifest", ["single", "parent", "child"])
 def test_pre_entry_validation_prebuilt_rejected_before_callable(
-    tmp_path, fake_runtime, platform, legacy_manifest
+    tmp_path, fake_runtime, platform, legacy_manifest, schema
 ):
-    """A byte-authenticated legacy READY artifact has no entry-validation proof."""
+    """Legacy READY artifacts lack entry validation or alignment metadata."""
     kind = BuildKind.SINGLE_CHIP if legacy_manifest == "single" else BuildKind.DISTRIBUTED
     _generated(tmp_path, kind)
     _prebuilt.prepare_prebuilt(tmp_path, platform, kind)
@@ -351,7 +352,7 @@ def test_pre_entry_validation_prebuilt_rejected_before_callable(
     root = tmp_path / "next_levels/left" if legacy_manifest == "child" else tmp_path
     manifest = root / _prebuilt.BINARY_MANIFEST
     data = json.loads(manifest.read_text())
-    data["schema"] = 1
+    data["schema"] = schema
     manifest.write_text(json.dumps(data))
 
     with pytest.raises(ValueError, match="[Rr]ebuild"):
@@ -817,15 +818,20 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
 
     monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    # The compiler may already have imported Simpler in a previous test.
+    monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", None)
     assert implicit_extern_include_dirs() == ()
     assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
 
     isa_root = tmp_path / "pto-isa"
     (isa_root / "include/pto").mkdir(parents=True)
+    (isa_root / "pkg_inc/pto").mkdir(parents=True)
     dirs = implicit_extern_include_dirs(sdk_roots={"pto_isa": SdkRoot(isa_root.resolve(), "rev1")})
     assert dirs == (
         ((isa_root / "include").resolve(), isa_root.resolve()),
         ((isa_root / "include/pto").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc").resolve(), isa_root.resolve()),
+        ((isa_root / "pkg_inc/pto").resolve(), isa_root.resolve()),
     )
 
 
@@ -875,7 +881,7 @@ def test_pinned_isa_discovery_only_resolves_an_explicit_artifact_ref(tmp_path, m
 
 @pytest.mark.parametrize("platform", ["a2a3", "a2a3sim"])
 def test_sdk_aliases_share_ready_hits_and_version_changes_rebuild(
-    tmp_path, fake_runtime, cann_root, monkeypatch, platform
+    tmp_path, fake_runtime, cann_root, monkeypatch, platform, device_elf, simpler_elf
 ):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("PYPTO_PROG_BUILD_DIR", raising=False)
@@ -2180,6 +2186,30 @@ def test_generated_hit_checks_capabilities_of_ready_payload(tmp_path, fake_runti
     load.assert_not_called()
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_prebuilt_preserves_distinct_alignments_for_identical_text(
+    tmp_path, fake_runtime, device_elf, simpler_elf, platform
+):
+    _chip(tmp_path)
+    images = [device_elf(alignment=alignment) for alignment in (64, 256, 64)]
+    _prebuilt.write_chip_binaries(
+        tmp_path,
+        platform,
+        {"source": "main.cpp", "function_name": "entry"},
+        [({"func_id": i}, image) for i, image in enumerate(images)],
+        b"orchestration",
+        "test_runtime",
+        {},
+    )
+    loaded = _prebuilt.load_prebuilt(tmp_path, platform, BuildKind.SINGLE_CHIP)
+    children = [child["binary"] for _, child in loaded["."][0]["children"]]
+    assert all(type(child) is simpler_elf.ExtractedText for child in children)
+    assert [child.alignment for child in children] == [64, 256, 64]
+    assert children[0] == children[1] == children[2]
+    assert children[0] is children[2]
+    assert len(list((tmp_path / "prebuilt").glob("kernel_*.bin"))) == 2
+
+
 def test_shared_binary_keeps_distinct_registrations(tmp_path, fake_runtime):
     kernels = [
         ({"func_id": 0, "name": "step", "signature": [Direction.IN]}, b"same code"),
@@ -2451,7 +2481,7 @@ def test_private_output_base_inside_cache_keeps_runtime_outside(
     assert not (root / "runs").exists()
 
 
-def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
+def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime, device_elf, simpler_elf):
     _chip(tmp_path)
     modules = [{"ccu_id": i, "source": f"ccu/module_{i}.cpp"} for i in range(2)]
     for module in modules:
@@ -2471,7 +2501,7 @@ def test_ccu_sources_and_binary_package_preserve_order(tmp_path, fake_runtime):
         tmp_path,
         "a5",
         config.ORCHESTRATION,
-        [(kernel, b"aiv") for kernel in config.KERNELS],
+        [(kernel, device_elf()) for kernel in config.KERNELS],
         b"orchestration",
         "test_runtime",
         config.RUNTIME_CONFIG,

@@ -219,7 +219,9 @@ def test_external_cache_is_relocatable(tmp_path):
     assert path_a == path_b
 
 
-def test_vpto_build_ignores_sidecars_and_separates_cache(tmp_path, monkeypatch, device_elf, device_runner):
+def test_vpto_build_ignores_sidecars_and_separates_cache(
+    tmp_path, monkeypatch, device_elf, device_runner, simpler_elf
+):
     runner = device_runner
     source = tmp_path / "entry.cpp"
     source.write_text("// generated")
@@ -257,7 +259,9 @@ def test_vpto_build_ignores_sidecars_and_separates_cache(tmp_path, monkeypatch, 
         runner._kernel_cache_file(tmp_path, kernel, "a5sim", "isa", "runtime", compiler)
 
 
-def test_vpto_publication_uses_precompile_identity(tmp_path, monkeypatch, device_runner, device_elf):
+def test_vpto_publication_uses_precompile_identity(
+    tmp_path, monkeypatch, device_runner, device_elf, simpler_elf
+):
     runner = device_runner
     source = tmp_path / "kernel.cpp"
     source.write_text("void kernel() {}")
@@ -278,7 +282,7 @@ def test_vpto_publication_uses_precompile_identity(tmp_path, monkeypatch, device
     runner._compile_single_kernel(kernel, compiler, "a5", "isa", "runtime", cache_dir=cache)
     after = runner._kernel_cache_file(cache, kernel, "a5", "isa", "runtime", compiler)
     assert before != after
-    assert before.read_bytes() == b"snapshot binary"
+    assert before.read_bytes() == device_elf(text=b"snapshot binary")
     assert not after.exists()
 
 
@@ -296,7 +300,7 @@ def test_strict_external_compilation_never_uses_stripped_cache(tmp_path, device_
     compiler.sdk = SimpleNamespace(ccec=SimpleNamespace(ascend_home_path=str(tmp_path)))
     kernel = {**_kernel(source, core, 0), "binary_policy": "a5-text-only"}
     monkeypatch.setattr(device_runner._device_image, "validate_device_entry", lambda raw: None)
-    monkeypatch.setattr(device_runner, "extract_text_section", lambda raw: raw)
+    monkeypatch.setattr(device_runner._device_image, "extract_device_text", lambda raw: raw)
     for _ in range(2):
         device_runner._compile_single_kernel(
             kernel, compiler, "a5", "isa", "tensormap_and_ringbuffer", cache_dir=tmp_path / "cache"

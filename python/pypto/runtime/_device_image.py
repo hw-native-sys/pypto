@@ -214,6 +214,13 @@ def validate_device_image(data: bytes, *, entry_symbol: str | None = None) -> fr
     return _functions(data, sections, text_index, entry_symbol)
 
 
+def extract_device_text(data: bytes) -> bytes:
+    """Return Simpler's exact ExtractedText type so CoreCallable receives sh_addralign."""
+    from simpler_setup import extract_text_section  # noqa: PLC0415
+
+    return extract_text_section(data)
+
+
 def validate_device_entry(data: bytes) -> None:
     """Check a linked device entry without imposing the self-contained callee contract.
 

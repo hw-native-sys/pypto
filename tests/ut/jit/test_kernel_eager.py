@@ -699,6 +699,11 @@ def test_persistent_kernel_build_restore_and_binary_validation(
         assert Path(kernel["source"]).is_file()
         return b"fake ELF", b"fake device bytes"
 
+    monkeypatch.setattr(device_runner._device_image, "validate_device_entry", lambda image: None)
+    monkeypatch.setattr(
+        device_runner._device_image, "extract_device_text", lambda image: b"fake device bytes"
+    )
+
     monkeypatch.setattr(device_runner, "_compile_single_kernel", kernel_binary)
     monkeypatch.setattr(device_runner, "_compile_single_orchestration", lambda *a, **kw: b"fake orch bytes")
     identity = ToolchainIdentity(

@@ -2085,7 +2085,7 @@ def test_compile_enforces_policy_and_cleans_source_on_failure(
     header.touch()
     observed = []
     cores = []
-    monkeypatch.setattr("pypto.runtime.elf_parser.extract_text_section", lambda image: image)
+    monkeypatch.setattr("pypto.runtime._device_image.extract_device_text", lambda image: image)
 
     def fail_compile(source, **kwargs):
         observed.append(Path(source))
@@ -2427,7 +2427,9 @@ int main() {
     return 0;
 }
 """
-    result, binary = _compile_call(artifact, tmp_path, main, orchestration=True, extra_includes=(isa,))
+    result, binary = _compile_call(
+        artifact, tmp_path, main, orchestration=True, extra_includes=(isa, isa.parent / "pkg_inc")
+    )
     assert result.returncode == 0, result.stderr
     result = subprocess.run([str(binary)], capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
