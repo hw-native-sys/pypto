@@ -205,9 +205,12 @@ class _BorrowedWorkerSession:
     def __init__(self, config: KernelConfig, state: Any) -> None:
         from pypto.torch.shutdown import install_shutdown  # noqa: PLC0415
 
-        self.sources = SourcePool(lambda buffer: self.worker.release_buffer(buffer))
         self._api = require_runtime()
         self._native = install_shutdown(state)
+        self.sources = SourcePool(
+            lambda buffer: self.worker.release_buffer(buffer),
+            lambda storage, base, size: self._native.StorageLease(storage, base, size, self._device_id),
+        )
         self._context = self._native.borrow_context(config.device_id)
         self._device_id = config.device_id
         self._generation = state.generation

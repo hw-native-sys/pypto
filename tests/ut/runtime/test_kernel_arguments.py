@@ -10,12 +10,13 @@
 """Kernel argument packing stays independent of the program tensor adapter."""
 
 import ctypes
+import weakref
 
 import pytest
 from pypto.ir.param_info import ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime.kernel.arguments import BorrowedArguments, SourcePool
+from pypto.runtime.kernel.arguments import BorrowedArguments
 from pypto.torch.interop import CallSignature
 
 
@@ -57,7 +58,7 @@ def test_external_storage_leases_span_multiple_calls(eager_env):
     env = eager_env
     env.init()
     worker = env.workers[0]
-    pool, location = SourcePool(worker.release_buffer), worker.device_location
+    pool, location = env.state.bound_worker(env.state.require_config()).sources, worker.device_location
     base = env.tensor((32, 16))
     view = base[16:]
     first = BorrowedArguments(_frame([base, view]), pool, location)
@@ -66,9 +67,12 @@ def test_external_storage_leases_span_multiple_calls(eager_env):
     assert len(env.buffers) == 1
     assert args.tensors[0][0].buffer is args.tensors[1][0].buffer
     assert args.tensors[1][0].byte_offset == 16 * 16 * 4
+    lease = weakref.ref(next(iter(pool._sources.values())).lease)
     first.release()
+    assert lease() is not None
     assert not env.buffers[0].closed
     second.release()
+    assert lease() is None
     assert env.buffers[0].closed
     env.state.close()
 
@@ -77,7 +81,7 @@ def test_external_storage_leases_span_multiple_calls(eager_env):
 def test_partial_argument_construction_rolls_back_or_retains_storage(eager_env, monkeypatch, close_fails):
     env = eager_env
     env.init()
-    pool = SourcePool(env.workers[0].release_buffer)
+    pool = env.state.bound_worker(env.state.require_config()).sources
     tensor = env.tensor()
 
     def fail_scalar(self, value):
@@ -96,6 +100,52 @@ def test_partial_argument_construction_rolls_back_or_retains_storage(eager_env, 
         env.buffers[0].close_error = None
         pool.close()
     assert not pool._sources
+    env.state.close()
+
+
+@pytest.mark.parametrize("same_call", [False, True])
+def test_distinct_owners_of_the_same_address_are_not_aliased(eager_env, same_call):
+    import torch  # noqa: PLC0415
+    from torch.utils.dlpack import from_dlpack  # noqa: PLC0415
+
+    env = eager_env
+    env.init()
+    session = env.state.bound_worker(env.state.require_config())
+    base = env.tensor()
+    alias = from_dlpack(base.as_subclass(torch.Tensor)).as_subclass(type(base))
+    assert base.data_ptr() == alias.data_ptr()
+    assert base.untyped_storage() is not alias.untyped_storage()
+    pool, location = session.sources, session.device_location
+    first = None if same_call else BorrowedArguments(_frame([base]), pool, location)
+    with pytest.raises(ValueError, match="Distinct Torch storage owners"):
+        BorrowedArguments(_frame([base, alias] if same_call else [alias]), pool, location)
+    if first is not None:
+        assert not env.buffers[0].closed
+        first.release()
+    assert env.buffers[0].closed and not pool._sources
+    env.state.close()
+
+
+def test_storage_rebind_and_failed_release_keep_original_lease(eager_env):
+    env = eager_env
+    env.init()
+    session = env.state.bound_worker(env.state.require_config())
+    tensor = env.tensor()
+    frame = _frame([tensor])
+    args = BorrowedArguments(frame, session.sources, session.device_location)
+    lease = weakref.ref(next(iter(session.sources._sources.values())).lease)
+    args.validate_storage(frame)
+    tensor.set_(env.tensor())
+    with pytest.raises(ValueError, match="storage owner changed"):
+        args.validate_storage(frame)
+    env.buffers[0].close_error = RuntimeError("busy")
+    with pytest.raises(RuntimeError, match="busy"):
+        args.release()
+    assert lease() is not None
+    env.buffers[0].close_error = None
+    args.release()
+    args.release()
+    assert lease() is None and not session.sources._sources
     env.state.close()
 
 
