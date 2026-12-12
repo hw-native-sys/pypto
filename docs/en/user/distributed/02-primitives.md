@@ -400,3 +400,17 @@ any builtin is revealed (all steps 03–16 ship):
 - [01-collectives](01-collectives.md) — The collectives built on these primitives
 - [03-execution](03-execution.md) — DistributedWorker lifecycle and environment setup
 - [04-debugging](04-debugging.md) — Common failure patterns
+
+## A3 RDMA sessions and events
+
+Create the scratch tile explicitly and pass it once when constructing the session:
+
+```python
+scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+s = pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)
+pair = pld.tile.get_async(dst, peer, src, s)
+pld.system.defer_wait_event(pair[1], s)
+```
+
+Use `pld.tile.put_async` for PUT. See [RDMA semantics and setup](../../dev/distributed_async.md#a3-rdma-sessions-and-events)
+for endpoint requirements, scratch lifetime, supported completion and hardware acceptance.

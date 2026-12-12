@@ -42,27 +42,29 @@ def _is_region_arg(x: object) -> TypeGuard[Sequence[IntLike]]:
 
 
 def put_async(
-    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession
+    dst: DistributedTensor, peer: IntLike, src: Tensor, session: AsyncSession, _scratch: Tile | None = None
 ) -> tuple[DistributedTensor, AsyncEvent]:
     """Build a single-peer PUT from a dense local GM view to a remote window.
 
     This form exposes an event and requires a backend emitter for ``pld.tile.put_async``.
     Use ``pl.capabilities.is_supported("pld.tile.put_async", backend)`` to query availability.
 
-    src may be ordinary device GM or a locally readable window in any communication domain.
-    The session is created from the destination window's communication context.
+    With URMA, src may be ordinary device GM or a locally readable window in any
+    communication domain. With RDMA, both endpoints must be registered
+    DistributedTensor windows in the same RDMA-only DEVICE domain.
+    Create the session from the destination window's communication context.
 
     Args:
         dst: Window-bound destination on the remote rank.
         peer: Rank receiving the transfer.
         src: Local GM source with the same shape and dtype as dst.
-        session: AIV-local URMA session created by pld.system.make_session.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
 
     Returns:
         The destination alias and its completion event. Pass the event to a supported completion operation.
     """
     (dst_expr,) = _unwrap_distributed_tensors("pld.tile.put_async", dst=dst)
-    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session))
+    call = _ir_tile.put_async(dst_expr, _unwrap(peer), _unwrap(src), _unwrap(session), _unwrap(_scratch))
     return _wrap_async_transfer_result(dst, call)
 
 
@@ -71,6 +73,7 @@ def get_async(
     peer: IntLike,
     src: DistributedTensor,
     session: AsyncSession,
+    _scratch: Tile | None = None,
     *,
     cqe_policy: UrmaCqePolicy | None = None,
     submit_mode: AsyncSubmitMode | None = None,
@@ -78,20 +81,23 @@ def get_async(
 ) -> tuple[TensorT, AsyncEvent]:
     """Submit a single-peer GET from a remote window into a dense local GM view.
 
-    dst may be ordinary device memory or a window in any communication domain.
+    With URMA, dst may be ordinary device memory or a window in any communication
+    domain. With RDMA, both endpoints must be registered DistributedTensor windows
+    in the same RDMA-only DEVICE domain.
     The full src range must lie in the peer's registered memory region for this session.
 
     Args:
         dst: Local GM destination with the same shape and dtype as src.
         peer: Rank supplying the data.
         src: Window-bound source on the remote rank.
-        session: AIV-local URMA session created by pld.system.make_session.
-        cqe_policy: Native CQE policy. A NoCqe event must be left unconsumed.
-        submit_mode: Native queue publication policy. Wait does not publish deferred work.
-        batch_size: Per-call threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
+        session: AIV-local URMA (A5) or RDMA (A3) session created by pld.system.make_session.
+        cqe_policy: URMA-only native CQE policy. A NoCqe event must be left unconsumed.
+        submit_mode: URMA-only queue publication policy. Wait does not publish deferred work.
+        batch_size: URMA-only threshold in [0, 2**31 - 1]. Deferred submission requires a positive value.
 
     Returns:
-        The destination alias and event. Wait on a covering Final before using NoCqe results.
+        The destination alias and event. RDMA requires defer_wait_event; for URMA,
+        wait on a covering Final before using NoCqe results.
     """
     (src_expr,) = _unwrap_distributed_tensors("pld.tile.get_async", src=src)
     call = _ir_tile.get_async(
@@ -99,6 +105,7 @@ def get_async(
         _unwrap(peer),
         src_expr,
         _unwrap(session),
+        _unwrap(_scratch),
         cqe_policy=cqe_policy,
         submit_mode=submit_mode,
         batch_size=batch_size,

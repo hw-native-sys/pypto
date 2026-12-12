@@ -268,6 +268,22 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto call = As<Call>(base);
     if (!call) return base;
 
+    if (IsOp(call, "pld.system.make_session") &&
+        call->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+      CHECK_SPAN(IsInCoreType(current_func_->func_type_), call->span_)
+          << "RDMA sessions require InCore execution";
+    }
+    if (IsOp(call, "pld.system.wait_event")) {
+      const auto producer = As<Call>(GetHandleDefinitions().EventProducer(op->args_[0]).value);
+      if ((IsOp(producer, "pld.tile.put_async") || IsOp(producer, "pld.tile.get_async")) &&
+          producer->args_.size() >= 4) {
+        const auto builder = As<Call>(GetHandleDefinitions().Resolve(producer->args_[3]).value);
+        CHECK_SPAN(!builder || builder->GetKwarg<int>("engine", 0) != static_cast<int>(CommEngine::kRDMA),
+                   call->span_)
+            << "RDMA wait_event is not supported in this phase; use defer_wait_event";
+      }
+    }
+
     if (IsOp(call, "pld.system.get_comm_ctx")) {
       INTERNAL_CHECK_SPAN(call->args_.size() == 1, call->span_)
           << "MaterializeDistTensorCtx: pld.system.get_comm_ctx expects exactly one argument";
@@ -291,7 +307,13 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       const auto& window = call->args_[is_put ? 0 : 2];
       auto remote_ctx = LookupExistingCtx(window);
       auto session_ctx = LookupSessionCtx(op->args_[3]);
-      CHECK_SPAN(remote_ctx && session_ctx == remote_ctx, call->span_)
+      const auto builder = As<Call>(GetHandleDefinitions().Resolve(op->args_[3]).value);
+      const bool rdma = builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA);
+      if (rdma) {
+        CHECK_SPAN(call->kwargs_.empty(), call->span_)
+            << "RDMA Tile transfers do not support URMA CQE or submission controls";
+      }
+      CHECK_SPAN(remote_ctx && session_ctx && (rdma || session_ctx == remote_ctx), call->span_)
           << call->op_->name_
           << " requires a session from the same DistributedTensor parameter as its remote "
           << (is_put ? "destination " : "source ") << DescribeDistValue(window);

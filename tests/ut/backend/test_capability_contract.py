@@ -175,6 +175,47 @@ def _check_call(name: str, target: backend.BackendType, args: tuple[ir.Var, ...]
     return caps.check_program(prog, target)
 
 
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+@pytest.mark.parametrize("engine", ["URMA", "RDMA"])
+@pytest.mark.parametrize("direction", ["put", "get"])
+def test_async_session_engine_support_is_checked_before_codegen(target, engine, direction, tmp_path):
+    # A registered emitter cannot imply that every engine works on that target.
+    # Exercise normal DSL construction, including URMA's implicit default.
+    constructor = "pld.system.make_session(pld.get_comm_ctx(src))"
+    if engine == "RDMA":
+        constructor = "pld.system.make_session(pld.get_comm_ctx(src), scratch, engine=pld.CommEngine.RDMA)"
+    program = pl.parse_program(f"""
+@pl.program
+class Transfer:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, dst: pld.DistributedTensor[[1, 64], pl.FP32],
+               src: pld.DistributedTensor[[1, 64], pl.FP32]):
+        scratch = pl.tile.create([1, 512], pl.UINT8, target_memory=pl.Mem.Vec)
+        session = {constructor}
+        pair = pld.tile.{direction}_async(dst, 1, src, session)
+        pld.system.defer_wait_event(pair[1], session)
+""")
+    diagnostics = caps.check_program(program, target)
+    supported = (engine == "RDMA") == (target == backend.BackendType.Ascend910)
+    if supported:
+        assert diagnostics == []
+    else:
+        assert any("make_session" in d.message and engine in d.message for d in diagnostics)
+        # The public compile path must fail in its capability pass, before PTO codegen.
+        with pytest.raises(Error, match="BackendCapabilitiesValid"):
+            ir.compile(program, backend_type=target, output_dir=str(tmp_path), skip_ptoas=True)
+
+
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910, backend.BackendType.Ascend950])
+@pytest.mark.parametrize(
+    "api", [pld.system.make_session, pld.tile.put_async, pld.tile.get_async, pld.system.defer_wait_event]
+)
+def test_shared_async_api_discovery_is_engine_aware(target, api):
+    assert caps.is_supported(api, target)
+    assert caps.is_supported(api, target, param="RDMA") == (target == backend.BackendType.Ascend910)
+    assert caps.is_supported(api, target, param="URMA") == (target == backend.BackendType.Ascend950)
+
+
 @pytest.mark.parametrize(
     "name",
     [

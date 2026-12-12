@@ -153,10 +153,14 @@ def test_device_entry_checked_before_extraction_and_cache_publication(
     """Both freshly linked and source-adjacent ELFs must pass the same check."""
     source = _touch(tmp_path / "kernel.cpp", b"// generated")
     image = device_elf(entry=entry)
-    sidecar = source.with_suffix(".o")
+    compiler = SimpleNamespace(
+        compile_incore=Mock(return_value=image),
+        sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
+    )
+    identity = device_runner._compile_options_identity(compiler, "aiv")
+    sidecar = source.with_name(f"{source.stem}_options_{identity}.o")
     if cached:
         sidecar.write_bytes(image)
-    compiler = SimpleNamespace(compile_incore=Mock(return_value=image))
     kernel = dict(source=str(source), core_type="aiv", func_id=0)
     cache = tmp_path / "cache"
     args = (kernel, compiler, "a5", "isa", "runtime")
@@ -382,7 +386,10 @@ def test_old_raw_cache_rebuilds_through_entry_validation(
         assert not sidecar.exists()
         return device_elf(entry=entry)
 
-    compiler = SimpleNamespace(compile_incore=Mock(side_effect=compile_image))
+    compiler = SimpleNamespace(
+        compile_incore=Mock(side_effect=compile_image),
+        sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
+    )
     core_build = Mock(return_value=object())
     monkeypatch.setattr(device_runner, "KernelCompiler", Mock(return_value=compiler))
     monkeypatch.setattr(device_runner, "_kernel_cache_file", Mock(return_value=raw_cache))
@@ -627,6 +634,7 @@ def test_ready_promotion_ignores_inherited_mutable_binaries(device_runner, monke
     record_binary_context(tmp_path, context)
     compiler = SimpleNamespace(
         compile_incore=Mock(return_value=b"new kernel"),
+        sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
         compile_orchestration=Mock(return_value=b"new orchestration"),
     )
     monkeypatch.setattr(device_runner, "KernelCompiler", Mock(return_value=compiler))
@@ -643,18 +651,23 @@ def test_ready_promotion_ignores_inherited_mutable_binaries(device_runner, monke
 
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a2a3"])
+@pytest.mark.parametrize("code_name", [None, "entry"])
 def test_ready_compiler_retains_only_one_copy_of_final_binaries(
-    device_runner, monkeypatch, tmp_path, device_elf, platform
+    device_runner, monkeypatch, tmp_path, device_elf, platform, code_name
 ):
     compile_orchestration = device_runner._compile_single_orchestration
     _stub_assembly(device_runner, monkeypatch, tmp_path, Mock(return_value=object()))
     source = _touch(tmp_path / "kernels/kernel.cpp", b"// kernel")
     with (tmp_path / "kernel_config.py").open("a") as stream:
-        stream.write(f"KERNELS = [dict(func_id=3, name='k', core_type='aiv', source={str(source)!r})]\n")
+        stream.write(
+            f"KERNELS = [dict(func_id=3, name='k', core_type='aiv', "
+            f"code_name={code_name!r}, source={str(source)!r})]\n"
+        )
     kernel = b"k" * 100_000
     orchestration = b"o" * 300_000
     compiler = SimpleNamespace(
         compile_incore=Mock(return_value=kernel if platform.endswith("sim") else device_elf(text=kernel)),
+        sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
         compile_orchestration=Mock(return_value=orchestration),
     )
     monkeypatch.setattr(device_runner, "KernelCompiler", Mock(return_value=compiler))

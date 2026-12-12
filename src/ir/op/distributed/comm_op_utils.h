@@ -272,13 +272,16 @@ inline std::vector<ExprPtr> ValidateRegionArgs(const std::vector<ExprPtr>& args,
 // Async URMA transfer contract (pld.tensor.put_async / get_async)
 // ============================================================================
 
-// The async interface accepts a single engine. Reject any other value by name;
-// a future engine must be added here deliberately rather than silently
-// downgraded.
-inline void ValidateAsyncEngine(const Kwargs& kwargs, const std::string& op_name) {
+// Destination-only legacy ops retain their URMA contract. Session/event ops
+// opt into RDMA explicitly; there is no engine fallback.
+inline void ValidateAsyncEngine(const Kwargs& kwargs, const std::string& op_name, bool allow_rdma = false) {
   const int engine = GetRequiredKwarg<int>(kwargs, "engine", op_name);
-  CHECK(engine == static_cast<int>(CommEngine::kURMA))
-      << op_name << " supports only engine=CommEngine.URMA; SDMA/RDMA are not available, got " << engine;
+  CHECK(engine == static_cast<int>(CommEngine::kURMA) ||
+        (allow_rdma && engine == static_cast<int>(CommEngine::kRDMA)))
+      << op_name
+      << (allow_rdma ? " supports engine=CommEngine.URMA or CommEngine.RDMA, got "
+                     : " supports only engine=CommEngine.URMA; SDMA/RDMA are not available, got ")
+      << engine;
 }
 
 // The peer rank selects an address; a floating-point scalar must not become a
@@ -342,8 +345,8 @@ inline void ValidateAsyncIntegerRegionArgs(const std::vector<ExprPtr>& args, siz
 
 // V1 transfers one dense GM range and provides no packing or staging, so an
 // endpoint view must itself be dense row-major. An empty stride is the dense
-// default; an explicit view must be ND with stride[i] == stride[i+1] *
-// shape[i+1] and stride.back() == 1.
+// default. Singleton dimensions do not move the address and may retain their
+// parent's stride; every other dimension must match the dense suffix extent.
 inline void ValidateAsyncEndpointView(const TensorTypePtr& type, const std::string& op_name,
                                       const std::string& role) {
   const auto& view = type->tensor_view_;
@@ -356,24 +359,30 @@ inline void ValidateAsyncEndpointView(const TensorTypePtr& type, const std::stri
   const auto& shape = type->shape_;
   CHECK(view->stride.size() == shape.size())
       << op_name << " " << role << " view stride rank must match the tensor rank";
-  for (size_t i = 0; i < shape.size(); ++i) {
+  int64_t expected_stride = 1;
+  bool dynamic_suffix = false;
+  for (size_t i = shape.size(); i-- > 0;) {
+    auto dim = As<ConstInt>(shape[i]);
+    if (dim && dim->value_ == 1) continue;
+    CHECK(!dynamic_suffix) << op_name << " " << role
+                           << " view must have static bounded inner extents for a contiguous transfer";
     auto stride = As<ConstInt>(view->stride[i]);
     CHECK(stride) << op_name << " " << role << " view stride must be static for a contiguous transfer";
-    if (i + 1 == shape.size()) {
-      CHECK(stride->value_ == 1) << op_name << " " << role
-                                 << " view must be dense: the innermost stride must be 1, got "
-                                 << stride->value_;
-      continue;
-    }
-    auto next_stride = As<ConstInt>(view->stride[i + 1]);
-    auto next_dim = As<ConstInt>(shape[i + 1]);
-    CHECK(next_stride && next_dim)
-        << op_name << " " << role
-        << " view must have static inner strides and extents for a contiguous transfer";
-    CHECK(stride->value_ == next_stride->value_ * next_dim->value_)
+    CHECK(stride->value_ == expected_stride)
         << op_name << " " << role << " view is not dense: stride[" << i << "]=" << stride->value_
-        << " but stride[" << (i + 1) << "]*shape[" << (i + 1)
-        << "]=" << next_stride->value_ * next_dim->value_;
+        << " but the dense suffix requires " << expected_stride;
+    // A dynamic extent followed only by singleton outer dimensions is dense.
+    // Any non-singleton outer dimension needs a statically known suffix.
+    if (i > 0) {
+      if (!dim) {
+        dynamic_suffix = true;
+        continue;
+      }
+      CHECK(dim->value_ > 0 && expected_stride <= std::numeric_limits<int64_t>::max() / dim->value_)
+          << op_name << " " << role
+          << " view must have static bounded inner extents for a contiguous transfer";
+      expected_stride *= dim->value_;
+    }
   }
 }
 

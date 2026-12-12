@@ -1058,6 +1058,14 @@ def _without_subtree(paths: set[Path], excluded: Path) -> set[Path]:
     return kept
 
 
+def _incore_compile_options(compiler: Any) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Use the SDK flags that compile_incore actually passes to the compiler."""
+    return tuple(
+        (core_type, tuple(compiler.sdk.incore_compile_cache_token(core_type)["flags"]))
+        for core_type in ("aiv", "aic")
+    )
+
+
 def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
     """Collect the compiler, linker, SDK and PTO assembler inputs for cache identity."""
     if sys.platform != "linux":
@@ -1098,6 +1106,7 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
     if compiler.platform == "a5":
         device.update(_gcc_inputs(_invocable(compiler.sdk.host_gxx.cxx_path)))
     cann_root: Path | None = None
+    incore_options = _incore_compile_options(compiler)
     if compiler.platform.endswith("sim"):
         device.update(_gcc_inputs(_invocable(compiler.sdk.gxx15.cxx_path)))
     else:
@@ -1114,10 +1123,8 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
         # to name the installation whose stated build covers these files.
         if ccec.parent.parent.parent.name == "tools":
             cann_root = ccec.parents[3]
-        for core_type in ("aiv", "aic"):
-            flags = [
-                flag for flag in compiler.sdk.ccec.get_compile_flags(core_type=core_type) if flag != "-c"
-            ]
+        for _, compile_flags in incore_options:
+            flags = [flag for flag in compile_flags if flag != "-c"]
             output = _run([str(ccec), *flags, "-E", "-v", os.devnull])
             device.update(_include_roots(output, ccec))
     # The device compiler runs on the host, so its inputs come from two
@@ -1130,6 +1137,12 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
         device_component = replace(_component(_outside(device, cann_root)), reported_version=cann_version)
     else:
         device_component = _component(device)
+    # Header contents alone cannot distinguish feature defines. READY entries
+    # bypass compilation, so even the content policy must identify actual flags.
+    device_component = replace(
+        device_component,
+        reported_version=digest_record((device_component.reported_version, incore_options)),
+    )
     # The ISA checkout lives inside the installed runtime package, and
     # _pto_isa_component already identifies it -- by its verified revision, or
     # by reading it when that cannot be trusted. Inventorying it here as well
@@ -1152,7 +1165,7 @@ def _compiler(platform: str, path: str | None, sdk: str | None, sanitizers: str,
 
 
 def _selected_compiler(platform: str) -> Any:
-    """Load optional SDK metadata only after a discovery miss."""
+    """Reuse compiler metadata while reading effective SDK options per request."""
     from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
     compiler = _compiler(
@@ -1190,6 +1203,11 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
                 raise ValueError(f"Implicit dependency override requires a cache adapter: {name}")
         compiler_module = sys.modules.get("pypto.runtime.kernel_compiler")
         sanitizers = getattr(getattr(compiler_module, "KernelCompiler", None), "_sanitizers", "")
+        compiler = _selected_compiler(platform)
+        # SDK feature options can change in-process without replacing tools or
+        # installed files. Read them before the memo lookup: READY hits never
+        # reach compile_incore, which would otherwise check those options.
+        incore_options = _incore_compile_options(compiler)
         # Installed paths (including launcher symlinks) are immutable for the
         # process lifetime. Re-resolve on selection changes, including cwd for
         # relative search roots; do not probe every executable on an object hit.
@@ -1206,6 +1224,7 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
             platform,
             runtime_name,
             sanitizers,
+            incore_options,
             os.environ.get("ASCEND_HOME_PATH"),
             os.environ.get("PTOAS_ROOT"),
             loader_path,
@@ -1242,11 +1261,11 @@ def capture_toolchain(platform: str, runtime_name: str) -> ToolchainIdentity:
                 if ptoas is None:
                     raise ValueError("PTOAS is unavailable")
                 if policy == "content":
-                    inputs = _discover(_selected_compiler(platform), ptoas, runtime_name)
+                    inputs = _discover(compiler, ptoas, runtime_name)
                 else:
                     from ._build_identity import discover_builds  # noqa: PLC0415
 
-                    inputs = discover_builds(lambda: _selected_compiler(platform), ptoas, runtime_name)
+                    inputs = discover_builds(lambda: compiler, ptoas, runtime_name)
                 identity = _identity_cache.capture(inputs)
                 if identity.usable:
                     if policy == "build" or os.environ.get("PYPTO_CACHE_EPOCH"):

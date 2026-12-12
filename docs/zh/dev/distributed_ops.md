@@ -51,12 +51,15 @@ SSA 值而存在。
 
 | 操作 | 结果 |
 | ---- | ---- |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用 |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | 当前 AIV 与 workspace 的 `pl.AsyncSession`，可跨 peer 复用。A3 RDMA 必须传入 `[1, 512]` UINT8 Vec scratch tile；A5 URMA 使用默认引擎。 |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`，元组第 0 项与本地目标别名相同 |
-| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标张量共享存储。`dst` 可以是普通 GM 或任意通信域的窗口。使用源窗口的通信上下文创建 session。 |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。`src` 可以是普通本地 GM 或任意通信域中本地可读的窗口。目标窗口提供 session 的通信上下文。 |
+| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与本地目标共享存储。URMA 允许 `dst` 为普通 GM 或任意域的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用源窗口上下文创建 session。 |
+| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`，其中 `dst_after` 与远端目标窗口共享存储。URMA 允许 `src` 为普通本地 GM 或任意域中可读的窗口；RDMA 要求两端均为同一个 RDMA-only DEVICE 域内已注册的 `DistributedTensor` 窗口。使用目标窗口上下文创建 session。 |
 | `pld.system.wait_event(event[, session])` | 在当前核等待，返回 `BOOL` 成功标志 |
 | `pld.system.defer_wait_event(event[, session])` | 将完成责任移交给发起传输的 task |
+
+RDMA 仅支持这些显式 Tile 操作与 `defer_wait_event` 配对，暂不支持核内
+`wait_event` 及 URMA 专用提交控制参数。
 
 PUT 和 GET 均接受形状及数据类型匹配的连续 GM 视图，每次提交指定一个 peer。
 PUT 的目标与 GET 的源分别位于远端窗口。对同一 InCore `DistributedTensor` 形参及其视图，PUT 和 GET 可跨 peer 复用 session。
@@ -823,3 +826,14 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
   注册复用、A5 跨 rank 正确性、持久窗口单调 epoch，以及普通 TaskId 依赖门控。
   其他通信 ST 采用由 notify/wait 和集体 ST 建立的
   `pld.system.notify` / `pld.system.wait` 握手模式。
+
+## A3 RDMA 显式 Tile 与 defer
+
+```python
+pld.system.make_session(comm_ctx, scratch, *, engine=pld.CommEngine.RDMA) -> AsyncSession
+pld.tile.put_async(dst, peer, src, session) -> (dst_alias, AsyncEvent)
+pld.tile.get_async(dst, peer, src, session) -> (dst_alias, AsyncEvent)
+pld.system.defer_wait_event(event, session=None) -> None
+```
+
+完整语义、scratch 要求和限制见[RDMA 异步接口](distributed_async.md#a3-rdma-显式-tile-与-defer)。

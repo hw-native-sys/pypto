@@ -817,6 +817,9 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     from pypto.jit._toolchain import SdkRoot, implicit_extern_include_dirs  # noqa: PLC0415
 
     monkeypatch.setitem(sys.modules, "simpler_setup", None)
+    # Real compiler regressions may already have imported this adapter. Hide
+    # both import surfaces to model a cold process without the optional SDK.
+    monkeypatch.setitem(sys.modules, "pypto.runtime.kernel_compiler", None)
     assert implicit_extern_include_dirs() == ()
     assert implicit_extern_include_dirs("a2a3", "tensormap_and_ringbuffer") == ()
 
@@ -2090,6 +2093,7 @@ def test_unresolved_linker_dependency_compiles_privately(tmp_path, automatic_jit
 
     from pypto.jit import _persistent, _toolchain  # noqa: PLC0415
 
+    monkeypatch.setattr(_toolchain, "_incore_compile_options", lambda compiler: ())
     kernel, builds = automatic_jit_case
     script = tmp_path / "wrapper.so"
     script.write_text(command)

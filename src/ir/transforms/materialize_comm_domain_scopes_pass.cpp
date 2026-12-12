@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/utils/window_view_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
+#include "src/ir/transforms/utils/async_completion.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
@@ -218,7 +219,7 @@ class AllocAndWindowCollector : public IRVisitor {
 
 // MTE is an analysis-only requirement. CCU modes need separate communicators
 // even when two sets of windows cover exactly the same workers.
-enum EngineRequirement { kUrma, kMte, kCcuSched, kCcuMs, kEngineCount };
+enum EngineRequirement { kUrma, kMte, kCcuSched, kCcuMs, kRdma, kEngineCount };
 using EngineUses = std::bitset<kEngineCount>;
 using BufferEngines = std::unordered_map<const Var*, EngineUses>;
 
@@ -235,6 +236,7 @@ CommEngine EngineForDomain(const EngineUses& uses, const EngineUses& combined) {
     if (required[kUrma]) return CommEngine::kURMA;
     if (required[kCcuSched]) return CommEngine::kCCU_SCHED;
     if (required[kCcuMs]) return CommEngine::kCCU_MS;
+    if (required[kRdma]) return CommEngine::kRDMA;
   }
   return CommEngine::kDefault;
 }
@@ -308,6 +310,7 @@ class BufferEngineCollector : public IRVisitor {
       }
       aliases.VisitStmt(func->body_);
       aliases_ = &aliases;
+      definitions_ = std::make_unique<AsyncHandleDefinitions>(func->body_);
       VisitStmt(func->body_);
       RecordSessionEngines(func->body_);
     }
@@ -336,11 +339,11 @@ class BufferEngineCollector : public IRVisitor {
     IRVisitor::VisitStmt_(op);
   }
   void VisitExpr_(const CallPtr& op) override {
-    Analyze(op->op_, op->args_, op->span_);
+    Analyze(op->op_, op->args_, op->span_, op->kwargs_);
     IRVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const SubmitPtr& op) override {
-    Analyze(op->op_, op->args_, op->span_);
+    Analyze(op->op_, op->args_, op->span_, op->kwargs_);
     IRVisitor::VisitExpr_(op);
   }
 
@@ -352,9 +355,16 @@ class BufferEngineCollector : public IRVisitor {
     return aliases_->ResolveCtx(expr).get();
   }
 
-  void Analyze(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span) {
+  void Analyze(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span,
+               const std::vector<std::pair<std::string, std::any>>& kwargs) {
+    EngineRequirement async_engine = kUrma;
     if (IsOp(op, "pld.system.make_session")) {
-      session_contexts_.push_back(args[0]);
+      for (const auto& [name, value] : kwargs) {
+        if (name == "engine" && std::any_cast<int>(value) == static_cast<int>(CommEngine::kRDMA)) {
+          async_engine = kRdma;
+        }
+      }
+      session_contexts_.emplace_back(args[0], async_engine);
       return;
     }
     if (auto roles = GetCollectiveOperandRoles(op)) {
@@ -382,7 +392,14 @@ class BufferEngineCollector : public IRVisitor {
       return;
     }
     size_t target = 0;
-    const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async");
+    if (IsOp(op, "pld.tile.get_async") || IsOp(op, "pld.tile.put_async")) {
+      const auto builder = As<Call>(definitions_->Resolve(args[3]).value);
+      if (builder && builder->GetKwarg<int>("engine", 0) == static_cast<int>(CommEngine::kRDMA)) {
+        async_engine = kRdma;
+      }
+    }
+    const bool urma_get = IsOp(op, "pld.tensor.get_async") || IsOp(op, "pld.tile.get_async") ||
+                          IsOp(op, "pld.tensor.get_async_event");
     // Each transfer uses the remote window's URMA domain. Gather reads its local source as device GM.
     const bool urma = urma_get || IsOp(op, "pld.tensor.put_async") || IsOp(op, "pld.tile.put_async");
     if (urma_get || IsOp(op, "pld.tensor.get") || IsOp(op, "pld.tile.get")) {
@@ -395,7 +412,12 @@ class BufferEngineCollector : public IRVisitor {
     }
     INTERNAL_CHECK_SPAN(args.size() > target, span)
         << "Communication primitive is missing its window operand";
-    if (const auto* buffer = Resolve(args[target])) Record(buffer, urma ? kUrma : kMte);
+    if (const auto* buffer = Resolve(args[target])) Record(buffer, urma ? async_engine : kMte);
+    if (urma && async_engine == kRdma) {
+      CHECK_SPAN(As<DistributedTensorType>(args[target == 2 ? 0 : 2]->GetType()), span)
+          << "RDMA requires both endpoints to be registered DistributedTensor windows";
+      if (const auto* local = Resolve(args[target == 2 ? 0 : 2])) Record(local, kRdma);
+    }
   }
 
   // A session may be constructed without issuing a GET. Provision each window
@@ -404,29 +426,32 @@ class BufferEngineCollector : public IRVisitor {
     if (session_contexts_.empty()) return;
     VarValueCollector definitions;
     definitions.VisitStmt(body);
-    std::unordered_set<const Var*> visited;
+    std::set<std::pair<const Var*, EngineRequirement>> visited;
     while (!session_contexts_.empty()) {
-      auto ctx = session_contexts_.back();
+      auto [ctx, engine] = session_contexts_.back();
       session_contexts_.pop_back();
       if (auto query = As<Call>(ctx); IsOp(query, "pld.system.get_comm_ctx")) {
-        if (const auto* window = Resolve(query->args_[0])) Record(window, kUrma);
-      } else if (auto var = AsVarLike(ctx); var && visited.insert(var.get()).second) {
+        if (const auto* window = Resolve(query->args_[0])) Record(window, engine);
+      } else if (auto var = AsVarLike(ctx); var && visited.emplace(var.get(), engine).second) {
         if (auto window = ctx_to_window_.find(var.get()); window != ctx_to_window_.end()) {
-          Record(window->second, kUrma);
+          Record(window->second, engine);
         } else if (auto it = definitions.values.find(var.get()); it != definitions.values.end()) {
-          session_contexts_.insert(session_contexts_.end(), it->second.begin(), it->second.end());
+          for (const auto& value : it->second) session_contexts_.emplace_back(value, engine);
         }
       }
     }
   }
 
-  std::vector<ExprPtr> session_contexts_;
+  std::vector<std::pair<ExprPtr, EngineRequirement>> session_contexts_;
+  std::unique_ptr<AsyncHandleDefinitions> definitions_;
   void Record(const Var* buffer, EngineRequirement engine) {
     if (engines_[buffer][engine]) return;
     engines_[buffer][engine] = true;
     pending_.emplace_back(buffer, engine);
   }
   static void Check(const Var* buffer, const EngineUses& engines) {
+    CHECK_SPAN(!engines[kRdma] || engines.count() == 1, buffer->span_)
+        << "RDMA windows require an RDMA-only DEVICE domain; mixed URMA/MTE/CCU use is unsupported";
     CHECK_SPAN(!engines[kUrma] || !engines[kMte], buffer->span_)
         << "Communication buffer '" << buffer->name_hint_
         << "' cannot combine URMA async transfers with MTE primitives "
@@ -938,19 +963,23 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
         std::vector<std::pair<CommEngine, std::vector<WindowBufferPtr>>> groups;
         for (const auto& slot : updated->slots_) {
           const auto key = EngineForDomain(EnginesFor(engines_, slot->base_.get()), combined);
+          CHECK_SPAN(key != CommEngine::kRDMA || slot->memory_source_ == "device", updated->span_)
+              << "RDMA windows require DEVICE memory";
           const auto [it, inserted] = indices.try_emplace(key, groups.size());
           if (inserted) groups.emplace_back(key, std::vector<WindowBufferPtr>{});
           groups[it->second].second.push_back(slot);
         }
         auto engines = updated->engines_;
         const bool had_urma = std::find(engines.begin(), engines.end(), "urma") != engines.end();
+        const bool had_rdma = std::find(engines.begin(), engines.end(), "rdma") != engines.end();
         const bool had_ccu = std::find(engines.begin(), engines.end(), "ccu") != engines.end();
         const auto first = groups.front().first;
         if (groups.size() == 1 && (first == CommEngine::kURMA) == had_urma &&
-            (!had_ccu || IsCcuEngine(first))) {
+            (first == CommEngine::kRDMA) == had_rdma && (!had_ccu || IsCcuEngine(first))) {
           return updated;
         }
         engines.erase(std::remove(engines.begin(), engines.end(), "urma"), engines.end());
+        engines.erase(std::remove(engines.begin(), engines.end(), "rdma"), engines.end());
         engines.erase(std::remove(engines.begin(), engines.end(), "ccu"), engines.end());
         // A previously bound CCU scope can now contain slots for another engine.
         // Carry the CCU workspace and mode only onto its new CCU subgroups.
@@ -973,6 +1002,7 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
           scope->attrs_ = attrs;
           const auto engine = groups[i].first;
           if (engine == CommEngine::kURMA) scope->engines_.emplace_back("urma");
+          if (engine == CommEngine::kRDMA) scope->engines_.emplace_back("rdma");
           if (IsCcuEngine(engine) && had_ccu) {
             scope->engines_.emplace_back("ccu");
             scope->attrs_.emplace_back(kAttrCcuMode, std::string(CcuModeName(engine)));
@@ -1134,7 +1164,7 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
     std::vector<WindowBufferPtr> slots;
     std::set<std::string> names;  // sanity check
     Span span;
-    bool uses_urma;
+    CommEngine engine;
   };
   std::vector<PendingDomain> pending;
   using Coverage = std::pair<DeviceDescriptor, std::string>;
@@ -1152,13 +1182,15 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
     const auto& key_coverage = coverage.at(rec->ptr_var.get());
     const auto uses = EnginesFor(engines, rec->ptr_var.get());
     const auto engine = EngineForDomain(uses, coverage_engines.at(key_coverage));
+    CHECK_SPAN(engine != CommEngine::kRDMA || rec->wb->memory_source_ == "device", rec->span)
+        << "RDMA requires DEVICE windows";
     const auto key = std::make_pair(key_coverage, engine);
     auto it = desc_to_index.find(key);
     size_t index;
     if (it == desc_to_index.end()) {
       index = pending.size();
       desc_to_index.emplace(key, index);
-      pending.push_back({key_coverage.first, {}, {}, rec->span, engine == CommEngine::kURMA});
+      pending.push_back({key_coverage.first, {}, {}, rec->span, engine});
     } else {
       index = it->second;
     }
@@ -1193,7 +1225,9 @@ FunctionPtr ProcessHostOrch(const FunctionPtr& func, const std::map<std::string,
     new_body = std::make_shared<const CommDomainScopeStmt>(
         g.desc.ToDevices(), std::move(g.slots), std::move(name_hint), new_body, g.span,
         std::vector<std::string>{}, std::vector<std::pair<std::string, std::any>>{},
-        g.uses_urma ? std::vector<std::string>{"urma"} : std::vector<std::string>{});
+        g.engine == CommEngine::kRDMA   ? std::vector<std::string>{"rdma"}
+        : g.engine == CommEngine::kURMA ? std::vector<std::string>{"urma"}
+                                        : std::vector<std::string>{});
   }
 
   if (new_body.get() == func->body_.get()) return func;
@@ -1249,8 +1283,8 @@ ExternalWindowAnalysis AnalyzeExternalWindows(const ProgramPtr& program, const F
     size_t i = result.parameter_indices.at(param);
     const auto& devices = analyzer.external_devices[i];
     auto engine = EnginesFor(engines, param);
-    result.uses.emplace(i,
-                        ExternalWindowUse{devices.is_all, devices.ToDevices(), engine[kUrma], engine[kMte]});
+    result.uses.emplace(i, ExternalWindowUse{devices.is_all, devices.ToDevices(), engine[kUrma], engine[kMte],
+                                             engine[kRdma]});
   }
   return result;
 }

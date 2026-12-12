@@ -1409,6 +1409,98 @@ static std::string MakeAsyncTransferCodegenPTO(const CallPtr& op, codegen::Codeg
   return "";
 }
 
+constexpr char kRdmaSession[] = R"(!emitc.opaque<"simpler::rdma::Session">)";
+constexpr char kRdmaSessionRef[] = R"(!emitc.opaque<"simpler::rdma::Session&">)";
+
+// RDMA uses an ordinary planned UB allocation and an opaque mutable session.
+// Completion belongs to the task; the existing verifier makes defer a marker.
+static std::string MakeRdmaSessionCodegenPTO(const CallPtr& op, codegen::PTOCodegen& cg) {
+  CHECK_SPAN(cg.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a2a3",
+             op->span_)
+      << "RDMA sessions require the A3 backend";
+  INTERNAL_CHECK_SPAN(op->args_.size() == 2, op->span_) << "RDMA session requires planned UB scratch";
+  const auto scratch = cg.GetExprAsCode(op->args_[1]);
+  const auto type = cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[1]->GetType()));
+  const auto signature = std::string("(!pto.ptr<i64>, !pto.ptr<i64>, ") + type + ") -> " + kRdmaSession;
+  cg.RegisterUrmaAdapter("pypto_rdma_make_session", signature);
+  const auto session = cg.GetCurrentResultVar() ? cg.GetCurrentResultTarget() : cg.NewTemp();
+  const auto initial = cg.NewTemp();
+  cg.Emit(session + R"( = "emitc.variable"() {value = #emitc.opaque<"">} : () -> )" + kRdmaSession);
+  cg.Emit("pto.barrier <PIPE_ALL>");
+  cg.Emit(initial + " = func.call @pypto_rdma_make_session(" + cg.GetDeferredCompletionRawArgsSSA() + ", " +
+          cg.GetExprAsCode(op->args_[0]) + ", " + scratch + ") : " + signature);
+  cg.Emit("\"emitc.assign\"(" + session + ", " + initial + ") : (" + kRdmaSession + ", " + kRdmaSession +
+          ") -> ()");
+  cg.SetCurrentExprValue(session);
+  return "";
+}
+
+static std::string MakeRdmaTransferCodegenPTO(const CallPtr& op, codegen::PTOCodegen& cg) {
+  INTERNAL_CHECK_SPAN(op->args_.size() == 5, op->span_) << "RDMA requires a materialized session and scratch";
+  const auto dst = ir::AsVarLike(op->args_[0]), src = ir::AsVarLike(op->args_[2]);
+  CHECK_SPAN(dst && src, op->span_) << "RDMA endpoints must be materialized GM views";
+  const auto type = ir::AsTensorTypeLike(dst->GetType());
+  CHECK_SPAN(
+      ir::As<ir::DistributedTensorType>(dst->GetType()) && ir::As<ir::DistributedTensorType>(src->GetType()),
+      op->span_)
+      << "RDMA requires two registered DistributedTensor endpoints";
+  CHECK_SPAN(type->dtype_.GetBit() >= 8 && type->dtype_.GetBit() % 8 == 0, op->span_)
+      << "RDMA requires byte-addressable elements";
+  int64_t static_bytes = static_cast<int64_t>(type->dtype_.GetByte());
+  bool fully_static = true;
+  for (const auto& dim : type->shape_) {
+    const auto extent = ir::As<ir::ConstInt>(dim);
+    if (!extent) {
+      fully_static = false;
+      continue;
+    }
+    CHECK_SPAN(extent->value_ > 0 && extent->value_ <= INT32_MAX / static_bytes, op->span_)
+        << "RDMA request must have a positive byte count no greater than INT32_MAX";
+    static_bytes *= extent->value_;
+  }
+  CHECK_SPAN(!fully_static || static_bytes % 64 == 0, op->span_)
+      << "RDMA request byte count must be 64-byte aligned";
+  CHECK_SPAN(!cg.GetCommCtxSSAFor(dst.get()).empty() && !cg.GetCommCtxSSAFor(src.get()).empty(), op->span_)
+      << "RDMA endpoints require registered communication contexts";
+  auto bytes = cg.GetOrEmitConstant(static_cast<int64_t>(type->dtype_.GetByte()), DataType::INT64);
+  // Bound both factors by 2^31 so each i64 product fits in 2^62. Negative
+  // or oversized extents saturate to an invalid sentinel; the helper rejects
+  // zero and all byte counts above INT32_MAX rather than accepting overflow.
+  for (const auto& dim : type->shape_) {
+    const auto extent = cg.EmitCastToI64(dim, cg.GetExprAsCode(dim));
+    const auto limit = cg.GetOrEmitConstant(int64_t{INT32_MAX} + 1, DataType::INT64);
+    const auto bounded = cg.NewTemp(), partial = cg.NewTemp(), product = cg.NewTemp();
+    cg.Emit(bounded + " = arith.minui " + extent + ", " + limit + " : i64");
+    cg.Emit(partial + " = arith.minui " + bytes + ", " + limit + " : i64");
+    cg.Emit(product + " = arith.muli " + partial + ", " + bounded + " : i64");
+    bytes = product;
+  }
+  const auto session_ref = cg.NewTemp();
+  cg.Emit(session_ref + " = builtin.unrealized_conversion_cast " + cg.GetExprAsCode(op->args_[3]) + " : " +
+          kRdmaSession + " to " + kRdmaSessionRef);
+  const auto scratch_type =
+      cg.GetTileBufTypeStringFromTileType(ir::As<ir::TileType>(op->args_[4]->GetType()));
+  const auto element = cg.GetTypeString(type->dtype_);
+  CHECK_SPAN(element.rfind("!pto.", 0) != 0 && element != "i1", op->span_)
+      << "RDMA requires byte-addressable elements";
+  const std::string ptr = "!pto.ptr<" + element + ">";
+  const bool is_put = ir::IsOp(op, "pld.tile.put_async");
+  const auto name = std::string("pypto_rdma_") + (is_put ? "put_" : "get_") + element;
+  const auto signature = std::string("(") + kRdmaSessionRef + ", " + scratch_type +
+                         ", !pto.ptr<i64>, !pto.ptr<i64>, " + ptr + ", " + ptr + ", i64, i64)";
+  cg.RegisterUrmaAdapter(name, signature);
+  cg.Emit("pto.barrier <PIPE_ALL>");
+  // Both pointers are local window views. The checked helper converts the
+  // remote view's offset using the peer MR and verifies the actual domain.
+  const auto local_ctx = cg.GetCommCtxSSAFor(is_put ? src.get() : dst.get());
+  const auto remote_ctx = cg.GetCommCtxSSAFor(is_put ? dst.get() : src.get());
+  cg.Emit("func.call @" + name + "(" + session_ref + ", " + cg.GetExprAsCode(op->args_[4]) + ", " +
+          local_ctx + ", " + remote_ctx + ", " + cg.GetTensorBasePtr(dst) + ", " + cg.GetTensorBasePtr(src) +
+          ", " + bytes + ", " + cg.EmitCastToI64(op->args_[1], cg.GetExprAsCode(op->args_[1])) +
+          ") : " + signature + " -> ()");
+  return "";
+}
+
 static void EmitUrmaStatusCheck(codegen::PTOCodegen& cg, const std::string& ok) {
   cg.RegisterUrmaAdapter("pypto_urma_check_status", "(!pto.ptr<i64>, i1)");
   cg.Emit("func.call @pypto_urma_check_status(" + cg.GetDeferredCompletionRawArgsSSA() + ", " + ok +
@@ -1417,6 +1509,9 @@ static void EmitUrmaStatusCheck(codegen::PTOCodegen& cg, const std::string& ok) 
 
 static std::string MakeUrmaSessionCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
+  if (op->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kRDMA)) {
+    return MakeRdmaSessionCodegenPTO(op, cg);
+  }
   CHECK_SPAN(cg.GetBackend().GetExtension<AscendUrmaSpec>() != nullptr, op->span_)
       << "pld.system.make_session requires the A5 backend";
   const auto workspace = cg.NewTemp();
@@ -1446,6 +1541,12 @@ static std::string EmitUrmaSessionRef(codegen::PTOCodegen& cg, const std::string
 
 static std::string MakeUrmaTileTransferCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base) {
   auto& cg = AsPto(codegen_base);
+  const auto builder = cg.ResolveAsyncSession(op->args_[3]);
+  CHECK_SPAN(ir::IsOp(builder, "pld.system.make_session"), op->span_)
+      << "Tile transfer requires a uniquely defined make_session";
+  if (builder->GetKwarg<int>("engine", 0) == static_cast<int>(ir::CommEngine::kRDMA)) {
+    return MakeRdmaTransferCodegenPTO(op, cg);
+  }
   const bool is_put = ir::IsOp(op, "pld.tile.put_async");
   const auto dst = ir::AsVarLike(op->args_[0]);
   const auto src = ir::AsVarLike(op->args_[2]);
@@ -1676,7 +1777,29 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
           return MakePutCodegenPTO(op, codegen);
         });
   }
-  reg("pld.system.make_session", MakeUrmaSessionCodegenPTO);
+  if (ShouldRegister(exclude_ops, "pld.system.make_session")) {
+    backend.RegisterOp("pld.system.make_session")
+        .f_check_support([&backend](const CallPtr& call) -> OpSupportResult {
+          const bool rdma = backend.HasCapability(ascend_capabilities::kRdmaAsync);
+          const bool urma = backend.GetExtension<AscendUrmaSpec>() != nullptr;
+          // A name-only query asks whether any session engine is implemented.
+          // Actual calls must be checked before the registered emitter can
+          // bypass frontend fallback rules and reach late codegen diagnostics.
+          if (!call) {
+            return {rdma || urma ? OpSupportStatus::Supported : OpSupportStatus::Unsupported, ""};
+          }
+          const auto engine = static_cast<ir::CommEngine>(
+              call->GetKwarg<int>("engine", static_cast<int>(ir::CommEngine::kURMA)));
+          if ((engine == ir::CommEngine::kRDMA && rdma) || (engine == ir::CommEngine::kURMA && urma)) {
+            return {OpSupportStatus::Supported, ""};
+          }
+          return {OpSupportStatus::Unsupported,
+                  engine == ir::CommEngine::kRDMA
+                      ? "pld.system.make_session engine RDMA requires the A3 backend"
+                      : "pld.system.make_session engine URMA requires the A5 backend"};
+        })
+        .f_codegen(MakeUrmaSessionCodegenPTO);
+  }
   reg("pld.tile.put_async", MakeUrmaTileTransferCodegenPTO);
   reg("pld.tile.get_async", MakeUrmaTileTransferCodegenPTO);
   reg("pld.system.wait_event", MakeWaitEventCodegenPTO);

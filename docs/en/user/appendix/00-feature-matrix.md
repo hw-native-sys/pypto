@@ -49,6 +49,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ir.row_quant` | No | Yes |
 | `ir.hardware_loop` | No | Yes |
 | `ascend.urma_async` | No | Yes |
+| `ascend.rdma_async` | Yes | No |
 | `ascend.ccu_collective` | No | Yes |
 | `ascend.manual_buffer_token` | No | Yes |
 | `ascend.direct_peer_push` | No | Yes |

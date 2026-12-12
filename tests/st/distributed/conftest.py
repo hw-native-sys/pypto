@@ -15,6 +15,14 @@ import pytest
 from harness import card_lock, cards
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--rdma-prepared-dir",
+        default=None,
+        help="Use RDMA artifacts built before device allocation by prepare_rdma_onboard.py",
+    )
+
+
 def pytest_configure(config: pytest.Config) -> None:
     """Serialize the device phase so xdist workers can overlap their compiles.
 

@@ -40,6 +40,7 @@ from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
+from .rdma_config import normalize_rdma_config, project_rdma_config
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
 
@@ -1692,6 +1693,7 @@ def _make_dispatch_orchestration(
     *,
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    rdma_config: Any = None,
 ) -> Callable[..., None]:
     """Build one orchestration closure over a handle-owned metadata frame."""
     # ``world_size`` is the only worker-level scalar the entry needs; codegen
@@ -1714,6 +1716,12 @@ def _make_dispatch_orchestration(
         # across the swimlane two-pass, exactly like the DFX counter above.
         orch._pypto_chip_count = device_nums
         orch._pypto_commless_seq = 0
+
+        def domain_provider(**kwargs: Any) -> Any:
+            kwargs = project_rdma_config(kwargs, rdma_config)
+            kwargs["members"] = kwargs.pop("workers")
+            return orch.allocate_domain(**kwargs)
+
         entry_fn(
             orch,
             args,
@@ -1723,6 +1731,7 @@ def _make_dispatch_orchestration(
             sub_ids=sub_ids,
             _keep=keepalive,
             world_size=device_nums,
+            **({"_domain_provider": domain_provider} if rdma_config is not None else {}),
             **({"_window_sources": window_sources} if window_sources else {}),
         )
 
@@ -1742,6 +1751,7 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
     entry_args: TaskArgs | None = None,
     dfx_dispatch_idx: dict[str, int] | None = None,
     window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    rdma_config: Any = None,
 ) -> Any:
     """Submit one orchestration closure and return Simpler's run handle."""
     orch_fn = _make_dispatch_orchestration(
@@ -1754,6 +1764,7 @@ def _submit_dispatch(  # noqa: PLR0913 - compatibility wrapper for prepared and 
         keepalive,
         dfx_dispatch_idx=dfx_dispatch_idx,
         window_sources=window_sources,
+        rdma_config=rdma_config,
     )
     return w.submit(orch_fn, entry_args) if entry_args is not None else w.submit(orch_fn)
 
@@ -2119,7 +2130,7 @@ class DistributedWorker(Worker):
 
     __test__ = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - mirrors DistributedCompiledProgram.prepare options
         self,
         compiled: DistributedCompiledProgram | Sequence[DistributedCompiledProgram],
         config: RunConfig | None = None,
@@ -2131,6 +2142,7 @@ class DistributedWorker(Worker):
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
         startup_timeout_s: float | None = None,
+        rdma_config: Any = None,
         l2_transport: str | None = None,
     ) -> None:
         super().__init__()  # initialize Worker ABC state (_owned_tensors)
@@ -2148,6 +2160,7 @@ class DistributedWorker(Worker):
                 f"l2_transport must be None (use the L3 default) or 'mailbox', got {l2_transport!r}"
             )
         callbacks = _coalesce_callbacks(callbacks, sub_worker_overrides)
+        self._rdma_config = normalize_rdma_config(rdma_config)
         window_sources = normalize_window_sources(window_sources)
         reset_persistent_windows = _resolve_persistent_window_reset(persistent, reset_persistent_windows)
         inherited, self._inherited_host_spans = self._resolve_inherited_host_tensors(inherited_host_tensors)
@@ -2660,6 +2673,7 @@ class DistributedWorker(Worker):
             _config: Any,
         ) -> None:
             def domain_provider(**kwargs: Any) -> _RetainedDomainLease:
+                kwargs = project_rdma_config(kwargs, self._rdma_config)
                 generated_name = str(kwargs["name"])
                 program_domains = domains_by_program.setdefault(program_id, {})
                 spec = self._persistent_domain_spec(kwargs)
@@ -2737,6 +2751,7 @@ class DistributedWorker(Worker):
             keepalive,
             dfx_dispatch_idx=self._dfx_dispatch_idx,
             window_sources=state["window_sources"],
+            rdma_config=self._rdma_config,
             **({"entry_args": state["entry_args"]} if "entry_args" in state else {}),
         )
 
@@ -3889,8 +3904,13 @@ class DistributedWorker(Worker):
         memory_source: str = "device",
         workspace_engines: Sequence[str] = (),
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        rdma_config: Any = None,
     ) -> CommDomain:
-        """Create and synchronously initialize a retained, worker-owned communication domain."""
+        """Create and synchronously initialize a retained, worker-owned communication domain.
+
+        ``rdma_config`` overrides the prepared worker's RDMA resource settings
+        for this domain. RDMA requires DEVICE memory and its own engine slot.
+        """
         with self._dispatch_submit_mu:
             self._require_open("create_comm_domain")
             if self._closing:
@@ -3899,7 +3919,13 @@ class DistributedWorker(Worker):
             if error is not None:
                 raise error
             return allocate_external_domain(
-                self, members, buffers, memory_source, workspace_engines, window_sources
+                self,
+                members,
+                buffers,
+                memory_source,
+                workspace_engines,
+                window_sources,
+                self._rdma_config if rdma_config is None else rdma_config,
             )
 
     def _init_external_domains(self) -> None:

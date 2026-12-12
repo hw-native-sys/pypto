@@ -85,6 +85,7 @@
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/ir/transforms/utils/async_completion.h"
 
 namespace pypto {
 namespace codegen {
@@ -3393,6 +3394,15 @@ std::string PTOCodegen::GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask) {
 
   fs_->cross_core.gm_slot_buffer_region_by_pipe[key] = region_ssa;
   return region_ssa;
+}
+
+ir::CallPtr PTOCodegen::ResolveAsyncSession(const ir::ExprPtr& session) {
+  INTERNAL_CHECK(fs_->core.current_function) << "Session resolution requires a current function";
+  if (!fs_->core.async_handle_definitions) {
+    fs_->core.async_handle_definitions =
+        std::make_shared<ir::AsyncHandleDefinitions>(fs_->core.current_function->body_);
+  }
+  return ir::As<ir::Call>(fs_->core.async_handle_definitions->Resolve(session).value);
 }
 
 bool PTOCodegen::IsAICFunction() const {

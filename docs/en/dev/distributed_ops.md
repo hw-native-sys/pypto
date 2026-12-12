@@ -55,12 +55,15 @@ See [Async transfer validation](distributed_async.md) for the supported transfer
 
 | Operation | Result |
 | --------- | ------ |
-| `pld.system.make_session(comm_ctx, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace |
+| `pld.system.make_session(comm_ctx, scratch=None, *, engine=pld.CommEngine.URMA)` | A peer-independent `pl.AsyncSession` for this AIV and workspace. A3 RDMA requires a `[1, 512]` UINT8 Vec scratch tile; A5 URMA uses the default engine. |
 | `pld.tensor.get_async_event(dst, peer, src, *, engine=pld.CommEngine.URMA)` | `(dst, event)`; tuple element 0 aliases the local destination |
-| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the local destination. `dst` may be ordinary GM or a window in any domain. Build the session from the source window's context. |
-| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`, where `dst_after` aliases the remote destination window. `src` may be ordinary local GM or a locally readable window in any communication domain. The destination window supplies the session context. |
+| `pld.tile.get_async(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the local destination. URMA permits ordinary GM or any domain's window as `dst`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the source context. |
+| `pld.tile.put_async(dst, peer, src, session)` | `(dst_after, event)`; `dst_after` aliases the remote destination window. URMA permits ordinary local GM or any domain's readable window as `src`; RDMA requires both endpoints to be registered `DistributedTensor` windows in the same RDMA-only DEVICE domain. Build the session from the destination context. |
 | `pld.system.wait_event(event[, session])` | A `BOOL` success flag after waiting in the current kernel |
 | `pld.system.defer_wait_event(event[, session])` | A statement handing completion to the issuing task |
+
+RDMA supports these explicit Tile operations with `defer_wait_event` only;
+in-kernel `wait_event` and URMA-specific submission controls are not supported.
 
 PUT and GET submit dense GM views of matching shape and dtype. Each submission selects
 one peer. PUT takes a remote destination window and GET takes a remote source window.
@@ -982,3 +985,14 @@ dispatches before the final `Simplify`.
   monotonic epochs, and ordinary TaskId dependency gating. Other communication
   STs use the `pld.system.notify` / `pld.system.wait` handshake pattern
   established by notify/wait and collective STs.
+
+## A3 RDMA sessions and events
+
+```python
+pld.system.make_session(comm_ctx, scratch, *, engine=pld.CommEngine.RDMA) -> AsyncSession
+pld.tile.put_async(dst, peer, src, session) -> (dst_alias, AsyncEvent)
+pld.tile.get_async(dst, peer, src, session) -> (dst_alias, AsyncEvent)
+pld.system.defer_wait_event(event, session=None) -> None
+```
+
+See [RDMA session semantics, scratch requirements and limitations](distributed_async.md#a3-rdma-sessions-and-events).

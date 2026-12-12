@@ -679,7 +679,9 @@ def test_persistent_kernel_build_restore_and_binary_validation(
         device_runner,
         "KernelCompiler",
         lambda **kw: SimpleNamespace(
-            get_incore_include_dirs=lambda: [], get_kernel_include_dirs=lambda _: []
+            get_incore_include_dirs=lambda: [],
+            get_kernel_include_dirs=lambda _: [],
+            sdk=SimpleNamespace(incore_compile_cache_token=lambda _: {"flags": []}),
         ),
     )
     monkeypatch.setattr(
