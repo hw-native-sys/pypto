@@ -365,14 +365,15 @@ stride，应放宽或删除该拒绝，而不是把它保留为长期规则。
 | 喂给 matmul 族操作数的 Mat-resident `tile.slice`（3 参数） | 替换为 `tile.extract(target_memory=Left\|Right)`；删除 slice |
 | 喂给 `tile.col_expand_*` 的动态偏移 Vec `tile.slice`（3 参数） | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#1640——地址退化到裸源基址） |
 | 喂给 `tile.col_expand_*` 的常量偏移**非连续** Vec `tile.slice`（多行 *且* 比基 tile 窄，如 `t[:, a:b]`） | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#2010——稠密重排会写在自己仍然存活的源上） |
-| 喂给 `tile.col_expand_*` 的常量偏移**连续** Vec `tile.slice`（单行，或覆盖源的全部列） | 保持原样（惰性 textract 是安全的恒等拷贝；继续共享源缓冲区） |
-| 喂给普通 call、继承地址无法证明按 32 字节对齐的 Vec `tile.slice` | 替换为 `tile.extract(target_memory=Vec)`；删除 slice（#1789） |
+| 喂给 `tile.col_expand_*` 的常量偏移**连续** Vec `tile.slice`（3 参数；单行，或覆盖源的全部列） | 保持原样（惰性 textract 是安全的恒等拷贝；继续共享源缓冲区） |
+| 喂给 `tile.col_expand_*` 的满秩非转置带显式 `valid_shape` 的 Vec `tile.slice`（4 参数，或链在其上的 3 参数 Vec slice） | 替换为 `tile.extract(target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）；删除 slice（避免 PTOAS 存储合并丢弃缩小后的 `valid_shape`，并避免无 MemRef 或参数承载 tile 产生未定义惰性目标） |
+| 喂给普通 call 读操作数、继承地址无法证明按 32 字节对齐的 Vec `tile.slice`（3 参数，或满秩非转置 4 参数 Vec slice 及其链） | 替换为 `tile.extract(target_memory=Vec)`（若缩小了有效区域则后接 `tile.set_validshape`）；删除 slice（#1789）。调用方可观测的写入目的地（如 `tile.write`、`tile.fillpad_inplace`）保留原别名视图 |
 | 喂给普通 call、继承地址可证明按 32 字节对齐的 Vec `tile.slice` | 保持原样；继续使用零拷贝 subview |
-| 被上述某条 Vec 规则实例化、且其存储在 function 中从未被写入的 Vec `tile.slice` | **定义**被替换为 `tile.extract`；所有消费者读取它（一次拷贝，位于作者的区域中） |
-| 被上述某条 Vec 规则实例化、且其存储在 function 中可能被写入的 Vec `tile.slice` | 在**每个消费者**之前插入 extract；删除 slice |
+| 被上述某条 Vec 规则实例化、且其存储在 function 中从未被写入的 Vec `tile.slice` | **定义**被替换为 `tile.extract`（若缩小了有效区域则后接 `tile.set_validshape`）；所有消费者读取它（一次拷贝，位于作者的区域中） |
+| 被上述某条 Vec 规则实例化、且其存储在 function 中可能被写入的 Vec `tile.slice` | 在**每个消费者**之前插入 extract（若缩小了有效区域则后接 `tile.set_validshape`）；普通 SSA 别名保持零拷贝并将来源传播至读取点，循环初始值仅重映射 `IterArg`；删除死 slice |
 | 链式 Mat `tile.slice`（slice 的 slice） | 剥离；累加偏移 |
 | 由 BF16 cast 消费的满秩打包 FP4 ND `tile.slice`，含显式指定 `valid_shape` 的窗口 | 源地址无法证明为 32 字节对齐时，按父 tile 的行跨度提取载体字节，并在解码时保留有效区域 |
-| 其他带 `valid_shape` 或 `drop_dims` 的 `tile.slice` | 普通改写会跳过这类 slice。若消费者为 col-expand，动态偏移或非连续窗口会触发 codegen 的 `INTERNAL_CHECK`。Acc 累加器检查使用每个窗口记录的物理基址和偏移 |
+| 其他带 `valid_shape`（非 Vec、降秩或转置）或 `drop_dims` 的 `tile.slice` | 普通改写会跳过这类 slice。若消费者为 col-expand，动态偏移或非连续窗口会触发 codegen 的 `INTERNAL_CHECK`。Acc 累加器检查使用每个窗口记录的物理基址和偏移 |
 | 用作 matmul **累加器**、且窗口既不覆盖父 tile 全部行范围、也不落在单个 16 列 block 内的 `Acc` `tile.slice` | **拒绝**并抛出 `ValueError`，错误信息给出切列的写法——MAD 没有目的地 stride，该写入会静默落到错误的行 tile 上（pto-isa#253）。操作数不必**就是**该 slice：循环 `IterArg` 携带、普通 SSA 别名，或保持形状的视图 / 原地算子都会被解析回同一窗口（见"把累加器操作数解析回它所指的窗口"） |
 | 其他位于 Left/Right/Acc 的 `tile.slice`，含**连续**的 Acc 累加器窗口 | 不处理（无匹配的消费者） |
 | 既无规范 slice 也无已跟踪的打包 FP4 ND 窗口的函数 | 完成 Acc 累加器检查后原样返回 |

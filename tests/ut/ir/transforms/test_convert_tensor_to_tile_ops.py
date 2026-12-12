@@ -1516,6 +1516,149 @@ class TestConvertTensorToTileOps:
         with pytest.raises(ValueError, match="broadcast vector must cover the matrix valid region"):
             passes.convert_tensor_to_tile_ops()(Before)
 
+    def test_mul_col_broadcast_narrows_covering_vector_valid_cols(self):
+        """Covering col-broadcast vector ([1, 32] valid=[1, 32]) narrows via non-mutating tile.slice
+        without corrupting a later full-valid use of the same vector."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                x_full: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+                prod0 = pl.mul(x_narrow, c)
+                prod1 = pl.mul(x_full, c)
+                s0 = pl.assemble(out0, prod0, [0, 0])
+                s1 = pl.assemble(out1, prod1, [0, 0])
+                return s0, s1
+
+            @pl.function
+            def main(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                x_full: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+            ):
+                out0 = pl.create_tensor([8, 32], dtype=pl.FP32)
+                out1 = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _res = self.kernel(x_narrow, x_full, c, out0, out1)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                x_full: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+                x_narrow_tile = pl.load(x_narrow, [0, 0], [8, 32], valid_shape=[8, 16])
+                x_full_tile = pl.load(x_full, [0, 0], [8, 32])
+                c_tile = pl.load(c, [0, 0], [1, 32])
+                c_narrow = pl.tile.slice(c_tile, [1, 32], [0, 0], valid_shape=[1, 16])
+                prod0 = pl.tile.col_expand_mul(x_narrow_tile, c_narrow)
+                prod1 = pl.tile.col_expand_mul(x_full_tile, c_tile)
+                s0 = pl.store(prod0, [0, 0], out0)
+                s1 = pl.store(prod1, [0, 0], out1)
+                return s0, s1
+
+            @pl.function
+            def main(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+                ],
+                x_full: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+            ):
+                out0 = pl.create_tensor([8, 32], dtype=pl.FP32)
+                out1 = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _res = self.kernel(x_narrow, x_full, c, out0, out1)
+
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        ir.assert_structural_equal(after, Expected)
+        flattened = passes.flatten_tile_nd_to_2d()(after)
+        ir.assert_structural_equal(flattened, Expected)
+
+    def test_mul_col_broadcast_casts_int32_valid_cols_to_index(self):
+        """A bounded INT32 matrix valid_col must cast to INDEX before building
+        the narrowing 4-arg ``tile.slice`` in ``ConvertTensorMul``."""
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                x_narrow = pl.slice(x, [8, 32], [0, 0], valid_shape=[8, pl.min(n, pl.cast(32, pl.INT32))])
+                prod = pl.mul(x_narrow, c)
+                s0 = pl.assemble(out, prod, [0, 0])
+                return s0
+
+            @pl.function
+            def main(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+            ):
+                out = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _res = self.kernel(x, c, n, out)
+
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+                out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                c_tile = pl.load(c, [0, 0], [1, 32])
+                x_tile = pl.load(
+                    x,
+                    [0, 0],
+                    [8, 32],
+                    valid_shape=[8, pl.min(n, pl.cast(32, pl.INT32))],
+                    target_memory=pl.Mem.Vec,
+                )
+                clamped_idx = pl.cast(pl.min(n, pl.cast(32, pl.INT32)), pl.INDEX)
+                c_narrow = pl.tile.slice(c_tile, [1, 32], [0, 0], valid_shape=[1, clamped_idx])
+                prod = pl.tile.col_expand_mul(x_tile, c_narrow)
+                s0 = pl.store(prod, [0, 0], out)
+                return s0
+
+            @pl.function
+            def main(
+                self,
+                x: pl.Tensor[[8, 32], pl.FP32],
+                c: pl.Tensor[[1, 32], pl.FP32],
+                n: pl.Scalar[pl.INT32],
+            ):
+                out = pl.create_tensor([8, 32], dtype=pl.FP32)
+                _res = self.kernel(x, c, n, out)
+
+        after = passes.convert_tensor_to_tile_ops()(Before)
+        ir.assert_structural_equal(after, Expected)
+
     def test_div_default_row_broadcast_routes_to_row_expand_div(self):
         """The supported [M, N] / [M, 1] tensor broadcast never reaches exact tile.div."""
         before = _make_before(

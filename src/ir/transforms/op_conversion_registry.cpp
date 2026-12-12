@@ -137,8 +137,36 @@ ConversionResult ConvertTensorMul(const std::vector<ExprPtr>& args,
       span)
       << "tensor.mul broadcast vector must cover the matrix valid region, got matrix valid_shape "
       << FormatShape(matrix_valid) << " and vector valid_shape " << FormatShape(vector_valid);
-  return ConversionResult{reg.Create(axis == 0 ? "tile.col_expand_mul" : "tile.row_expand_mul",
-                                     {args[matrix_idx], args[vector_idx]}, span)};
+  // A covering column-broadcast vector (valid_cols not proven equal to matrix
+  // valid_cols, including bounded dynamic matrix valid_cols) must be narrowed
+  // via a non-mutating tile.slice so tile.col_expand_mul sees matching valid
+  // column extents without mutating a shared vector tile in place.
+  std::vector<StmtPtr> prologue;
+  ExprPtr vec_arg = args[vector_idx];
+  if (axis == 0 && ProveValidExtentEqual(matrix_valid[1], vector_valid[1]) != ProofResult::kTrue) {
+    auto to_index_extent = [&](const ExprPtr& extent) -> ExprPtr {
+      auto scalar_type = As<ScalarType>(extent->GetType());
+      if (scalar_type && scalar_type->dtype_.IsIndexLike()) return extent;
+      if (auto c = As<ConstInt>(extent)) {
+        return std::make_shared<ConstInt>(c->value_, DataType::INDEX, extent->span_);
+      }
+      auto cast_expr = MakeCast(extent, DataType::INDEX, span);
+      auto cast_var = std::make_shared<Var>("col_valid_idx", cast_expr->GetType(), span);
+      prologue.push_back(std::make_shared<AssignStmt>(cast_var, cast_expr, span));
+      return cast_var;
+    };
+    auto slice_shape = MakeShapeTuple(vector->shape_, span);
+    auto slice_offsets = MakeZeroOffsets(2, span);
+    auto narrowed_valid =
+        MakeShapeTuple({to_index_extent(vector_valid[0]), to_index_extent(matrix_valid[1])}, span);
+    auto slice_call = reg.Create("tile.slice", {vec_arg, slice_shape, slice_offsets, narrowed_valid}, span);
+    auto narrowed_var = std::make_shared<Var>("col_vec_valid", slice_call->GetType(), span);
+    prologue.push_back(std::make_shared<AssignStmt>(narrowed_var, slice_call, span));
+    vec_arg = narrowed_var;
+  }
+  auto mul_call = reg.Create(axis == 0 ? "tile.col_expand_mul" : "tile.row_expand_mul",
+                             {args[matrix_idx], vec_arg}, span);
+  return ConversionResult{std::move(prologue), mul_call};
 }
 
 // Allocate a Vec scratch tile shaped like ``model``, append its binding to
