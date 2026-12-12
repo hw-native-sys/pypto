@@ -245,7 +245,12 @@ retains BorrowedArguments until retirement, then calls its `release()` method.
 Storage is registered by its base address and full capacity with
 `Buffer.wrap(..., location=worker.device_location)`. Tensor views preserve byte
 offsets and strides; native NZ uses validated physical blocked dimensions.
-Same-storage views and overlapping pending calls share a session source. Each
+Same-storage views and overlapping pending calls share a session source. A source
+keeps a native `c10::Storage` reference, not just an address. Distinct owners of
+the same range cannot share a source. Before enqueue, the adapter checks the
+storage identity, base, capacity and view pointer against the call frame. Callers
+must not resize or rebind live arguments. The lease stays off the queue callback;
+it does not register the allocation with Simpler's native caller allocator. Each
 call holds a lease until retirement; the final lease calls `Worker.release_buffer()`
 to close the source and evict its cached imports. Failed release retains the lease for retry. Tensor
 arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed

@@ -718,7 +718,20 @@ def eager_env(monkeypatch):
             if env.queue_error:
                 raise env.queue_error
 
+    class StorageLease:
+        def __init__(self, storage, base, size, device):
+            assert device == env.device
+            self.storage = storage
+            self.span = (base, size)
+
+        def validate(self, tensor, pointer):
+            if tensor.untyped_storage() is not self.storage:
+                raise ValueError("Kernel tensor storage owner changed before enqueue")
+            assert self.span == (self.storage.data_ptr(), self.storage.nbytes())
+            assert tensor.data_ptr() == pointer
+
     native = SimpleNamespace(
+        StorageLease=StorageLease,
         enqueue=enqueue,
         caller_stream=lambda stream, device: env.rts_stream,
         check_call=lambda stream, device: bool(env.capture),
