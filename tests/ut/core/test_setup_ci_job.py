@@ -133,5 +133,57 @@ def test_concurrent_jobs_preserve_each_pinned_wheel(tmp_path: Path, same_pin: bo
     assert not list(cache.rglob(".ptoas-*"))
 
 
+@pytest.mark.parametrize(
+    ("install", "targets", "runtime", "needs_hccp"),
+    [
+        ("true", "build_package_sim;build_package_a2a3", "sim", True),
+        ("true", "", "sim-onboard-cann", True),
+        ("true", "", "sim", False),
+        ("true", "build_package_sim", "sim-onboard-cann", False),
+        ("true", "build_package_a5;build_package_sim", "sim-onboard-cann", False),
+        ("false", "build_package_a2a3", "sim-onboard-cann", False),
+    ],
+)
+def test_hccp_preparation(tmp_path: Path, install: str, targets: str, runtime: str, needs_hccp: bool) -> None:
+    action = (ROOT / ".github/actions/setup-ci-job/action.yml").read_text()
+    start = action.index('        if [[ "$INSTALL_TOOLCHAIN" == true &&')
+    end = action.index('        if [ -n "${RUNTIME_TARGETS:-}" ]; then', start)
+    script = textwrap.dedent(action[start:end])
+    helper = tmp_path / "runtime/tools/ci/prepare_a2a3_rdma.sh"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "mkdir -p runtime/build/ci-rdma/hcomm\n"
+        "echo 'export PTO_HCCP_INCLUDE_DIR=/test/include' > runtime/build/ci-rdma/env.sh\n"
+    )
+    github_env = tmp_path / "github_env"
+    github_env.touch()
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'git() { [[ "$*" == *"rev-parse HEAD" ]] && echo 0123456789abcdef; }\n'
+            + script
+            + 'echo "$simpler_rt"\n',
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_ENV": str(github_env),
+            "INSTALL_TOOLCHAIN": install,
+            "RUNTIME_TARGETS": targets,
+            "simpler_rt": runtime,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert result.stdout.strip() == runtime + ("-hccp0123456789ab" if needs_hccp else "")
+    assert github_env.read_text() == ("PTO_HCCP_INCLUDE_DIR=/test/include\n" if needs_hccp else "")
+    assert (tmp_path / "runtime/build").exists() == needs_hccp
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

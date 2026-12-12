@@ -1051,6 +1051,18 @@ runs:
           fi
           simpler_rt="sim-onboard-$cann_id"
         fi
+        # Simpler builds A2/A3 by default on onboard hosts. An explicit
+        # target list overrides detection, including for simulator-only jobs.
+        if [[ "$INSTALL_TOOLCHAIN" == true &&
+              ( ";${RUNTIME_TARGETS:-};" == *";build_package_a2a3;"* ||
+                ( -z "${RUNTIME_TARGETS:-}" && "$simpler_rt" == sim-onboard-* ) ) ]]; then
+          bash runtime/tools/ci/prepare_a2a3_rdma.sh
+          source runtime/build/ci-rdma/env.sh
+          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"
+          # The helper fetches HCOMM independently of the Simpler pin.
+          hcomm_revision="$(git -C runtime/build/ci-rdma/hcomm rev-parse HEAD)"
+          simpler_rt="${simpler_rt}-hccp${hcomm_revision:0:12}"
+        fi
         if [ -n "${RUNTIME_TARGETS:-}" ]; then
           # The target set changes what the wheel contains, so it is part of its
           # identity: an a2a3-only wheel must never serve an A5 job.
