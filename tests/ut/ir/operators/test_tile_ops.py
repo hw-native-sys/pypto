@@ -2450,6 +2450,34 @@ class TestTileBroadcastOps:
         assert isinstance(valid_shape[0], ir.ConstInt) and valid_shape[0].value == 8
         assert isinstance(valid_shape[1], ir.ConstInt) and valid_shape[1].value == 4
 
+    def test_tile_col_expand_rejects_mismatched_valid_cols(self):
+        """`tile.col_expand` and binary `tile.col_expand_*` reject mismatched valid column extents."""
+        target = _partial_tile([8, 16], [8, 16], name="scaled")
+        narrow_col = _partial_tile([1, 16], [1, 4], name="base")
+        with pytest.raises(ValueError, match="matching valid column extents"):
+            tile.col_expand(target, narrow_col)
+        with pytest.raises(ValueError, match="matching valid column extents"):
+            tile.col_expand_add(target, narrow_col)
+        with pytest.raises(ValueError, match="matching valid column extents"):
+            tile.col_expand_mul(target, narrow_col)
+
+        matched_target = _partial_tile([8, 16], [8, 4], name="scaled_narrow")
+        wide_col = _partial_tile([1, 16], [1, 16], name="base_wide")
+        with pytest.raises(ValueError, match="matching valid column extents"):
+            tile.col_expand(matched_target, wide_col)
+        with pytest.raises(ValueError, match="matching valid column extents"):
+            tile.col_expand_mul(matched_target, wide_col)
+
+        call = tile.col_expand(matched_target, narrow_col)
+        assert isinstance(call.type, ir.TileType)
+        assert _valid_of(call.type) == [8, 4]
+
+        sym_vcol = ir.Var("vcol", ir.ScalarType(DataType.INDEX), ir.Span.unknown())
+        sym_col = _partial_tile([1, 16], [1, sym_vcol], name="base_sym")
+        sym_call = tile.col_expand(target, sym_col)
+        assert isinstance(sym_call.type, ir.TileType)
+        assert _valid_of(sym_call.type) == [8, 16]
+
 
 class TestTileMatMulOps:
     """Test suite for tile-level matrix multiplication operators."""
