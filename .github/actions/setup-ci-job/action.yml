@@ -864,10 +864,10 @@ runs:
         }
 
         # Simpler's A2/A3 onboard host runtime compiles against HCCP headers
-        # (hccp.h and hccp_common.h) that CANN does not yet ship publicly.
-        # Fetch them via runtime/tools/ci/prepare_a2a3_rdma.sh right before an
+        # (hccp.h and hccp_common.h) that CANN does not yet ship publicly, plus
+        # libibverbs headers (infiniband/verbs.h). Prepare both right before an
         # actual A2/A3 onboard runtime build so simulator-only jobs, A5-only
-        # jobs, and wheel-cache hits never contact GitHub for HCOMM.
+        # jobs, and wheel-cache hits never contact GitHub.
         needs_a2a3_rdma_headers() {
           case ";${RUNTIME_TARGETS:-};" in
             *";build_package_a2a3;"*|*";build_package;"*) return 0 ;;
@@ -879,24 +879,66 @@ runs:
           fi
           return 1
         }
-        prepare_a2a3_rdma_headers() {
-          needs_a2a3_rdma_headers || return 0
-          if [ -n "${PTO_HCCP_INCLUDE_DIR:-}" ] &&
-             [ -f "${PTO_HCCP_INCLUDE_DIR}/hccp.h" ] &&
-             [ -f "${PTO_HCCP_INCLUDE_DIR}/hccp_common.h" ]; then
+        has_ibverbs_headers() {
+          [ -f /usr/include/infiniband/verbs.h ] && return 0
+          [ -f "/usr/include/$(uname -m)-linux-gnu/infiniband/verbs.h" ] && return 0
+          local _dir _dirs=()
+          IFS=: read -r -a _dirs <<< "${CMAKE_INCLUDE_PATH:-}"
+          for _dir in "${_dirs[@]}"; do
+            [ -n "$_dir" ] && [ -f "$_dir/infiniband/verbs.h" ] && return 0
+          done
+          return 1
+        }
+        rdma_git_network() {
+          if timeout 180 git "$@"; then
             return 0
           fi
+          echo "Retrying rdma-core header fetch without a proxy." >&2
+          env -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u http_proxy -u https_proxy -u all_proxy \
+            timeout 180 git "$@"
+        }
+        prepare_ibverbs_headers() {
+          has_ibverbs_headers && return 0
+          local _deps_root _src_root _inc_root _hdr
+          _deps_root="$(pwd)/runtime/build/ci-rdma"
+          _src_root="$_deps_root/rdma-core"
+          _inc_root="$_deps_root/ibverbs-include"
+          if [ ! -f "$_inc_root/infiniband/verbs.h" ]; then
+            rm -rf "$_src_root" "$_inc_root"
+            mkdir -p "$_deps_root" || return 1
+            rdma_git_network clone --depth 1 --branch v50.0 --filter=blob:none --sparse \
+              https://github.com/linux-rdma/rdma-core.git "$_src_root" || return 1
+            rdma_git_network -C "$_src_root" sparse-checkout set libibverbs kernel-headers/rdma || return 1
+            mkdir -p "$_inc_root/infiniband" "$_inc_root/rdma" || return 1
+            for _hdr in arch.h opcode.h sa-kern-abi.h sa.h verbs.h verbs_api.h tm_types.h; do
+              cp "$_src_root/libibverbs/$_hdr" "$_inc_root/infiniband/$_hdr" || return 1
+            done
+            cp "$_src_root/kernel-headers/rdma/ib_user_ioctl_verbs.h" \
+              "$_inc_root/infiniband/ib_user_ioctl_verbs.h" || return 1
+            cp -r "$_src_root/kernel-headers/rdma/." "$_inc_root/rdma/" || return 1
+          fi
+          [ -f "$_inc_root/infiniband/verbs.h" ] || return 1
+          printf 'IBVERBS include directory: %s\n' "$_inc_root"
+          export CMAKE_INCLUDE_PATH="$_inc_root${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+        }
+        prepare_a2a3_rdma_headers() {
+          needs_a2a3_rdma_headers || return 0
           [ -f ./runtime/tools/ci/prepare_a2a3_rdma.sh ] || return 0
-          bash ./runtime/tools/ci/prepare_a2a3_rdma.sh || return 1
-          [ -f ./runtime/build/ci-rdma/env.sh ] || return 1
-          # shellcheck disable=SC1091
-          source ./runtime/build/ci-rdma/env.sh || return 1
           if [ -z "${PTO_HCCP_INCLUDE_DIR:-}" ] ||
              [ ! -f "${PTO_HCCP_INCLUDE_DIR}/hccp.h" ] ||
              [ ! -f "${PTO_HCCP_INCLUDE_DIR}/hccp_common.h" ]; then
-            return 1
+            bash ./runtime/tools/ci/prepare_a2a3_rdma.sh || return 1
+            [ -f ./runtime/build/ci-rdma/env.sh ] || return 1
+            # shellcheck disable=SC1091
+            source ./runtime/build/ci-rdma/env.sh || return 1
+            if [ -z "${PTO_HCCP_INCLUDE_DIR:-}" ] ||
+               [ ! -f "${PTO_HCCP_INCLUDE_DIR}/hccp.h" ] ||
+               [ ! -f "${PTO_HCCP_INCLUDE_DIR}/hccp_common.h" ]; then
+              return 1
+            fi
+            export PTO_HCCP_INCLUDE_DIR
           fi
-          export PTO_HCCP_INCLUDE_DIR
+          prepare_ibverbs_headers || return 1
         }
 
         # Install ./runtime, selecting only the targets this job needs when
