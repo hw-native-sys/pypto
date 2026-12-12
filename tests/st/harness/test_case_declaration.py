@@ -656,7 +656,7 @@ class TestDeclaration:
         assert len({id(v) for v in variants.values()}) == 4, "one case object per variant"
 
     def test_cache_id_separates_scalars_and_callables(self):
-        """Distinct scalars, seeds, and callable initializers produce distinct cache IDs."""
+        """Distinct scalars, seeds, default-arg lambdas, and bound methods produce distinct cache IDs."""
         a, out = st.randn((M, N), pl.FP32, seed=0), st.zeros((M, N), pl.FP32)
         one = JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 1.0})
         two = JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 2.0})
@@ -664,7 +664,40 @@ class TestDeclaration:
             scaled_entry,
             inputs={"a": st.randn((M, N), pl.FP32, seed=1), "out": out, "scale": 1.0},
         )
+        def_ids = {
+            JitKernel(
+                orchestrator,
+                inputs={"a": st.tensor((M, N), pl.FP32, init=lambda v=v: torch.full((M, N), v)), "out": out},
+            ).cache_id()
+            for v in (1.0, 2.0)
+        }
+        kw_ids = {
+            JitKernel(
+                orchestrator,
+                inputs={
+                    "a": st.tensor((M, N), pl.FP32, init=lambda *, v=v: torch.full((M, N), v)),
+                    "out": out,
+                },
+            ).cache_id()
+            for v in (1.0, 2.0)
+        }
+
+        class _InputFactory:
+            def __init__(self, fill: float):
+                self.fill = fill
+
+            def make(self) -> torch.Tensor:
+                return torch.full((M, N), self.fill)
+
+        method_ids = {
+            JitKernel(
+                orchestrator,
+                inputs={"a": st.tensor((M, N), pl.FP32, init=_InputFactory(v).make), "out": out},
+            ).cache_id()
+            for v in (1.0, 2.0)
+        }
         assert len({one.cache_id(), two.cache_id(), seeded.cache_id()}) == 3
+        assert len(def_ids) == 2 and len(kw_ids) == 2 and len(method_ids) == 2
 
     def test_cache_id_separates_scalar_types(self):
         """``1`` and ``1.0`` specialize differently and must not collide."""

@@ -597,69 +597,151 @@ def _sanitize_id_fragment(value: Any) -> str:
     return str(value).replace("/", "_").replace(" ", "")
 
 
-def _feed_callable_code(h: Any, obj: Any, code: Any, feed: Any, depth: int) -> None:
+def _feed_tensor_fingerprint(h: Any, tensor: torch.Tensor) -> None:
+    with torch._C.DisableTorchFunction():
+        shape = tuple(int(d) for d in tensor.shape)
+        stride = tuple(int(s) for s in tensor.stride())
+        h.update(f"tensor:{shape}:{stride}:{tensor.dtype}:{tensor.device.type}:".encode())
+        if tensor.device.type == "cpu" and tensor.numel() > 0:
+            flat_bytes = tensor.detach().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes()
+            h.update(hashlib.blake2s(flat_bytes, digest_size=8).digest())
+
+
+def _feed_code_object(h: Any, code: Any, depth: int = 0) -> None:
     pos = tuple(code.co_positions()) if hasattr(code, "co_positions") else ()
-    qual_name = getattr(obj, "__qualname__", getattr(obj, "__name__", ""))
-    h.update(f"fn:{qual_name}:{Path(code.co_filename).name}:{code.co_firstlineno}:{pos}:".encode())
+    h.update(f"code:{Path(code.co_filename).name}:{code.co_firstlineno}:{pos}:".encode())
     h.update(code.co_code)
     for c in code.co_consts:
         if isinstance(c, (int, float, bool, str, bytes, type(None), tuple)):
             h.update(repr(c).encode())
-    for cell in getattr(obj, "__closure__", None) or ():
+        elif depth < 4 and hasattr(c, "co_code"):
+            _feed_code_object(h, c, depth + 1)
+
+
+def _feed_callable_code(h: Any, obj: Any, code: Any, feed: Any, depth: int) -> None:
+    func_obj = getattr(obj, "__func__", obj)
+    qual_name = getattr(func_obj, "__qualname__", getattr(func_obj, "__name__", ""))
+    h.update(f"fn:{qual_name}:".encode())
+    _feed_code_object(h, code)
+    bound_self = getattr(obj, "__self__", None)
+    if bound_self is not None and bound_self is not obj:
+        h.update(b"self:")
+        feed(bound_self, depth + 1)
+    defaults = getattr(func_obj, "__defaults__", None)
+    if defaults is not None:
+        h.update(f"defaults:{len(defaults)}:".encode())
+        for d in defaults:
+            feed(d, depth + 1)
+    kwdefaults = getattr(func_obj, "__kwdefaults__", None)
+    if kwdefaults:
+        h.update(f"kwdefaults:{len(kwdefaults)}:".encode())
+        for k, v in sorted(kwdefaults.items()):
+            h.update(f"{k}=".encode())
+            feed(v, depth + 1)
+    for cell in getattr(func_obj, "__closure__", None) or ():
         try:
             cell_val = cell.cell_contents
         except ValueError:
             h.update(b"<empty_cell>")
         else:
-            if cell_val is not obj:
+            if cell_val is not obj and cell_val is not func_obj:
                 feed(cell_val, depth + 1)
+
+
+def _instance_state(obj: Any) -> dict[str, Any] | None:
+    state: dict[str, Any] = {}
+    found = False
+    obj_dict = getattr(obj, "__dict__", None)
+    if isinstance(obj_dict, dict):
+        state.update(obj_dict)
+        found = True
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            found = True
+            if hasattr(obj, slot):
+                state[slot] = getattr(obj, slot)
+    return state if found else None
+
+
+def _feed_object_fallback(h: Any, obj: Any, feed: Any, depth: int) -> None:
+    if isinstance(obj, type):
+        h.update(f"type:{obj.__module__}.{obj.__qualname__}".encode())
+        return
+    bound_self = getattr(obj, "__self__", None)
+    if bound_self is not None and bound_self is not obj:
+        qual = getattr(obj, "__qualname__", getattr(obj, "__name__", ""))
+        h.update(f"builtin_method:{qual}:".encode())
+        feed(bound_self, depth + 1)
+        return
+    state = _instance_state(obj)
+    if state is not None:
+        h.update(f"obj:{type(obj).__module__}.{type(obj).__qualname__}:".encode())
+        call_code = getattr(getattr(type(obj), "__call__", None), "__code__", None)
+        if callable(obj) and call_code is not None:
+            _feed_code_object(h, call_code)
+        for k, v in sorted(state.items()):
+            h.update(f"{k}=".encode())
+            feed(v, depth + 1)
+        return
+    h.update(f"{type(obj).__qualname__}:{_HEX_ADDR_RE.sub('0xADDR', repr(obj))}".encode())
 
 
 def _callable_cache_tag(fn: Any) -> str:
     """Return a deterministic xdist-safe fingerprint for a lazy callable without invoking it."""
     h = hashlib.blake2s(digest_size=6)
+    active_ids: set[int] = set()
 
     def _feed(obj: Any, depth: int = 0) -> None:
-        if depth > 4:
+        if depth > 8:
             h.update(type(obj).__qualname__.encode())
-            return
-        if isinstance(obj, functools.partial):
-            h.update(b"partial:")
-            _feed(obj.func, depth + 1)
-            for arg in obj.args:
-                _feed(arg, depth + 1)
-            for k, v in sorted((obj.keywords or {}).items()):
-                h.update(f"{k}=".encode())
-                _feed(v, depth + 1)
-            return
-        if isinstance(obj, TensorDescriptor):
-            h.update(f"td:{obj.shape}:{obj.dtype_tag}:{obj.init_tag}".encode())
             return
         if isinstance(obj, (int, float, bool, str, bytes, type(None))):
             h.update(f"{type(obj).__name__}:{obj!r}".encode())
             return
-        if isinstance(obj, (tuple, list)):
-            h.update(type(obj).__name__.encode())
-            for item in obj:
-                _feed(item, depth + 1)
+        if isinstance(obj, TensorDescriptor):
+            h.update(f"td:{obj.shape}:{obj.dtype_tag}:{obj.init_tag}".encode())
             return
-        if isinstance(obj, dict):
-            h.update(b"dict:")
-            for k, v in sorted(obj.items(), key=lambda kv: repr(kv[0])):
-                _feed(k, depth + 1)
-                _feed(v, depth + 1)
+        if isinstance(obj, torch.Tensor):
+            _feed_tensor_fingerprint(h, obj)
             return
-        code = getattr(obj, "__code__", None)
-        if code is not None:
-            _feed_callable_code(h, obj, code, _feed, depth)
+        oid = id(obj)
+        if oid in active_ids:
+            h.update(b"<cycle>")
             return
-        if hasattr(obj, "__dict__"):
-            h.update(f"obj:{type(obj).__qualname__}:".encode())
-            for k, v in sorted(vars(obj).items()):
-                h.update(f"{k}=".encode())
-                _feed(v, depth + 1)
-            return
-        h.update(f"{type(obj).__qualname__}:{_HEX_ADDR_RE.sub('0xADDR', repr(obj))}".encode())
+        active_ids.add(oid)
+        try:
+            if isinstance(obj, functools.partial):
+                h.update(b"partial:")
+                _feed(obj.func, depth + 1)
+                for arg in obj.args:
+                    _feed(arg, depth + 1)
+                for k, v in sorted((obj.keywords or {}).items()):
+                    h.update(f"{k}=".encode())
+                    _feed(v, depth + 1)
+                return
+            if isinstance(obj, (tuple, list)):
+                h.update(f"{type(obj).__name__}:{len(obj)}:".encode())
+                for item in obj:
+                    _feed(item, depth + 1)
+                return
+            if isinstance(obj, dict):
+                h.update(f"dict:{len(obj)}:".encode())
+                for k, v in sorted(obj.items(), key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0]))):
+                    _feed(k, depth + 1)
+                    _feed(v, depth + 1)
+                return
+            code = getattr(obj, "__code__", None)
+            if code is not None:
+                _feed_callable_code(h, obj, code, _feed, depth)
+                return
+            _feed_object_fallback(h, obj, _feed, depth)
+        finally:
+            active_ids.discard(oid)
 
     _feed(fn)
     qual = getattr(fn, "__name__", None) or type(fn).__name__
@@ -946,7 +1028,9 @@ class JitKernel:
             if isinstance(value, torch.Tensor):
                 desc = make_zeros_descriptor(tuple(value.shape), value.dtype)
                 shape = "x".join(str(d) for d in desc.shape)
-                parts.append(f"{name}_{shape}_{desc.dtype_tag}")
+                th = hashlib.blake2s(digest_size=4)
+                _feed_tensor_fingerprint(th, value)
+                parts.append(f"{name}_{shape}_{desc.dtype_tag}_{th.hexdigest()}")
             elif isinstance(value, TensorDescriptor):
                 shape = "x".join(str(d) for d in value.shape)
                 tag = f"{name}_{shape}_{value.dtype_tag}"
