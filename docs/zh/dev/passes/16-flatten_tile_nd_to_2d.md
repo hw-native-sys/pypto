@@ -373,9 +373,9 @@ acc__tile      : Tile[[64, 256], INT32]                              <- pl.creat
 `TypeCheck` 诊断与 `AccCompactValid` 属性验证器拒绝。`ConvertTensorToTileOps` 出于同样的
 原因调用同一个 helper——2D 种子在 `tensor.matmul` 变成 `tile.matmul` 时就已经被收窄了。
 
-两种情况下携带值保持原样：一是缓冲区的两种读法本来就不会分歧——单 fractal 块的 `[16, N]`
-累加器无论有效行是多少都按物理行打包；二是收窄用的表达式只在循环体内计算，重新声明的种子
-在那之前根本命名不到它。
+即使行步长一致（例如单 fractal 块的 `[16, N]` 累加器），携带值仍会按乘积收窄有效 M/N，
+以便 `tmatmul.acc` 和循环后的 `tstore` 在两个轴上都能看到正确的 `valid_shape`。当收窄用的
+表达式只在循环体内计算、重新声明的种子在循环前根本命名不到它时，携带值才会保持原样。
 
 一对多改写按存储所有权传递结果绑定：单页 batch matmul 由实际 matmul 承接，
 多页结果由完整输出缓冲区承接。显式 Vec 位置需要中转；显式绑定的多页 Acc

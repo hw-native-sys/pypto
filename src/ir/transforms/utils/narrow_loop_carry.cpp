@@ -352,7 +352,6 @@ class CarryAnalyzer : public IRVisitor {
       }
       auto yield_tile = product_tile ? product_tile : As<TileType>(yields[i]->GetType());
       auto narrowed = NarrowedValidShape(init_tile, yield_tile);
-      bool needs_compact_repair = false;
       // SSA may already have narrowed a tensor seed. Once lowered, its fresh
       // tile.create -> set_validshape still needs the product's compact layout.
       if (!narrowed && init_tile && yield_tile &&
@@ -360,21 +359,23 @@ class CarryAnalyzer : public IRVisitor {
           tile_view_semantics::GetEffectiveTileView(*init_tile).compact !=
               tile_view_semantics::GetEffectiveTileView(*yield_tile).compact) {
         narrowed = GetValidShape(yield_tile);
-        needs_compact_repair = true;
       }
       if (!narrowed) continue;
       // Only an L0C carry is re-declared, and `tile.set_validshape` is 2D.
       if (narrowed->size() != 2) continue;
       if (yield_tile->GetMemorySpace() != MemorySpace::Acc) continue;
       const bool pitches_coincide = AccPitchesCoincide(narrowed->at(0), init_tile->shape_[0]);
-      if (!needs_compact_repair && !predicated_product && pitches_coincide) continue;
       if (!ExtentsAreVisibleBefore(*narrowed, loop)) continue;
       // Only a `tile.create` seed can be re-declared as a narrowed box.
       auto seed = AsVarLike(iter_args[i]->initValue_);
       if (!seed || !index_.IsFreshTileSeed(seed.get())) continue;
 
-      // The predicate proves the fresh carry's valid rectangle. Even with an
-      // unchanged row pitch, the store needs that rectangle on both axes.
+      // Narrow the carry even when the row pitch coincides (e.g. [16, N]
+      // accumulators): `tmatmul.acc` and post-loop `tstore` still consume the
+      // carry's `valid_shape` on both axes. Preserve `init_tile`'s compact mode
+      // only for predicated loops (where there is no `tile.matmul` arm); for
+      // branched `if/else` loops, match `yield_tile`'s compact mode so `if` and
+      // `for` types agree.
       std::optional<bool> compact;
       if (predicated_product && pitches_coincide) {
         compact = tile_view_semantics::GetEffectiveTileView(*init_tile).compact == CompactMode::normal;

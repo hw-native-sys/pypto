@@ -783,8 +783,11 @@ loop to the store and retains its compact mode when the row pitches coincide. Fo
 example, a single-fractal `[16, N]` allocation can store seven valid rows at the physical
 row pitch. See [#3475](https://github.com/hw-native-sys/pypto/issues/3475).
 
-For other carry repairs, a pitch match skips the rewrite unless an already-narrowed seed
-needs its compact metadata aligned with the yield. The repair also requires the narrowed
+Explicit matmul-branch carries likewise preserve the product's narrowed valid M and N even
+when row pitches coincide (for example, `[16, N]` accumulators), because `tmatmul.acc` and
+post-loop `tstore` consume the carry's `valid_shape` on both axes. Unlike predicated loops,
+which retain the seed's compact mode when pitches coincide, explicit branches align with the
+yield's compact mode so `if` and `for` types agree. The repair also requires the narrowed
 extent at the seed declaration, before the loop body.
 
 ## Implementation

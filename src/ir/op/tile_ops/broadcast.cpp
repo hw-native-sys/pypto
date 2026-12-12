@@ -46,7 +46,9 @@ static bool IsTRowExpandAddDataType(DataType dtype) {
 
 TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
                                 const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                const std::string& op_name) {
+                                const std::string& op_name,
+                                bool allow_divisor_superset = false,
+                                bool require_matching_valid_rows = true) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -81,16 +83,26 @@ TypePtr DeduceTileRowExpandType(const std::vector<ExprPtr>& args,
   // A block-aligned coefficient tile can have extra physical rows; the
   // instruction iterates over the matrix's valid rows.
   const auto tile_valid = GetValidShape(tile_type);
+  const auto row_valid = GetValidShape(row_type);
   auto tile_rows_const = As<ConstInt>(tile_shape[tile_shape.size() - 2]);
   auto row_rows_const = As<ConstInt>(row_shape[row_shape.size() - 2]);
 
+  const auto& tile_valid_row = tile_valid[tile_valid.size() - 2];
+  const auto& row_valid_row = row_valid[row_valid.size() - 2];
   if (tile_rows_const && row_rows_const && tile_rows_const->value_ != row_rows_const->value_) {
-    const auto row_valid = GetValidShape(row_type);
-    CHECK(ProveValidExtentEqual(tile_valid[tile_valid.size() - 2], row_valid[row_valid.size() - 2]) ==
-          ProofResult::kTrue)
+    CHECK(ProveValidExtentEqual(tile_valid_row, row_valid_row) == ProofResult::kTrue)
         << "The operator " << op_name
         << " requires matching row dimensions, but got tile rows=" << tile_rows_const->value_
         << " and row_vec rows=" << row_rows_const->value_;
+  } else if (allow_divisor_superset) {
+    CHECK(ProveValidExtentLessEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
+        << "The operator " << op_name
+        << " requires divisor valid rows to cover dividend valid rows, but got tile valid_shape "
+        << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
+  } else if (require_matching_valid_rows) {
+    CHECK(ProveValidExtentEqual(tile_valid_row, row_valid_row) != ProofResult::kFalse)
+        << "The operator " << op_name << " requires matching valid row extents, but got tile valid_shape "
+        << FormatShape(tile_valid) << " and row_vec valid_shape " << FormatShape(row_valid);
   }
 
   // Promote data types
@@ -273,7 +285,12 @@ REGISTER_OP("tile.row_expand")
     .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand");
+      // `tile.row_expand` uses `target` only as an unread shape prototype (e.g. a
+      // full-valid `tile.create` from `tensor.expand_clone`), so only binary
+      // row-expand ops enforce matching valid row extents between both operands.
+      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand",
+                                     /*allow_divisor_superset=*/false,
+                                     /*require_matching_valid_rows=*/false);
     });
 
 REGISTER_OP("tile.row_expand_sub")
@@ -309,7 +326,7 @@ REGISTER_OP("tile.row_expand_div")
     .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_div");
+      return DeduceTileRowExpandType(args, kwargs, "tile.row_expand_div", /*allow_divisor_superset=*/true);
     });
 
 REGISTER_OP("tile.row_expand_mul")

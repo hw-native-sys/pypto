@@ -452,10 +452,10 @@ carry this pass creates would otherwise be rejected by the `TypeCheck` diagnosti
 the same reason — a 2D seed is narrowed one pass earlier, when `tensor.matmul` becomes
 `tile.matmul`.
 
-A carry is left exactly as it is when the two readings of its buffer cannot disagree — a
-single-fractal-block `[16, N]` accumulator packs to its physical rows whatever its valid
-rows — or when the narrowed extent is only computed inside the loop body, where the
-re-declared seed could not name it.
+Even when row pitches coincide — such as a single-fractal-block `[16, N]` accumulator —
+the carry still narrows its valid M and N so `tmatmul.acc` and post-loop `tstore` see the
+product's `valid_shape` on both axes. A carry is left as it is when the narrowed extent is
+only computed inside the loop body, where the re-declared seed could not name it.
 
 Result bindings follow storage ownership through one-to-many rewrites. A single-page
 batched matmul carries its binding on the actual matmul; a multi-page result carries
