@@ -29,8 +29,7 @@ unchanged. That is deliberate: the pipeline was never the thing that required
 subclassing.
 """
 
-import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
@@ -42,10 +41,15 @@ from pypto.runtime.tensor_spec import ScalarSpec
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase, TensorSpec
 from harness.core.kernel_source import IRKernel, JitKernel, KernelSource, ProgramKernel
 
+# Sentinel distinguishing an omitted bind_item() keyword (preserve existing binding)
+# from an explicit None override (e.g. @pytest.mark.compile(memory_planner=None),
+# which authoritatively resets the planner and disables session-planner fallback).
+_UNSET: Any = object()
+
 
 @dataclass(eq=False)
 class Case:
-    """One executable system-test case.
+    """One executable system-test case (pure workload and numerical truth).
 
     Attributes:
         kernel: Where the IR comes from — a :class:`JitKernel`,
@@ -59,15 +63,6 @@ class Case:
             to tensor, or ``None`` after mutating *tensors* in place.
             ``None`` means the case has no golden (a compile-only case).
         scalars: Scalar TaskArg slots, appended after all tensor slots.
-        platform: Pin the case to one platform, or ``None`` to let the item's
-            parametrize variant (or the session ``--platform``) decide.
-        strategy / memory_planner / enable_pypto_l0c_double_buffer: Compile
-            knobs, applied identically whichever kernel source is used.
-        enable_buffer_ir: Compile through the staged Buffer pipeline and check
-            the actual device representation, including in precompile threads.
-        dfx: Optional per-case runtime DFX toggles. Non-zero / ``True`` fields
-            override marker and CLI settings for this case, while ``0`` /
-            ``False`` fields inherit from marker or CLI defaults.
         rtol / atol: Comparison tolerance for the default elementwise check,
             applied in the parent after the device run persists its actual
             outputs. Ignored when *compare* is set.
@@ -75,35 +70,32 @@ class Case:
             with ``(actual, expected)`` — both dicts of output name to tensor,
             read back from ``data/actual`` and ``data/out`` — and raises
             ``AssertionError`` to fail the case, exactly as the test's own
-            ``assert`` did before it became a case. Use it when the assertion is
-            not per-element: a Frobenius relative error over the whole tensor,
-            a rank or sparsity property, a tolerance that varies by region.
+            ``assert`` did before it became a case.
     """
 
     kernel: KernelSource
     name: str
     tensors: list[TensorSpec] | None = None
     golden: Any | None = None
-    scalars: "list[ScalarSpec]" = field(default_factory=list)
-    platform: str | None = None
-    strategy: OptimizationStrategy = OptimizationStrategy.Default
-    memory_planner: MemoryPlanner | None = None
-    enable_pypto_l0c_double_buffer: bool | None = None
+    scalars: list[ScalarSpec] = field(default_factory=list)
     rtol: float = 1e-5
     atol: float = 1e-5
     compare: Any | None = None
-    enable_buffer_ir: bool = True
-    dfx: DfxOptions | None = None
+    _bound_platform: str | None = field(default=None, init=False, repr=False)
+    _bound_strategy: OptimizationStrategy = field(
+        default=OptimizationStrategy.Default, init=False, repr=False
+    )
+    _bound_memory_planner: MemoryPlanner | None = field(default=None, init=False, repr=False)
+    _bound_memory_planner_explicit: bool = field(default=False, init=False, repr=False)
+    _bound_l0c_double_buffer: bool | None = field(default=None, init=False, repr=False)
+    _bound_enable_buffer_ir: bool = field(default=True, init=False, repr=False)
+    _is_legacy: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.kernel, (JitKernel, ProgramKernel, IRKernel)):
             raise TypeError(
                 f"Case '{self.name}': kernel must be a JitKernel / ProgramKernel / IRKernel, "
                 f"got {type(self.kernel).__name__}"
-            )
-        if self.platform is not None and self.platform not in ALL_PLATFORM_IDS:
-            raise ValueError(
-                f"Case '{self.name}': unknown platform '{self.platform}'. Expected one of {ALL_PLATFORM_IDS}."
             )
         if self.tensors is None:
             self.tensors = self.kernel.tensor_specs()
@@ -124,23 +116,24 @@ class Case:
                 f"Case '{self.name}': compare must be callable as compare(actual, expected), "
                 f"got {type(self.compare).__name__}"
             )
-        if self.dfx is not None and not isinstance(self.dfx, DfxOptions):
-            raise TypeError(
-                f"Case '{self.name}': dfx must be a DfxOptions instance, got {type(self.dfx).__name__}"
-            )
         self.config = RunConfig(rtol=self.rtol, atol=self.atol)
 
     # -- KernelSource / data ------------------------------------------------
 
     @property
-    def tensor_specs(self) -> "list[TensorSpec]":
+    def tensor_specs(self) -> list[TensorSpec]:
         """The case's tensors (pipeline surface; mirrors ``PTOTestCase``)."""
         assert self.tensors is not None  # established in __post_init__
         return self.tensors
 
     @property
-    def scalar_specs(self) -> "list[ScalarSpec]":
+    def scalar_specs(self) -> list[ScalarSpec]:
         return self.scalars
+
+    @property
+    def platform(self) -> str | None:
+        """The runtime-bound platform for this matrix variant, or ``None`` if unbound."""
+        return self._bound_platform
 
     def get_name(self) -> str:
         return self.name
@@ -149,71 +142,100 @@ class Case:
         return self.kernel.build_program()
 
     def get_strategy(self) -> OptimizationStrategy:
-        return self.strategy
+        return self._bound_strategy
 
     def get_memory_planner(self) -> MemoryPlanner | None:
-        return self.memory_planner
+        return self._bound_memory_planner
 
     def get_enable_pypto_l0c_double_buffer(self) -> bool | None:
-        return self.enable_pypto_l0c_double_buffer
+        return self._bound_l0c_double_buffer
 
     def get_enable_buffer_ir(self) -> bool:
-        return self.enable_buffer_ir
-
-    def get_dfx_options(self) -> DfxOptions | None:
-        return self.dfx
-
-    def with_dfx(self, dfx: DfxOptions) -> "Case":
-        """Return a copy of this case carrying *dfx*, without mutating the original."""
-        if not isinstance(dfx, DfxOptions):
-            raise TypeError(
-                f"Case '{self.name}': dfx must be a DfxOptions instance, got {type(dfx).__name__}"
-            )
-        if self.dfx == dfx:
-            return self
-        bound = copy.copy(self)
-        bound.dfx = dfx
-        return bound
+        return self._bound_enable_buffer_ir
 
     def get_platform(self) -> str | None:
-        return self.platform
+        return self._bound_platform
 
     def bind_platform(self, platform: str) -> None:
-        """Bind *platform* unless the case pinned one itself."""
+        """Bind *platform* unless a platform was already bound."""
         if platform not in ALL_PLATFORM_IDS:
             raise ValueError(f"Unknown platform '{platform}'. Expected one of {ALL_PLATFORM_IDS}.")
-        if self.platform is None:
-            self.platform = platform
+        if self._bound_platform is None:
+            self._bound_platform = platform
+
+    def _clone(self) -> "Case":
+        bound = replace(self)
+        # dataclasses.replace() skips init=False fields and resets them to defaults,
+        # so copy every harness-bound field (including _bound_memory_planner_explicit)
+        # explicitly onto the clone.
+        bound._bound_platform = self._bound_platform
+        bound._bound_strategy = self._bound_strategy
+        bound._bound_memory_planner = self._bound_memory_planner
+        bound._bound_memory_planner_explicit = self._bound_memory_planner_explicit
+        bound._bound_l0c_double_buffer = self._bound_l0c_double_buffer
+        bound._bound_enable_buffer_ir = self._bound_enable_buffer_ir
+        bound._is_legacy = self._is_legacy
+        return bound
 
     def for_platform(self, platform: str) -> "Case":
-        """Return this case bound to *platform*, without mutating the original.
+        """Return a clone of this case bound to *platform*, preserving existing compile bindings."""
+        if platform not in ALL_PLATFORM_IDS:
+            raise ValueError(f"Unknown platform '{platform}'. Expected one of {ALL_PLATFORM_IDS}.")
+        bound = self._clone()
+        bound._bound_platform = platform
+        return bound
 
-        A case is declared once, at collection time, and pytest hands that same
-        object to every platform variant of the item. Binding onto it in place
-        would pin the *first* variant's platform for all of them — and a case's
-        own platform outranks the item's in ``_resolve_platform``, so every
-        variant would then key, compile and run the first platform's artifact
-        instead of its own. Each variant therefore gets its own copy, exactly
-        as the legacy ``PTOTestCase`` path gets a freshly constructed instance
-        per item.
-
-        A case that pinned a platform itself is returned unchanged: the pin is
-        the author's statement that this case runs nowhere else, and it must
-        keep outranking the item.
-
-        Args:
-            platform: The platform resolved for the item being bound.
-
-        Returns:
-            ``self`` when the case pinned a platform, otherwise a copy bound to
-            *platform*. The copy differs in that one field only; the kernel
-            source, tensors and golden are deliberately shared, since they are
-            read-only for the duration of a run.
-        """
-        if self.platform is not None:
-            return self
-        bound = copy.copy(self)
-        bound.bind_platform(platform)
+    def bind_item(
+        self,
+        platform: str,
+        *,
+        strategy: OptimizationStrategy | None | Any = _UNSET,
+        memory_planner: MemoryPlanner | None | Any = _UNSET,
+        enable_pypto_l0c_double_buffer: bool | None | Any = _UNSET,
+        enable_buffer_ir: bool | Any = _UNSET,
+    ) -> "Case":
+        """Return a clone bound to an item's resolved platform and ``@pytest.mark.compile`` knobs."""
+        if platform not in ALL_PLATFORM_IDS:
+            raise ValueError(f"Unknown platform '{platform}'. Expected one of {ALL_PLATFORM_IDS}.")
+        bound = self._clone()
+        bound._bound_platform = platform
+        if strategy is not _UNSET:
+            if strategy is None:
+                bound._bound_strategy = OptimizationStrategy.Default
+            elif isinstance(strategy, OptimizationStrategy):
+                bound._bound_strategy = strategy
+            else:
+                raise TypeError(
+                    f"Case '{self.name}': strategy must be an OptimizationStrategy or None, "
+                    f"got {type(strategy).__name__}"
+                )
+        if memory_planner is not _UNSET:
+            if memory_planner is not None and not isinstance(memory_planner, MemoryPlanner):
+                raise TypeError(
+                    f"Case '{self.name}': memory_planner must be a MemoryPlanner or None, "
+                    f"got {type(memory_planner).__name__}"
+                )
+            bound._bound_memory_planner = memory_planner
+            # Explicit None is an authoritative planner reset that disables the
+            # session --memory-planner fallback; omission (_UNSET) leaves this
+            # flag untouched so existing binding precedence is preserved.
+            bound._bound_memory_planner_explicit = True
+        if enable_pypto_l0c_double_buffer is not _UNSET:
+            if enable_pypto_l0c_double_buffer is not None and not isinstance(
+                enable_pypto_l0c_double_buffer, bool
+            ):
+                raise TypeError(
+                    f"Case '{self.name}': enable_pypto_l0c_double_buffer must be a bool or None, "
+                    f"got {type(enable_pypto_l0c_double_buffer).__name__}"
+                )
+            bound._bound_l0c_double_buffer = enable_pypto_l0c_double_buffer
+        if enable_buffer_ir is not _UNSET:
+            if not isinstance(enable_buffer_ir, bool):
+                raise TypeError(
+                    f"Case '{self.name}': enable_buffer_ir must be a bool, "
+                    f"got {type(enable_buffer_ir).__name__}"
+                )
+            bound._bound_enable_buffer_ir = enable_buffer_ir
         return bound
 
     # -- golden -------------------------------------------------------------
@@ -286,11 +308,11 @@ def _legacy_memory_planner(test_case: PTOTestCase) -> MemoryPlanner | None:
 
 
 def _legacy_dfx_options(test_case: PTOTestCase) -> DfxOptions | None:
-    """Return any per-case DFX options carried by a legacy ``PTOTestCase``."""
+    """Return any enabled per-case DFX options carried by a legacy ``PTOTestCase``."""
     getter = getattr(test_case, "get_dfx_options", None)
     if callable(getter):
         dfx = getter()
-        if isinstance(dfx, DfxOptions):
+        if isinstance(dfx, DfxOptions) and dfx.any():
             return dfx
     cfg_dfx_fn = getattr(getattr(test_case, "config", None), "dfx_options", None)
     if callable(cfg_dfx_fn):
@@ -303,26 +325,39 @@ def _legacy_dfx_options(test_case: PTOTestCase) -> DfxOptions | None:
 def from_legacy(test_case: PTOTestCase) -> Case:
     """Wrap an existing ``PTOTestCase`` instance as a :class:`Case`.
 
-    Lets the 88 existing ``PTOTestCase`` files move to the collection-time
-    declaration (``st.cases(...)``) without rewriting their bodies: the case
-    keeps its own ``get_program`` / ``define_tensors`` / ``compute_expected``,
-    and only how the harness *finds* it changes.
+    Lets existing ``PTOTestCase`` files move to the collection-time declaration
+    (``st.cases(...)``) without rewriting their bodies: the case keeps its own
+    ``get_program`` / ``define_tensors`` / ``compute_expected``, and its legacy
+    compile settings seed the initial ``_bound_*`` defaults (which any explicit
+    ``@pytest.mark.compile(...)`` on the test item still overrides). Platform
+    filtering and DFX are governed exclusively by pytest markers
+    (``@pytest.mark.platforms(...)``, ``@pytest.mark.dfx(...)``).
+
+    Raises:
+        ValueError: If *test_case* encodes enabled DFX options directly on the
+            case instead of via ``@pytest.mark.dfx(...)``.
     """
-    return Case(
+    legacy_dfx = _legacy_dfx_options(test_case)
+    if legacy_dfx is not None:
+        raise ValueError(
+            f"PTOTestCase '{test_case.get_name()}' carries DFX options {legacy_dfx}; "
+            "declare @pytest.mark.dfx(...) on the test instead."
+        )
+    wrapped = Case(
         kernel=ProgramKernel(test_case.get_program, name=test_case.get_name()),
         name=test_case.get_name(),
         tensors=list(test_case.tensor_specs),
         golden=lambda tensors: test_case.compute_expected(tensors),
         scalars=list(test_case.scalar_specs),
-        platform=test_case.get_platform(),
-        strategy=test_case.get_strategy(),
-        memory_planner=_legacy_memory_planner(test_case),
-        enable_pypto_l0c_double_buffer=test_case.get_enable_pypto_l0c_double_buffer(),
-        enable_buffer_ir=test_case.get_enable_buffer_ir(),
-        dfx=_legacy_dfx_options(test_case),
         rtol=test_case.config.rtol,
         atol=test_case.config.atol,
     )
+    wrapped._bound_strategy = test_case.get_strategy()
+    wrapped._bound_memory_planner = _legacy_memory_planner(test_case)
+    wrapped._bound_l0c_double_buffer = test_case.get_enable_pypto_l0c_double_buffer()
+    wrapped._bound_enable_buffer_ir = test_case.get_enable_buffer_ir()
+    wrapped._is_legacy = True
+    return wrapped
 
 
 __all__ = ["Case", "from_legacy"]

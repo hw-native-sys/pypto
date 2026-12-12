@@ -38,11 +38,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.jit import JITFunction
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.passes import MemoryPlanner
-from pypto.runtime.runner import DfxOptions, RunResult
+from pypto.runtime.runner import RunConfig, RunResult
 from pypto.runtime.tensor_spec import ScalarSpec
 
 from harness.core.case import Case, from_legacy
@@ -50,7 +48,7 @@ from harness.core.harness import TensorSpec
 from harness.core.kernel_source import IRKernel, JitKernel, ProgramKernel
 
 
-def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them would only hide them
+def case(  # noqa: PLR0913 — pure workload, golden, and output validation surface
     kernel: Any,
     *sample_args: Any,
     name: str | None = None,
@@ -58,22 +56,16 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
     golden: Any | None = None,
     tensors: list[TensorSpec] | None = None,
     scalars: list[ScalarSpec] | None = None,
-    platform: str | None = None,
-    strategy: OptimizationStrategy = OptimizationStrategy.Default,
-    memory_planner: MemoryPlanner | None = None,
-    enable_pypto_l0c_double_buffer: bool | None = None,
     rtol: float = 1e-5,
     atol: float = 1e-5,
     compare: Any | None = None,
-    enable_buffer_ir: bool = True,
-    dfx: DfxOptions | None = None,
 ) -> Case:
     """Build one :class:`~harness.core.case.Case`.
 
-    The kernel source is chosen from what *kernel* is, so the test does not
-    name it: a ``@pl.jit`` function becomes a ``JitKernel``, an ``ir.Program``
-    an ``IRKernel``, anything else (a ``@pl.program`` class, or a factory
-    returning one) a ``ProgramKernel``.
+    A ``Case`` describes only the workload and its numerical truth. Target
+    platforms, compilation knobs, and runtime DFX diagnostics belong on pytest
+    markers (``@pytest.mark.platforms(...)``, ``@pytest.mark.compile(...)``,
+    ``@pytest.mark.dfx(...)``).
 
     Args:
         kernel: The kernel under test.
@@ -90,33 +82,13 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
         tensors: Declare the tensor list explicitly. Required for a
             ``@pl.program`` / ``ir.Program`` kernel, which cannot derive it.
         scalars: Scalar TaskArg slots, after all tensor slots.
-        platform: Pin one platform; ``None`` follows the session matrix.
-        strategy: Pass-pipeline optimization strategy.
-        memory_planner: On-chip memory planner.
-        enable_pypto_l0c_double_buffer: Opt in to dbC=2 under the PyPTO planner.
-        enable_buffer_ir: Select supported whole kernels for Buffer IR (default True);
-            retain the verified final program as ``buffer_ir.msgpack``.
-        dfx: Optional per-case :class:`~pypto.runtime.runner.DfxOptions`.
-            Non-zero / ``True`` fields override marker and CLI settings for
-            this case, while ``0`` / ``False`` fields inherit from marker or
-            CLI defaults.
         rtol: Relative tolerance for the default elementwise comparison.
         atol: Absolute tolerance for the default elementwise comparison.
         compare: Replace the elementwise comparison. Called in the parent as
             ``compare(actual, expected)`` with dicts of output name to tensor,
             and raises ``AssertionError`` to fail — the same ``assert`` the
-            test wrote before it became a case. For an assertion that is not
-            per-element, such as a Frobenius relative error::
-
-                def rel_err_under(limit):
-                    def compare(actual, expected):
-                        for name, got in actual.items():
-                            ref = expected[name].float()
-                            rel = (got.float() - ref).norm() / ref.norm()
-                            assert rel < limit, f"{name}: rel_err {rel:.3e} > {limit}"
-                    return compare
-
-            ``rtol`` / ``atol`` are ignored when this is set.
+            test wrote before it became a case. ``rtol`` / ``atol`` are ignored
+            when this is set.
 
     Returns:
         The case, ready to hand to :func:`cases`.
@@ -142,12 +114,6 @@ def case(  # noqa: PLR0913 — every knob mirrors one Case field; grouping them 
         tensors=tensors,
         golden=golden,
         scalars=scalars or [],
-        platform=platform,
-        strategy=strategy,
-        memory_planner=memory_planner,
-        enable_pypto_l0c_double_buffer=enable_pypto_l0c_double_buffer,
-        enable_buffer_ir=enable_buffer_ir,
-        dfx=dfx,
         rtol=rtol,
         atol=atol,
         compare=compare,
@@ -258,13 +224,15 @@ class CaseRun:
     Attributes:
         case: The case that produced this run.
         result: The raw ``RunResult`` from the harness.
+        config: The effective ``RunConfig`` resolved for this item, if provided.
     """
 
     __test__ = False  # not a pytest test class
 
-    def __init__(self, case_obj: Case, result: RunResult):
-        self.case = case_obj
+    def __init__(self, case: Case, result: RunResult, config: RunConfig | None = None) -> None:
+        self.case = case
         self.result = result
+        self.config = config
 
     @property
     def passed(self) -> bool:
@@ -327,14 +295,14 @@ class CaseRun:
 
 
 @pytest.fixture
-def case_run(_st_case: Case, test_runner: Any) -> CaseRun:
+def case_run(_st_case: Case, test_runner: Any, test_config: RunConfig) -> CaseRun:
     """Run the item's case and return its result.
 
     Requesting ``test_runner`` is what routes the case through the pre-compile
     and batched-execute pipeline: ``pytest_itemcollected`` marks any item whose
     fixture closure reaches ``test_runner`` as ``device_batch``.
     """
-    return CaseRun(_st_case, test_runner.run(_st_case))
+    return CaseRun(_st_case, test_runner.run(_st_case), config=test_config)
 
 
 __all__ = ["Case", "CaseRun", "case", "case_run", "cases", "from_legacy", "rel_err_under"]

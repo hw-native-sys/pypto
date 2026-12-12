@@ -44,6 +44,7 @@ def _golden(tensors):
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.compile(memory_planner=MemoryPlanner.PYPTO)
 @st.cases(
     *(
         st.case(
@@ -53,7 +54,6 @@ def _golden(tensors):
             torch.empty((2, 512), dtype=torch.bfloat16),
             name=f"gm_window_rows_{lo}_{hi}",
             golden=_golden,
-            memory_planner=MemoryPlanner.PYPTO,
             rtol=0.0,
             atol=0.0,
         )

@@ -446,14 +446,19 @@ class TestTileSels:
     # ``_tmp_dtype`` defaults to the src/dst dtype on A2/A3 and to UINT8
     # elsewhere, and A2/A3 rejects a tsels whose tmp element type differs from
     # src and dst. The matrix binds a platform only after the object exists,
-    # which is too late to pick the dtype. So the product is spelled out here;
-    # each case pins its platform, and the matrix drops the variants the pin
-    # excludes -- yielding the same item set the ``ONBOARD_PLATFORMS``
-    # parametrize did. The tmp dtype is part of the case name, so the two
-    # platforms' names never collide.
+    # which is too late to pick the dtype. So the product is spelled out here
+    # and each entry carries a per-param ``@pytest.mark.platforms(platform)``
+    # filter, yielding the same item set the ``ONBOARD_PLATFORMS`` parametrize
+    # did. The tmp dtype is part of the case name, so the two platforms' names
+    # never collide.
     @st.cases(
         *(
-            st.from_legacy(TileSelsTestCase(m=m, n=n, valid_shape=valid, platform=platform))
+            pytest.param(
+                st.from_legacy(TileSelsTestCase(m=m, n=n, valid_shape=valid, platform=platform)),
+                marks=pytest.mark.platforms(
+                    platform, reason="scratch tile dtype and shape depend on target ISA"
+                ),
+            )
             for platform in ONBOARD_PLATFORM_IDS
             for (m, n), valid in _BOUNDARY_PHYSICAL_SHAPES
         )

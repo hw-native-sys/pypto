@@ -225,18 +225,19 @@ def _planner_cases():
                 torch_dst
             )
             for planner in MemoryPlanner:
-                yield st.case(
-                    _make_planner_cast(dst_dtype, rows, valid_rows, valid_cols),
-                    src,
-                    torch.full((rows, N), 77, dtype=torch_dst),
-                    name=f"cast_scratch_{src_dtype}_{dst_dtype}_{valid_rows}x{valid_cols}_{planner.name}",
-                    memory_planner=planner,
-                    # Exercise tile.cast's static-view bridge even if Buffer IR
-                    # gains support for these conversions in the future.
-                    enable_buffer_ir=False,
-                    golden=lambda _tensors, expected=expected: expected,
-                    rtol=0,
-                    atol=0,
+                # Exercise tile.cast's static-view bridge even if Buffer IR
+                # gains support for these conversions in the future.
+                yield pytest.param(
+                    st.case(
+                        _make_planner_cast(dst_dtype, rows, valid_rows, valid_cols),
+                        src,
+                        torch.full((rows, N), 77, dtype=torch_dst),
+                        name=f"cast_scratch_{src_dtype}_{dst_dtype}_{valid_rows}x{valid_cols}_{planner.name}",
+                        golden=lambda _tensors, expected=expected: expected,
+                        rtol=0,
+                        atol=0,
+                    ),
+                    marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False),
                 )
 
 
@@ -268,16 +269,17 @@ def _narrowing_tail_cases():
             torch_dst
         )
         for planner in MemoryPlanner:
-            yield st.case(
-                _make_planner_cast(dst_dtype, 4, 3, valid_cols, cols, saturation),
-                src,
-                torch.full((4, cols), 77, dtype=torch_dst),
-                name=f"cast_tail_{src_dtype}_{dst_dtype}_{saturation}_{planner.name}",
-                memory_planner=planner,
-                enable_buffer_ir=False,
-                golden=lambda _tensors, expected=expected: expected,
-                rtol=0,
-                atol=0,
+            yield pytest.param(
+                st.case(
+                    _make_planner_cast(dst_dtype, 4, 3, valid_cols, cols, saturation),
+                    src,
+                    torch.full((4, cols), 77, dtype=torch_dst),
+                    name=f"cast_tail_{src_dtype}_{dst_dtype}_{saturation}_{planner.name}",
+                    golden=lambda _tensors, expected=expected: expected,
+                    rtol=0,
+                    atol=0,
+                ),
+                marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False),
             )
 
 

@@ -105,14 +105,16 @@ def _cache_policy_case(cache, planner, scope):
 
     scope_kernel = scope_bypass if cache == pl.CachePolicy.BYPASS else scope_default
     surface = "scope" if scope else "per_load"
-    return st.case(
-        scope_kernel if scope else per_load,
-        *_inputs(transposed_weight=not scope),
-        name=f"cache_{cache.name}_{surface}_{planner.name}",
-        golden=_golden if scope else _golden_transposed,
-        memory_planner=planner,
-        rtol=0.0,
-        atol=0.0,
+    return pytest.param(
+        st.case(
+            scope_kernel if scope else per_load,
+            *_inputs(transposed_weight=not scope),
+            name=f"cache_{cache.name}_{surface}_{planner.name}",
+            golden=_golden if scope else _golden_transposed,
+            rtol=0.0,
+            atol=0.0,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner),
     )
 
 

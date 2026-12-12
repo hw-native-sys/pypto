@@ -27,6 +27,7 @@ import textwrap
 import uuid
 import warnings
 from collections import Counter
+from collections.abc import Iterator
 from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
@@ -52,15 +53,17 @@ from harness.core.environment import (  # noqa: E402
 )
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase  # noqa: E402
 from harness.core.test_runner import (  # noqa: E402
+    CompileOverrides,
     TestRunner,
     _cache_key,
-    _resolve_case_dfx,
+    bind_compile_overrides,
     cleanup_inline_exec_dirs,
     configure_inline_task_submit,
     configure_prepared_cases,
     configure_session_defaults,
     execution_summary_lines,
     quiesce_pipeline_before_fork,
+    set_current_item_compile,
     set_current_item_dfx,
     set_current_item_platform,
     shutdown_pipeline,
@@ -72,7 +75,9 @@ from harness.core.test_runner import (  # noqa: E402
 from harness.st import case_run  # noqa: E402,F401
 from pypto import LogLevel  # noqa: E402
 from pypto._target import _parse_platform  # noqa: E402
+from pypto.ir.pass_manager import OptimizationStrategy  # noqa: E402
 from pypto.pypto_core import _clear_thread_log_level, _set_thread_log_level  # noqa: E402
+from pypto.pypto_core import passes as _passes  # noqa: E402
 from pypto.pypto_core.passes import MemoryPlanner  # noqa: E402
 from pypto.runtime.runner import (  # noqa: E402
     _DUMP_ARGS_CLI_HELP,
@@ -398,9 +403,7 @@ def pytest_addoption(parser):
         "default because discovery legitimately gives up on some bodies -- a "
         "`pytest.importorskip` for an absent module raises out of the walk and is "
         "recovered as 'unresolvable' -- and a developer's run must not abort over that. "
-        "CI turns it on for the steps where an undeclared case costs real time. A case "
-        "that permanently cannot be a collection-time value carries "
-        "@pytest.mark.inline_case(reason=...), which exempts that one test either way.",
+        "CI turns it on for the steps where an undeclared case costs real time.",
     )
     parser.addoption(
         "--dump-args",
@@ -634,23 +637,129 @@ def _session_test_config(request, device_ids) -> RunConfig:
     )
 
 
+def _build_item_pass_context(
+    item_compile: CompileOverrides,
+    memory_planner: MemoryPlanner | None,
+) -> _passes.PassContext:
+    """Build a :class:`PassContext` carrying explicit ``@pytest.mark.compile`` pass flags.
+
+    Preserves every setting from any active ambient ``PassContext.current()``
+    while matching the compiler pipeline's own defaults when no context is
+    active (so ``resolve_compile_request`` keeps normal JIT cache hits intact).
+    """
+    outer = _passes.PassContext.current()
+    if outer is not None:
+        instruments = list(outer.get_instruments())
+        verification_level = outer.get_verification_level()
+        diagnostic_phase = outer.get_diagnostic_phase()
+        disabled_diagnostics = outer.get_disabled_diagnostics()
+        ctx_planner = memory_planner if memory_planner is not None else outer.get_memory_planner()
+        base_l0c_db = outer.get_enable_pypto_l0c_double_buffer()
+        runtime = outer.get_runtime()
+        base_buffer_ir = outer.get_enable_buffer_ir()
+        enable_software_pipeline = outer.get_enable_software_pipeline()
+        report_hardware_loops = outer.get_report_hardware_loops()
+        sync_strategy = outer.get_sync_strategy()
+    else:
+        instruments = []
+        verification_level = _passes.get_default_verification_level()
+        diagnostic_phase = _passes.get_default_diagnostic_phase()
+        disabled_diagnostics = _passes.DiagnosticCheckSet()
+        disabled_diagnostics.insert(_passes.DiagnosticCheck.UnusedControlFlowResult)
+        ctx_planner = memory_planner if memory_planner is not None else MemoryPlanner.PYPTO
+        base_l0c_db = False
+        runtime = _passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        base_buffer_ir = True
+        enable_software_pipeline = False
+        report_hardware_loops = False
+        sync_strategy = _passes.AutoSyncStrategy.EVENT
+
+    if (
+        "enable_pypto_l0c_double_buffer" in item_compile.explicit_keys
+        and item_compile.enable_pypto_l0c_double_buffer is not None
+    ):
+        ctx_l0c_db = item_compile.enable_pypto_l0c_double_buffer
+    else:
+        ctx_l0c_db = base_l0c_db
+
+    ctx_buffer_ir = (
+        item_compile.enable_buffer_ir if "enable_buffer_ir" in item_compile.explicit_keys else base_buffer_ir
+    )
+    return _passes.PassContext(
+        instruments,
+        verification_level=verification_level,
+        diagnostic_phase=diagnostic_phase,
+        disabled_diagnostics=disabled_diagnostics,
+        memory_planner=ctx_planner,
+        enable_pypto_l0c_double_buffer=ctx_l0c_db,
+        runtime=runtime,
+        enable_buffer_ir=ctx_buffer_ir,
+        enable_software_pipeline=enable_software_pipeline,
+        report_hardware_loops=report_hardware_loops,
+        sync_strategy=sync_strategy,
+    )
+
+
 @pytest.fixture
-def test_config(request, _session_test_config) -> RunConfig:
-    """Per-item configuration resolving the active item's platform and DFX options."""
+def test_config(request, _session_test_config) -> Iterator[RunConfig]:
+    """Per-item configuration resolving platform, compile, DFX, and declared case tolerances."""
     item_platform = _resolve_item_platform(request.node, request.config)
+    item_compile = _resolve_item_compile(request.node, request.config)
     item_dfx = _resolve_item_dfx(request.node, request.config)
     arch, execution_mode = _parse_platform(item_platform)
-    return dataclasses.replace(
-        _session_test_config,
-        arch=arch,
-        execution_mode=execution_mode,
-        save_kernels=_session_test_config.save_kernels or item_dfx.any(),
-        enable_chip_swimlane=item_dfx.enable_chip_swimlane,
-        enable_dump_args=item_dfx.enable_dump_args,
-        enable_pmu=item_dfx.enable_pmu,
-        enable_dep_gen=item_dfx.enable_dep_gen,
-        enable_scope_stats=item_dfx.enable_scope_stats,
+    callspec = getattr(request.node, "callspec", None)
+    declared = callspec.params.get("_st_case") if callspec is not None else None
+
+    if "strategy" in item_compile.explicit_keys:
+        strategy = item_compile.strategy
+    elif isinstance(declared, Case) and getattr(declared, "_is_legacy", False):
+        strategy = declared.get_strategy()
+    elif _get_opt(request.config, "--strategy", None) is not None:
+        strategy = item_compile.strategy
+    else:
+        strategy = _session_test_config.strategy
+
+    if "memory_planner" in item_compile.explicit_keys:
+        memory_planner = item_compile.memory_planner
+    elif isinstance(declared, Case) and declared.get_memory_planner() is not None:
+        memory_planner = declared.get_memory_planner()
+    elif _get_opt(request.config, "--memory-planner", None) is not None:
+        memory_planner = item_compile.memory_planner
+    else:
+        memory_planner = _session_test_config.memory_planner
+
+    needs_pass_context = bool(
+        {"enable_buffer_ir", "enable_pypto_l0c_double_buffer"} & item_compile.explicit_keys
     )
+    fixture_names = set(getattr(request, "fixturenames", ()) or ())
+    uses_harness_runner = isinstance(declared, Case) or bool({"case_run", "test_runner"} & fixture_names)
+    # Direct @pl.jit(..., config=test_config) calls reject an explicit
+    # RunConfig.memory_planner while a PassContext is active; deferring to the
+    # active PassContext preserves the resolved planner without conflict.
+    config_memory_planner = None if (needs_pass_context and not uses_harness_runner) else memory_planner
+
+    overrides: dict[str, Any] = {
+        "arch": arch,
+        "execution_mode": execution_mode,
+        "strategy": strategy,
+        "memory_planner": config_memory_planner,
+        "save_kernels": _session_test_config.save_kernels or item_dfx.any(),
+        "enable_chip_swimlane": item_dfx.enable_chip_swimlane,
+        "enable_dump_args": item_dfx.enable_dump_args,
+        "enable_pmu": item_dfx.enable_pmu,
+        "enable_dep_gen": item_dfx.enable_dep_gen,
+        "enable_scope_stats": item_dfx.enable_scope_stats,
+    }
+    if isinstance(declared, Case):
+        overrides["rtol"] = declared.rtol
+        overrides["atol"] = declared.atol
+    resolved = dataclasses.replace(_session_test_config, **overrides)
+    object.__setattr__(resolved, "_compile_overrides", item_compile)
+    if not needs_pass_context:
+        yield resolved
+        return
+    with _build_item_pass_context(item_compile, memory_planner):
+        yield resolved
 
 
 @pytest.fixture(scope="session")
@@ -697,9 +806,11 @@ def _resolve_item_platform(node: pytest.Item | pytest.FixtureRequest, config: py
     if resolved:
         return resolved
     cli = list(_parse_platform_filter(config.getoption("--platform")) or ALL_PLATFORM_IDS)
-    marker = node.get_closest_marker("platforms") if hasattr(node, "get_closest_marker") else None
-    if marker is not None:
-        item_filter = _marker_platforms(marker, "platforms", getattr(node, "name", "<item>"))
+    platform_marks = _item_markers(node, "platforms")
+    if platform_marks:
+        item_filter = set(ALL_PLATFORM_IDS)
+        for marker in platform_marks:
+            item_filter &= _marker_platforms(marker, "platforms", getattr(node, "name", "<item>"))
         # An item the marker excludes from every active platform is deselected by
         # pytest_collection_modifyitems; keep the raw first id so this resolver
         # never has to invent one.
@@ -765,17 +876,10 @@ def _st_platform(request) -> str:
     return _resolve_item_platform(request.node, request.config)
 
 
-@pytest.fixture(scope="session")
-def test_runner(_session_test_config) -> TestRunner:
-    """Session-scoped fixture providing a test runner instance.
-
-    Deliberately still session-scoped: module- and session-scoped fixtures in
-    the suite request it, and a function-scoped runner makes those a
-    ``ScopeMismatch``. The per-item platform and DFX options reach the runner
-    through ``set_current_item_platform`` and ``set_current_item_dfx``
-    (published by :func:`pytest_runtest_setup`).
-    """
-    return TestRunner(_session_test_config)
+@pytest.fixture
+def test_runner(test_config: RunConfig) -> TestRunner:
+    """Function-scoped test runner directly wrapping this item's effective ``test_config``."""
+    return TestRunner(test_config)
 
 
 @pytest.fixture
@@ -825,7 +929,6 @@ def pytest_configure(config):
         "instead of freezing the verdict; prefer this over excluding the case "
         "from a guard job with -k.",
     )
-    config.addinivalue_line("markers", "slow: mark test as slow")
     config.addinivalue_line(
         "markers",
         "device_batch: auto-applied to tests that execute via test_runner.run "
@@ -838,13 +941,6 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "extra_swimlane(label): a manual profiling witness, run only with "
-        "PYPTO_PHASE_FENCE_EXTRA_SWIMLANE=1. Declared rather than checked in the body, "
-        "because the body runs after `case_run` has already put the case on a card: a "
-        "body check skips a test that has just cost 12s of device time.",
-    )
-    config.addinivalue_line(
-        "markers",
         "multi_card(n): the test needs n devices. Declared rather than checked in the "
         "body, so the requirement is visible to selection: `-m multi_card` routes these "
         "to the job that borrows enough cards, and the single-card steps deselect them "
@@ -853,18 +949,10 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "inline_case(reason): this test's case cannot be a collection-time value, so it "
-        "compiles inline instead of in the pre-compile pool. Exempts the test from the "
-        "collection guard, which otherwise fails the session. A reason is required — an "
-        "unexplained exemption is indistinguishable from a test nobody got round to "
-        "declaring, which is what let the count reach 76.",
-    )
-    config.addinivalue_line(
-        "markers",
-        "without_swimlane(reason): the test must NOT run while chip-swimlane "
-        "profiling is active. A marker rather than an autouse fixture because "
-        "collection cannot see a fixture's skip, and the device-pool submitter "
-        "runs every registered case before the item loop starts.",
+        "compile(memory_planner=..., enable_buffer_ir=..., strategy=..., "
+        "enable_pypto_l0c_double_buffer=...): override Stage 1 compilation knobs "
+        "for this test item or class. Precedence: inner @pytest.mark.compile > "
+        "outer @pytest.mark.compile > CLI (--memory-planner / --strategy).",
     )
     config.addinivalue_line(
         "markers",
@@ -900,6 +988,10 @@ def pytest_configure(config):
             configure_log(runtime_level)  # ValueError propagates: invalid CLI value must fail fast
 
 
+_COMPILE_MARKER_KEYS: frozenset[str] = frozenset(
+    {"memory_planner", "enable_buffer_ir", "strategy", "enable_pypto_l0c_double_buffer"}
+)
+_MEMORY_PLANNER_NAMES: frozenset[str] = frozenset({"default", "pypto", "dsa-rp", "ptoas"})
 _DFX_MARKER_KEYS: frozenset[str] = frozenset({"swimlane", "dump_args", "pmu", "dep_gen", "scope_stats"})
 _CI_UNSCHEDULED_TIERS: frozenset[str] = frozenset({"daily", "manual", "quarantine"})
 _CI_UNSCHEDULED_PLATFORMS: frozenset[str] = frozenset({*ALL_PLATFORM_IDS, "codegen"})
@@ -918,6 +1010,19 @@ def _item_markers(item: Any, name: str) -> list[Any]:
         mark = getter(name)
         return [mark] if mark is not None else []
     return []
+
+
+def _item_markers_outer_to_inner(item: Any, name: str) -> list[Any]:
+    """Return markers named *name* ordered from outermost (module/class) to innermost (``pytest.param``)."""
+    all_marks = _item_markers(item, name)
+    callspec = getattr(item, "callspec", None)
+    cs_raw = getattr(callspec, "marks", None) if callspec is not None else None
+    if not cs_raw:
+        return list(reversed(all_marks))
+    cs_marks = [m for m in cs_raw if getattr(m, "name", None) == name]
+    cs_ids = {id(m) for m in cs_marks}
+    non_cs = [m for m in all_marks if id(m) not in cs_ids]
+    return list(reversed(non_cs)) + cs_marks
 
 
 def _first_marker(item: Any, name: str) -> Any:
@@ -983,8 +1088,108 @@ def _validate_dfx_marker(marker: Any, label: str) -> dict[str, int | bool]:
     return norm
 
 
+def _normalize_compile_kwarg(key: str, val: Any, label: str) -> Any:
+    """Validate and normalize one keyword value from ``@pytest.mark.compile(...)``."""
+    if key == "memory_planner":
+        if val is None or isinstance(val, MemoryPlanner):
+            return val
+        if isinstance(val, str) and val in _MEMORY_PLANNER_NAMES:
+            return _parse_memory_planner(val)
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile(memory_planner=...) expects MemoryPlanner, None, "
+            f"or one of {sorted(_MEMORY_PLANNER_NAMES)}, got {val!r}"
+        )
+    if key == "enable_buffer_ir":
+        if type(val) is bool:
+            return val
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile(enable_buffer_ir=...) expects bool, got {val!r}"
+        )
+    if key == "strategy":
+        if isinstance(val, OptimizationStrategy):
+            return val
+        if isinstance(val, str):
+            try:
+                return OptimizationStrategy[val]
+            except KeyError as exc:
+                raise pytest.UsageError(
+                    f"{label}: @pytest.mark.compile(strategy=...) unknown strategy {val!r}; "
+                    f"expected one of {[s.name for s in OptimizationStrategy]}"
+                ) from exc
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile(strategy=...) expects OptimizationStrategy or str, got {val!r}"
+        )
+    if val is None or type(val) is bool:
+        return val
+    raise pytest.UsageError(
+        f"{label}: @pytest.mark.compile(enable_pypto_l0c_double_buffer=...) expects bool or None, got {val!r}"
+    )
+
+
+def _validate_compile_marker(marker: Any, label: str) -> dict[str, Any]:
+    """Validate one ``@pytest.mark.compile(...)`` marker and normalize its keyword values."""
+    if marker.args:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile accepts keyword arguments only, got positional {marker.args!r}"
+        )
+    if not marker.kwargs:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile requires at least one keyword out of "
+            f"{sorted(_COMPILE_MARKER_KEYS)}"
+        )
+    unknown = set(marker.kwargs) - _COMPILE_MARKER_KEYS
+    if unknown:
+        raise pytest.UsageError(
+            f"{label}: @pytest.mark.compile got unknown keyword(s) {sorted(unknown)}; "
+            f"expected subset of {sorted(_COMPILE_MARKER_KEYS)}"
+        )
+    return {key: _normalize_compile_kwarg(key, val, label) for key, val in marker.kwargs.items()}
+
+
+def _resolve_item_compile(item: Any, config: Any = None) -> CompileOverrides:
+    """Resolve effective compile settings for *item*: ``@pytest.mark.compile > CLI``."""
+    cfg = config if config is not None else getattr(item, "config", None)
+    raw_strategy = _get_opt(cfg, "--strategy", "Default") or "Default"
+    strategy = (
+        raw_strategy
+        if isinstance(raw_strategy, OptimizationStrategy)
+        else OptimizationStrategy[str(raw_strategy)]
+    )
+    raw_planner = _get_opt(cfg, "--memory-planner", "default")
+    if raw_planner is None:
+        memory_planner: MemoryPlanner | None = None
+    elif isinstance(raw_planner, MemoryPlanner):
+        memory_planner = raw_planner
+    else:
+        memory_planner = _parse_memory_planner(str(raw_planner))
+    l0c_db: bool | None = None
+    enable_buffer_ir = True
+    explicit: set[str] = set()
+    label = _item_label(item)
+
+    for marker in _item_markers_outer_to_inner(item, "compile"):
+        norm = _validate_compile_marker(marker, label)
+        explicit.update(norm.keys())
+        if "strategy" in norm:
+            strategy = norm["strategy"]
+        if "memory_planner" in norm:
+            memory_planner = norm["memory_planner"]
+        if "enable_pypto_l0c_double_buffer" in norm:
+            l0c_db = norm["enable_pypto_l0c_double_buffer"]
+        if "enable_buffer_ir" in norm:
+            enable_buffer_ir = norm["enable_buffer_ir"]
+
+    return CompileOverrides(
+        strategy=strategy,
+        memory_planner=memory_planner,
+        enable_pypto_l0c_double_buffer=l0c_db,
+        enable_buffer_ir=enable_buffer_ir,
+        explicit_keys=frozenset(explicit),
+    )
+
+
 def _resolve_item_dfx(item: Any, config: Any = None) -> DfxOptions:
-    """Resolve effective :class:`DfxOptions` for *item*: ``Case.dfx > @pytest.mark.dfx > CLI``."""
+    """Resolve effective :class:`DfxOptions` for *item*: ``@pytest.mark.dfx > CLI``."""
     cfg = config if config is not None else getattr(item, "config", None)
     base = _session_dfx_options(cfg)
     sw = base.enable_chip_swimlane
@@ -994,7 +1199,7 @@ def _resolve_item_dfx(item: Any, config: Any = None) -> DfxOptions:
     sc = base.enable_scope_stats
     label = _item_label(item)
 
-    for marker in reversed(_item_markers(item, "dfx")):
+    for marker in _item_markers_outer_to_inner(item, "dfx"):
         norm = _validate_dfx_marker(marker, label)
         if "swimlane" in marker.kwargs:
             raw = marker.kwargs["swimlane"]
@@ -1010,16 +1215,13 @@ def _resolve_item_dfx(item: Any, config: Any = None) -> DfxOptions:
         if "scope_stats" in norm:
             sc = bool(norm["scope_stats"])
 
-    merged = DfxOptions(
+    return DfxOptions(
         enable_chip_swimlane=sw,
         enable_dump_args=da,
         enable_pmu=pmu,
         enable_dep_gen=dep,
         enable_scope_stats=sc,
     )
-    callspec = getattr(item, "callspec", None)
-    declared = callspec.params.get("_st_case") if callspec else None
-    return _resolve_case_dfx(declared, merged) if isinstance(declared, Case) else merged
 
 
 def _validate_isolated_process_marker(marker: Any, label: str) -> str:
@@ -1094,6 +1296,8 @@ def _parse_ci_unscheduled_marker(marker: Any, label: str) -> tuple[str, set[str]
 def _validate_st_item_markers(item: Any) -> None:
     """Validate collection-time marker contracts on *item*."""
     label = _item_label(item)
+    for mark in _item_markers(item, "compile"):
+        _validate_compile_marker(mark, label)
     for mark in _item_markers(item, "dfx"):
         _validate_dfx_marker(mark, label)
     for mark in _item_markers(item, "isolated_process"):
@@ -1110,9 +1314,7 @@ def _ci_unscheduled_skip_reason(item: Any) -> str | None:
     label = _item_label(item)
     parsed = [_parse_ci_unscheduled_marker(m, label) for m in marks]
     ci_tier = os.environ.get("PYPTO_CI_TIER", "").strip()
-    if not ci_tier:
-        return None
-    if ci_tier not in {"pr", "daily", "manual"}:
+    if ci_tier and ci_tier not in {"pr", "daily", "manual"}:
         raise pytest.UsageError(
             f"Invalid PYPTO_CI_TIER={ci_tier!r}; expected one of 'pr', 'daily', 'manual', or unset"
         )
@@ -1129,14 +1331,20 @@ def _ci_unscheduled_skip_reason(item: Any) -> str | None:
         active_platforms.add("codegen")
 
     skipped_tiers = (
-        {"daily", "manual", "quarantine"}
-        if ci_tier == "pr"
-        else ({"manual", "quarantine"} if ci_tier == "daily" else {"quarantine"})
+        {"manual"}
+        if not ci_tier
+        else (
+            {"daily", "manual", "quarantine"}
+            if ci_tier == "pr"
+            else ({"manual", "quarantine"} if ci_tier == "daily" else {"quarantine"})
+        )
     )
     for tier, platforms, reason in parsed:
         if platforms is not None and not (active_platforms & platforms):
             continue
         if tier in skipped_tiers:
+            if tier == "manual":
+                return f"ci_unscheduled (manual): {reason} (set PYPTO_CI_TIER=manual to run)"
             return f"ci_unscheduled ({tier}): {reason}"
     return None
 
@@ -1249,10 +1457,12 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     if "platform" in metafunc.fixturenames:
         return
     cli = list(_parse_platform_filter(metafunc.config.getoption("--platform")) or ALL_PLATFORM_IDS)
-    marker = metafunc.definition.get_closest_marker("platforms")
-    item_filter = (
-        _marker_platforms(marker, "platforms", metafunc.definition.name) if marker is not None else None
-    )
+    def_markers = _item_markers(metafunc.definition, "platforms")
+    item_filter: set[str] | None = None
+    if def_markers:
+        item_filter = set(ALL_PLATFORM_IDS)
+        for marker in def_markers:
+            item_filter &= _marker_platforms(marker, "platforms", metafunc.definition.name)
     # A marker that excludes every active platform leaves the variants to
     # pytest_collection_modifyitems, which deselects them; parametrizing an
     # empty list would instead leave one item behind marked "empty parameter set".
@@ -1270,11 +1480,6 @@ def marker_skip_reason(item: pytest.Item) -> str | None:
     every test is skipped is not registered, so the pool neither compiles it nor
     (once the device-pool path submits ahead) runs it.
 
-    Splitting these two into separate copies of the conditions is how a case
-    ends up compiled and executed for a test that skips in its first line --
-    which is exactly what the ``extra_swimlane`` witnesses used to do, at 12s of
-    card time each.
-
     Raises:
         pytest.UsageError: ``multi_card`` carries no usable device count.
     """
@@ -1289,30 +1494,6 @@ def marker_skip_reason(item: pytest.Item) -> str | None:
         _resolve_item_dfx(item, getattr(item, "config", None))
         if _get_opt(getattr(item, "config", None), "--codegen-only", False):
             return "--codegen-only skips device execution, so no DFX record is written"
-
-    # The mirror image: a test that must NOT run while the record is being
-    # collected. Stated as a marker rather than an autouse fixture because a
-    # fixture's skip is invisible to collection, and the device-pool submitter
-    # runs every registered case before the item loop starts -- so the case
-    # would be compiled and put on a card for a test that then skips.
-    excluded = _first_marker(item, "without_swimlane")
-    if excluded is not None:
-        reason = excluded.kwargs.get("reason") or (excluded.args[0] if excluded.args else None)
-        if not isinstance(reason, str) or not reason.strip():
-            raise pytest.UsageError(
-                f"{_item_label(item)}: @pytest.mark.without_swimlane needs a reason explaining why "
-                "this test cannot run while the swimlane record is being collected."
-            )
-        if _resolve_item_dfx(item, getattr(item, "config", None)).enable_chip_swimlane > 0:
-            return reason
-
-    witness = _first_marker(item, "extra_swimlane")
-    if witness is not None and os.environ.get("PYPTO_PHASE_FENCE_EXTRA_SWIMLANE") != "1":
-        label = witness.kwargs.get("label") or (witness.args[0] if witness.args else item.name)
-        return (
-            f"{label} is a manual profiling witness; set PYPTO_PHASE_FENCE_EXTRA_SWIMLANE=1 "
-            "and run this test node by itself"
-        )
 
     cards = _first_marker(item, "multi_card")
     if cards is not None:
@@ -1356,6 +1537,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     """
     set_current_item_platform(_resolve_item_platform(item, item.config))
     set_current_item_dfx(_resolve_item_dfx(item, item.config))
+    set_current_item_compile(_resolve_item_compile(item, item.config))
 
     # A DFX marker has always meant "needs its collection flag and skips without
     # it", but each DFX fixture implemented that skip itself. A test that
@@ -1382,9 +1564,10 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 
 def pytest_runtest_teardown(item: pytest.Item) -> None:  # noqa: ARG001
-    """Drop the published platform, DFX, and per-item inline temp directories."""
+    """Drop the published platform, compile, DFX, and per-item inline temp directories."""
     set_current_item_platform(None)
     set_current_item_dfx(None)
+    set_current_item_compile(None)
     cleanup_inline_exec_dirs()
 
 
@@ -1395,20 +1578,14 @@ def pytest_collection_modifyitems(config, items):
 
     1. The ``--platform`` CLI option is parsed into a set of platform ids
        and intersected with the canonical ``ALL_PLATFORM_IDS``.
-    2. Each item may carry a ``@pytest.mark.platforms(...)`` whitelist; the
-       effective allowed set for that item is ``cli_filter & item_filter``.
+    2. Each item may carry one or more ``@pytest.mark.platforms(...)``
+       whitelists (from class, function, or ``pytest.param``); the effective
+       allowed set for that item is ``cli_filter`` intersected with all of them.
 
     For parametrized variants (named after the platform id, e.g. ``[a5sim]``),
     the variant's own platform must lie inside the effective allowed set.
     Items without a platform parameter pass as long as the effective set is
     non-empty.
-
-    A third layer applies to a declared ``Case`` that pinned its own platform:
-    since that pin outranks the item's, only the matrix variant the pin names
-    is kept. Without it the other variants would run the pinned platform and
-    report themselves as covering one they never touched. A single-platform run
-    grows no matrix variants at all, so there the pin is checked against the
-    allowed set directly.
     """
     cli_platforms = _parse_platform_filter(config.getoption("--platform"))
     cli_filter = set(cli_platforms or ALL_PLATFORM_IDS)
@@ -1419,37 +1596,14 @@ def pytest_collection_modifyitems(config, items):
 
     for item in items:
         _validate_st_item_markers(item)
-        item_marker = next(item.iter_markers(name="platforms"), None)
-        if item_marker is not None:
-            item_filter = _marker_platforms(item_marker, "platforms", item.name)
-        else:
-            item_filter = canonical
+        item_filter = set(canonical)
+        for item_marker in item.iter_markers(name="platforms"):
+            item_filter &= _marker_platforms(item_marker, "platforms", item.name)
         allowed = cli_filter & item_filter
 
         callspec = getattr(item, "callspec", None)
         params = callspec.params if callspec else {}
         platform_param = params.get("platform") or params.get("_st_platform")
-
-        # A declared case may pin its own platform, and that pin outranks the
-        # item's in `_resolve_platform`. Left alone, every variant of such a
-        # case would compile and run the pinned platform while reporting itself
-        # as the variant's -- an A2A3 item claiming coverage it never had. Keep
-        # only the variant the pin names. This runs before
-        # `pytest_collection_finish`, so `_st_case` is still the author's
-        # declaration and `get_platform()` is exactly the pin, or None.
-        declared_case = params.get("_st_case")
-        case_pin = declared_case.get_platform() if isinstance(declared_case, Case) else None
-        if case_pin is not None:
-            # The matrix only expands when the CLI names more than one platform,
-            # so a single-platform run leaves `platform_param` None. Comparing
-            # the pin against the allowed set covers both shapes; without the
-            # second arm a pinned case survived every single-platform run, which
-            # is the shape CI uses -- an A5-pinned case would have been handed an
-            # A2A3 card.
-            unwanted = case_pin != platform_param if platform_param is not None else case_pin not in allowed
-            if unwanted:
-                deselected.append(item)
-                continue
 
         if platform_param is not None:
             if platform_param in allowed:
@@ -1543,7 +1697,28 @@ def _is_st_item(item: pytest.Item) -> bool:
         return False
 
 
+def _bind_declared_case_for_item(
+    declared: Case,
+    item: Any,
+    platform: str,
+    config: Any = None,
+) -> Case:
+    """Return a clone of *declared* bound to *platform* and *item*'s ``@pytest.mark.compile`` overrides."""
+    resolved = _resolve_item_compile(item, config)
+    bind_kwargs: dict[str, Any] = {}
+    if "strategy" in resolved.explicit_keys or not getattr(declared, "_is_legacy", False):
+        bind_kwargs["strategy"] = resolved.strategy
+    if "memory_planner" in resolved.explicit_keys:
+        bind_kwargs["memory_planner"] = resolved.memory_planner
+    if "enable_pypto_l0c_double_buffer" in resolved.explicit_keys:
+        bind_kwargs["enable_pypto_l0c_double_buffer"] = resolved.enable_pypto_l0c_double_buffer
+    if "enable_buffer_ir" in resolved.explicit_keys:
+        bind_kwargs["enable_buffer_ir"] = resolved.enable_buffer_ir
+    return declared.bind_item(platform, **bind_kwargs)
+
+
 def _collect_declared_case(
+    item: Any,
     callspec: Any,
     params: dict[str, Any],
     seen: dict[str, PTOTestCase],
@@ -1565,23 +1740,13 @@ def _collect_declared_case(
     declared = params.get("_st_case")
     if isinstance(declared, Case):
         platform = params.get("platform") or params.get("_st_platform") or session_platform
-        # One Case object is declared per st.cases() entry and pytest hands that
-        # same object to every platform variant of the item, so the binding goes
-        # onto a per-item copy (see Case.for_platform) and the copy replaces the
-        # shared declaration in this item's params. Binding in place would pin
-        # the first variant's platform for all of them, and every variant would
-        # compile and run that first platform's artifact.
-        bound = declared.for_platform(platform)
+        # One Case object may be shared across platform variants and even across
+        # multiple test functions carrying different @pytest.mark.compile(...)
+        # overrides. Bind onto a per-item clone and replace _st_case in this
+        # item's callspec so the shared declaration is never mutated.
+        bound = _bind_declared_case_for_item(declared, item, platform, getattr(item, "config", None))
         if bound is not declared and callspec is not None:
             callspec.params["_st_case"] = bound
-        # Key on the case's *effective* platform, not the item's. A case that
-        # pinned one keeps it, and `_resolve_platform` lets that pin outrank the
-        # item -- so keying by the item's platform would file one object under a
-        # key per matrix variant, and the pipeline would then resolve every one
-        # of them back to the pin and compile the same artifact directory
-        # concurrently. `pytest_collection_modifyitems` already drops the
-        # variants a pin excludes; this keeps the surviving one keyed by what it
-        # will actually be built for.
         seen.setdefault(_cache_key(bound, bound.get_platform() or platform, session_memory_planner), bound)
         if collected is not None:
             collected.append(bound)
@@ -1623,7 +1788,9 @@ def _collect_test_case_from_item(
     callspec = getattr(item, "callspec", None)
     params: dict[str, Any] = callspec.params if callspec else {}
 
-    if _collect_declared_case(callspec, params, seen, session_memory_planner, session_platform, collected):
+    if _collect_declared_case(
+        item, callspec, params, seen, session_memory_planner, session_platform, collected
+    ):
         return True
     module = item.module
     if module is None:
@@ -1693,6 +1860,7 @@ def _collect_test_case_from_item(
         # on the session platform, which is what the pipeline resolves for it.
         platform = params.get("platform") or params.get("_st_platform") or session_platform
         instance.bind_platform(platform)
+        bind_compile_overrides(instance, _resolve_item_compile(item, getattr(item, "config", None)))
         # Effective platform, for the same reason as the declared branch above:
         # a case constructed with platform=... keeps its own, and bind_platform
         # leaves it alone.
@@ -1704,26 +1872,6 @@ def _collect_test_case_from_item(
             collected.append(instance)
         found = True
     return found
-
-
-def _inline_case_reason(item: pytest.Item) -> str | None:
-    """Return the ``inline_case`` marker's reason, or None when unmarked.
-
-    Raises:
-        pytest.UsageError: The marker carries no reason. The marker is the one
-            way to keep a case out of the pool on purpose, so it has to say why
-            — otherwise it reads exactly like a test nobody declared yet.
-    """
-    marker = item.get_closest_marker("inline_case")
-    if marker is None:
-        return None
-    reason = marker.kwargs.get("reason") or (marker.args[0] if marker.args else None)
-    if not reason:
-        raise pytest.UsageError(
-            f"{item.nodeid}: @pytest.mark.inline_case needs a reason explaining why this "
-            "case cannot be declared with @st.cases(...)."
-        )
-    return str(reason)
 
 
 def _will_not_run(item: pytest.Item) -> bool:
@@ -1785,8 +1933,6 @@ def _discover_cases(
             continue
         if not runs:
             continue
-        if _inline_case_reason(item) is not None:
-            continue
         _undiscovered_items.append(item.nodeid)
 
     # Fail here rather than only reporting at the end. tests/st is at zero
@@ -1807,7 +1953,7 @@ def _discover_cases(
         raise pytest.UsageError(
             f"{len(_undiscovered_items)} test(s) reach test_runner with no case collection "
             f"could read.\n{_undiscovered_report(session.config)}\n"
-            "Declare them, or mark one @pytest.mark.inline_case(reason=...)."
+            "Declare them with @st.cases(st.case(...)) or @st.cases(st.from_legacy(...))."
         )
 
 

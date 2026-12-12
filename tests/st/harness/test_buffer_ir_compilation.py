@@ -37,26 +37,38 @@ def _copy_entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
     return out
 
 
-def _case(planner=passes.MemoryPlanner.PYPTO, enabled=True):
-    return st.case(
+def _case(planner=passes.MemoryPlanner.PYPTO, enabled=True, l0c_db=None, platform="a2a3"):
+    raw = st.case(
         _copy_entry,
         torch.arange(512, dtype=torch.float32).reshape(16, 32),
         torch.zeros(16, 32),
         name="representation_case",
         golden=lambda tensors: tensors["a"],
-        platform="a2a3",
+    )
+    if platform is None:
+        return raw
+    return raw.bind_item(
+        platform,
         memory_planner=planner,
+        enable_pypto_l0c_double_buffer=l0c_db,
         enable_buffer_ir=enabled,
     )
 
 
 def test_buffer_mode_has_a_distinct_cache_key_without_changing_ordinary_cases():
     legacy = _case(enabled=False)
-    explicit = _case(enabled=True)
+    explicit = _case(platform=None)
+    bound = explicit.bind_item("a2a3", memory_planner=passes.MemoryPlanner.PYPTO, enable_buffer_ir=True)
+    with_l0c = explicit.bind_item(
+        "a2a3",
+        memory_planner=passes.MemoryPlanner.PYPTO,
+        enable_pypto_l0c_double_buffer=True,
+        enable_buffer_ir=True,
+    )
     assert tr._cache_key(legacy) == "representation_case@a2a3@pypto"
-    assert tr._cache_key(explicit) == "representation_case@a2a3@pypto@buffer_ir"
-    explicit.platform = None
-    bound = explicit.for_platform("a2a3")
+    assert tr._cache_key(bound) == "representation_case@a2a3@pypto@buffer_ir"
+    assert tr._cache_key(with_l0c) == "representation_case@a2a3@pypto@buffer_ir@l0cdb1"
+    assert explicit.get_platform() is None
     assert bound is not explicit and bound.get_enable_buffer_ir()
 
 
@@ -122,8 +134,7 @@ def test_compile_paths_forward_execution_mode(tmp_path, monkeypatch, target_plat
     monkeypatch.setattr(tr, "_compile_case_program", capture)
     # A routing probe must not switch the backend for subsequent device tests.
     monkeypatch.setattr(tr, "_install_backend", lambda _arch: None)
-    case = _case(enabled=False)
-    case.platform = target_platform
+    case = _case(planner=passes.MemoryPlanner.DSA_RP, enabled=False, l0c_db=True, platform=target_platform)
     arch, mode = _parse_platform(target_platform)
     if in_pool:
         with pytest.raises(RuntimeError, match="compile target captured"):
@@ -135,6 +146,9 @@ def test_compile_paths_forward_execution_mode(tmp_path, monkeypatch, target_plat
     assert capture.call_args is not None
     captured = capture.call_args.kwargs
     assert captured["backend_type"] == arch
+    assert captured["memory_planner"] == passes.MemoryPlanner.DSA_RP
+    assert captured["enable_pypto_l0c_double_buffer"] is True
+    assert case.get_enable_buffer_ir() is False
     expected_mode = ExecutionMode.SIM if target_platform.endswith("sim") else ExecutionMode.ONBOARD
     assert captured["execution_mode"] == expected_mode
 

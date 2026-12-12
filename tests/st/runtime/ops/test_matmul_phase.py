@@ -154,7 +154,6 @@ def _case(kernel, name: str, *, m: int = M, n: int = N, k: int = K):
         out,
         name=name,
         golden=lambda tensors: tensors["a"].float() @ tensors["b"].float(),
-        memory_planner=passes.MemoryPlanner.PYPTO,
         rtol=0,
         atol=0,
     )
@@ -173,7 +172,6 @@ def _split_case(init_cond: bool | None):
         torch.zeros((M, N)),
         name=f"matmul_phase_acc_init_{init_cond}",
         golden=lambda _: expected,
-        memory_planner=passes.MemoryPlanner.PYPTO,
         rtol=0,
         atol=0,
     )
@@ -196,7 +194,6 @@ def _lifecycle_case(kernel, name: str, *, runtime_init: bool = False, skip: bool
         torch.full((count * M, N), SENTINEL),
         name=name,
         golden=lambda _: expected,
-        memory_planner=passes.MemoryPlanner.PYPTO,
         rtol=0,
         atol=0,
     )
@@ -211,13 +208,13 @@ def _dual_acc_case():
         torch.zeros((REPEATS * 2 * M, N)),
         name="matmul_phase_dual_acc_drain",
         golden=lambda _: (2 * (a.float() @ b.float())).repeat(REPEATS, 1),
-        memory_planner=passes.MemoryPlanner.PYPTO,
         rtol=0,
         atol=0,
     )
 
 
 @pytest.mark.platforms("a2a3", reason="A2/A3 Cube-to-FIX unit-flag protocol")
+@pytest.mark.compile(memory_planner=passes.MemoryPlanner.PYPTO)
 @st.cases(
     _case(_default_matmul, "matmul_phase_default_control"),
     _case(_final_matmul(M, N, K), "matmul_phase_final"),
@@ -291,13 +288,13 @@ def _dtype_case(dtype: torch.dtype):
         torch.zeros((M, N), dtype=accumulator_dtype),
         name=f"matmul_phase_dtype_{str(dtype).removeprefix('torch.')}",
         golden=lambda _: a.to(accumulator_dtype) @ b.to(accumulator_dtype),
-        memory_planner=passes.MemoryPlanner.PYPTO,
         rtol=0,
         atol=0,
     )
 
 
 @pytest.mark.platforms("a2a3", reason="A2/A3 Cube-to-FIX unit-flag protocol")
+@pytest.mark.compile(memory_planner=passes.MemoryPlanner.PYPTO)
 @st.cases(*(_dtype_case(dtype) for dtype in (torch.float16, torch.float32, torch.int8)))
 def test_matmul_phase_dtype_generality(case_run):
     case_run.assert_passed()

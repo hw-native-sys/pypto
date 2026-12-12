@@ -290,20 +290,22 @@ def _packed_fp4_alias_cases():
     if not hasattr(torch, "float4_e2m1fn_x2"):
         return []
     return [
-        st.case(
-            _packed_fp4_alias_entry,
-            _packed_fp4_source(),
-            torch.empty((8, 256), dtype=torch.bfloat16),
-            byte_dtype,
-            tensor_surface,
-            name=(
-                f"fp4_byte_reshape_{byte_dtype}_"
-                f"{'tensor' if tensor_surface else 'tile'}_{_planner_tag(planner)}"
+        pytest.param(
+            st.case(
+                _packed_fp4_alias_entry,
+                _packed_fp4_source(),
+                torch.empty((8, 256), dtype=torch.bfloat16),
+                byte_dtype,
+                tensor_surface,
+                name=(
+                    f"fp4_byte_reshape_{byte_dtype}_"
+                    f"{'tensor' if tensor_surface else 'tile'}_{_planner_tag(planner)}"
+                ),
+                golden=_packed_fp4_alias_golden,
+                rtol=0.0,
+                atol=0.0,
             ),
-            golden=_packed_fp4_alias_golden,
-            memory_planner=planner,
-            rtol=0.0,
-            atol=0.0,
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
         for byte_dtype in (pl.UINT8, pl.INT8)
@@ -340,16 +342,18 @@ def _empty_extent_cases():
             x = torch.arange(256, dtype=torch.float32).reshape(16, 16)
             expected = torch.full((16, 32), -7.0, dtype=torch.float32)
             expected[:rows, : cols * 2] = x.view(torch.float16).float()[:rows, : cols * 2]
-            yield st.case(
-                empty_extent_reinterpret,
-                x,
-                torch.full((16, 32), -7.0, dtype=torch.float32),
-                rows,
-                cols,
-                name=f"empty_extent_reinterpret_{planner.name}_{rows}x{cols}",
-                scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols)],
-                memory_planner=planner,
-                golden=lambda _tensors, expected=expected: expected,
+            yield pytest.param(
+                st.case(
+                    empty_extent_reinterpret,
+                    x,
+                    torch.full((16, 32), -7.0, dtype=torch.float32),
+                    rows,
+                    cols,
+                    name=f"empty_extent_reinterpret_{planner.name}_{rows}x{cols}",
+                    scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols)],
+                    golden=lambda _tensors, expected=expected: expected,
+                ),
+                marks=pytest.mark.compile(memory_planner=planner),
             )
 
 
@@ -414,18 +418,19 @@ def _static_sliced_extent_cases():
             expected = torch.full((8, 32), -7.0, dtype=torch.float32)
             values = -x[8:] if consume_slice else x[8:]
             expected[:rows, : cols * 2] = values.view(torch.float16).float()[:rows, : cols * 2]
-            yield st.case(
-                static_sliced_extent_reinterpret,
-                x,
-                torch.full((8, 32), -7.0, dtype=torch.float32),
-                rows,
-                cols,
-                inferred_valid,
-                consume_slice,
-                name=f"static_sliced_extent_{planner.name}_{buffer_ir}_{inferred_valid}_{consume_slice}_{rows}x{cols}",
-                memory_planner=planner,
-                enable_buffer_ir=buffer_ir,
-                golden=lambda _tensors, expected=expected: expected,
+            yield pytest.param(
+                st.case(
+                    static_sliced_extent_reinterpret,
+                    x,
+                    torch.full((8, 32), -7.0, dtype=torch.float32),
+                    rows,
+                    cols,
+                    inferred_valid,
+                    consume_slice,
+                    name=f"static_sliced_extent_{planner.name}_{buffer_ir}_{inferred_valid}_{consume_slice}_{rows}x{cols}",
+                    golden=lambda _tensors, expected=expected: expected,
+                ),
+                marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=buffer_ir),
             )
 
 
@@ -443,19 +448,20 @@ def _sliced_extent_cases():
             # Nonzero runtime offset catches a view accidentally rebound to the
             # parent's base. Sentinel data outside the valid rectangle must stay.
             expected[:rows, : cols * 2] = x[8:].view(torch.float16).float()[:rows, : cols * 2]
-            yield st.case(
-                sliced_extent_reinterpret,
-                x,
-                torch.full((8, 32), -7.0, dtype=torch.float32),
-                rows,
-                cols,
-                8,
-                inferred_valid,
-                name=f"sliced_extent_reinterpret_{planner.name}_{buffer_ir}_{inferred_valid}_{rows}x{cols}",
-                scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols), ScalarSpec("offset", 8)],
-                memory_planner=planner,
-                enable_buffer_ir=buffer_ir,
-                golden=lambda _tensors, expected=expected: expected,
+            yield pytest.param(
+                st.case(
+                    sliced_extent_reinterpret,
+                    x,
+                    torch.full((8, 32), -7.0, dtype=torch.float32),
+                    rows,
+                    cols,
+                    8,
+                    inferred_valid,
+                    name=f"sliced_extent_reinterpret_{planner.name}_{buffer_ir}_{inferred_valid}_{rows}x{cols}",
+                    scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols), ScalarSpec("offset", 8)],
+                    golden=lambda _tensors, expected=expected: expected,
+                ),
+                marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=buffer_ir),
             )
 
 

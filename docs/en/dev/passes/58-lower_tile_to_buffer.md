@@ -620,12 +620,15 @@ auto-tiled cube kernels for FP16, BF16, FP32 and INT8 operands, the three
 `init_cond` forms and a transposed operand for all planners, then compiles the
 PTO natively on both targets.
 
-For numerical system tests, declare `st.case(..., enable_buffer_ir=True,
-memory_planner=...)` on the public `@pl.jit` entry. The harness applies the option
-inside both inline and precompile-worker compilations; an outer test-thread
-`PassContext` alone does not configure worker threads. Enabled cases have distinct
-cache keys. The harness checks that selected device functions reach Buffer stage and saves
-the transformed program as `buffer_ir.msgpack` beside the native artifacts.
+For numerical system tests, declare pure workload cases with `st.case(...)` on the
+public `@pl.jit` entry and configure compile options with
+`@pytest.mark.compile(enable_buffer_ir=True, memory_planner=...)` on the test
+function, class, or `pytest.param(..., marks=...)` entry (`enable_buffer_ir`
+defaults to `True`). The harness applies the marker inside both inline and
+precompile-worker compilations; an outer test-thread `PassContext` alone does not
+configure worker threads. Enabled cases have distinct cache keys. The harness checks
+that selected device functions reach Buffer stage and saves the transformed program
+as `buffer_ir.msgpack` beside the native artifacts.
 
 `tests/st/runtime/ops/test_buffer_ir.py` provides load/add/mul/store numerical
 cases with orchestration for all three planners, and exact cube cases:

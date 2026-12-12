@@ -210,16 +210,18 @@ _KERNELS = (
 
 @st.cases(
     *[
-        st.case(
-            _entry(kernel),
-            _INPUT - 0.75 if name in ("abs", "neg", "relu", "lrelu") else _INPUT,
-            _RHS,
-            torch.full_like(_INPUT, -777),
-            name=f"buffer_default_{name}_{planner.name.lower()}",
-            golden=lambda tensors, fn=_GOLDENS[name]: fn(tensors["a"], tensors["b"]),
-            memory_planner=planner,
-            rtol=1e-4,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                _entry(kernel),
+                _INPUT - 0.75 if name in ("abs", "neg", "relu", "lrelu") else _INPUT,
+                _RHS,
+                torch.full_like(_INPUT, -777),
+                name=f"buffer_default_{name}_{planner.name.lower()}",
+                golden=lambda tensors, fn=_GOLDENS[name]: fn(tensors["a"], tensors["b"]),
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for kernel, name in zip(_KERNELS, _GOLDENS)
         for planner in _PLANNERS
@@ -267,15 +269,17 @@ def _typed_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _typed_entry,
-            (torch.arange(512).reshape(16, 32) * 13 - 1777).to(dtype),
-            torch.full((24, 48), -777, dtype=dtype),
-            name=f"buffer_partial_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
-            golden=_typed_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _typed_entry,
+                (torch.arange(512).reshape(16, 32) * 13 - 1777).to(dtype),
+                torch.full((24, 48), -777, dtype=dtype),
+                name=f"buffer_partial_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
+                golden=_typed_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.int32)
         for planner in _PLANNERS
@@ -300,15 +304,17 @@ def _reciprocal_entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
 
 @st.cases(
     *[
-        st.case(
-            _reciprocal_entry,
-            _INPUT,
-            torch.full((32, 32), -777.0),
-            name=f"buffer_recip_live_input_{planner.name.lower()}",
-            golden=lambda tensors: torch.cat((tensors["a"].reciprocal(), tensors["a"])),
-            memory_planner=planner,
-            rtol=1e-5,
-            atol=1e-6,
+        pytest.param(
+            st.case(
+                _reciprocal_entry,
+                _INPUT,
+                torch.full((32, 32), -777.0),
+                name=f"buffer_recip_live_input_{planner.name.lower()}",
+                golden=lambda tensors: torch.cat((tensors["a"].reciprocal(), tensors["a"])),
+                rtol=1e-5,
+                atol=1e-6,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ]
@@ -333,16 +339,18 @@ def _typed_mul(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
 
 @st.cases(
     *[
-        st.case(
-            _entry(kernel),
-            (torch.arange(512).reshape(16, 32) % 29 - 14).to(dtype),
-            (torch.arange(512).reshape(16, 32) % 17 + 1).to(dtype),
-            torch.full((16, 32), -777, dtype=dtype),
-            name=f"buffer_{kernel.__name__}_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
-            golden=lambda tensors, fn=golden: fn(tensors["a"], tensors["b"]),
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _entry(kernel),
+                (torch.arange(512).reshape(16, 32) % 29 - 14).to(dtype),
+                (torch.arange(512).reshape(16, 32) % 17 + 1).to(dtype),
+                torch.full((16, 32), -777, dtype=dtype),
+                name=f"buffer_{kernel.__name__}_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
+                golden=lambda tensors, fn=golden: fn(tensors["a"], tensors["b"]),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for kernel, golden in ((_typed_add, torch.add), (_typed_mul, torch.mul))
         for dtype in (torch.float16, torch.int32)
@@ -414,15 +422,17 @@ def _softmax_golden(tensors, valid):
 
 @st.cases(
     *[
-        st.case(
-            kernel,
-            torch.randn(shape, generator=torch.Generator().manual_seed(19)) * 4,
-            torch.full((2 * shape[0], shape[1]), -777.0),
-            name=f"buffer_softmax_{name}_{planner.name.lower()}",
-            golden=lambda tensors, valid=valid: _softmax_golden(tensors, valid),
-            memory_planner=planner,
-            rtol=1e-4,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                kernel,
+                torch.randn(shape, generator=torch.Generator().manual_seed(19)) * 4,
+                torch.full((2 * shape[0], shape[1]), -777.0),
+                name=f"buffer_softmax_{name}_{planner.name.lower()}",
+                golden=lambda tensors, valid=valid: _softmax_golden(tensors, valid),
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for kernel, name, shape, valid in (
             (_softmax_entry(_softmax_full), "full", (64, 64), (64, 64)),
@@ -463,15 +473,17 @@ def _row_vector_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _softmax_entry(_row_vector_states),
-            torch.randn((16, 64), generator=torch.Generator().manual_seed(37)) + 4,
-            torch.full((48, 64), -777.0),
-            name=f"buffer_row_vectors_{planner.name.lower()}",
-            golden=_row_vector_golden,
-            memory_planner=planner,
-            rtol=1e-4,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                _softmax_entry(_row_vector_states),
+                torch.randn((16, 64), generator=torch.Generator().manual_seed(37)) + 4,
+                torch.full((48, 64), -777.0),
+                name=f"buffer_row_vectors_{planner.name.lower()}",
+                golden=_row_vector_golden,
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ]
@@ -525,16 +537,20 @@ def _cast_select_golden(tensors, scalar, valid):
 
 @st.cases(
     *[
-        st.case(
-            _cast_select_entry(scalar, valid),
-            ((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4,
-            torch.flip(((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4, [1]),
-            torch.full((24, 64), -777.0, dtype=torch.float16),
-            name=f"buffer_cast_select_{'scalar' if scalar else 'tile'}_{valid[1]}_{planner.name.lower()}",
-            golden=lambda tensors, scalar=scalar, valid=valid: _cast_select_golden(tensors, scalar, valid),
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _cast_select_entry(scalar, valid),
+                ((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4,
+                torch.flip(((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4, [1]),
+                torch.full((24, 64), -777.0, dtype=torch.float16),
+                name=f"buffer_cast_select_{'scalar' if scalar else 'tile'}_{valid[1]}_{planner.name.lower()}",
+                golden=lambda tensors, scalar=scalar, valid=valid: _cast_select_golden(
+                    tensors, scalar, valid
+                ),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for scalar in (False, True)
         for valid in ((8, 64), (7, 61))
@@ -576,15 +592,17 @@ def _half_rounding_golden(tensors, valid):
 
 @st.cases(
     *[
-        st.case(
-            _half_rounding_entry(valid, mode),
-            _half_rounding_data(),
-            torch.full((8, 64), -777.0, dtype=torch.float16),
-            name=f"buffer_half_rounding_{mode}_{valid[1]}_{planner.name.lower()}",
-            golden=lambda tensors, valid=valid: _half_rounding_golden(tensors, valid),
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _half_rounding_entry(valid, mode),
+                _half_rounding_data(),
+                torch.full((8, 64), -777.0, dtype=torch.float16),
+                name=f"buffer_half_rounding_{mode}_{valid[1]}_{planner.name.lower()}",
+                golden=lambda tensors, valid=valid: _half_rounding_golden(tensors, valid),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for mode in ("none", "rint")
         for valid in ((8, 64), (7, 61))
@@ -621,16 +639,18 @@ def _indexed_gather_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _indexed_gather_entry(),
-            torch.arange(512).reshape(8, 64).to(dtype),
-            ((torch.arange(128).reshape(4, 32) * 37) % 512).to(torch.int32),
-            torch.full((12, 64), -777, dtype=dtype),
-            name=f"buffer_indexed_gather_{dtype}_{planner.name.lower()}",
-            golden=_indexed_gather_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _indexed_gather_entry(),
+                torch.arange(512).reshape(8, 64).to(dtype),
+                ((torch.arange(128).reshape(4, 32) * 37) % 512).to(torch.int32),
+                torch.full((12, 64), -777, dtype=dtype),
+                name=f"buffer_indexed_gather_{dtype}_{planner.name.lower()}",
+                golden=_indexed_gather_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (torch.float16, torch.float32, torch.int32)
         for planner in _PLANNERS
@@ -684,17 +704,19 @@ def _indexed_scatter_golden(tensors, valid):
 
 @st.cases(
     *[
-        st.case(
-            _indexed_scatter_entry(valid),
-            -torch.arange(1, 513).reshape(8, 64).float(),
-            torch.arange(1, 129).reshape(4, 32).float(),
-            ((torch.arange(128).reshape(4, 32) // 2 * 7) % 512).to(torch.int32),
-            torch.full((20, 64), -777.0),
-            name=f"buffer_indexed_scatter_{valid[1]}_{planner.name.lower()}",
-            golden=lambda tensors, valid=valid: _indexed_scatter_golden(tensors, valid),
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _indexed_scatter_entry(valid),
+                -torch.arange(1, 513).reshape(8, 64).float(),
+                torch.arange(1, 129).reshape(4, 32).float(),
+                ((torch.arange(128).reshape(4, 32) // 2 * 7) % 512).to(torch.int32),
+                torch.full((20, 64), -777.0),
+                name=f"buffer_indexed_scatter_{valid[1]}_{planner.name.lower()}",
+                golden=lambda tensors, valid=valid: _indexed_scatter_golden(tensors, valid),
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for valid in ((4, 32), (3, 29))
         for planner in _PLANNERS
@@ -726,17 +748,19 @@ def _tensor_scatter_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _tensor_scatter_entry(),
-            -torch.arange(1, 65).reshape(1, 64).float(),
-            (torch.arange(32).reshape(1, 32) // 2 * 3).to(torch.int32),
-            torch.arange(1, 33).reshape(1, 32).float(),
-            torch.empty((1, 64)),
-            name=f"buffer_tensor_scatter_{planner.name.lower()}",
-            golden=_tensor_scatter_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _tensor_scatter_entry(),
+                -torch.arange(1, 65).reshape(1, 64).float(),
+                (torch.arange(32).reshape(1, 32) // 2 * 3).to(torch.int32),
+                torch.arange(1, 33).reshape(1, 32).float(),
+                torch.empty((1, 64)),
+                name=f"buffer_tensor_scatter_{planner.name.lower()}",
+                golden=_tensor_scatter_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for planner in _PLANNERS
     ]
@@ -802,22 +826,24 @@ def _compare_gather_golden(tensors):
 
 @st.cases(
     *[
-        st.case(
-            _compare_gather_entry(full_match, dtype),
-            (
-                torch.full((8, 128), 1 if dtype == pl.INT32 else 2)
-                if full_match
-                else torch.arange(1024).reshape(8, 128) % 5
-            ).to(torch_dtype),
-            torch.full((8, 128), -777, dtype=torch.int32),
-            torch.full((1, 8), -777, dtype=torch.int32),
-            torch.full((8, 128), -777, dtype=torch_dtype),
-            torch.full((8, 128), -777.0),
-            name=f"buffer_compare_gather_{torch_dtype}_{full_match}_{planner.name.lower()}",
-            golden=_compare_gather_golden,
-            memory_planner=planner,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _compare_gather_entry(full_match, dtype),
+                (
+                    torch.full((8, 128), 1 if dtype == pl.INT32 else 2)
+                    if full_match
+                    else torch.arange(1024).reshape(8, 128) % 5
+                ).to(torch_dtype),
+                torch.full((8, 128), -777, dtype=torch.int32),
+                torch.full((1, 8), -777, dtype=torch.int32),
+                torch.full((8, 128), -777, dtype=torch_dtype),
+                torch.full((8, 128), -777.0),
+                name=f"buffer_compare_gather_{torch_dtype}_{full_match}_{planner.name.lower()}",
+                golden=_compare_gather_golden,
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype, torch_dtype in (
             (pl.FP32, torch.float32),
@@ -876,16 +902,17 @@ def _row_compute_golden(tensors, valid):
 
 @st.cases(
     *[
-        st.case(
-            _row_compute_entry(valid),
-            torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02 + 0.99,
-            torch.full((80, 64), -777.0),
-            name=f"buffer_row_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
-            golden=lambda tensors, valid=valid: _row_compute_golden(tensors, valid),
-            memory_planner=planner,
-            enable_buffer_ir=enabled,
-            rtol=1e-4,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                _row_compute_entry(valid),
+                torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02 + 0.99,
+                torch.full((80, 64), -777.0),
+                name=f"buffer_row_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
+                golden=lambda tensors, valid=valid: _row_compute_golden(tensors, valid),
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=enabled),
         )
         for valid in ((16, 64), (13, 57))
         for planner in _PLANNERS
@@ -913,17 +940,18 @@ def _transpose_compute_entry(shape):
 
 @st.cases(
     *[
-        st.case(
-            _transpose_compute_entry(shape),
-            torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape),
-            torch.zeros((shape[1], shape[0])),
-            torch.zeros(shape),
-            name=f"buffer_transpose_compute_{shape[0]}_{shape[1]}_{planner.name.lower()}_{enabled}",
-            golden=lambda tensors: {"out": tensors["a"].T.contiguous(), "old": tensors["a"]},
-            memory_planner=planner,
-            enable_buffer_ir=enabled,
-            rtol=0,
-            atol=0,
+        pytest.param(
+            st.case(
+                _transpose_compute_entry(shape),
+                torch.arange(shape[0] * shape[1], dtype=torch.float32).reshape(shape),
+                torch.zeros((shape[1], shape[0])),
+                torch.zeros(shape),
+                name=f"buffer_transpose_compute_{shape[0]}_{shape[1]}_{planner.name.lower()}_{enabled}",
+                golden=lambda tensors: {"out": tensors["a"].T.contiguous(), "old": tensors["a"]},
+                rtol=0,
+                atol=0,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=enabled),
         )
         for shape in ((16, 32), (32, 64), (24, 40))
         for planner in _PLANNERS
@@ -986,16 +1014,17 @@ def _column_compute_golden(tensors, valid):
 
 @st.cases(
     *[
-        st.case(
-            _column_compute_entry(valid),
-            torch.rand((16, 64), generator=torch.Generator().manual_seed(29)) * 0.02 + 0.99,
-            torch.full((112, 64), -777.0),
-            name=f"buffer_column_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
-            golden=lambda tensors, valid=valid: _column_compute_golden(tensors, valid),
-            memory_planner=planner,
-            enable_buffer_ir=enabled,
-            rtol=1e-4,
-            atol=1e-5,
+        pytest.param(
+            st.case(
+                _column_compute_entry(valid),
+                torch.rand((16, 64), generator=torch.Generator().manual_seed(29)) * 0.02 + 0.99,
+                torch.full((112, 64), -777.0),
+                name=f"buffer_column_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
+                golden=lambda tensors, valid=valid: _column_compute_golden(tensors, valid),
+                rtol=1e-4,
+                atol=1e-5,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=enabled),
         )
         for valid in ((16, 64), (13, 57))
         for planner in _PLANNERS

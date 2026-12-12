@@ -164,11 +164,11 @@ def _fillpad_narrow_cases():
             *scalar_args,
             name=f"fillpad_after_{kind}_narrow_{rows}x{cols}",
             scalars=[ScalarSpec("rows", rows), ScalarSpec("cols", cols)] if dynamic else [],
-            memory_planner=MemoryPlanner.PTOAS,
             golden=lambda _tensors, expected=expected: expected,
         )
 
 
+@pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS)
 @st.cases(*_fillpad_narrow_cases())
 def test_fillpad_inplace_after_set_validshape(case_run):
     """The second fill must observe the narrowed metadata through the old alias."""

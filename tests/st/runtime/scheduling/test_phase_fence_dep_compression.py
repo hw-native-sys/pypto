@@ -44,7 +44,6 @@ _DENSE_STEPS = 1
 _DENSE_DEEP_PHASES = 1
 _DENSE_CORRECTNESS_BRANCHES = 3
 _DENSE_SWIMLANE_BRANCHES = 4
-_EXTRA_SWIMLANE_ENV = "PYPTO_PHASE_FENCE_EXTRA_SWIMLANE"
 _CHAINED_SNAPSHOT_BRANCHES_ENV = "PYPTO_PHASE_FENCE_CHAINED_SNAPSHOT_BRANCHES"
 
 
@@ -888,9 +887,6 @@ def _chained_snapshot_manual_dummy_case(*, branches: int = _BRANCHES, platform: 
     )
 
 
-@pytest.mark.without_swimlane(
-    reason="correctness cases run without --enable-chip-swimlane; swimlane mode runs profiling witnesses"
-)
 class TestPhaseFenceDepCompressionCorrectness:
     @st.cases(st.from_legacy(_submit_case(epochs=2, layers=1, phases=3, name="phase_fence_submit_3l")))
     def test_submit_three_level_correctness(self, case_run):
@@ -957,31 +953,31 @@ class TestPhaseFenceDepCompressionSwimlane:
         swimlane = case_run.swimlane()
         _assert_flattened_stage_strict(swimlane, stages=2 * 3, branches=_BRANCHES)
 
-    @pytest.mark.extra_swimlane("three-level pl.at swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="three-level pl.at swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_pl_at_case(epochs=2, phases=3, name="phase_fence_pl_at_3l_swimlane")))
     def test_pl_at_three_level_strict(self, case_run):
         swimlane = case_run.swimlane()
         _assert_flattened_stage_strict(swimlane, stages=2 * 3, branches=_BRANCHES)
 
-    @pytest.mark.extra_swimlane("reset-per-outer swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="reset-per-outer swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_reset_case()))
     def test_reset_per_outer_generates_swimlane(self, case_run):
         swimlane = case_run.swimlane()
         _assert_min_task_count(swimlane, expected=2 * 2 * _BRANCHES)
 
-    @pytest.mark.extra_swimlane("sibling-loop swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="sibling-loop swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_sibling_loops_case()))
     def test_sibling_loops_strict(self, case_run):
         swimlane = case_run.swimlane()
         _assert_flattened_stage_strict(swimlane, stages=2, branches=_BRANCHES)
 
-    @pytest.mark.extra_swimlane("if-consumer swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="if-consumer swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_if_consumer_case()))
     def test_if_consumer_strict(self, case_run):
         swimlane = case_run.swimlane()
         _assert_flattened_stage_strict(swimlane, stages=2, branches=_BRANCHES)
 
-    @pytest.mark.extra_swimlane("if-mixed-fallback swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="if-mixed-fallback swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_if_mixed_fallback_case()))
     def test_if_mixed_fallback_swimlane(self, case_run):
         swimlane = case_run.swimlane()
@@ -992,13 +988,15 @@ class TestPhaseFenceDepCompressionSwimlane:
         swimlane = case_run.swimlane()
         _assert_min_task_count(swimlane, expected=3 * _BRANCHES)
 
-    @pytest.mark.extra_swimlane("dense mixed swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="dense mixed swimlane: manual profiling witness")
     @st.cases(st.from_legacy(_dense_mixed_case(branches=_DENSE_SWIMLANE_BRANCHES)))
     def test_dense_mixed_extra(self, case_run):
         swimlane = case_run.swimlane()
         _assert_dense_mixed_shape(swimlane, branches=_DENSE_SWIMLANE_BRANCHES)
 
-    @pytest.mark.extra_swimlane("partial-reduce chain swimlane")
+    @pytest.mark.ci_unscheduled(
+        tier="manual", reason="partial-reduce chain swimlane: manual profiling witness"
+    )
     @st.cases(st.from_legacy(_partial_reduce_chain_case()))
     def test_partial_reduce_chain_strict(self, case_run):
         swimlane = case_run.swimlane()
@@ -1020,7 +1018,7 @@ class TestPhaseFenceDepCompressionSwimlane:
             f"before reducer ends at {reducer_end:.2f}us"
         )
 
-    @pytest.mark.extra_swimlane("chained snapshot swimlane")
+    @pytest.mark.ci_unscheduled(tier="manual", reason="chained snapshot swimlane: manual profiling witness")
     @st.cases(
         st.from_legacy(
             _chained_snapshot_case(

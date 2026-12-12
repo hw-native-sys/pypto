@@ -39,6 +39,7 @@ import pytest
 import torch
 from pypto._target import ExecutionMode
 from pypto.backend import BackendType
+from pypto.ir.pass_manager import OptimizationStrategy
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact as exec_art_mod
 from pypto.runtime.runner import DfxOptions, RunConfig
@@ -98,9 +99,11 @@ _A = torch.randn(M, N, dtype=torch.float32)
         golden=lambda tensors: torch.abs(tensors["a"]),
     ),
 )
-def test_declared_case_runs(case_run, request):
+def test_declared_case_runs(case_run, test_config, request):
     """The declared case compiles, runs, and matches its golden."""
     case_run.assert_passed()
+    assert case_run.config is test_config
+    assert test_config.platform == case_run.case.platform
 
     # Discovery check: with the pre-compile pool active, a discovered case owns
     # a published artifact directory. ``None`` here means collection did not see
@@ -111,6 +114,136 @@ def test_declared_case_runs(case_run, request):
             "pytest_collection_finish did not read it from callspec.params"
         )
         assert (case_run.work_dir / "golden.py").exists()
+
+
+@st.cases(
+    pytest.param(
+        st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="harness_pipeline_cfg_ptoas",
+            rtol=1e-3,
+            atol=1e-4,
+            golden=lambda tensors: torch.abs(tensors["a"]),
+        ),
+        marks=pytest.mark.compile(
+            strategy=OptimizationStrategy.Default,
+            memory_planner=MemoryPlanner.PTOAS,
+            enable_pypto_l0c_double_buffer=False,
+            enable_buffer_ir=True,
+        ),
+    ),
+    pytest.param(
+        st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="harness_pipeline_cfg_a5_only",
+            rtol=1e-2,
+            atol=1e-3,
+            golden=lambda tensors: torch.abs(tensors["a"]),
+        ),
+        marks=[
+            pytest.mark.platforms("a5", reason="per-entry platform routing check"),
+            pytest.mark.compile(memory_planner=MemoryPlanner.DSA_RP, enable_buffer_ir=False),
+        ],
+    ),
+)
+def test_compile_mark_and_per_entry_platform_routing(case_run, test_config, test_runner):
+    """@pytest.mark.compile and per-entry platforms marks propagate to compilation and test_config."""
+    case_run.assert_passed()
+    assert case_run.config is test_config
+    assert test_runner.config is test_config
+    assert test_config.rtol == case_run.case.rtol
+    assert test_config.atol == case_run.case.atol
+    assert test_config.memory_planner == case_run.case.get_memory_planner()
+    assert test_config.strategy == case_run.case.get_strategy()
+    assert test_config.platform == case_run.case.platform
+    if case_run.case.name == "harness_pipeline_cfg_a5_only":
+        assert test_config.platform == "a5"
+        assert case_run.case.platform == "a5"
+        assert case_run.case.get_memory_planner() == MemoryPlanner.DSA_RP
+        assert case_run.case.get_enable_buffer_ir() is False
+    else:
+        assert case_run.case.get_memory_planner() == MemoryPlanner.PTOAS
+        assert case_run.case.get_enable_pypto_l0c_double_buffer() is False
+        assert case_run.case.get_enable_buffer_ir() is True
+
+
+_SHARED_COMPILE_CASE = st.case(
+    _abs_entry,
+    _A,
+    torch.zeros(M, N, dtype=torch.float32),
+    name="harness_pipeline_shared_case",
+    golden=lambda tensors: torch.abs(tensors["a"]),
+)
+
+
+@st.cases(_SHARED_COMPILE_CASE)
+def test_shared_case_default_compile(case_run, test_config, request):
+    """Shared Case constant compiles with default Buffer IR enabled when unmarked."""
+    case_run.assert_passed()
+    assert case_run.case is not _SHARED_COMPILE_CASE
+    assert _SHARED_COMPILE_CASE.get_platform() is None
+    assert _SHARED_COMPILE_CASE.get_memory_planner() is None
+    assert _SHARED_COMPILE_CASE.get_enable_buffer_ir() is True
+    assert case_run.case.get_enable_buffer_ir() is True
+    assert case_run.config is test_config
+    if request.config.getoption("--precompile-workers") is not None:
+        assert case_run.work_dir is not None
+        assert case_run.work_dir.name.endswith("@buffer_ir")
+        assert (case_run.work_dir / "buffer_ir.msgpack").exists()
+
+
+@pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS, enable_buffer_ir=False)
+@st.cases(_SHARED_COMPILE_CASE)
+def test_shared_case_compile_override(case_run, test_config, test_runner, request):
+    """Reusing the same Case under @pytest.mark.compile builds a distinct Stage 1 artifact."""
+    case_run.assert_passed()
+    assert case_run.case is not _SHARED_COMPILE_CASE
+    assert _SHARED_COMPILE_CASE.get_memory_planner() is None
+    assert _SHARED_COMPILE_CASE.get_enable_buffer_ir() is True
+    assert case_run.case.get_memory_planner() == MemoryPlanner.PTOAS
+    assert case_run.case.get_enable_buffer_ir() is False
+    assert test_config.memory_planner == MemoryPlanner.PTOAS
+    assert test_runner.config is test_config
+    if request.config.getoption("--precompile-workers") is not None:
+        assert case_run.work_dir is not None
+        assert case_run.work_dir.name.endswith("@ptoas")
+        assert not (case_run.work_dir / "buffer_ir.msgpack").exists()
+
+
+@pytest.mark.compile(memory_planner="dsa-rp")
+def test_direct_jit_test_config_receives_compile_mark(test_config):
+    """Direct @pl.jit(..., config=test_config) tests receive @pytest.mark.compile overrides."""
+    assert test_config.memory_planner == MemoryPlanner.DSA_RP
+
+
+@st.cases(
+    pytest.param(
+        st.case(
+            _abs_entry,
+            _A,
+            torch.zeros(M, N, dtype=torch.float32),
+            name="harness_pipeline_per_entry_dfx",
+            golden=lambda tensors: torch.abs(tensors["a"]),
+        ),
+        marks=pytest.mark.dfx(dump_args=2),
+    ),
+)
+def test_per_entry_dfx_mark_propagates_to_test_config(case_run, test_config):
+    """Per-entry @pytest.mark.dfx skips under --codegen-only and sets test_config on device runs."""
+    case_run.assert_passed()
+    assert case_run.config is test_config
+    assert test_config.enable_dump_args == 2
+    assert test_config.save_kernels is True
+
+
+@pytest.mark.ci_unscheduled(tier="manual", reason="manual tier skip contract check")
+def test_manual_tier_skips_unless_explicitly_requested():
+    """Runs only when PYPTO_CI_TIER=manual; skipped by default in local and CI runs."""
+    assert os.environ.get("PYPTO_CI_TIER") == "manual"
 
 
 class TestSharedRun:
@@ -188,19 +321,14 @@ class TestDfxExecutionIsolationAndParity:
             _A,
             torch.zeros(M, N, dtype=torch.float32),
             name="dfx_shared_stage1",
-            platform="a2a3",
             golden=lambda t: torch.abs(t["a"]),
-        )
+        ).for_platform("a2a3")
         swimlane_dfx = DfxOptions(enable_chip_swimlane=4)
         dump_dfx = DfxOptions(enable_dump_args=1, enable_scope_stats=True)
-        with_swim = plain.with_dfx(swimlane_dfx)
-        with_dump = plain.with_dfx(dump_dfx)
 
-        # Stage 1 _cache_key stays identical regardless of DfxOptions.
+        # Stage 1 _cache_key depends on compile settings alone, independent of Stage 2 DfxOptions.
         base_key = tr._cache_key(plain)
         assert base_key == "dfx_shared_stage1@a2a3@default@buffer_ir"
-        assert tr._cache_key(with_swim) == base_key
-        assert tr._cache_key(with_dump) == base_key
 
         assert tr._dfx_run_tag(None) == ""
         assert tr._dfx_run_tag(DfxOptions()) == ""
@@ -247,9 +375,8 @@ class TestDfxExecutionIsolationAndParity:
             _A,
             torch.zeros(M, N, dtype=torch.float32),
             name="shared_dfx",
-            platform="a2a3",
             golden=lambda t: torch.abs(t["a"]),
-        )
+        ).for_platform("a2a3")
         key = tr._cache_key(plain)
         compiled = tmp_path / key
         compiled.mkdir(parents=True)
@@ -347,9 +474,8 @@ class TestDfxExecutionIsolationAndParity:
             _A,
             torch.zeros(M, N, dtype=torch.float32),
             name="prepared_session_scope",
-            platform="a2a3",
             golden=lambda t: torch.abs(t["a"]),
-        )
+        ).for_platform("a2a3")
         key = tr._cache_key(case)
         compiled = tmp_path / key
         compiled.mkdir(parents=True)
@@ -397,9 +523,8 @@ class TestDfxExecutionIsolationAndParity:
             _A,
             torch.zeros(M, N, dtype=torch.float32),
             name="inline_ptoas_dfx",
-            platform="a2a3sim",
             golden=lambda t: torch.abs(t["a"]),
-        )
+        ).for_platform("a2a3sim")
         inline_dir = tmp_path / "inline_work"
         (inline_dir / "kernels").mkdir(parents=True)
         (inline_dir / "kernels" / "k.cpp").write_text("// kernel")
@@ -435,9 +560,8 @@ class TestDfxExecutionIsolationAndParity:
             _A,
             torch.zeros(M, N, dtype=torch.float32),
             name="direct_fallback_case",
-            platform="a2a3",
             golden=lambda t: torch.abs(t["a"]),
-        )
+        ).for_platform("a2a3")
         key = tr._cache_key(case)
         compiled = tmp_path / key
         compiled.mkdir(parents=True)

@@ -204,15 +204,19 @@ def _tail_cast_case(width: int, memory_planner=None):
 
     generator = torch.Generator().manual_seed(7)
     x = torch.randn(ROWS, width, generator=generator) * 40.0
-    return st.case(
-        cast_store,
-        x,
-        torch.zeros(ROWS, width, dtype=torch.int8),
-        name=f"issue_2973_w{width}" + (f"_{memory_planner}" if memory_planner is not None else ""),
-        golden=golden,
-        compare=compare,
-        memory_planner=memory_planner,
-        enable_buffer_ir=False,
+    compile_kw = {"enable_buffer_ir": False}
+    if memory_planner is not None:
+        compile_kw["memory_planner"] = memory_planner
+    return pytest.param(
+        st.case(
+            cast_store,
+            x,
+            torch.zeros(ROWS, width, dtype=torch.int8),
+            name=f"issue_2973_w{width}" + (f"_{memory_planner}" if memory_planner is not None else ""),
+            golden=golden,
+            compare=compare,
+        ),
+        marks=pytest.mark.compile(**compile_kw),
     )
 
 
@@ -274,16 +278,17 @@ def _tail_cast_single_step_case(source_dtype, target_dtype, width: int, keep_sou
             assert torch.equal(actual["echo"], expected["echo"]), "source overwritten"
         assert len(bad) == 0, message
 
-    return st.case(
-        cast_program,
-        x,
-        torch.zeros(ROWS, width, dtype=target_type),
-        torch.zeros_like(x),
-        name=f"issue_2973_{source_dtype}_{target_dtype}_w{width}_keep{keep_source}_{planner}",
-        memory_planner=planner,
-        enable_buffer_ir=False,
-        golden=golden,
-        compare=compare,
+    return pytest.param(
+        st.case(
+            cast_program,
+            x,
+            torch.zeros(ROWS, width, dtype=target_type),
+            torch.zeros_like(x),
+            name=f"issue_2973_{source_dtype}_{target_dtype}_w{width}_keep{keep_source}_{planner}",
+            golden=golden,
+            compare=compare,
+        ),
+        marks=pytest.mark.compile(memory_planner=planner, enable_buffer_ir=False),
     )
 
 

@@ -332,6 +332,7 @@ def _compare_a5_rsqrt_ulp(actual: dict[str, torch.Tensor], expected: dict[str, t
 
 
 @pytest.mark.platforms("a5")
+@pytest.mark.compile(enable_buffer_ir=False)
 @st.cases(
     *[
         st.case(
@@ -344,7 +345,6 @@ def _compare_a5_rsqrt_ulp(actual: dict[str, torch.Tensor], expected: dict[str, t
             ],
             golden=_a5_rsqrt_golden,
             compare=_compare_a5_rsqrt_ulp,
-            enable_buffer_ir=False,
         )
         for entry, kernel in (("tensor", _a5_tensor_rsqrt_precision), ("tile", _a5_tile_rsqrt_precision))
     ]

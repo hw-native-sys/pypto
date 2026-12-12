@@ -307,7 +307,9 @@ def _expand(build, planners=_PLANNERS):
     for entry in planners:
         planner = entry.values[0]
         case_obj = build(planner, entry.id)
-        expanded.append(pytest.param(case_obj, marks=entry.marks) if entry.marks else case_obj)
+        expanded.append(
+            pytest.param(case_obj, marks=(*entry.marks, pytest.mark.compile(memory_planner=planner)))
+        )
     return expanded
 
 
@@ -348,7 +350,6 @@ def _bias_case(kernel, name, planner, pid, m, k, n, seed):
         bias,
         out,
         name=f"{name}_{pid}",
-        memory_planner=planner,
         golden=lambda _: a.float() @ b.float() + bias,
         compare=st.rel_err_under(2e-2),
     )
@@ -366,7 +367,6 @@ def _int_acc_case(kernel, name, planner, pid, m, k, n, seed):
         b,
         out,
         name=f"{name}_{pid}",
-        memory_planner=planner,
         golden=lambda _: a.int() @ b.int(),
         rtol=0.0,
         atol=0.0,
@@ -392,7 +392,6 @@ def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
         e,
         out,
         name=f"{name}_{pid}",
-        memory_planner=planner,
         golden=golden,
         compare=st.rel_err_under(limit),
     )
@@ -410,7 +409,6 @@ def _ddr_case(kernel, planner, pid, k):
         b,
         out,
         name=f"{kernel.__name__}_ddr_{pid}",
-        memory_planner=planner,
         golden=lambda _: a @ b,
         rtol=1e-3,
         atol=1e-3,
@@ -431,7 +429,6 @@ def _int_bias_case(planner, pid):
         bias,
         out,
         name=f"matmul_bias_a2a3_int_direct_{pid}",
-        memory_planner=planner,
         golden=lambda _: a.int() @ b.int() + bias,
         rtol=0.0,
         atol=0.0,
@@ -459,7 +456,6 @@ def _bias_scratch_case(planner, pid):
         e,
         out,
         name=f"matmul_bias_mn_k_scratch_{pid}",
-        memory_planner=planner,
         golden=golden,
         compare=st.rel_err_under(2e-2),
     )
