@@ -33,11 +33,11 @@ def _vector_dag_case():
     """
     return st.case(
         vector_dag,
-        inputs=[
-            st.full((128, 128), 2.0, torch.float32),
-            st.full((128, 128), 3.0, torch.float32),
-            st.zeros((128, 128), torch.float32),
-        ],
+        inputs={
+            "a": st.full((128, 128), 2.0, torch.float32),
+            "b": st.full((128, 128), 3.0, torch.float32),
+            "f": st.zeros((128, 128), torch.float32),
+        },
         name="vector_dag_128",
         golden=golden,
     )

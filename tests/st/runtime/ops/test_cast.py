@@ -212,10 +212,10 @@ def _tail_cast_case(width: int, memory_planner=None):
     return pytest.param(
         st.case(
             cast_store,
-            inputs=[
-                st.tensor((ROWS, width), torch.float32, init=make_x),
-                st.zeros((ROWS, width), torch.int8),
-            ],
+            inputs={
+                "x": st.tensor((ROWS, width), torch.float32, init=make_x),
+                "y": st.zeros((ROWS, width), torch.int8),
+            },
             name=f"issue_2973_w{width}" + (f"_{memory_planner}" if memory_planner is not None else ""),
             golden=golden,
             compare=compare,
@@ -287,11 +287,11 @@ def _tail_cast_single_step_case(source_dtype, target_dtype, width: int, keep_sou
     return pytest.param(
         st.case(
             cast_program,
-            inputs=[
-                st.tensor((ROWS, width), source_type, init=make_x),
-                st.zeros((ROWS, width), target_type),
-                st.zeros((ROWS, width), source_type),
-            ],
+            inputs={
+                "x": st.tensor((ROWS, width), source_type, init=make_x),
+                "y": st.zeros((ROWS, width), target_type),
+                "echo": st.zeros((ROWS, width), source_type),
+            },
             name=f"issue_2973_{source_dtype}_{target_dtype}_w{width}_keep{keep_source}_{planner}",
             golden=golden,
             compare=compare,

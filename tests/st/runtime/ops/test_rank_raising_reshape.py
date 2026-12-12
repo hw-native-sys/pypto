@@ -88,10 +88,10 @@ def _scale_cases():
             yield pytest.param(
                 st.case(
                     kernel,
-                    inputs=[
-                        st.randn((ROWS, COLS), torch.float32, seed=0),
-                        st.zeros((ROWS, COLS), torch.float32),
-                    ],
+                    inputs={
+                        "x": st.randn((ROWS, COLS), torch.float32, seed=0),
+                        "out": st.zeros((ROWS, COLS), torch.float32),
+                    },
                     name=f"rank_raising_reshape_{label}_{_planner_tag(planner)}",
                     golden=lambda tensors: tensors["x"] * 2.0,
                 ),

@@ -105,7 +105,10 @@ def add_mul_with_dump_tags(a: pl.Tensor, c: pl.Out[pl.Tensor]):
 
 _DUMP_TAG_CASE = st.case(
     add_mul_with_dump_tags,
-    inputs=[st.randn((128, 128), torch.float32, seed=0), st.zeros((128, 128), torch.float32)],
+    inputs={
+        "a": st.randn((128, 128), torch.float32, seed=0),
+        "c": st.zeros((128, 128), torch.float32),
+    },
     name="add_mul_with_dump_tags_128x128",
     golden=lambda tensors: (tensors["a"] + 1.0) * 2.0,
 )

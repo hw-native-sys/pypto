@@ -57,7 +57,7 @@ def _case(kernel, signed, buffer_ir):
         else:
             a = torch.eye(32, dtype=torch.bfloat16)
             b = torch.arange(512).reshape(32, 16).to(torch.bfloat16)
-        return a, b, torch.empty((16, 32), dtype=torch.float32)
+        return {"a": a, "b": b, "out": torch.empty((16, 32), dtype=torch.float32)}
 
     def golden(tensors):
         # Accumulate exact small integers independently of the device matmul path.

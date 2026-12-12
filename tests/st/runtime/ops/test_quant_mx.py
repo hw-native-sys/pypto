@@ -416,15 +416,15 @@ _FP4_AXIS1_REFERENCES = {
     *[
         st.case(
             _make_fp4_quant(axis, dtype, algorithm),
-            inputs=[
-                st.tensor(
+            inputs={
+                "src": st.tensor(
                     (16 if axis == 1 else 64, 64),
                     torch_dtype,
                     init=lambda axis=axis, torch_dtype=torch_dtype: _fp4_quant_source(axis, torch_dtype),
                 ),
-                _fp4_quant_output([16 if axis == 1 else 64, 32]),
-                _fp4_quant_output([1, 32 if axis == 1 else 128]),
-            ],
+                "out_quant": _fp4_quant_output([16 if axis == 1 else 64, 32]),
+                "out_scale": _fp4_quant_output([1, 32 if axis == 1 else 128]),
+            },
             name=f"fp4_quant_axis{axis}_{dtype}_{algorithm}",
             # Axis1 additionally gets the decode-side reference; see the class.
             golden=(_FP4_AXIS1_REFERENCES[dtype].golden if axis == 1 else _fp4_quant_golden(axis, algorithm)),
@@ -438,15 +438,15 @@ _FP4_AXIS1_REFERENCES = {
     ],
     st.case(
         _fp4_raw_quant,
-        inputs=[
-            st.tensor(
+        inputs={
+            "src": st.tensor(
                 (3, 64),
                 torch.bfloat16,
                 init=lambda: _fp4_quant_source(1, torch.bfloat16)[:3, :64].contiguous(),
             ),
-            _fp4_quant_output([3, 32]),
-            _fp4_quant_output([1, 6]),
-        ],
+            "out_quant": _fp4_quant_output([3, 32]),
+            "out_scale": _fp4_quant_output([1, 6]),
+        },
         name="fp4_quant_raw_small_rows",
         golden=_fp4_quant_golden(1, "ocp", raw=True),
         compare=_compare_quant_bytes,
@@ -454,8 +454,8 @@ _FP4_AXIS1_REFERENCES = {
     *[
         st.case(
             _make_fp4_raw_interleave(algorithm),
-            inputs=[
-                st.tensor(
+            inputs={
+                "src": st.tensor(
                     (128, 64),
                     torch.bfloat16,
                     init=lambda: torch.cat(
@@ -463,9 +463,9 @@ _FP4_AXIS1_REFERENCES = {
                         dim=1,
                     ).T.contiguous(),
                 ),
-                _fp4_quant_output([128, 32]),
-                _fp4_quant_output([2, 128]),
-            ],
+                "out_quant": _fp4_quant_output([128, 32]),
+                "out_scale": _fp4_quant_output([2, 128]),
+            },
             name=f"fp4_quant_raw_interleave_{algorithm}",
             golden=_fp4_quant_golden(0, algorithm, raw=True, interleave=True),
             compare=_compare_quant_bytes,
@@ -509,15 +509,15 @@ def _fp8_case(axis: int, dtype, torch_dtype, data_dtype, algorithm: str):
     elements = _fp8_scale_elements(src_shape)
     return st.case(
         _make_fp8_quant(axis, src_shape, dtype, algorithm),
-        inputs=[
-            st.tensor(
+        inputs={
+            "src": st.tensor(
                 src_shape,
                 torch_dtype,
                 init=lambda ax=axis, ss=src_shape, td=torch_dtype: _quant_inputs_and_golden(ax, ss, td)[0],
             ),
-            st.zeros(_fp8_case_shapes(axis, src_shape), pl.FP8E4M3FN),
-            st.zeros((1, elements), pl.FP8E8M0),
-        ],
+            "out_quant": st.zeros(_fp8_case_shapes(axis, src_shape), pl.FP8E4M3FN),
+            "out_scale": st.zeros((1, elements), pl.FP8E8M0),
+        },
         name=f"quant_mx_axis{axis}_{data_dtype.name.lower()}_{algorithm}",
         golden=_fp8_quant_golden(axis, src_shape, torch_dtype),
         compare=_compare_quant_bytes,

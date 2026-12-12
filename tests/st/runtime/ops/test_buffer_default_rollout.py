@@ -221,17 +221,17 @@ _KERNELS = (
         pytest.param(
             st.case(
                 _entry(kernel),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 32),
                         torch.float32,
                         init=lambda name=name: (
                             _make_input() - 0.75 if name in ("abs", "neg", "relu", "lrelu") else _make_input()
                         ),
                     ),
-                    st.tensor((16, 32), torch.float32, init=_make_rhs),
-                    st.full((16, 32), -777.0, torch.float32),
-                ],
+                    "b": st.tensor((16, 32), torch.float32, init=_make_rhs),
+                    "out": st.full((16, 32), -777.0, torch.float32),
+                },
                 name=f"buffer_default_{name}_{planner.name.lower()}",
                 golden=lambda tensors, fn=_GOLDENS[name]: fn(tensors["a"], tensors["b"]),
                 rtol=1e-4,
@@ -288,14 +288,14 @@ def _typed_golden(tensors):
         pytest.param(
             st.case(
                 _typed_entry,
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 32),
                         dtype,
                         init=lambda dtype=dtype: (torch.arange(512).reshape(16, 32) * 13 - 1777).to(dtype),
                     ),
-                    st.full((24, 48), -777, dtype),
-                ],
+                    "out": st.full((24, 48), -777, dtype),
+                },
                 name=f"buffer_partial_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
                 golden=_typed_golden,
                 rtol=0,
@@ -329,10 +329,10 @@ def _reciprocal_entry(a: pl.Tensor, out: pl.Out[pl.Tensor]):
         pytest.param(
             st.case(
                 _reciprocal_entry,
-                inputs=[
-                    st.tensor((16, 32), torch.float32, init=_make_input),
-                    st.full((32, 32), -777.0, torch.float32),
-                ],
+                inputs={
+                    "a": st.tensor((16, 32), torch.float32, init=_make_input),
+                    "out": st.full((32, 32), -777.0, torch.float32),
+                },
                 name=f"buffer_recip_live_input_{planner.name.lower()}",
                 golden=lambda tensors: torch.cat((tensors["a"].reciprocal(), tensors["a"])),
                 rtol=1e-5,
@@ -366,19 +366,19 @@ def _typed_mul(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
         pytest.param(
             st.case(
                 _entry(kernel),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 32),
                         dtype,
                         init=lambda dtype=dtype: (torch.arange(512).reshape(16, 32) % 29 - 14).to(dtype),
                     ),
-                    st.tensor(
+                    "b": st.tensor(
                         (16, 32),
                         dtype,
                         init=lambda dtype=dtype: (torch.arange(512).reshape(16, 32) % 17 + 1).to(dtype),
                     ),
-                    st.full((16, 32), -777, dtype),
-                ],
+                    "out": st.full((16, 32), -777, dtype),
+                },
                 name=f"buffer_{kernel.__name__}_{str(dtype).removeprefix('torch.')}_{planner.name.lower()}",
                 golden=lambda tensors, fn=golden: fn(tensors["a"], tensors["b"]),
                 rtol=0,
@@ -459,16 +459,16 @@ def _softmax_golden(tensors, valid):
         pytest.param(
             st.case(
                 kernel,
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         shape,
                         torch.float32,
                         init=lambda shape=shape: (
                             torch.randn(shape, generator=torch.Generator().manual_seed(19)) * 4
                         ),
                     ),
-                    st.full((2 * shape[0], shape[1]), -777.0, torch.float32),
-                ],
+                    "out": st.full((2 * shape[0], shape[1]), -777.0, torch.float32),
+                },
                 name=f"buffer_softmax_{name}_{planner.name.lower()}",
                 golden=lambda tensors, valid=valid: _softmax_golden(tensors, valid),
                 rtol=1e-4,
@@ -518,14 +518,14 @@ def _row_vector_golden(tensors):
         pytest.param(
             st.case(
                 _softmax_entry(_row_vector_states),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 64),
                         torch.float32,
                         init=lambda: torch.randn((16, 64), generator=torch.Generator().manual_seed(37)) + 4,
                     ),
-                    st.full((48, 64), -777.0, torch.float32),
-                ],
+                    "out": st.full((48, 64), -777.0, torch.float32),
+                },
                 name=f"buffer_row_vectors_{planner.name.lower()}",
                 golden=_row_vector_golden,
                 rtol=1e-4,
@@ -588,21 +588,21 @@ def _cast_select_golden(tensors, scalar, valid):
         pytest.param(
             st.case(
                 _cast_select_entry(scalar, valid),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (8, 64),
                         torch.float16,
                         init=lambda: ((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4,
                     ),
-                    st.tensor(
+                    "b": st.tensor(
                         (8, 64),
                         torch.float16,
                         init=lambda: torch.flip(
                             ((torch.arange(512).reshape(8, 64) % 17) - 8).half() / 4, [1]
                         ),
                     ),
-                    st.full((24, 64), -777.0, torch.float16),
-                ],
+                    "out": st.full((24, 64), -777.0, torch.float16),
+                },
                 name=f"buffer_cast_select_{'scalar' if scalar else 'tile'}_{valid[1]}_{planner.name.lower()}",
                 golden=lambda tensors, scalar=scalar, valid=valid: _cast_select_golden(
                     tensors, scalar, valid
@@ -655,10 +655,10 @@ def _half_rounding_golden(tensors, valid):
         pytest.param(
             st.case(
                 _half_rounding_entry(valid, mode),
-                inputs=[
-                    st.tensor((8, 64), torch.float32, init=_half_rounding_data),
-                    st.full((8, 64), -777.0, torch.float16),
-                ],
+                inputs={
+                    "a": st.tensor((8, 64), torch.float32, init=_half_rounding_data),
+                    "out": st.full((8, 64), -777.0, torch.float16),
+                },
                 name=f"buffer_half_rounding_{mode}_{valid[1]}_{planner.name.lower()}",
                 golden=lambda tensors, valid=valid: _half_rounding_golden(tensors, valid),
                 rtol=0,
@@ -704,17 +704,17 @@ def _indexed_gather_golden(tensors):
         pytest.param(
             st.case(
                 _indexed_gather_entry(),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (8, 64), dtype, init=lambda dtype=dtype: torch.arange(512).reshape(8, 64).to(dtype)
                     ),
-                    st.tensor(
+                    "idx": st.tensor(
                         (4, 32),
                         torch.int32,
                         init=lambda: ((torch.arange(128).reshape(4, 32) * 37) % 512).to(torch.int32),
                     ),
-                    st.full((12, 64), -777, dtype),
-                ],
+                    "out": st.full((12, 64), -777, dtype),
+                },
                 name=f"buffer_indexed_gather_{dtype}_{planner.name.lower()}",
                 golden=_indexed_gather_golden,
                 rtol=0,
@@ -777,18 +777,18 @@ def _indexed_scatter_golden(tensors, valid):
         pytest.param(
             st.case(
                 _indexed_scatter_entry(valid),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (8, 64), torch.float32, init=lambda: -torch.arange(1, 513).reshape(8, 64).float()
                     ),
-                    st.arange(1, 129, dtype=torch.float32, shape=(4, 32)),
-                    st.tensor(
+                    "values": st.arange(1, 129, dtype=torch.float32, shape=(4, 32)),
+                    "idx": st.tensor(
                         (4, 32),
                         torch.int32,
                         init=lambda: ((torch.arange(128).reshape(4, 32) // 2 * 7) % 512).to(torch.int32),
                     ),
-                    st.full((20, 64), -777.0, torch.float32),
-                ],
+                    "out": st.full((20, 64), -777.0, torch.float32),
+                },
                 name=f"buffer_indexed_scatter_{valid[1]}_{planner.name.lower()}",
                 golden=lambda tensors, valid=valid: _indexed_scatter_golden(tensors, valid),
                 rtol=0,
@@ -829,18 +829,18 @@ def _tensor_scatter_golden(tensors):
         pytest.param(
             st.case(
                 _tensor_scatter_entry(),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "base": st.tensor(
                         (1, 64), torch.float32, init=lambda: -torch.arange(1, 65).reshape(1, 64).float()
                     ),
-                    st.tensor(
+                    "index": st.tensor(
                         (1, 32),
                         torch.int32,
                         init=lambda: (torch.arange(32).reshape(1, 32) // 2 * 3).to(torch.int32),
                     ),
-                    st.arange(1, 33, dtype=torch.float32, shape=(1, 32)),
-                    st.empty((1, 64), torch.float32),
-                ],
+                    "values": st.arange(1, 33, dtype=torch.float32, shape=(1, 32)),
+                    "out": st.empty((1, 64), torch.float32),
+                },
                 name=f"buffer_tensor_scatter_{planner.name.lower()}",
                 golden=_tensor_scatter_golden,
                 rtol=0,
@@ -915,8 +915,8 @@ def _compare_gather_golden(tensors):
         pytest.param(
             st.case(
                 _compare_gather_entry(full_match, dtype),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (8, 128),
                         torch_dtype,
                         init=lambda dtype=dtype, torch_dtype=torch_dtype, full_match=full_match: (
@@ -925,11 +925,11 @@ def _compare_gather_golden(tensors):
                             else torch.arange(1024).reshape(8, 128) % 5
                         ).to(torch_dtype),
                     ),
-                    st.full((8, 128), -777, torch.int32),
-                    st.full((1, 8), -777, torch.int32),
-                    st.full((8, 128), -777, torch_dtype),
-                    st.full((8, 128), -777.0, torch.float32),
-                ],
+                    "indices_out": st.full((8, 128), -777, torch.int32),
+                    "counts_out": st.full((1, 8), -777, torch.int32),
+                    "live_out": st.full((8, 128), -777, torch_dtype),
+                    "temporary_out": st.full((8, 128), -777.0, torch.float32),
+                },
                 name=f"buffer_compare_gather_{torch_dtype}_{full_match}_{planner.name.lower()}",
                 golden=_compare_gather_golden,
                 rtol=0,
@@ -997,15 +997,15 @@ def _row_compute_golden(tensors, valid):
         pytest.param(
             st.case(
                 _row_compute_entry(valid),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 64),
                         torch.float32,
                         init=lambda: torch.rand((16, 64), generator=torch.Generator().manual_seed(28)) * 0.02
                         + 0.99,
                     ),
-                    st.full((80, 64), -777.0, torch.float32),
-                ],
+                    "out": st.full((80, 64), -777.0, torch.float32),
+                },
                 name=f"buffer_row_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
                 golden=lambda tensors, valid=valid: _row_compute_golden(tensors, valid),
                 rtol=1e-4,
@@ -1042,11 +1042,11 @@ def _transpose_compute_entry(shape):
         pytest.param(
             st.case(
                 _transpose_compute_entry(shape),
-                inputs=[
-                    st.arange(shape[0] * shape[1], dtype=torch.float32, shape=shape),
-                    st.zeros((shape[1], shape[0]), torch.float32),
-                    st.zeros(shape, torch.float32),
-                ],
+                inputs={
+                    "a": st.arange(shape[0] * shape[1], dtype=torch.float32, shape=shape),
+                    "out": st.zeros((shape[1], shape[0]), torch.float32),
+                    "old": st.zeros(shape, torch.float32),
+                },
                 name=f"buffer_transpose_compute_{shape[0]}_{shape[1]}_{planner.name.lower()}_{enabled}",
                 golden=lambda tensors: {"out": tensors["a"].T.contiguous(), "old": tensors["a"]},
                 rtol=0,
@@ -1118,15 +1118,15 @@ def _column_compute_golden(tensors, valid):
         pytest.param(
             st.case(
                 _column_compute_entry(valid),
-                inputs=[
-                    st.tensor(
+                inputs={
+                    "a": st.tensor(
                         (16, 64),
                         torch.float32,
                         init=lambda: torch.rand((16, 64), generator=torch.Generator().manual_seed(29)) * 0.02
                         + 0.99,
                     ),
-                    st.full((112, 64), -777.0, torch.float32),
-                ],
+                    "out": st.full((112, 64), -777.0, torch.float32),
+                },
                 name=f"buffer_column_compute_{valid[0]}_{valid[1]}_{planner.name.lower()}_{enabled}",
                 golden=lambda tensors, valid=valid: _column_compute_golden(tensors, valid),
                 rtol=1e-4,

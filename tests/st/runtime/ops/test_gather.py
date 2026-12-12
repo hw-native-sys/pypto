@@ -1143,15 +1143,17 @@ def _flat_gather_case(mode, dtype):
 
     return st.case(
         kernel,
-        inputs=[
-            st.tensor(shape, dtype, init=lambda m=mode, dt=dtype, s=shape: _make_flat_gather_src(m, dt, s)),
-            st.tensor(
+        inputs={
+            "src": st.tensor(
+                shape, dtype, init=lambda m=mode, dt=dtype, s=shape: _make_flat_gather_src(m, dt, s)
+            ),
+            "idx": st.tensor(
                 (2, 32),
                 torch.int32,
                 init=lambda m=mode, dt=dtype, s=shape, lim=limit: _make_flat_gather_idx(m, dt, s, lim),
             ),
-            st.zeros((2, 32), dtype),
-        ],
+            "out": st.zeros((2, 32), dtype),
+        },
         name=f"flat_gather_{mode}_{str(dtype).removeprefix('torch.')}",
         golden=golden,
         rtol=0,
@@ -1191,13 +1193,13 @@ def _flat_gather_partial_case(local_source):
 
     return st.case(
         partial_gather,
-        inputs=[
-            st.arange(256, dtype=torch.float32, shape=(4, 64)),
-            st.tensor(
+        inputs={
+            "src": st.arange(256, dtype=torch.float32, shape=(4, 64)),
+            "idx": st.tensor(
                 (2, 32), torch.int32, init=lambda: torch.arange(64, dtype=torch.int32).reshape(2, 32) * 3
             ),
-            st.full((2, 32), -123, torch.float32),
-        ],
+            "out": st.full((2, 32), -123, torch.float32),
+        },
         name=f"flat_gather_partial_local{local_source}",
         golden=golden,
         rtol=0,
@@ -1244,11 +1246,13 @@ def _flat_gather_narrow_case(valid_shape, dtype, computed_index):
 
     return st.case(
         narrow_gather,
-        inputs=[
-            st.tensor((256,), dtype, init=lambda dt=dtype: torch.arange(256, dtype=torch.int32).to(dt)),
-            st.tensor(shape, torch.int32, init=_make_narrow_idx),
-            st.full(shape, -123, dtype),
-        ],
+        inputs={
+            "src": st.tensor(
+                (256,), dtype, init=lambda dt=dtype: torch.arange(256, dtype=torch.int32).to(dt)
+            ),
+            "idx": st.tensor(shape, torch.int32, init=_make_narrow_idx),
+            "out": st.full(shape, -123, dtype),
+        },
         name=f"flat_gather_narrow_{valid_rows}x{valid_cols}_{str(dtype).removeprefix('torch.')}_computed{computed_index}",
         golden=golden,
         rtol=0,

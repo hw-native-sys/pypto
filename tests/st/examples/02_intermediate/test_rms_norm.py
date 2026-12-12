@@ -25,21 +25,28 @@ EPS = 1e-5
 
 def _rms_norm_case():
     """RMSNorm with 32x64 input: normalize by RMS across hidden dim, then scale by gamma."""
-    p = rms_norm.param_names
+
+    def _seeded_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+        gen = torch.Generator().manual_seed(0)
+        return (
+            torch.randn((32, HIDDEN_SIZE), dtype=torch.float32, generator=gen),
+            torch.randn((1, HIDDEN_SIZE), dtype=torch.float32, generator=gen),
+        )
 
     def golden(t):
-        x, gamma = t[p[0]], t[p[1]]
+        x, gamma = t["x"], t["gamma"]
         mean_sq = (x**2).sum(dim=-1, keepdim=True) / HIDDEN_SIZE
         rms = torch.sqrt(mean_sq + EPS)
         return (x / rms) * gamma
 
     return st.case(
         rms_norm,
-        inputs=[
-            st.randn((32, HIDDEN_SIZE), torch.float32, seed=0),
-            st.randn((1, HIDDEN_SIZE), torch.float32, seed=1),
-            st.zeros((32, HIDDEN_SIZE), torch.float32),
-        ],
+        inputs={
+            "x": st.tensor((32, HIDDEN_SIZE), torch.float32),
+            "gamma": st.tensor((1, HIDDEN_SIZE), torch.float32),
+            ("x", "gamma"): _seeded_inputs,
+            "output": st.zeros((32, HIDDEN_SIZE), torch.float32),
+        },
         name="rms_norm_core",
         golden=golden,
     )

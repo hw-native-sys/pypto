@@ -47,7 +47,14 @@ def _cases():
             left = torch.tensor([[0.5], [-1.0], [1.0], [1.5], [2.0]])
             right = torch.tensor([[2.0], [1.0], [-2.0], [0.5], [0.25]])
             factor = torch.tensor([[0.5], [-1.0], [1.0], [2.0], [1.0]])
-            return [src, left, right, factor, torch.empty_like(src, dtype=torch.int8), n_val]
+            return {
+                "src": src,
+                "left": left,
+                "right": right,
+                "factor": factor,
+                "out": torch.empty_like(src, dtype=torch.int8),
+                "n": n_val,
+            }
 
         def _golden(t, n_val=n):
             selected = t["left"] * 2.0 if n_val else t["right"]
@@ -104,7 +111,13 @@ def _window_cases():
             src = (torch.arange(5 * 64, dtype=torch.float32).reshape(5, 64) % 31) - 15
             table = ((torch.arange(64, dtype=torch.float32).reshape(8, 8) % 13) - 6) * 0.125
             fallback = torch.tensor([[2.0], [-1.0], [0.5], [1.0], [1.5]])
-            return [src, table, fallback, torch.empty_like(src, dtype=torch.int8), n_val]
+            return {
+                "src": src,
+                "table": table,
+                "fallback": fallback,
+                "out": torch.empty_like(src, dtype=torch.int8),
+                "n": n_val,
+            }
 
         def _golden(t, n_val=n):
             column = 2.0 * t["table"][2:7, 3:4]

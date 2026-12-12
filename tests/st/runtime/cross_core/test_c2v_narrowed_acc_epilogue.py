@@ -448,8 +448,14 @@ def _split_case(kernel, valid_rows: int, name: str, *, runtime_extent: bool = Fa
 
     def build_inputs():
         x, w = _split_operands(128)
-        extent = (torch.tensor([valid_rows], dtype=torch.int32),) if runtime_extent else ()
-        return (x, w, *extent, torch.zeros(M_TILE, N_TILE, dtype=torch.float32))
+        result: dict[str, torch.Tensor] = {
+            "x": x,
+            "w": w,
+            "out": torch.zeros(M_TILE, N_TILE, dtype=torch.float32),
+        }
+        if runtime_extent:
+            result["valid_rows"] = torch.tensor([valid_rows], dtype=torch.int32)
+        return result
 
     def golden(tensors):
         expected = torch.zeros(M_TILE, N_TILE, dtype=torch.float32)

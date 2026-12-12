@@ -534,7 +534,7 @@ def _offset_batch_matmul_case(batch_shape: list[int], m: int, k: int, n: int, pl
         a = torch.randint(-3, 4, a_shape, generator=generator).float()
         b = torch.randint(-3, 4, b_shape, generator=generator).float()
         c = torch.full(output_shape, -12345.0)
-        return [a, b, c]
+        return {"a": a, "b": b, "c": c}
 
     window = tuple(slice(1, size + 1) for size in batch_shape) + (slice(16, m + 16), slice(32, n + 32))
 

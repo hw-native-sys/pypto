@@ -377,7 +377,10 @@ def _c2v_receive_wrap_case(dynamic_wait):
     name = "c2v_receive_wrap_dynamic_wait" if dynamic_wait else "c2v_receive_wrap_plain"
     return st.case(
         main,
-        inputs=[st.randn((48, 16), torch.float16, seed=0), st.zeros((48, 16), torch.float32)],
+        inputs={
+            "x": st.randn((48, 16), torch.float16, seed=0),
+            "out": st.zeros((48, 16), torch.float32),
+        },
         name=name,
         golden=golden,
     )
@@ -996,11 +999,11 @@ def _l2_hint_case(load_hint, store_hint, planner):
     return pytest.param(
         st.case(
             hinted_add,
-            inputs=lambda: (
-                (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float(),
-                (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float(),
-                torch.full((64, 32), float("nan"), dtype=torch.float32),
-            ),
+            inputs=lambda: {
+                "x": (torch.arange(64 * 32).reshape(64, 32) % 127 - 63).float(),
+                "y": (torch.arange(64 * 32).reshape(64, 32) % 31 - 15).float(),
+                "out": torch.full((64, 32), float("nan"), dtype=torch.float32),
+            },
             name=f"l2_{load_hint.name}_{store_hint.name}_{planner.name}",
             golden=lambda tensors: tensors["x"] + tensors["y"],
             rtol=0.0,
@@ -1054,14 +1057,14 @@ def _scope_rebind_case(policy, planner, explicit_default):
     name = f"l2_scope_rebind_{policy.name}_{explicit_default}_{planner.name}"
     case = st.case(
         scoped_rebind,
-        inputs=[
-            st.tensor(
+        inputs={
+            "x": st.tensor(
                 (32, 32),
                 torch.float32,
                 init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
             ),
-            st.full((32, 32), float("nan"), torch.float32),
-        ],
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * 4,
         rtol=0.0,
@@ -1143,15 +1146,17 @@ def _scope_conditional_rebind_case(policy, planner, take_then):
     factor = 4 if take_then else 6
     case = st.case(
         scoped_conditional_rebind,
-        inputs=[
-            st.tensor(
+        inputs={
+            "x": st.tensor(
                 (32, 32),
                 torch.float32,
                 init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
             ),
-            st.tensor((1,), torch.int32, init=lambda: torch.tensor([int(take_then)], dtype=torch.int32)),
-            st.full((32, 32), float("nan"), torch.float32),
-        ],
+            "flags": st.tensor(
+                (1,), torch.int32, init=lambda: torch.tensor([int(take_then)], dtype=torch.int32)
+            ),
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * factor,
         rtol=0.0,
@@ -1226,15 +1231,15 @@ def _scope_loop_rebind_case(policy, planner, explicit_default, use_while, steps)
     name = f"l2_scope_loop_{kind}_{steps}_{policy.name}_{explicit_default}_{planner.name}"
     case = st.case(
         scoped_loop_rebind,
-        inputs=[
-            st.tensor(
+        inputs={
+            "x": st.tensor(
                 (32, 32),
                 torch.float32,
                 init=lambda: (torch.arange(32 * 32).reshape(32, 32) % 127 - 63).float(),
             ),
-            st.tensor((1,), torch.int32, init=lambda: torch.tensor([steps], dtype=torch.int32)),
-            st.full((32, 32), float("nan"), torch.float32),
-        ],
+            "counts": st.tensor((1,), torch.int32, init=lambda: torch.tensor([steps], dtype=torch.int32)),
+            "out": st.full((32, 32), float("nan"), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["x"] * (4 + 2 * steps),
         rtol=0.0,
@@ -1304,15 +1309,15 @@ def _acc_store_cache_case(policy, planner, quantized, with_relu):
     name = f"l2_acc_{policy.name}_quant{quantized}_relu{with_relu}_{planner.name}"
     case = st.case(
         acc_writeback,
-        inputs=[
-            st.tensor(
+        inputs={
+            "x": st.tensor(
                 (16, 64), torch.float16, init=lambda: (torch.arange(16 * 64).reshape(16, 64) % 7 - 3).half()
             ),
-            st.tensor(
+            "y": st.tensor(
                 (32, 64), torch.float16, init=lambda: (torch.arange(32 * 64).reshape(32, 64) % 5 - 2).half()
             ),
-            st.full((16, 32), float("nan"), torch.float16),
-        ],
+            "out": st.full((16, 32), float("nan"), torch.float16),
+        },
         name=name,
         golden=golden,
         rtol=0.0,
@@ -1410,7 +1415,7 @@ def _direct_push_case(final: bool, *, bf16: bool = False):
         a = torch.arange(1, 65, dtype=torch.bfloat16).reshape(64, 1).expand(64, 64).contiguous()
         b = torch.arange(1, 129, dtype=torch.bfloat16).expand(64, 128).contiguous()
         out = torch.zeros(64, 128, dtype=torch.bfloat16 if bf16 else torch.float32)
-        return a, b, out
+        return {"a": a, "b": b, "out": out}
 
     def golden(tensors):
         product = tensors["a"].float() @ tensors["b"].float()
@@ -1524,7 +1529,13 @@ def _quantized_peer_case():
         coefficient = torch.tensor([0.5], dtype=torch.float32)
         factors[0, 0] = -0.25  # TINSERT reads word zero as its scalar control. TEXTRACT starts at word 32.
         words = factors.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-        return a, b, coefficient, words, torch.zeros(64, 64, dtype=torch.float16)
+        return {
+            "a": a,
+            "b": b,
+            "coefficient": coefficient,
+            "words": words,
+            "out": torch.zeros(64, 64, dtype=torch.float16),
+        }
 
     def golden(tensors):
         factors = (torch.arange(128, dtype=torch.float32) + 1).reshape(1, 128) / 64
@@ -1666,7 +1677,7 @@ def _layout_writeback(
         out = torch.zeros(
             2 * rows, cols, dtype=torch.int32 if integer else (torch.float32 if split else torch.float16)
         )
-        return a, b, out
+        return {"a": a, "b": b, "out": out}
 
     def packed(values):
         if layout == "dn":

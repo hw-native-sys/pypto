@@ -43,15 +43,15 @@ def _case():
         data = (torch.arange(8 * 64).reshape(8, 64).float() % 17) - 8
         coeff = torch.tensor([1.0, 0.5, 0.25, -1.5, 2.0, -2.0, 4.0, 1.5]).reshape(8, 1)
         sentinel = torch.arange(8, dtype=torch.float32).reshape(8, 1) - 701
-        return [
-            table,
-            factor,
-            data,
-            coeff,
-            sentinel.clone(),
-            sentinel.clone(),
-            torch.empty_like(data, dtype=torch.int8),
-        ]
+        return {
+            "table": table,
+            "factor": factor,
+            "data": data,
+            "coeff": coeff,
+            "result": sentinel.clone(),
+            "direct": sentinel.clone(),
+            "codes": torch.empty_like(data, dtype=torch.int8),
+        }
 
     def golden(t):
         sentinel = torch.arange(8, dtype=torch.float32).reshape(8, 1) - 701

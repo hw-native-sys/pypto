@@ -352,7 +352,10 @@ def _masked_convert_case(
     name = f"masked_convert_{dtype}" if source == pl.FP32 else f"masked_convert_{source}_to_{dtype}"
     return st.case(
         entry,
-        inputs=[st.tensor((1, lanes), torch_source, init=_make_src), st.full((1, lanes), -1, torch_dtype)],
+        inputs={
+            "src": st.tensor((1, lanes), torch_source, init=_make_src),
+            "out": st.full((1, lanes), -1, torch_dtype),
+        },
         name=name,
         golden=golden,
         rtol=0,

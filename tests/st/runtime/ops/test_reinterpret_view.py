@@ -292,12 +292,12 @@ def _packed_fp4_alias_cases():
         pytest.param(
             st.case(
                 _packed_fp4_alias_entry,
-                inputs=[
-                    st.tensor((16, 64), torch.float4_e2m1fn_x2, init=_packed_fp4_source),
-                    st.empty((8, 256), torch.bfloat16),
-                    byte_dtype,
-                    tensor_surface,
-                ],
+                inputs={
+                    "data": st.tensor((16, 64), torch.float4_e2m1fn_x2, init=_packed_fp4_source),
+                    "output": st.empty((8, 256), torch.bfloat16),
+                    "BYTE_DTYPE": byte_dtype,
+                    "TENSOR_SURFACE": tensor_surface,
+                },
                 name=(
                     f"fp4_byte_reshape_{byte_dtype}_"
                     f"{'tensor' if tensor_surface else 'tile'}_{_planner_tag(planner)}"
@@ -349,12 +349,12 @@ def _empty_extent_cases():
             yield pytest.param(
                 st.case(
                     empty_extent_reinterpret,
-                    inputs=[
-                        st.arange(256, dtype=torch.float32, shape=(16, 16)),
-                        st.full((16, 32), -7.0, torch.float32),
-                        rows,
-                        cols,
-                    ],
+                    inputs={
+                        "x": st.arange(256, dtype=torch.float32, shape=(16, 16)),
+                        "out": st.full((16, 32), -7.0, torch.float32),
+                        "rows": rows,
+                        "cols": cols,
+                    },
                     name=f"empty_extent_reinterpret_{planner.name}_{rows}x{cols}",
                     golden=lambda tensors, r=rows, c=cols: _empty_extent_golden(tensors, r, c),
                 ),
@@ -431,14 +431,14 @@ def _static_sliced_extent_cases():
             yield pytest.param(
                 st.case(
                     static_sliced_extent_reinterpret,
-                    inputs=[
-                        st.arange(256, dtype=torch.float32, shape=(16, 16)),
-                        st.full((8, 32), -7.0, torch.float32),
-                        rows,
-                        cols,
-                        inferred_valid,
-                        consume_slice,
-                    ],
+                    inputs={
+                        "x": st.arange(256, dtype=torch.float32, shape=(16, 16)),
+                        "out": st.full((8, 32), -7.0, torch.float32),
+                        "rows": rows,
+                        "cols": cols,
+                        "inferred_valid": inferred_valid,
+                        "consume_slice": consume_slice,
+                    },
                     name=f"static_sliced_extent_{planner.name}_{buffer_ir}_{inferred_valid}_{consume_slice}_{rows}x{cols}",
                     golden=lambda tensors, r=rows, c=cols, cs=consume_slice: _static_sliced_golden(
                         tensors, r, c, cs
@@ -468,14 +468,14 @@ def _sliced_extent_cases():
             yield pytest.param(
                 st.case(
                     sliced_extent_reinterpret,
-                    inputs=[
-                        st.arange(256, dtype=torch.float32, shape=(16, 16)),
-                        st.full((8, 32), -7.0, torch.float32),
-                        rows,
-                        cols,
-                        8,
-                        inferred_valid,
-                    ],
+                    inputs={
+                        "x": st.arange(256, dtype=torch.float32, shape=(16, 16)),
+                        "out": st.full((8, 32), -7.0, torch.float32),
+                        "rows": rows,
+                        "cols": cols,
+                        "offset": 8,
+                        "inferred_valid": inferred_valid,
+                    },
                     name=f"sliced_extent_reinterpret_{planner.name}_{buffer_ir}_{inferred_valid}_{rows}x{cols}",
                     golden=lambda tensors, r=rows, c=cols: _sliced_extent_golden(tensors, r, c),
                 ),

@@ -100,12 +100,16 @@ def vector_slot_pingpong(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor], tri
             pl.store(s, [i * TR, 0], out)
 
 
-def _make_acc_pingpong_inputs() -> list[torch.Tensor]:
+def _make_acc_pingpong_inputs() -> dict[str, torch.Tensor]:
+    # Draw `a`, `a2`, `b` sequentially from one seed-0 generator so slot 0 and slot 1 see distinct operands.
     gen = torch.Generator().manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.float32, generator=gen)
-    a2 = torch.randn(M, K, dtype=torch.float32, generator=gen)
-    b = torch.randn(K, N, dtype=torch.float32, generator=gen)
-    return [a, a2, b, torch.zeros((M, N), dtype=torch.float32), torch.zeros((M, N), dtype=torch.float32)]
+    return {
+        "a": torch.randn(M, K, dtype=torch.float32, generator=gen),
+        "a2": torch.randn(M, K, dtype=torch.float32, generator=gen),
+        "b": torch.randn(K, N, dtype=torch.float32, generator=gen),
+        "out1": torch.zeros((M, N), dtype=torch.float32),
+        "out2": torch.zeros((M, N), dtype=torch.float32),
+    }
 
 
 def _acc_pingpong_case():
@@ -125,11 +129,12 @@ def _acc_pingpong_case():
     )
 
 
-def _draw_vec_ab(rows: int, which: int) -> torch.Tensor:
+def _seeded_vec_ab(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw ``a`` then ``b`` sequentially from one seed-0 generator so ``a != b``."""
     gen = torch.Generator().manual_seed(0)
     a = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
     b = torch.randn(rows, TC, dtype=torch.float32, generator=gen)
-    return (a, b)[which]
+    return a, b
 
 
 def _vec_pingpong_case(trips=NT):
@@ -137,12 +142,14 @@ def _vec_pingpong_case(trips=NT):
     rows = TR * trips
     return st.case(
         vector_slot_pingpong,
-        inputs=[
-            st.tensor((rows, TC), torch.float32, init=lambda r=rows: _draw_vec_ab(r, 0)),
-            st.tensor((rows, TC), torch.float32, init=lambda r=rows: _draw_vec_ab(r, 1)),
-            st.zeros((rows, TC), torch.float32),
-            trips,
-        ],
+        inputs={
+            "a": st.tensor((rows, TC), torch.float32),
+            "b": st.tensor((rows, TC), torch.float32),
+            # Joint factory draws `a` then `b` once from seed 0 so `a + b` differs from `b + b`.
+            ("a", "b"): lambda r=rows: _seeded_vec_ab(r),
+            "out": st.zeros((rows, TC), torch.float32),
+            "trips": trips,
+        },
         name="vector_slot_pingpong" if trips == NT else "vector_slot_pingpong_odd",
         golden=lambda tensors: tensors["a"] + tensors["b"],
         rtol=1e-3,

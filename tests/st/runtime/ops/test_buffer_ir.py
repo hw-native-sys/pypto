@@ -56,11 +56,11 @@ _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.Mem
         pytest.param(
             st.case(
                 _buffer_entry,
-                inputs=[
-                    st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
-                    st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
-                    st.full((_ROWS, _COLS), -777.0, torch.float32),
-                ],
+                inputs={
+                    "a": st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
+                    "b": st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
+                    "out": st.full((_ROWS, _COLS), -777.0, torch.float32),
+                },
                 name=f"buffer_arithmetic_{planner.name.lower()}",
                 golden=lambda tensors: (tensors["a"] + tensors["b"]) * tensors["b"],
                 rtol=1e-6,
@@ -272,13 +272,13 @@ _CUBE_TYPES = [(torch.float16, torch.float32), (torch.bfloat16, torch.float32), 
         pytest.param(
             st.case(
                 _cube_twice_entry,
-                inputs=[
-                    st.tensor((_M, _K), operand, init=lambda operand=operand: _operand(_M, _K, operand)),
-                    st.tensor(
+                inputs={
+                    "a": st.tensor((_M, _K), operand, init=lambda operand=operand: _operand(_M, _K, operand)),
+                    "b": st.tensor(
                         (_K, _N), operand, init=lambda operand=operand: _operand(_K, _N, operand, modulus=5)
                     ),
-                    st.full((_M, _N), -777, accumulator),
-                ],
+                    "out": st.full((_M, _N), -777, accumulator),
+                },
                 name=f"buffer_cube_twice_{str(operand).split('.')[1]}_{planner.name.lower()}",
                 golden=lambda tensors, accumulator=accumulator: 2
                 * _product(tensors["a"], tensors["b"], accumulator),
@@ -303,13 +303,13 @@ def test_public_buffer_matmul_and_accumulate(case_run, request):
         pytest.param(
             st.case(
                 _cube_k_loop_entry,
-                inputs=[
-                    st.tensor((16, 64), torch.float32, init=lambda: _operand(16, 64, torch.float32)),
-                    st.tensor(
+                inputs={
+                    "a": st.tensor((16, 64), torch.float32, init=lambda: _operand(16, 64, torch.float32)),
+                    "b": st.tensor(
                         (64, 16), torch.float32, init=lambda: _operand(64, 16, torch.float32, modulus=5)
                     ),
-                    st.full((16, 16), -777.0, torch.float32),
-                ],
+                    "out": st.full((16, 16), -777.0, torch.float32),
+                },
                 name=f"buffer_cube_init_cond_{planner.name.lower()}",
                 golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
                 rtol=0,
@@ -332,15 +332,19 @@ def test_public_buffer_runtime_init_cond_overwrites_then_accumulates(case_run, r
         pytest.param(
             st.case(
                 _auto_tiled_entry,
-                inputs=[
-                    st.tensor(
-                        (128, 512), torch.bfloat16, init=lambda: _operand(128, 512, torch.bfloat16, modulus=5)
+                inputs={
+                    "a": st.tensor(
+                        (128, 512),
+                        torch.bfloat16,
+                        init=lambda: _operand(128, 512, torch.bfloat16, modulus=5),
                     ),
-                    st.tensor(
-                        (512, 128), torch.bfloat16, init=lambda: _operand(512, 128, torch.bfloat16, modulus=3)
+                    "b": st.tensor(
+                        (512, 128),
+                        torch.bfloat16,
+                        init=lambda: _operand(512, 128, torch.bfloat16, modulus=3),
                     ),
-                    st.full((128, 128), -777.0, torch.float32),
-                ],
+                    "out": st.full((128, 128), -777.0, torch.float32),
+                },
                 name=f"buffer_cube_auto_tiled_{planner.name.lower()}",
                 golden=lambda tensors: _product(tensors["a"], tensors["b"], torch.float32),
                 rtol=0,
@@ -354,13 +358,15 @@ def test_public_buffer_runtime_init_cond_overwrites_then_accumulates(case_run, r
         pytest.param(
             st.case(
                 _transposed_entry,
-                inputs=[
-                    st.tensor((16, 128), torch.bfloat16, init=lambda: _operand(16, 128, torch.bfloat16)),
-                    st.tensor(
-                        (128, 128), torch.bfloat16, init=lambda: _operand(128, 128, torch.bfloat16, modulus=5)
+                inputs={
+                    "q": st.tensor((16, 128), torch.bfloat16, init=lambda: _operand(16, 128, torch.bfloat16)),
+                    "k": st.tensor(
+                        (128, 128),
+                        torch.bfloat16,
+                        init=lambda: _operand(128, 128, torch.bfloat16, modulus=5),
                     ),
-                    st.full((16, 128), -777.0, torch.float32),
-                ],
+                    "out": st.full((16, 128), -777.0, torch.float32),
+                },
                 name=f"buffer_cube_b_trans_{planner.name.lower()}",
                 golden=lambda tensors: _product(tensors["q"], tensors["k"].T, torch.float32),
                 rtol=0,
@@ -427,16 +433,16 @@ def _wider_golden(tensors, overwrite: bool) -> torch.Tensor:
         pytest.param(
             st.case(
                 entry,
-                inputs=[
-                    st.tensor((16, 16), torch.float16, init=lambda: _operand(16, 16, torch.float16)),
-                    st.tensor(
+                inputs={
+                    "lhs": st.tensor((16, 16), torch.float16, init=lambda: _operand(16, 16, torch.float16)),
+                    "seed": st.tensor(
                         (16, 32), torch.float16, init=lambda: _operand(16, 32, torch.float16, modulus=5)
                     ),
-                    st.tensor(
+                    "partial": st.tensor(
                         (16, 32), torch.float16, init=lambda: _operand(16, 32, torch.float16, modulus=3)
                     ),
-                    st.full((16, 32), -777.0, torch.float32),
-                ],
+                    "out": st.full((16, 32), -777.0, torch.float32),
+                },
                 name=f"buffer_cube_wider_{label}_{planner.name.lower()}",
                 golden=lambda tensors, overwrite=overwrite: _wider_golden(tensors, overwrite),
                 rtol=0,
@@ -583,10 +589,10 @@ def _view_case(entry, name, golden, planner):
     return pytest.param(
         st.case(
             entry,
-            inputs=[
-                st.tensor((64, 64), torch.float32, init=_make_view_input),
-                st.full((64, 64), -777.0, torch.float32),
-            ],
+            inputs={
+                "x": st.tensor((64, 64), torch.float32, init=_make_view_input),
+                "out": st.full((64, 64), -777.0, torch.float32),
+            },
             name=f"buffer_{name}_{planner.name.lower()}",
             golden=golden,
             rtol=0,

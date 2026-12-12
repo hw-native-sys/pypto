@@ -21,16 +21,15 @@ from harness import st
 
 def _add_case():
     """Element-wise addition: c = a + b."""
-    p = tile_add.param_names
     return st.case(
         tile_add,
-        inputs=[
-            st.full((128, 128), 2.0, torch.float32),
-            st.full((128, 128), 3.0, torch.float32),
-            st.zeros((128, 128), torch.float32),
-        ],
+        inputs={
+            "a": st.full((128, 128), 2.0, torch.float32),
+            "b": st.full((128, 128), 3.0, torch.float32),
+            "c": st.zeros((128, 128), torch.float32),
+        },
         name="hello_world_add",
-        golden=lambda t: t[p[0]] + t[p[1]],
+        golden=lambda t: t["a"] + t["b"],
     )
 
 

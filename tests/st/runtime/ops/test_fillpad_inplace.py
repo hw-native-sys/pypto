@@ -68,10 +68,10 @@ def _fillpad_cases():
     ):
         yield st.case(
             kernel,
-            inputs=[
-                st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
-                st.empty((64, 64), torch.float32),
-            ],
+            inputs={
+                "x": st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
+                "out": st.empty((64, 64), torch.float32),
+            },
             name=f"fillpad_inplace_{mode}",
             golden=lambda tensors, value=value: _fillpad_golden(tensors, value),
         )
@@ -164,14 +164,16 @@ def _fillpad_narrow_cases():
             kind = "same_mode"
         else:
             kind = "branch" if kernel is fillpad_branch_then_narrow else "dynamic" if dynamic else "static"
-        scalar_args = bounds if dynamic else ()
+        case_inputs: dict[str, object] = {
+            "x": st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
+            "out": st.empty((64, 64), torch.float32),
+        }
+        if dynamic:
+            case_inputs["rows"] = rows
+            case_inputs["cols"] = cols
         yield st.case(
             kernel,
-            inputs=[
-                st.arange(1, 48 * 64 + 1, dtype=torch.float32, shape=(48, 64)),
-                st.empty((64, 64), torch.float32),
-                *scalar_args,
-            ],
+            inputs=case_inputs,
             name=f"fillpad_after_{kind}_narrow_{rows}x{cols}",
             golden=lambda tensors, r=rows, c=cols, fv=fill_value: _fillpad_narrow_golden(tensors, r, c, fv),
         )

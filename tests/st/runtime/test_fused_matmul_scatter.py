@@ -263,11 +263,11 @@ def _partitioned_matmul_case(distinct_partitions: bool):
 
     return st.case(
         partitioned_matmul_gm_epilogue,
-        inputs=[
-            st.tensor((128, 512), torch.bfloat16, init=make_a),
-            st.ones((512, 128), torch.bfloat16),
-            st.zeros((128, 128), torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((128, 512), torch.bfloat16, init=make_a),
+            "b": st.ones((512, 128), torch.bfloat16),
+            "out": st.zeros((128, 128), torch.float32),
+        },
         name=f"partitioned_matmul_gm_sync_{'distinct' if distinct_partitions else 'ones'}",
         golden=golden,
         rtol=0,
@@ -326,10 +326,12 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
         product = tensors["a"].float() @ tensors["b"].float()
         return {"out": product[row : row + valid_rows, col : col + valid_cols] + 1.0}
 
+    # Distinct rows and columns expose offset mistakes and invalid padding
+    # leaking into the stored result; all expected values are exact in FP32.
     return st.case(
         entry,
-        inputs=[
-            st.tensor(
+        inputs={
+            "a": st.tensor(
                 (32, 32),
                 torch.bfloat16,
                 init=lambda: (torch.arange(32) + 1)
@@ -338,7 +340,7 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
                 .to(torch.bfloat16)
                 .contiguous(),
             ),
-            st.tensor(
+            "b": st.tensor(
                 (32, 32),
                 torch.bfloat16,
                 init=lambda: (torch.arange(32) + 1)
@@ -347,10 +349,10 @@ def _padded_c2v_case(row: int, col: int, shape: tuple[int, int] = (16, 16), vali
                 .to(torch.bfloat16)
                 .contiguous(),
             ),
-            st.zeros((valid_rows, valid_cols), torch.float32),
-            row,
-            col,
-        ],
+            "out": st.zeros((valid_rows, valid_cols), torch.float32),
+            "row_offset": row,
+            "col_offset": col,
+        },
         name=f"padded_c2v_{row}_{col}",
         golden=golden,
         rtol=0,

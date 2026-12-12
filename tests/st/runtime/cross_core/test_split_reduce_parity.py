@@ -170,11 +170,11 @@ def _parity_case(key: str):
     """One repro kernel: per-token row-normalize, compared against the torch golden."""
     return st.case(
         _KERNELS[key],
-        inputs=[
-            st.tensor((T, C), torch.bfloat16, init=_make_x),
-            st.zeros((T, C), torch.bfloat16),
-            st.zeros((NTASK * MM_M, MM_N), torch.bfloat16),
-        ],
+        inputs={
+            "x": st.tensor((T, C), torch.bfloat16, init=_make_x),
+            "y": st.zeros((T, C), torch.bfloat16),
+            "dummy_out": st.zeros((NTASK * MM_M, MM_N), torch.bfloat16),
+        },
         name=f"split_reduce_parity_{key}",
         golden=lambda t: {
             "y": _golden_y(t["x"]),

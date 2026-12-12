@@ -52,14 +52,14 @@ def _dn_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
 def _dn_case():
     return st.case(
         _mat_dn,
-        inputs=[
-            st.tensor(
+        inputs={
+            "src": st.tensor(
                 (2, 64),
                 torch.float16,
                 init=lambda: torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64,
             ),
-            st.full((4, 64), -77.0, torch.float16),
-        ],
+            "out": st.full((4, 64), -77.0, torch.float16),
+        },
         name="mat_dma_dn",
         golden=_dn_golden,
         atol=0,
@@ -87,14 +87,14 @@ def _nz_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
 def _nz_case():
     return st.case(
         _mat_nz,
-        inputs=[
-            st.tensor(
+        inputs={
+            "src": st.tensor(
                 (32, 32),
                 torch.float16,
                 init=lambda: (torch.arange(32 * 32) % 203 - 100).reshape(32, 32).half(),
             ),
-            st.full((64, 64), -77.0, torch.float16),
-        ],
+            "out": st.full((64, 64), -77.0, torch.float16),
+        },
         name="mat_dma_nz_panel",
         golden=_nz_golden,
         atol=0,
@@ -114,14 +114,14 @@ def _row_col_golden(tensors: dict[str, torch.Tensor], column: bool) -> torch.Ten
 def _case(column: bool):
     return st.case(
         _mat_column if column else _mat_row,
-        inputs=[
-            st.tensor(
+        inputs={
+            "src": st.tensor(
                 (2, 64),
                 torch.float16,
                 init=lambda: torch.arange(2 * 64, dtype=torch.float16).reshape(2, 64) - 64,
             ),
-            st.full((64, 1) if column else (4, 64), -77.0, torch.float16),
-        ],
+            "out": st.full((64, 1) if column else (4, 64), -77.0, torch.float16),
+        },
         name="mat_dma_column" if column else "mat_dma_row",
         golden=lambda tensors, col=column: _row_col_golden(tensors, col),
         atol=0,

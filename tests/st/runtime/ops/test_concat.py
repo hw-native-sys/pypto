@@ -15,11 +15,13 @@ from examples.basics.concat import tile_concat_32x32
 from harness import st
 
 
-def _draw_ab(which: int) -> torch.Tensor:
+def _seeded_ab() -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw ``a`` then ``b`` sequentially from one seed-0 generator."""
     gen = torch.Generator().manual_seed(0)
-    a = torch.randn(32, 16, dtype=torch.float32, generator=gen)
-    b = torch.randn(32, 16, dtype=torch.float32, generator=gen)
-    return (a, b)[which]
+    return (
+        torch.randn(32, 16, dtype=torch.float32, generator=gen),
+        torch.randn(32, 16, dtype=torch.float32, generator=gen),
+    )
 
 
 def _concat_case():
@@ -30,16 +32,16 @@ def _concat_case():
     expected output (every row holds the same value), so the corruption is
     invisible. Distinct per-row values are what make such a defect fail here.
     """
-    p0, p1 = tile_concat_32x32.param_names[:2]
     return st.case(
         tile_concat_32x32,
-        inputs=[
-            st.tensor((32, 16), torch.float32, init=lambda: _draw_ab(0)),
-            st.tensor((32, 16), torch.float32, init=lambda: _draw_ab(1)),
-            st.zeros((32, 32), torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((32, 16), torch.float32),
+            "b": st.tensor((32, 16), torch.float32),
+            ("a", "b"): _seeded_ab,
+            "c": st.zeros((32, 32), torch.float32),
+        },
         name="tile_concat_32x32",
-        golden=lambda tensors: torch.cat([tensors[p0], tensors[p1]], dim=1),
+        golden=lambda tensors: torch.cat([tensors["a"], tensors["b"]], dim=1),
     )
 
 

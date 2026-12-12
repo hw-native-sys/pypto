@@ -101,8 +101,15 @@ def _resident_inputs(rows, patch_rows):
 def _resident_case(kernel, rows, name, steps=None):
     def build_inputs():
         base, patch, weight = _resident_inputs(rows, rows - 16)
-        extra = (steps,) if steps is not None else ()
-        return (base, patch, weight, torch.zeros_like(base), *extra)
+        result: dict[str, object] = {
+            "base_x": base,
+            "post_in": patch,
+            "w": weight,
+            "out": torch.zeros_like(base),
+        }
+        if steps is not None:
+            result["steps"] = steps
+        return result
 
     def golden(tensors):
         updated_rows = rows - 16 if steps is None else steps * 32
@@ -123,7 +130,12 @@ def _resident_case(kernel, rows, name, steps=None):
 def _read_each_iteration_case():
     def build_inputs():
         base, patch, weight = _resident_inputs(48, 64)
-        return base, patch, weight, torch.zeros((96, 64), dtype=torch.float32)
+        return {
+            "base_x": base,
+            "post_in": patch,
+            "w": weight,
+            "out": torch.zeros((96, 64), dtype=torch.float32),
+        }
 
     def golden(tensors):
         snapshots = [
@@ -144,12 +156,12 @@ def _read_each_iteration_case():
 def _bf16_window_case():
     def build_inputs():
         base, patches, weight = _resident_inputs(48, 64)
-        return (
-            base.bfloat16(),
-            patches[:, :16].contiguous(),
-            weight.bfloat16(),
-            torch.zeros((96, 64), dtype=torch.float32),
-        )
+        return {
+            "base": base.bfloat16(),
+            "patches": patches[:, :16].contiguous(),
+            "weight": weight.bfloat16(),
+            "out": torch.zeros((96, 64), dtype=torch.float32),
+        }
 
     def golden(tensors):
         snapshots = []

@@ -47,7 +47,7 @@ def _inputs(transposed_weight: bool):
     x = torch.randint(-4, 5, (M, K), generator=generator).to(torch.float16)
     w_shape = (N, K) if transposed_weight else (K, N)
     w = torch.randint(-4, 5, w_shape, generator=generator).to(torch.float16)
-    return x, w, torch.zeros((M, N), dtype=torch.float32)
+    return {"x": x, "w": w, "out": torch.zeros((M, N), dtype=torch.float32)}
 
 
 def _golden_transposed(tensors: dict[str, torch.Tensor]) -> torch.Tensor:

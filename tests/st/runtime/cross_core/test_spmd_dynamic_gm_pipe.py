@@ -80,11 +80,11 @@ def _fused_case():
 
     return st.case(
         fused_matmul_epilogue_dyn,
-        inputs=[
-            st.randn((M, K), torch.float32, seed=0),
-            st.randn((K, N), torch.float32, seed=1),
-            st.zeros((M, N), torch.float32),
-        ],
+        inputs={
+            "a": st.randn((M, K), torch.float32, seed=0),
+            "b": st.randn((K, N), torch.float32, seed=1),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name="spmd_dynamic_gm_pipe",
         golden=golden,
         rtol=1e-3,

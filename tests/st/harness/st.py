@@ -23,6 +23,7 @@ computations during ``pytest`` collection::
             inputs={
                 "a": st.randn((128, 128), pl.FP32, seed=0),
                 "b": st.randn((128, 128), pl.FP32, seed=1),
+                "c": st.zeros((128, 128), pl.FP32),
             },
             golden=lambda t: t["a"] + t["b"],
         ),
@@ -143,11 +144,11 @@ def case(  # noqa: PLR0913 -- 7-parameter pure workload, golden, and validation 
 
     Args:
         kernel: ``@pl.jit`` function, ``@pl.program`` class / factory, or ``ir.Program``.
-        inputs: Unified lazy input specification:
+        inputs: Named lazy input specification:
             - ``dict`` mapping parameter names (or tuple keys of correlated names)
               to :class:`TensorDescriptor`, zero-arg callables, or scalar/constexpr values;
-            - ``list`` / ``tuple`` of descriptors, callables, or scalars in parameter order;
-            - zero-arg ``callable`` evaluated once at materialization time returning a dict or sequence;
+            - zero-arg ``callable`` evaluated once at materialization time returning a ``dict``
+              keyed by parameter name;
             - ``None`` when all parameter shapes and dtypes are annotated in the kernel signature.
         name: Case identity -- the artifact cache key and the parametrize id.
             Defaults to a deterministic name derived from the kernel and static inputs.

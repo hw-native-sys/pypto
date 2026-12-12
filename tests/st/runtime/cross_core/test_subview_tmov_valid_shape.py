@@ -56,11 +56,11 @@ def _cube_slice_case():
     # out = 2 * (x_f @ w^T)[:, :SUB]; columns 0..SUB-1 are within w_s valid 24 rows.
     return st.case(
         cube_slice,
-        inputs=[
-            st.randn((M, K), torch.bfloat16, seed=0),
-            st.randn((N, K), torch.float32, seed=1),
-            st.zeros((M, SUB), torch.float32),
-        ],
+        inputs={
+            "x": st.randn((M, K), torch.bfloat16, seed=0),
+            "w": st.randn((N, K), torch.float32, seed=1),
+            "out": st.zeros((M, SUB), torch.float32),
+        },
         name="cube_slice_subcolumn",
         golden=lambda t: 2.0 * (t["x"].float() @ t["w"].t())[:, :SUB],
         rtol=2e-2,

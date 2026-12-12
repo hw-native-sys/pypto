@@ -252,11 +252,11 @@ def _cases():
         carrier = torch.int16 if bits == 16 else torch.int32
         yield st.case(
             _append_entry(bits),
-            inputs=lambda b=bits, ln=lanes, cr=carrier: (
-                _inputs(b, "mixed")[0][:4].contiguous(),
-                torch.tensor([ln // 2 + 1], dtype=torch.int32),
-                torch.full((1, 4 * ln + 64), 123, dtype=cr),
-            ),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:4].contiguous(),
+                "counts": torch.tensor([ln // 2 + 1], dtype=torch.int32),
+                "out": torch.full((1, 4 * ln + 64), 123, dtype=cr),
+            },
             name=f"squeeze_store_u{bits}_mixed_prefixes",
             golden=_append_golden,
             rtol=0,
@@ -264,11 +264,11 @@ def _cases():
         )
         yield st.case(
             _runtime_rows_entry(bits),
-            inputs=lambda b=bits, ln=lanes, cr=carrier: (
-                _inputs(b, "mixed")[0][:3].contiguous(),
-                torch.tensor([2, 0], dtype=torch.int32),
-                torch.empty((2, 2 * ln + 64), dtype=cr),
-            ),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:3].contiguous(),
+                "row_counts": torch.tensor([2, 0], dtype=torch.int32),
+                "out": torch.empty((2, 2 * ln + 64), dtype=cr),
+            },
             name=f"squeeze_store_u{bits}_runtime_zero_trip",
             golden=_runtime_rows_golden,
             rtol=0,
@@ -278,9 +278,12 @@ def _cases():
         # the guard and reopen checks still refer to its flat backing storage.
         yield st.case(
             _stream_entry(bits, destination_2d=True),
-            inputs=lambda b=bits, ln=lanes, cr=carrier: (
-                *_inputs(b, "full")[:2],
-                torch.full((1, 7 * ln + 64), 123, dtype=cr),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: dict(
+                zip(
+                    ("src", "flags", "out"),
+                    (*_inputs(b, "full")[:2], torch.full((1, 7 * ln + 64), 123, dtype=cr)),
+                    strict=True,
+                )
             ),
             name=f"squeeze_store_u{bits}_contiguous_2d",
             golden=partial(_golden, stream=True),
@@ -290,9 +293,12 @@ def _cases():
         for pattern in ("mixed", "empty", "full", "zero_trip"):
             yield st.case(
                 _stream_entry(bits, trips=0 if pattern == "zero_trip" else 7),
-                inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: (
-                    *_inputs(b, p)[:2],
-                    torch.full((1, 7 * ln + 64), 123, dtype=cr),
+                inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: dict(
+                    zip(
+                        ("src", "flags", "out"),
+                        (*_inputs(b, p)[:2], torch.full((1, 7 * ln + 64), 123, dtype=cr)),
+                        strict=True,
+                    )
                 ),
                 name=f"squeeze_stream_u{bits}_{pattern}",
                 golden=partial(_golden, stream=True, trips=0 if pattern == "zero_trip" else 7),
@@ -302,9 +308,12 @@ def _cases():
             if pattern == "mixed":
                 yield st.case(
                     _register_entry(bits),
-                    inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: (
-                        *_inputs(b, p),
-                        torch.full((7, ln + 64), 123, dtype=cr),
+                    inputs=lambda b=bits, p=pattern, ln=lanes, cr=carrier: dict(
+                        zip(
+                            ("src", "flags", "counts", "out"),
+                            (*_inputs(b, p), torch.full((7, ln + 64), 123, dtype=cr)),
+                            strict=True,
+                        )
                     ),
                     name=f"squeeze_register_u{bits}",
                     golden=partial(_golden, stream=False),

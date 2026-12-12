@@ -24,6 +24,7 @@ import shutil
 import sys
 import tempfile
 import textwrap
+import threading
 import traceback
 import uuid
 import warnings
@@ -1359,16 +1360,18 @@ class _IsolatedProcessPlugin:
         if not _is_st_item(item):
             return None
         marker = item.get_closest_marker("isolated_process")
-        if marker is None:
-            return None
-        _validate_isolated_process_marker(marker, item.nodeid)
+        if marker is not None:
+            _validate_isolated_process_marker(marker, item.nodeid)
         if (
             _get_opt(item.config, "--codegen-only", False)
             or getattr(getattr(item.config, "option", None), "collectonly", False)
-            or _get_opt(item.config, "--forked", False)
-            or item.get_closest_marker("forked") is not None
             or _will_not_run(item)
         ):
+            return None
+        if _get_opt(item.config, "--forked", False) or item.get_closest_marker("forked") is not None:
+            quiesce_pipeline_before_fork()
+            return None
+        if marker is None:
             return None
         try:
             import pytest_forked  # noqa: PLC0415
@@ -1446,15 +1449,33 @@ class _CollectionTorchGuard(TorchFunctionMode):
             f"{display_path}:{chosen_line}: collection-time PyTorch call '{func_label}' is forbidden "
             "in tests/st/ (eager tensor allocation/computation initializes CPU thread pools before fork). "
             "Replace eager tensors with zero-allocation descriptors such as st.randn(shape, dtype) / "
-            "st.zeros(shape, dtype) or defer construction with inputs=lambda: ... ."
+            "st.zeros(shape, dtype) or defer construction with inputs=lambda: {'a': ...} ."
         )
 
 
+_collection_guard_state = threading.local()
+
+
 def _is_st_module_path(path: Any) -> bool:
+    if path is None:
+        return False
     try:
         return Path(str(path)).resolve().is_relative_to(_ST_DIR.resolve())
     except (OSError, ValueError):
         return False
+
+
+def _run_under_collection_guard(target_path: Path) -> Iterator[None]:
+    depth = getattr(_collection_guard_state, "depth", 0)
+    _collection_guard_state.depth = depth + 1
+    try:
+        if depth == 0:
+            with _CollectionTorchGuard(target_path):
+                yield
+        else:
+            yield
+    finally:
+        _collection_guard_state.depth = depth
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -1463,19 +1484,17 @@ def pytest_pycollect_makemodule(module_path: Path):
     if not _is_st_module_path(module_path):
         yield
         return
-    with _CollectionTorchGuard(Path(str(module_path))):
-        yield
+    yield from _run_under_collection_guard(Path(str(module_path)))
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_make_collect_report(collector: pytest.Collector):
-    """Guard ST module import and @st.cases / parametrize evaluation against PyTorch tensor work."""
+    """Guard all ST collectors (modules, classes, packages) against PyTorch tensor work."""
     collector_path = getattr(collector, "path", None)
-    if not isinstance(collector, pytest.Module) or not _is_st_module_path(collector_path):
+    if not _is_st_module_path(collector_path):
         yield
         return
-    with _CollectionTorchGuard(Path(str(collector_path))):
-        yield
+    yield from _run_under_collection_guard(Path(str(collector_path)))
 
 
 def pytest_itemcollected(item):
@@ -1979,6 +1998,7 @@ def _discover_cases(
     dict: the answer is computed, the case is not kept.
     """
     discarded: dict[str, PTOTestCase] = {}
+    session_forked = bool(_get_opt(session.config, "--forked", False))
     for item in session.items:
         # Session hook: without this it walks tests/ut bodies too. See _is_st_item.
         if not _is_st_item(item):
@@ -1992,9 +2012,10 @@ def _discover_cases(
             session_platform,
             item_cases if (runs and exec_runs is not None) else None,
         )
-        is_isolated = (
-            not getattr(getattr(session.config, "option", None), "collectonly", False)
-            and item.get_closest_marker("isolated_process") is not None
+        is_isolated = not getattr(getattr(session.config, "option", None), "collectonly", False) and (
+            session_forked
+            or item.get_closest_marker("isolated_process") is not None
+            or item.get_closest_marker("forked") is not None
         )
         if runs and exec_runs is not None and item_cases and not is_isolated:
             item_dfx = _resolve_item_dfx(item, session.config)
@@ -2189,6 +2210,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             execute_workers=execute_workers,
             memory_planner=session_memory_planner,
             exec_runs=exec_runs,
+            fork_mode=bool(_get_opt(session.config, "--forked", False)),
         )
     finally:
         _clear_thread_log_level()

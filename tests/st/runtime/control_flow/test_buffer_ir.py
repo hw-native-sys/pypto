@@ -254,13 +254,13 @@ def _make_config(kind: str) -> torch.Tensor:
         pytest.param(
             st.case(
                 program,
-                inputs=[
-                    st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
-                    st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
-                    st.tensor((_CASES, 2), torch.int64, init=lambda kind=kind: _make_config(kind)),
-                    st.full((_CASES * _BAND, 64), -777.0, torch.float32),
-                    st.full((_CASES * _BAND, 64), -555.0, torch.float32),
-                ],
+                inputs={
+                    "a": st.tensor((_ROWS, _COLS), torch.float32, init=_make_a),
+                    "b": st.tensor((_ROWS, _COLS), torch.float32, init=_make_b),
+                    "config": st.tensor((_CASES, 2), torch.int64, init=lambda kind=kind: _make_config(kind)),
+                    "out": st.full((_CASES * _BAND, 64), -777.0, torch.float32),
+                    "saved": st.full((_CASES * _BAND, 64), -555.0, torch.float32),
+                },
                 name=f"buffer_{kind}_{planner.name.lower()}",
                 golden=lambda tensors, kind=kind: _golden(kind, tensors),
                 rtol=1e-6,

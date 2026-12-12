@@ -622,7 +622,8 @@ PTO natively on both targets.
 
 For numerical system tests, declare pure workload cases with
 `st.case(kernel, inputs=..., golden=...)` on the public `@pl.jit` entry (using
-zero-allocation `st.randn` / `st.zeros` descriptors or `inputs=lambda: ...`) and
+named `inputs={"a": ...}` dicts of zero-allocation `st.randn` / `st.zeros`
+descriptors or `inputs=lambda: {"a": ...}`) and
 configure compile options with
 `@pytest.mark.compile(enable_buffer_ir=True, memory_planner=...)` on the test
 function, class, or `pytest.param(..., marks=...)` entry (`enable_buffer_ir`

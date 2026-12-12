@@ -285,7 +285,7 @@ def _quantized_fifo_case(quant, input_dtype, payload, *, narrow=False):
             # Scalar FIFO mode leaves the control table free for a runtime valid row count.
             packed[0, 0] = 13
             output.fill_(73)
-        return values, torch.eye(32).to(src), packed, output
+        return {"a": values, "eye": torch.eye(32).to(src), "words": packed, "out": output}
 
     def golden(tensors):
         factors = (1 + torch.arange(32) % 2).float().reshape(1, 32)

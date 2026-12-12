@@ -141,10 +141,10 @@ def _saturation_cases():
         kernel = _cast_on_explicit_tmp_program if mode == "on_explicit_tmp" else _make_program(mode)
         yield st.case(
             kernel,
-            inputs=[
-                st.tensor((1, N), torch.float16, init=lambda: _tile(_IN_RANGE)),
-                st.zeros((1, N), torch.int8),
-            ],
+            inputs={
+                "src": st.tensor((1, N), torch.float16, init=lambda: _tile(_IN_RANGE)),
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_{mode or 'default'}_in_range",
             golden=_saturating_golden,
             rtol=0,
@@ -153,10 +153,10 @@ def _saturation_cases():
     for mode in ("on", None):
         yield st.case(
             _make_program(mode),
-            inputs=[
-                st.tensor((1, N), torch.float16, init=lambda: _tile(_OVERFLOW)),
-                st.zeros((1, N), torch.int8),
-            ],
+            inputs={
+                "src": st.tensor((1, N), torch.float16, init=lambda: _tile(_OVERFLOW)),
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_{mode or 'default'}_overflow",
             golden=_saturating_golden,
             rtol=0,
@@ -167,16 +167,16 @@ def _saturation_cases():
         # rounding on the first hop of the FP32 -> FP16 -> INT8 legalization.
         yield st.case(
             _cast_multihop_on_program,
-            inputs=[
-                st.tensor(
+            inputs={
+                "src": st.tensor(
                     (1, N),
                     torch.float32,
                     init=lambda values=values: torch.tensor(
                         (values * ((N + len(values) - 1) // len(values)))[:N], dtype=torch.float32
                     ).reshape(1, N),
                 ),
-                st.zeros((1, N), torch.int8),
-            ],
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_multihop_on_{tag}",
             golden=_saturating_golden,
             rtol=0,
@@ -246,16 +246,16 @@ def _planner_cases():
                 yield pytest.param(
                     st.case(
                         _make_planner_cast(dst_dtype, rows, valid_rows, valid_cols),
-                        inputs=[
-                            st.tensor(
+                        inputs={
+                            "src": st.tensor(
                                 (rows, N),
                                 torch_src,
                                 init=lambda values=values, rows=rows, torch_src=torch_src: _repeated_source(
                                     values, rows, N, torch_src
                                 ),
                             ),
-                            st.full((rows, N), 77, torch_dst),
-                        ],
+                            "out": st.full((rows, N), 77, torch_dst),
+                        },
                         name=f"cast_scratch_{src_dtype}_{dst_dtype}_{valid_rows}x{valid_cols}_{planner.name}",
                         golden=golden,
                         rtol=0,
@@ -296,16 +296,16 @@ def _narrowing_tail_cases():
             yield pytest.param(
                 st.case(
                     _make_planner_cast(dst_dtype, 4, 3, valid_cols, cols, saturation),
-                    inputs=[
-                        st.tensor(
+                    inputs={
+                        "src": st.tensor(
                             (4, cols),
                             torch_src,
                             init=lambda values=values, cols=cols, torch_src=torch_src: _repeated_source(
                                 values, 4, cols, torch_src
                             ),
                         ),
-                        st.full((4, cols), 77, torch_dst),
-                    ],
+                        "out": st.full((4, cols), 77, torch_dst),
+                    },
                     name=f"cast_tail_{src_dtype}_{dst_dtype}_{saturation}_{planner.name}",
                     golden=golden,
                     rtol=0,

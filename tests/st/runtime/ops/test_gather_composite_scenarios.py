@@ -146,12 +146,13 @@ def _conv_case(causal: bool, padding: int = 1, future_impulse: bool = False, rep
     num_src = batches * channels * depth * height * width
     return st.case(
         _conv_kernel(shape, kernel_depth, stride, padding, replicate_past),
-        inputs=[
-            st.tensor((num_src,), torch.float16, init=lambda: _make_conv_pair()[0]),
-            st.tensor((out_channels, padded_reduction), torch.float16, init=lambda: _make_conv_pair()[1]),
-            st.zeros((padded_reduction, padded_positions), torch.float16),
-            st.zeros((out_channels, padded_positions), torch.float32),
-        ],
+        inputs={
+            "src": st.tensor((num_src,), torch.float16),
+            "weight": st.tensor((out_channels, padded_reduction), torch.float16),
+            ("src", "weight"): _make_conv_pair,
+            "patches": st.zeros((padded_reduction, padded_positions), torch.float16),
+            "out": st.zeros((out_channels, padded_positions), torch.float32),
+        },
         name=name,
         golden=golden,
         compare=compare,
@@ -270,11 +271,12 @@ def _grid_case(align_corners: bool, padding_mode: str):
 
     return st.case(
         _grid_kernel(align_corners, padding_mode == "border"),
-        inputs=[
-            st.tensor((2 * 2 * 5 * 7,), torch.float32, init=lambda: _make_grid_pair()[0]),
-            st.tensor((2, 2, 32), torch.float32, init=lambda: _make_grid_pair()[1]),
-            st.zeros((2, 2, 32), torch.float32),
-        ],
+        inputs={
+            "src": st.tensor((2 * 2 * 5 * 7,), torch.float32),
+            "grid": st.tensor((2, 2, 32), torch.float32),
+            ("src", "grid"): _make_grid_pair,
+            "out": st.zeros((2, 2, 32), torch.float32),
+        },
         name=f"grid_sample_bilinear_{padding_mode}_align{align_corners}",
         golden=golden,
         rtol=1e-5,

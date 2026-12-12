@@ -342,7 +342,7 @@ pytest tests/st/ -v --forked -k "64"
 
 ### Declarative Cases (`@st.cases` + `st.case`)
 
-Prefer `@st.cases(...)` with `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)` for new `@pl.jit`, `@pl.program`, and `ir.Program` workloads. Use zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) or `inputs=lambda: ...` so collection performs zero `torch.*` tensor allocations before `fork()`:
+Prefer `@st.cases(...)` with `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)` for new `@pl.jit`, `@pl.program`, and `ir.Program` workloads. Pass named parameter dictionaries (`inputs={"a": ..., "b": ...}` or `inputs=lambda: {"a": ..., "b": ...}`) with zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) so collection performs zero `torch.*` tensor allocations before `fork()`:
 
 ```python
 import pypto.language as pl

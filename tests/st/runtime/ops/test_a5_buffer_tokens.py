@@ -85,15 +85,17 @@ def _token_case(slots: int, *, stage_l1: bool = False):
     case_name = "static_id" if slots == 1 else "alternating_ids"
     return st.case(
         kernel,
-        inputs=[
-            st.tensor(
+        inputs={
+            "data": st.tensor(
                 data_shape,
                 torch.float16,
                 init=lambda: ((torch.arange(_FRAMES * _WIDTH * _WIDTH).reshape(data_shape) % 97) - 48).half(),
             ),
-            st.tensor((_WIDTH, _WIDTH), torch.float16, init=lambda: torch.eye(_WIDTH, dtype=torch.float16)),
-            st.full(data_shape, float("nan"), torch.float32),
-        ],
+            "identity": st.tensor(
+                (_WIDTH, _WIDTH), torch.float16, init=lambda: torch.eye(_WIDTH, dtype=torch.float16)
+            ),
+            "out": st.full(data_shape, float("nan"), torch.float32),
+        },
         name=f"l1_{case_name}" if stage_l1 else case_name,
         golden=lambda tensors: tensors["data"].float(),
         rtol=0,
@@ -167,10 +169,10 @@ def _vector_token_case(slots: int):
     vec_shape = (_FRAMES * _WIDTH, 32)
     return st.case(
         orchestrator,
-        inputs=[
-            st.arange(_FRAMES * _WIDTH * 32, dtype=torch.float32, shape=vec_shape),
-            st.full(vec_shape, float("nan"), torch.float32),
-        ],
+        inputs={
+            "data": st.arange(_FRAMES * _WIDTH * 32, dtype=torch.float32, shape=vec_shape),
+            "out": st.full(vec_shape, float("nan"), torch.float32),
+        },
         name="aiv_static_id" if slots == 1 else "aiv_alternating_ids",
         golden=lambda tensors: tensors["data"] + 1.0,
         rtol=0,

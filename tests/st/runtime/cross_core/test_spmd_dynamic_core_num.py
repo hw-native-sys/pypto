@@ -70,7 +70,12 @@ def spmd_core_num_floordiv(
 
 
 def _dyn_mul_case():
-    """``pl.spmd(b_dim * 3 // 4)`` compiles and casts the dispatched rows."""
+    """``pl.spmd(b_dim * 3 // 4)`` compiles and casts the dispatched rows.
+
+    Only rows ``[0, cores)`` are dispatched and written; the tail ``[cores, B)``
+    is undefined by contract, so the NaN tail mask tells ``validate_golden`` to
+    skip those rows beyond ``[0, cores)``.
+    """
     cores = B * 3 // 4
 
     def golden(tensors):
@@ -80,7 +85,10 @@ def _dyn_mul_case():
 
     return st.case(
         spmd_core_num_mul,
-        inputs=[st.randn((B, 64, 64), torch.bfloat16, seed=0), st.zeros((B, 64, 64), torch.float32)],
+        inputs={
+            "x": st.randn((B, 64, 64), torch.bfloat16, seed=0),
+            "out": st.zeros((B, 64, 64), torch.float32),
+        },
         name="spmd_core_num_dyn_mul",
         golden=golden,
         rtol=1e-3,
@@ -92,7 +100,10 @@ def _dyn_floordiv_case():
     """``pl.spmd(b_dim // 2)`` compiles and casts every element."""
     return st.case(
         spmd_core_num_floordiv,
-        inputs=[st.randn((B, 64, 64), torch.bfloat16, seed=0), st.zeros((B, 64, 64), torch.float32)],
+        inputs={
+            "x": st.randn((B, 64, 64), torch.bfloat16, seed=0),
+            "out": st.zeros((B, 64, 64), torch.float32),
+        },
         name="spmd_core_num_dyn_floordiv",
         golden=lambda tensors: tensors["x"].float(),
         rtol=1e-3,

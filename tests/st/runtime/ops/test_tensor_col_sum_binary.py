@@ -38,11 +38,11 @@ def _case(rows, cols, is_binary, dtype=pl.FP32):
     )
     return st.case(
         kernel,
-        inputs=[
-            src_desc,
-            st.zeros((1, cols), torch_dtype),
-            st.zeros((rows, cols), torch_dtype),
-        ],
+        inputs={
+            "x": src_desc,
+            "out": st.zeros((1, cols), torch_dtype),
+            "preserved": st.zeros((rows, cols), torch_dtype),
+        },
         name=f"tensor_col_sum_{rows}x{cols}_{dtype}_{is_binary}",
         golden=lambda t: {"out": t["x"].sum(0, keepdim=True).to(torch_dtype), "preserved": t["x"] + 1},
         rtol=1e-5,

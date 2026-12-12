@@ -33,7 +33,6 @@ from pypto.runtime.tensor_spec import ScalarSpec
 from harness.core.harness import ALL_PLATFORM_IDS, PTOTestCase, TensorSpec
 from harness.core.kernel_source import (
     _BYTE_REINTERPRET_TORCH_DTYPES,
-    _UNSET_INPUTS,
     IRKernel,
     JitKernel,
     KernelSource,
@@ -100,15 +99,20 @@ def _validate_collection_inputs_shape(kernel: KernelSource, inputs: Any, case_na
     """Validate structural ``inputs=`` shape at collection time with zero Torch or IR work."""
     if inputs is None or callable(inputs):
         return
-    if not isinstance(inputs, (dict, list, tuple)):
+    if isinstance(inputs, (list, tuple)):
         raise TypeError(
-            f"Case '{case_name}': inputs must be None, dict, list, tuple, or a zero-arg callable; "
+            f"Case '{case_name}': positional sequence inputs=[...] / inputs=(...) are not supported; "
+            "pass a dict keyed by parameter names (inputs={'a': ...}) or inputs=lambda: {'a': ...}"
+        )
+    if not isinstance(inputs, dict):
+        raise TypeError(
+            f"Case '{case_name}': inputs must be None, dict, or a zero-arg callable returning a dict; "
             f"got {type(inputs).__name__}"
         )
     if isinstance(kernel, JitKernel):
-        # Validates key names / tuple keys / positional arity against inspect.signature only.
+        # Validates key names / tuple keys / static constexpr constraints against inspect.signature only.
         kernel._static_param_map(inputs)
-    elif isinstance(inputs, dict):
+    else:
         for key, val in inputs.items():
             if isinstance(key, str):
                 continue
@@ -182,35 +186,25 @@ def _resolve_concrete_ir_shape(
 def _collect_per_param_inputs(
     resolved_inputs: Any,
     case_name: str,
-    declared_names: list[str],
-    ir_param_names: list[str],
     constexpr_set: set[str],
     allowed_names: set[str],
+    *,
+    from_lazy_callable: bool,
 ) -> tuple[dict[str, Any], dict[str, TensorDescriptor]]:
     per_param: dict[str, Any] = {}
     descriptor_hints: dict[str, TensorDescriptor] = {}
     if resolved_inputs is None:
         return per_param, descriptor_hints
     if isinstance(resolved_inputs, (list, tuple)):
-        target_names = declared_names
-        if (
-            len(resolved_inputs) == len(ir_param_names) < len(declared_names)
-            and declared_names
-            and declared_names[0] in constexpr_set
-            and isinstance(resolved_inputs[0], (TensorDescriptor, torch.Tensor))
-        ):
-            target_names = ir_param_names
-        if len(resolved_inputs) > len(target_names):
-            raise ValueError(
-                f"Case '{case_name}': expected at most {len(target_names)} positional inputs "
-                f"for {target_names}, got {len(resolved_inputs)}"
-            )
-        per_param.update(zip(target_names, resolved_inputs, strict=False))
-        return per_param, descriptor_hints
+        where = "inputs() return value" if from_lazy_callable else "inputs"
+        raise TypeError(
+            f"Case '{case_name}': {where} cannot be a positional {type(resolved_inputs).__name__}; "
+            "pass a dict keyed by parameter names (e.g. {'a': ...})"
+        )
     if not isinstance(resolved_inputs, dict):
         raise TypeError(
-            f"Case '{case_name}': inputs (or inputs() return value) must be None, dict, list, or tuple; "
-            f"got {type(resolved_inputs).__name__}"
+            f"Case '{case_name}': inputs (or inputs() return value) must be None or a dict keyed by "
+            f"parameter names; got {type(resolved_inputs).__name__}"
         )
 
     for key, val in resolved_inputs.items():
@@ -220,11 +214,25 @@ def _collect_per_param_inputs(
                     f"Case '{case_name}': unknown input parameter {key!r}; "
                     f"expected subset of {sorted(allowed_names)}"
                 )
+            if key in constexpr_set:
+                if from_lazy_callable:
+                    raise ValueError(
+                        f"Case '{case_name}': pl.constexpr parameter {key!r} governs compile-time "
+                        "specialization and cannot be returned from a lazy inputs=callable; "
+                        f"pass inputs={{'{key}': value, ...}} statically"
+                    )
+                if callable(val) and not isinstance(val, type):
+                    raise ValueError(
+                        f"Case '{case_name}': pl.constexpr parameter {key!r} must be a static value, "
+                        "not a lazy callable"
+                    )
             per_param[key] = val
     for key, val in resolved_inputs.items():
         if isinstance(key, str):
             continue
-        _merge_tuple_dict_entry(case_name, key, val, allowed_names, per_param, descriptor_hints)
+        _merge_tuple_dict_entry(
+            case_name, key, val, allowed_names, constexpr_set, per_param, descriptor_hints
+        )
     return per_param, descriptor_hints
 
 
@@ -233,6 +241,7 @@ def _merge_tuple_dict_entry(
     key: Any,
     val: Any,
     allowed_names: set[str],
+    constexpr_set: set[str],
     per_param: dict[str, Any],
     descriptor_hints: dict[str, TensorDescriptor],
 ) -> None:
@@ -245,6 +254,12 @@ def _merge_tuple_dict_entry(
         raise ValueError(
             f"Case '{case_name}': unknown parameter(s) {unknown} in tuple key {key!r}; "
             f"expected subset of {sorted(allowed_names)}"
+        )
+    constexpr_in_tuple = [k for k in key if k in constexpr_set]
+    if constexpr_in_tuple:
+        raise ValueError(
+            f"Case '{case_name}': pl.constexpr parameter(s) {constexpr_in_tuple} cannot be deferred "
+            f"inside tuple key {key!r}; pass pl.constexpr values as static dict keys"
         )
     if not callable(val):
         raise TypeError(
@@ -285,11 +300,18 @@ def _prebind_dynamic_shapes(
                 case_name, info.name, raw.shape, ir_shape, raw_dim_map[info.name], dyn_bindings
             )
         elif isinstance(raw, torch.Tensor):
-            if info.name in descriptor_hints and tuple(raw.shape) != descriptor_hints[info.name].shape:
-                raise ValueError(
-                    f"Case '{case_name}': parameter {info.name!r} hint declared shape "
-                    f"{list(descriptor_hints[info.name].shape)}, callable returned {list(raw.shape)}"
-                )
+            if info.name in descriptor_hints:
+                hint = descriptor_hints[info.name]
+                if tuple(raw.shape) != hint.shape:
+                    raise ValueError(
+                        f"Case '{case_name}': parameter {info.name!r} hint declared shape "
+                        f"{list(hint.shape)}, callable returned {list(raw.shape)}"
+                    )
+                if not is_carrier_compatible(hint.ir_dtype, raw.dtype):
+                    raise ValueError(
+                        f"Case '{case_name}': parameter {info.name!r} hint declared dtype "
+                        f"{hint.ir_dtype}, callable returned incompatible {raw.dtype}"
+                    )
             _bind_dynamic_and_check_shape(
                 case_name, info.name, tuple(raw.shape), ir_shape, raw_dim_map[info.name], dyn_bindings
             )
@@ -345,12 +367,12 @@ def _derive_tensor_slot(
                 f"got incompatible tensor dtype {raw.dtype}"
             )
         hd = datatype_from_torch(raw.dtype)
-        coerced = coerce_carrier_tensor(raw, hd.torch_dtype)
+        coerced = coerce_carrier_tensor(raw, hd.torch_dtype).clone()
         return TensorSpec(
             name=info.name,
             shape=list(coerced.shape),
             dtype=hd,
-            init_value=lambda t=coerced: t,
+            init_value=lambda t=coerced: t.clone(),
             is_output=is_output,
         )
     if raw is None or isinstance(raw, (int, float, bool)):
@@ -403,16 +425,10 @@ def _derive_scalar_slot(
     return ScalarSpec(name=info.name, value=scalar_val, ctype=ctype)
 
 
-def _resolve_top_level_inputs(kernel: KernelSource, case_inputs: Any) -> Any:
-    effective_inputs = case_inputs if case_inputs is not None else getattr(kernel, "inputs", None)
-    if not callable(effective_inputs):
-        return effective_inputs
-    if isinstance(kernel, JitKernel) and kernel._evaluated_inputs is not _UNSET_INPUTS:
-        return kernel._evaluated_inputs
-    resolved = effective_inputs()
-    if isinstance(kernel, JitKernel):
-        kernel._evaluated_inputs = resolved
-    return resolved
+def _resolve_top_level_inputs(case_inputs: Any) -> tuple[Any, bool]:
+    if callable(case_inputs):
+        return case_inputs(), True
+    return case_inputs, False
 
 
 def _derive_slots_from_ir(
@@ -439,22 +455,19 @@ def _derive_slots_from_ir(
 
     ir_param_names = [p.name for p in param_infos]
     if isinstance(kernel, JitKernel):
-        declared_names = list(kernel.entry.param_names)
         constexpr_set = set(constexpr_params(kernel.entry._func))
         sig: inspect.Signature | None = inspect.signature(kernel.entry._func)
     else:
-        declared_names = list(ir_param_names)
         constexpr_set = set()
         sig = None
 
-    resolved_inputs = _resolve_top_level_inputs(kernel, case_inputs)
+    resolved_inputs, from_lazy_callable = _resolve_top_level_inputs(case_inputs)
     per_param, descriptor_hints = _collect_per_param_inputs(
         resolved_inputs,
         case_name,
-        declared_names,
-        ir_param_names,
         constexpr_set,
         set(ir_param_names) | constexpr_set,
+        from_lazy_callable=from_lazy_callable,
     )
     dyn_bindings = _prebind_dynamic_shapes(case_name, param_infos, per_param, descriptor_hints, raw_dim_map)
 
@@ -485,8 +498,8 @@ class Case:
             :class:`ProgramKernel`, or :class:`IRKernel`.
         name: Identity of the case. Used for the artifact cache key and the
             pytest parametrize id, so it must be unique within a run.
-        inputs: Unified lazy input specification (``dict``, ``list``/``tuple``,
-            zero-arg ``callable``, or ``None``).
+        inputs: Named lazy input specification (``dict``, dict-returning zero-arg
+            ``callable``, or ``None``).
         golden: Called once in the parent process with a dict of all tensors by
             name. Returns the single output tensor, a dict of output name to
             tensor, or ``None`` after mutating *tensors* in place.
@@ -526,8 +539,12 @@ class Case:
                 f"Case '{self.name}': compare must be callable as compare(actual, expected), "
                 f"got {type(self.compare).__name__}"
             )
-        effective_inputs = self.inputs if self.inputs is not None else getattr(self.kernel, "inputs", None)
-        _validate_collection_inputs_shape(self.kernel, effective_inputs, self.name)
+        kernel_inputs = self.kernel.inputs if isinstance(self.kernel, JitKernel) else None
+        effective_inputs = self.inputs if self.inputs is not None else kernel_inputs
+        self.inputs = effective_inputs
+        if isinstance(self.kernel, JitKernel) and self.kernel.inputs is not effective_inputs:
+            self.kernel = JitKernel(self.kernel.entry, inputs=effective_inputs)
+        _validate_collection_inputs_shape(self.kernel, self.inputs, self.name)
         self.config = RunConfig(rtol=self.rtol, atol=self.atol)
 
     # -- KernelSource / lazy IR-derived slots -------------------------------

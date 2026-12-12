@@ -458,12 +458,12 @@ def nz_auto_store_stationary_a(
 # ============================================================================
 
 
-def _inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _inputs() -> dict[str, torch.Tensor]:
     """Small integers, so the FP32 accumulation is exact at rtol=atol=0."""
     generator = torch.Generator().manual_seed(17)
     x = torch.randint(-4, 5, (M, K), generator=generator).to(torch.float16)
     w_logical = torch.randint(-4, 5, (N, K), generator=generator).to(torch.float16)
-    return x, _pack_nz(w_logical), torch.zeros((M, N), dtype=torch.float32)
+    return {"x": x, "w": _pack_nz(w_logical), "out": torch.zeros((M, N), dtype=torch.float32)}
 
 
 def _full_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -472,13 +472,13 @@ def _full_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
     return torch.matmul(x, w.T)
 
 
-def _layer_inputs() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _layer_inputs() -> dict[str, torch.Tensor]:
     """``LAYERS`` distinct weights; only ``LAYER``'s may reach the product."""
     generator = torch.Generator().manual_seed(23)
     x = torch.randint(-4, 5, (M, K), generator=generator).to(torch.float16)
     w_logical = torch.randint(-4, 5, (LAYERS, N, K), generator=generator).to(torch.float16)
     packed = torch.stack([_pack_nz(w_logical[layer]) for layer in range(LAYERS)])
-    return x, packed, torch.zeros((M, N), dtype=torch.float32)
+    return {"x": x, "w": packed, "out": torch.zeros((M, N), dtype=torch.float32)}
 
 
 def _layer_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -557,12 +557,13 @@ def _nz_store_narrowed_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
 
 
 def _nz_store_cases():
+    def _make_store_acc_inputs():
+        x, w = _nz_store_inputs(STORE_M, STORE_N)
+        return {"x": x, "w": w, "out": torch.zeros((STORE_M, STORE_N), dtype=torch.float32)}
+
     yield st.case(
         nz_store_acc,
-        inputs=lambda: (
-            *_nz_store_inputs(STORE_M, STORE_N),
-            torch.zeros((STORE_M, STORE_N), dtype=torch.float32),
-        ),
+        inputs=_make_store_acc_inputs,
         name="matmul_nz_store_acc_64x16",
         golden=_nz_store_full_golden,
         compare=_assert_nz_store_bytes_equal,
@@ -572,7 +573,7 @@ def _nz_store_cases():
         x, w = _nz_store_inputs(STORE_M, 2 * STORE_N)
         # Position-dependent sentinels catch shifts as well as unintended writes.
         logical = torch.arange(STORE_M * STORE_COLUMNS, dtype=torch.float32).reshape(STORE_M, STORE_COLUMNS)
-        return x, w, _pack_nz(logical + 1_000_000)
+        return {"x": x, "w": w, "out": _pack_nz(logical + 1_000_000)}
 
     yield st.case(
         nz_store_column_panels,
@@ -585,7 +586,7 @@ def _nz_store_cases():
     def _make_guarded_32x64_inputs():
         x, w = _nz_store_inputs(64, 64, 64)
         guards = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) + 100_000
-        return x, w, _pack_nz(guards)
+        return {"x": x, "w": w, "out": _pack_nz(guards)}
 
     for kernel in (nz_store_narrowed_acc, nz_store_compact_acc, nz_extracted_compact_acc):
         yield st.case(
@@ -601,14 +602,15 @@ def _nz_store_cases():
         result[:, 8 : 8 + width] = tensors["x"][:32].float() @ tensors["w"][:, :width].float()
         return _pack_nz(result)
 
+    def _make_runtime_extent_inputs(c: int):
+        x, w = _nz_store_inputs(64, 64, 64)
+        out = _pack_nz(torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) + 100_000)
+        return {"x": x, "w": w, "blocks": torch.tensor([c]), "out": out}
+
     for count in (0, 1, 2, 3):
         yield st.case(
             nz_store_runtime_column_extent,
-            inputs=lambda c=count: (
-                *_nz_store_inputs(64, 64, 64),
-                torch.tensor([c]),
-                _pack_nz(torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) + 100_000),
-            ),
+            inputs=lambda c=count: _make_runtime_extent_inputs(c),
             name=f"nz_store_runtime_column_extent_{count * 16}",
             golden=dynamic_golden,
             compare=_assert_nz_store_bytes_equal,
@@ -619,7 +621,7 @@ def _nz_store_cases():
         logical = torch.arange(STORE_GUARDED_PANELS * STORE_M * STORE_N, dtype=torch.float32).reshape(
             STORE_GUARDED_PANELS, STORE_M, STORE_N
         )
-        return x, w, torch.stack([_pack_nz(panel) for panel in logical + 1_000_000])
+        return {"x": x, "w": w, "out": torch.stack([_pack_nz(panel) for panel in logical + 1_000_000])}
 
     yield st.case(
         nz_store_batch_panels,
@@ -647,12 +649,13 @@ def _nz_auto_store_split_k_golden(tensors: dict[str, torch.Tensor]) -> torch.Ten
 
 
 def _nz_auto_store_cases():
+    def _make_full_k_inputs():
+        x, w = _nz_store_inputs(STORE_M, AUTO_STORE_N, AUTO_STORE_K)
+        return {"x": x, "w": w, "out": torch.zeros((STORE_M, AUTO_STORE_N), dtype=torch.float32)}
+
     yield st.case(
         nz_auto_store_full_k,
-        inputs=lambda: (
-            *_nz_store_inputs(STORE_M, AUTO_STORE_N, AUTO_STORE_K),
-            torch.zeros((STORE_M, AUTO_STORE_N), dtype=torch.float32),
-        ),
+        inputs=_make_full_k_inputs,
         name="matmul_nz_auto_store_full_k_64x2048",
         golden=_nz_store_full_golden,
         compare=_assert_nz_store_bytes_equal,
@@ -663,7 +666,7 @@ def _nz_auto_store_cases():
         logical = torch.arange(
             STORE_GUARDED_PANELS * STORE_M * AUTO_STORE_PARENT_N, dtype=torch.float32
         ).reshape(STORE_GUARDED_PANELS, STORE_M, AUTO_STORE_PARENT_N)
-        return x, w, torch.stack([_pack_nz(panel) for panel in logical + 1_000_000])
+        return {"x": x, "w": w, "out": torch.stack([_pack_nz(panel) for panel in logical + 1_000_000])}
 
     yield st.case(
         nz_auto_store_guarded_batches,
@@ -678,7 +681,7 @@ def _nz_auto_store_cases():
         logical = torch.arange(STORE_M * AUTO_STORE_PARENT_N, dtype=torch.float32).reshape(
             STORE_M, AUTO_STORE_PARENT_N
         )
-        return x, w, _pack_nz(logical + 1_000_000)
+        return {"x": x, "w": w, "out": _pack_nz(logical + 1_000_000)}
 
     yield st.case(
         nz_auto_store_split_k,
@@ -688,12 +691,14 @@ def _nz_auto_store_cases():
         compare=_assert_nz_store_bytes_equal,
     )
 
+    def _make_stationary_a_inputs():
+        x, w = _nz_store_inputs(AUTO_STORE_STATIONARY_M, AUTO_STORE_STATIONARY_N, AUTO_STORE_K)
+        out = torch.zeros((AUTO_STORE_STATIONARY_M, AUTO_STORE_STATIONARY_N), dtype=torch.float32)
+        return {"x": x, "w": w, "out": out}
+
     yield st.case(
         nz_auto_store_stationary_a,
-        inputs=lambda: (
-            *_nz_store_inputs(AUTO_STORE_STATIONARY_M, AUTO_STORE_STATIONARY_N, AUTO_STORE_K),
-            torch.zeros((AUTO_STORE_STATIONARY_M, AUTO_STORE_STATIONARY_N), dtype=torch.float32),
-        ),
+        inputs=_make_stationary_a_inputs,
         name="matmul_nz_auto_store_stationary_a_2048x32",
         golden=_nz_store_full_golden,
         compare=_assert_nz_store_bytes_equal,
@@ -776,7 +781,7 @@ def _nz_single_column_block_case():
         x = torch.randint(-4, 5, (16, 64), generator=gen, dtype=torch.int8)
         w = torch.randint(-4, 5, (64, 32), generator=gen, dtype=torch.int8)
         guards = (torch.arange(48 * 48).reshape(48, 48) % 2048).to(torch.float16)
-        return [x, w, _pack_nz(guards)]
+        return {"x": x, "w": w, "out": _pack_nz(guards)}
 
     def _golden_fn(tensors):
         expected = _unpack_nz(tensors["out"]).clone()
@@ -840,7 +845,7 @@ def _wide_quantized_nz_case():
         b = torch.randint(-8, 9, (16, 2048), generator=gen).half()
         scale = torch.tensor([-0.5])
         output = torch.full((32, 2112), 49, dtype=torch.int8)
-        return [a, b, scale, _pack_nz(output)]
+        return {"a": a, "b": b, "multiplier": scale, "out": _pack_nz(output)}
 
     def _golden_fn(tensors):
         expected = _unpack_nz(tensors["out"]).clone()
@@ -864,7 +869,8 @@ def _quantized_nz_case(channel: bool):
         scale = ((torch.arange(32) % 7).float() - 3).reshape(1, 32) / 8 if channel else torch.tensor([-0.5])
         controls = scale.view(torch.int32).long() & 0xFFFFFFFF if channel else scale
         output = torch.full((32, 96), 49.0, dtype=torch.float32 if channel else torch.float16)
-        return [a, b, controls, _pack_nz(output)]
+        ctrl_key = "words" if channel else "multiplier"
+        return {"a": a, "b": b, ctrl_key: controls, "out": _pack_nz(output)}
 
     def _golden_fn(tensors):
         scale = ((torch.arange(32) % 7).float() - 3).reshape(1, 32) / 8 if channel else torch.tensor([-0.5])
@@ -991,7 +997,7 @@ def _unscaled_bf16_nz_case():
         a = torch.randint(-8, 9, (32, 32), generator=gen).half()
         b = torch.randint(-8, 9, (32, 32), generator=gen).half()
         seed = torch.full((32, 96), 17, dtype=torch.bfloat16)
-        return [a, b, _pack_nz(seed)]
+        return {"a": a, "b": b, "out": _pack_nz(seed)}
 
     def _golden_fn(tensors):
         expected = _unpack_nz(tensors["out"]).clone()
@@ -1008,7 +1014,7 @@ def _vec_nz_reinterpret_case(*, reinterpret):
         panel = _pack_nz(
             values[16:48, 16:48].contiguous().view(torch.int16 if reinterpret else torch.bfloat16)
         )
-        return [panel, _pack_nz(seed)]
+        return {"source": panel, "out": _pack_nz(seed)}
 
     def _golden_fn(tensors):
         values = (torch.arange(64 * 64).reshape(64, 64) % 33 - 16).bfloat16()
@@ -1030,7 +1036,11 @@ def _vec_nz_dynamic_case(rows, cols, row_offset, col_offset):
     def _inputs_fn():
         values = (torch.arange(32)[:, None] * 193 + torch.arange(32)[None, :]).short()
         seed = torch.full((64, 64), -22000, dtype=torch.int16)
-        return [_pack_nz(values), torch.tensor([rows, cols, row_offset, col_offset]), _pack_nz(seed)]
+        return {
+            "source": _pack_nz(values),
+            "blocks": torch.tensor([rows, cols, row_offset, col_offset]),
+            "out": _pack_nz(seed),
+        }
 
     def _golden_fn(tensors):
         values = _unpack_nz(tensors["source"])
@@ -1060,7 +1070,7 @@ def _per_column_nd_case(*, signed_scale):
             scale = scale.abs()
         words = scale.view(torch.int32).long() & 0xFFFFFFFF
         seed = torch.full((2, 64, 96), 71, dtype=torch.float16)
-        return [a, b, words, seed]
+        return {"a": a, "b": b, "words": words, "out": seed}
 
     def _golden_fn(tensors):
         scale = ((torch.arange(32) % 7).float() - 3).reshape(1, 32) / 8
@@ -1121,7 +1131,7 @@ def _acc_nz_dynamic_rows_case(blocks):
         a = torch.randint(-4, 5, (32, 64), generator=gen, dtype=torch.int8)
         b = torch.randint(-4, 5, (64, 32), generator=gen, dtype=torch.int8)
         seed = (torch.arange(64 * 64).reshape(64, 64) % 2048).half()
-        return [a, b, torch.tensor([blocks]), _pack_nz(seed)]
+        return {"a": a, "b": b, "count": torch.tensor([blocks]), "out": _pack_nz(seed)}
 
     def _golden_fn(tensors):
         expected = _unpack_nz(tensors["out"]).clone()

@@ -29,11 +29,15 @@ allocations or computations run during ``pytest`` collection or
 
 import ast
 import dataclasses
+import functools
+import hashlib
 import inspect
 import math
+import re
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import torch
@@ -225,6 +229,9 @@ def normalize_descriptor_dtype(
         return ir_dt, hd, td, ir_dt
     if isinstance(dtype, torch.dtype):
         hd = datatype_from_torch(dtype)
+        if _UINT64_TORCH is not None and dtype == _UINT64_TORCH and "uint64" in _IR_STR_TO_CORE:
+            ir_dt = _IR_STR_TO_CORE["uint64"]
+            return ir_dt, hd, hd.torch_dtype, ir_dt
         ir_dt = _IR_STR_TO_CORE[_HARNESS_TO_IR_STR[hd]]
         explicit = (
             ir_dt if dtype in (getattr(torch, "uint16", None), getattr(torch, "uint32", None)) else None
@@ -308,6 +315,7 @@ class TensorDescriptor:
     torch_dtype: torch.dtype
     init: int | float | bool | Callable[[], torch.Tensor] | None = None
     explicit_ir_dtype: _CoreDataType | None = None
+    init_tag: str | None = None
 
     @property
     def dtype_tag(self) -> str:
@@ -359,7 +367,7 @@ class TensorDescriptor:
                     f"TensorDescriptor expected shape {list(self.shape)}, "
                     f"init callable returned {list(produced.shape)}"
                 )
-            return coerce_carrier_tensor(produced, self.torch_dtype)
+            return coerce_carrier_tensor(produced, self.torch_dtype).clone()
         raise TypeError(f"Unsupported TensorDescriptor init: {type(self.init).__name__}")
 
 
@@ -376,6 +384,12 @@ def make_tensor_descriptor(
         )
     dims = normalize_shape(shape)
     ir_dt, hd, td, explicit_ir = normalize_descriptor_dtype(dtype)
+    if init is None:
+        tag: str | None = None
+    elif isinstance(init, (int, float, bool)):
+        tag = f"val_{type(init).__name__}_{_sanitize_id_fragment(init)}"
+    else:
+        tag = _callable_cache_tag(init)
     return TensorDescriptor(
         shape=dims,
         dtype=hd,
@@ -383,6 +397,7 @@ def make_tensor_descriptor(
         torch_dtype=td,
         init=init,
         explicit_ir_dtype=explicit_ir,
+        init_tag=tag,
     )
 
 
@@ -397,7 +412,13 @@ def make_randn_descriptor(shape: Sequence[int] | int, dtype: Any, *, seed: int =
         return torch.randn(dims, dtype=torch.float32, generator=gen).to(td)
 
     return TensorDescriptor(
-        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=_init,
+        explicit_ir_dtype=explicit_ir,
+        init_tag=f"randn_s{seed}",
     )
 
 
@@ -412,7 +433,13 @@ def make_rand_descriptor(shape: Sequence[int] | int, dtype: Any, *, seed: int = 
         return torch.rand(dims, dtype=torch.float32, generator=gen).to(td)
 
     return TensorDescriptor(
-        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=_init,
+        explicit_ir_dtype=explicit_ir,
+        init_tag=f"rand_s{seed}",
     )
 
 
@@ -448,7 +475,13 @@ def make_randint_descriptor(
         return torch.randint(low, high, dims, dtype=torch.int64, generator=gen).to(td)
 
     return TensorDescriptor(
-        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=_init,
+        explicit_ir_dtype=explicit_ir,
+        init_tag=f"randint_{low}_{high}_s{seed}",
     )
 
 
@@ -478,7 +511,13 @@ def make_empty_descriptor(shape: Sequence[int] | int, dtype: Any) -> TensorDescr
         return torch.empty(dims, dtype=td)
 
     return TensorDescriptor(
-        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=_init,
+        explicit_ir_dtype=explicit_ir,
+        init_tag="empty",
     )
 
 
@@ -500,7 +539,7 @@ def make_arange_descriptor(
         length = len(range(int(start), int(end), int(step)))
     else:
         span = (float(end) - float(start)) / float(step)
-        length = 0 if span <= 0.0 else math.ceil(span - 1e-12)
+        length = 0 if span <= 0.0 else math.ceil(span)
 
     if shape is None:
         dims = (length,)
@@ -532,8 +571,17 @@ def make_arange_descriptor(
             out = torch.arange(start, end, step, dtype=torch.int64).to(td)
         return out.reshape(dims) if shape is not None else out
 
+    arange_tag = (
+        f"arange_{_sanitize_id_fragment(start)}_{_sanitize_id_fragment(end)}_{_sanitize_id_fragment(step)}"
+    )
     return TensorDescriptor(
-        shape=dims, dtype=hd, ir_dtype=ir_dt, torch_dtype=td, init=_init, explicit_ir_dtype=explicit_ir
+        shape=dims,
+        dtype=hd,
+        ir_dtype=ir_dt,
+        torch_dtype=td,
+        init=_init,
+        explicit_ir_dtype=explicit_ir,
+        init_tag=arange_tag,
     )
 
 
@@ -542,12 +590,85 @@ def make_arange_descriptor(
 # ---------------------------------------------------------------------------
 
 
+_HEX_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
+
+
 def _sanitize_id_fragment(value: Any) -> str:
     return str(value).replace("/", "_").replace(" ", "")
 
 
+def _feed_callable_code(h: Any, obj: Any, code: Any, feed: Any, depth: int) -> None:
+    pos = tuple(code.co_positions()) if hasattr(code, "co_positions") else ()
+    qual_name = getattr(obj, "__qualname__", getattr(obj, "__name__", ""))
+    h.update(f"fn:{qual_name}:{Path(code.co_filename).name}:{code.co_firstlineno}:{pos}:".encode())
+    h.update(code.co_code)
+    for c in code.co_consts:
+        if isinstance(c, (int, float, bool, str, bytes, type(None), tuple)):
+            h.update(repr(c).encode())
+    for cell in getattr(obj, "__closure__", None) or ():
+        try:
+            cell_val = cell.cell_contents
+        except ValueError:
+            h.update(b"<empty_cell>")
+        else:
+            if cell_val is not obj:
+                feed(cell_val, depth + 1)
+
+
+def _callable_cache_tag(fn: Any) -> str:
+    """Return a deterministic xdist-safe fingerprint for a lazy callable without invoking it."""
+    h = hashlib.blake2s(digest_size=6)
+
+    def _feed(obj: Any, depth: int = 0) -> None:
+        if depth > 4:
+            h.update(type(obj).__qualname__.encode())
+            return
+        if isinstance(obj, functools.partial):
+            h.update(b"partial:")
+            _feed(obj.func, depth + 1)
+            for arg in obj.args:
+                _feed(arg, depth + 1)
+            for k, v in sorted((obj.keywords or {}).items()):
+                h.update(f"{k}=".encode())
+                _feed(v, depth + 1)
+            return
+        if isinstance(obj, TensorDescriptor):
+            h.update(f"td:{obj.shape}:{obj.dtype_tag}:{obj.init_tag}".encode())
+            return
+        if isinstance(obj, (int, float, bool, str, bytes, type(None))):
+            h.update(f"{type(obj).__name__}:{obj!r}".encode())
+            return
+        if isinstance(obj, (tuple, list)):
+            h.update(type(obj).__name__.encode())
+            for item in obj:
+                _feed(item, depth + 1)
+            return
+        if isinstance(obj, dict):
+            h.update(b"dict:")
+            for k, v in sorted(obj.items(), key=lambda kv: repr(kv[0])):
+                _feed(k, depth + 1)
+                _feed(v, depth + 1)
+            return
+        code = getattr(obj, "__code__", None)
+        if code is not None:
+            _feed_callable_code(h, obj, code, _feed, depth)
+            return
+        if hasattr(obj, "__dict__"):
+            h.update(f"obj:{type(obj).__qualname__}:".encode())
+            for k, v in sorted(vars(obj).items()):
+                h.update(f"{k}=".encode())
+                _feed(v, depth + 1)
+            return
+        h.update(f"{type(obj).__qualname__}:{_HEX_ADDR_RE.sub('0xADDR', repr(obj))}".encode())
+
+    _feed(fn)
+    qual = getattr(fn, "__name__", None) or type(fn).__name__
+    clean_qual = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in str(qual)).strip("_") or "fn"
+    return f"fn_{clean_qual}_{h.hexdigest()}"
+
+
 class JitKernel:
-    """A ``@pl.jit`` entry specialized from lazy ``inputs`` or signature annotations."""
+    """A ``@pl.jit`` entry specialized from named lazy ``inputs`` or signature annotations."""
 
     def __init__(self, entry: Any, *, inputs: Any = None):
         if not isinstance(entry, JITFunction):
@@ -558,22 +679,24 @@ class JitKernel:
         self.entry: JITFunction = entry
         self.inputs = inputs
         self._cached_program: Any | None = None
-        self._evaluated_inputs: Any = _UNSET_INPUTS
+        self._static_param_map(self.inputs)
 
     def _static_param_map(self, source_inputs: Any) -> dict[str, Any]:
-        """Extract non-tuple-callable per-parameter entries without invoking lazy callables."""
+        """Extract static per-parameter entries without invoking lazy callables."""
+        from pypto.jit._arguments import constexpr_params  # noqa: PLC0415
+
         if source_inputs is None or callable(source_inputs):
             return {}
         names = self.entry.param_names
         if isinstance(source_inputs, (list, tuple)):
-            if len(source_inputs) > len(names):
-                raise ValueError(
-                    f"JitKernel({self.entry.__name__}): expected at most {len(names)} positional inputs "
-                    f"for {list(names)}, got {len(source_inputs)}"
-                )
-            return dict(zip(names, source_inputs, strict=False))
+            hint = f"inputs={{'{names[0]}': ...}}" if names else "inputs={...}"
+            raise TypeError(
+                f"JitKernel({self.entry.__name__}): positional sequence inputs=[...] / inputs=(...) are not "
+                f"supported; pass a dict keyed by parameter names (e.g. {hint}) or a dict-returning callable"
+            )
         if isinstance(source_inputs, dict):
             known = set(names)
+            constexpr_set = set(constexpr_params(self.entry._func))
             bound: dict[str, Any] = {}
             for key, val in source_inputs.items():
                 if isinstance(key, str):
@@ -581,6 +704,11 @@ class JitKernel:
                         raise ValueError(
                             f"JitKernel({self.entry.__name__}): unknown input parameter {key!r}; "
                             f"expected subset of {list(names)}"
+                        )
+                    if key in constexpr_set and callable(val) and not isinstance(val, type):
+                        raise ValueError(
+                            f"JitKernel({self.entry.__name__}): pl.constexpr parameter {key!r} must be "
+                            "passed as a static compile-time value in inputs={...}, not a lazy callable"
                         )
                     bound[key] = val
                 elif isinstance(key, tuple):
@@ -600,6 +728,13 @@ class JitKernel:
                             f"JitKernel({self.entry.__name__}): value for tuple key {key!r} must be a "
                             f"zero-arg callable, got {type(val).__name__}"
                         )
+                    constexpr_in_tuple = [k for k in key if k in constexpr_set]
+                    if constexpr_in_tuple:
+                        raise ValueError(
+                            f"JitKernel({self.entry.__name__}): pl.constexpr parameter(s) "
+                            f"{constexpr_in_tuple} cannot be deferred inside tuple key {key!r}; "
+                            "pass pl.constexpr values as static dict keys"
+                        )
                 else:
                     raise TypeError(
                         f"JitKernel({self.entry.__name__}): dict input keys must be str or tuple[str, ...], "
@@ -607,14 +742,9 @@ class JitKernel:
                     )
             return bound
         raise TypeError(
-            f"JitKernel({self.entry.__name__}): inputs must be None, dict, list, tuple, or callable; "
+            f"JitKernel({self.entry.__name__}): inputs must be None, dict, or a dict-returning callable; "
             f"got {type(source_inputs).__name__}"
         )
-
-    def _resolve_top_inputs_once(self) -> Any:
-        if self._evaluated_inputs is _UNSET_INPUTS:
-            self._evaluated_inputs = self.inputs() if callable(self.inputs) else self.inputs
-        return self._evaluated_inputs
 
     def _can_specialize_from_signature(self, bound: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
         """Check if ``entry.specialize(**constexpr_kwargs)`` can run without meta tensors."""
@@ -635,10 +765,7 @@ class JitKernel:
             ann = resolve_annotation(param.annotation, ann_ns)
             if name in constexpr_set or isinstance(ann, ConstexprMarker):
                 if name in bound:
-                    val = bound[name]
-                    if callable(val) and not isinstance(val, type):
-                        return False, {}
-                    constexpr_kwargs[name] = val
+                    constexpr_kwargs[name] = bound[name]
                 elif param.default is inspect.Parameter.empty:
                     return False, {}
                 continue
@@ -672,50 +799,8 @@ class JitKernel:
                 self._cached_program = self.entry.specialize(**constexpr_kwargs)
                 return self._cached_program
 
-            # Sample-driven specialization: if top-level inputs was a callable, evaluate once now.
-            if callable(self.inputs):
-                resolved_top = self._resolve_top_inputs_once()
-                bound = self._static_param_map(resolved_top)
-                can_sig, constexpr_kwargs = self._can_specialize_from_signature(bound)
-                if can_sig:
-                    self._cached_program = self.entry.specialize(**constexpr_kwargs)
-                    return self._cached_program
-            else:
-                resolved_top = self.inputs
-
-            self._cached_program = self._specialize_with_meta(bound, resolved_top)
+            self._cached_program = self._specialize_with_meta(bound)
             return self._cached_program
-
-    def _eval_unannotated_tuple_inputs(
-        self,
-        resolved_top: Any,
-        bound: dict[str, Any],
-        sig: inspect.Signature,
-        ann_ns: dict[str, Any],
-        tensor_set: set[str],
-        constexpr_set: set[str],
-    ) -> None:
-        from pypto.jit._arguments import resolve_annotation  # noqa: PLC0415
-        from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
-
-        if not isinstance(resolved_top, dict):
-            return
-        for key, fn in resolved_top.items():
-            if not isinstance(key, tuple):
-                continue
-            if not any(k not in bound and (k in tensor_set or k in constexpr_set) for k in key):
-                continue
-            needs_eval = False
-            for k in key:
-                if k in bound:
-                    continue
-                ann = resolve_annotation(sig.parameters[k].annotation, ann_ns)
-                if not (isinstance(ann, Tensor) and ann.shape is not None and ann.dtype is not None):
-                    needs_eval = True
-                    break
-            if needs_eval:
-                for k, v in _unpack_tuple_callable(key, fn()).items():
-                    bound.setdefault(k, v)
 
     def _meta_tensor_arg(
         self,
@@ -729,16 +814,20 @@ class JitKernel:
         from pypto.language.typing.tensor import Tensor  # noqa: PLC0415
 
         val = bound.get(name)
+        if isinstance(val, torch.Tensor):
+            val = make_zeros_descriptor(tuple(val.shape), val.dtype)
         if isinstance(val, TensorDescriptor):
-            if (
-                val.explicit_ir_dtype is not None
-                and name not in annotated_packed_dtypes
-                and not (isinstance(ann, Tensor) and ann.dtype is not None)
-            ):
+            if isinstance(ann, Tensor) and ann.dtype is not None:
+                if not is_carrier_compatible(ann.dtype, val.torch_dtype):
+                    raise ValueError(
+                        f"JitKernel({self.entry.__name__}): parameter {name!r} annotated with dtype "
+                        f"{ann.dtype}, got incompatible input dtype {val.ir_dtype}"
+                    )
+                if name not in annotated_packed_dtypes:
+                    ir_dtype_overrides[name] = ann.dtype
+            elif val.explicit_ir_dtype is not None and name not in annotated_packed_dtypes:
                 ir_dtype_overrides[name] = val.explicit_ir_dtype
             return torch.empty(val.shape, dtype=val.meta_torch_dtype, device="meta")
-        if isinstance(val, torch.Tensor):
-            return torch.empty(tuple(val.shape), dtype=val.dtype, device="meta")
         if isinstance(ann, Tensor) and ann.shape is not None and ann.dtype is not None:
             extents = tuple(1 if isinstance(d, DynVar) else int(d) for d in ann.shape)
             desc = make_zeros_descriptor(extents, ann.dtype)
@@ -746,17 +835,22 @@ class JitKernel:
                 ir_dtype_overrides[name] = ann.dtype
             return torch.empty(extents, dtype=desc.meta_torch_dtype, device="meta")
         if callable(val):
-            materialized = val()
-            bound[name] = materialized
-            if not isinstance(materialized, torch.Tensor):
-                raise TypeError(
-                    f"JitKernel({self.entry.__name__}): callable for tensor parameter {name!r} "
-                    f"returned {type(materialized).__name__}, expected torch.Tensor"
-                )
-            return torch.empty(tuple(materialized.shape), dtype=materialized.dtype, device="meta")
+            raise ValueError(
+                f"JitKernel({self.entry.__name__}): unannotated tensor parameter {name!r} cannot use a bare "
+                "callable because compile-time specialization requires static shape and dtype metadata; "
+                "wrap it in st.tensor(shape, dtype, init=...) instead"
+            )
+        if callable(self.inputs):
+            raise ValueError(
+                f"JitKernel({self.entry.__name__}): unannotated tensor parameter {name!r} cannot use a "
+                "top-level lazy inputs=callable because compile-time specialization requires static "
+                "shape and dtype metadata; pass inputs={...} with TensorDescriptors (e.g. "
+                "st.tensor(shape, dtype, init=...) or sibling descriptor + tuple-key factory)"
+            )
         raise ValueError(
             f"JitKernel({self.entry.__name__}): unannotated tensor parameter {name!r} requires a "
-            "TensorDescriptor (e.g. st.randn(shape, dtype) / st.zeros(shape, dtype)) in inputs="
+            "TensorDescriptor (e.g. st.randn(shape, dtype) / st.zeros(shape, dtype) / "
+            "st.tensor(shape, dtype, init=...)) in inputs="
         )
 
     @staticmethod
@@ -779,7 +873,7 @@ class JitKernel:
         )
         return 0.0 if is_float else 0
 
-    def _specialize_with_meta(self, bound: dict[str, Any], resolved_top: Any) -> Any:
+    def _specialize_with_meta(self, bound: dict[str, Any]) -> Any:
         import pypto.language as pl  # noqa: PLC0415
         from pypto.jit._arguments import (  # noqa: PLC0415
             constexpr_params,
@@ -798,8 +892,6 @@ class JitKernel:
         constexpr_set = set(constexpr_params(self.entry._func))
         annotated_packed_dtypes = param_dtypes(self.entry._func)
 
-        self._eval_unannotated_tuple_inputs(resolved_top, bound, sig, ann_ns, tensor_set, constexpr_set)
-
         spec_kwargs: dict[str, Any] = {}
         ir_dtype_overrides: dict[str, _CoreDataType] = {}
 
@@ -809,8 +901,7 @@ class JitKernel:
 
             if name in constexpr_set:
                 if name in bound:
-                    val = bound[name]
-                    spec_kwargs[name] = val() if (callable(val) and not isinstance(val, type)) else val
+                    spec_kwargs[name] = bound[name]
                 elif param.default is not inspect.Parameter.empty:
                     spec_kwargs[name] = param.default
                 else:
@@ -844,21 +935,34 @@ class JitKernel:
     def cache_id(self) -> str:
         """Deterministic collection-time identity without invoking callables or Torch."""
         parts = [self.entry.__name__]
+        if callable(self.inputs):
+            parts.append(_callable_cache_tag(self.inputs))
+            return "__".join(parts)
         bound = self._static_param_map(self.inputs)
         for name in self.entry.param_names:
             if name not in bound:
                 continue
             value = bound[name]
-            if isinstance(value, TensorDescriptor):
+            if isinstance(value, torch.Tensor):
+                desc = make_zeros_descriptor(tuple(value.shape), value.dtype)
+                shape = "x".join(str(d) for d in desc.shape)
+                parts.append(f"{name}_{shape}_{desc.dtype_tag}")
+            elif isinstance(value, TensorDescriptor):
                 shape = "x".join(str(d) for d in value.shape)
-                parts.append(f"{name}_{shape}_{value.dtype_tag}")
-            elif isinstance(value, torch.Tensor):
-                shape = "x".join(str(d) for d in value.shape)
-                parts.append(f"{name}_{shape}_{datatype_from_torch(value.dtype).value}")
+                tag = f"{name}_{shape}_{value.dtype_tag}"
+                if value.init_tag:
+                    tag = f"{tag}_{value.init_tag}"
+                parts.append(tag)
             elif callable(value) and not isinstance(value, type):
-                continue
+                parts.append(f"{name}_{_callable_cache_tag(value)}")
             else:
                 parts.append(f"{name}_{type(value).__name__}_{_sanitize_id_fragment(value)}")
+        if isinstance(self.inputs, dict):
+            for key in sorted(
+                (k for k in self.inputs if isinstance(k, tuple)),
+                key=lambda tk: ",".join(tk),
+            ):
+                parts.append(f"{'_'.join(key)}_{_callable_cache_tag(self.inputs[key])}")
         return "__".join(parts)
 
     def __repr__(self) -> str:
@@ -914,9 +1018,6 @@ class IRKernel:
 
     def __repr__(self) -> str:
         return f"IRKernel({self._name})"
-
-
-_UNSET_INPUTS: Any = object()
 
 
 def _func_ast(func: Any) -> Any:

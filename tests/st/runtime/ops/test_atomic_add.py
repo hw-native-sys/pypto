@@ -212,31 +212,48 @@ def _store_case(kernel, name, x_desc, baseline, **kwargs):
     out_desc = st.full(x_desc.shape, baseline, x_desc.torch_dtype)
     return st.case(
         kernel,
-        inputs=[x_desc, out_desc],
+        inputs={"x": x_desc, "out": out_desc},
         name=name,
         golden=lambda t: baseline + t["x"].float(),
         **kwargs,
     )
 
 
-def _split_k_case(kernel, name, a_desc, b_desc, out_dtype, **kwargs):
+def _split_k_case(kernel, name, in_dtype, pair_factory, out_dtype, **kwargs):
     """Split-K matmul: SPLIT parallel cores atomic-add their partials into ``c``."""
-    c_desc = st.zeros((_SPLIT_K_M, _SPLIT_K_N), out_dtype)
     return st.case(
         kernel,
-        inputs=[a_desc, b_desc, c_desc],
+        inputs={
+            "a": st.tensor((_SPLIT_K_M, _SPLIT_K_K), in_dtype),
+            "b": st.tensor((_SPLIT_K_K, _SPLIT_K_N), in_dtype),
+            ("a", "b"): pair_factory,
+            "c": st.zeros((_SPLIT_K_M, _SPLIT_K_N), out_dtype),
+        },
         name=name,
         golden=lambda t: t["a"].float() @ t["b"].float(),
         **kwargs,
     )
 
 
-def _scaled_randn(shape, scale: float, dtype: torch.dtype, seed: int) -> st.TensorDescriptor:
-    def _init() -> torch.Tensor:
-        gen = torch.Generator().manual_seed(seed)
-        return (torch.randn(shape, generator=gen) * scale).to(dtype)
+def _seeded_split_k_float_pair(scale: float, dtype: torch.dtype):
+    """Draw ``a`` then ``b`` sequentially from one seed-0 generator."""
 
-    return st.tensor(shape, dtype, init=_init)
+    def _pair() -> tuple[torch.Tensor, torch.Tensor]:
+        gen = torch.Generator().manual_seed(0)
+        a = (torch.randn((_SPLIT_K_M, _SPLIT_K_K), generator=gen) * scale).to(dtype)
+        b = (torch.randn((_SPLIT_K_K, _SPLIT_K_N), generator=gen) * scale).to(dtype)
+        return a, b
+
+    return _pair
+
+
+def _seeded_split_k_int8_pair() -> tuple[torch.Tensor, torch.Tensor]:
+    """Draw ``a`` then ``b`` sequentially in ``[-4, 4)`` from one seed-0 generator."""
+    gen = torch.Generator().manual_seed(0)
+    return (
+        torch.randint(-4, 4, (_SPLIT_K_M, _SPLIT_K_K), dtype=torch.int8, generator=gen),
+        torch.randint(-4, 4, (_SPLIT_K_K, _SPLIT_K_N), dtype=torch.int8, generator=gen),
+    )
 
 
 _EXACT = {"rtol": 0.0, "atol": 0.0}
@@ -302,8 +319,8 @@ def test_atomic_add_store(case_run):
     _split_k_case(
         matmul_split_k_atomic,
         "split_k_atomic_fp32",
-        st.randn((_SPLIT_K_M, _SPLIT_K_K), torch.float32, seed=0),
-        st.randn((_SPLIT_K_K, _SPLIT_K_N), torch.float32, seed=1),
+        torch.float32,
+        _seeded_split_k_float_pair(1.0, torch.float32),
         torch.float32,
         rtol=1e-3,
         atol=1e-3,
@@ -314,8 +331,8 @@ def test_atomic_add_store(case_run):
         _split_k_case(
             matmul_split_k_atomic_bf16,
             "split_k_atomic_bf16",
-            _scaled_randn((_SPLIT_K_M, _SPLIT_K_K), 0.05, torch.bfloat16, seed=0),
-            _scaled_randn((_SPLIT_K_K, _SPLIT_K_N), 0.05, torch.bfloat16, seed=1),
+            torch.bfloat16,
+            _seeded_split_k_float_pair(0.05, torch.bfloat16),
             torch.bfloat16,
             rtol=5e-2,
             atol=5e-2,
@@ -325,16 +342,16 @@ def test_atomic_add_store(case_run):
     _split_k_case(
         matmul_split_k_atomic_int32,
         "split_k_atomic_int32",
-        st.randint(-4, 4, (_SPLIT_K_M, _SPLIT_K_K), torch.int8, seed=0),
-        st.randint(-4, 4, (_SPLIT_K_K, _SPLIT_K_N), torch.int8, seed=1),
+        torch.int8,
+        _seeded_split_k_int8_pair,
         torch.int32,
         **_EXACT,
     ),
     _split_k_case(
         matmul_split_k_atomic_fp16,
         "split_k_atomic_fp16",
-        _scaled_randn((_SPLIT_K_M, _SPLIT_K_K), 0.1, torch.float16, seed=0),
-        _scaled_randn((_SPLIT_K_K, _SPLIT_K_N), 0.1, torch.float16, seed=1),
+        torch.float16,
+        _seeded_split_k_float_pair(0.1, torch.float16),
         torch.float16,
         rtol=2e-2,
         atol=2e-2,

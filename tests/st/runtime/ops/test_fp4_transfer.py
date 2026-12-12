@@ -69,7 +69,7 @@ def _sentinel_output():
     *[
         st.case(
             _transfer_entry(dtype, dn),
-            inputs=[_carrier_input(), _sentinel_output()],
+            inputs={"src": _carrier_input(), "out": _sentinel_output()},
             name=f"{dtype}_carrier_{'dn' if dn else 'nd'}_offset_copy",
             golden=_golden,
             compare=_compare,
@@ -121,7 +121,7 @@ def _fillpad_golden(pad_byte):
     *[
         st.case(
             _fillpad_entry(dtype, operation, pad_value),
-            inputs=[_carrier_input(), _sentinel_output()],
+            inputs={"src": _carrier_input(), "out": _sentinel_output()},
             name=f"{dtype}_fillpad_{operation}_{mode}",
             golden=_fillpad_golden(pad_byte),
             compare=_compare,
@@ -199,10 +199,10 @@ def _byte_assemble_golden(tensors):
         pytest.param(
             st.case(
                 _int8_extract_entry(dtype),
-                inputs=[
-                    _window_input(32, 64),
-                    st.empty((16, 32), torch.uint8),
-                ],
+                inputs={
+                    "src": _window_input(32, 64),
+                    "out": st.empty((16, 32), torch.uint8),
+                },
                 name=f"{dtype}_int8_alias_extract_{planner.name}",
                 golden=_byte_extract_golden,
                 compare=_compare,
@@ -216,7 +216,7 @@ def _byte_assemble_golden(tensors):
         pytest.param(
             st.case(
                 _byte_assemble_entry(dtype),
-                inputs=[_window_input(16, 32), _sentinel_output()],
+                inputs={"src": _window_input(16, 32), "out": _sentinel_output()},
                 name=f"{dtype}_byte_alias_assemble_{planner.name}",
                 golden=_byte_assemble_golden,
                 compare=_compare,

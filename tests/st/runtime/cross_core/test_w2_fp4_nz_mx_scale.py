@@ -250,7 +250,13 @@ def _retained_w2_case(_st_case, test_runner, tmp_path, monkeypatch):
     *[
         st.case(
             routed_w2,
-            inputs=lambda base=base, rows=rows: _w2_inputs(base, rows),
+            inputs=lambda base=base, rows=rows: dict(
+                zip(
+                    ("a", "a_scale", "weight", "b_scale", "counts", "out"),
+                    _w2_inputs(base, rows),
+                    strict=True,
+                )
+            ),
             name=f"w2_fp4_nz_mx_a_nd_base{base}_rows{rows}",
             golden=_w2_golden,
             rtol=0.0,

@@ -32,32 +32,30 @@ _MUL_KERNELS = {64: tile_mul_64, 128: tile_mul_128}
 def _add_case(size):
     """Tile addition: c = a + b at the given square size."""
     kernel = _ADD_KERNELS[size]
-    p0, p1 = kernel.param_names[:2]
     return st.case(
         kernel,
-        inputs=[
-            st.full((size, size), 2.0, torch.float32),
-            st.full((size, size), 3.0, torch.float32),
-            st.zeros((size, size), torch.float32),
-        ],
+        inputs={
+            "a": st.full((size, size), 2.0, torch.float32),
+            "b": st.full((size, size), 3.0, torch.float32),
+            "c": st.zeros((size, size), torch.float32),
+        },
         name=f"tile_add_{size}",
-        golden=lambda tensors, k0=p0, k1=p1: tensors[k0] + tensors[k1],
+        golden=lambda tensors: tensors["a"] + tensors["b"],
     )
 
 
 def _mul_case(size):
     """Tile multiplication: c = a * b at the given square size."""
     kernel = _MUL_KERNELS[size]
-    p0, p1 = kernel.param_names[:2]
     return st.case(
         kernel,
-        inputs=[
-            st.randn((size, size), torch.float32, seed=0),
-            st.full((size, size), 3.0, torch.float32),
-            st.zeros((size, size), torch.float32),
-        ],
+        inputs={
+            "a": st.randn((size, size), torch.float32, seed=0),
+            "b": st.full((size, size), 3.0, torch.float32),
+            "c": st.zeros((size, size), torch.float32),
+        },
         name=f"tile_mul_{size}",
-        golden=lambda tensors, k0=p0, k1=p1: tensors[k0] * tensors[k1],
+        golden=lambda tensors: tensors["a"] * tensors["b"],
     )
 
 
@@ -88,11 +86,11 @@ def _column_broadcast_case():
     # Every column has a distinct coefficient and every input row is different.
     return st.case(
         _mul_column_coefficients,
-        inputs=[
-            st.arange(1, 257, dtype=torch.float32, shape=(8, 32)),
-            st.arange(1, 33, dtype=torch.float32, shape=(1, 32)),
-            st.zeros((8, 32), torch.float32),
-        ],
+        inputs={
+            "x": st.arange(1, 257, dtype=torch.float32, shape=(8, 32)),
+            "c": st.arange(1, 33, dtype=torch.float32, shape=(1, 32)),
+            "out": st.zeros((8, 32), torch.float32),
+        },
         golden=lambda tensors: tensors["x"] * tensors["c"],
         rtol=0,
         atol=0,

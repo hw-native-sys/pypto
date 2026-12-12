@@ -228,11 +228,16 @@ def matmul_acc_row_windows(
     return out
 
 
-def _make_row_window_inputs() -> list[torch.Tensor]:
+def _make_row_window_inputs() -> dict[str, torch.Tensor]:
     generator = torch.Generator().manual_seed(0)
     x = torch.randint(-3, 4, (64, 1024), dtype=torch.int8, generator=generator)
     w = torch.randint(-3, 4, (128, 1024), dtype=torch.int8, generator=generator)
-    return [x, w, torch.tensor([[4]], dtype=torch.int32), torch.zeros((64, 128), dtype=torch.int32)]
+    return {
+        "x": x,
+        "w": w,
+        "n_tiles_t": torch.tensor([[4]], dtype=torch.int32),
+        "out": torch.zeros((64, 128), dtype=torch.int32),
+    }
 
 
 def _row_window_case():

@@ -147,11 +147,11 @@ def _dual_accumulators(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
 def _case(kernel, name: str, *, m: int = M, n: int = N, k: int = K):
     return st.case(
         kernel,
-        inputs=[
-            st.tensor((m, k), torch.bfloat16, init=lambda m=m, k=k: _values(m, k)),
-            st.tensor((k, n), torch.bfloat16, init=lambda k=k, n=n: _values(k, n, offset=2)),
-            st.zeros((m, n), torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((m, k), torch.bfloat16, init=lambda m=m, k=k: _values(m, k)),
+            "b": st.tensor((k, n), torch.bfloat16, init=lambda k=k, n=n: _values(k, n, offset=2)),
+            "out": st.zeros((m, n), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["a"].float() @ tensors["b"].float(),
         rtol=0,
@@ -168,11 +168,11 @@ def _split_case(init_cond: bool | None):
 
     return st.case(
         _split_matmul(init_cond),
-        inputs=[
-            st.tensor((M, 2 * K), torch.bfloat16, init=lambda: _values(M, 2 * K)),
-            st.tensor((2 * K, N), torch.bfloat16, init=lambda: _values(2 * K, N, offset=2)),
-            st.zeros((M, N), torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((M, 2 * K), torch.bfloat16, init=lambda: _values(M, 2 * K)),
+            "b": st.tensor((2 * K, N), torch.bfloat16, init=lambda: _values(2 * K, N, offset=2)),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name=f"matmul_phase_acc_init_{init_cond}",
         golden=_golden,
         rtol=0,
@@ -195,11 +195,11 @@ def _lifecycle_case(kernel, name: str, *, runtime_init: bool = False, skip: bool
 
     return st.case(
         kernel,
-        inputs=[
-            st.tensor((M, K), torch.bfloat16, init=lambda: _values(M, K)),
-            st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
-            st.full((count * M, N), SENTINEL, torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((M, K), torch.bfloat16, init=lambda: _values(M, K)),
+            "b": st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
+            "out": st.full((count * M, N), SENTINEL, torch.float32),
+        },
         name=name,
         golden=_golden,
         rtol=0,
@@ -210,11 +210,11 @@ def _lifecycle_case(kernel, name: str, *, runtime_init: bool = False, skip: bool
 def _dual_acc_case():
     return st.case(
         _dual_accumulators,
-        inputs=[
-            st.tensor((2 * M, K), torch.bfloat16, init=lambda: _values(2 * M, K)),
-            st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
-            st.zeros((REPEATS * 2 * M, N), torch.float32),
-        ],
+        inputs={
+            "a": st.tensor((2 * M, K), torch.bfloat16, init=lambda: _values(2 * M, K)),
+            "b": st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
+            "out": st.zeros((REPEATS * 2 * M, N), torch.float32),
+        },
         name="matmul_phase_dual_acc_drain",
         golden=lambda tensors: (2 * (tensors["a"].float() @ tensors["b"].float())).repeat(REPEATS, 1),
         rtol=0,
@@ -263,15 +263,15 @@ def _quantized_partial_stores_case():
 
     return st.case(
         _quantized_partial_stores,
-        inputs=[
-            st.tensor(
+        inputs={
+            "a": st.tensor(
                 (M, K), torch.int8, init=lambda: (torch.arange(M * K).reshape(M, K) % 7 - 3).to(torch.int8)
             ),
-            st.tensor(
+            "b": st.tensor(
                 (K, N), torch.int8, init=lambda: (torch.arange(K * N).reshape(K, N) % 5 - 2).to(torch.int8)
             ),
-            st.full((3 * M, N), SENTINEL, torch.float16),
-        ],
+            "out": st.full((3 * M, N), SENTINEL, torch.float16),
+        },
         name="quantized_partial_stores",
         golden=_golden,
         rtol=0,
@@ -296,11 +296,11 @@ def _dtype_case(dtype: torch.dtype):
 
     return st.case(
         _final_matmul(M, N, K),
-        inputs=[
-            st.tensor((M, K), dtype, init=lambda: _make_operand(M, K, 0)),
-            st.tensor((K, N), dtype, init=lambda: _make_operand(K, N, 2)),
-            st.zeros((M, N), accumulator_dtype),
-        ],
+        inputs={
+            "a": st.tensor((M, K), dtype, init=lambda: _make_operand(M, K, 0)),
+            "b": st.tensor((K, N), dtype, init=lambda: _make_operand(K, N, 2)),
+            "out": st.zeros((M, N), accumulator_dtype),
+        },
         name=f"matmul_phase_dtype_{str(dtype).removeprefix('torch.')}",
         golden=lambda tensors, acc_dt=accumulator_dtype: tensors["a"].to(acc_dt) @ tensors["b"].to(acc_dt),
         rtol=0,

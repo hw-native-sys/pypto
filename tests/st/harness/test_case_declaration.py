@@ -134,7 +134,10 @@ def scaled_entry(a: pl.Tensor, out: pl.Out[pl.Tensor], scale: float):
 def _jit_case(**kwargs: Any) -> Case:
     """A JIT-authored case over the shared ``a`` / ``out`` signature."""
     kwargs.setdefault("name", "abs_jit")
-    kwargs.setdefault("inputs", [st.randn((M, N), torch.float32, seed=0), st.zeros((M, N), torch.float32)])
+    kwargs.setdefault(
+        "inputs",
+        {"a": st.randn((M, N), torch.float32, seed=0), "out": st.zeros((M, N), torch.float32)},
+    )
     kwargs.setdefault("golden", lambda t: torch.abs(t["a"]))
     return st.case(orchestrator, **kwargs)
 
@@ -150,7 +153,7 @@ class TestKernelSourceEquivalence:
         pm = PassManager.get_strategy(OptimizationStrategy.Default)
         jit_program = JitKernel(
             orchestrator,
-            inputs=[st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)],
+            inputs={"a": st.randn((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32)},
         ).build_program()
         _ir.assert_structural_equal(pm.run_passes(jit_program), pm.run_passes(AbsProgram))
 
@@ -227,13 +230,17 @@ class TestDerivedTensorSpecs:
         baseline = torch.full((M, N), 7.0)
         case_obj = st.case(
             orchestrator,
-            inputs=lambda: [torch.randn(M, N), baseline],
+            inputs={
+                "a": st.randn((M, N), pl.FP32),
+                "out": st.tensor((M, N), pl.FP32, init=lambda: baseline),
+            },
             name="abs_seeded_out",
             golden=lambda t: torch.abs(t["a"]),
         )
         specs = {s.name: s for s in case_obj.tensor_specs}
         assert specs["out"].is_output
-        assert specs["out"].init_value() is baseline, "an Out buffer's contents are the test's statement"
+        seeded = specs["out"].init_value()
+        assert torch.equal(seeded, baseline) and seeded is not baseline
         assert specs["a"].init_value is not None
 
     def test_inout_param_is_an_output_and_keeps_its_input(self):
@@ -253,7 +260,7 @@ class TestDerivedTensorSpecs:
             s.name: s
             for s in st.case(
                 accumulate,
-                inputs=[st.randn((M, N), pl.FP32), st.randn((M, N), pl.FP32, seed=1)],
+                inputs={"x": st.randn((M, N), pl.FP32), "acc": st.randn((M, N), pl.FP32, seed=1)},
                 name="acc_inout",
                 golden=lambda t: t["x"] + t["acc"],
             ).tensor_specs
@@ -286,6 +293,10 @@ class TestDerivedTensorSpecs:
             _ = st.randn((M, N), pl.FP32), from_legacy(AbsLegacyCase())
             with pytest.raises(pytest.UsageError, match=r"test_case_declaration\.py:\d+:.*torch\.randn"):
                 torch.randn(4)
+        with contextlib.closing(conf.pytest_make_collect_report(SimpleNamespace(path=Path(__file__)))) as gen:
+            next(gen)
+            with pytest.raises(pytest.UsageError, match=r"torch\.randn"):
+                torch.randn(2)
 
         auto_specs = {s.name: s for s in st.case(AbsProgram, name="auto_ir").tensor_specs}
         assert (
@@ -328,6 +339,115 @@ class TestDerivedTensorSpecs:
         _compile_for_cache(cg_case, tmp_path, "a2a3", False, False, None, codegen_only=True)
         assert tr.TestRunner(RunConfig(codegen_only=True))._run_inline(cg_case, "a2a3sim").passed
         assert not (tmp_path / "golden.py").exists() and not (tmp_path / "data").exists()
+
+    def test_named_inputs_and_fork_safe_contracts(self, tmp_path, monkeypatch):
+        from harness.core import test_runner as tr  # noqa: PLC0415
+
+        with pytest.raises(TypeError, match="dict keyed by parameter names"):
+            st.case(orchestrator, inputs=[st.zeros((M, N), pl.FP32), st.zeros((M, N), pl.FP32)])
+        with pytest.raises(TypeError, match="dict keyed by parameter names"):
+            st.case(AbsProgram, inputs=lambda: (torch.zeros(M, N), torch.zeros(M, N))).tensor_specs
+        with pytest.raises(ValueError, match="st.tensor"):
+            JitKernel(
+                orchestrator, inputs={"a": lambda: torch.zeros(M, N), "out": st.zeros((M, N), pl.FP32)}
+            ).build_program()
+
+        calls = 0
+
+        def _joint():
+            nonlocal calls
+            calls += 1
+            return torch.full((M, N), 2.0), torch.full((M, N), 5.0)
+
+        joint_case = st.case(
+            orchestrator,
+            inputs={"a": st.zeros((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32), ("a", "out"): _joint},
+            golden=lambda t: t["a"] + t["out"],
+        )
+        joint_case.get_program()
+        assert calls == 0
+        s_map = {s.name: s for s in joint_case.for_platform("a2a3").tensor_specs}
+        first_out = s_map["out"].init_value()
+        first_out.zero_()
+        assert calls == 1 and torch.equal(
+            joint_case.for_platform("a5").tensor_specs[1].init_value(), torch.full((M, N), 5.0)
+        )
+
+        @jit.incore
+        def _mix_k(
+            x: pl.Tensor[[M, N], pl.UINT32],
+            y: pl.Tensor,
+            out: pl.Out[pl.Tensor[[M, N], pl.UINT32]],
+            flag: pl.constexpr,
+        ):
+            return pl.store(pl.load(x, [0, 0], [M, N]), [0, 0], out)
+
+        @jit
+        def _mix_orch(
+            x: pl.Tensor[[M, N], pl.UINT32],
+            y: pl.Tensor,
+            out: pl.Out[pl.Tensor[[M, N], pl.UINT32]],
+            flag: pl.constexpr = True,
+        ):
+            return _mix_k(x, y, out, flag)
+
+        from pypto.ir.param_info import _extract_func_param_infos  # noqa: PLC0415
+
+        mix_prog = JitKernel(
+            _mix_orch,
+            inputs={"x": st.ones((M, N), torch.int32), "y": torch.ones((M, N), dtype=torch.uint32)},
+        ).build_program()
+        assert [i.dtype for i in _extract_func_param_infos(mix_prog.get_function("_mix_orch"))[0]] == [
+            pl.UINT32,
+            pl.UINT32,
+            pl.UINT32,
+        ]
+
+        @jit
+        def _ann_orch(
+            x: pl.Tensor[[M, N], pl.UINT32],
+            out: pl.Out[pl.Tensor[[M, N], pl.UINT32]],
+            flag: pl.constexpr = True,
+        ):
+            return _mix_k(x, x, out, flag)
+
+        with pytest.raises(ValueError, match="pl.constexpr"):
+            JitKernel(
+                _mix_orch,
+                inputs={
+                    ("x", "flag"): lambda: (torch.ones((M, N), dtype=torch.int32), False),
+                    "y": st.ones((M, N), pl.FP32),
+                },
+            )
+        with pytest.raises(ValueError, match="pl.constexpr"):
+            st.case(
+                _ann_orch, inputs=lambda: {"x": torch.ones((M, N), dtype=torch.int32), "flag": False}
+            ).tensor_specs
+
+        rebound = Case(
+            JitKernel(orchestrator, inputs={"a": st.zeros((M, N), pl.FP32)}),
+            name="rebound",
+            inputs={"a": st.ones((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32)},
+        )
+        assert rebound.kernel.inputs is rebound.inputs
+        assert st.arange(0.0, 1e-13, 1.0, dtype=torch.float32).shape == (1,) and st.arange(
+            0.0, 1.0, 0.1, dtype=torch.float32
+        ).shape == (10,)
+
+        def _stub_compile(_tc: Any, _p: Any, *, output_dir: str | Path, **_k: Any) -> None:
+            for rel in ("kernels/k.cpp", "orchestration/o.cpp"):
+                p = Path(output_dir) / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("// stub")
+
+        monkeypatch.setattr(tr, "_compile_case_program", _stub_compile)
+        monkeypatch.setattr(tr, "_install_backend", lambda *_a: None)
+        _compile_for_cache(joint_case, tmp_path / "fork", "a2a3", False, False, None, skip_golden=True)
+        assert not (tmp_path / "fork" / "golden.py").exists()
+        tr._ensure_base_golden(joint_case, tmp_path / "fork")
+        assert (tmp_path / "fork" / "golden.py").is_file() and (
+            tmp_path / "fork" / "data" / "out" / "out.pt"
+        ).is_file()
 
 
 class TestGoldenAdaptation:
@@ -375,7 +495,7 @@ class TestGoldenAdaptation:
         with pytest.raises(ValueError, match="has no golden"):
             st.case(
                 orchestrator,
-                inputs=[st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)],
+                inputs={"a": st.randn((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32)},
                 name="abs_no_golden",
             ).compute_expected(self._tensors())
 
@@ -451,7 +571,7 @@ class TestDeclaration:
             Case(
                 kernel=JitKernel(
                     orchestrator,
-                    inputs=[st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)],
+                    inputs={"a": st.randn((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32)},
                 ),
                 name="abs_bad_case_kw",
                 **{bad_kw: bad_val},
@@ -535,31 +655,30 @@ class TestDeclaration:
             assert bound.platform == platform
         assert len({id(v) for v in variants.values()}) == 4, "one case object per variant"
 
-    def test_cache_id_separates_positional_scalars(self):
-        """A scalar passed positionally must change the identity.
-
-        It reaches the specializer exactly as a keyword scalar does, and the
-        id is the default case name -- which is the artifact cache key, so a
-        collision makes the second declaration reuse the first one's artifact.
-        """
-        a, out = st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)
-        one = JitKernel(scaled_entry, inputs=[a, out, 1.0])
-        two = JitKernel(scaled_entry, inputs=[a, out, 2.0])
-        assert one.cache_id() != two.cache_id(), f"positional scalar dropped from the id: {one.cache_id()}"
+    def test_cache_id_separates_scalars_and_callables(self):
+        """Distinct scalars, seeds, and callable initializers produce distinct cache IDs."""
+        a, out = st.randn((M, N), pl.FP32, seed=0), st.zeros((M, N), pl.FP32)
+        one = JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 1.0})
+        two = JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 2.0})
+        seeded = JitKernel(
+            scaled_entry,
+            inputs={"a": st.randn((M, N), pl.FP32, seed=1), "out": out, "scale": 1.0},
+        )
+        assert len({one.cache_id(), two.cache_id(), seeded.cache_id()}) == 3
 
     def test_cache_id_separates_scalar_types(self):
         """``1`` and ``1.0`` specialize differently and must not collide."""
         a, out = st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)
-        assert JitKernel(scaled_entry, inputs=[a, out, 1]).cache_id() != (
-            JitKernel(scaled_entry, inputs=[a, out, 1.0]).cache_id()
+        assert JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 1}).cache_id() != (
+            JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 1.0}).cache_id()
         )
 
-    def test_cache_id_agrees_across_binding_styles(self):
-        """The same scalar gives the same id positionally or by keyword."""
+    def test_cache_id_is_order_independent_across_dict_keys(self):
+        """Dict key insertion order does not alter ``cache_id()``."""
         a, out = st.randn((M, N), pl.FP32), st.zeros((M, N), pl.FP32)
         assert (
-            JitKernel(scaled_entry, inputs=[a, out, 2.0]).cache_id()
-            == JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 2.0}).cache_id()
+            JitKernel(scaled_entry, inputs={"a": a, "out": out, "scale": 2.0}).cache_id()
+            == JitKernel(scaled_entry, inputs={"scale": 2.0, "out": out, "a": a}).cache_id()
         )
 
     def test_for_platform_carries_the_declaration_over(self):

@@ -68,10 +68,12 @@ def _lane_case(lane: int):
 
     return st.case(
         _handshake_kernel(lane),
-        inputs=[
-            st.arange(ITERATIONS * 2 * LANE_WIDTH, dtype=torch.float32, shape=(ITERATIONS, 2 * LANE_WIDTH)),
-            st.zeros((ITERATIONS, 2 * LANE_WIDTH), torch.float32),
-        ],
+        inputs={
+            "data": st.arange(
+                ITERATIONS * 2 * LANE_WIDTH, dtype=torch.float32, shape=(ITERATIONS, 2 * LANE_WIDTH)
+            ),
+            "output": st.zeros((ITERATIONS, 2 * LANE_WIDTH), torch.float32),
+        },
         name=f"intra_block_aiv{lane}",
         golden=golden,
         rtol=0,
@@ -162,7 +164,7 @@ def _payload_case(lane: int):
         identity = torch.eye(LANE_WIDTH, dtype=torch.float16)
         slot = torch.zeros((LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
         output = torch.zeros((ITERATIONS * LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
-        return data, identity, slot, output
+        return {"data": data, "identity": identity, "slot": slot, "output": output}
 
     def golden(tensors):
         expected = tensors["data"].to(torch.float32)
