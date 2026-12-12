@@ -704,6 +704,133 @@ def test_single_fractal_block_accumulator_narrows_when_extent_visible():
     assert carries
     assert all(not _is_const(_valid_rows(arg.type), FRACTAL_ROWS) for arg in carries)
 
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[FRACTAL_ROWS, K], pl.INT8],
+            w: pl.Tensor[[FRACTAL_N_TILE, K], pl.INT8],
+            v: pl.Scalar[pl.INDEX],
+            y: pl.Out[pl.Tensor[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32]],
+        ) -> pl.Tensor[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32]:
+            acc_init = pl.create_tensor([FRACTAL_ROWS, FRACTAL_N_TILE], dtype=pl.INT32)
+            for k0, (acc_iter,) in pl.pipeline(0, K, FRACTAL_K_TILE, init_values=(acc_init,), stage=2):
+                xk = pl.slice(x, [FRACTAL_ROWS, FRACTAL_K_TILE], [0, k0], valid_shape=[v, FRACTAL_K_TILE])
+                wk = pl.slice(w, [FRACTAL_N_TILE, FRACTAL_K_TILE], [0, k0])
+                if k0 == 0:
+                    p0 = pl.matmul(xk, wk, b_trans=True, out_dtype=pl.INT32)
+                    acc_next = pl.yield_(p0)
+                else:
+                    p1 = pl.matmul_acc(acc_iter, xk, wk, b_trans=True)
+                    acc_next = pl.yield_(p1)
+                acc_end = pl.yield_(acc_next)
+            out = pl.assemble(y, acc_end, [0, 0])
+            return out
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x: pl.Tensor[[FRACTAL_ROWS, K], pl.INT8],
+            w: pl.Tensor[[FRACTAL_N_TILE, K], pl.INT8],
+            v: pl.Scalar[pl.INDEX],
+            y: pl.Out[pl.Tensor[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32]],
+        ) -> pl.Tensor[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32]:
+            acc_dead: pl.Tile[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32] = pl.tile.create(
+                [FRACTAL_ROWS, FRACTAL_N_TILE], dtype=pl.INT32
+            )
+            acc_storage: pl.Tile[
+                [FRACTAL_ROWS, FRACTAL_N_TILE],
+                pl.INT32,
+                pl.Mem.Acc,
+                pl.TileView(compact=pl.CompactMode.normal),
+            ] = pl.tile.create(
+                [FRACTAL_ROWS, FRACTAL_N_TILE],
+                dtype=pl.INT32,
+                target_memory=pl.Mem.Acc,
+                compact=True,
+            )
+            acc_init: pl.Tile[
+                [FRACTAL_ROWS, FRACTAL_N_TILE],
+                pl.INT32,
+                pl.Mem.Acc,
+                pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+            ] = pl.tile.set_validshape(acc_storage, v, FRACTAL_N_TILE)
+            for k0, (acc_iter,) in pl.pipeline(0, K, FRACTAL_K_TILE, init_values=(acc_init,), stage=2):
+                xk: pl.Tile[
+                    [FRACTAL_ROWS, FRACTAL_K_TILE],
+                    pl.INT8,
+                    pl.Mem.Mat,
+                    pl.TileView(valid_shape=[v, FRACTAL_K_TILE]),
+                ] = pl.tile.load(
+                    x,
+                    [0, k0],
+                    [FRACTAL_ROWS, FRACTAL_K_TILE],
+                    valid_shape=[v, FRACTAL_K_TILE],
+                    target_memory=pl.Mem.Mat,
+                    attrs={"__compiler_tensor_to_tile_mat_bridge": True},
+                )
+                wk: pl.Tile[[FRACTAL_N_TILE, FRACTAL_K_TILE], pl.INT8, pl.Mem.Mat] = pl.tile.load(
+                    w,
+                    [0, k0],
+                    [FRACTAL_N_TILE, FRACTAL_K_TILE],
+                    valid_shape=[FRACTAL_N_TILE, FRACTAL_K_TILE],
+                    target_memory=pl.Mem.Mat,
+                    attrs={"__compiler_tensor_to_tile_mat_bridge": True},
+                )
+                if k0 == 0:
+                    wk_t: pl.Tile[
+                        [FRACTAL_K_TILE, FRACTAL_N_TILE],
+                        pl.INT8,
+                        pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.col_major),
+                    ] = pl.tile.transpose_view(wk)
+                    p0: pl.Tile[
+                        [FRACTAL_ROWS, FRACTAL_N_TILE],
+                        pl.INT32,
+                        pl.Mem.Acc,
+                        pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+                    ] = pl.tile.matmul(xk, wk_t)
+                    acc_next: pl.Tile[
+                        [FRACTAL_ROWS, FRACTAL_N_TILE],
+                        pl.INT32,
+                        pl.Mem.Acc,
+                        pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+                    ] = pl.yield_(p0)
+                else:
+                    wk_t_1: pl.Tile[
+                        [FRACTAL_K_TILE, FRACTAL_N_TILE],
+                        pl.INT8,
+                        pl.Mem.Mat,
+                        pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.col_major),
+                    ] = pl.tile.transpose_view(wk)
+                    p1: pl.Tile[
+                        [FRACTAL_ROWS, FRACTAL_N_TILE],
+                        pl.INT32,
+                        pl.Mem.Acc,
+                        pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+                    ] = pl.tile.matmul_acc(acc_iter, xk, wk_t_1)
+                    acc_next: pl.Tile[
+                        [FRACTAL_ROWS, FRACTAL_N_TILE],
+                        pl.INT32,
+                        pl.Mem.Acc,
+                        pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+                    ] = pl.yield_(p1)
+                acc_end: pl.Tile[
+                    [FRACTAL_ROWS, FRACTAL_N_TILE],
+                    pl.INT32,
+                    pl.Mem.Acc,
+                    pl.TileView(valid_shape=[v, FRACTAL_N_TILE], compact=pl.CompactMode.normal),
+                ] = pl.yield_(acc_next)
+            out: pl.Tensor[[FRACTAL_ROWS, FRACTAL_N_TILE], pl.INT32] = pl.tile.store(acc_end, [0, 0], y)
+            return out
+
+    with passes.PassContext([]):
+        lowered = passes.convert_tensor_to_tile_ops()(Before)
+    ir.assert_structural_equal(lowered, Expected)
+
 
 def test_extent_computed_inside_the_loop_is_declined_loudly():
     """An extent the seed cannot name is declined, not hoisted.
