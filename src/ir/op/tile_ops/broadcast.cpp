@@ -172,7 +172,8 @@ TypePtr DeduceTileRowExpandAddType(const std::vector<ExprPtr>& args,
 // Type deduction for column expand operations
 TypePtr DeduceTileColExpandType(const std::vector<ExprPtr>& args,
                                 const std::vector<std::pair<std::string, std::any>>& kwargs,
-                                const std::string& op_name) {
+                                const std::string& op_name,
+                                bool allow_divisor_superset = false) {
   CHECK(args.size() == 2) << "The operator " << op_name << " requires exactly 2 arguments, but got "
                           << args.size();
 
@@ -219,12 +220,21 @@ TypePtr DeduceTileColExpandType(const std::vector<ExprPtr>& args,
   // Hardware TCOLEXPAND / TCOLEXPAND* instructions assert `srcValidCol == dstValidCol`
   // (e.g. pto-isa TColExpandCheck). Reject provable mismatches between the column
   // vector's valid width and the target's valid width while leaving unproven symbolic
-  // relations to downstream passes.
+  // relations to downstream passes. Division (`tile.col_expand_div`) retains
+  // divisor-superset semantics (`target_valid_col <= col_valid_col`).
   const auto col_valid = GetValidShape(col_type);
   const auto target_valid = GetValidShape(target_type);
-  CHECK(ProveValidExtentEqual(col_valid.back(), target_valid.back()) != ProofResult::kFalse)
-      << "The operator " << op_name << " requires matching valid column extents, but got col_tile valid_shape "
-      << FormatShape(col_valid) << " against target valid_shape " << FormatShape(target_valid);
+  if (allow_divisor_superset) {
+    CHECK(ProveValidExtentLessEqual(target_valid.back(), col_valid.back()) != ProofResult::kFalse)
+        << "The operator " << op_name
+        << " requires divisor valid column extent to cover target valid columns, but got col_tile "
+        << "valid_shape " << FormatShape(col_valid) << " against target valid_shape "
+        << FormatShape(target_valid);
+  } else {
+    CHECK(ProveValidExtentEqual(col_valid.back(), target_valid.back()) != ProofResult::kFalse)
+        << "The operator " << op_name << " requires matching valid column extents, but got col_tile valid_shape "
+        << FormatShape(col_valid) << " against target valid_shape " << FormatShape(target_valid);
+  }
 
   // Result has same shape as target, with promoted dtype
   auto result_dtype = PromoteDataTypes(target_type->dtype_, col_type->dtype_);
@@ -484,7 +494,7 @@ REGISTER_OP("tile.col_expand_div")
     .set_pointwise_validity_args({0, 1})
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
-      return DeduceTileColExpandType(args, kwargs, "tile.col_expand_div");
+      return DeduceTileColExpandType(args, kwargs, "tile.col_expand_div", /*allow_divisor_superset=*/true);
     });
 
 REGISTER_OP("tile.col_expand_sub")

@@ -1337,5 +1337,95 @@ def test_tcvt_dynamic_validity_contract(tmp_path, backend_type, dst_dtype, satur
     assert "v_col=?" in tcvt and "tcvt_src_view" not in tcvt, tcvt
 
 
+@pytest.mark.parametrize(
+    "planner",
+    [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
+    ids=["pypto", "ptoas"],
+)
+def test_col_expand_mul_narrowed_vector_preserves_valid_shape(tmp_path, planner):
+    """A covering vector narrowed for ``tile.col_expand_mul`` must materialize
+    into its own extracted tile + ``pto.set_validshape`` rather than sharing the
+    source vector handle under ``memory_planner=PTOAS``."""
+
+    @pl.program
+    class NarrowedColBroadcast:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            x_narrow: pl.Tensor[
+                [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+            ],
+            x_full: pl.Tensor[[8, 32], pl.FP32],
+            c: pl.Tensor[[1, 32], pl.FP32],
+            out0: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+            out1: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+        ) -> tuple[pl.Tensor[[8, 32], pl.FP32], pl.Tensor[[8, 32], pl.FP32]]:
+            prod0 = pl.mul(x_narrow, c)
+            prod1 = pl.mul(x_full, c)
+            s0 = pl.assemble(out0, prod0, [0, 0])
+            s1 = pl.assemble(out1, prod1, [0, 0])
+            return s0, s1
+
+    mlir = _emit_pto(NarrowedColBroadcast, planner)
+    mul_lines = [strip_loc(ln) for ln in mlir.splitlines() if "pto.tcolexpandmul" in ln]
+    assert len(mul_lines) == 2, mlir
+    assert "pto.textract" in mlir, mlir
+    assert "pto.set_validshape" in mlir, mlir
+    # The narrowed broadcast must not share the full-valid vector's SSA handle.
+    first_ins = re.search(r"ins\(([^,]+),\s*([^\s:]+)", mul_lines[0])
+    second_ins = re.search(r"ins\(([^,]+),\s*([^\s:]+)", mul_lines[1])
+    assert first_ins and second_ins, mul_lines
+    assert first_ins.group(2) != second_ins.group(2), mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TCOLEXPANDMUL(" in cpp, cpp
+
+
+@pytest.mark.parametrize(
+    "planner",
+    [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS],
+    ids=["pypto", "ptoas"],
+)
+def test_col_expand_mul_narrowed_tpop_tile_has_defined_ssa(tmp_path, planner):
+    """Narrowing a MemRef-less ``tile.tpop_from_aic`` Vec tile for
+    ``tile.col_expand_mul`` must materialize into a freshly allocated extract
+    buffer (no undefined SSA)."""
+
+    @pl.program
+    class NarrowedTpopVec:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self,
+            x: pl.Tensor[
+                [8, 32], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[8, 16])
+            ],
+            out: pl.Out[pl.Tensor[[8, 32], pl.FP32]],
+        ) -> pl.Tensor[[8, 32], pl.FP32]:
+            buffer = pl.reserve_buffer(name="c2v", size=2048, base=0)
+            pl.aiv_initialize_pipe(buffer, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+            vec: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tpop_from_aic(split=0)
+            x_t: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.load(
+                x, [0, 0], [8, 32], valid_shape=[8, 16], target_memory=pl.Mem.Vec
+            )
+            vec_narrow: pl.Tile[[1, 32], pl.FP32, pl.Mem.Vec] = pl.tile.slice(
+                vec, [1, 32], [0, 0], valid_shape=[1, 16]
+            )
+            prod: pl.Tile[[8, 32], pl.FP32, pl.Mem.Vec] = pl.tile.col_expand_mul(x_t, vec_narrow)
+            out = pl.store(prod, [0, 0], out)
+            pl.tfree_to_aic(vec)
+            return out
+
+    mlir = _emit_pto(NarrowedTpopVec, planner)
+    assert "pto.textract" in mlir and "pto.set_validshape" in mlir, mlir
+    mul_line = _sole_line(mlir, "pto.tcolexpandmul")
+    m = re.search(r"ins\([^,]+,\s*(%[^\s:]+)", mul_line)
+    assert m, mul_line
+    vec_ssa = m.group(1)
+    assert f"{vec_ssa} = pto.alloc_tile" in mlir, mlir
+    if find_ptoas_binary() is not None:
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path), memory_planner=planner)
+        assert "TCOLEXPANDMUL(" in cpp, cpp
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
