@@ -1552,20 +1552,46 @@ class TestConvertTensorToTileOps:
                 out1 = pl.create_tensor([8, 64], dtype=pl.FP32)
                 _res = self.kernel(x_narrow, x_full, v, out0, out1)
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[2, 64])
+                ],
+                x_full: pl.Tensor[[8, 64], pl.FP32],
+                v: pl.Tensor[[8, 1], pl.FP32],
+                out0: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+                out1: pl.Out[pl.Tensor[[8, 64], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8, 64], pl.FP32], pl.Tensor[[8, 64], pl.FP32]]:
+                x_narrow_tile = pl.load(x_narrow, [0, 0], [8, 64], valid_shape=[2, 64])
+                x_full_tile = pl.load(x_full, [0, 0], [8, 64])
+                v_tile = pl.load(v, [0, 0], [8, 1])
+                v_narrow = pl.tile.slice(v_tile, [8, 1], [0, 0], valid_shape=[2, 1])
+                prod0 = pl.tile.row_expand_mul(x_narrow_tile, v_narrow)
+                prod1 = pl.tile.row_expand_mul(x_full_tile, v_tile)
+                s0 = pl.store(prod0, [0, 0], out0)
+                s1 = pl.store(prod1, [0, 0], out1)
+                return s0, s1
+
+            @pl.function
+            def main(
+                self,
+                x_narrow: pl.Tensor[
+                    [8, 64], pl.FP32, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[2, 64])
+                ],
+                x_full: pl.Tensor[[8, 64], pl.FP32],
+                v: pl.Tensor[[8, 1], pl.FP32],
+            ):
+                out0 = pl.create_tensor([8, 64], dtype=pl.FP32)
+                out1 = pl.create_tensor([8, 64], dtype=pl.FP32)
+                _res = self.kernel(x_narrow, x_full, v, out0, out1)
+
         after = passes.convert_tensor_to_tile_ops()(Before)
-        after = passes.flatten_tile_nd_to_2d()(after)
-        kernel = _require_function(after, "kernel")
-        assert _find_first_call_to(kernel, "tile.set_validshape") is None
-        slice_call = _find_first_call_to(kernel, "tile.slice")
-        assert slice_call is not None
-        assert isinstance(slice_call.type, ir.TileType)
-        vs = slice_call.type.get_effective_tile_view().valid_shape
-        assert [v.value for v in vs] == [2, 1]
-        rexp_call = _find_first_call_to(kernel, "tile.row_expand_mul")
-        assert rexp_call is not None
-        assert isinstance(rexp_call.args[1], ir.Var) and rexp_call.args[1].name_hint.startswith(
-            "row_vec_valid"
-        )
+        ir.assert_structural_equal(after, Expected)
+        flattened = passes.flatten_tile_nd_to_2d()(after)
+        ir.assert_structural_equal(flattened, Expected)
 
     def test_div_default_row_broadcast_routes_to_row_expand_div(self):
         """The supported [M, N] / [M, 1] tensor broadcast never reaches exact tile.div."""
@@ -3433,10 +3459,36 @@ class TestConvertTensorToTileOps:
             ) -> pl.Tensor[[1, 8, 64], pl.FP16]:
                 return self.main_incore_0(src, target)
 
+        @pl.program
+        class Expected:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main_incore_0(
+                self,
+                src: pl.Tensor[
+                    [1, 8, 1], pl.FP16, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[1, 2, 1])
+                ],
+                target: pl.Out[pl.Tensor[[1, 8, 64], pl.FP16]],
+            ) -> pl.Tensor[[1, 8, 64], pl.FP16]:
+                expand_clone_input = pl.load(
+                    src, [0, 0, 0], [1, 8, 1], valid_shape=[1, 2, 1], target_memory=pl.Mem.Vec
+                )
+                expand_clone_d2_target = pl.tile.create([1, 8, 64], dtype=pl.FP16, target_memory=pl.Mem.Vec)
+                expand_clone_d2_row = pl.tile.row_expand(expand_clone_d2_target, expand_clone_input)
+                y_tile = pl.store(expand_clone_d2_row, [0, 0, 0], target)
+                return y_tile
+
+            @pl.function
+            def main(
+                self,
+                src: pl.Tensor[
+                    [1, 8, 1], pl.FP16, pl.TensorView(layout=pl.TensorLayout.ND, valid_shape=[1, 2, 1])
+                ],
+                target: pl.Out[pl.Tensor[[1, 8, 64], pl.FP16]],
+            ) -> pl.Tensor[[1, 8, 64], pl.FP16]:
+                return self.main_incore_0(src, target)
+
         after = passes.convert_tensor_to_tile_ops()(Before)
-        after = passes.flatten_tile_nd_to_2d()(after)
-        kernel = _require_function(after, "main_incore_0")
-        assert _find_first_call_to(kernel, "tile.row_expand") is not None
+        ir.assert_structural_equal(after, Expected)
 
 
 class TestNestedControlFlow:
