@@ -57,7 +57,6 @@ from ._binary_cache import (
     record_binary_context,
 )
 from ._callable_identity import callable_display_name, register_callable_identity
-from .elf_parser import extract_text_section
 from .kernel_compiler import KernelCompiler
 from .pto_isa import ensure_pto_isa_root
 from .task_interface import (
@@ -305,7 +304,7 @@ def _compile_single_kernel(
     For hardware platforms, extracts the ``.text`` section to produce the
     final kernel binary.
 
-    When *cache_dir* is provided, the final (possibly stripped) binary is
+    When *cache_dir* is provided, the full object (including ELF alignment) is
     additionally written under that directory using the function/core identity
     and, for external kernels, the content fingerprint. This is the pre-build
     cache that :func:`_compile_and_assemble` checks before calling this function.
@@ -319,7 +318,7 @@ def _compile_single_kernel(
         pto_isa_root: Resolved PTO-ISA root directory.
         runtime_name: Runtime name (e.g. ``"tensormap_and_ringbuffer"``).  Passed to
             :meth:`KernelCompiler.compile_incore` for include-dir resolution.
-        cache_dir: Optional directory to write the final kernel binary for
+        cache_dir: Optional directory to write the compiled object for
             pre-build caching.
         force_rebuild: Ignore inherited source-adjacent binaries during artifact promotion.
 
@@ -391,17 +390,17 @@ def _compile_single_kernel(
     assert raw is not None
     if not platform.endswith("sim"):
         # Source-adjacent ELFs can bypass compile_incore. Validate before
-        # extraction or publishing either the raw ELF or stripped cache entry.
+        # extraction or publishing the object to either cache.
         if helpers:
             _vpto.validate_device_image(raw)
         else:
             _device_image.validate_device_entry(raw)
-    kernel_bin = raw if platform.endswith("sim") else extract_text_section(raw)
+    kernel_bin = raw if platform.endswith("sim") else _device_image.extract_device_text(raw)
     if compiled and output_file is not None:
         _save_binary(raw, output_file)
 
     if cache_file is not None:
-        _save_binary(kernel_bin, cache_file)
+        _save_binary(raw, cache_file)
 
     return raw, kernel_bin
 
@@ -676,13 +675,13 @@ def _compile_and_assemble_locked(
 
     # --- Parallel compilation ---
 
-    def _compile_one_kernel(kernel: dict[str, Any]) -> bytes:
+    def _compile_one_kernel(kernel: dict[str, Any]) -> tuple[bytes, bytes]:
         if kernel.get("binary_policy", "ordinary") != "ordinary":
-            # A stripped cache entry carries no ELF/stack admission proof.
+            # Cached objects carry no stack admission proof.
             return _compile_single_kernel(
                 kernel, compiler, platform, pto_isa_root, runtime_name, force_rebuild=True
-            )[1]
-        # Check cache/ for pre-stripped binary (written by prebuild_binaries)
+            )
+        # Keep the full ELF on disk. Plain text bytes lose the section alignment.
         prebuild_cache = work_dir / "cache"
         cache_file = _kernel_cache_file(
             prebuild_cache,
@@ -695,10 +694,12 @@ def _compile_and_assemble_locked(
         # GENERATED carries source identity, not proof for inherited mutable binaries.
         cached_bin = None if save_prebuilt else _load_binary(cache_file)
         if cached_bin is not None:
-            return cached_bin
+            if platform.endswith("sim"):
+                return cached_bin, cached_bin
+            _device_image.validate_device_entry(cached_bin)
+            return cached_bin, _device_image.extract_device_text(cached_bin)
 
-        # Compile via shared function and populate the content-addressed cache.
-        _, kernel_bin = _compile_single_kernel(
+        return _compile_single_kernel(
             kernel,
             compiler,
             platform,
@@ -707,8 +708,6 @@ def _compile_and_assemble_locked(
             cache_dir=prebuild_cache,
             force_rebuild=save_prebuilt,
         )
-
-        return kernel_bin
 
     def _compile_orchestration() -> bytes:
         source = Path(orchestration["source"])
@@ -746,8 +745,8 @@ def _compile_and_assemble_locked(
     kernel_binaries = [
         (
             kernel["func_id"],
-            CoreCallable.build(signature=kernel.get("signature", []), binary=binaries[key]),
-            binaries[key],
+            CoreCallable.build(signature=kernel.get("signature", []), binary=binaries[key][1]),
+            binaries[key][0],
         )
         for kernel, key in zip(kernels, registration_keys, strict=True)
     ]

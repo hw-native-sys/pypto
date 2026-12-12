@@ -10,7 +10,9 @@
 
 import hashlib
 import os
+import re
 import subprocess
+import tarfile
 import textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -131,6 +133,92 @@ def test_concurrent_jobs_preserve_each_pinned_wheel(tmp_path: Path, same_pin: bo
     for payload, digest in zip(payloads, digests):
         assert (cache / digest / _wheel_name("aarch64")).read_bytes() == payload.read_bytes()
     assert not list(cache.rglob(".ptoas-*"))
+
+
+@pytest.mark.parametrize(
+    ("install", "targets", "runtime", "needs_hccp"),
+    [
+        ("true", "build_package_a2a3;build_package_sim", "sim-onboard-cann", True),
+        ("true", "build_package_sim;build_package_a2a3", "sim", True),
+        ("true", "", "sim-onboard-cann", True),
+        ("true", "", "sim", False),
+        ("true", "build_package_sim", "sim-onboard-cann", False),
+        ("true", "build_package_a5;build_package_sim", "sim-onboard-cann", False),
+        ("false", "build_package_a2a3", "sim-onboard-cann", False),
+    ],
+)
+def test_rdma_preparation(tmp_path: Path, install: str, targets: str, runtime: str, needs_hccp: bool) -> None:
+    action = (ROOT / ".github/actions/setup-ci-job/action.yml").read_text()
+    start = action.index('        if [[ "$INSTALL_TOOLCHAIN" == true &&')
+    end = action.index('        if [ -n "${RUNTIME_TARGETS:-}" ]; then', start)
+    script = textwrap.dedent(action[start:end])
+    # Keep the real extraction and checksum verification, with a tiny offline archive.
+    headers = {
+        "libibverbs/verbs.h": "infiniband/verbs.h",
+        "libibverbs/verbs_api.h": "infiniband/verbs_api.h",
+        "kernel-headers/rdma/ib_user_ioctl_verbs.h": "infiniband/ib_user_ioctl_verbs.h",
+        "kernel-headers/rdma/ib_user_verbs.h": "rdma/ib_user_verbs.h",
+    }
+    archive = tmp_path / "fixture.tar.gz"
+    with tarfile.open(archive, "w:gz") as tar:
+        for path in headers:
+            tar.addfile(tarfile.TarInfo(f"rdma-core-test/{path}"))
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    script = re.sub(r"rdma_revision=[0-9a-f]{40}", "rdma_revision=test", script)
+    script = re.sub(r"rdma_sha256=[0-9a-f]{64}", f"rdma_sha256={digest}", script)
+    helper = tmp_path / "runtime/tools/ci/prepare_a2a3_rdma.sh"
+    helper.parent.mkdir(parents=True)
+    helper.write_text(
+        "mkdir -p runtime/build/ci-rdma/hcomm\n"
+        "echo 'export PTO_HCCP_INCLUDE_DIR=/test/include' > runtime/build/ci-rdma/env.sh\n"
+    )
+    github_env = tmp_path / "github_env"
+    github_env.touch()
+    result = subprocess.run(
+        [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            'git() { [[ "$*" == *"rev-parse HEAD" ]] && echo 0123456789abcdef; }\n'
+            'curl() { cp fixture.tar.gz "${@: -1}"; }\n'
+            + script
+            + "if [[ -d runtime/build ]]; then printenv PTO_HCCP_INCLUDE_DIR CMAKE_INCLUDE_PATH; fi\n"
+            + 'echo "$simpler_rt"\n',
+        ],
+        cwd=tmp_path,
+        env={
+            "PATH": os.environ["PATH"],
+            "GITHUB_ENV": str(github_env),
+            "CMAKE_INCLUDE_PATH": "/existing",
+            "INSTALL_TOOLCHAIN": install,
+            "RUNTIME_TARGETS": targets,
+            "simpler_rt": runtime,
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    # The wheel builder runs in this step, before GitHub applies GITHUB_ENV.
+    if needs_hccp:
+        include = tmp_path.resolve() / "runtime/build/ci-rdma/include"
+        for header in headers.values():
+            assert (include / header).is_file()
+        rdma_id = hashlib.sha256(f"0123456789abcdef-{digest}".encode()).hexdigest()[:12]
+        assert result.stdout.splitlines() == [
+            "/test/include",
+            f"{include}:/existing",
+            f"{runtime}-rdma{rdma_id}",
+        ]
+        assert github_env.read_text().splitlines() == [
+            "PTO_HCCP_INCLUDE_DIR=/test/include",
+            f"CMAKE_INCLUDE_PATH={include}:/existing",
+        ]
+    else:
+        assert result.stdout.splitlines() == [runtime]
+        assert not github_env.read_text()
+        assert not (tmp_path / "runtime/build").exists()
 
 
 if __name__ == "__main__":

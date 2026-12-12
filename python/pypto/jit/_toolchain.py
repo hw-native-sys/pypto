@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
+from pypto._external_source import pto_isa_include_dirs
 from pypto._identity import (
     ComponentInputs,
     ContentRoot,
@@ -1004,7 +1005,7 @@ def implicit_extern_include_dirs(
     seen: set[Path] = set()
 
     if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
-        for sub in (isa.root / "include", isa.root / "include" / "pto"):
+        for sub in pto_isa_include_dirs(isa.root):
             _add_contained_include_dir(result, seen, sub, (isa.root,))
 
     setup_root, package_runtime_root = _simpler_roots_from_package()

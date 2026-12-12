@@ -20,8 +20,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, cast
 
-# Schema 3 excludes raw device payloads produced before entry validation.
-_BINARY_CONTEXT_SCHEMA = 3
+# Schema 4 retains device ELFs so cache hits recover .text alignment.
+_BINARY_CONTEXT_SCHEMA = 4
 _BINARY_CONTEXT_FILENAME = "binary_context.json"
 
 

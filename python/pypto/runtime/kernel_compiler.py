@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
+from pypto._external_source import pto_isa_include_dirs
 from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
 
@@ -80,7 +81,10 @@ class KernelCompiler:
 
     def get_incore_include_dirs(self) -> list[str]:
         """Return the SDK's shared kernel headers."""
-        return self.sdk.get_incore_include_dirs()
+        includes = self.sdk.get_incore_include_dirs()
+        if not self.platform.endswith("sim"):
+            includes = [*includes, *self.sdk.get_ascend_incore_include_dirs()]
+        return includes
 
     def get_orchestration_cache_inputs(self, runtime_name: str) -> tuple[list[str], list[str]]:
         """Return the exact SDK headers and helper sources consumed by the build."""
@@ -215,20 +219,14 @@ class KernelCompiler:
             raise ValueError("pto_isa_root is required for incore compilation")
         toolchain = self.sdk.gxx15 if simulation else self.sdk.ccec
         assert toolchain is not None, f"SDK did not provide an incore toolchain for {self.platform}"
-        if simulation:
-            # The generic GCC flags omit the simulator family and the loader's
-            # required metadata. Consume the SDK's complete command description
-            # while retaining PyPTO ownership of the actual compiler process.
-            compile_flags = cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
-            if pto_isa_root is None:
-                from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
+        # Simpler adds architecture-specific RDMA defines and simulator metadata
+        # on top of the bare toolchain flags.
+        compile_flags = cast("list[str]", self.sdk.incore_compile_cache_token(core_type)["flags"])
+        if pto_isa_root is None:
+            from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
-                pto_isa_root = ensure_pto_isa_root()
-        else:
-            compile_flags = toolchain.get_compile_flags(core_type=core_type)
-        includes: list[str] = []
-        if pto_isa_root is not None:
-            includes.extend([str(Path(pto_isa_root) / "include"), str(Path(pto_isa_root) / "include/pto")])
+            pto_isa_root = ensure_pto_isa_root()
+        includes = [str(path) for path in pto_isa_include_dirs(pto_isa_root)]
         includes.extend(self.get_incore_include_dirs())
         if runtime_name is not None:
             includes.extend(self.get_kernel_include_dirs(runtime_name))
