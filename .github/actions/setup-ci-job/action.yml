@@ -1059,9 +1059,28 @@ runs:
           bash runtime/tools/ci/prepare_a2a3_rdma.sh
           source runtime/build/ci-rdma/env.sh
           printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"
-          # The helper fetches HCOMM independently of the Simpler pin.
+          # hccp_common.h includes infiniband/verbs.h. Stage the public headers
+          # from rdma-core v44.0 in this checkout, leaving runner packages alone.
+          rdma_revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
+          rdma_sha256=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
+          rdma_dir="$PWD/runtime/build/ci-rdma"
+          curl --fail --location --retry 3 --max-time 120 \
+            "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$rdma_revision" \
+            -o "$rdma_dir/rdma-core.tar.gz"
+          echo "$rdma_sha256  $rdma_dir/rdma-core.tar.gz" | sha256sum -c - >/dev/null
+          mkdir -p "$rdma_dir/include"/{infiniband,rdma}
+          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/infiniband" --strip-components=2 \
+            "rdma-core-$rdma_revision/libibverbs/"{verbs,verbs_api}.h
+          tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/rdma" --strip-components=3 \
+            "rdma-core-$rdma_revision/kernel-headers/rdma/"{ib_user_ioctl_verbs,ib_user_verbs}.h
+          mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
+          export CMAKE_INCLUDE_PATH="$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+          printf 'CMAKE_INCLUDE_PATH=%s\n' "$CMAKE_INCLUDE_PATH" >> "$GITHUB_ENV"
+
+          # Both header sets change independently of the Simpler pin.
           hcomm_revision="$(git -C runtime/build/ci-rdma/hcomm rev-parse HEAD)"
-          simpler_rt="${simpler_rt}-hccp${hcomm_revision:0:12}"
+          rdma_id="$(printf '%s-%s' "$hcomm_revision" "$rdma_sha256" | sha256sum | cut -c1-12)"
+          simpler_rt="${simpler_rt}-rdma$rdma_id"
         fi
         if [ -n "${RUNTIME_TARGETS:-}" ]; then
           # The target set changes what the wheel contains, so it is part of its
