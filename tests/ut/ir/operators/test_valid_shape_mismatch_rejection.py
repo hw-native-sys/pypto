@@ -61,3 +61,7 @@ def test_tile_row_expand_div_valid_row_contract():
     narrow_row = _tile_var("row_narrow", [8, 1], [2, 1])
     with pytest.raises(ValueError, match="requires divisor valid rows to cover dividend valid rows"):
         tile.row_expand_div(full_src, narrow_row)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
