@@ -160,6 +160,33 @@ To say that a case genuinely cannot run on an architecture, restrict its tests
 with `@pytest.mark.platforms(..., reason=...)` — the limitation belongs to the
 test, not to a backend field on the case.
 
+### Two-rank KERNEL SHMEM tests
+
+Full CI runs the eager and graph replay SHMEM tests on two real `a2a3` NPUs
+with each KERNEL runtime (`tensormap_and_ringbuffer` and `host_build_graph`).
+Both ranks check peer writes (TSTORE and TPUT) and an all-reduce against expected
+values. The graph test changes its input between replays, and runs with both
+`TASK_QUEUE_ENABLE=0` and `1`. The eager test does not read that variable.
+
+These tests need two torchrun processes, CPU-prepared kernels, the PyPTO Torch
+NPU adapter and the CANN SHMEM library on `LD_LIBRARY_PATH`. The
+`system-tests-direct` job prepares the kernels before requesting cards and runs
+each combination in fresh processes. Its CI launcher activates the same toolchain
+from a clean environment in both phases. The two local ranks use an IPv4
+loopback rendezvous with a dynamically allocated port. For a local run, keep `PYTHONPATH` and `LD_LIBRARY_PATH`
+identical in both phases because the eager cache key includes both. Run from
+the repository root:
+
+```bash
+suite=tests/st/runtime/kernel/run_gloo_shmem_st.sh
+artifacts="$PWD/build/gloo-shmem-st"
+bash "$suite" prepare "$artifacts"
+task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800 \
+  --run "cd '$PWD' && bash '$suite' run '$artifacts'"
+```
+
+The run phase writes one JUnit report per rank under `<artifacts>/reports`.
+
 ### Verbose Output
 
 Control output verbosity for debugging:

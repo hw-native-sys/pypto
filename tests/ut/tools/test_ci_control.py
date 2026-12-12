@@ -885,21 +885,36 @@ def test_workflow_wiring_covers_every_full_job(control):
     jobs = workflow["jobs"]
     assert set(jobs["full-result"]["needs"]) == set(jobs) - {"full-result"}
     assert set(jobs["full-result"]["needs"]) == control.REQUIRED | control.OPTIONAL | set(control.CONDITIONAL)
+    dependency_checkouts = []
     for name, job in jobs.items():
         if name not in {"changes", "toolchain", "pre-commit", "clang-tidy", "lint-gate", "full-result"}:
             assert "needs.changes.outputs.full == 'true'" in job["if"]
         for step in job.get("steps", []):
             if step.get("uses", "").startswith("actions/checkout@"):
                 options = step["with"]
+                assert options["persist-credentials"] is False
+                if "repository" in options:
+                    dependency_checkouts.append((name, options))
+                    continue
                 expected = (
                     "github.workflow_sha"
                     if "sparse-checkout" in options
                     else "needs.changes.outputs.checkout_sha"
                 )
                 assert options["ref"] == "${{ " + expected + " }}"
-                assert options["persist-credentials"] is False
             if step.get("uses") == "./.github/actions/setup-ci-job":
                 assert step["with"]["checkout-ref"] == "${{ needs.changes.outputs.checkout_sha }}"
+    assert dependency_checkouts == [
+        (
+            "system-tests-direct",
+            {
+                "repository": "hicann/shmem",
+                "ref": "306f56b98e36ca9fe5da9efb161ededdf3ebba4a",
+                "path": "shmem-checkout",
+                "persist-credentials": False,
+            },
+        )
+    ]
     for platform, runner_label in (("a2a3", "npu-xp"), ("a5", "npu-a5")):
         guard = jobs[f"serving-guard-{platform}"]
         assert guard["uses"] == "hw-native-sys/pypto-serving/.github/workflows/ci.yml@main"
@@ -918,6 +933,63 @@ def test_workflow_wiring_covers_every_full_job(control):
     publisher = yaml.safe_load((ROOT / ".github/workflows/ci-full-status.yml").read_text())
     assert isinstance(publisher, dict)
     assert publisher["jobs"]["publish"]["permissions"]["statuses"] == "write"
+
+
+def test_shmem_ci_phases_share_compilation_environment(tmp_path):
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())
+    steps = workflow["jobs"]["system-tests-direct"]["steps"]
+    command = next(step["run"] for step in steps if step["name"].startswith("Test two-rank KERNEL SHMEM"))
+    checkout = tmp_path / "checkout with spaces"
+    suite = Path("tests/st/runtime/kernel")
+    (checkout / suite).mkdir(parents=True)
+    (checkout / suite / "ci_gloo_shmem.sh").symlink_to(ROOT / suite / "ci_gloo_shmem.sh")
+    (checkout / "activate.sh").write_text(
+        'export PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}"\n'
+        'export LD_LIBRARY_PATH="$PWD/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"\n'
+    )
+    # Observe the inputs the actual prepare and run commands receive.
+    (checkout / suite / "run_gloo_shmem_st.sh").write_text(
+        'printf "%s\\n" "$2" "$PTOAS_ROOT" "$PYTHONPATH" "$LD_LIBRARY_PATH" '
+        '"$USER" "${TASK_DEVICE:-}" > "$1.log"\n'
+    )
+    for name, body in {
+        "cmake": "exit 0",
+        "task-submit": (
+            "while [[ $1 != --run ]]; do shift; done\n"
+            "export TASK_DEVICE=3,5 USER=queue-shell PYTHONPATH=/queue/python LD_LIBRARY_PATH=/queue/lib\n"
+            'exec bash -ec "$2"'
+        ),
+    }.items():
+        executable = tmp_path / name
+        executable.write_text(f"#!/bin/bash\n{body}\n")
+        executable.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "GITHUB_WORKSPACE": str(tmp_path),
+        "GITHUB_RUN_ID": "41",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "CMAKE_BUILD_PARALLEL_LEVEL": "2",
+        "DEVICE_ID": "3",
+        "PTOAS_ROOT": str(checkout / "ptoas-bin"),
+        "PYTHONPATH": "/parent/python",
+        "LD_LIBRARY_PATH": "/parent/lib",
+    }
+    env.pop("TASK_DEVICE", None)
+    env.pop("USER", None)
+    subprocess.run(["bash", "-ec", command], cwd=checkout, env=env, check=True)
+    prepare = (checkout / "prepare.log").read_text().splitlines()
+    run = (checkout / "run.log").read_text().splitlines()
+    assert prepare[:-1] == run[:-1]
+    assert prepare[:-1] == [
+        str(checkout / "build/shmem-st-41-2"),
+        str(checkout / "ptoas-bin"),
+        str(checkout / "python"),
+        f"{tmp_path}/shmem-checkout/install/shmem/lib:{checkout}/lib",
+        subprocess.check_output(["id", "-un"], text=True).strip(),
+    ]
+    assert prepare[-1] == ""
+    assert run[-1] == "3,5"
 
 
 def test_composite_checkout_retries_keep_the_pinned_revision():

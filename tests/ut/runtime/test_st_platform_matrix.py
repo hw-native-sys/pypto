@@ -22,6 +22,7 @@ unit test.
 """
 
 import importlib
+import importlib.machinery
 import importlib.util
 import inspect
 import sys
@@ -53,6 +54,28 @@ def _load_st_conftest():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("wheel_installed", [False, True])
+def test_st_fixture_preserves_simpler_import(wheel_installed, tmp_path, monkeypatch):
+    conftest = _load_st_conftest()
+    checkout = tmp_path / "runtime" / "python"
+    site = tmp_path / "site-packages"
+    for directory in (checkout, site):
+        package = directory / "simpler"
+        package.mkdir(parents=True)
+        (package / "__init__.py").touch()
+    monkeypatch.setattr(conftest, "get_simpler_python_path", lambda: checkout)
+    monkeypatch.setattr(conftest, "get_simpler_scripts_path", lambda: tmp_path / "scripts")
+    monkeypatch.setattr(sys, "path", [str(site)] if wheel_installed else [])
+
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name: False))
+    conftest.setup_simpler_dependency.__wrapped__(request)
+
+    spec = importlib.machinery.PathFinder.find_spec("simpler", sys.path)
+    assert spec is not None
+    expected = site if wheel_installed else checkout
+    assert spec.origin == str(expected / "simpler" / "__init__.py")
 
 
 @pytest.fixture(autouse=True)
