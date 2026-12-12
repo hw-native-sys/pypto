@@ -342,11 +342,10 @@ pytest tests/st/ -v --forked -k "64"
 
 ### Declarative Cases (`@st.cases` + `st.case`)
 
-Prefer `@st.cases(...)` with `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)` for new `@pl.jit`, `@pl.program`, and `ir.Program` workloads. Pass named parameter dictionaries (`inputs={"a": ..., "b": ...}` or `inputs=lambda: {"a": ..., "b": ...}`) with zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) so collection performs zero `torch.*` tensor allocations before `fork()`:
+Write new system-test workloads on the `@pl.jit` surface (`@pl.jit`, `@pl.jit.incore`, `@pl.jit.host`) and declare them with `@st.cases(...)` + `st.case(kernel, *, inputs=..., name=..., golden=..., rtol=..., atol=..., compare=...)`. (`st.case` also accepts `@pl.program` classes and raw `ir.Program` objects only for legacy migrations and narrowly scoped parser/printer round-trip tests, not for new workloads.) Pass named parameter dictionaries (`inputs={"a": ..., "b": ...}` or `inputs=lambda: {"a": ..., "b": ...}`) with zero-allocation tensor descriptors (`st.randn`, `st.rand`, `st.randint`, `st.zeros`, `st.ones`, `st.full`, `st.empty`, `st.arange`, `st.tensor`) so collection performs zero `torch.*` tensor allocations before `fork()`:
 
 ```python
 import pypto.language as pl
-import torch
 from harness import st
 
 
