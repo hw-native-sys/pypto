@@ -216,13 +216,23 @@ TypePtr DeduceTileColExpandType(const std::vector<ExprPtr>& args,
         << "got shape " << FormatShape(col_type->shape_) << " whose dimension " << d << " is not 1";
   }
 
+  // Hardware TCOLEXPAND / TCOLEXPAND* instructions assert `srcValidCol == dstValidCol`
+  // (e.g. pto-isa TColExpandCheck). Reject provable mismatches between the column
+  // vector's valid width and the target's valid width while leaving unproven symbolic
+  // relations to downstream passes.
+  const auto col_valid = GetValidShape(col_type);
+  const auto target_valid = GetValidShape(target_type);
+  CHECK(ProveValidExtentEqual(col_valid.back(), target_valid.back()) != ProofResult::kFalse)
+      << "The operator " << op_name << " requires matching valid column extents, but got col_tile valid_shape "
+      << FormatShape(col_valid) << " against target valid_shape " << FormatShape(target_valid);
+
   // Result has same shape as target, with promoted dtype
   auto result_dtype = PromoteDataTypes(target_type->dtype_, col_type->dtype_);
   CHECK(result_dtype) << "The operator " << op_name << " requires compatible data types";
 
   // Broadcast ops preserve the target tile's valid_shape (issue #1450; same class as #1370 for unary ops).
   TileView tile_view;
-  tile_view.valid_shape = GetValidShape(target_type);
+  tile_view.valid_shape = target_valid;
   InheritTileViewLayout(tile_view, target_type);
   return std::make_shared<TileType>(target_type->shape_, *result_dtype, std::nullopt, tile_view);
 }
