@@ -2468,6 +2468,13 @@ class TestTileBroadcastOps:
         with pytest.raises(ValueError, match="matching valid column extents"):
             tile.col_expand_mul(matched_target, wide_col)
 
+        # Division retains divisor-superset semantics (target_valid_col <= col_valid_col).
+        div_superset = tile.col_expand_div(matched_target, wide_col)
+        assert isinstance(div_superset.type, ir.TileType)
+        assert _valid_of(div_superset.type) == [8, 4]
+        with pytest.raises(ValueError, match="divisor valid column extent to cover target valid columns"):
+            tile.col_expand_div(target, narrow_col)
+
         call = tile.col_expand(matched_target, narrow_col)
         assert isinstance(call.type, ir.TileType)
         assert _valid_of(call.type) == [8, 4]
