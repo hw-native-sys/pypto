@@ -1,0 +1,56 @@
+[
+  {
+    "name": "qwen3_14b-decode_fwd",
+    "script": "models/qwen3_14b/decode_fwd.py",
+    "platform": "a2a3",
+    "devices": 1,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  },
+  {
+    "name": "qwen3_14b-prefill_fwd",
+    "script": "models/qwen3_14b/prefill_fwd.py",
+    "platform": "a2a3",
+    "devices": 1,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  },
+  {
+    "name": "deepseek_v4_flash_mtp-prefill_csa",
+    "script": "models/deepseek_v4_flash_mtp/prefill_csa.py",
+    "platform": "a2a3",
+    "devices": 2,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  },
+  {
+    "name": "deepseek_v4_flash_dspark-decode_hca",
+    "script": "models/deepseek_v4_flash_dspark/decode_hca.py",
+    "platform": "a2a3",
+    "devices": 2,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  },
+  {
+    "name": "deepseek_v4_flash_dspark-decode_moe",
+    "script": "models/deepseek_v4_flash_dspark/decode_moe.py",
+    "platform": "a2a3",
+    "devices": 2,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  },
+  {
+    "name": "deepseek_v4_flash_dspark-prefill_swa",
+    "script": "models/deepseek_v4_flash_dspark/prefill_swa.py",
+    "platform": "a2a3",
+    "devices": 2,
+    "queue_timeout_sec": 3600,
+    "max_time_sec": 1800,
+    "args": []
+  }
+]
