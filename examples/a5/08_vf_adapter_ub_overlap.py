@@ -40,7 +40,6 @@ from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit._artifact_manifest import BuildKind
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from pypto.runtime._artifact_sources import read_kernel_config, validate_generated_sources
-from pypto.runtime.elf_parser import extract_text_section
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 if TYPE_CHECKING:
@@ -266,6 +265,8 @@ def _check_internal_sync(output: Path) -> list[str]:
 
 
 def _run(output: Path, device: int) -> None:
+    from simpler_setup import extract_text_section  # noqa: PLC0415
+
     pin = check_runtime_pin(checkout_root=Path(__file__).resolve().parents[2])
     assert pin.matches and pin.pinned == pin.installed, pin
     directory = output / "original"
@@ -281,15 +282,19 @@ def _run(output: Path, device: int) -> None:
         internal_barriers = _check_internal_sync(output)
         binaries = list((directory / "cache").glob("incore_*.bin"))
         assert len(binaries) == 1
-        cold_text = binaries[0].read_bytes()
-        linked_text = extract_text_section((output / "compilation-1/kernel.elf").read_bytes())
-        assert cold_text == linked_text and not cold_text.startswith(b"\x7fELF")
+        cached_elf = binaries[0].read_bytes()
+        assert cached_elf == (output / "compilation-1/kernel.elf").read_bytes()
+        cold_text = extract_text_section(cached_elf)
+        child = compiled.chip_callable.child(0)
+        assert child.binary_size == len(cold_text)
+        assert child.binary_align == max(16, cold_text.alignment)
         (output / "cold.text.bin").write_bytes(cold_text)
         with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
             results.append({"stage": "cold", "checks": _check_values(worker, compiled, "cold")})
             warm = CompiledProgram.from_dir(directory)
             warm.load()
             assert len(calls) == 1, "Warm artifact missed the binary cache"
+            assert warm.chip_callable.child(0).binary_align == child.binary_align
             results.append({"stage": "warm", "checks": _check_values(worker, warm, "warm")})
 
             # Deliberate invalidation experiment, after normal DSL execution.
@@ -304,9 +309,10 @@ def _run(output: Path, device: int) -> None:
             changed = CompiledProgram.from_dir(directory)
             changed.load()
             assert len(calls) == 2, "Helper mutation did not invalidate the cache"
-            changed_text = extract_text_section((output / "compilation-2/kernel.elf").read_bytes())
+            changed_elf = (output / "compilation-2/kernel.elf").read_bytes()
+            changed_text = extract_text_section(changed_elf)
             assert changed_text != cold_text
-            assert any(p.read_bytes() == changed_text for p in (directory / "cache").glob("incore_*.bin"))
+            assert any(p.read_bytes() == changed_elf for p in (directory / "cache").glob("incore_*.bin"))
             results.append({"stage": "changed", "checks": _check_values(worker, changed, "changed")})
 
             relocated = output / "relocated"
