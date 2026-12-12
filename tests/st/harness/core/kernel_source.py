@@ -29,12 +29,15 @@ allocations or computations run during ``pytest`` collection or
 
 import ast
 import dataclasses
+import enum
 import functools
 import hashlib
 import inspect
 import math
+import os
 import re
 import threading
+import types
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -668,15 +671,69 @@ def _instance_state(obj: Any) -> dict[str, Any] | None:
     return state if found else None
 
 
-def _feed_object_fallback(h: Any, obj: Any, feed: Any, depth: int) -> None:
+def _feed_leaf_or_singleton(h: Any, obj: Any) -> bool:
+    if isinstance(obj, types.ModuleType):
+        h.update(f"module:{obj.__name__}".encode())
+        return True
     if isinstance(obj, type):
         h.update(f"type:{obj.__module__}.{obj.__qualname__}".encode())
-        return
+        return True
+    if isinstance(obj, enum.Enum):
+        h.update(f"enum:{type(obj).__module__}.{type(obj).__qualname__}.{obj.name}".encode())
+        return True
+    if isinstance(obj, os.PathLike):
+        h.update(f"path:{os.fspath(obj)}".encode())
+        return True
+    if isinstance(obj, JITFunction):
+        h.update(f"jit:{obj._func.__module__}.{obj._func.__qualname__}".encode())
+        return True
+    if isinstance(obj, torch.Generator):
+        h.update(f"torch_gen:{obj.initial_seed()}".encode())
+        return True
+    if isinstance(obj, (torch.dtype, torch.device, _CoreDataType)):
+        h.update(f"meta:{type(obj).__qualname__}:{obj}".encode())
+        return True
+    return False
+
+
+def _feed_container(h: Any, obj: Any, feed: Any, depth: int) -> bool:
+    if isinstance(obj, functools.partial):
+        h.update(b"partial:")
+        feed(obj.func, depth + 1)
+        for arg in obj.args:
+            feed(arg, depth + 1)
+        for k, v in sorted((obj.keywords or {}).items()):
+            h.update(f"{k}=".encode())
+            feed(v, depth + 1)
+        return True
+    if isinstance(obj, (tuple, list)):
+        h.update(f"{type(obj).__name__}:{len(obj)}:".encode())
+        for item in obj:
+            feed(item, depth + 1)
+        return True
+    if isinstance(obj, (set, frozenset)):
+        h.update(f"{type(obj).__name__}:{len(obj)}:".encode())
+        for item in sorted(obj, key=lambda x: (type(x).__qualname__, repr(x))):
+            feed(item, depth + 1)
+        return True
+    if isinstance(obj, dict):
+        h.update(f"dict:{len(obj)}:".encode())
+        for k, v in sorted(obj.items(), key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0]))):
+            feed(k, depth + 1)
+            feed(v, depth + 1)
+        return True
+    return False
+
+
+def _feed_object_fallback(h: Any, obj: Any, feed: Any, depth: int) -> None:
     bound_self = getattr(obj, "__self__", None)
     if bound_self is not None and bound_self is not obj:
         qual = getattr(obj, "__qualname__", getattr(obj, "__name__", ""))
         h.update(f"builtin_method:{qual}:".encode())
         feed(bound_self, depth + 1)
+        return
+    if isinstance(obj, types.BuiltinFunctionType):
+        h.update(f"builtin_fn:{getattr(obj, '__module__', '')}.{obj.__qualname__}".encode())
         return
     state = _instance_state(obj)
     if state is not None:
@@ -695,11 +752,14 @@ def _callable_cache_tag(fn: Any) -> str:
     """Return a deterministic xdist-safe fingerprint for a lazy callable without invoking it."""
     h = hashlib.blake2s(digest_size=6)
     active_ids: set[int] = set()
+    budget = 128
 
     def _feed(obj: Any, depth: int = 0) -> None:
-        if depth > 8:
+        nonlocal budget
+        if budget <= 0 or depth > 6:
             h.update(type(obj).__qualname__.encode())
             return
+        budget -= 1
         if isinstance(obj, (int, float, bool, str, bytes, type(None))):
             h.update(f"{type(obj).__name__}:{obj!r}".encode())
             return
@@ -709,31 +769,15 @@ def _callable_cache_tag(fn: Any) -> str:
         if isinstance(obj, torch.Tensor):
             _feed_tensor_fingerprint(h, obj)
             return
+        if _feed_leaf_or_singleton(h, obj):
+            return
         oid = id(obj)
         if oid in active_ids:
             h.update(b"<cycle>")
             return
         active_ids.add(oid)
         try:
-            if isinstance(obj, functools.partial):
-                h.update(b"partial:")
-                _feed(obj.func, depth + 1)
-                for arg in obj.args:
-                    _feed(arg, depth + 1)
-                for k, v in sorted((obj.keywords or {}).items()):
-                    h.update(f"{k}=".encode())
-                    _feed(v, depth + 1)
-                return
-            if isinstance(obj, (tuple, list)):
-                h.update(f"{type(obj).__name__}:{len(obj)}:".encode())
-                for item in obj:
-                    _feed(item, depth + 1)
-                return
-            if isinstance(obj, dict):
-                h.update(f"dict:{len(obj)}:".encode())
-                for k, v in sorted(obj.items(), key=lambda kv: (type(kv[0]).__qualname__, repr(kv[0]))):
-                    _feed(k, depth + 1)
-                    _feed(v, depth + 1)
+            if _feed_container(h, obj, _feed, depth):
                 return
             code = getattr(obj, "__code__", None)
             if code is not None:

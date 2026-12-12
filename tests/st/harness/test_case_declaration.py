@@ -24,6 +24,8 @@ is unavailable.
 
 import ast
 import contextlib
+import functools
+import math
 import shutil
 import sys
 import tempfile
@@ -696,8 +698,18 @@ class TestDeclaration:
             ).cache_id()
             for v in (1.0, 2.0)
         }
+        import torch as _local_torch  # noqa: PLC0415
+
+        mod_ids = {
+            st.tensor((M, N), pl.FP32, init=lambda v=v: _local_torch.full((M, N), v)).init_tag
+            for v in (1.0, 2.0)
+        }
+        builtin_ids = {
+            st.tensor((M, N), pl.FP32, init=functools.partial(math.sin, v)).init_tag for v in (1, 2)
+        }
         assert len({one.cache_id(), two.cache_id(), seeded.cache_id()}) == 3
         assert len(def_ids) == 2 and len(kw_ids) == 2 and len(method_ids) == 2
+        assert len(mod_ids) == 2 and len(builtin_ids) == 2
 
     def test_cache_id_separates_scalar_types(self):
         """``1`` and ``1.0`` specialize differently and must not collide."""
