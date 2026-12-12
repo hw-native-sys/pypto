@@ -434,7 +434,7 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | ------------- | ----------------------- | ------ | ------ |
 | `compare(lhs, rhs, seed, *, predicate)` | Compare same-type vectors under required `seed`. `predicate` chooses the comparison. | BOOL MaskReg with input lanes | `C` |
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
-| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. True/false vectors must match in dtype and lanes. | VecReg | `F + I` and BF16 |
+| `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. At least one branch is a VecReg. A scalar branch broadcasts to its dtype and lane count. | VecReg | `F + I` and BF16 |
 | `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
@@ -447,10 +447,31 @@ mask starting with `[true, false, true, true]`, the result starts with
 `[0, 1, 1, 2]`. The last mask bit does not contribute to any output lane.
 The operation also supports RegScopes that contain a squeeze-store stream.
 
+Inside `pl.reg_scope()`, infix comparisons produce a MaskReg across all lanes.
+Combine masks with `&`, `|`, `^`, and `~`. Arithmetic (`+`, `-`, `*`, `/`, unary `-`)
+uses the corresponding register operation's dtype restrictions. A scalar on either
+side of a binary arithmetic operation broadcasts to the vector's lane count.
+Two vectors must have identical dtype and lanes. Literals adopt the vector dtype.
+Integer vectors require integer literals. A runtime Scalar must already match the dtype.
+
+```python
+with pl.reg_scope():
+    v = pl.reg.load(src, lanes=128)
+    shifted = pl.select(v > threshold, v - threshold, 0.0)
+    positive = pl.select(v < 0.0, 0.0, v)
+    clamped = pl.select(v < lower, lower, pl.select(v > upper, upper, v))
+```
+
+For FP16, BF16 and FP32, `==`, `<`, `<=`, `>`, and `>=` use `oeq`, `olt`, `ole`,
+`ogt`, and `oge` respectively. Unordered lanes are false. Floating-point `!=`
+inverts `oeq`, so a NaN in either operand yields true. PTOAS 0.80 lowers explicit
+`ne` and `one` to the same HIVM compare intrinsic for both vector and scalar comparisons.
+Integer infix operators use `eq`, `ne`, `lt`, `le`, `gt`, and `ge`.
+
 `predicate` is required. Integer and floating-point inputs accept `"eq"`, `"ne"`,
 `"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype
 signedness. Floating-point inputs also accept `"oeq"`, `"one"`, `"olt"`,
-`"ole"`, `"ogt"` and `"oge"`, which return false if either operand is NaN. A comparison's
+`"ole"`, `"ogt"` and `"oge"`. A comparison's
 seed has the same lane count as its input and result. Mask logic has no additional
 predication mask or `pmode`; `select` uses both value operands and its mask is the
 selection condition, not an inactive-lane policy.
