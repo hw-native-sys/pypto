@@ -10,7 +10,6 @@
  */
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -40,6 +39,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/per_kernel_memory_planner.h"
@@ -51,43 +51,6 @@ namespace pypto {
 namespace ir {
 
 namespace {
-
-/// ptoas' slot-count bounds for a `!pto.multi_tile_buf`, mirrored from
-/// `include/pypto/codegen/pto/pto_type_utils.h` (`kMinMultiTileBufSlots` /
-/// `kMaxMultiTileBufSlots`). Duplicated rather than included because `ir/` must
-/// not depend on `codegen/`; a region outside these bounds is a hard codegen
-/// error, so this pass must never synthesize one.
-constexpr int64_t kMinSlots = 2;
-constexpr int64_t kMaxSlots = 16;
-
-/// Memory spaces ptoas accepts for a multi-buffer slot. Mirrors
-/// `IsMultiBufferMemorySpace` in `src/codegen/pto/pto_codegen.cpp`.
-bool IsMultiBufferSpace(const std::optional<MemorySpace>& space) {
-  return space.has_value() &&
-         (*space == MemorySpace::Vec || *space == MemorySpace::Mat || *space == MemorySpace::Acc);
-}
-
-/// Does the tile state a compile-time valid extent?
-///
-/// Same source of truth as `StaticValidExtents` in `src/codegen/pto/pto_codegen.cpp`:
-/// the author's `valid_shape` when there is one, the physical shape otherwise, and
-/// only the leading two dimensions matter. A region declares ONE static extent for
-/// all its slots, so a runtime extent is a codegen blocker — only the *existence* of
-/// the extent is needed here, never its value.
-bool HasStaticValidExtents(const std::shared_ptr<const TileType>& tile_type) {
-  const std::vector<ExprPtr>* dims = nullptr;
-  if (const auto& tile_view = tile_type->tile_view_;
-      tile_view.has_value() && !tile_view->valid_shape.empty()) {
-    dims = &tile_view->valid_shape;
-  } else if (!tile_type->shape_.empty()) {
-    dims = &tile_type->shape_;
-  }
-  if (dims == nullptr || dims->empty()) return false;
-  for (size_t i = 0; i < dims->size() && i < 2; ++i) {
-    if (!As<ConstInt>((*dims)[i])) return false;
-  }
-  return true;
-}
 
 /// Every Var an expression reads.
 class VarReadCollector : public IRVisitor {
@@ -397,7 +360,7 @@ class SlotBindingMutator : public IRMutator {
   /// requirement closes both. A loop that starts negative is better served by
   /// replication, which handles arbitrary bounds.
   static bool LoopShapeAllowsSlots(const ForStmtPtr& op, int64_t factor) {
-    if (factor < kMinSlots || factor > kMaxSlots) return false;
+    if (factor < kMinRotatingSlots || factor > kMaxRotatingSlots) return false;
     auto step = As<ConstInt>(op->step_);
     if (!step || step->value_ <= 0) return false;
     auto start = As<ConstInt>(op->start_);
@@ -469,7 +432,7 @@ class SlotBindingMutator : public IRMutator {
 
       // Past here the load wants a slot, so every remaining gate is a blocker.
       const Var* raw = assign->var_.get();
-      if (!IsMultiBufferSpace(tile_type->memory_space_) || !HasStaticValidExtents(tile_type) ||
+      if (!IsMultiBufferSpace(tile_type->memory_space_) || !StaticSlotValidExtents(tile_type) ||
           uses.phi_carried.count(raw) != 0 || uses.inherit_consumed.count(raw) != 0) {
         LOG_DEBUG << "LowerPipelineToSlots: declining the loop; '" << assign->var_->name_hint_
                   << "' cannot become a slot, so the body must stay replicable";

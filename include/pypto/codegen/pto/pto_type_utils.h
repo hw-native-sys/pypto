@@ -22,6 +22,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/span.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -73,8 +74,8 @@ std::string FormatTileBufTypeString(const std::string& loc, const std::string& d
 /// outside them is rejected — falling back to one alloc per slot would let ptoas
 /// plan the slots on top of each other. The ordinary one-alloc-per-slot lowering
 /// is the PyPTO planner's path, where the baked addresses keep them apart.
-inline constexpr uint64_t kMinMultiTileBufSlots = 2;
-inline constexpr uint64_t kMaxMultiTileBufSlots = 16;
+inline constexpr uint64_t kMinMultiTileBufSlots = ir::kMinRotatingSlots;
+inline constexpr uint64_t kMaxMultiTileBufSlots = ir::kMaxRotatingSlots;
 
 /// Wrap a single-slot `!pto.tile_buf<...>` into ptoas's N-slot container type,
 /// `!pto.multi_tile_buf<<slot>, count=N>` — the result of `pto.alloc_multi_tile`

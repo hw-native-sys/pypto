@@ -17,6 +17,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <unordered_map>
 
 #include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/expr.h"
@@ -26,6 +27,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/type.h"
@@ -64,6 +66,30 @@ inline std::optional<int64_t> FixedMultiBufferBase(const MemRefPtr& memref) {
   if (!base || base->value_ < 0 || !matches_slot_offset(address->right_)) return std::nullopt;
   return base->value_;
 }
+
+// Before and after Buffer lowering, a ring may have only one distinct slot
+// expression across an outermost loop and all its nested bodies (PTOAS #1519).
+// Sibling top-level loops have independent lifetimes.
+class BufferLoopSlotUses {
+ public:
+  void EnterLoop() { ++depth_; }
+  void ExitLoop() {
+    if (--depth_ == 0) {
+      indices_.clear();
+    }
+  }
+  bool Allows(const Var* group, const ExprPtr& index) {
+    if (!depth_) {
+      return true;
+    }
+    const auto [entry, inserted] = indices_.emplace(group, index);
+    return inserted || structural_equal(entry->second, index);
+  }
+
+ private:
+  unsigned depth_ = 0;
+  std::unordered_map<const Var*, ExprPtr> indices_;
+};
 
 // PTOAS recognizes remui(iv + nonnegative_constant, slot_count). Restrict the
 // unsigned spelling to slot metadata whose loop bounds prove that equivalence;
@@ -171,8 +197,15 @@ class CanonicalSlotCollector : public IRVisitor {
       return false;
     }
     auto step = As<ConstInt>(loop->step_);
-    return start && step && start->value_ >= 0 && step->value_ > 0 &&
-           (offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset);
+    if (!start || !step || start->value_ < 0 || step->value_ <= 0) return false;
+    if (!mod && start->value_ < stop_bound.max_value) {
+      // The last visited IV may fall below the inclusive upper bound when the
+      // step skips slots. Prove its final increment without evaluating the sum.
+      const auto upper = stop_bound.max_value - 1;
+      const auto last = upper - (upper - start->value_) % step->value_;
+      if (last > std::numeric_limits<int64_t>::max() - step->value_) return false;
+    }
+    return offset == 0 || stop_bound.max_value <= std::numeric_limits<int64_t>::max() - offset;
   }
 
   std::map<const Var*, ForStmtPtr> loops_;

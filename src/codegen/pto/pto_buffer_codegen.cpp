@@ -53,6 +53,7 @@
 #include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
+#include "pypto/ir/transforms/utils/multi_buffer_geometry.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -310,9 +311,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
     if (auto multi = As<ir::MultiBufferType>(expr->GetType())) {
       has_slots = true;
       const auto space = multi->element_type_->memory_space_;
-      CHECK_SPAN(multi->slot_count_ <= 16 && (space == ir::MemorySpace::Vec ||
-                                              space == ir::MemorySpace::Mat || space == ir::MemorySpace::Acc),
-                 expr->span_)
+      CHECK_SPAN(multi->slot_count_ <= ir::kMaxRotatingSlots && ir::IsMultiBufferSpace(space), expr->span_)
           << "Direct Buffer multi-buffer emission requires at most 16 slots in Vec, Mat or Acc";
       BufferTypeString(multi->element_type_, expr->span_);
       const auto bytes = backend::PhysicalBufferBytes(multi->element_type_);
@@ -384,11 +383,15 @@ class BufferEmissionPreflight : public ir::IRVisitor {
              "rewrite the loop with a positive constant step before emission";
     }
     const bool loop_scope = As<ir::ForStmt>(stmt) || As<ir::WhileStmt>(stmt);
-    if (loop_scope) loop_slots_.emplace_back();
+    if (loop_scope) {
+      loop_slots_.EnterLoop();
+    }
     if (region) ++depth_;
     IRVisitor::VisitStmt(stmt);
     if (region) --depth_;
-    if (loop_scope) loop_slots_.pop_back();
+    if (loop_scope) {
+      loop_slots_.ExitLoop();
+    }
   }
 
  protected:
@@ -474,14 +477,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
                  call->span_)
           << "Direct Buffer multi-buffer requires a proved native-aligned allocation base";
     }
-    if (ir::IsOp(call, "buffer.slot") && !loop_slots_.empty()) {
+    if (ir::IsOp(call, "buffer.slot")) {
       const auto group = ir::AsVarLike(call->args_[0]);
-      auto [entry, inserted] = loop_slots_.front().emplace(group.get(), call->args_[1]);
-      // Record in the outermost active loop: selections nested under it can
-      // still be co-live with selections in its enclosing or sibling bodies.
-      // This deliberately conservative single lookup avoids rescanning ancestors.
-      // PTOAS #1519: native multi-buffer synchronization cannot handle overlapping loop slots.
-      CHECK_SPAN(inserted || ir::structural_equal(entry->second, call->args_[1]), call->span_)
+      CHECK_SPAN(loop_slots_.Allows(group.get(), call->args_[1]), call->span_)
           << "Direct Buffer multi-buffer cannot represent distinct co-live loop slots";
     }
     if (ir::IsOp(call, "buffer.load") || ir::IsOp(call, "buffer.store")) {
@@ -526,7 +524,7 @@ class BufferEmissionPreflight : public ir::IRVisitor {
 
   bool returned_ = false;
   size_t depth_ = 0;
-  std::vector<std::unordered_map<const ir::Var*, ir::ExprPtr>> loop_slots_;
+  ir::BufferLoopSlotUses loop_slots_;
   ir::FunctionPtr function_;
   std::pair<ir::ReturnStmtPtr, ir::ReturnStmtPtr> lane_returns_;
   bool conversion_supported_;
