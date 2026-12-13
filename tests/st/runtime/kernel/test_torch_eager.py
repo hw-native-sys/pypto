@@ -9,7 +9,7 @@
 
 """Numerical eager execution on real Torch NPU streams, isolated per process.
 
-Run with --platform=a2a3 and a built optional pypto._torch_npu adapter.
+Run with --platform=a2a3 or --platform=a5 and a built optional pypto._torch_npu adapter.
 The codegen smoke test also runs without an NPU; execution cases skip there.
 """
 
@@ -25,6 +25,7 @@ import pypto.torch
 import pytest
 import torch
 from pypto.pypto_core import passes
+from pypto.runtime import RunConfig
 
 _RUNTIME_KINDS = {
     "tensormap_and_ringbuffer": passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
@@ -90,14 +91,14 @@ _CASES = {
 }
 
 
-def _run_eager_case(case: str, device: int, runtime: str, stream_kind: str) -> None:
+def _run_eager_case(case: str, device: int, runtime: str, stream_kind: str, platform: str = "a2a3") -> None:
     # Initialize only in the fresh child: other STs must not claim its mode.
     torch_npu = importlib.import_module("torch_npu")
 
     if not torch_npu.npu.is_available():
         sys.exit(77)  # Report missing hardware to pytest without initializing it in the parent.
     torch_npu.npu.set_device(device)
-    pypto.torch.init(device=device, runtime=runtime)
+    pypto.torch.init(device=device, platform=platform, runtime=runtime)
     stream = torch_npu.npu.current_stream() if stream_kind == "default" else torch_npu.npu.Stream()
     with torch_npu.npu.stream(stream):
         # Binary fractions make the CPU reference exact, with mixed signs and
@@ -112,27 +113,29 @@ def _run_eager_case(case: str, device: int, runtime: str, stream_kind: str) -> N
     # Normal child exit also exercises the framework-ordered Worker shutdown.
 
 
-@pytest.fixture
-def eager_npu(test_config):
-    if test_config.codegen_only or test_config.platform != "a2a3":
-        pytest.skip("Eager numerical execution requires an onboard a2a3 NPU")
+def require_kernel_npu(test_config: RunConfig, runtime: str) -> None:
+    """Select the supported eager and capture targets without touching the device."""
+    if test_config.codegen_only or test_config.platform not in ("a2a3", "a5"):
+        pytest.skip("Torch kernel execution requires an onboard A2/A3 or A5 NPU")
+    if test_config.platform == "a5" and runtime != "host_build_graph":
+        pytest.skip("A5 Torch kernel execution requires host_build_graph")
     # Keep the parent device-free; even probing availability belongs in the child.
     for dependency in ("torch_npu", "pypto._torch_npu"):
         if importlib.util.find_spec(dependency) is None:
-            pytest.skip(f"Eager numerical execution requires {dependency}")
-    return test_config.device_id
+            pytest.skip(f"Torch kernel execution requires {dependency}")
 
 
 @pytest.mark.parametrize("task_queue", ["0", "1"])
 @pytest.mark.parametrize("runtime", list(_RUNTIME_KINDS))
 @pytest.mark.parametrize("stream_kind", ["default", "nondefault"])
 @pytest.mark.parametrize("case", list(_CASES))
-def test_torch_eager_execution(eager_npu, runtime, stream_kind, case, task_queue):
+def test_torch_eager_execution(test_config, runtime, stream_kind, case, task_queue):
+    require_kernel_npu(test_config, runtime)
     # exec a fresh interpreter rather than fork an already initialized runtime.
     script = (
         "import runpy, sys; "
         "namespace = runpy.run_path(sys.argv[1]); "
-        "namespace['_run_eager_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])"
+        "namespace['_run_eager_case'](sys.argv[2], int(sys.argv[3]), *sys.argv[4:])"
     )
     result = subprocess.run(
         [
@@ -141,9 +144,10 @@ def test_torch_eager_execution(eager_npu, runtime, stream_kind, case, task_queue
             script,
             str(Path(__file__).resolve()),
             case,
-            str(eager_npu),
+            str(test_config.device_id),
             runtime,
             stream_kind,
+            test_config.platform,
         ],
         env={
             **os.environ,

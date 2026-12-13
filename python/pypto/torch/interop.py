@@ -193,7 +193,7 @@ def _describe_tensor(
     # SHMEM's byte allocation has generic StorageImpl, without NPUStorageDesc.
     # Its validated contiguous views are ND; querying an NPU descriptor is invalid.
     tensor_format = 2 if raw_nd else int(npu.get_npu_format(tensor))
-    native_nz = tensor_format == 29 and info.layout == "NZ" and platform == "a2a3"
+    native_nz = tensor_format == 29 and info.layout == "NZ" and platform in ("a2a3", "a5")
     # torch_npu uses dense NCDHW storage for five-dimensional cache pools.
     if tensor_format not in (0, 2, 30) and not native_nz:
         raise ValueError(
@@ -210,12 +210,14 @@ def _describe_tensor(
     offset, itemsize = int(tensor.storage_offset()), tensor.element_size()
     nbytes, capacity = tensor.numel() * itemsize, storage.nbytes()
     if native_nz:
-        if info.direction != ParamDirection.In or tensor.dtype not in (
-            torch.float16,
-            torch.bfloat16,
-            torch.int8,
-        ):
-            raise ValueError(f"Parameter {info.name!r}: native NZ requires a read-only FP16/BF16/INT8 input")
+        # A5 has been qualified for borrowing BF16 weights only. Format 29 alone
+        # does not establish that the physical layout matches the kernel ABI.
+        dtypes = (torch.bfloat16,) if platform == "a5" else (torch.float16, torch.bfloat16, torch.int8)
+        if info.direction != ParamDirection.In or tensor.dtype not in dtypes:
+            raise ValueError(
+                f"Parameter {info.name!r}: native NZ on {platform} requires a read-only input "
+                f"with dtype in {dtypes}, got {info.direction} {tensor.dtype}"
+            )
         expected = block_nz_shape(tuple(tensor.shape), tensor.dtype)
         physical = _native_storage_shape(tensor)
         normalized = [math.prod(physical[:-4]), *physical[-4:]]

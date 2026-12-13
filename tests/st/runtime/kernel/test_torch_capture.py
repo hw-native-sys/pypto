@@ -11,7 +11,6 @@
 
 import ctypes
 import importlib
-import importlib.util
 import os
 import subprocess
 import sys
@@ -21,14 +20,16 @@ import pytest
 import torch
 from pypto.torch import init
 
-from tests.st.runtime.kernel.test_torch_eager import eager_add_bias
+from tests.st.runtime.kernel.test_torch_eager import eager_add_bias, require_kernel_npu
 
 
 def _reference_input() -> torch.Tensor:
     return torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) / 64
 
 
-def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Tensor) -> None:
+def _run_capture_case(
+    case: str, device: int, runtime: str, reference: torch.Tensor, platform: str = "a2a3"
+) -> None:
     torch_npu = importlib.import_module("torch_npu")
     if not torch_npu.npu.is_available():
         sys.exit(77)
@@ -38,7 +39,7 @@ def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Ten
     original_methods = tuple(
         getattr(graph_type, name) for name in ("capture_begin", "capture_end", "replay", "reset")
     )
-    init(device=device, runtime=runtime)
+    init(device=device, platform=platform, runtime=runtime)
     stream = npu.Stream(device=device)
     replay_stream = npu.Stream(device=device)
     graphs = []
@@ -133,21 +134,19 @@ def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Ten
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("case", ["cold", "multi", "joined"])
 def test_torch_capture_execution(test_config, runtime, case, task_queue):
-    if test_config.codegen_only or test_config.platform != "a2a3":
-        pytest.skip("Torch capture execution requires an onboard a2a3 NPU")
-    for dependency in ("torch_npu", "pypto._torch_npu"):
-        if importlib.util.find_spec(dependency) is None:
-            pytest.skip(f"Torch capture execution requires {dependency}")
+    require_kernel_npu(test_config, runtime)
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import runpy, sys; ns = runpy.run_path(sys.argv[1]); "
-            "ns['_run_capture_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], ns['_reference_input']())",
+            "ns['_run_capture_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], "
+            "ns['_reference_input'](), sys.argv[5])",
             str(Path(__file__).resolve()),
             case,
             str(test_config.device_id),
             runtime,
+            test_config.platform,
         ],
         env={
             **os.environ,

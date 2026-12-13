@@ -47,7 +47,17 @@ def framework(kernel_env, monkeypatch):
     return framework, native, events
 
 
-@pytest.mark.parametrize("version", ["2.6.0.post2", "2.6.0.post2+cxx11-abi", "2.6.0.post2+cxx11.abi"])
+@pytest.mark.parametrize(
+    "version",
+    [
+        "2.6.0.post2",
+        "2.6.0.post2+cxx11-abi",
+        "2.6.0.post2+cxx11.abi",
+        "2.10.0.post2",
+        "2.10.0.post7",
+        "2.10.0.post7+cxx11-abi",
+    ],
+)
 def test_framework_hook_drains_then_closes_once_before_teardown(kernel_env, framework, version):
     state, config, calls, _ = (kernel_env.state, kernel_env.config, kernel_env.calls, kernel_env.worker_cls)
     fw, native, events = framework
@@ -245,7 +255,7 @@ def test_owner_thread_survives_initial_caller_and_preserves_affinity():
     assert not owner.thread.is_alive()
 
 
-@pytest.mark.parametrize("version", ["2.5.1", "2.7.1", "2.6.0.post1+cxx11-abi"])
+@pytest.mark.parametrize("version", ["2.5.1", "2.7.1", "2.6.0.post1+cxx11-abi", "2.10.0.post6"])
 def test_unverified_framework_fails_before_install(kernel_env, framework, version):
     state, _, _, _ = (kernel_env.state, kernel_env.config, kernel_env.calls, kernel_env.worker_cls)
     fw, _, _ = framework

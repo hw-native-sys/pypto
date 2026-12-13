@@ -33,6 +33,9 @@ def init(  # noqa: PLR0913
 ) -> None:
     """Initialize one process Worker borrowing the current torch_npu context.
 
+    The default A2/A3 platform accepts both runtimes. For A5, pass
+    ``platform="a5", runtime="host_build_graph"`` explicitly.
+
     Repeating the same effective configuration is idempotent. The current NPU
     device must match ``device``; this function never switches it. Kernel and
     program execution are mutually exclusive, including after a failed native
