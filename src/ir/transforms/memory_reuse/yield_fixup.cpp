@@ -498,8 +498,13 @@ class YieldFixupMutator : public StorageBoundaryMutator {
           new_return_vars[i] =
               std::make_shared<Var>(new_return_vars[i]->name_hint_, new_rv_type, new_return_vars[i]->span_);
           var_remap_[if_stmt->return_vars_[i].get()] = new_return_vars[i];
-          if (!fixup_if_stmts_) repaired_tile_aliases_.insert(new_return_vars[i].get());
           body_changed = true;
+        }
+        // A forwarding phi inherits the canonical arm's repaired storage even
+        // if its own descriptor already names that window.
+        if ((!fixup_if_stmts_ && !shares_target) ||
+            repaired_tile_aliases_.count((then_tile ? then_var : else_var).get())) {
+          repaired_tile_aliases_.insert(new_return_vars[i].get());
         }
       }
     }
@@ -1672,7 +1677,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
 
       // Patch return_var to share yield value's MemRef (which should == initValue's after fixup)
       if (i >= new_return_vars.size()) continue;
-      auto yield_var = AsVarLike(body->yield_values_[i]);
+      auto yield_var = AsVarLike(VisitExpr(body->yield_values_[i]));
       if (!yield_var) continue;
       auto yield_tile = GetTileTypeWithMemRef(yield_var->GetType());
       if (!yield_tile) continue;

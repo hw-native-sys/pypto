@@ -207,9 +207,21 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
 
 @pytest.mark.parametrize("trips", [0, 2])
 @pytest.mark.parametrize("rename", [False, True], ids=["direct", "renamed"])
-def test_forward_gather_result_through_loop(trips, rename, pass_verification_instruments, ascend_backend):
-    seed = "alias" if rename else "result"
-    rename_stmt = "            alias = result\n" if rename else ""
+@pytest.mark.parametrize("through_if", [False, True], ids=["immediate", "downstream_if"])
+def test_forward_gather_result_through_loop(
+    trips, rename, through_if, pass_verification_instruments, ascend_backend
+):
+    join_stmt = (
+        "            if flag == i:\n"
+        "                selected = pl.yield_(result)\n"
+        "            else:\n"
+        "                selected = pl.yield_(result)\n"
+        if through_if
+        else ""
+    )
+    value = "selected" if through_if else "result"
+    seed = "alias" if rename else value
+    rename_stmt = f"            alias = {value}\n" if rename else ""
     before = pl.parse_program(f"""@pl.program
 class Before:
     @pl.function(type=pl.FunctionType.InCore)
@@ -223,7 +235,7 @@ class Before:
                 index_tile = pl.load(table, [2, 0], [1, 8], target_memory=pl.Mem.Vec)
                 gathered = pl.tile.mgather(table, index_tile, coalesce="elem")
                 result = pl.yield_(gathered)
-{rename_stmt}            for j, (carry,) in pl.range({trips}, init_values=({seed},)):
+{join_stmt}{rename_stmt}            for j, (carry,) in pl.range({trips}, init_values=({seed},)):
                 forwarded = pl.yield_(carry)
             _out = pl.store(forwarded, [0, 0], out)
             _old = pl.store(target, [2, 0], out)
