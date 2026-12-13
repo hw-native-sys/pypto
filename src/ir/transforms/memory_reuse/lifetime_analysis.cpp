@@ -289,7 +289,8 @@ class LifetimeAnalyzer : public IRVisitor {
 
   void VisitLoopStmt_(const LoopStmtPtr& op) override {
     const auto while_loop = As<WhileStmt>(op);
-    ProcessLoopBody(op->iter_args_, op->return_vars_, op->body_, while_loop ? while_loop->condition_ : nullptr);
+    ProcessLoopBody(op->iter_args_, op->return_vars_, op->body_,
+                    while_loop ? while_loop->condition_ : nullptr);
   }
 
  private:

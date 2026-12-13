@@ -950,6 +950,44 @@ def test_allocate_memory_addr_keeps_carried_phi_live_across_consumer_loop_backed
 
 
 @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+def test_while_condition_keeps_forwarded_tile_live_across_scratch_write(planner):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self, trips: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[8, 16], pl.INT32]]
+        ) -> pl.Tensor[[8, 16], pl.INT32]:
+            if trips < 2:
+                first = pl.tile.full([8, 16], dtype=pl.INT32, value=1)
+                selected = pl.yield_(first)
+            else:
+                second = pl.tile.full([8, 16], dtype=pl.INT32, value=2)
+                selected = pl.yield_(second)
+            for _i, (carry,) in pl.range(trips, init_values=(selected,)):
+                forwarded = pl.yield_(carry)
+            for (step,) in pl.while_(init_values=(0,)):
+                pl.cond(step < pl.tile.read(forwarded, [0, 0]))
+                scratch = pl.tile.full([8, 16], dtype=pl.INT32, value=9)
+                _out = pl.tile.store(scratch, [0, 0], out)
+                _steps = pl.yield_(step + 1)
+            return out
+
+    with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+        prepared = passes.materialize_semantic_aliases()(passes.init_mem_ref()(Before))
+        if planner == passes.MemoryPlanner.PYPTO:
+            prepared = passes.memory_reuse()(prepared)
+        after = passes.allocate_memory_addr()(prepared)
+
+    memrefs = _tile_memrefs_by_name(after)
+    owner, scratch = memrefs["first"], memrefs["scratch"]
+    assert isinstance(owner.byte_offset_, ir.ConstInt) and isinstance(scratch.byte_offset_, ir.ConstInt)
+    assert (
+        owner.byte_offset_.value + owner.size_ <= scratch.byte_offset_.value
+        or scratch.byte_offset_.value + scratch.size_ <= owner.byte_offset_.value
+    ), after.as_python()
+
+
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
 def test_allocate_memory_addr_keeps_symbolic_view_offset(planner):
     """A slice view at a runtime row is placed at ``base + offset``, on every planner.
 

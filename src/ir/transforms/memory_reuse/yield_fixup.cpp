@@ -227,13 +227,17 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         gather_plan_(gather_plan) {}
 
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
-    auto result = IRMutator::VisitStmt_(op);
-    if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
-      const auto assignment = As<AssignStmt>(result);
-      RecordBranchView(assignment->var_, assignment->value_);
+    auto result = As<AssignStmt>(IRMutator::VisitStmt_(op));
+    if (!selections_ && !repaired_tile_aliases_.empty()) {
+      result = ReanchorRepairedAlias(op, result);
     }
-    if (selections_ || fixup_if_stmts_) return result;
+    if (fixup_if_stmts_ && !canonical_branch_storage_ && !selections_) {
+      RecordBranchView(result->var_, result->value_);
+    }
+    return result;
+  }
 
+  AssignStmtPtr ReanchorRepairedAlias(const AssignStmtPtr& op, const AssignStmtPtr& result) {
     // Follow semantic aliases of a repaired phi. Registered views re-derive
     // their relative window; writeback results keep their input's whole window.
     // A new SSA input alone does not refresh either result's stored MemRef.
@@ -258,23 +262,44 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         SamePhysicalWindow(GetDefinedMemRef(input_tile), GetDefinedMemRef(new_input_tile))) {
       return result;
     }
-    auto assignment = As<AssignStmt>(result);
     auto target = GetDefinedMemRef(new_input_tile);
     if (is_aliasing_view) {
       // The view's old absolute offset belongs to the abandoned phi allocation.
       // Recompute only its relative offset from the rewritten call, retaining its
       // own extent and inheriting the repaired source's allocation/slot identity.
-      auto view_call = As<Call>(assignment->value_);
+      auto view_call = As<Call>(result->value_);
       auto relative_offset = ComputeViewByteOffset(view_call, new_input_tile);
       target = MakeAliasingMemRef(target, relative_offset, GetDefinedMemRef(output_tile)->size_, op->span_);
     } else if (!SamePhysicalWindow(GetDefinedMemRef(output_tile), GetDefinedMemRef(input_tile))) {
       return result;
     }
-    auto new_type = CloneTypeWithMemRef(assignment->var_->GetType(), target);
+    auto new_type = CloneTypeWithMemRef(result->var_->GetType(), target);
     auto new_var = std::make_shared<Var>(op->var_->name_hint_, new_type, op->var_->span_);
     var_remap_[op->var_.get()] = new_var;
     repaired_tile_aliases_.insert(new_var.get());
-    return std::make_shared<AssignStmt>(new_var, assignment->value_, assignment->span_);
+    return std::make_shared<AssignStmt>(new_var, result->value_, result->span_);
+  }
+
+  ExprPtr VisitVarDefinition(const VarPtr& var) override {
+    auto result = IRMutator::VisitVarDefinition(var);
+    if (repaired_tile_aliases_.empty()) return result;
+    const auto carry = As<IterArg>(result);
+    const auto init = carry ? AsVarLike(carry->initValue_) : nullptr;
+    if (!init || !repaired_tile_aliases_.count(init.get())) return result;
+    const auto tile = GetTileTypeWithMemRef(carry->GetType());
+    const auto init_tile = GetTileTypeWithMemRef(init->GetType());
+    if (!SameKnownTileMemorySpace(tile, init_tile)) return result;
+    // Rebind before visiting the condition and body. Nested loops and renames
+    // must already see the initializer's storage when they reconcile their yields.
+    const auto target = GetDefinedMemRef(init_tile);
+    if (SamePhysicalWindow(GetDefinedMemRef(tile), target)) {
+      repaired_tile_aliases_.insert(carry.get());
+      return carry;
+    }
+    auto type = CloneTypeWithMemRef(tile, target);
+    auto rebound = std::make_shared<IterArg>(carry->name_hint_, type, init, carry->span_);
+    repaired_tile_aliases_.insert(rebound.get());
+    return rebound;
   }
 
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
@@ -916,6 +941,7 @@ class YieldFixupMutator : public StorageBoundaryMutator {
     const auto replacement = std::make_shared<Var>(result_var->name_hint_, type, result_var->span_);
     result->return_vars_.front() = replacement;
     var_remap_[result_var.get()] = replacement;
+    repaired_tile_aliases_.insert(replacement.get());
     return FixupCanonicalIf(result);
   }
 
@@ -1663,6 +1689,9 @@ class YieldFixupMutator : public StorageBoundaryMutator {
         // Register old→new so downstream references (e.g., ReturnStmt) are updated
         var_remap_[loop->return_vars_[i].get()] = new_return_vars[i];
         changed = true;
+      }
+      if (repaired_tile_aliases_.count(init_var.get())) {
+        repaired_tile_aliases_.insert(new_return_vars[i].get());
       }
     }
 

@@ -1847,12 +1847,14 @@ class TopDownRetargeter {
       const auto result_allocation = index.alloc_sizes.find(result_base);
       const auto& producer = defs_.at(gather);
       // Only replace the provisional full window inherited from the then arm.
-      // An independently supplied descriptor belongs to its original binding.
+      // InitMemRef shares the actual then MemRef with the result, including
+      // when the incoming tile is pinned. Leave its producer bound, and
+      // preserve any independently supplied explicit result descriptor.
       if (!branch->HasElse() || !SamePhysicalWindow(result_ref, then_ref) ||
           SamePhysicalWindow(then_ref, gather_ref) ||
-          !IsInside(producer.definition_stmt, branch->else_body_->stmts_) || result_ref->is_pinned_ ||
-          index.explicit_bases.count(result_base) || result_ref->slot_count_ != 1 ||
-          result_ref->slot_index_ || index.use_counts.count(result_base) ||
+          !IsInside(producer.definition_stmt, branch->else_body_->stmts_) ||
+          ((result_ref->is_pinned_ || index.explicit_bases.count(result_base)) && result_ref != then_ref) ||
+          result_ref->slot_count_ != 1 || result_ref->slot_index_ || index.use_counts.count(result_base) ||
           transform_utils::EvalConstInt(result_ref->byte_offset_) != 0 ||
           result_allocation == index.alloc_sizes.end() || result_allocation->second != result_ref->size_ ||
           !HasIndependentExternalUseAfterIf(branch, result, then_value)) {
@@ -1862,8 +1864,8 @@ class TopDownRetargeter {
       // the join. Prefer the gather's already-private full allocation.
       const auto* base = gather_ref->base_.get();
       const auto alloc = index.alloc_sizes.find(base);
-      const bool reuse = IsWholeStaticVecTile(gather_tile) && IsWholeStaticVecTile(then_tile) &&
-                         IsWholeStaticVecTile(result_tile) &&
+      const bool reuse = !index.uses_manual_sync && IsWholeStaticVecTile(gather_tile) &&
+                         IsWholeStaticVecTile(then_tile) && IsWholeStaticVecTile(result_tile) &&
                          HaveSameTileDescriptor(gather_tile, then_tile) &&
                          HaveSameTileDescriptor(gather_tile, result_tile) && !gather_ref->is_pinned_ &&
                          !index.explicit_bases.count(base) && !index.use_counts.count(base) &&

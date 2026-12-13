@@ -41,7 +41,7 @@ def _memref(var: ir.Expr) -> ir.MemRef:
     return var.type.memref
 
 
-def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_gather: bool) -> None:
+def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_gather: bool) -> ir.MemRef:
     branch, else_ops, gather = _gather_branch(program)
     assert else_ops.count(_MOVE) == (0 if reuse_gather else 1)
     assert branch.else_body is not None
@@ -76,6 +76,7 @@ def _assert_independent_target(program: ir.Program, *, allocated: bool, reuse_ga
             old_start.value + old.size_ <= joined_start.value
             or joined_start.value + joined.size_ <= old_start.value
         )
+    return old
 
 
 def test_gather_writes_into_branch_result(pass_verification_instruments, ascend_backend):
@@ -128,6 +129,8 @@ def test_gather_writes_into_branch_result(pass_verification_instruments, ascend_
         "pinned_target",
         "source_used",
         "independent_target",
+        "independent_target_pinned",
+        "independent_target_manual_sync",
         "independent_target_and_source_used",
         "independent_target_and_index_target",
         "index_target",
@@ -147,15 +150,17 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     ]
     independent_target = case.startswith("independent_target")
     target_is_index = case.endswith("index_target")
+    target_lhs = (
+        'target: pl.Tile[[1, 8], pl.INT32, pl.MemRef("target_scratch"), pl.Mem.Vec]'
+        if case in ("pinned_target", "independent_target_pinned")
+        else "target"
+    )
     if independent_target or target_is_index:
-        lines.append("            target = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)")
+        lines.append(f"            {target_lhs} = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)")
+    if case == "independent_target_manual_sync":
+        lines.append("            pl.system.barrier(pipe=pl.PipeType.V)")
     lines.append("            if flag > i:")
     if not independent_target and not target_is_index:
-        target_lhs = (
-            'target: pl.Tile[[1, 8], pl.INT32, pl.MemRef("target_scratch"), pl.Mem.Vec]'
-            if case == "pinned_target"
-            else "target"
-        )
         lines.append(
             f"                {target_lhs} = pl.load(table, [1, 0], [1, 8], target_memory=pl.Mem.Vec)"
         )
@@ -184,8 +189,10 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     ):
         materialized = passes.materialize_semantic_aliases()(passes.init_mem_ref()(before))
         if independent_target:
-            reuse_gather = not case.endswith("source_used")
-            _assert_independent_target(materialized, allocated=False, reuse_gather=reuse_gather)
+            reuse_gather = not case.endswith(("source_used", "manual_sync"))
+            incoming = _assert_independent_target(materialized, allocated=False, reuse_gather=reuse_gather)
+            if case == "independent_target_pinned":
+                assert incoming.base_.name_hint == "target_scratch"
             allocated = passes.allocate_memory_addr()(materialized)
             _assert_independent_target(allocated, allocated=True, reuse_gather=reuse_gather)
             return
@@ -196,6 +203,51 @@ def test_gather_keeps_branch_move(case, pass_verification_instruments, ascend_ba
     assert not ir.MemRef.same_allocation(gather, _memref(branch.return_vars[0]))
     if case == "pinned_target":
         assert _memref(branch.return_vars[0]).base_.name_hint == "target_scratch"
+
+
+@pytest.mark.parametrize("trips", [0, 2])
+@pytest.mark.parametrize("rename", [False, True], ids=["direct", "renamed"])
+def test_forward_gather_result_through_loop(trips, rename, pass_verification_instruments, ascend_backend):
+    seed = "alias" if rename else "result"
+    rename_stmt = "            alias = result\n" if rename else ""
+    before = pl.parse_program(f"""@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, table: pl.Tensor[[8, 8], pl.INT32], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[3, 8], pl.INT32]]) -> pl.Tensor[[3, 8], pl.INT32]:
+        for i in pl.range(2):
+            target = pl.load(table, [0, 0], [1, 8], target_memory=pl.Mem.Vec)
+            if flag > i:
+                result = pl.yield_(target)
+            else:
+                index_tile = pl.load(table, [2, 0], [1, 8], target_memory=pl.Mem.Vec)
+                gathered = pl.tile.mgather(table, index_tile, coalesce="elem")
+                result = pl.yield_(gathered)
+{rename_stmt}            for j, (carry,) in pl.range({trips}, init_values=({seed},)):
+                forwarded = pl.yield_(carry)
+            _out = pl.store(forwarded, [0, 0], out)
+            _old = pl.store(target, [2, 0], out)
+        return out
+""")
+    with passes.PassContext(
+        pass_verification_instruments, memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False
+    ):
+        initialized = passes.init_mem_ref()(before)
+        if rename:
+            statements = _main_loop(initialized).body.stmts.stmts
+            assert any(isinstance(s, ir.AssignStmt) and isinstance(s.value, ir.Var) for s in statements)
+        materialized = passes.materialize_semantic_aliases()(initialized)
+        allocated = passes.allocate_memory_addr()(materialized)
+
+    for program, placed in ((materialized, False), (allocated, True)):
+        _assert_independent_target(program, allocated=placed, reuse_gather=True)
+        branch, _, _ = _gather_branch(program)
+        joined = _memref(branch.return_vars[0])
+        loop = next(s for s in _main_loop(program).body.stmts.stmts if isinstance(s, ir.ForStmt))
+        carry = loop.iter_args[0]
+        for value in (carry.initValue, carry, loop.body.yield_values[0], loop.return_vars[0]):
+            assert ir.MemRef.same_allocation(_memref(value), joined)
+            assert ir.structural_equal(_memref(value).byte_offset_, joined.byte_offset_)
 
 
 if __name__ == "__main__":
