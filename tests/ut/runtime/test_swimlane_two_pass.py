@@ -223,6 +223,7 @@ def _converter_argv(monkeypatch, work_dir: Path, swimlane_dir: Path) -> list[str
     return argv[0]
 
 
+@pytest.mark.usefixtures("simpler_dfx_output")
 @pytest.mark.parametrize("host_graph", [True, False])
 def test_collect_current_recordings_only(tmp_path, monkeypatch, host_graph):
     prefix = tmp_path / "dfx_outputs"

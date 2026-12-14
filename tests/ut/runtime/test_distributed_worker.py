@@ -2995,6 +2995,20 @@ class TestCollectL3Swimlane:
         monkeypatch.setattr(_runner, "_generate_swimlane", _fake)
         return seen
 
+    @pytest.mark.usefixtures("simpler_dfx_output")
+    def test_one_shot_host_graph_with_nested_records(self, tmp_path, monkeypatch):
+        seen = self._spy_generate_swimlane(monkeypatch)
+        dispatch = tmp_path / "dfx_outputs/rank0/d0"
+        records = dispatch / "recording_0/execution_1/chip_swimlane_records.json"
+        records.parent.mkdir(parents=True)
+        records.touch()
+        deps = dispatch / "deps.json"
+        deps.touch()
+
+        _collect_l3_swimlane(tmp_path, "a2a3")
+        assert [(s.records, s.deps_json) for s in seen] == [(records, deps)]
+
+    @pytest.mark.usefixtures("simpler_dfx_output")
     def test_nested_recordings_keep_rank_and_dispatch_identity(self, tmp_path, monkeypatch):
         seen = self._spy_generate_swimlane(monkeypatch)
         expected = []

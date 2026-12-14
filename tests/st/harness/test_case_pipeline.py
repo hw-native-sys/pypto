@@ -381,6 +381,8 @@ class TestDfxExecutionIsolationAndParity:
         monkeypatch.setattr(tr, "_execute_futures", {})
         monkeypatch.setattr(tr, "_exec_dfx_by_key", {})
         monkeypatch.setattr(tr, "_compile_futures", {key: cfut})
+        # This test models the compile pool, even inside a prepared-case session.
+        monkeypatch.delitem(tr._pipeline_ctx, "prepared_cases", raising=False)
         monkeypatch.setitem(tr._pipeline_ctx, "codegen_only", False)
         monkeypatch.setitem(tr._pipeline_ctx, "cache_dir", tmp_path)
 
@@ -474,11 +476,14 @@ class TestDfxExecutionIsolationAndParity:
         (tmp_path / "prepared.json").write_text(json.dumps([key]), encoding="utf-8")
 
         exec_calls: list[tuple[Path, str, DfxOptions]] = []
-        monkeypatch.setattr(
-            exec_art_mod,
-            "execute_artifact_dir",
-            lambda wd, plat, _dev, dfx=None, validate=False: exec_calls.append((wd, plat, dfx)),
-        )
+
+        def execute(wd, plat, _dev, dfx, validate):
+            exec_calls.append((wd, plat, dfx))
+            recording = wd / f"dfx_outputs/recording_{len(exec_calls)}/execution_1"
+            recording.mkdir(parents=True)
+            (recording / "chip_swimlane_records.json").write_text(str(len(exec_calls)), encoding="utf-8")
+
+        monkeypatch.setattr(exec_art_mod, "execute_artifact_dir", execute)
         monkeypatch.setattr(
             tr,
             "_validate_after_device_run",
@@ -503,8 +508,14 @@ class TestDfxExecutionIsolationAndParity:
 
         # A subsequent pytest invocation with a new session_id must re-execute on device.
         tr.configure_prepared_cases(tmp_path, None, session_id="session_2")
-        assert runner._run_prepared(case, key, "a2a3", sw_dfx).passed
+        result = runner._run_prepared(case, key, "a2a3", sw_dfx)
+        assert result.passed
         assert len(exec_calls) == 2
+        monkeypatch.setitem(tr._current_item_dfx, "value", sw_dfx)
+        record = st.CaseRun(case, result).dfx("chip_swimlane_records.json")
+        assert record.read_text(encoding="utf-8") == "2"
+        archived = list(exec_calls[-1][0].glob("previous-*/dfx_outputs/recording_1/execution_1/*.json"))
+        assert [path.read_text(encoding="utf-8") for path in archived] == ["1"]
 
     def test_inline_dfx_artifact_work_dir_with_non_default_memory_planner(self, tmp_path, monkeypatch):
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415

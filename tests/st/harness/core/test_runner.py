@@ -2142,6 +2142,12 @@ class TestRunner:
                 recorded_id = done_marker.read_text(encoding="utf-8").strip() if done_marker.is_file() else ""
                 already_ran = exec_k in _prepared_executed or (bool(session_id) and recorded_id == session_id)
                 if not already_ran:
+                    # Keep previous recordings out of CaseRun's lookup, but preserve
+                    # their sidecars together for offline analysis across sessions.
+                    outputs = exec_dir / "dfx_outputs"
+                    if _dfx_run_tag(eff_dfx) and outputs.is_dir():
+                        archive = Path(tempfile.mkdtemp(prefix="previous-", dir=exec_dir))
+                        outputs.rename(archive / outputs.name)
                     execute_artifact_dir(
                         exec_dir, platform, self.config.device_id, dfx=eff_dfx, validate=False
                     )

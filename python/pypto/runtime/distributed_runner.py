@@ -1462,7 +1462,7 @@ def _consolidate_two_pass_captures(rank_dir: Path, pairs: dict[Path, Path]) -> N
 
 
 def _resolve_capture_graph(
-    rank_dir: Path, disp_dir: Path, pairs: dict[Path, Path]
+    rank_dir: Path, disp_dir: Path, pairs: dict[Path, Path], records: Path
 ) -> tuple[Path | None, Path | None]:
     """The ``deps.json`` to convert *disp_dir* with, and the capture it came from.
 
@@ -1475,7 +1475,8 @@ def _resolve_capture_graph(
     """
     local = _dfx_file(disp_dir, _DEPS_JSON_FILE)
     if local is not None:
-        return (local if local.parent != disp_dir else None), None
+        # HBG keeps the Host graph at the dispatch root even for nested records.
+        return (local if local.parent != records.parent else None), None
     graph_dir = pairs.get(disp_dir)
     if graph_dir is None:
         print(
@@ -1625,7 +1626,7 @@ def _collect_l3_swimlane(
                 # between ``--func-names``, ``-k`` and the sibling turns out to be.
                 for stale in disp_dir.glob("name_map*.json"):
                     stale.unlink(missing_ok=True)
-                deps_json, graph_dir = _resolve_capture_graph(rank_dir, disp_dir, pairs)
+                deps_json, graph_dir = _resolve_capture_graph(rank_dir, disp_dir, pairs, records)
                 program = _read_dispatch_program(disp_dir)
                 if program is None and graph_dir is not None:
                     program = _read_dispatch_program(graph_dir)
