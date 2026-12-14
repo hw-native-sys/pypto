@@ -60,6 +60,8 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
         classify_error_category("Execution killed by task-submit watchdog (--max-time exceeded)") == "infra"
     )
     assert classify_error_category("killed by watchdog", exit_code=137) == "infra"
+    assert classify_error_category("RuntimeError: compilation failed with exit code -9:") == "infra"
+    assert classify_error_category("RuntimeError: compilation failed with exit code -15:") == "infra"
     assert classify_error_category("ptoas exited with status 1: invalid operand") == "compile"
     assert classify_error_category("g++: error: unrecognized command-line option") == "compile"
     assert classify_error_category("clang++-18: fatal error: missing.h: No such file") == "compile"
@@ -121,6 +123,12 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
             f"E   AssertionError: case_{idx} failed: aclrtSetDevice(0) failed: 507018",
         )
     assert len(case_rep.clusters) == 1 and case_rep.clusters[0].category == "infra"
+    for idx in (0, 1, 5, 8):
+        case_rep.record_failure(
+            f"tests/st/test_op.py::test_num[{idx}]",
+            "tests/st/test_op.py:20: in test_num\nE   RuntimeError: aclrtSetDevice(0) failed: 507018",
+        )
+    assert len(case_rep.clusters) == 2
 
     report = DiagnosticsReport(suite="ut-host")
     for idx in range(3):
@@ -131,6 +139,7 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     start = time.monotonic()
     report.record_failure("tests/ut/test_long.py::test_long", "RuntimeError: " + ("x" * 40000))
     report.record_failure("tests/ut/test_unclosed.py::test_u", "RuntimeError: " + ("test_x[" * 20000))
+    report.record_failure("tests/ut/test_ws.py::test_ws", "RuntimeError: process" + (" " * 16000) + "failed")
     assert (time.monotonic() - start) < 0.3
 
 
