@@ -32,6 +32,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/utils/allreduce_variant.h"
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -46,38 +47,6 @@ using ir::ExprPtr;
 using ir::MakeTuple;
 
 namespace {
-
-struct AllReduceOpVariant {
-  const char* suffix;
-  const char* cpp;
-  const char* instruction;
-};
-
-AllReduceOpVariant GetAllReduceOpVariant(int reduce_op) {
-  switch (static_cast<ir::ReduceOp>(reduce_op)) {
-    case ir::ReduceOp::kSum:
-      return {"sum", "ReduceOp::kSum", "TADD"};
-    case ir::ReduceOp::kMax:
-      return {"max", "ReduceOp::kMax", "TMAX"};
-    case ir::ReduceOp::kMin:
-      return {"min", "ReduceOp::kMin", "TMIN"};
-    case ir::ReduceOp::kProd:
-      return {"prod", "ReduceOp::kProd", "TMUL"};
-    default:
-      throw pypto::ValueError("unsupported builtin.tensor.allreduce ReduceOp " + std::to_string(reduce_op));
-  }
-}
-
-struct AllReduceDTypeVariant {
-  const char* suffix;
-  const char* cpp;
-};
-
-AllReduceDTypeVariant GetAllReduceDTypeVariant(const DataType& dtype) {
-  if (dtype == DataType::FP16) return {"fp16", "half"};
-  if (dtype == DataType::FP32) return {"fp32", "float"};
-  throw pypto::ValueError("unsupported builtin.tensor.allreduce dtype " + dtype.ToString());
-}
 
 std::string ReduceScatterOpSuffix(int reduce_op) {
   CHECK(reduce_op == static_cast<int>(ir::ReduceOp::kSum))
@@ -289,8 +258,8 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
                                       bool include_reduce_inst, bool multicore) {
   const int reduce_op = op->GetAttr<int>("op");
   const auto dtype = op->GetAttr<DataType>("dtype");
-  const auto reduce_variant = GetAllReduceOpVariant(reduce_op);
-  const auto dtype_variant = GetAllReduceDTypeVariant(dtype);
+  const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
+  const auto dtype_variant = ir::GetAllReduceDTypeVariant(dtype);
   const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype_variant.suffix;
 
   std::optional<int> core_num;

@@ -252,6 +252,64 @@ def _chip_orchestration_sources(output_dir) -> str:
     return "\n".join(s.read_text() for s in orchestration)
 
 
+@pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+@pytest.mark.parametrize(
+    ("op", "suffix", "instruction"),
+    [
+        (pld.ReduceOp.Sum, "sum", "TADD"),
+        (pld.ReduceOp.Max, "max", "TMAX"),
+        (pld.ReduceOp.Min, "min", "TMIN"),
+        (pld.ReduceOp.Prod, "prod", "TMUL"),
+    ],
+)
+def test_mesh_allreduce_shared_kernel_and_context_order(tmp_path, dtype, op, suffix, instruction):
+    """Compile both paths together and check the exact ABI at the AIV boundary."""
+    width = 3
+    data_bytes = SIZE * dtype.get_byte()
+
+    @pl.program
+    class AllReduce:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, width], pl.INT32]],
+        ):
+            pld.tensor.allreduce(data, signal, op=op, core_num=width)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(data_bytes)
+            signal_buf = pld.alloc_window_buffer(NR * width * pl.INT32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=dtype)
+            signal = pld.window(signal_buf, [NR, width], dtype=pl.INT32)
+            for r in pl.range(pld.world_size()):
+                rank_data = pld.window(data_buf, [SIZE], dtype=dtype)
+                rank_signal = pld.window(signal_buf, [NR, width], dtype=pl.INT32)
+                self.chip_pipeline(rank_data, rank_signal, worker=r)
+            pld.tensor.allreduce(data, signal, op=op)
+
+    result = _compile(AllReduce, tmp_path, "mesh")
+    variant = f"{suffix}__{'fp16' if dtype == pl.FP16 else 'fp32'}"
+    root = result.output_dir / "next_levels"
+    chip = root / "chip_pipeline" / "kernels" / "aiv" / f"__builtin_allreduce__{variant}.cpp"
+    host = root / f"builtin.tensor.allreduce__{variant}"
+    source = chip.read_text()
+    assert source == _sole_file(host / "kernels" / "aiv", "*.cpp").read_text()
+    assert f"{instruction}(acc_tile, acc_tile, recv_tile)" in source
+    assert "comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[2])" in source
+    assert "signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3])" in source
+    assert "static_cast<int>(comm_ctx->rankNum)" in source
+    entry = _sole_file(host / "orchestration", "*.cpp").read_text()
+    assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["1", "2"]
+    orch = _chip_orchestration_sources(result.output_dir)
+    assert orch.count("rt_submit_aiv_task(") == 1
+    assert re.findall(r"\.add_inout\((\w+)\)", orch) == ["ext_data", "ext_signal"]
+    assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
+    assert ".launch_spec.set_block_num(3)" in orch
+    assert ".launch_spec.set_require_sync_start(true)" in orch
+
+
 def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):
     """``core_num=2`` over two ranks launches a two-block, sync-start gang.
 

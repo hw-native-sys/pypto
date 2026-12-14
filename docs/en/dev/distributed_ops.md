@@ -33,7 +33,7 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.put` | push (write local → peer) | `Unknown` (side effect) | TPUT |
 | `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5); external helper + adapter |
 | `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5); external helper + adapter |
-| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | builtin collective |
+| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP mesh builtin |
 | `pld.tensor.barrier` | synchronise visibility of window data across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.reduce_scatter` | reduce and scatter chunks across ranks | `DistributedTensorType` (same as src) | builtin collective |
@@ -654,7 +654,7 @@ pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "m
 ```
 
 Reduces every participating rank's window-bound `src` slice in place and returns
-the same type as `src`. The `mode` keyword selects the lowering algorithm:
+the same type as `src`. The following chunking rules describe InCore lowering.
 
 Fully-valid packed mesh targets are viewed as one logical `[1, N]` stream and
 processed in UB chunks of at most 16 KiB. A statically known `N` smaller than
@@ -704,41 +704,27 @@ dynamic physical target dimension is bound from that tensor parameter.
   self-clearing epilogue subtracts the call's total credit count back out of
   every row of the signal afterward.
 
-Host-orchestrator user code may omit `signal` outside `for` and `while` loops;
-the [`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
-pass inserts a private INT32 signal window with semantic shape
-`[world_size, core_num]`
-for that call (mesh mode only — `mode="ring"` requires an explicit signal). The
-pass binds `world_size = pld.world_size()` as a standalone statement and uses
-that variable in the synthesized buffer size and window shape. The
-self-clearing protocol (see [Barrier-signal protocol](#barrier-signal-protocol))
-makes every call a stateless cycle, so calls inside `for` / `while` loops are
-supported like any other collective. Explicit
-`signal` remains the internal form used by InCore lowering and by tests that
-intentionally construct the internal protocol. Comm-domain materialisation then
-keeps the signal buffer in the same domain as `src`, even when it is not passed
-to a user chip kernel. InCore mesh, InCore ring, and host-builtin mesh all
-support FP16 and FP32 with `ReduceOp.Sum`, `Max`, `Min`, and `Prod` for
-arbitrary positive element counts. The one exception is **host-builtin
-ring** (`mode="ring"` lowered to `builtin.tensor.allreduce_ring`), which
-currently supports only `ReduceOp.Sum` with `dtype=FP32` — `Max`/`Min`/`Prod`
-and FP16 are not yet available on that specific path. InCore lowering uses
-UB-bounded chunks; the host builtin uses
-256-element chunks. InCore mesh and ring round only the physical FP16 remote
-tail span to 32 bytes. The host builtin rounds ragged FP16 and FP32 load spans
-to 32 bytes. Both preserve the logical valid shape. The host builtin accepts
-either a rank-1 `[world_size]` signal or a rank-2
-`[world_size, signal_stride]` signal. Ring mode (`mode="ring"`) for the host
-orchestrator lowers to `builtin.tensor.allreduce_ring` and requires an explicit
-rank-2 `[2 * (NR - 1) + 1, NR]` INT32 signal (one extra row for the return
-barrier).
+Only HOST mesh calls may omit `signal`, including in `for` and `while` loops.
+[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+hoists one INT32 signal window per data buffer outside loops and sizes it for
+the widest implicit launch on that buffer. The self-clearing
+[barrier protocol](#barrier-signal-protocol) permits ordered reuse.
 
-#### Host multi-core AllReduce (`core_num`)
+All mesh paths and InCore ring support FP16 and FP32 with `ReduceOp.Sum`,
+`Max`, `Min` and `Prod`. InCore uses UB-bounded chunks and rounds FP16 remote
+tail reads to 32 bytes. The mesh builtin
+rounds FP16 and FP32 tail reads to 32 bytes. Both preserve the logical size.
+HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
+`[2 * (NR - 1) + 1, NR]` with an extra row for the return barrier.
 
-`core_num` selects how many AIV blocks one HOST `pld.tensor.allreduce` dispatch
-uses **on each rank**. It does not change the task hierarchy: `device=r` still
-selects the card and the call still lowers to one builtin orchestration task per
-rank; that task now launches a synchronized SPMD grid of `core_num` blocks.
+#### HOST and CHIP multi-core AllReduce (`core_num`)
+
+`core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
+a builtin orchestration task per rank. In CHIP orchestration,
+[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
+submits the same mesh kernel as one task inside the existing pipeline. CHIP
+requires separate, fully valid, contiguous data and signal windows and
+supports mesh only.
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -756,8 +742,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 waits on `signal_base + peer * signal_stride + b` and notifies peer `p` at
 `signal_base + my_rank * signal_stride + b`, so every `(peer, block)` pair owns
 an independent counter. A rank-1 `[world_size]` signal (stride 1) is valid only
-for `core_num == 1`. A synthesized signal is exactly `[world_size, core_num]`;
-an explicit signal may be wider.
+for `core_num == 1`. An explicit signal may have spare lanes.
 
 **Kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
 `b` processes tiles `b, b + C, b + 2C, ...` for `C` launched blocks — so no two

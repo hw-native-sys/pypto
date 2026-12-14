@@ -21,7 +21,7 @@ import pypto.language.distributed as pld
 import pytest
 from pypto._function_attrs import REQUIRE_CONTIGUOUS_OPERANDS_ATTR
 from pypto.language.parser.diagnostics import InvalidOperationError
-from pypto.pypto_core import ir, passes
+from pypto.pypto_core import backend, ir, passes
 from pypto.pypto_core.backend import BackendType
 
 SIZE = 64
@@ -616,6 +616,153 @@ def test_collective_in_a_graph_body_is_lowered():
     assert _get_func(result, _KERNEL_NAME) is not None
 
 
+def _build_chip_allreduce(signal_shape, cores=1, mode="mesh"):
+    @pl.program
+    class ChipAllReduce:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[signal_shape, pl.INT32]],
+        ):
+            pld.tensor.allreduce(data, signal, core_num=cores, mode=mode)
+
+    return ChipAllReduce
+
+
+@pytest.mark.parametrize(
+    ("signal_shape", "cores"),
+    [([NR], 1), ([NR, 1], 1), ([NR, 3], 3), ([NR, 6], 4)],
+)
+def test_chip_allreduce_launch_and_alias(signal_shape, cores):
+    # Unlike AllToAllV, mesh launches the exact width even for an odd number
+    # of blocks on two ranks. Each block owns an independent signal lane.
+    program = passes.lower_l2_tensor_collectives()(_build_chip_allreduce(signal_shape, cores))
+    kernel = _get_func(program, "__builtin_allreduce__sum__fp32")
+    assert kernel is not None and kernel.func_type == pl.FunctionType.AIV
+    assert kernel.param_directions == [ir.ParamDirection.InOut, ir.ParamDirection.InOut]
+    assert all(isinstance(p.type, ir.DistributedTensorType) for p in kernel.params)
+    assert isinstance(kernel.body, ir.ReturnStmt)
+    assert kernel.body.value[0] is kernel.params[0]
+    assert dict(kernel.attrs)[REQUIRE_CONTIGUOUS_OPERANDS_ATTR] is True
+    pipeline = _get_func(program, "chip_pipeline")
+    assert pipeline is not None
+    (call,) = _collect_calls(pipeline.body)
+    assert call.op.name == kernel.name
+    assert list(call.args) == list(pipeline.params)
+    if cores == 1:
+        assert "core_num" not in call.attrs and "sync_start" not in call.attrs
+    else:
+        assert call.attrs["core_num"].value == cores
+        assert call.attrs["sync_start"] is True
+
+
+@pytest.mark.parametrize(
+    ("signal_shape", "cores", "mode", "error"),
+    [
+        ([NR, 2], 3, "mesh", "required lane count"),
+        ([NR], 2, "mesh", "rank-1 signal"),
+        ([NR, 1, 1], 1, "mesh", "signal must be rank-1"),
+        ([NR, 2], 1, "ring", "only mesh mode"),
+        ([NR, 2], 1, "unknown", "mode must be"),
+    ],
+)
+def test_chip_allreduce_rejects_invalid_launch(signal_shape, cores, mode, error):
+    with pytest.raises(ValueError, match=error):
+        passes.lower_l2_tensor_collectives()(_build_chip_allreduce(signal_shape, cores, mode))
+
+
+def test_chip_allreduce_respects_vector_capacity(ascend_backend):
+    cores = backend.get_backend_instance(ascend_backend).get_core_count(ir.CoreType.VECTOR)
+    passes.lower_l2_tensor_collectives()(_build_chip_allreduce([NR, cores], cores))
+    with pytest.raises(ValueError, match="exceeds the backend AIV core count"):
+        passes.lower_l2_tensor_collectives()(_build_chip_allreduce([NR, cores + 1], cores + 1))
+
+
+def test_chip_allreduce_requires_explicit_signal():
+    @pl.program
+    class ImplicitSignal:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(self, data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]]):
+            data = pld.tensor.allreduce(data)
+
+    with pytest.raises(ValueError, match="requires an explicit signal"):
+        passes.lower_l2_tensor_collectives()(ImplicitSignal)
+
+
+def test_chip_allreduce_reuses_kernel_across_launch_widths():
+    @pl.program
+    class Repeated:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP16]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+        ) -> pld.DistributedTensor[[SIZE], pl.FP16]:
+            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Max, core_num=2)
+            return pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Max, core_num=4)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+        def __builtin_allreduce__max__fp16(
+            self,
+            target: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP16]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+        ) -> pld.DistributedTensor[[SIZE], pl.FP16]:
+            pl.func_attr(
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.collectives.allreduce",
+                    "builtin_template_vars": "dtype_cpp=half,reduce_inst=TMAX",
+                    "require_contiguous_operands": True,
+                }
+            )
+            return target
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP16]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
+        ) -> pld.DistributedTensor[[SIZE], pl.FP16]:
+            first = self.__builtin_allreduce__max__fp16(
+                data, signal, attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True}
+            )
+            return self.__builtin_allreduce__max__fp16(
+                first, signal, attrs={"core_num": pl.const(4, pl.INDEX), "sync_start": True}
+            )
+
+    result = passes.lower_l2_tensor_collectives()(Repeated)
+    ir.assert_structural_equal(result, Expected)
+    ir.assert_structural_equal(result, passes.lower_l2_tensor_collectives()(result))
+    ir.assert_structural_equal(result, ir.deserialize(ir.serialize(result)))
+
+
+@pytest.mark.parametrize(
+    ("view", "error"),
+    [
+        ("valid_shape=[1, 32], stride=[]", "partial valid_shape"),
+        ("stride=[80, 1]", "not provably row-major"),
+    ],
+)
+def test_chip_allreduce_rejects_non_dense_data(view, error):
+    program = pl.parse_program(f"""
+@pl.program
+class InvalidView:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip_pipeline(
+        self,
+        data: pl.InOut[
+            pld.DistributedTensor[[2, 64], pl.FP32, pl.TensorView({view}, layout=pl.TensorLayout.ND)]
+        ],
+        signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+    ):
+        data = pld.tensor.allreduce(data, signal, core_num=4)
+""")
+    with pytest.raises(ValueError, match=error):
+        passes.lower_l2_tensor_collectives()(program)
+
+
 def test_unsupported_collective_in_a_chip_body_is_named():
     """A collective this rail cannot lower is reported here, by name.
 
@@ -628,17 +775,17 @@ def test_unsupported_collective_in_a_chip_body_is_named():
     """
 
     @pl.program
-    class ChipAllReduce:
+    class ChipReduceScatter:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
         ):
-            pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
+            pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
 
-    with pytest.raises(ValueError, match="was not lowered"):
-        passes.lower_l2_tensor_collectives()(ChipAllReduce)
+    with pytest.raises(ValueError, match=r"pld.tensor.reduce_scatter .*was not lowered"):
+        passes.lower_l2_tensor_collectives()(ChipReduceScatter)
 
 
 def _build_exchange(nr: int, signal_stride: int, core_num):

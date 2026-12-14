@@ -32,7 +32,8 @@ void submit_allreduce_kernel(const ChipTaskArgs &orch_args) {
   CoreTaskArgs params;
   params.add_inout(data);
   params.add_inout(signal);
-  params.add_scalar(orch_args.scalar(0));  // nranks
+  // Preserve the HOST entry ABI. The shared AIV kernel gets its rank count
+  // from the data context, so the CHIP launch needs no extra scalar.
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
   int32_t core_num = static_cast<int32_t>(orch_args.scalar(3));

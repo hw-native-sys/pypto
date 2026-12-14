@@ -778,6 +778,8 @@ void BindPass(nb::module_& m) {
   passes.def("lower_l2_tensor_collectives", &pass::LowerL2TensorCollectives,
              "Lower managed pld.tensor.* collectives written in a CHIP/L2 orchestration body\n"
              "into one local builtin AIV task (no per-device fan-out, no nested L2 dispatch).\n"
+             "Mesh allreduce requires an explicit INT32 signal and launches exactly core_num\n"
+             "AIV blocks per rank, with a compile-time width and one signal lane per block.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,

@@ -22,7 +22,7 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)  # mesh mode, in-place
 
 # InCore kernel — explicit signal.
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="mesh")
-data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
+data = pld.tensor.allreduce(data, ring_signal, op=pld.ReduceOp.Sum, mode="ring")
 
 # Host orchestrator — spread one call across 4 AIV cores per rank.
 data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
@@ -31,7 +31,7 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 ### Mesh Mode
 
 - O(N) remote traffic per step — every rank reads every peer
-- One global barrier per call (AtomicAdd/Ge on `[NR, core_num]` signal)
+- A ready barrier and one read-complete barrier per chunk, with a separate signal lane per block
 - Works with `pl.dynamic("NR")`
 - Best for small messages and low latency
 
@@ -39,8 +39,8 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 - 2(P-1) steps: reduce-scatter + allgather
 - O(N/P) remote traffic per step — each rank reads one neighbour
-- Signal shape: `[2 × (NR − 1), NR]`
-- Requires compile-time-known NR — use a factory function pattern: an outer
+- InCore signal `[2 × (NR − 1), NR]`, HOST signal `[2 × (NR − 1) + 1, NR]`
+- For a static InCore rank count, use a factory function. An outer
   Python function takes `nr`/`size`, derives `total_rounds = 2 * (nr - 1)`,
   and defines the program inside its own body, so `[total_rounds, nr]`
   becomes a compile-time constant.
@@ -55,44 +55,37 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 | Aspect | Mesh | Ring |
 | ------ | ---- | ---- |
 | Remote traffic per step | O(N) — every rank reads every peer | O(N/P) — each rank reads one neighbour |
-| Barrier rounds | 1 (global AtomicAdd/Ge) | 2(P-1) — reduce-scatter + allgather phases |
-| Signal shape | `[NR, core_num]` | `[2 × (NR − 1), NR]` |
+| Barrier rounds | Ready, then read-complete per chunk | 2(P-1) — reduce-scatter + allgather phases |
 | Best for | Small messages, low latency | Large messages, high bandwidth |
 
-**Rule of thumb:** Use the default `mode="mesh"`. Switch to `mode="ring"` when
-your payload exceeds ~16 KiB and you see mesh bandwidth plateau.
-
-The host orchestrator form (`signal` omitted) is syntactic sugar — the compiler
-synthesizes a signal of `[world_size(), core_num]` (mesh only).
+For HOST or InCore, try `mode="ring"` when the payload exceeds ~16 KiB
+and mesh bandwidth plateaus. CHIP supports only the default `mode="mesh"`.
 
 ### Multi-core (`core_num`)
 
-On a host orchestrator, `core_num` spreads one AllReduce call across several
-AIV cores **on each rank**. It does not change the task hierarchy: `device=r`
-still selects the card; that rank's builtin task now launches a synchronized
-grid of `core_num` blocks that split the payload into 256-element tiles
-block-cyclically.
+On HOST or CHIP, `core_num` sets the number of AIV blocks **per rank** for
+mesh AllReduce (up to 16 ranks). The blocks start together and process
+256-element tiles in a block-cyclic pattern. In CHIP orchestration (`@pl.jit`),
+the collective runs as one task between the producer and consumer. Both
+windows must be contiguous and fully valid.
 
 ```python
-data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
+# CHIP orchestration with separate data and INT32 signal windows.
+# With NR ranks, allocate signal as [NR, 4] or wider.
+data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 ```
 
-- Defaults to `1` (single block — the previous behaviour).
-- Mesh only: `mode="ring"` requires `core_num == 1`.
-- Must not exceed the target's AIV core count (48 on 910, 36 on 950) — the
-  launch requires all blocks to be admitted at once, so an over-subscribed
-  request is rejected at compile time.
-- An explicit `signal` needs one lane per block: `[world_size(), stride]` with
-  `stride >= core_num`. A rank-1 `[world_size()]` signal only works for
-  `core_num=1`.
-- InCore kernels keep `core_num=1`. An InCore collective runs on one block:
-  calling it inside a multi-block `pl.spmd` launch (or `pl.spmd_submit` with
-  `core_num > 1`) is a compile error, because every block would repeat the
-  whole collective. Placing it in the `pl.spmd` body beside the kernel call
-  (outside the launched kernel) is also a compile error at any width, including
-  `1`, because codegen launches only the inner call. For multi-core work, mesh
-  `allreduce` supports `core_num` on the HOST rail and `all_to_all_v` is a CHIP
-  orchestration form; the other InCore collectives have no multi-core rail.
+- Use a positive compile-time integer up to the target's AIV core count.
+  All ranks must use the same value. The default is `1`.
+- Pass a zero-initialized INT32 signal of shape `[NR, S]` with constant
+  `S >= core_num`. A single block can also use `[NR]`. Ordered calls may
+  reuse the signal. Only HOST mesh can omit it, including in loops.
+- Ring and InCore require `core_num=1`. Calling an
+  InCore collective in a multi-block `pl.spmd` launch would repeat the entire
+  collective in each block, so the compiler rejects it.
+
+See `tests/st/distributed/collectives/test_l2_tensor_allreduce.py` for a
+complete CHIP example.
 
 ### Mutation
 
@@ -101,12 +94,9 @@ the reduced result). All ranks must pass identically shaped `target` tensors.
 
 ### Supported ReduceOp
 
-All four — `Sum`, `Max`, `Min`, `Prod` — on the InCore composite and the HOST
-builtin mesh path. The HOST builtin ring path (`builtin.tensor.allreduce_ring`)
-is narrower: `Sum` only, with a 4-byte `FP32` target (a compile-time check).
-`mesh` targets must be `FP16` or `FP32`; the ring path is `FP32`-only. Every
-rank must agree on the same `ReduceOp` and `mode`, on top of the
-identically-shaped signal tensors required of every collective.
+Mesh on all three paths and InCore ring support `Sum`, `Max`, `Min` and
+`Prod` on FP16 or FP32. HOST ring supports only FP32 `Sum`. Every rank
+must agree on the reduction and mode.
 
 ## Barrier
 
@@ -200,29 +190,16 @@ data = pld.tensor.all_to_all(stage, data, sig)
 
 `input` and `target` must be **separate** window buffers.
 
-## InCore vs Host-Level Collectives
+## Choosing where to call AllReduce
 
-PyPTO has three ways to run a collective — pick based on where your code
-runs and whether you need `mode="ring"`:
+| Where | Lowering | Mesh signal | Ring signal | When to use |
+| ----- | -------- | ----------- | ----------- | ----------- |
+| InCore (`@pl.jit.incore`) | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | Fuse communication with computation inside one block |
+| CHIP (`@pl.jit`) | `LowerL2TensorCollectives` | Explicit, one lane per block | Unsupported | Schedule a multi-core task inside a device pipeline |
+| HOST (`@pl.jit.host`) | `LowerHostTensorCollectives` | Explicit or synthesized | `[2*(NR-1)+1, NR]` | Dispatch the collective across devices from the host |
 
-| Aspect | InCore Hand-Rolled | InCore Composite | HOST Builtin |
-| ------ | ------------------ | ---------------- | ------------ |
-| **Where** | `@pl.jit.incore` | `@pl.jit.incore` | `@pl.jit.host` |
-| **How** | Manual `notify`/`wait` + `remote_load` loops | `pld.tensor.allreduce(data, sig, ...)` called directly | `pld.tensor.allreduce(data, [sig,] ...)` called directly |
-| **Lowering** | You write the primitives | `LowerCompositeOps` | `LowerHostTensorCollectives` |
-| **Modes** | Whatever you implement | `mesh` and `ring` | `mesh` and `ring` (ring: `Sum` + `FP32` only) |
-| **Signal shape** | Whatever you allocate | `[nranks, 1]` for mesh (rank count may be dynamic); `[2×(NR−1), NR]` for ring (`NR` must be a compile-time constant) | Mesh: rank-1 `[world_size]` or rank-2 `[world_size, 1]` (the compiler-synthesized signal is rank-2). Ring: `[2*(NR−1)+1, NR]` |
-| **When** | Learning, custom protocols | Ring with non-`Sum`/non-`FP32`, or already inside an InCore kernel | Day-to-day host-orchestrated collectives |
-
-Prefer HOST builtins for day-to-day host-orchestrated code — they handle
-barrier orchestration and chunking automatically. Only `allreduce` can also
-omit the signal argument (the compiler synthesizes one outside loops); the
-other five collectives (`barrier`, `broadcast`, `allgather`,
-`reduce_scatter`, `all_to_all`) always take an explicit, caller-allocated
-signal. Both the InCore composite and the HOST builtin lower `mode="ring"`;
-reach for the InCore composite when you need ring with a `ReduceOp` other than
-`Sum` or a non-`FP32` dtype, since the HOST builtin ring path is `Sum`+`FP32`
-only.
+For a custom protocol, write InCore loops using `notify`, `wait` and
+`remote_load`. The tutorials below compare these loops with the builtins.
 
 ## Runnable Examples
 

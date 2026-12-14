@@ -19,7 +19,7 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum)  # mesh 模式，就地
 
 # InCore kernel——显式 signal。
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="mesh")
-data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
+data = pld.tensor.allreduce(data, ring_signal, op=pld.ReduceOp.Sum, mode="ring")
 
 # Host 编排器——把一次调用分摊到每个 rank 的 4 个 AIV 核上。
 data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
@@ -28,7 +28,7 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 ### Mesh 模式
 
 - 每步 O(N) 远程流量——每个 rank 读取所有对端
-- 每次调用一个全局屏障（AtomicAdd/Ge 在 `[NR, core_num]` signal 上）
+- 一次就绪屏障，每个分块再执行一次读完成屏障，每个 block 使用独立信号槽
 - 支持 `pl.dynamic("NR")`
 - 最适合小消息和低延迟
 
@@ -36,8 +36,8 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 - 2(P-1) 步：reduce-scatter + allgather
 - 每步 O(N/P) 远程流量——每个 rank 读取一个邻居
-- Signal 形状：`[2 × (NR − 1), NR]`
-- 要求编译时已知 NR——使用工厂函数模式：外层 Python 函数接收 `nr`/`size`，
+- InCore 信号形状为 `[2 × (NR − 1), NR]`，HOST 信号形状为 `[2 × (NR − 1) + 1, NR]`
+- InCore 使用静态 rank 数时可以用工厂函数。外层 Python 函数接收 `nr`/`size`，
   推导出 `total_rounds = 2 * (nr - 1)`，并在自己的函数体内定义程序，使
   `[total_rounds, nr]` 成为编译期常量。
 - 两种装饰器系列都支持这一模式。`@pl.program` / `@pl.function` 会在装饰时
@@ -50,39 +50,32 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 | 方面 | Mesh | Ring |
 | ---- | ---- | ---- |
 | 每步远程流量 | O(N) | O(N/P) |
-| 屏障轮次 | 1 | 2(P-1) |
-| Signal 形状 | `[NR, core_num]` | `[2 × (NR − 1), NR]` |
+| 屏障轮次 | 就绪后每个分块做读完成同步 | 2(P-1) |
 | 最适合 | 小消息，低延迟 | 大消息，高带宽 |
 
-**经验法则：** 默认使用 `mode="mesh"`。当负载超过约 16 KiB 且 mesh 带宽达到平台期时
-切换到 `mode="ring"`。
-
-Host 编排器形式（省略 `signal`）是语法糖——编译器合成 `[world_size(), core_num]` 的
-signal（仅限 mesh）。
+在 HOST 或 InCore 中，当负载超过约 16 KiB 且 mesh 带宽达到平台期时，可尝试
+`mode="ring"`。CHIP 仅支持默认的 `mode="mesh"`。
 
 ### 多核（`core_num`）
 
-在 host 编排器上，`core_num` 把一次 AllReduce 调用分摊到**每个 rank** 的多个
-AIV 核上。它不改变任务层级：`device=r` 仍然选择卡；该 rank 的 builtin task 现在
-启动一个包含 `core_num` 个 block 的同步 grid，以 block-cyclic 方式把负载切成
-256 元素的 tile。
+在 HOST 或 CHIP 编排中，`core_num` 指定 mesh AllReduce 的**每个 rank**
+使用多少个 AIV block，最多支持 16 个 rank。所有 block 同步启动，按轮转方式处理每块 256 个元素的 tile。
+在 CHIP 编排（`@pl.jit`）中，集合通信作为一个任务插入已有流水线的生产者和消费者之间。
+数据和信号窗口都必须完整且连续。
 
 ```python
-data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
+# CHIP orchestration with separate data and INT32 signal windows.
+# With NR ranks, allocate signal as [NR, 4] or wider.
+data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 ```
 
-- 默认为 `1`（单 block，即原有行为）。
-- 仅 mesh：`mode="ring"` 要求 `core_num == 1`。
-- 不得超过目标平台的 AIV 核数（910 为 48，950 为 36）——该 launch 要求所有
-  block 同时准入，因此超额请求会在编译期被拒绝。
-- 显式 `signal` 需要每个 block 一条 lane：`[world_size(), stride]` 且
-  `stride >= core_num`。rank-1 的 `[world_size()]` signal 只适用于 `core_num=1`。
-- InCore kernel 保持 `core_num=1`。InCore collective 只在一个 block 上运行：在多 block
-  的 `pl.spmd` launch（或 `core_num > 1` 的 `pl.spmd_submit`）中调用它会导致编译错误，
-  因为每个 block 都会重复执行整个 collective。若把它放在 `pl.spmd` 函数体中、kernel 调用旁边
-  （位于被 launch 的 kernel 之外），则无论宽度为何（包括 `1`）都会编译报错，因为 codegen
-  只发出内层调用。多核场景下，mesh `allreduce` 支持 HOST 通路的 `core_num`，
-  `all_to_all_v` 是 CHIP orchestration 形式；其余 InCore collective 没有多核通路。
+- 核数必须为编译期正整数，不超过目标后端的 AIV 核数。所有 rank 取值须一致，默认值为 `1`。
+- 传入初始化为零、形状为 `[NR, S]` 的 INT32 信号，常量 `S >= core_num`。
+  单 block 也可以用 `[NR]`。按序调用时可复用信号。只有 HOST mesh 可以省略信号，包括循环内的调用。
+- ring 和 InCore 均要求 `core_num=1`。在多 block 的 `pl.spmd` 中调用
+  InCore 集合通信会让每个 block 重复执行整个通信操作，因此编译器会拒绝这种写法。
+
+完整 CHIP 示例见 `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`。
 
 ### 变更
 
@@ -91,12 +84,8 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 ### 支持的 ReduceOp
 
-全部四种——`Sum`、`Max`、`Min`、`Prod`——InCore 组合调用和 Host 内置的
-mesh 路径均支持。Host 内置的 ring 路径（`builtin.tensor.allreduce_ring`）
-更窄：仅 `Sum`，且 target 须为 4 字节的 `FP32`（编译期检查）。mesh 路径的
-`target` dtype 必须是 `FP16` 或 `FP32`；ring 路径仅 `FP32`。除了本页开头
-要求的形状相同的 signal tensor 外，所有 rank 还必须使用相同的 `ReduceOp`
-和 `mode`。
+三条路径的 mesh 和 InCore ring 均支持 FP16 和 FP32 的 `Sum`、`Max`、`Min` 和
+`Prod`。HOST ring 仅支持 FP32 `Sum`。所有 rank 必须使用相同的归约运算和模式。
 
 ## Barrier
 
@@ -189,26 +178,16 @@ data = pld.tensor.all_to_all(stage, data, sig)
 
 `input` 和 `target` 必须是**不同的** window buffer。
 
-## InCore 手写 vs Host 级别内置集合通信
+## 选择 AllReduce 调用位置
 
-PyPTO 有三种方式运行集合通信——根据代码运行的位置以及是否需要
-`mode="ring"` 来选择：
+| 调用位置 | 降级 Pass | mesh 信号 | ring 信号 | 使用场景 |
+| -------- | --------- | --------- | --------- | -------- |
+| InCore（`@pl.jit.incore`） | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | 在单个 block 内融合通信和计算 |
+| CHIP（`@pl.jit`） | `LowerL2TensorCollectives` | 显式传入，每个 block 一个信号槽 | 不支持 | 在设备端流水线内调度多核任务 |
+| HOST（`@pl.jit.host`） | `LowerHostTensorCollectives` | 显式传入或编译器合成 | `[2*(NR-1)+1, NR]` | 在主机端跨设备下发集合通信 |
 
-| 方面 | InCore 手写 | InCore 组合调用 | Host 级别内置 |
-| ---- | ----------- | --------------- | ------------- |
-| **位置** | `@pl.jit.incore` | `@pl.jit.incore` | `@pl.jit.host` |
-| **实现** | 手写 `notify`/`wait` + `remote_load` 循环 | 直接调用 `pld.tensor.allreduce(data, sig, ...)` | 直接调用 `pld.tensor.allreduce(data, [sig,] ...)` |
-| **Lowering** | 自行实现原语 | `LowerCompositeOps` | `LowerHostTensorCollectives` |
-| **支持的模式** | 取决于自己的实现 | `mesh` 和 `ring` | `mesh` 和 `ring`（ring：仅 `Sum` + `FP32`） |
-| **Signal 形状** | 取决于自己的分配 | mesh 为 `[nranks, 1]`（rank 数量可为动态）；ring 为 `[2×(NR−1), NR]`（`NR` 必须是编译期常量） | mesh：一维 `[world_size]` 或二维 `[world_size, 1]`（编译器合成的 signal 为二维）；ring：`[2*(NR−1)+1, NR]` |
-| **适用场景** | 学习、自定义协议 | ring 需要非 `Sum`/非 `FP32`，或已身处 InCore kernel 内部 | 日常的 host 编排集合通信 |
-
-日常 host 编排代码优先使用 Host 级别内置——它们自动处理屏障编排和分块。
-只有 `allreduce` 可以省略 signal 参数（编译器会在循环外自动合成一个）；
-其余五种集合通信（`barrier`、`broadcast`、`allgather`、`reduce_scatter`、
-`all_to_all`）始终需要调用方显式分配并传入 signal。InCore 组合调用与 Host
-内置均支持 `mode="ring"`；当 ring 需要 `Sum` 以外的 `ReduceOp` 或非 `FP32`
-的 dtype 时改用 InCore 组合调用，因为 Host 内置的 ring 路径仅支持 `Sum` + `FP32`。
+自定义协议可以在 InCore 中用 `notify`、`wait` 和 `remote_load` 编写循环。
+下文的教程对比了手写循环和内置算子。
 
 ## 可运行示例
 

@@ -28,7 +28,7 @@ buffer 的 signal credit。同一个 buffer 内共享缓存行的多个 view 仍
 | `pld.tensor.put` | push（写本地 → peer） | `Unknown`（副作用） | TPUT |
 | `pld.tensor.get_async` | 异步拉取（peer → 本地 GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
 | `pld.tensor.put_async` | 异步推送（本地 → peer GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
-| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType`（同 src） | builtin collective |
+| `pld.tensor.allreduce` | 对各 rank 的窗口分片做归约 | `DistributedTensorType`（同 src） | 组合算子 / HOST 内置算子 / CHIP mesh 内置算子 |
 | `pld.tensor.barrier` | 跨 rank 同步窗口数据可见性 | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.broadcast` | 将 root rank 的数据复制到所有 rank | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.reduce_scatter` | 跨 rank 规约并分散 | `DistributedTensorType`（同 src） | builtin collective |
@@ -556,12 +556,12 @@ pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", co
 pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
 ```
 
-完全有效的 packed mesh 目标会被视为一个逻辑 `[1, N]` 线性流，并按最大
+InCore 路径将完全有效的 packed mesh 目标视为一个逻辑 `[1, N]` 线性流，并按最大
 16 KiB 的 UB 块处理。若静态已知的 `N` 小于该预算，物理块宽度会收缩到能够
 覆盖 `N` 的最小 32-byte 对齐宽度；更大或动态的输入仍使用最大块宽。最后一块保持所选物理宽度不变，同时携带
 `valid_shape=[1, min(chunk, N-offset)]`，因此任意元素数量都不会越界读写。
 
-对于 mesh 降级，如果 packed ND 目标的 partial `TensorView.valid_shape` 能通过折叠
+对于 InCore mesh 降级，如果 packed ND 目标的 partial `TensorView.valid_shape` 能通过折叠
 leading dimensions 表示为单个 2D 矩形，且静态有界的物理 tile 可放入一个 16-KiB
 chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩形。符号型有效范围会在
 源 tensor 的物理矩形能放入预算时回退使用该物理矩形；过大的 partial 矩形、strided 目标、DN partial view
@@ -595,34 +595,23 @@ chunk，Pass 会保留该元数据，并沿用单矩形路径只归约这个矩�
   和 read-complete generation 做屏障，从而避免写后读 (WAR) 竞态。自清理
   尾声随后把本次调用的总信用数从 signal 的每一行中减去。
 
-host-orchestrator 用户代码可以省略 `signal`，包括在 `for` / `while`
-循环内；
-[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md) 阶段会为该 call 插入 private INT32 signal window，
-语义 shape 为 `[world_size, core_num]`（仅 mesh 模式 — `mode="ring"` 必须显式传入
-signal）。该阶段会先插入 standalone `world_size = pld.world_size()` binding，
-再用该变量构造 buffer size 和 window shape。自清理协议（参见
-[屏障-信号协议](#屏障-信号协议)）使每次调用都是无状态循环，
-因此 `for` / `while` 循环内的调用与其他集合通信一样受支持。显式 `signal`
-仍然是 InCore lowering 和内部测试使用的形态。通信域物化会把该 signal buffer
-保留在与 `src` 相同的 comm-domain 中，即使它没有传给用户自定义
-chip kernel。InCore mesh、InCore ring 和 host builtin mesh 路径均支持
-FP16、FP32，以及任意正元素数量下的 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。
-唯一的例外是 **host builtin ring**（`mode="ring"` 降级为
-`builtin.tensor.allreduce_ring`），目前只支持 `ReduceOp.Sum` 配合
-`dtype=FP32` —— 该路径尚不支持 `Max`/`Min`/`Prod` 和 FP16。InCore lowering
-使用受 UB 上限约束的分块，host builtin 使用 256 元素分块。InCore mesh 和 ring 只把 FP16 remote
-尾块的物理范围向上对齐到 32 字节；host builtin 会把 FP16 和 FP32 的 ragged load
-范围都对齐到 32 字节。两者都保留逻辑 valid shape。host builtin 接受 rank-1
-`[world_size]` 或 rank-2 `[world_size, signal_stride]` signal。Ring 模式
-（`mode="ring"`）在 host orchestrator 中降级为 `builtin.tensor.allreduce_ring`，
-要求显式 rank-2 `[2 * (NR - 1) + 1, NR]` INT32 signal（额外增加一行用于返回屏障）。
+只有 HOST mesh 可以省略 `signal`，包括在 `for` 和 `while` 循环中。
+[`SynthesizeAllReduceSignals`](passes/49-synthesize_allreduce_signals.md)
+在循环外为每个数据缓冲区合成一个 INT32 信号窗口，其宽度取该缓冲区上所有
+省略信号的调用中最大的 `core_num`。[自清理屏障协议](#屏障-信号协议)允许按序复用信号。
 
-#### HOST 多核 AllReduce（`core_num`）
+InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32，
+归约运算可选 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。InCore 按 UB 容量分块，
+将 FP16 远端尾块的读取范围向上对齐到 32 字节。mesh 内置内核对 FP16 和 FP32
+尾块读取均做 32 字节对齐。两者均保留逻辑大小。HOST ring 只支持 FP32 `Sum`，
+要求显式传入形状为 `[2 * (NR - 1) + 1, NR]` 的 INT32 信号，额外一行用于返回屏障。
 
-`core_num` 表示**每个 rank** 上一次 HOST `pld.tensor.allreduce` 分发使用多少个
-AIV block。它不改变任务层级：`device=r` 仍然选择卡，调用仍然为每个 rank 降级为
-一个 builtin orchestration task，只是该 task 现在启动一个包含 `core_num` 个
-block 的同步 SPMD grid。
+#### HOST 和 CHIP 多核 AllReduce（`core_num`）
+
+`core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 为每个 rank 下发一个
+内置编排任务。在 CHIP 编排中，
+[`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
+将同一个 mesh 内核作为一个任务插入当前流水线。CHIP 仅支持 mesh，要求数据和信号使用独立、完整且连续的窗口。
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -640,8 +629,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 `signal_base + peer * signal_stride + b` 上等待，并在
 `signal_base + my_rank * signal_stride + b` 上通知 peer `p`，因此每个
 `(peer, block)` 组合拥有一个独立计数器。rank-1 `[world_size]` signal（stride 为
-1）仅在 `core_num == 1` 时有效。自动合成的 signal 恰好是
-`[world_size, core_num]`；显式 signal 可以更宽。
+1）仅在 `core_num == 1` 时有效。显式信号可以包含额外的空闲槽位。
 
 **Kernel 切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
 tile `b, b + C, b + 2C, ...`（`C` 为启动的 block 数），因此任意两个 block 不会

@@ -444,15 +444,11 @@ def allreduce(
 ) -> Call:
     """Build a ``pld.tensor.allreduce(target[, signal])`` Call.
 
-    In-place cross-rank allreduce: after the call, every rank's slice of
-    ``target`` holds the reduced value. ``signal``, when provided, is a
-    window-bound INT32 matrix used as the cross-rank barrier. Host-level calls
-    may omit it; SynthesizeAllReduceSignals inserts a private signal before
-    downstream lowering. The signal is self-clearing: the lowering restores
-    its cells to zero after each call, so one buffer can be reused across
-    back-to-back calls and inside for/while loops. Only an omitted signal is
-    loop-bound on the HOST rail: synthesis cannot allocate one per dynamic
-    iteration, so pass an explicit signal when calling inside a loop. ``op``
+    Each rank's ``target`` window receives the reduced value in place.
+    CHIP and InCore require an explicit INT32 signal window. HOST mesh may
+    omit it, including in loops, because SynthesizeAllReduceSignals hoists
+    a shared signal outside the loop. The kernel clears its signal credits
+    after each call so ordered calls can reuse the same window. ``op``
     (:class:`ir.ReduceOp`) selects the reduction operator, defaults to
     ``ReduceOp.Sum``, and is packed as an ``int`` attr. ``mode`` selects the
     lowering algorithm: ``"mesh"`` (direct exchange, O(P) windows) or
@@ -463,7 +459,9 @@ def allreduce(
     Explicit-signal InCore allreduce is expanded by LowerCompositeOps into a
     ready barrier followed by UB-sized remote-load/accumulate chunks, each with
     a monotonic AtomicAdd/wait before store (mesh), or the 2(P−1)-step
-    reduce-scatter + allgather ring schedule (ring). Host-level
+    reduce-scatter + allgather ring schedule (ring). LowerL2TensorCollectives
+    turns CHIP mesh calls into one AIV task per call, with ``core_num`` blocks
+    per rank and one signal lane per block. Host-level
     allreduce is lowered later by LowerHostTensorCollectives after signal
     synthesis and comm-domain materialization. Any symbolic target or
     partial-valid extent that survives lowering must be runtime-bound by a

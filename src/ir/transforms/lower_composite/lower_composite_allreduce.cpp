@@ -104,8 +104,8 @@ ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>
 
   auto core_num = GetRequiredKwarg<int>(call->kwargs_, "core_num", "pld.tensor.allreduce");
   CHECK_SPAN(core_num == 1, span)
-      << "pld.tensor.allreduce core_num > 1 is supported only in a HOST orchestrator; an InCore "
-         "allreduce is single-block, and placing it in a multi-block pl.spmd launch is rejected";
+      << "InCore pld.tensor.allreduce requires core_num=1. Use HOST or CHIP orchestration "
+         "for multi-block mesh AllReduce";
 
   // Mode dispatch: "ring" delegates to the chunked reduce-scatter + allgather
   // ring schedule; "mesh" (default) uses the direct-exchange lowering below.

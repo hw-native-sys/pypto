@@ -21,15 +21,12 @@
 #include <utility>
 #include <vector>
 
-#include "pypto/backend/common/backend.h"
-#include "pypto/backend/common/backend_config.h"
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
-#include "pypto/ir/pipe.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
@@ -42,6 +39,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/window_alias_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
 namespace ir {
@@ -49,25 +47,6 @@ namespace ir {
 namespace {
 
 static constexpr size_t kMaxSupportedRanks = 16;
-
-[[nodiscard]] std::string GetAllReduceMode(const CallPtr& call) {
-  if (call->HasKwarg("mode")) {
-    return call->GetKwarg<std::string>("mode");
-  }
-  if (call->HasAttr("mode")) {
-    return call->GetAttr<std::string>("mode");
-  }
-  return "mesh";
-}
-
-[[nodiscard]] bool ShouldLowerAllReduceAsRing(const CallPtr& call) {
-  // An absent mode kwarg means the default mesh schedule. Never infer the
-  // schedule from the signal shape.
-  const std::string mode = GetAllReduceMode(call);
-  CHECK_SPAN(mode == "ring" || mode == "mesh", call->span_)
-      << R"(pld.tensor.allreduce mode must be "ring" or "mesh", got ")" << mode << "\"";
-  return mode == "ring";
-}
 
 [[nodiscard]] bool IsHostOrch(const FunctionPtr& func) {
   if (!func || !func->level_.has_value() || *func->level_ != Level::HOST) return false;
@@ -112,51 +91,6 @@ void CheckBroadcastRootInRange(const CallPtr& call, size_t participating_devices
       << participating_devices << ") for this explicit device subset";
 }
 
-/// Validate a collective signal's shape against the participating device count.
-///
-/// ``required_lanes`` is the number of per-peer signal lanes the collective
-/// needs — one for every collective except the mesh AllReduce, which needs one
-/// lane per launched SPMD block. ``allow_wider_lanes`` lets an explicitly
-/// supplied signal carry spare lanes beyond the required count.
-///
-/// The builtins index the signal as a flat row-major array. That is always
-/// sound here because HOST collective signals originate from
-/// ``pld.tensor.window``, whose type deducer builds a plain
-/// ``DistributedTensorType(shape, dtype)`` with no ``tensor_view_`` — a
-/// window-bound signal is packed by construction, so there is no strided or
-/// partial-view case to reject.
-void CheckStaticSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t required_slots,
-                               int64_t required_lanes = 1, bool allow_wider_lanes = false) {
-  auto signal_type = As<DistributedTensorType>(signal_expr->GetType());
-  INTERNAL_CHECK_SPAN(signal_type, call->span_)
-      << "LowerHostTensorCollectives: collective signal must be DistributedTensorType";
-  CHECK_SPAN(signal_type->shape_.size() == 1 || signal_type->shape_.size() == 2, call->span_)
-      << "LowerHostTensorCollectives: collective signal must be rank-1 [world_size] "
-         "or rank-2 [world_size, signal_stride]";
-  if (signal_type->shape_.empty()) return;
-  CHECK_SPAN(signal_type->shape_.size() == 2 || required_lanes == 1, call->span_)
-      << "LowerHostTensorCollectives: rank-1 signal is valid only when one signal lane is required";
-  if (signal_type->shape_.size() == 2) {
-    auto second_extent = As<ConstInt>(signal_type->shape_[1]);
-    CHECK_SPAN(second_extent, call->span_)
-        << "LowerHostTensorCollectives: collective rank-2 signal shape[1] must be constant";
-    if (allow_wider_lanes) {
-      CHECK_SPAN(second_extent->value_ >= required_lanes, call->span_)
-          << "LowerHostTensorCollectives: collective rank-2 signal shape[1] (" << second_extent->value_
-          << ") must be at least the required lane count (" << required_lanes << ")";
-    } else {
-      CHECK_SPAN(second_extent->value_ == required_lanes, call->span_)
-          << "LowerHostTensorCollectives: collective rank-2 signal shape[1] (" << second_extent->value_
-          << ") must equal the required lane count (" << required_lanes << ")";
-    }
-  }
-  auto extent = As<ConstInt>(signal_type->shape_[0]);
-  if (!extent) return;
-  CHECK_SPAN(extent->value_ >= static_cast<int64_t>(required_slots), call->span_)
-      << "LowerHostTensorCollectives: collective signal shape[0] (" << extent->value_
-      << ") must be at least the participating device count (" << required_slots << ")";
-}
-
 void CheckRingSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size) {
   auto signal_type = As<DistributedTensorType>(signal_expr->GetType());
   INTERNAL_CHECK_SPAN(signal_type, call->span_)
@@ -190,31 +124,6 @@ void CheckRingSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, si
         << "LowerHostTensorCollectives: ring allreduce signal shape[0] (" << sig_rounds->value_
         << ") must equal 2*(NR-1) + 1 = " << expected_rounds << " for NR = " << sig_nr->value_;
   }
-}
-
-/// Reject a `core_num` that the configured backend could never admit.
-///
-/// Every multicore HOST collective builtin is submitted through
-/// `rt_submit_aiv_task`, so it is a standalone AIV kernel: one logical block
-/// maps to one AIV core, and the bound is the vector-core count rather than
-/// the cube-core count (the same mapping VerifyHardSyncAllOccupancy applies
-/// to standalone AIV kernels). This was allreduce-only until plan 85/B6b
-/// generalized it — the bound was never actually allreduce-specific.
-///
-/// This bound is a correctness requirement, not an optimisation. The generated
-/// launch sets `require_sync_start`, which admits all blocks atomically, so a
-/// request above the physical core count can never be admitted — the device
-/// would hang rather than report an error. Reject it at compile time instead.
-///
-/// Pure-IR unit tests run without a configured backend; there is nothing to
-/// bound in that case.
-void CheckCollectiveCoreCapacity(const CallPtr& call, int64_t core_num, const char* op_name) {
-  if (!backend::BackendConfig::IsConfigured()) return;
-  const auto* be = backend::GetBackend();
-  const auto max_blocks = static_cast<int64_t>(be->GetCoreCount(CoreType::VECTOR));
-  CHECK_SPAN(core_num <= max_blocks, call->span_)
-      << op_name << " core_num (" << core_num << ") exceeds the backend AIV core count (" << max_blocks
-      << ")";
 }
 
 /// Validate a HOST AllReduce call.

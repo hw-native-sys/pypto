@@ -307,6 +307,10 @@ Pass LowerHostTensorCollectives();
  * own task DAG, so ``compute -> collective -> consume`` is ordered by ordinary
  * TensorMap dependencies and the host dispatches one pipeline per rank.
  *
+ * Mesh ``pld.tensor.allreduce`` requires an explicit INT32 signal window and
+ * launches exactly ``core_num`` AIV blocks per rank. Each block uses one
+ * signal lane. The launch width is a positive compile-time integer.
+ *
  * ``pld.tensor.all_to_all_v`` is supported with a compile-time ``core_num``: the
  * pass folds the admitted block count ``B = CalAllToAllVBlocks(P, L)`` and launches
  * ``B`` blocks; a runtime ``core_num`` is rejected.

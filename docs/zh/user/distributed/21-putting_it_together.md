@@ -85,12 +85,12 @@ Lowering 后的 IR 是你已熟悉的三个手工调度，按顺序：broadcast 
 
 ## 边界情况
 
-> **致命陷阱——让同一个 window 跨两种信号*布局*使用。** 在连续的 InCore 集合通信之间复用信号是安全的，因为信用协议会自清理。不安全的是让同一个 window 对应两种不同的约定：mesh `[nr, 1]` 与 ring `[2*(nr-1), nr]` 的单元寻址方式不同，按其中一种分配却按另一种寻址就是错的。在 rank 数量*静态*时编译器会替你抓住它——`ValidateMeshSignalShape` 会以 “signal shape[1] must be 1 (one cell per rank)” 拒绝 ring 形状的 window。当 `shape[1]` 为符号时该检查会被跳过，那才是它变得静默的情形。**修复：** 每种*布局*一个 window，而不是每次调用一个。（HOST 内置 allreduce 属于另一种情况——它尚未自清理，因此仍然禁止出现在 `for` / `while` 内。）
+> **致命陷阱——让同一个 window 跨两种信号*布局*使用。** 在连续的 InCore 集合通信之间复用信号是安全的，因为信用协议会自清理。不安全的是让同一个 window 对应两种不同的约定：mesh `[nr, 1]` 与 ring `[2*(nr-1), nr]` 的单元寻址方式不同，按其中一种分配却按另一种寻址就是错的。在 rank 数量*静态*时编译器会替你抓住它——`ValidateMeshSignalShape` 会以 “signal shape[1] must be 1 (one cell per rank)” 拒绝 ring 形状的 window。当 `shape[1]` 为符号时该检查会被跳过，那才是它变得静默的情形。**修复：** 每种*布局*一个 window，而不是每次调用一个。HOST 和 CHIP 的 mesh AllReduce 也会清理各自的信号信用计数。
 
 | 症状 | 可能原因 | 修复 |
 | ---- | -------- | ---- |
 | 编译期报 `signal shape[1] must be 1 (one cell per rank)` | 把 ring 形状 `[2*(nr-1), nr]` 的 window 传给了 mesh 布局的集合通信 | 每种布局各自一个 window；InCore composite 连续复用同一信号是安全的（自清理） |
-| 第二/第三个集合通信提前通过 | 在循环中复用了 HOST 路径的信号，或因 `shape[1]` 是符号而使编译器无法发现布局不匹配 | 让列数保持静态以便检查生效，或每种布局一个 window |
+| 第二/第三个集合通信提前通过 | 因 `shape[1]` 是符号而使编译器无法发现布局不匹配 | 让列数保持静态以便检查生效，或每种布局一个 window |
 | `allred` 错但 `gathered` 对 | allreduce 源未 staging / op 错误 | 把 `x` staging 进 `ar_data`；`op=Sum`；`mode="mesh"` |
 | `gathered` 错但 `allred` 对 | 未应用广播权重，或行错误 | 对每行 `chunk = pl.mul(chunk, w)` |
 | `pld.tensor.allgather` 源被拒绝 | 传的是 tile 而非 tensor | 传普通 `x` tensor |

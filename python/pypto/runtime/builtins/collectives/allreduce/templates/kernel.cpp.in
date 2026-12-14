@@ -49,9 +49,9 @@ AICORE inline __gm__ T *CommRemotePtr(__gm__ CommContext *ctx, __gm__ T *local_p
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *data_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
   __gm__ Tensor *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
-  int nranks = static_cast<int>(args[2]);
-  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[3]);
-  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[4]);
+  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[2]);
+  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3]);
+  int nranks = static_cast<int>(comm_ctx->rankNum);
   int32_t block_idx = get_block_idx(args);
   int32_t block_num = get_block_num(args);
 
@@ -65,8 +65,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   __gm__ int32_t *signal_base =
       reinterpret_cast<__gm__ int32_t *>(signal_tensor->buffer.addr) + signal_tensor->start_offset;
 
-  if (nranks <= 0 || nranks > kMaxSupportedRanks || numel <= 0 || block_num <= 0 ||
-      block_idx < 0 || block_idx >= block_num) {
+  if (nranks <= 0 || nranks > kMaxSupportedRanks || signal_tensor->shapes[0] < comm_ctx->rankNum ||
+      numel <= 0 || block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
     pipe_barrier(PIPE_ALL);
     return;
   }

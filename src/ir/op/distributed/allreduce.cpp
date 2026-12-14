@@ -17,23 +17,17 @@
  * :class:`DistributedTensorType` across every rank of its comm group, using a
  * window-bound INT32 ``signal`` matrix for the cross-rank barrier. Sibling of
  * ``pld.system.notify`` / ``pld.system.wait`` / ``pld.tile.remote_load``.
- * Explicit-signal InCore mesh allreduce uses a ready barrier followed by
- * UB-sized reduce/barrier/store chunks in
- * ``src/ir/transforms/lower_composite_ops_pass.cpp``; host-level allreduce is
- * lowered later by ``LowerHostTensorCollectives``.
- * The ``signal`` buffer is self-clearing: each lowering restores the barrier
- * cells to zero before the call returns (the InCore credit-barrier protocol;
- * the host builtins carry the matching epilogue), so one signal is reusable
- * across back-to-back calls and, on the InCore rail, inside for/while loops.
+ * LowerCompositeOps expands InCore calls into cross-rank primitives.
+ * LowerL2TensorCollectives submits one AIV task in a CHIP pipeline.
+ * LowerHostTensorCollectives dispatches a builtin per rank from HOST.
+ * The kernels retire their own signal credits, allowing ordered reuse in loops.
  *
  * IR signature:
  *
- *     pld.tensor.allreduce(target, *, op: int)          -> DistributedTensorType
- *     pld.tensor.allreduce(target, signal, *, op: int)  -> DistributedTensorType
+ *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
  *
- * The ``op`` integer is the underlying value of :enum:`ReduceOp` (see
- * ``include/pypto/ir/comm.h``). Sum, maximum, minimum, and product are
- * supported by both mesh and ring lowering.
+ * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
+ * HOST ring supports FP32 Sum only. CHIP supports mesh only.
  *
  * Result type: same as ``target`` (the call is in-place — semantically the
  * returned :class:`DistributedTensor` *is* ``target``, post-reduce). User code
@@ -127,15 +121,12 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_description(
         "In-place all-reduce of a window-bound DistributedTensor across every rank of its comm "
         "group. After the call, every rank's slice of `target` holds the reduced value. "
-        "`signal`, when present, is a window-bound INT32 matrix used as the cross-rank barrier "
-        "(one slot per rank). Host one-argument calls synthesize a private signal before lowering. "
-        "`op` selects the reduction operator. Explicit-signal InCore calls are lowered to a ready "
-        "barrier plus UB-sized remote_load + accumulate + guarded store chunks by LowerCompositeOps; "
-        "host-level calls are lowered later by LowerHostTensorCollectives.")
+        "HOST and CHIP mesh launch exactly `core_num` AIV blocks per rank and use one INT32 "
+        "signal lane per block. Only HOST mesh may omit the signal. CHIP requires mesh mode. "
+        "InCore and ring calls require `core_num=1`.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
-    .add_argument("signal",
-                  "Optional window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
+    .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")
     .set_attr<int>("op")
     .set_attr<std::string>("mode")
     .set_attr<int>("core_num")

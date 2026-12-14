@@ -886,6 +886,10 @@ def lower_l2_tensor_collectives() -> Pass:
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.
 
+    Mesh ``pld.tensor.allreduce`` requires an explicit INT32 signal window and
+    launches exactly ``core_num`` AIV blocks per rank. Each block uses one
+    signal lane. The launch width is a positive compile-time integer.
+
     Allgather with ``pld.CommEngine.CCU_SCHED`` or ``pld.CommEngine.CCU_MS`` lowers to a BF16 AIV wrapper
     and native CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local
     order token per CCU function. Host signatures stay unchanged.

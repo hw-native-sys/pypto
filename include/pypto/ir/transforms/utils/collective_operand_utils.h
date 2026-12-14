@@ -46,9 +46,9 @@ struct CollectiveOperandRoles {
     return CollectiveOperandRoles{{1, 2}};
   }
   if (IsOp(op, "pld.tensor.allreduce") || IsOp(op, "builtin.tensor.allreduce") ||
-      IsOp(op, "builtin.tensor.allreduce_ring") || IsOp(op, "pld.tensor.broadcast") ||
-      IsOp(op, "builtin.tensor.broadcast") || IsOp(op, "pld.tensor.reduce_scatter") ||
-      IsOp(op, "builtin.tensor.reduce_scatter")) {
+      op->name_.rfind("__builtin_allreduce__", 0) == 0 || IsOp(op, "builtin.tensor.allreduce_ring") ||
+      IsOp(op, "pld.tensor.broadcast") || IsOp(op, "builtin.tensor.broadcast") ||
+      IsOp(op, "pld.tensor.reduce_scatter") || IsOp(op, "builtin.tensor.reduce_scatter")) {
     return CollectiveOperandRoles{{0, 1}};
   }
   if (IsOp(op, "pld.tensor.barrier") || IsOp(op, "builtin.tensor.barrier")) {
