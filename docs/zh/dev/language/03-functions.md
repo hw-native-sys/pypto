@@ -163,6 +163,42 @@ tuple 参数内的 Tile 也会递归检查相同的物理类型和视图约束�
 （valid shape）。专门化也会保留非内联函数中可求值的 Tile 注解。
 这会保留类型声明，但不会扩展设备派发接口；普通 InCore 入口仍不支持 Tile 参数。
 
+### 调用方持有的片上存储视图
+
+使用 `pl.tile.storage_view(source, shape, byte_offset, dtype=...)`，可将调用方
+持有的片上存储窗口作为带类型的 Tile 传给内联阶段。同一个设备内核中支持
+`pl.Mem.Vec`（UB）、`pl.Mem.Mat`（L1）和 `pl.Mem.Acc`（L0C）。源 Tile
+可以来自算子结果，也可以由 `pl.tile.create` 声明。
+
+```python
+@pl.jit.inline(auto_scope=False)
+def add_one(data: pl.Tile[[8, 16], pl.INT32, pl.Mem.Vec]) -> pl.Tile:
+    return pl.add(data, 1)
+
+
+@pl.jit
+def run(x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 16], pl.INT32]]):
+    for _ in pl.spmd(1):
+        root: pl.Tile[[8, 32], pl.FP32, pl.MemRef("stage"), pl.Mem.Vec] = pl.load(
+            x, [0, 0], [8, 32]
+        )
+        tail = pl.tile.storage_view(root, [8, 16], 512, dtype=pl.INT32)
+        pl.store(add_one(tail), [0, 0], out)
+```
+
+此处通过 `pl.MemRef` 将显式别名组（alias group）命名为 `stage`。从 `root`
+派生的所有视图共用这块存储。可以省略 `MemRef` 注解，交由编译器分配，也可以给
+源 Tile 绑定 `pl.MemRef(slots=N)` 的一个常量槽位。字节偏移始终从源 Tile 的
+起始地址计算，源 Tile 位于非零槽位时也是如此。编译器保留各窗口的地址、范围和
+数据类型，由 PTOAS 为访问重叠字节的设备操作插入同步。
+
+形状与偏移必须是编译期常量，视图的物理范围必须落在连续的源存储内，并满足地址
+对齐要求。描述符沿用源 Tile 的布局类型。选择 L1 和 L0C 的偏移时，需要考虑物理
+分块顺序和填充。新描述符的所有元素都标记为有效，因此读取前应先写入对应字节。
+更改 `dtype` 会以新类型解释同一组位。写入存储视图要求目标位于该操作支持的
+存储空间。存储空间不匹配时，编译器会报错。这些字节窗口使用 PyPTO 或 DSA-RP
+内存规划。
+
 ### 编译选项与诊断请求
 
 JIT 调用和 `kernel.compile()` 在查找进程内产物之前解析编译选项。

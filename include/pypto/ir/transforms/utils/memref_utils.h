@@ -736,6 +736,7 @@ inline bool IsWindowTensorView(const CallPtr& call) {
 /// Compute additional byte offset for a view operation.
 /// Dispatches: slice ops → stride-based offset, others → zero offset.
 inline ExprPtr ComputeViewByteOffset(const CallPtr& call, const TypePtr& parent_type) {
+  if (IsOp(call, "tile.storage_view")) return call->args_[2];
   if (IsWindowTensorView(call)) {
     auto parent = AsTensorTypeLike(parent_type);
     INTERNAL_CHECK_SPAN(parent, call->span_) << "tensor.view window source must be a GM tensor";

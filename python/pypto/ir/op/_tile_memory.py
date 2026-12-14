@@ -1029,6 +1029,23 @@ def reshape(
     return _ir_core.create_op_call("tile.reshape", args, {}, actual_span)
 
 
+def storage_view(
+    source: Expr,
+    shape: Sequence[int | Expr] | _ir_core.MakeTuple,
+    byte_offset: int | Expr = 0,
+    *,
+    dtype: DataType,
+    span: Span | None = None,
+) -> Call:
+    """Describe a typed window of the source tile's on-chip allocation."""
+    actual_span = _get_span_or_capture(span)
+    shape_tuple = _to_make_tuple(shape, actual_span)
+    offset = _normalize_expr(byte_offset, actual_span)
+    return _ir_core.create_op_call(
+        "tile.storage_view", [source, shape_tuple, offset], {"dtype": dtype}, actual_span
+    )
+
+
 def reinterpret_view(
     data: Expr,
     dtype: DataType,

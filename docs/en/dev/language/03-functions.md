@@ -218,6 +218,48 @@ Tile annotations on non-inline functions. This preserves their declarations
 without adding Tile arguments to device dispatch interfaces; ordinary InCore
 entry points still reject Tile parameters.
 
+### Caller-owned on-chip storage views
+
+Use `pl.tile.storage_view(source, shape, byte_offset, dtype=...)` to pass a typed
+window of caller-owned storage to an inline stage. It works with `pl.Mem.Vec`
+(UB), `pl.Mem.Mat` (L1), and `pl.Mem.Acc` (L0C) in the same device kernel.
+The source Tile can be the result of an operation or an allocation declared
+with `pl.tile.create`.
+
+```python
+@pl.jit.inline(auto_scope=False)
+def add_one(data: pl.Tile[[8, 16], pl.INT32, pl.Mem.Vec]) -> pl.Tile:
+    return pl.add(data, 1)
+
+
+@pl.jit
+def run(x: pl.Tensor[[8, 32], pl.FP32], out: pl.Out[pl.Tensor[[8, 16], pl.INT32]]):
+    for _ in pl.spmd(1):
+        root: pl.Tile[[8, 32], pl.FP32, pl.MemRef("stage"), pl.Mem.Vec] = pl.load(
+            x, [0, 0], [8, 32]
+        )
+        tail = pl.tile.storage_view(root, [8, 16], 512, dtype=pl.INT32)
+        pl.store(add_one(tail), [0, 0], out)
+```
+
+Here `stage` names an explicit alias group through its `pl.MemRef` allocation.
+All views derived from `root` belong to that allocation. You can omit the
+`MemRef` annotation to use a compiler-assigned allocation, or select a constant
+slot of `pl.MemRef(slots=N)` on the source. Offsets are relative to the source
+Tile's first byte, including when the source starts in a nonzero slot. The
+compiler retains each window's address, extent, and dtype, and PTOAS orders
+device operations that access overlapping bytes.
+
+The shape and offset must be compile-time constants, and the resulting
+physical footprint must fit within the contiguous source at an aligned
+address. The descriptor retains the source's layout family. Account for
+physical block order and padding when choosing offsets in L1 and L0C. All
+elements of the new descriptor are marked valid, so write those bytes before
+reading them. Changing `dtype` interprets the existing bits in the new dtype.
+An operation that writes through a storage view requires a destination in one
+of its supported memory spaces. A mismatch is a compile-time error.
+Use a PyPTO or DSA-RP memory planner to compile these byte windows.
+
 ### Compile options and diagnostic requests
 
 JIT calls and `kernel.compile()` resolve compile options before looking up an

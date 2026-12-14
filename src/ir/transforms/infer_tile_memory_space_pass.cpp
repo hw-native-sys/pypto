@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/packed_fp4_cast.h"
 #include "pypto/ir/transforms/utils/tile_conversion_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
@@ -51,6 +52,7 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
 #include "src/ir/transforms/loop_invariant_mat_residency.h"
+#include "src/ir/transforms/utils/var_value_collector.h"
 
 namespace pypto {
 namespace ir {
@@ -651,9 +653,41 @@ struct MoveKeyLess {
   }
 };
 
+std::set<const Var*> CollectStorageViewAliases(const StmtPtr& body) {
+  VarValueCollector definitions;
+  definitions.VisitStmt(body);
+  std::unordered_map<const Var*, std::vector<const Var*>> users;
+  std::set<const Var*> aliases;
+  std::vector<const Var*> pending;
+  for (const auto& [var, inputs] : definitions.values) {
+    if (!As<TileType>(var->GetType())) continue;
+    for (const auto& input : inputs) {
+      if (IsOp(As<Call>(input), "tile.storage_view") && aliases.insert(var).second) {
+        pending.push_back(var);
+      }
+      if (auto source = AsVarLike(op_predicates::GetBufferAliasSource(input))) {
+        users[source.get()].push_back(var);
+      }
+    }
+  }
+  // One incoming view suffices: copying a writable join or carry could
+  // discard a write on that path. Follow each alias edge once.
+  while (!pending.empty()) {
+    const auto* var = pending.back();
+    pending.pop_back();
+    if (const auto it = users.find(var); it != users.end()) {
+      for (const auto* user : it->second) {
+        if (aliases.insert(user).second) pending.push_back(user);
+      }
+    }
+  }
+  return aliases;
+}
+
 class MoveCollector : public IRVisitor {
  public:
-  explicit MoveCollector(const std::map<VarPtr, MemorySpace>& var_memory) : var_memory_(var_memory) {}
+  MoveCollector(const std::map<VarPtr, MemorySpace>& var_memory, const StmtPtr& body)
+      : var_memory_(var_memory), body_(body) {}
 
   [[nodiscard]] const std::set<MoveKey, MoveKeyLess>& GetNeededMoves() const { return needed_moves_; }
 
@@ -673,7 +707,19 @@ class MoveCollector : public IRVisitor {
 
  private:
   const std::map<VarPtr, MemorySpace>& var_memory_;
+  const StmtPtr& body_;
+  std::optional<std::set<const Var*>> storage_view_aliases_;
   std::set<MoveKey, MoveKeyLess> needed_moves_;
+
+  bool IsWritableStorageView(const CallPtr& call, size_t index, const VarPtr& var) {
+    const auto* entry = LookupOpEntry(call->op_);
+    if (!entry || entry->GetIRStage() != OpIRStage::Functional ||
+        !ArgEffectWrites(entry->GetArgEffect(index, call->kwargs_))) {
+      return false;
+    }
+    if (!storage_view_aliases_) storage_view_aliases_ = CollectStorageViewAliases(body_);
+    return storage_view_aliases_->count(var.get()) != 0;
+  }
 
   void CheckInputConstraints(const CallPtr& call) {
     const auto* constraints = GetInputConstraints(call->op_->name_);
@@ -695,6 +741,10 @@ class MoveCollector : public IRVisitor {
       bool allowed =
           std::find(allowed_spaces.begin(), allowed_spaces.end(), it->second) != allowed_spaces.end();
       if (!allowed) {
+        // A write through a storage view must reach its caller's allocation.
+        CHECK_SPAN(!IsWritableStorageView(call, i, var), call->span_)
+            << call->op_->name_ << " memory space mismatch for writable Tile argument " << i << ": got "
+            << MemorySpaceToString(it->second) << ", expected " << MemorySpaceToString(allowed_spaces[0]);
         // Guard only the destination, not the specific src -> dst pair. A space
         // with no inbound edge anywhere (Acc) can never be reached by a move,
         // so requesting one is a Phase 1 placement bug. Which *pairs* a given
@@ -1412,7 +1462,7 @@ FunctionPtr TransformInferTileMemorySpace(const FunctionPtr& func, const Program
 
   // Phase 2: Collect needed tile.move insertions for residual input-constraint
   // mismatches (producer and demand both resolved to different fixed spaces).
-  MoveCollector collector(var_memory);
+  MoveCollector collector(var_memory, func->body_);
   collector.VisitStmt(func->body_);
 
   // Phase 3: Mutate — set memory_space_ on types, insert moves, substitute args,

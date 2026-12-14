@@ -182,6 +182,7 @@ from ._tile_memory import reinterpret_view as reinterpret_view
 from ._tile_memory import reshape as reshape
 from ._tile_memory import set_validshape as set_validshape
 from ._tile_memory import slice as slice
+from ._tile_memory import storage_view as storage_view
 from ._tile_memory import store as store
 from ._tile_memory import transpose as transpose
 from ._tile_memory import transpose_view as transpose_view

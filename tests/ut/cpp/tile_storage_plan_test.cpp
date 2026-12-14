@@ -174,6 +174,29 @@ void CheckBodyFacts() {
   assert(scale.mx_payload_var == param && !scale.byte_offset_expr);
 }
 
+void CheckAddressedAliasWindows() {
+  auto backing = std::make_shared<ir::MemRef>(Var("stage", ir::GetPtrType()), 64, 256, span);
+  auto tail = std::make_shared<ir::MemRef>(backing->base_, 192, 128, span);
+  auto same_tail = std::make_shared<ir::MemRef>(backing->base_, 192, 128, span);
+  auto head = std::make_shared<ir::MemRef>(backing->base_, 64, 128, span);
+  auto root = Var("root", Tile(backing, {}, {1, 64}));
+  auto view = Var("view", std::make_shared<ir::TileType>(std::vector<int64_t>{4, 8}, DataType::INT32, tail,
+                                                         ir::TileView{}, ir::MemorySpace::Vec));
+  const auto func = Function({Assign(root, Call("tile.create", root->GetType())),
+                              Assign(view, Call("tile.storage_view", view->GetType(), {root}))});
+  const auto plan = PrepareTileStorage(func, true);
+  const auto& root_entry = *plan.FindTileVarAlloc(root.get());
+  const auto& view_entry = *plan.FindTileVarAlloc(view.get());
+  // An overlapping typed window shares the allocation but keeps its own
+  // descriptor and address. Adjacent windows need no ordering for aliasing.
+  assert(root_entry.base_ptr == view_entry.base_ptr);
+  assert(root_entry.identity_key != view_entry.identity_key);
+  assert(view_entry.identity_key == pypto::codegen::MemRefIdentityKey(same_tail));
+  assert(view_entry.alloc_spec.byte_offset_expr == tail->byte_offset_);
+  assert(view_entry.tile_type->dtype_ == DataType::INT32);
+  assert(ir::MemRef::MayAlias(backing, tail) && !ir::MemRef::MayAlias(head, tail));
+}
+
 void CheckValidation() {
   auto storage = Storage("bad");
   ir::TileView boxed;
@@ -226,6 +249,7 @@ int main() {
   try {
     CheckGroupsAndPhi();
     CheckBodyFacts();
+    CheckAddressedAliasWindows();
     CheckValidation();
   } catch (const std::exception& error) {
     std::cerr << "Tile storage plan test failed: " << error.what() << '\n';

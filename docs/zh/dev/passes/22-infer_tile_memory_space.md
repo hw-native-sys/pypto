@@ -114,7 +114,15 @@ target 规范化为 `target_memory=Mat`。原始 `tile.load` IR 仍必须携带�
 
 ### 阶段 2 — Move 收集（`MoveCollector`）
 
-再次遍历函数体。对每个其算子带 `input_constraints` 的 `Call`，检查每个受约束输入变量在 `var_memory_` 中的解析结果是否在允许列表内。任何不匹配都会记录为 `MoveKey = (producer_var, target_space)` 加入 `needed_moves_`，其中 `target_space` 取该输入槽允许列表的第一个。阶段 3 会在每个外层 `SeqStmts` 作用域（即每个插入点缓存作用域）内最多为每个唯一 key 物化一个 `tile.move`，因此同一 `(producer_var, target_space)` 仍可能在兄弟作用域（如 `then` / `else` 分支）中分别物化。
+再次遍历函数体。对于算子带有 `input_constraints` 的每个 `Call`，检查受约束
+输入变量在 `var_memory_` 中解析出的存储空间是否在允许列表内。如果可写的
+`tile.storage_view` 操作数或其别名的空间不匹配，编译器会报错，因为自动搬运
+会把写入导向另一块存储。
+
+对于其他空间不匹配的情况，编译器会在 `needed_moves_` 中记录
+`MoveKey = (producer_var, target_space)`，其中 `target_space` 取允许列表中的
+第一个空间。阶段 3 在每个外层 `SeqStmts` 作用域中为每个键最多生成一条
+`tile.move`。`then` 和 `else` 等同级分支可以分别为同一个键生成搬运操作。
 
 ### 阶段 3 — 重写（`TileMemorySpaceMutator`）
 

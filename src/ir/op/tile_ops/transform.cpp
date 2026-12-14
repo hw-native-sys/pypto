@@ -369,6 +369,36 @@ TypePtr DeduceTileReshapeType(const std::vector<ExprPtr>& args,
   return std::make_shared<TileType>(new_shape, tile_type->dtype_, std::nullopt, tile_view);
 }
 
+TypePtr DeduceTileStorageViewType(const std::vector<ExprPtr>& args,
+                                  const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  constexpr const char* kOpName = "tile.storage_view";
+  CHECK(args.size() == 3) << kOpName << " requires a tile, shape, and byte offset";
+  const auto source = As<TileType>(args[0]->GetType());
+  CHECK_SPAN(source && source->shape_.size() == 2, args[0]->span_) << kOpName << " requires a 2D source tile";
+  const auto space = source->GetMemorySpace();
+  CHECK_SPAN(!space || *space == MemorySpace::Vec || *space == MemorySpace::Mat || *space == MemorySpace::Acc,
+             args[0]->span_)
+      << kOpName << " requires Vec (UB), Mat (L1), or Acc (L0C) storage";
+  auto shape = reinterpret_view_semantics::ExtractShape(args[1], kOpName);
+  CHECK_SPAN(shape.size() == 2, args[1]->span_) << kOpName << " requires a 2D shape";
+  const auto offset_type = As<ScalarType>(args[2]->GetType());
+  CHECK_SPAN(offset_type && (offset_type->dtype_.IsInt() || offset_type->dtype_ == DataType::INDEX),
+             args[2]->span_)
+      << kOpName << " requires an integer byte offset";
+
+  auto view = tile_view_semantics::GetEffectiveTileView(*source);
+  CHECK_SPAN(view.compact == CompactMode::null, args[0]->span_)
+      << kOpName << " cannot respecify storage with a compact layout";
+  // This describes raw storage. Its typed window has its own dimensions and
+  // valid extent while retaining the source's block and scatter layouts.
+  view.valid_shape = shape;
+  view.stride.clear();
+  view.start_offset.reset();
+  view.pad = PadValue::null;
+  const auto dtype = GetRequiredKwarg<DataType>(kwargs, "dtype", kOpName);
+  return std::make_shared<TileType>(std::move(shape), dtype, std::nullopt, std::move(view), space);
+}
+
 TypePtr DeduceTileReinterpretViewType(const std::vector<ExprPtr>& args,
                                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
   constexpr const char* kOpName = "tile.reinterpret_view";
@@ -613,6 +643,17 @@ REGISTER_OP("tile.reinterpret_view")
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileReinterpretViewType(args, kwargs);
     });
+
+REGISTER_OP("tile.storage_view")
+    .set_op_category("TileOp")
+    .set_description("Describe a typed byte window of an existing on-chip allocation")
+    .add_argument("source", "Caller-owned 2D Tile in Vec, Mat, or Acc memory")
+    .add_argument("shape", "Static shape of the view")
+    .add_argument("byte_offset", "Static byte offset relative to the source")
+    .set_attr<DataType>("dtype")
+    .set_output_memory_inherit_input()
+    .no_execution_memory_access()
+    .f_deduce_type(DeduceTileStorageViewType);
 
 REGISTER_OP("tile.transpose")
     .set_op_category("TileOp")

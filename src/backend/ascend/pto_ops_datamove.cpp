@@ -2370,6 +2370,19 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
     return std::string("");
   });
 
+  reg("tile.storage_view", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
+    auto& codegen = AsPto(codegen_base);
+    const auto result = codegen.GetCurrentResultVar();
+    const auto tile = result ? ir::GetTileTypeWithMemRef(result->GetType()) : nullptr;
+    CHECK_SPAN(codegen.EmitTileAddr() && tile && !codegen.IsParameterBackedTile(tile), op->span_)
+        << "tile.storage_view requires an address-planned backing tile in the caller "
+           "(memory_planner=PYPTO or DSA_RP)";
+    // TileStoragePlan has emitted the descriptor at the resolved byte address.
+    // PTOAS orders the uses of overlapping addresses even when their Tile
+    // types differ. The view declaration itself does not access memory.
+    return std::string();
+  });
+
   reg("tile.reinterpret_view", [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) {
     INTERNAL_CHECK_SPAN(op->args_.size() == 1 || op->args_.size() == 2, op->span_)
         << "Internal error: tile.reinterpret_view requires 1 or 2 arguments (data[, shape]), but got "

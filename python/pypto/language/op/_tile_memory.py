@@ -895,6 +895,28 @@ def reshape(tile: Tile, shape: Sequence[IntLike]) -> Tile:
     return Tile(expr=call_expr)
 
 
+def storage_view(
+    source: Tile, shape: Sequence[IntLike], byte_offset: IntLike = 0, *, dtype: DataType
+) -> Tile:
+    """Describe a typed window of a caller-owned tile in UB, L1, or L0C.
+
+    Reads and writes through overlapping views access the same bytes. The view
+    preserves the source's layout family and performs no copy or conversion.
+
+    Args:
+        source: Tile that owns, or is a contiguous view of, the backing storage.
+        shape: Two static physical dimensions of the new view.
+        byte_offset: Static byte offset relative to the start of the source.
+        dtype: Element type used to interpret the view's bytes.
+
+    Returns:
+        A Tile in the same memory space that aliases the source allocation.
+    """
+    offset = byte_offset.unwrap() if isinstance(byte_offset, Scalar) else byte_offset
+    call = _ir_ops.storage_view(source.unwrap(), _normalize_intlike(shape), offset, dtype=dtype)
+    return Tile(expr=call)
+
+
 def reinterpret_view(
     data: Tile,
     dtype: DataType,

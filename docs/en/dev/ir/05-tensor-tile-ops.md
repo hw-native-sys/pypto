@@ -140,6 +140,7 @@ re-export them through the existing public modules.
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` lowers to this IR op. A5 standard TEXTRACT into an existing dense, full-valid Left/Right destination; returns the same storage. Unlike allocating `tile.extract`, the destination can be a dynamic L0 slot view. Does not support pitched half copies. |
 | - | `tile.reshape` | Reshape tile to new dimensions (element count must match). Carries the source's `valid_shape` through without widening it — see [Reshape and the valid region](#reshape-and-the-valid-region) |
 | - | `tile.reinterpret_view` | Zero-copy view with a different dtype and the same exact bytes; optional shape uses layout-aware inference (packed flat tiles only) |
+| - | `tile.storage_view` | Typed byte window in contiguous UB, L1, or L0C |
 | - | `tile.transpose` | Swap two axes of a tile and the corresponding valid extents |
 | - | `tile.set_validshape` | Update valid-shape metadata without data movement |
 | - | `tile.ci` | Generate contiguous integer sequence (start + k / start - k); dtype ∈ {INT16, INT32}; innermost dim != 1 |
@@ -160,6 +161,12 @@ Packed `FP4E2M1X2` byte aliases require PYPTO or DSA_RP for tiles; PTOAS 0.65
 rejects FP4 `treshape`. InCore tensor reinterpret operations lower to tile
 aliases and require the same planners; same-shape orchestration FP4/byte aliases are also supported.
 See [FP4](../fp4.md) for the carrier-unit contract and supported alias paths.
+
+`tile.storage_view` preserves the source MemRef's allocation base. Its byte
+offset is relative to the source, and its byte extent is computed from the
+result's physical shape, dtype, and layout. It performs no execution-time
+memory access. See [caller-owned storage views](../language/03-functions.md#caller-owned-on-chip-storage-views)
+for the alignment, bounds, and planner requirements.
 
 ### Accumulator and DMA writeback {#per-column-fixpipe-writeback}
 

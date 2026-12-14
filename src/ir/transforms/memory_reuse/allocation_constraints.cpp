@@ -122,7 +122,7 @@ using memory_reuse::TileMemRefBase;
 static bool IsLegalTileViewOp(const OpPtr& op) {
   return IsOp(op, "tile.reshape") || IsOp(op, "tile.extract") || IsOp(op, "tile.slice") ||
          IsOp(op, "tile.fillpad") || IsOp(op, "tile.fillpad_inplace") || IsOp(op, "tile.transpose_view") ||
-         IsOp(op, "tile.reinterpret_view") || IsOp(op, "tensor.slice");
+         IsOp(op, "tile.reinterpret_view") || IsOp(op, "tile.storage_view") || IsOp(op, "tensor.slice");
 }
 
 class HazardInputCollector : public IRVisitor {

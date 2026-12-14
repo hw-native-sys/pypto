@@ -126,6 +126,7 @@ DSL 的 `_tile_common.py` 保存 `store` 和 `mscatter` 共用的张量类型参
 | - | `tile.extract_into` | `pl.tile.extract_into(dst, src, row, col)` 生成此 IR 操作。A5 标准 TEXTRACT 写入已有的连续、全有效 Left/Right 目标，并返回同一存储。与新分配结果的 `tile.extract` 不同，目标可为动态 L0 槽位视图。不支持保留父级 pitch 的半块拷贝。 |
 | - | `tile.reshape` | 重塑 tile 维度（元素总数须一致）。会把源的 `valid_shape` 带到结果上，且绝不扩大 —— 见[reshape 与有效区域（valid region）](#reshape-与有效区域valid-region) |
 | - | `tile.reinterpret_view` | 以不同 dtype 对完全相同的字节做零拷贝视图；可选 shape 默认按 layout 推导（仅支持紧密、非分形 tile） |
+| - | `tile.storage_view` | UB、L1 或 L0C 连续存储上的带类型字节窗口 |
 | - | `tile.transpose` | 交换 tile 的两个轴及对应的有效范围 |
 | - | `tile.set_validshape` | 更新 valid_shape 元数据，不搬移数据 |
 | - | `tile.ci` | 生成连续整数序列（升序 start+k 或降序 start-k）；dtype ∈ {INT16, INT32}；最内维 != 1 |
@@ -146,6 +147,11 @@ Packed `FP4E2M1X2` 的 tile 字节别名需要 PYPTO 或 DSA_RP；PTOAS 0.65
 拒绝 FP4 `treshape`。InCore Tensor reinterpret 会降低为 tile 别名，因此有相同的
 planner 要求；编排层另支持 shape 相同的 FP4/字节别名。
 Carrier 单位约定与可用路径见 [FP4](../fp4.md)。
+
+`tile.storage_view` 保留源 MemRef 的分配基址。字节偏移从源 Tile 的起始地址计算，
+窗口的字节范围由结果的物理形状、数据类型和布局确定。该算子在执行时不访问存储。
+对齐、边界和内存规划要求见
+[调用方持有的片上存储视图](../language/03-functions.md#调用方持有的片上存储视图)。
 
 ### 累加器与 DMA 写回 {#per-column-fixpipe-writeback}
 

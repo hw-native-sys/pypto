@@ -41,6 +41,7 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/arith/analyzer.h"
 #include "pypto/ir/cast_saturation.h"
 #include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
@@ -988,6 +989,34 @@ class InitMemRefMutator : public IRMutator {
            "unproven address. Bind the source tile instead.";
   }
 
+  uint64_t CheckStorageView(const CallPtr& call, const TileTypePtr& source, const TileTypePtr& result,
+                            const MemRefPtr& backing, const ExprPtr& offset) const {
+    const auto space = source->GetMemorySpace().value_or(MemorySpace::DDR);
+    CHECK_SPAN(space == MemorySpace::Vec || space == MemorySpace::Mat || space == MemorySpace::Acc,
+               call->span_)
+        << "tile.storage_view requires Vec (UB), Mat (L1), or Acc (L0C) storage";
+    const auto start = As<ConstInt>(offset);
+    CHECK_SPAN(start && start->value_ >= 0, call->span_)
+        << "tile.storage_view requires a non-negative static byte offset";
+    const auto backing_start = As<ConstInt>(backing->byte_offset_);
+    CHECK_SPAN(backing_start && backing_start->value_ >= 0, call->span_)
+        << "tile.storage_view requires a statically addressed backing tile; select a constant slot";
+    CHECK_SPAN(!non_dense_view_memrefs_.count(backing), call->span_)
+        << "tile.storage_view requires contiguous backing storage";
+    const auto source_size = utils::StaticPhysicalAllocationBytes(source, space, backend_);
+    const auto size = utils::StaticPhysicalAllocationBytes(result, space, backend_);
+    const uint64_t capacity = std::min(backing->size_, source_size.value_or(0));
+    const auto origin = static_cast<uint64_t>(start->value_);
+    CHECK_SPAN(size && origin <= capacity && *size <= capacity - origin, call->span_)
+        << "tile.storage_view byte window exceeds its backing MemRef (" << capacity << " bytes)";
+    const auto alignment = backend_ ? backend_->GetMemAlignment(space) : 0;
+    CHECK_SPAN(alignment == 0 || (static_cast<uint64_t>(backing_start->value_) + origin) % alignment == 0,
+               call->span_)
+        << "tile.storage_view byte offset must be aligned to " << alignment << " bytes in "
+        << MemorySpaceToString(space);
+    return *size;
+  }
+
   /**
    * @brief Create a view MemRef from a source expression for the LHS variable of an assignment.
    *
@@ -998,6 +1027,8 @@ class InitMemRefMutator : public IRMutator {
   StmtPtr ShareMemRefFrom(const ExprPtr& source, const AssignStmtPtr& op, const ExprPtr& new_value) {
     auto parent_memref_opt = GetTypeMemRef(source->GetType());
     if (!parent_memref_opt.has_value()) {
+      CHECK_SPAN(!IsOp(As<Call>(new_value), "tile.storage_view"), op->span_)
+          << "tile.storage_view requires a backing on-chip MemRef";
       CheckAliasBinding(op, nullptr);
       return nullptr;
     }
@@ -1009,7 +1040,8 @@ class InitMemRefMutator : public IRMutator {
     // from only the final MemRef size.
     bool non_dense_source = non_dense_view_memrefs_.count(parent_memref) != 0;
     if (auto parent_tile = As<TileType>(source->GetType())) {
-      const auto dense_bytes = utils::StaticPhysicalAllocationBytes(parent_tile, MemorySpace::Vec, backend_);
+      const auto space = parent_tile->GetMemorySpace().value_or(MemorySpace::Vec);
+      const auto dense_bytes = utils::StaticPhysicalAllocationBytes(parent_tile, space, backend_);
       non_dense_source = non_dense_source || !dense_bytes || *dense_bytes != parent_memref->size_;
     }
     if (auto call = As<Call>(new_value); call && IsOp(call, "tile.reinterpret_view")) {
@@ -1029,6 +1061,7 @@ class InitMemRefMutator : public IRMutator {
     ExprPtr additional_offset = MakeZeroByteOffset();
     if (auto call = As<Call>(new_value)) {
       additional_offset = ComputeViewByteOffset(call, source->GetType());
+      if (IsOp(call, "tile.storage_view")) additional_offset = arith::Analyzer().Simplify(additional_offset);
     }
 
     auto source_ms = ExtractMemorySpaceFromType(source->GetType());
@@ -1046,7 +1079,11 @@ class InitMemRefMutator : public IRMutator {
     if (auto call = As<Call>(new_value)) {
       auto parent_shaped = std::dynamic_pointer_cast<const ShapedType>(source->GetType());
       auto out_shaped = std::dynamic_pointer_cast<const ShapedType>(op->var_->GetType());
-      if (IsWindowTensorView(call)) {
+      if (IsOp(call, "tile.storage_view")) {
+        view_size = CheckStorageView(call, As<TileType>(parent_shaped), As<TileType>(view_type),
+                                     parent_memref, additional_offset);
+        non_dense_source = false;
+      } else if (IsWindowTensorView(call)) {
         auto tensor = AsTensorTypeLike(op->var_->GetType());
         view_size = StaticTensorViewSpanBytes(tensor, tensor->shape_).value_or(0);
       } else if (auto slice_span = StaticSliceViewSpanBytes(call, parent_shaped, out_shaped)) {
