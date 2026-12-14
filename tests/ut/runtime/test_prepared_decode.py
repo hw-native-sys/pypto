@@ -23,6 +23,7 @@ from pypto import DataType
 from pypto.ir import ParamDirection
 from pypto.ir.param_info import ParamInfo
 from pypto.runtime import DistributedWorker
+from pypto.runtime.device_tensor import MpiDeviceTensor
 from pypto.runtime.distributed_runner import _submit_chip
 from pypto.runtime.prepared_decode import PreparedDecode, load
 
@@ -241,6 +242,7 @@ class _TensorArgType(Enum):
 class _CommBufferSpec:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
+        self.__dict__.update(kwargs)
 
 
 class _Builder(_Snapshot):
@@ -257,7 +259,7 @@ class _Builder(_Snapshot):
 _HOST_IMPORTS = """\
 from simpler.task_interface import TaskArgs, CommBufferSpec, DataType, TensorArgType
 from pypto.runtime.tensor_arg import make_tensor_arg
-from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip
+from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip, prepare_rank_column
 import torch
 """
 _HOST_SIGNATURE = (
@@ -339,7 +341,6 @@ def build_private_arg(args, worker, rank_state, owner_counts):
         'tensors["dst"].zero_()',
         'tensors["tmp"] = torch.zeros(4)',
         'tensors["dst"] = tensors["src"]',
-        'tensors["other"] = tensors["src"]',
         'tensors["t__tmp_v0"] = tensors["src"]\ntensors["t__tmp_v0"][0:4] = tensors["src"]',
         'alias = tensors\nalias["dst"] = tensors["src"]',
         'orch.copy_to(tensors["dst"], tensors["src"])',
@@ -356,7 +357,8 @@ def build_private_arg(args, worker, rank_state, owner_counts):
 def test_host_operations_fail_closed(monkeypatch, tmp_path, operation):
     _stub_task_args(monkeypatch, _Builder)
     entry = _host_entry(tmp_path, operation + "\n" + _STATIC_BODY, "mutable = [1]\nunknown = len\n")
-    assert load([_param((2, 4))], entry) is None
+    infos = [ParamInfo(name, ParamDirection.InOut, (2, 4), DataType.FP32) for name in ("x", "src", "dst")]
+    assert load(infos, entry) is None
 
 
 @pytest.mark.parametrize(
@@ -479,6 +481,175 @@ def test_jit_assemble_artifact_is_ineligible(monkeypatch, tmp_path):
     _stub_task_args(monkeypatch, _Builder)
     entry, _ = _load_orch_entry(compiled.output_dir)
     assert load(compiled._get_metadata()[0], entry) is None
+
+
+class _TensorArgs:
+    """CPU descriptor fixture retaining views exactly as a native snapshot does."""
+
+    def __init__(self):
+        self.tensors = []
+
+    def add_tensor(self, tensor, _kind, **_kwargs):
+        self.tensors.append(tensor)
+
+    def add_scalar(self, _value):
+        pass
+
+    def snapshot_for_replay(self):
+        snapshot = _TensorArgs()
+        snapshot.tensors = list(self.tensors)
+        return snapshot
+
+
+class _TensorWorker(_Worker):
+    def __init__(self):
+        super().__init__()
+        self._worker = SimpleNamespace()
+        self.observed = []
+
+    def submit_next_level(self, callable_id, args, config, *, worker):
+        self.observed.append((worker, args.tensors[0].clone()))
+
+    def get_or_allocate_domain(self, *, name, **kwargs):
+        self.domain_uses.append((name, kwargs))
+        if name not in self.live_domains:
+            buffer = SimpleNamespace(tensor=lambda **_kw: torch.zeros(16))
+            self.live_domains[name] = {
+                rank: SimpleNamespace(buffers={"data": buffer}, device_ctx=rank) for rank in kwargs["members"]
+            }
+        return self.live_domains[name]
+
+
+def _validated_tensor_dispatch(monkeypatch, entry, infos):
+    worker, state, builds = _dispatch_fixture(monkeypatch, requested_domain=False)
+    _stub_task_args(monkeypatch, _TensorArgs)
+    # Keep the generated entry and validator on the same TaskArgs class. Only
+    # descriptor conversion and native execution are replaced by CPU fixtures.
+    entry.__globals__["TaskArgs"] = _TensorArgs
+    monkeypatch.setattr("pypto.runtime.tensor_arg.make_tensor_arg", lambda _w, tensor: tensor)
+    prepared = load(infos, entry)
+    assert prepared is not None
+
+    def counted_entry(*args, **kwargs):
+        builds.append(1)
+        return entry(*args, **kwargs)
+
+    worker._w = _TensorWorker()
+    state.update(entry_fn=counted_entry, prepared_decode=prepared, chip_cids={"chip": "chip"})
+    return worker, state, builds
+
+
+@pytest.mark.parametrize("contiguous", [True, False])
+def test_compiled_rank_columns_replay_current_tensor_values(monkeypatch, tmp_path, contiguous):
+    import pypto.language as pl  # noqa: PLC0415
+    from pypto.runtime import RunConfig  # noqa: PLC0415
+    from pypto.runtime.distributed_runner import _load_orch_entry  # noqa: PLC0415
+
+    @pl.jit
+    def chip(x: pl.InOut[pl.Tensor[[4], pl.FP32]]):
+        return x
+
+    @pl.jit.host
+    def host(x: pl.InOut[pl.Tensor[[2, 4], pl.FP32]]):
+        for rank in pl.range(2):
+            row = x[rank]
+            chip(row, device=rank)
+        return x
+
+    compiled = host.compile(output_dir=str(tmp_path / "compiled"), config=RunConfig(platform="a2a3sim"))
+    source = (compiled.output_dir / "orchestration/host_orch.py").read_text()
+    assert "prepare_rank_column(" in source
+    assert " is None:" in source and " is not None else " in source
+    assert 'tensors["row__ssa_v0"] =' in source
+    _stub_task_args(monkeypatch, _TensorArgs)
+    entry, _ = _load_orch_entry(compiled.output_dir)
+    infos = compiled._get_metadata()[0]
+    worker, state, builds = _validated_tensor_dispatch(monkeypatch, entry, infos)
+    tensor = torch.zeros((2, 4) if contiguous else (4, 2)).share_memory_()
+    if not contiguous:
+        tensor = tensor.T
+    for value in (1, 2):
+        tensor.fill_(value)
+        keepalive = []
+        worker._submit_persistent(
+            state, {infos[0].name: tensor}, SimpleNamespace(output_prefix=""), keepalive, []
+        )
+        for rank, observed in worker._w.observed[-2:]:
+            torch.testing.assert_close(observed, tensor[rank], rtol=0, atol=0)
+    hits = 2 - len(builds)
+    assert hits == 1
+    assert len(state["prepared_decode"]._entries) == 1
+
+
+def test_all_rank_domain_and_named_view_activate_replay(monkeypatch, tmp_path):
+    _stub_task_args(monkeypatch, _TensorArgs)
+    body = _STATIC_BODY.replace("workers=[0, 1]", "workers=[*range(world_size)]")
+    body = body.replace("t__tmp_v0", "row__ssa_v0")
+    entry = _host_entry(tmp_path, body)
+    worker, state, builds = _validated_tensor_dispatch(monkeypatch, entry, [_param((2, 4))])
+    tensor = torch.ones(2, 4).share_memory_()
+    for value in (1, 2):
+        tensor.fill_(value)
+        _submit(worker, state, tensor)
+        for rank, observed in worker._w.observed[-2:]:
+            torch.testing.assert_close(observed, tensor[rank], rtol=0, atol=0)
+    assert 2 - len(builds) == 1
+    assert len(worker._w.domain_uses) == 2
+
+
+class _MpiArgs(_Builder):
+    def add_tensor(self, tensor, kind):
+        self.value = tensor.buffer
+
+
+def test_direct_mpi_tensor_replays_and_recaptures_replaced_binding(monkeypatch, tmp_path):
+    worker, state, builds = _dispatch_fixture(monkeypatch, requested_domain=False)
+    worker._w._worker = SimpleNamespace()
+    _stub_task_args(monkeypatch, _MpiArgs)
+    monkeypatch.setattr("pypto.runtime.tensor_arg.make_tensor_arg", lambda _w, tensor: tensor)
+    entry = _host_entry(
+        tmp_path,
+        """\
+args = TaskArgs()
+add_chip_tensor_arg(args, orch._worker, tensors["x"], TensorArgType.INPUT, callables, "chip", 0)
+_submit_chip(orch, callables[0], args, config, 0)
+""",
+    )
+    prepared = load([_param((4,))], entry)
+    assert prepared is not None
+
+    def counted_entry(*args, **kwargs):
+        builds.append(1)
+        entry(*args, **kwargs)
+
+    state.update(entry_fn=counted_entry, prepared_decode=prepared, device_nums=1)
+    owner = object()
+    first = MpiDeviceTensor((4,), torch.float32, object(), 0, owner)
+    second = MpiDeviceTensor((4,), torch.float32, object(), 0, owner)
+    for tensor in (first, first, second, second):
+        _submit(worker, state, tensor)
+    assert len(builds) == 2
+    assert [row[2] for row in worker._w.dispatches] == [first.buffer] * 2 + [second.buffer] * 2
+    assert len(prepared._entries) == 2
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        'column = tensors["x"]\nif column is None:\n    tensors["local"] = tensors["x"]',
+        'column = tensors["x"]\ntensors["local"] = column[0][0] if column is not None else tensors["x"]',
+        'tensors["local"] = tensors["x"] if tensors["x"][0] > 0 else tensors["x"]',
+        'tensors["local"] = torch.cat([tensors["x"], tensors["x"]])',
+        'tensors["local"] = torch.stack([tensors["x"], tensors["x"]])',
+        'tensors["local"] = tensors["x"][[0, 1]]',
+        "args = TaskArgs()\nargs.add_scalar(orch._state)",
+        'workers = [*tensors["x"]]',
+        'tensors["x"] = tensors["other"]',
+    ],
+)
+def test_rank_optimization_support_still_rejects_host_effects(monkeypatch, tmp_path, operation):
+    _stub_task_args(monkeypatch, _Builder)
+    assert load([_param((2, 4))], _host_entry(tmp_path, operation)) is None
 
 
 if __name__ == "__main__":

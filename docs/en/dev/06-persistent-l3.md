@@ -84,7 +84,8 @@ dispatch keepalive. It must ignore submission handles and produce descriptors
 independently of tensor contents.
 
 Before enabling replay, PyPTO validates the HOST entry's AST as pure static
-rank dispatch. The whitelist permits tensor views, stable communication domains,
+rank dispatch. The whitelist permits basic tensor views and aliases in non-parameter
+frame keys, generated rank-column guards, world-size ranges, stable communication domains,
 and fresh `TaskArgs` builders; imported builder helpers must pass the same
 bounded recursive check. HOST tensor writes (including `pl.assemble`), allocations,
 parameter rebinding, copies, SUB_WORKER submissions, data-dependent control flow,

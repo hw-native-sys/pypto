@@ -10,7 +10,6 @@
 
 import ast
 import inspect
-import re
 import textwrap
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
@@ -21,7 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
-from .device_tensor import DeviceTensor, StackedDeviceTensor
+from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
 
 if TYPE_CHECKING:
     from pypto.ir.param_info import _ParamInfo
@@ -63,7 +62,6 @@ class _EntryValidator:
         self.trusted = trusted
         self.depth = depth
         self.locals: dict[str, str] = {}
-        self.temporaries: set[str] = set()
         self.dependencies: list[tuple[dict[str, Any], str, Any]] = []
 
     def global_value(self, name: str) -> Any:
@@ -96,7 +94,11 @@ class _EntryValidator:
                     return name
             raise _ImpureEntry
         if isinstance(node, (ast.Tuple, ast.List)):
-            _require(all(self.expr(v) in ("static", "index") for v in node.elts))
+            for value in node.elts:
+                if isinstance(value, ast.Starred):
+                    _require(self.expr(value.value) == "range")
+                else:
+                    _require(self.expr(value) in ("static", "index"))
             return "static"
         if isinstance(node, ast.Slice):
             _require(all(self.expr(v) == "index" for v in (node.lower, node.upper, node.step) if v))
@@ -118,10 +120,9 @@ class _EntryValidator:
             _require(kind in ("static", "index"))
             return "index" if kind == "index" and not isinstance(node.op, ast.Not) else "static"
         if isinstance(node, ast.Compare):
-            _require(all(isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)) for op in node.ops))
-            kinds = [self.expr(n) for n in (node.left, *node.comparators)]
-            _require(all(k in ("static", "index", "buffer") for k in kinds))
-            return "static"
+            return self.compare(node)
+        if isinstance(node, ast.IfExp):
+            return self.conditional(node)
         if isinstance(node, ast.BoolOp):
             _require(all(self.expr(v) in ("static", "index") for v in node.values))
             return "static"
@@ -151,9 +152,15 @@ class _EntryValidator:
                 return "index"
             if kind == "tensors":
                 _require(isinstance(node.slice, ast.Constant) and type(node.slice.value) is str)
-                key = cast(str, cast(ast.Constant, node.slice).value)
-                _require(not re.fullmatch(r"t__tmp_v[0-9]+", key) or key in self.temporaries)
                 return "tensor"
+            if kind == "present_column":
+                _require(isinstance(node.slice, ast.Constant) and type(node.slice.value) is int)
+                column_index = cast(ast.Constant, node.slice).value
+                _require(column_index in (0, 1))
+                return "rank_views" if column_index == 0 else "rank_args"
+            if kind in ("rank_views", "rank_args"):
+                _require(self.expr(node.slice) == "index")
+                return "tensor" if kind == "rank_views" else "tensor_arg"
             result = {
                 "static": "static",
                 "domain": "member",
@@ -164,6 +171,58 @@ class _EntryValidator:
             return result[kind]
         if isinstance(node, ast.Call):
             return self.call(node, statement=False)
+        raise _ImpureEntry
+
+    def column_guard(self, node: ast.AST) -> tuple[str, bool] | None:
+        """Recognize only a validated rank column's None test, never tensor data."""
+        if (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Name)
+            and self.locals.get(node.left.id) in ("rank_column", "present_column", "absent_column")
+            and len(node.ops) == len(node.comparators) == 1
+            and isinstance(node.ops[0], (ast.Is, ast.IsNot))
+            and isinstance(node.comparators[0], ast.Constant)
+            and node.comparators[0].value is None
+        ):
+            return node.left.id, isinstance(node.ops[0], ast.IsNot)
+        return None
+
+    def compare(self, node: ast.Compare) -> str:
+        if self.column_guard(node) is not None:
+            return "static"
+        kinds = [self.expr(n) for n in (node.left, *node.comparators)]
+        if all(isinstance(op, (ast.Eq, ast.NotEq, ast.Is, ast.IsNot)) for op in node.ops):
+            _require(all(k in ("static", "index", "buffer") for k in kinds))
+        else:
+            _require(all(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops))
+            _require(all(k == "index" for k in kinds))
+        return "static"
+
+    def branch_locals(self, test: ast.AST, *, positive: bool) -> dict[str, str]:
+        result = self.locals.copy()
+        guard = self.column_guard(test)
+        if guard is not None:
+            name, present = guard
+            result[name] = "present_column" if present == positive else "absent_column"
+        return result
+
+    def conditional(self, node: ast.IfExp) -> str:
+        _require(self.expr(node.test) == "static")
+        before = self.locals
+        self.locals = self.branch_locals(node.test, positive=True)
+        left = self.expr(node.body)
+        self.locals = before
+        self.locals = self.branch_locals(node.test, positive=False)
+        right = self.expr(node.orelse)
+        self.locals = before
+        if left == right:
+            return left
+        # A rank-column preamble can decline the optimization. The two guarded
+        # argument paths both describe the same rank view, possibly prepacked.
+        if left == "rank_column" and isinstance(node.orelse, ast.Constant) and node.orelse.value is None:
+            return "rank_column"
+        if {left, right} == {"tensor", "tensor_arg"}:
+            return "tensor_arg"
         raise _ImpureEntry
 
     def basic_index(self, node: ast.AST) -> None:
@@ -196,11 +255,16 @@ class _EntryValidator:
                 _require(args[0] == "tensor" and ast.literal_eval(node.args[1]) == "buffer")
                 _require(isinstance(node.args[2], ast.Constant) and node.args[2].value is None)
                 return "buffer"
+            if name == "prepare_rank_column":
+                _require(not self.depth and not statement and not keywords)
+                _require(args == ["callables", "worker", "static", "tensor", "static"])
+                return "rank_column"
             if name == "make_tensor_arg":
                 _require(not statement and args == ["worker", "tensor"] and not keywords)
                 return "tensor_arg"
             if name == "add_chip_tensor_arg":
-                _require(statement and args[:3] == ["builder", "worker", "tensor"])
+                _require(statement and args[:2] == ["builder", "worker"])
+                _require(len(args) >= 3 and args[2] in ("tensor", "tensor_arg"))
                 _require(args[3:] == ["static", "callables", "static", "index"] and not keywords)
                 return "effect"
             if name == "_submit_chip":
@@ -254,9 +318,10 @@ class _EntryValidator:
         _require(isinstance(target.value, ast.Name) and self.locals.get(target.value.id) == "tensors")
         _require(isinstance(target.slice, ast.Constant) and type(target.slice.value) is str)
         key = cast(str, cast(ast.Constant, target.slice).value)
-        _require(key not in self.params and re.fullmatch(r"t__tmp_v[0-9]+", key) is not None)
-        _require(kind == "tensor")
-        self.temporaries.add(key)
+        # The runner clears this frame-local dictionary before each dispatch;
+        # only parameter keys bind caller-visible tensors. Named SSA locals and
+        # generated slice temporaries can both hold views without changing outputs.
+        _require(key not in self.params and kind == "tensor")
 
     def body(self, nodes: list[ast.stmt]) -> None:
         for node in nodes:
@@ -298,12 +363,19 @@ class _EntryValidator:
                 self.assign(cast(ast.Name, item.optional_vars), "domain")
                 self.body(node.body)
             elif isinstance(node, ast.If):
-                _require(self.depth > 0 and self.expr(node.test) == "static")
-                before = self.locals.copy()
+                _require(self.depth > 0 or self.column_guard(node.test) is not None)
+                _require(self.expr(node.test) == "static")
+                before = self.locals
+                self.locals = self.branch_locals(node.test, positive=True)
                 self.body(node.body)
                 left = self.locals
-                self.locals = before.copy()
+                self.locals = before
+                self.locals = self.branch_locals(node.test, positive=False)
                 self.body(node.orelse)
+                # Restore nullable column types after merging the guarded paths.
+                for name, kind in before.items():
+                    if kind in ("rank_column", "present_column", "absent_column"):
+                        left[name] = self.locals[name] = kind
                 self.locals = {n: k for n, k in self.locals.items() if left.get(n) == k}
             elif isinstance(node, ast.Return):
                 _require(node.value is None)
@@ -316,7 +388,7 @@ def _validate_entry(
 ) -> list[tuple[dict[str, Any], str, Any]]:
     from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType  # noqa: PLC0415
 
-    from .distributed_runner import _submit_chip, add_chip_tensor_arg  # noqa: PLC0415
+    from .distributed_runner import _submit_chip, add_chip_tensor_arg, prepare_rank_column  # noqa: PLC0415
     from .tensor_arg import make_tensor_arg  # noqa: PLC0415
 
     trusted = dict(
@@ -326,6 +398,7 @@ def _validate_entry(
         TensorArgType=TensorArgType,
         make_tensor_arg=make_tensor_arg,
         add_chip_tensor_arg=add_chip_tensor_arg,
+        prepare_rank_column=prepare_rank_column,
         _submit_chip=_submit_chip,
         range=range,
         getattr=getattr,
@@ -351,7 +424,7 @@ def _validate_entry(
 
 
 def _tensor_key(value: Any) -> tuple[Any, ...]:
-    if type(value) in (DeviceTensor, StackedDeviceTensor):
+    if type(value) in (DeviceTensor, MpiDeviceTensor, StackedDeviceTensor):
         return (id(value),)
     if type(value) is torch.Tensor and value.layout == torch.strided and value.is_shared():
         return (
