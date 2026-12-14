@@ -92,7 +92,7 @@ class _ShutdownHook:
 
 _install_lock = threading.Lock()
 
-_VERIFIED_TORCH_NPU = frozenset({"2.6.0.post2", "2.10.0.post2"})
+_VERIFIED_TORCH_NPU = frozenset({"2.6.0.post2", "2.10.0.post2", "2.10.0.post7"})
 
 
 def require_supported_framework(framework: Any) -> None:

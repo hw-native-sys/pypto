@@ -496,9 +496,19 @@ def test_capture_rejects_diagnostics_before_compilation(eager_env, copy_kernel, 
     env.state.close()
 
 
-@pytest.mark.parametrize("options", [RunConfig(), CompileOptions(backend_type=BackendType.Ascend950)])
-def test_call_config_cannot_change_execution_target(eager_env, copy_kernel, options):
-    eager_env.init()
+@pytest.mark.parametrize(
+    "init_options,options",
+    [
+        ({}, RunConfig()),
+        ({}, CompileOptions(backend_type=BackendType.Ascend950)),
+        (
+            {"platform": "a5", "runtime": "host_build_graph"},
+            CompileOptions(execution_mode=ExecutionMode.ONBOARD),
+        ),
+    ],
+)
+def test_call_config_cannot_change_execution_target(eager_env, copy_kernel, init_options, options):
+    eager_env.init(**init_options)
     with pytest.raises((TypeError, ValueError), match="CompileOptions.*conflicts|require CompileOptions"):
         copy_kernel(eager_env.tensor(), 1, eager_env.tensor(), config=options)
     eager_env.state.close()
@@ -515,13 +525,21 @@ def test_eager_bufid_rejected_on_bound_a2a3_before_cache_lookup(eager_env, copy_
     eager_env.state.close()
 
 
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize(
+    "platform,runtime,ascend_backend",
+    [
+        ("a2a3", "tensormap_and_ringbuffer", BackendType.Ascend910),
+        ("a2a3", "host_build_graph", BackendType.Ascend910),
+        ("a5", "host_build_graph", BackendType.Ascend950),
+    ],
+    indirect=["ascend_backend"],
+)
 @pytest.mark.parametrize("default_options", [False, True])
 def test_default_compile_target_uses_initialized_config(
-    eager_env, copy_kernel, stub_device_runner, runtime, default_options
+    eager_env, copy_kernel, stub_device_runner, platform, runtime, ascend_backend, default_options
 ):
     env = eager_env
-    env.init(runtime=runtime)
+    env.init(platform=platform, runtime=runtime)
     callable_, _, config = stub_device_runner._compile_and_assemble.return_value
     stub_device_runner._compile_and_assemble.return_value = callable_, runtime, config
     options = CompileOptions(memory_planner=passes.MemoryPlanner.PYPTO)
@@ -530,12 +548,13 @@ def test_default_compile_target_uses_initialized_config(
     assert passes.PassContext.current() is None
     assert copy_kernel(x, 1, out, **kwargs) is out
     key, artifact = next(iter(copy_kernel._cache.items()))
-    assert key.platform == artifact.platform == "a2a3"
+    assert key.platform == artifact.platform == platform
     assert dict(key.compile_opts)["runtime"] == runtime
     assert f'"{runtime}"' in (artifact.output_dir / "kernel_config.py").read_text()
     assert options.execution_mode is ExecutionMode.SIM  # Do not mutate caller options.
     assert passes.PassContext.current() is None
-    copy_kernel(x, 2, out, config=CompileOptions(execution_mode=ExecutionMode.ONBOARD))
+    onboard = CompileOptions(backend_type=ascend_backend, execution_mode=ExecutionMode.ONBOARD)
+    copy_kernel(x, 2, out, config=onboard)
     assert len(copy_kernel._cache) == 1 and env.events.count("register") == 1
     env.state.close()
 

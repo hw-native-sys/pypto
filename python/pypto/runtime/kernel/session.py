@@ -89,9 +89,13 @@ class KernelConfig:
             raise TypeError(f"enable_dep_gen must be bool, got {self.enable_dep_gen!r}")
 
     def __post_init__(self) -> None:
-        if self.platform != "a2a3" or self.runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+        if (self.platform, self.runtime) not in (
+            ("a2a3", "tensormap_and_ringbuffer"),
+            ("a2a3", "host_build_graph"),
+            ("a5", "host_build_graph"),
+        ):
             raise ValueError(
-                f"Kernel initialization supports a2a3 TMR/HBG, got {self.platform}/{self.runtime}"
+                f"Kernel initialization supports a2a3 TMR/HBG and a5 HBG, got {self.platform}/{self.runtime}"
             )
         self._normalize_dfx()
         if self.output_dir is not None:

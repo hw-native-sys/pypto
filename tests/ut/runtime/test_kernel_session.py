@@ -115,10 +115,11 @@ def public_runtime(monkeypatch):
     return api, native
 
 
-def test_public_worker_receives_config_generation_and_opaque_handle(public_runtime, tmp_path):
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_public_worker_receives_config_generation_and_opaque_handle(public_runtime, tmp_path, platform):
     api, _ = public_runtime
     cfg = KernelConfig(
-        "a2a3",
+        platform,
         "host_build_graph",
         3,
         4,
@@ -142,7 +143,7 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
     assert handle is api.handles[0]
     assert adapter.worker.options == dict(
         level=2,
-        platform="a2a3",
+        platform=platform,
         runtime="host_build_graph",
         device_id=3,
         enable_sdma=False,
