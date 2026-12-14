@@ -1359,11 +1359,11 @@ runs:
             [ "$_tn_cache_ready" = true ] || return 1
             [ -f "$1/.ok" ] && return 0
             _lock="$wheel_cache/.lock-$(basename "$1")"
-            exec 8>&- 2>/dev/null || true
+            { exec 8>&-; } 2>/dev/null || true
             ( : >"$_lock" ) 2>/dev/null || return 1
             exec 8>"$_lock" || return 1
             if ! flock -w 1800 8; then
-              exec 8>&- 2>/dev/null || true
+              { exec 8>&-; } 2>/dev/null || true
               echo "::warning::wheel cache: lock wait timed out for $(basename "$1")"
               return 1
             fi
@@ -1371,12 +1371,12 @@ runs:
               _old_umask="$(umask)"
               umask 000
               _stage="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-tnpu-stage-XXXXXX")" ||
-                { umask "$_old_umask"; flock -u 8; exec 8>&- 2>/dev/null || true; return 1; }
+                { umask "$_old_umask"; flock -u 8; { exec 8>&-; } 2>/dev/null || true; return 1; }
               if ! build_torch_npu_so "$_stage" "${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}"; then
                 rm -rf "$_stage"
                 umask "$_old_umask"
                 flock -u 8
-                exec 8>&- 2>/dev/null || true
+                { exec 8>&-; } 2>/dev/null || true
                 echo "::error::building pypto._torch_npu failed"
                 return 2
               fi
@@ -1392,7 +1392,7 @@ runs:
               umask "$_old_umask"
             fi
             flock -u 8
-            exec 8>&- 2>/dev/null || true
+            { exec 8>&-; } 2>/dev/null || true
             [ -f "$1/.ok" ]
           }
 

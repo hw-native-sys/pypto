@@ -108,7 +108,8 @@ _ACTIVE_WORKERS: contextvars.ContextVar[tuple[ChipWorker, ...]] = contextvars.Co
 class SessionWorkerLease(Protocol):
     """Cooperative worker-session lease controller for cross-item L2 worker reuse."""
 
-    def is_leased(self, worker: ChipWorker) -> bool: ...
+    def is_leased(self, worker: ChipWorker) -> bool:
+        raise NotImplementedError
 
     def resolve_current(
         self,
@@ -119,13 +120,17 @@ class SessionWorkerLease(Protocol):
         runtime: str,
         require_sdma: bool = False,
         callable_id: int | None = None,
-    ) -> ChipWorker | None: ...
+    ) -> ChipWorker | None:
+        raise NotImplementedError
 
-    def on_dispatch_succeeded(self, worker: ChipWorker) -> None: ...
+    def on_dispatch_succeeded(self, worker: ChipWorker) -> None:
+        raise NotImplementedError
 
-    def on_dispatch_failed(self, worker: ChipWorker) -> None: ...
+    def on_dispatch_failed(self, worker: ChipWorker) -> None:
+        raise NotImplementedError
 
-    def evict(self, *, excluding: ChipWorker | None = None) -> None: ...
+    def evict(self, *, excluding: ChipWorker | None = None) -> None:
+        raise NotImplementedError
 
 
 _session_lease: SessionWorkerLease | None = None
@@ -619,17 +624,14 @@ class ChipWorker(Worker):
         the same device.
         """
         target = (level, platform, device_id, runtime)
-        lease = _session_lease
-        has_user_active = False
-        for w in reversed(_ACTIVE_WORKERS.get()):
-            if lease is not None and lease.is_leased(w):
-                continue
-            has_user_active = True
+        active_stack = _ACTIVE_WORKERS.get()
+        for w in reversed(active_stack):
             if w._binding == target:
                 if require_sdma and not w._enable_sdma:
                     raise RuntimeError("active ChipWorker was created without enable_sdma=True")
                 return w
-        if allow_session_lease and lease is not None and not has_user_active:
+        lease = _session_lease
+        if allow_session_lease and lease is not None and not active_stack:
             return lease.resolve_current(
                 level=level,
                 platform=platform,

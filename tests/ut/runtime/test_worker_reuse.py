@@ -14,9 +14,11 @@ run without a device. The reuse path is observed by counting ``init`` /
 ``run`` / ``close`` calls on the mock.
 """
 
+import contextvars
 import gc
 import importlib.util
 import sys
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -742,6 +744,27 @@ class TestSessionWorkerLease:
             assert impls[3].close.call_count == 1
             assert mgr.active_worker is None
             assert impls[4].close.call_count == 1
+
+            # Evicting from a child ContextVar context or background thread never strands a closed worker.
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 6 and mgr.active_worker is not None
+            contextvars.copy_context().run(lease_mod.evict_worker_lease)
+            assert mgr.active_worker is None and impls[5].close.call_count == 1
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 7 and mgr.active_worker is not None
+
+            bg = threading.Thread(target=lease_mod.evict_worker_lease)
+            bg.start()
+            bg.join()
+            assert mgr.active_worker is None and impls[6].close.call_count == 1
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 8 and mgr.active_worker is not None and mgr.active_worker.initialized
 
 
 if __name__ == "__main__":
