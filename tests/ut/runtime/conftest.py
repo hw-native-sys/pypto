@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Shared device-image fixtures independent of the optional toolchain."""
+"""Shared runtime fixtures independent of the optional toolchain."""
 
 import runpy
 import struct
@@ -58,6 +58,14 @@ def _device_elf(*, alignment=4, entry=0x1000, extra_flags=0, extra_kind=1, extra
 def device_elf():
     """Build executable AI Core ELF images with controlled entry and sections."""
     return _device_elf
+
+
+@pytest.fixture
+def simpler_dfx_output(monkeypatch):
+    """Use the pinned discovery code without installing the Simpler package."""
+    source = Path(__file__).resolve().parents[3] / "runtime/simpler_setup/tools/dfx_output.py"
+    module = SimpleNamespace(**runpy.run_path(str(source)))
+    monkeypatch.setitem(sys.modules, "simpler_setup.tools.dfx_output", module)
 
 
 @pytest.fixture

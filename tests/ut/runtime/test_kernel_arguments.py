@@ -54,9 +54,13 @@ def test_kernel_packer_never_enters_program_helpers(eager_env, monkeypatch):
     env.state.close()
 
 
-def test_external_storage_leases_span_multiple_calls(eager_env):
+@pytest.mark.parametrize(
+    ("platform", "runtime"),
+    [("a2a3", "tensormap_and_ringbuffer"), ("a2a3", "host_build_graph"), ("a5", "host_build_graph")],
+)
+def test_external_storage_leases_span_multiple_calls(eager_env, platform, runtime):
     env = eager_env
-    env.init()
+    env.init(platform=platform, runtime=runtime)
     worker = env.workers[0]
     pool, location = env.state.bound_worker(env.state.require_config()).sources, worker.device_location
     base = env.tensor((32, 16))
@@ -70,10 +74,33 @@ def test_external_storage_leases_span_multiple_calls(eager_env):
     lease = weakref.ref(next(iter(pool._sources.values())).lease)
     first.release()
     assert lease() is not None
+    assert len(worker.storage_owners) == int(platform == "a2a3")
     assert not env.buffers[0].closed
     second.release()
     assert lease() is None
+    assert not worker.storage_owners
     assert env.buffers[0].closed
+    env.state.close()
+
+
+def test_registration_refusal_unwinds_prior_source_without_fallback(eager_env, monkeypatch):
+    env = eager_env
+    env.init()
+    session = env.state.bound_worker(env.state.require_config())
+    worker = session.worker
+    register = worker.register_device_storage
+
+    def refuse_second(owner, **kwargs):
+        if worker.storage_owners:
+            raise ValueError("storage rejected")
+        return register(owner, **kwargs)
+
+    monkeypatch.setattr(worker, "register_device_storage", refuse_second)
+    with pytest.raises(ValueError, match="storage rejected"):
+        BorrowedArguments(_frame([env.tensor(), env.tensor()]), session.sources, session.device_location)
+    assert len(env.buffers) == 1 and env.buffers[0].closed
+    assert not worker.storage_owners and not session.sources._sources
+    assert not env.runs and not env.queue
     env.state.close()
 
 
@@ -141,11 +168,13 @@ def test_storage_rebind_and_failed_release_keep_original_lease(eager_env):
     env.buffers[0].close_error = RuntimeError("busy")
     with pytest.raises(RuntimeError, match="busy"):
         args.release()
+    assert session.worker.storage_owners
     assert lease() is not None
     env.buffers[0].close_error = None
     args.release()
     args.release()
     assert lease() is None and not session.sources._sources
+    assert not session.worker.storage_owners
     env.state.close()
 
 

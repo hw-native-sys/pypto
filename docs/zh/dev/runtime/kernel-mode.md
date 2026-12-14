@@ -72,7 +72,7 @@ prebuilt 校验和阶段晋级完全复用。加载串行化并在 assembly 成�
 handle、stream、输入 Tensor 和运行资源不进入公共产物。
 
 program 提交构造无地址的 `TaskArgs`，由 Simpler 解析为 `ChipStorageTaskArgs`。
-Torch adapter 通过公开 Worker 接口提交 `TaskArgs`，使用 `Buffer.wrap`
+Torch adapter 通过公开 Worker 接口提交 `TaskArgs`，使用源 Buffer
 和 Simpler Tensor 视图描述借用的设备存储。Scalar 的值和类型通过公开 `TaskArgs`
 typed scalar 接口传入，由 Simpler 完成 ABI 编码。
 `ScalarArgument` 仅保留校验后的值和 dtype，不执行编码。
@@ -192,12 +192,14 @@ kernel 调用通过 `runtime.kernel.arguments.BorrowedArguments`，从校验后�
 CallFrame 构造 TaskArgs，并管理本次调用的 storage 租用，不进入 program 的
 `runtime.tensor_arg.make_tensor_arg`。pending ticket 持有 BorrowedArguments
 直到退休，再调用其 `release()` 方法。
-storage 按基址和完整容量通过 `Buffer.wrap(..., location=worker.device_location)`
-注册。Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物理 blocked
+A2/A3 通过 `Worker.register_device_storage` 注册存储基址、完整容量及绑定借用上下文
+代次的原生所有者。Worker 独立持有存储引用，注册失败时直接报错，不回退到仅传地址。
+A5 仍在 Worker 的设备位置使用 `Buffer.wrap`。
+Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物理 blocked
 维度。同一 storage 的 view 和重叠 pending 调用共享会话 source。每个 source 持有原生
 `c10::Storage` 引用，不能仅凭地址范围相同就复用不同所有者的 source。入队前适配器
 按调用帧核对 storage 身份、基址、容量和 view 指针。调用方不得在使用期间调整存储大小
-或重新绑定参数。队列回调不持有租用；此机制不向 Simpler 原生调用方分配器注册存储。
+或重新绑定参数。队列回调不持有租用。
 每次调用持有租用
 直到 run 退休；最后一个租用通过 `Worker.release_buffer()` 关闭 source 并清除缓存导入。
 释放失败时保留租用供后续重试。Tensor 使用 INPUT/OUTPUT_EXISTING/

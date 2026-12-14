@@ -148,6 +148,7 @@ def require_runtime() -> Any:
         "register",
         "unregister",
         "prepare_submission",
+        "register_device_storage",
         "release_buffer",
         "close",
         "flush_diagnostics",
@@ -214,6 +215,7 @@ class _BorrowedWorkerSession:
         self.sources = SourcePool(
             lambda buffer: self.worker.release_buffer(buffer),
             lambda storage, base, size: self._native.StorageLease(storage, base, size, self._device_id),
+            self._register_storage if config.platform == "a2a3" else None,
         )
         self._context = self._native.borrow_context(config.device_id)
         self._device_id = config.device_id
@@ -222,6 +224,11 @@ class _BorrowedWorkerSession:
         self.worker: Any = None
         self._dfx_run_seq = itertools.count(1)
         self._owner = _OwnerThread()
+
+    def _register_storage(self, lease: Any, base: int, size: int) -> Any:
+        # Only A2/A3 supports adoption. A refusal must not downgrade to an address-only source.
+        owner = lease.native_owner(self._generation)
+        return self.worker.register_device_storage(owner, address=base, nbytes=size)
 
     def next_dfx_output_dir(self, config: KernelConfig) -> Path | None:
         """Allocate a retained collector destination while the submission lock is held."""

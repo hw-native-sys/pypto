@@ -24,8 +24,9 @@ execute_process(COMMAND "${Python_EXECUTABLE}" -c
     "from simpler_setup.environment import PROJECT_ROOT; print(PROJECT_ROOT / 'src/common')"
     OUTPUT_VARIABLE _simpler_worker_include OUTPUT_STRIP_TRAILING_WHITESPACE
     RESULT_VARIABLE _simpler_result)
-if(NOT _simpler_result EQUAL 0 OR NOT EXISTS "${_simpler_worker_include}/worker/native_submission.h")
-    message(FATAL_ERROR "Torch adapter requires Simpler with native submission headers; rebuild both together")
+if(NOT _simpler_result EQUAL 0 OR NOT EXISTS "${_simpler_worker_include}/worker/native_submission.h"
+   OR NOT EXISTS "${_simpler_worker_include}/worker/native_storage.h")
+    message(FATAL_ERROR "Torch adapter requires Simpler native submission and storage headers; rebuild both together")
 endif()
 find_path(PYPTO_ACL_INCLUDE acl/acl.h HINTS "$ENV{ASCEND_HOME_PATH}/include")
 find_library(PYPTO_ASCENDCL ascendcl HINTS "$ENV{ASCEND_HOME_PATH}/lib64")

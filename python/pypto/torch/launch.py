@@ -36,6 +36,10 @@ def _load_native() -> Any:
     ):
         if not callable(getattr(native, name, None)):
             raise NotImplementedError(f"Torch lifecycle adapter requires {name}; rebuild the adapter")
+    if not callable(getattr(native.StorageLease, "native_owner", None)):
+        raise NotImplementedError(
+            "Torch lifecycle adapter requires StorageLease.native_owner; rebuild the adapter"
+        )
     return native
 
 
