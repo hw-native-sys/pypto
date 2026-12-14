@@ -303,12 +303,15 @@ def test_partial_enqueue_failure_cancels_or_tracks_consumed_submission(
     if consumed:
         ticket = env.state._submissions[0]
         assert ticket._owners and not ticket.submission.safe_to_release
+        assert env.workers[0].storage_owners
     else:
         assert not env.state._submissions
+        assert not env.workers[0].storage_owners
         assert all(buffer.closed for buffer in env.buffers)
     env.state.close()
     env.run_queue()  # A cancelled token may still be held by the queue.
     assert len(env.runs) == int(consumed)
+    assert not env.workers[0].storage_owners
     assert all(buffer.closed for buffer in env.buffers)
 
 

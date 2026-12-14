@@ -53,7 +53,7 @@ from pypto.backend import BackendType
 from pypto.ir.param_info import collect_output_values
 from pypto.pypto_core.passes import RuntimeKind, runtime_kind_to_name
 
-from .runner import RunConfig
+from .runner import RunConfig, _dfx_executions
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 
 if TYPE_CHECKING:
@@ -647,6 +647,7 @@ class ChipWorker(Worker):
 
         orch_args, coerced, return_style = compiled._build_orch_args(*args, worker=self._impl)
         cfg = compiled._build_call_config(rc, dfx_dir=dfx_dir)
+        previous = _dfx_executions(dfx_dir)
         self._run_chip(compiled.chip_callable, orch_args, cfg)
 
         if dfx_dir is not None:
@@ -654,10 +655,10 @@ class ChipWorker(Worker):
 
             runtime = vars(compiled).get("_artifact_runtime")
             if runtime is None:
-                _collect_dfx_artifacts(dfx_dir, self.platform, rc.dfx_options())
+                _collect_dfx_artifacts(dfx_dir, self.platform, rc.dfx_options(), previous)
             else:
                 _collect_dfx_artifacts(
-                    dfx_dir, self.platform, rc.dfx_options(), prebuilt_directory=runtime.directory
+                    dfx_dir, self.platform, rc.dfx_options(), previous, prebuilt_directory=runtime.directory
                 )
 
         return collect_output_values(coerced, compiled.output_indices, return_style=return_style)

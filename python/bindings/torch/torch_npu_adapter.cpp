@@ -11,6 +11,7 @@
 
 // Optional Torch queue bridge using Simpler's same-build native submission interface.
 #include <acl/acl.h>
+#include <c10/util/intrusive_ptr.h>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/vector.h>
 #include <torch/csrc/Storage.h>
@@ -20,12 +21,15 @@
 #include <torch_npu/csrc/core/npu/NPUStream.h>
 #include <torch_npu/csrc/core/npu/sys_ctrl/npu_sys_ctrl.h>
 #include <torch_npu/csrc/framework/OpCommand.h>
+#include <unistd.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_set>
 
 #include "pypto/core/error.h"
+#include "worker/native_storage.h"
 #include "worker/native_submission.h"
 
 namespace nb = nanobind;
@@ -76,6 +80,16 @@ aclmdlRI CaptureModel(aclrtStream stream) {
   return status == ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE ? model : nullptr;
 }
 
+// The capsule and each accepted Worker registration own independent references.
+// Simpler copies the descriptor, so its callbacks must not depend on the capsule.
+void RetainStorage(void* context) noexcept {
+  c10::raw::intrusive_ptr::incref(static_cast<c10::StorageImpl*>(context));
+}
+
+void ReleaseStorage(void* context) noexcept {
+  c10::raw::intrusive_ptr::decref(static_cast<c10::StorageImpl*>(context));
+}
+
 // Held by the session source, never by the framework queue callback. A storage
 // reference alone does not freeze its allocation: resize_ can replace the data.
 class StorageLease {
@@ -95,6 +109,21 @@ class StorageLease {
     CheckSpan();
     Require(reinterpret_cast<uintptr_t>(tensor.data_ptr()) == pointer,
             "Kernel tensor view changed before enqueue");
+  }
+
+  nb::capsule NativeOwner(uint64_t generation) const {
+    CheckSpan();
+    auto descriptor = std::make_unique<SimplerNativeStorage>(SimplerNativeStorage{
+        base_, bytes_, static_cast<uint64_t>(getpid()), generation, storage_.device().index(),
+        storage_.unsafeGetStorageImpl(), RetainStorage, ReleaseStorage});
+    nb::capsule capsule(descriptor.get(), SIMPLER_NATIVE_STORAGE_CAPSULE, [](void* ptr) noexcept {
+      auto* owner = static_cast<SimplerNativeStorage*>(ptr);
+      ReleaseStorage(owner->context);
+      delete owner;
+    });
+    RetainStorage(descriptor->context);
+    descriptor.release();
+    return capsule;
   }
 
  private:
@@ -153,6 +182,7 @@ void Enqueue(nb::list objects, int64_t stream_id, int32_t device_id, uintptr_t c
 NB_MODULE(_torch_npu, m) {
   nb::class_<StorageLease>(m, "StorageLease")
       .def(nb::init<nb::handle, uintptr_t, size_t, int32_t>())
+      .def("native_owner", &StorageLease::NativeOwner)
       .def("validate", &StorageLease::Validate);
   m.def("enqueue", &Enqueue);
   m.def("caller_stream", [](int64_t stream_id, int32_t device_id) {

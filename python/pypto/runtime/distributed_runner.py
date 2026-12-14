@@ -40,6 +40,7 @@ from . import tensor_arg
 from .comm_domain import CommDomain, DomainBufferSpec, DomainState, DomainTensor, allocate_external_domain
 from .device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
 from .distributed_args import entry_window_requirements, pack_window_args
+from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _dfx_executions, _dfx_file
 from .runtime_base import Worker, allocate_simpler_buffer, release_simpler_buffer
 from .window_sources import normalize_window_sources
 
@@ -1319,16 +1320,12 @@ def _pair_rank_captures(rank_dir: Path) -> dict[Path, Path]:
 
     Captures that already hold both files need no pairing and are left out.
     """
-    from .runner import _CHIP_SWIMLANE_RECORDS_NAME  # noqa: PLC0415
-
     captures = {
         d: _read_dispatch_identity(d) for d in sorted(rank_dir.glob(_DISPATCH_DIR_GLOB)) if d.is_dir()
     }
-    graph_dirs = [d for d in captures if (d / _DEPS_JSON_FILE).exists()]
+    graph_dirs = [d for d in captures if _dfx_file(d, _DEPS_JSON_FILE) is not None]
     timing_dirs = [
-        d
-        for d in captures
-        if (d / _CHIP_SWIMLANE_RECORDS_NAME).exists() and not (d / _DEPS_JSON_FILE).exists()
+        d for d in captures if d not in graph_dirs and _dfx_file(d, _CHIP_SWIMLANE_RECORDS_NAME) is not None
     ]
     if not graph_dirs or not timing_dirs:
         return {}
@@ -1428,6 +1425,10 @@ def _consolidate_two_pass_captures(rank_dir: Path, pairs: dict[Path, Path]) -> N
     # and are converted against the shared graph by path.
     fold_counts = collections.Counter(pairs.values())
     for timing_dir, graph_dir in pairs.items():
+        # Moving a recording would detach it from its dispatch identity and
+        # could collide with the graph's own recording_0. Only fold flat files.
+        if _dfx_executions(timing_dir) or _dfx_executions(graph_dir):
+            continue
         if fold_counts[graph_dir] != 1:
             continue
         try:
@@ -1461,7 +1462,7 @@ def _consolidate_two_pass_captures(rank_dir: Path, pairs: dict[Path, Path]) -> N
 
 
 def _resolve_capture_graph(
-    rank_dir: Path, disp_dir: Path, pairs: dict[Path, Path]
+    rank_dir: Path, disp_dir: Path, pairs: dict[Path, Path], records: Path
 ) -> tuple[Path | None, Path | None]:
     """The ``deps.json`` to convert *disp_dir* with, and the capture it came from.
 
@@ -1472,8 +1473,10 @@ def _resolve_capture_graph(
     The graph capture is returned alongside the path: it also carries the
     dispatch's program marker (see :func:`_submit_chip`).
     """
-    if (disp_dir / _DEPS_JSON_FILE).exists():
-        return None, None
+    local = _dfx_file(disp_dir, _DEPS_JSON_FILE)
+    if local is not None:
+        # HBG keeps the Host graph at the dispatch root even for nested records.
+        return (local if local.parent != records.parent else None), None
     graph_dir = pairs.get(disp_dir)
     if graph_dir is None:
         print(
@@ -1482,7 +1485,7 @@ def _resolve_capture_graph(
             f"{_DEPS_JSON_FILE} into its own capture directory)."
         )
         return None, None
-    return graph_dir / _DEPS_JSON_FILE, graph_dir
+    return _dfx_file(graph_dir, _DEPS_JSON_FILE), graph_dir
 
 
 def _write_dispatch_name_map(
@@ -1539,8 +1542,8 @@ def _collect_l3_swimlane(
 ) -> None:
     """Convert each dispatch's swimlane records into a ``merged_swimlane_*.json``.
 
-    The runtime writes ``rank{r}/d{k}/deps.json`` in the graph pass and
-    ``rank{r}/d{k}/chip_swimlane_records.json`` in the clean timing pass. The
+    The runtime writes a graph and clean timing records under ``rank{r}/d{k}``.
+    Device files are scoped to a recording and execution within that prefix. The
     directory is namespaced by card *and* by the child's own capture counter,
     which spans the process rather than restarting per run — so those two files
     belong to one dispatch but sit in two directories, and
@@ -1573,7 +1576,7 @@ def _collect_l3_swimlane(
         )
         return
 
-    from .runner import _CHIP_SWIMLANE_RECORDS_NAME, _generate_swimlane  # noqa: PLC0415
+    from .runner import _generate_swimlane  # noqa: PLC0415
 
     # ``glob("*/")`` directory filtering is only reliable on 3.11+; filter
     # explicitly so this works on the 3.10 baseline too.
@@ -1607,8 +1610,8 @@ def _collect_l3_swimlane(
         _consolidate_two_pass_captures(rank_dir, pairs)
         dispatch_dirs = sorted(d for d in rank_dir.glob(_DISPATCH_DIR_GLOB) if d.is_dir())
         for disp_dir in dispatch_dirs:
-            records = disp_dir / _CHIP_SWIMLANE_RECORDS_NAME
-            if not records.exists():
+            records = _dfx_file(disp_dir, _CHIP_SWIMLANE_RECORDS_NAME)
+            if records is None:
                 continue
             # Best-effort, as documented: a write/convert failure for one
             # dispatch must not turn a successful run into a post-processing
@@ -1623,7 +1626,7 @@ def _collect_l3_swimlane(
                 # between ``--func-names``, ``-k`` and the sibling turns out to be.
                 for stale in disp_dir.glob("name_map*.json"):
                     stale.unlink(missing_ok=True)
-                deps_json, graph_dir = _resolve_capture_graph(rank_dir, disp_dir, pairs)
+                deps_json, graph_dir = _resolve_capture_graph(rank_dir, disp_dir, pairs, records)
                 program = _read_dispatch_program(disp_dir)
                 if program is None and graph_dir is not None:
                     program = _read_dispatch_program(graph_dir)

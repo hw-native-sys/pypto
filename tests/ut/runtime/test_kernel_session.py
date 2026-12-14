@@ -59,6 +59,9 @@ def public_runtime(monkeypatch):
         def flush_diagnostics(self):
             raise AssertionError("L2 flushes retained diagnostics on close")
 
+        def register_device_storage(self, owner, *, address, nbytes):
+            raise AssertionError("lifecycle does not register storage")
+
         def release_buffer(self, buffer):
             buffer.close()
 
@@ -227,7 +230,8 @@ def test_context_mismatch_and_register_error_keep_original_semantics(public_runt
 
 
 @pytest.mark.parametrize(
-    "missing", ["init_keyword", "submit_keyword", "register", "done", "buffer", "scalar", "release", "dfx"]
+    "missing",
+    ["init_keyword", "submit_keyword", "register", "done", "buffer", "scalar", "release", "storage", "dfx"],
 )
 def test_capability_guard_rejects_missing_public_contract(public_runtime, monkeypatch, missing):
     api, _ = public_runtime
@@ -245,6 +249,8 @@ def test_capability_guard_rejects_missing_public_contract(public_runtime, monkey
         monkeypatch.delattr(api.TaskArgs, "add_scalar")
     elif missing == "release":
         monkeypatch.delattr(api.Worker, "release_buffer")
+    elif missing == "storage":
+        monkeypatch.delattr(api.Worker, "register_device_storage")
     else:
         monkeypatch.delattr(api.Worker, "flush_diagnostics")
     with pytest.raises(NotImplementedError):

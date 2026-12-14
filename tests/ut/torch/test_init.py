@@ -212,6 +212,17 @@ def test_native_loader_reports_missing_and_incomplete_adapter(monkeypatch):
     monkeypatch.setattr(launch.importlib, "import_module", lambda name: SimpleNamespace())
     with pytest.raises(NotImplementedError, match="check_call"):
         launch._load_native()
+    stale = SimpleNamespace(
+        check_call=bool,
+        borrow_context=int,
+        bind_context=int,
+        framework_alive=bool,
+        retain_until_exit=list,
+        StorageLease=object,
+    )
+    monkeypatch.setattr(launch.importlib, "import_module", lambda name: stale)
+    with pytest.raises(NotImplementedError, match=r"StorageLease\.native_owner"):
+        launch._load_native()
 
 
 if __name__ == "__main__":

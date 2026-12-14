@@ -2995,6 +2995,40 @@ class TestCollectL3Swimlane:
         monkeypatch.setattr(_runner, "_generate_swimlane", _fake)
         return seen
 
+    @pytest.mark.usefixtures("simpler_dfx_output")
+    def test_one_shot_host_graph_with_nested_records(self, tmp_path, monkeypatch):
+        seen = self._spy_generate_swimlane(monkeypatch)
+        dispatch = tmp_path / "dfx_outputs/rank0/d0"
+        records = dispatch / "recording_0/execution_1/chip_swimlane_records.json"
+        records.parent.mkdir(parents=True)
+        records.touch()
+        deps = dispatch / "deps.json"
+        deps.touch()
+
+        _collect_l3_swimlane(tmp_path, "a2a3")
+        assert [(s.records, s.deps_json) for s in seen] == [(records, deps)]
+
+    @pytest.mark.usefixtures("simpler_dfx_output")
+    def test_nested_recordings_keep_rank_and_dispatch_identity(self, tmp_path, monkeypatch):
+        seen = self._spy_generate_swimlane(monkeypatch)
+        expected = []
+        for rank in ("rank0", "rank1"):
+            root = tmp_path / "dfx_outputs" / rank
+            graph = _write_capture(root, "d0", run_id=1, capture_index=0)
+            timing = _write_capture(root, "d1", run_id=2, capture_index=1)
+            deps = graph / "recording_0/execution_3/deps.json"
+            records = timing / "recording_0/execution_7/chip_swimlane_records.json"
+            for path in (records, deps):
+                path.parent.mkdir(parents=True)
+                path.touch()
+            expected.append((timing, records, deps))
+
+        _collect_l3_swimlane(tmp_path, "a2a3")
+        assert [(s.out_dir, s.records, s.deps_json) for s in seen] == expected
+        for timing, records, deps in expected:
+            assert records.is_file() and deps.is_file()
+            assert (timing / "dispatch_identity.json").is_file()
+
     def test_collects_every_cards_dispatch_dirs(self, tmp_path, monkeypatch):
         # Globbing ``rank*`` (rather than iterating a rank count) is what lets a
         # run whose cards are not known up front — e.g. a comm-less program
