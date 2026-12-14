@@ -7562,6 +7562,41 @@ class TestForbidOutputAlias:
             f"row_sum output must not alias its tmp buffer, but both bind to {bases['s']}"
         )
 
+    @pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP])
+    @pytest.mark.parametrize("rows", [63, 64])
+    def test_a5_binary_col_sum_output_is_disjoint_from_scratch(self, rows, planner):
+        scratch_rows = (rows + 1) // 2
+
+        @pl.program
+        class Before:
+            @pl.function(type=pl.FunctionType.InCore)
+            def main(
+                self,
+                x: pl.Tensor[[rows, 192], pl.FP32],
+                out: pl.Out[pl.Tensor[[1, 192], pl.FP32]],
+                kept: pl.Out[pl.Tensor[[rows, 192], pl.FP32]],
+            ) -> tuple[pl.Tensor[[1, 192], pl.FP32], pl.Tensor[[rows, 192], pl.FP32]]:
+                source = pl.load(x, [0, 0], [rows, 192])
+                scratch = pl.tile.create([scratch_rows, 192], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+                result = pl.tile.col_sum(source, scratch)
+                sums = pl.store(result, [0, 0], out)
+                # Keep the source live so the planner has only scratch available for reuse at col_sum.
+                incremented = pl.add(source, 1)
+                saved = pl.store(incremented, [0, 0], kept)
+                return sums, saved
+
+        with passes.PassContext([], memory_planner=planner, enable_buffer_ir=False):
+            after = passes.infer_tile_memory_space()(Before)
+            after = passes.init_mem_ref()(after)
+            after = passes.materialize_semantic_aliases()(after)
+            if planner == passes.MemoryPlanner.PYPTO:
+                after = passes.memory_reuse()(after)
+            after = passes.allocate_memory_addr()(after)
+        ranges = _collect_allocated_tile_ranges(after)
+        scratch_start, scratch_size = ranges["scratch"]
+        result_start, result_size = ranges["result"]
+        assert result_start + result_size <= scratch_start or scratch_start + scratch_size <= result_start
+
     def test_forbidden_input_reached_through_view_is_honored(self):
         """A not_inplace_safe op reading a VIEW of its input must still not alias it.
 
