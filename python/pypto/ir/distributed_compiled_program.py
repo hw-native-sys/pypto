@@ -727,7 +727,7 @@ class DistributedCompiledProgram:
 
         return collect_output_values(coerced, output_indices, return_style=return_style)
 
-    def prepare(  # noqa: PLR0913 - callbacks and its alias represent one option
+    def prepare(  # noqa: PLR0913 -- worker configuration and explicit replay opt-in.
         self,
         config: "RunConfig | None" = None,
         *,
