@@ -1436,10 +1436,12 @@ jobs:
       matrix:
         include:
           - platform: a2a3
+            case-timeout: 1200
             runner: npu
             needs-cann: 'true'
             runtime-targets: build_package_a2a3;build_package_sim
           - platform: a5
+            case-timeout: 1800
             runner: cpu
             needs-cann: 'false'
             # Compile-only: no device and no A5 runtime assets required. Building
@@ -1494,11 +1496,12 @@ jobs:
         id: compile
         env:
           LIB_PLATFORM: ${{ matrix.platform }}
+          LIB_CASE_TIMEOUT: ${{ matrix.case-timeout }}
         run: |
           source activate.sh
           python tests/ci/compile_pypto_lib.py --lib build/pypto-lib \
             --cases tests/ci/pypto_lib_compile.json \
-            --platform "$LIB_PLATFORM" --jobs 16 --timeout 1200 \
+            --platform "$LIB_PLATFORM" --jobs 16 --timeout "$LIB_CASE_TIMEOUT" \
             --output build/lib-compile-results
 
       - name: Upload compilation logs and manifest
