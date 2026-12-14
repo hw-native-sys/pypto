@@ -27,7 +27,6 @@ if str(_REPO_ROOT) not in sys.path:
 from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
     run_streaming_command,
-    write_json_file,
     write_single_error_junit,
     write_timings_json,
 )
@@ -180,24 +179,6 @@ def parse_slowest_junit_items(junit_path: Path, *, limit: int = 20) -> list[dict
     return items[:limit]
 
 
-def _derive_collected_from_junit(junit_path: Path) -> list[dict[str, Any]] | None:
-    if not junit_path.is_file():
-        return None
-    try:
-        root = ET.parse(junit_path).getroot()
-    except ET.ParseError:
-        return None
-    seen: set[str] = set()
-    items: list[dict[str, Any]] = []
-    for tc in root.iter("testcase"):
-        cls_name, name = tc.attrib.get("classname", ""), tc.attrib.get("name", "")
-        nid = f"{cls_name}::{name}" if cls_name else name
-        if nid and nid not in seen:
-            seen.add(nid)
-            items.append(dict(nodeid=nid, declared_skip=False, declared_skip_reason=None, markers=[]))
-    return items
-
-
 def _ensure_artifacts_after_run(
     suite: SuiteSpec,
     out_dir: Path,
@@ -206,16 +187,9 @@ def _ensure_artifacts_after_run(
     tail_output: str,
     stage_elapsed: float,
 ) -> None:
-    """Guarantee ``collected.json`` and ``junit.xml`` exist on disk after execution."""
-    collected_path, junit_path = out_dir / "collected.json", out_dir / "junit.xml"
+    """Guarantee ``junit.xml`` exists on disk even when an early stage fails before pytest finishes."""
+    junit_path = out_dir / "junit.xml"
     pre_exec_fail = failed_stage in ("prebuild", "prepare")
-    if pre_exec_fail or not collected_path.is_file():
-        derived = None if (pre_exec_fail or exit_code != 0) else _derive_collected_from_junit(junit_path)
-        items = derived or []
-        col_payload: dict[str, Any] = {"suite": suite.name, "total_collected": len(items), "items": items}
-        if exit_code != 0 and derived is None:
-            col_payload["stage_error"] = failed_stage or "execute"
-        write_json_file(collected_path, col_payload)
     if (pre_exec_fail or not junit_path.is_file()) and exit_code != 0:
         _write_fallback_junit(junit_path, suite.name, failed_stage or "execute", tail_output, stage_elapsed)
 
@@ -267,10 +241,14 @@ def execute_suite(
         stage, cmd = str(step["stage"]), list(step["cmd"])
         stage_env = dict(base_env)
         if stage == "execute":
-            stage_env["PYPTO_CI_COLLECTED_JSON"] = str(resolved_out / "collected.json")
             stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
         print(f"[ci:{suite.name}] Stage '{stage}': {step['shell']}", flush=True)
-        code, output, elapsed = run_streaming_command(cmd, env=stage_env, cwd=cwd or _REPO_ROOT)
+        stage_t0 = time.monotonic()
+        try:
+            code, output, elapsed = run_streaming_command(cmd, env=stage_env, cwd=cwd or _REPO_ROOT)
+        except OSError as exc:
+            code, output = 127, f"{type(exc).__name__}: {exc}"
+            elapsed = round(max(0.0, time.monotonic() - stage_t0), 3)
         bucket = stage if stage in stage_sec else "execute"
         stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
         if code != 0:

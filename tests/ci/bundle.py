@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-BUNDLE_FILENAMES: tuple[str, ...] = ("collected.json", "diagnostics.json", "junit.xml", "timings.json")
+BUNDLE_FILENAMES: tuple[str, ...] = ("diagnostics.json", "junit.xml", "timings.json")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _ILLEGAL_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")

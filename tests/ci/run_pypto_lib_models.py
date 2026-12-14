@@ -27,7 +27,6 @@ if str(_REPO_ROOT) not in sys.path:
 from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
     run_streaming_command,
-    write_json_file,
     write_junit_testsuite,
     write_single_error_junit,
     write_timings_json,
@@ -50,6 +49,13 @@ class ModelSpec:
     args: tuple[str, ...] = ()
 
 
+def _require_pos_int(entry: dict[str, Any], field_name: str, default: int, manifest_path: Path) -> int:
+    raw = entry.get(field_name, default)
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1:
+        raise ValueError(f"Invalid {field_name}={raw!r} in {manifest_path}: expected positive integer")
+    return raw
+
+
 def load_model_manifest(manifest_path: Path, *, platform: str | None = None) -> list[ModelSpec]:
     """Load and validate ``pypto_lib_models.json``."""
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -59,18 +65,24 @@ def load_model_manifest(manifest_path: Path, *, platform: str | None = None) -> 
     for entry in raw:
         if not isinstance(entry, dict):
             raise ValueError(f"Invalid model entry in {manifest_path}: {entry!r}")
-        name, script = str(entry.get("name", "")).strip(), str(entry.get("script", "")).strip()
-        plat, devices = str(entry.get("platform", "a2a3")).strip(), int(entry.get("devices", 1))
-        if not name or name in seen or devices < 1:
+        raw_name, raw_script = entry.get("name", ""), entry.get("script", "")
+        raw_plat = entry.get("platform", "a2a3")
+        if not all(isinstance(v, str) for v in (raw_name, raw_script, raw_plat)):
+            raise ValueError(f"Invalid string fields in {manifest_path}: {entry!r}")
+        name, script, plat = raw_name.strip(), raw_script.strip(), raw_plat.strip()
+        devices = _require_pos_int(entry, "devices", 1, manifest_path)
+        if not name or name in seen or not plat:
             raise ValueError(f"Invalid model spec {name!r} (devices={devices}) in {manifest_path}")
         if not script.endswith(".py") or Path(script).is_absolute() or ".." in Path(script).parts:
             raise ValueError(f"Invalid model script path {script!r} for {name!r}")
+        raw_args = entry.get("args", [])
+        if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
+            raise ValueError(f"Invalid args={raw_args!r} for {name!r} in {manifest_path}: expected list[str]")
         seen.add(name)
         if platform is None or plat == platform:
-            q_to, m_to = int(entry.get("queue_timeout_sec", 3600)), int(entry.get("max_time_sec", 1800))
-            specs.append(
-                ModelSpec(name, script, plat, devices, q_to, m_to, tuple(map(str, entry.get("args", []))))
-            )
+            q_to = _require_pos_int(entry, "queue_timeout_sec", 3600, manifest_path)
+            m_to = _require_pos_int(entry, "max_time_sec", 1800, manifest_path)
+            specs.append(ModelSpec(name, script, plat, devices, q_to, m_to, tuple(raw_args)))
     if not specs:
         raise ValueError(f"No models matched platform={platform!r} in {manifest_path}")
     return specs
@@ -129,23 +141,19 @@ def _write_model_bundle(
     suite_name: str,
     platform: str,
     out_dir: Path,
-    resolved_models: Sequence[tuple[ModelSpec, str]],
     results: Sequence[dict[str, Any]],
     total_sec: float,
+    *,
+    failed_stage: str | None = None,
 ) -> int:
-    items = [
-        dict(nodeid=f"{rel}::{m.name}", declared_skip=False, declared_skip_reason=None, markers=[])
-        for m, rel in resolved_models
-    ]
-    write_json_file(
-        out_dir / "collected.json", {"suite": suite_name, "total_collected": len(items), "items": items}
-    )
     junit_cases, slowest = list[dict[str, Any]](), list[dict[str, Any]]()
     for r in results:
         cls_name = r["script"][:-3].replace("/", ".")
         case: dict[str, Any] = dict(classname=cls_name, name=r["name"], time_sec=r["time_sec"])
         if not r["passed"]:
-            case.update(kind="failure", message=f"exit_code={r['exit_code']}", text=r["output"])
+            kind = str(r.get("kind") or "failure")
+            msg = str(r.get("message") or f"exit_code={r['exit_code']}")
+            case.update(kind=kind, message=msg, text=r["output"])
         junit_cases.append(case)
         slowest.append(
             dict(
@@ -157,9 +165,16 @@ def _write_model_bundle(
         )
     write_junit_testsuite(out_dir / "junit.xml", suite_name, junit_cases, total_sec)
     slowest.sort(key=lambda x: (-float(x["time_sec"]), str(x["nodeid"])))
-    code = 1 if any(not r["passed"] for r in results) else 0
+    code = 1 if (failed_stage is not None or any(not r["passed"] for r in results)) else 0
     write_timings_json(
-        out_dir / "timings.json", suite_name, platform, "pr", code, slowest, total_sec=total_sec
+        out_dir / "timings.json",
+        suite_name,
+        platform,
+        "pr",
+        code,
+        slowest,
+        total_sec=total_sec,
+        failed_stage=failed_stage,
     )
     return code
 
@@ -169,10 +184,6 @@ def _finalize_setup_failure(
 ) -> int:
     msg = f"{type(exc).__name__}: {exc}"
     print(f"[ci:{suite_name}] Setup failed: {msg}", file=sys.stderr, flush=True)
-    write_json_file(
-        out_dir / "collected.json",
-        {"suite": suite_name, "total_collected": 0, "items": [], "stage_error": "setup"},
-    )
     write_single_error_junit(out_dir / "junit.xml", suite_name, "setup", msg, elapsed)
     write_timings_json(
         out_dir / "timings.json", suite_name, platform, "pr", 1, [], total_sec=elapsed, failed_stage="setup"
@@ -241,23 +252,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     results, env = list[dict[str, Any]](), os.environ.copy()
     lib_res = str(args.pypto_lib_dir.resolve())
     env["PYTHONPATH"] = f"{lib_res}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else lib_res
-    try:
-        for m, rel, cmd in planned:
-            print(f"[ci:{args.suite_name}] Running {m.name} ({rel}, devices={m.devices})", flush=True)
+    failed_stage: str | None = None
+    for idx, (m, rel, cmd) in enumerate(planned):
+        print(f"[ci:{args.suite_name}] Running {m.name} ({rel}, devices={m.devices})", flush=True)
+        step_t0 = time.monotonic()
+        try:
             code, output, elapsed = run_streaming_command(cmd, env=env)
             results.append(
                 dict(
                     name=m.name, script=rel, passed=code == 0, exit_code=code, time_sec=elapsed, output=output
                 )
             )
-    except OSError as exc:
-        elapsed = round(max(0.0, time.monotonic() - start_all), 3)
-        return _finalize_setup_failure(args.suite_name, args.platform, args.output_dir, exc, elapsed)
+        except OSError as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            step_sec = round(max(0.0, time.monotonic() - step_t0), 3)
+            results.append(
+                dict(
+                    name=m.name,
+                    script=rel,
+                    passed=False,
+                    kind="error",
+                    message="launch failed",
+                    exit_code=127,
+                    time_sec=step_sec,
+                    output=err_msg,
+                )
+            )
+            for rem_m, rem_rel, _ in planned[idx + 1 :]:
+                results.append(
+                    dict(
+                        name=rem_m.name,
+                        script=rem_rel,
+                        passed=False,
+                        kind="skipped",
+                        message=f"not run after launch error in {m.name}",
+                        exit_code=0,
+                        time_sec=0.0,
+                        output=err_msg,
+                    )
+                )
+            failed_stage = "execute"
+            break
 
     elapsed = round(max(0.0, time.monotonic() - start_all), 3)
-    resolved_models = [(m, rel) for m, rel, _ in planned]
     return _write_model_bundle(
-        args.suite_name, args.platform, args.output_dir, resolved_models, results, elapsed
+        args.suite_name, args.platform, args.output_dir, results, elapsed, failed_stage=failed_stage
     )
 
 

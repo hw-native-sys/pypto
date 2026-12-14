@@ -82,10 +82,14 @@ def test_suite_runner_list_dry_run_end_to_end_bundle_and_xml_sanitization(
     out_dir = tmp_path / "mini-out"
     assert run_suite.execute_suite(mini_spec, out_dir, cwd=tmp_path) == 0
     assert (out_dir / "junit.xml").is_file()
-    collected = json.loads((out_dir / "collected.json").read_text(encoding="utf-8"))
     timings = json.loads((out_dir / "timings.json").read_text(encoding="utf-8"))
-    assert collected["suite"] == "mini-host" and collected["total_collected"] == 1
-    assert timings["exit_code"] == 0 and timings["failed_stage"] is None
+    assert timings["suite"] == "mini-host" and timings["exit_code"] == 0 and timings["failed_stage"] is None
+
+    bad_cwd_out = tmp_path / "bad-cwd-out"
+    assert run_suite.execute_suite(mini_spec, bad_cwd_out, cwd=tmp_path / "missing-cwd") == 127
+    assert (bad_cwd_out / "junit.xml").is_file()
+    bad_timings = json.loads((bad_cwd_out / "timings.json").read_text(encoding="utf-8"))
+    assert bad_timings["failed_stage"] == "execute" and bad_timings["exit_code"] == 127
 
 
 def test_pypto_lib_model_runner_dry_run_shorthand_bundle_and_setup_failure(
@@ -100,32 +104,44 @@ def test_pypto_lib_model_runner_dry_run_shorthand_bundle_and_setup_failure(
     with pytest.raises(ValueError, match="declares '# ci: devices=4'"):
         run_pypto_lib_models.main(["--pypto-lib-dir", str(fake_lib), "--dry-run"])
 
-    shorthand_spec = run_pypto_lib_models.ModelSpec(
-        name="decode", script="qwen3_14b/decode_fwd.py", platform="a2a3", devices=1
-    )
-    shorthand_out = tmp_path / "shorthand-model"
+    bad_manifest = tmp_path / "bad_models.json"
+    _write(bad_manifest, '[{"name": "m1", "script": "a.py", "devices": null}]\n')
+    with pytest.raises(ValueError, match="Invalid devices=None"):
+        run_pypto_lib_models.load_model_manifest(bad_manifest)
+
+    partial_out = tmp_path / "partial-model"
     assert (
         run_pypto_lib_models._write_model_bundle(
             "pypto-lib-models",
             "a2a3",
-            shorthand_out,
-            [(shorthand_spec, "models/qwen3_14b/decode_fwd.py")],
+            partial_out,
             [
                 dict(
-                    name="decode",
+                    name="m1",
                     script="models/qwen3_14b/decode_fwd.py",
                     passed=True,
                     exit_code=0,
                     time_sec=1.5,
                     output="ok",
-                )
+                ),
+                dict(
+                    name="m2",
+                    script="models/qwen3_14b/prefill_fwd.py",
+                    passed=False,
+                    kind="error",
+                    message="launch failed",
+                    exit_code=127,
+                    time_sec=0.01,
+                    output="FileNotFoundError",
+                ),
             ],
-            1.5,
+            1.51,
+            failed_stage="execute",
         )
-        == 0
+        == 1
     )
-    col = json.loads((shorthand_out / "collected.json").read_text(encoding="utf-8"))
-    assert col["items"][0]["nodeid"] == "models/qwen3_14b/decode_fwd.py::decode"
+    partial_root = ET.parse(partial_out / "junit.xml").getroot()
+    assert partial_root.attrib["tests"] == "2" and partial_root.attrib["errors"] == "1"
 
     model_out = tmp_path / "model-reports"
     _write(model_out / "junit.xml", '<testsuite tests="1" failures="0" errors="0"/>\n')
@@ -133,9 +149,8 @@ def test_pypto_lib_model_runner_dry_run_shorthand_bundle_and_setup_failure(
         ["--pypto-lib-dir", str(tmp_path / "missing-lib"), "--output-dir", str(model_out)]
     )
     assert rc == 1
-    fail_col = json.loads((model_out / "collected.json").read_text(encoding="utf-8"))
     fail_timings = json.loads((model_out / "timings.json").read_text(encoding="utf-8"))
-    assert fail_col["stage_error"] == "setup" and fail_timings["failed_stage"] == "setup"
+    assert fail_timings["failed_stage"] == "setup"
 
 
 if __name__ == "__main__":
