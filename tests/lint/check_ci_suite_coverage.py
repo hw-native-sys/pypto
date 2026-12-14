@@ -13,7 +13,7 @@ import ast
 import itertools
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -182,6 +182,7 @@ class _ItemCtx:
     nodeid: str
     named_platforms: Mapping[str, frozenset[str]]
     errors: list[str]
+    named_exprs: Mapping[str, ast.expr] = field(default_factory=dict)
     plat_idx: int | None = None
     arity: int = 1
 
@@ -284,6 +285,20 @@ def _collect_named_platforms(
             for tgt in targets:
                 if isinstance(tgt, ast.Name):
                     bindings[tgt.id] = frozenset(found)
+    return bindings
+
+
+def _collect_named_exprs(
+    body: Sequence[ast.stmt], inherited: Mapping[str, ast.expr] | None = None
+) -> dict[str, ast.expr]:
+    bindings = dict(inherited or {})
+    for stmt in body:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    bindings[tgt.id] = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None and isinstance(stmt.target, ast.Name):
+            bindings[stmt.target.id] = stmt.value
     return bindings
 
 
@@ -415,10 +430,13 @@ def _comp_platform_bindings(
 
 
 def _inspect_param_row(
-    expr: ast.expr, ctx: _ItemCtx, bmap: Mapping[str, frozenset[str] | None]
+    expr: ast.expr,
+    ctx: _ItemCtx,
+    bmap: Mapping[str, frozenset[str] | None],
+    seen: frozenset[str] = frozenset(),
 ) -> list[_ParamRow]:
     if isinstance(expr, ast.Starred):
-        return _inspect_dimension_values(expr.value, ctx, bmap)
+        return _inspect_dimension_values(expr.value, ctx, bmap, seen)
     if _is_attr_call(expr, "pytest", "param") and isinstance(expr, ast.Call):
         return [_inspect_pytest_param(expr, bmap, ctx)]
     if ctx.plat_idx is not None:
@@ -434,12 +452,24 @@ def _inspect_param_row(
     return [_ParamRow()]
 
 
+_STATIC_SEQ_NODES = (ast.List, ast.Tuple, ast.Set, ast.GeneratorExp, ast.ListComp)
+
+
 def _inspect_dimension_values(
-    expr: ast.expr, ctx: _ItemCtx, bindings: Mapping[str, frozenset[str] | None] | None = None
+    expr: ast.expr,
+    ctx: _ItemCtx,
+    bindings: Mapping[str, frozenset[str] | None] | None = None,
+    seen: frozenset[str] = frozenset(),
 ) -> list[_ParamRow]:
     bmap: dict[str, frozenset[str] | None] = {**ctx.named_platforms, **(bindings or {})}
     loc = f"{ctx.rel_path}:{getattr(expr, 'lineno', 1)} ({ctx.nodeid})"
     if isinstance(expr, ast.Name):
+        bound_expr = ctx.named_exprs.get(expr.id) if expr.id not in seen else None
+        if bound_expr is not None and (
+            isinstance(bound_expr, _STATIC_SEQ_NODES)
+            or (isinstance(bound_expr, ast.BinOp) and isinstance(bound_expr.op, ast.Add))
+        ):
+            return _inspect_dimension_values(bound_expr, ctx, bmap, seen | {expr.id})
         if ctx.plat_idx is None:
             return [_ParamRow()]
         if expr.id in _GENERIC_PLATFORM_NAMES:
@@ -449,15 +479,19 @@ def _inspect_dimension_values(
         ctx.errors.append(f"{loc}: unresolvable platform parameter source {expr.id!r}")
         return [_ParamRow(platforms=frozenset())]
     if isinstance(expr, ast.Starred):
-        return _inspect_dimension_values(expr.value, ctx, bmap)
+        return _inspect_dimension_values(expr.value, ctx, bmap, seen)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _inspect_dimension_values(expr.left, ctx, bmap, seen)
+        right = _inspect_dimension_values(expr.right, ctx, bmap, seen)
+        return [*left, *right]
     if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
-        return [row for elt in expr.elts for row in _inspect_param_row(elt, ctx, bmap)]
+        return [row for elt in expr.elts for row in _inspect_param_row(elt, ctx, bmap, seen)]
     if isinstance(expr, (ast.GeneratorExp, ast.ListComp)):
         c_bind = _comp_platform_bindings(
             expr.generators, ctx.named_platforms, is_plat_axis=ctx.plat_idx is not None
         )
-        return _inspect_param_row(expr.elt, ctx, {**bmap, **c_bind})
-    return _inspect_param_row(expr, ctx, bmap)
+        return _inspect_param_row(expr.elt, ctx, {**bmap, **c_bind}, seen)
+    return _inspect_param_row(expr, ctx, bmap, seen)
 
 
 def _merge_plat_axis(rows: list[_ParamRow]) -> list[_ParamRow]:
@@ -477,7 +511,7 @@ def _extract_param_dimensions(decorators: Sequence[ast.expr], base_ctx: _ItemCtx
             continue
         if _is_attr_call(target, "st", "cases"):
             if rows := [r for arg in target.args for r in _inspect_dimension_values(arg, base_ctx)]:
-                dimensions.append(rows)
+                dimensions.append(list(dict.fromkeys(rows)))
         elif _marker_name_from_func(target.func) == "parametrize" and len(target.args) >= 2:
             arg0 = target.args[0]
             names = [p.strip() for p in s.split(",") if p.strip()] if (s := _const_str(arg0)) else []
@@ -491,8 +525,12 @@ def _extract_param_dimensions(decorators: Sequence[ast.expr], base_ctx: _ItemCtx
                 "tests/st/codegen/"
             )
             plat_idx = names.index("platform") if (is_st_runtime and "platform" in names) else None
-            rows = _inspect_dimension_values(
-                target.args[1], replace(base_ctx, plat_idx=plat_idx, arity=max(1, len(names)))
+            rows = list(
+                dict.fromkeys(
+                    _inspect_dimension_values(
+                        target.args[1], replace(base_ctx, plat_idx=plat_idx, arity=max(1, len(names)))
+                    )
+                )
             )
             if rows:
                 dimensions.append(
@@ -552,8 +590,10 @@ def _build_test_item(
     decorators: Sequence[ast.expr],
     named_platforms: Mapping[str, frozenset[str]],
     errors: list[str],
+    named_exprs: Mapping[str, ast.expr] | None = None,
 ) -> DiscoveredTestItem:
-    dimensions = _extract_param_dimensions(decorators, _ItemCtx(rel_path, nodeid, named_platforms, errors))
+    ctx = _ItemCtx(rel_path, nodeid, named_platforms, errors, named_exprs=named_exprs or {})
+    dimensions = _extract_param_dimensions(decorators, ctx)
     outer_unsch_all, outer_unsch_sub = False, set[str]()
     for mark in marks:
         if mark.name == "ci_unscheduled":
@@ -619,6 +659,7 @@ def discover_test_items(root: Path, errors: list[str]) -> list[DiscoveredTestIte
             continue
         mod_marks = _pytestmark_assignments(tree.body)
         mod_named = _collect_named_platforms(tree.body, _BUILTIN_NAMED_PLATFORMS)
+        mod_exprs = _collect_named_exprs(tree.body)
         before = len(discovered)
 
         def walk(
@@ -627,6 +668,7 @@ def discover_test_items(root: Path, errors: list[str]) -> list[DiscoveredTestIte
             marks: Sequence[_MarkerCall],
             decs: Sequence[ast.expr],
             named: Mapping[str, frozenset[str]],
+            exprs: Mapping[str, ast.expr],
         ) -> None:
             for node in body:
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith(
@@ -636,7 +678,7 @@ def discover_test_items(root: Path, errors: list[str]) -> list[DiscoveredTestIte
                     nid = "::".join((rel_path, *qual, node.name))
                     fn_decs = [*decs, *node.decorator_list]
                     discovered.append(
-                        _build_test_item(rel_path, nid, node.lineno, fn_marks, fn_decs, named, errors)
+                        _build_test_item(rel_path, nid, node.lineno, fn_marks, fn_decs, named, errors, exprs)
                     )
                 elif (
                     isinstance(node, ast.ClassDef)
@@ -646,11 +688,21 @@ def discover_test_items(root: Path, errors: list[str]) -> list[DiscoveredTestIte
                     dec_marks = [m for d in node.decorator_list for m in _extract_direct_markers(d)]
                     c_marks = [*marks, *_pytestmark_assignments(node.body), *dec_marks]
                     c_named = _collect_named_platforms(node.body, named)
-                    walk(node.body, (*qual, node.name), c_marks, [*decs, *node.decorator_list], c_named)
+                    c_exprs = _collect_named_exprs(node.body, exprs)
+                    walk(
+                        node.body,
+                        (*qual, node.name),
+                        c_marks,
+                        [*decs, *node.decorator_list],
+                        c_named,
+                        c_exprs,
+                    )
 
-        walk(tree.body, (), mod_marks, (), mod_named)
+        walk(tree.body, (), mod_marks, (), mod_named, mod_exprs)
         if len(discovered) == before:
-            discovered.append(_build_test_item(rel_path, rel_path, 1, mod_marks, (), mod_named, errors))
+            discovered.append(
+                _build_test_item(rel_path, rel_path, 1, mod_marks, (), mod_named, errors, mod_exprs)
+            )
     return discovered
 
 

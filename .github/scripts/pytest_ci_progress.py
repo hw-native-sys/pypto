@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections import Counter
@@ -22,13 +23,14 @@ from typing import Any, cast
 import pytest
 from _pytest.skipping import evaluate_skip_marks
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
-
-from tests.ci.bundle import write_json_file  # noqa: E402
-
 _BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
+
+
+def _write_json_file(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 _TRACKED_MARKERS = tuple("platforms ci_unscheduled skip skipif platform_xfail xfail dfx multi_card".split())
 _TIER_SKIP_SETS: dict[str, frozenset[str]] = {
     "": frozenset({"manual"}),
@@ -304,7 +306,7 @@ class _CIProgressPlugin:
         del session, exitstatus
         if self._collected_path is not None:
             ordered = [asdict(self._collected[k]) for k in sorted(self._collected)]
-            write_json_file(
+            _write_json_file(
                 self._collected_path,
                 {"suite": self._suite_name, "total_collected": len(ordered), "items": ordered},
             )

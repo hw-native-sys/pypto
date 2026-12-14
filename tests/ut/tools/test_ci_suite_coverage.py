@@ -71,6 +71,9 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
         "_A5_PLATFORMS = [pytest.param('a5sim'), pytest.param('a5')]\n"
         "@pytest.mark.parametrize('platform', _A5_PLATFORMS)\n"
         "def test_named_a5(platform):\n    pass\n"
+        "_NAMED_CASES = [pytest.param(1, marks=pytest.mark.platforms('a5'))]\n"
+        "@pytest.mark.parametrize('case', _NAMED_CASES)\n"
+        "def test_named_non_plat_cases(case):\n    pass\n"
         "@st.cases(pytest.param(1, marks=pytest.mark.platforms('a5smi')))\n"
         "def test_typo():\n    pass\n"
         "@st.cases(\n"
@@ -84,6 +87,7 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
     )
     errs = coverage_gate.check_suite_coverage(tmp_path, suites=suites, baseline=frozenset())
     assert any("test_param_plats.py::test_named_a5@a5: unscheduled" in e for e in errs)
+    assert any("test_param_plats.py::test_named_non_plat_cases@a5: unscheduled" in e for e in errs)
     assert any("unknown platform(s) ['a5smi']" in e for e in errs)
     assert any("test_param_plats.py::test_partial_row_exemption@a5: unscheduled" in e for e in errs)
     assert any("unresolvable platform expression 'dynamic_platforms()'" in e for e in errs)
@@ -148,6 +152,33 @@ def test_suite_and_model_drivers_list_dry_run_xml_sanitization_and_setup_invalid
     _, model_ledger, model_rc = aggregate_test_coverage.aggregate_reports(model_out)
     assert model_rc == 1 and model_ledger["totals"]["failed"] == 1
     assert model_ledger["suites"][0]["coverage_pct"] == 0.0
+
+    shorthand_spec = run_pypto_lib_models.ModelSpec(
+        name="decode", script="qwen3_14b/decode_fwd.py", platform="a2a3", devices=1
+    )
+    shorthand_out = tmp_path / "shorthand-model"
+    assert (
+        run_pypto_lib_models._write_model_bundle(
+            "pypto-lib-models",
+            "a2a3",
+            shorthand_out,
+            [(shorthand_spec, "models/qwen3_14b/decode_fwd.py")],
+            [
+                dict(
+                    name="decode",
+                    script="models/qwen3_14b/decode_fwd.py",
+                    passed=True,
+                    exit_code=0,
+                    time_sec=1.5,
+                    output="ok",
+                )
+            ],
+            1.5,
+        )
+        == 0
+    )
+    _, short_ledger, short_rc = aggregate_test_coverage.aggregate_reports(shorthand_out)
+    assert short_rc == 0 and short_ledger["suites"][0]["coverage_pct"] == 100.0
 
 
 def test_pytest_plugin_and_closed_loop_reconciler_handle_collection_skips_and_integrity(
@@ -228,3 +259,18 @@ def test_pytest_plugin_and_closed_loop_reconciler_handle_collection_skips_and_in
     assert rc_dup == 1 and led_dup["totals"]["executed_pass_xfail"] == 5
     assert led_dup["totals"]["duplicate_results"] == 1 and led_dup["totals"]["missing_results"] == 1
     assert led_dup["suites"][0]["coverage_pct"] == 83.3
+
+    sdir2 = tmp_path / "partial" / "job2" / "s1"
+    _write(sdir2 / "collected.json", json.dumps({"suite": "s1", "total_collected": 1, "items": items[:1]}))
+    _write(
+        sdir2 / "junit.xml",
+        '<testsuite name="s1" tests="1"><testcase classname="tests.ut.test_x" name="test_0"/></testsuite>',
+    )
+    _, led_bundle_dup, rc_bundle_dup = aggregate_test_coverage.aggregate_reports(tmp_path / "partial")
+    assert rc_bundle_dup == 1 and any(
+        "duplicate report bundles" in e for e in led_bundle_dup["integrity_errors"]
+    )
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

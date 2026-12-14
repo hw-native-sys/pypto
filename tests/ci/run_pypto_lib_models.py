@@ -129,13 +129,13 @@ def _write_model_bundle(
     suite_name: str,
     platform: str,
     out_dir: Path,
-    models: Sequence[ModelSpec],
+    resolved_models: Sequence[tuple[ModelSpec, str]],
     results: Sequence[dict[str, Any]],
     total_sec: float,
 ) -> int:
     items = [
-        dict(nodeid=f"{m.script}::{m.name}", declared_skip=False, declared_skip_reason=None, markers=[])
-        for m in models
+        dict(nodeid=f"{rel}::{m.name}", declared_skip=False, declared_skip_reason=None, markers=[])
+        for m, rel in resolved_models
     ]
     write_json_file(
         out_dir / "collected.json", {"suite": suite_name, "total_collected": len(items), "items": items}
@@ -212,7 +212,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.dry_run:
         clear_report_bundle(args.output_dir)
     try:
-        models, planned = _plan_models(args)
+        _, planned = _plan_models(args)
     except (OSError, ValueError) as exc:
         if args.dry_run:
             raise
@@ -255,7 +255,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _finalize_setup_failure(args.suite_name, args.platform, args.output_dir, exc, elapsed)
 
     elapsed = round(max(0.0, time.monotonic() - start_all), 3)
-    return _write_model_bundle(args.suite_name, args.platform, args.output_dir, models, results, elapsed)
+    resolved_models = [(m, rel) for m, rel, _ in planned]
+    return _write_model_bundle(
+        args.suite_name, args.platform, args.output_dir, resolved_models, results, elapsed
+    )
 
 
 if __name__ == "__main__":

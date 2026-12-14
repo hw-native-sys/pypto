@@ -79,14 +79,14 @@ def _has_report_files(directory: Path) -> bool:
     )
 
 
-def discover_suite_dirs(reports_dir: Path) -> dict[str, Path]:
-    """Locate suite report directories under *reports_dir* (flat or nested artifact trees)."""
+def _discover_suite_bundles(reports_dir: Path) -> tuple[dict[str, Path], list[str]]:
     if not reports_dir.is_dir():
-        return {}
+        return {}, []
     cands = ([reports_dir] if _has_report_files(reports_dir) else []) + [
         c for c in sorted(reports_dir.rglob("*")) if _has_report_files(c)
     ]
     found: dict[str, Path] = {}
+    dup_errors: list[str] = []
     for directory in cands:
         suite_name = directory.name
         for meta_file in ("timings.json", "collected.json"):
@@ -99,7 +99,18 @@ def discover_suite_dirs(reports_dir: Path) -> dict[str, Path]:
                         break
                 except (OSError, ValueError):
                     continue
-        found.setdefault(suite_name, directory)
+        if (first := found.get(suite_name)) is not None and first != directory:
+            r1 = first.relative_to(reports_dir).as_posix()
+            r2 = directory.relative_to(reports_dir).as_posix()
+            dup_errors.append(f"{suite_name}: duplicate report bundles ({r1} vs {r2})")
+        else:
+            found[suite_name] = directory
+    return found, dup_errors
+
+
+def discover_suite_dirs(reports_dir: Path) -> dict[str, Path]:
+    """Locate suite report directories under *reports_dir* (flat or nested artifact trees)."""
+    found, _ = _discover_suite_bundles(reports_dir)
     return found
 
 
@@ -284,8 +295,8 @@ def _render_coverage_and_skips(
 
 def _collect_suite_ledgers(
     reports_dir: Path, expected_suites: Sequence[str]
-) -> tuple[list[SuiteLedger], list[str]]:
-    discovered = discover_suite_dirs(reports_dir)
+) -> tuple[list[SuiteLedger], list[str], list[str]]:
+    discovered, dup_errors = _discover_suite_bundles(reports_dir)
     expected = [s.strip() for s in expected_suites if s.strip()]
     missing_suites, ledgers = list[str](), list[SuiteLedger]()
     req_files = ("collected.json", "junit.xml")
@@ -301,7 +312,7 @@ def _collect_suite_ledgers(
                 missing_suites.append(f"{name} (corrupt report: {exc})")
     if not ledgers and not missing_suites:
         missing_suites.append(f"{reports_dir.name or str(reports_dir)} (no suite reports discovered)")
-    return ledgers, missing_suites
+    return ledgers, missing_suites, dup_errors
 
 
 def aggregate_reports(
@@ -311,9 +322,9 @@ def aggregate_reports(
     strict_runtime_skips: bool = False,
 ) -> tuple[str, dict[str, Any], int]:
     """Reconcile all suite reports under *reports_dir* and return ``(markdown, ledger, exit_code)``."""
-    ledgers, missing_suites = _collect_suite_ledgers(reports_dir, expected_suites)
+    ledgers, missing_suites, dup_errors = _collect_suite_ledgers(reports_dir, expected_suites)
     undeclared = [rec for lg in ledgers for rec in lg.undeclared_skips]
-    integrity_errors = [err for lg in ledgers for err in lg.integrity_errors]
+    integrity_errors = [*dup_errors, *(err for lg in ledgers for err in lg.integrity_errors)]
     md_lines = ["## PyPTO CI Test Coverage & Integrity Summary", ""]
     if missing_suites or integrity_errors:
         problems = ", ".join(f"`{_md(m)}`" for m in [*missing_suites, *integrity_errors][:25])
