@@ -6,22 +6,16 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Unified two-phase CI pytest suite driver producing standardized report bundles.
-
-Pure Python 3.10+ standard library CLI invoked as:
-    python -m tests.ci.run_suite --suite <name> [--output-dir ...] [--dry-run] [--list]
-"""
+"""Unified two-phase CI pytest suite driver producing standardized report bundles."""
 
 import argparse
 import json
 import os
 import shlex
 import shutil
-import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
-from collections import deque
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -33,27 +27,29 @@ if str(_REPO_ROOT) not in sys.path:
 from tests.ci.diagnostics import (  # noqa: E402
     DiagnosticsReport,
     classify_command_failure,
-    format_github_annotations,
-    format_job_digest,
+    clear_report_bundle,
+    emit_console_diagnostics,
+    run_streaming_command,
+    write_json_file,
+    write_single_error_junit,
+    write_timings_json,
 )
 from tests.ci.suites import SUITES, SuiteSpec, get_suite  # noqa: E402
 
-_TIER_TO_ENV: dict[str, str] = {
-    "pr": "pr",
-    "daily": "daily",
-    "opt_in": "manual",
-}
-_TAIL_LINE_LIMIT = 400
+_TIER_TO_ENV: dict[str, str] = {"pr": "pr", "daily": "daily", "opt_in": "manual"}
+_write_fallback_junit = write_single_error_junit
 
 
 def _suite_common_pytest_args(suite: SuiteSpec) -> list[str]:
-    args: list[str] = list(suite.targets)
-    for excluded in suite.exclude_targets:
-        args.append(f"--ignore={excluded}")
+    args = [
+        *suite.targets,
+        *(f"--ignore={x}" for x in suite.exclude_targets),
+        *(f"--deselect={x}" for x in suite.deselect_targets),
+    ]
     if suite.marker_expr:
-        args.extend(["-m", suite.marker_expr])
+        args += ["-m", suite.marker_expr]
     if suite.keyword_expr:
-        args.extend(["-k", suite.keyword_expr])
+        args += ["-k", suite.keyword_expr]
     if suite.platform not in ("host", "codegen"):
         args.append(f"--platform={suite.platform}")
     if suite.codegen_only:
@@ -83,12 +79,13 @@ def build_suite_plan(
     python_exe: str | None = None,
 ) -> dict[str, Any]:
     """Construct the ordered execution stages and environment overrides for *suite*."""
-    exe = python_exe or sys.executable
-    resolved_out = out_dir.resolve()
+    if task_submit_device is not None and not task_submit_device.strip():
+        raise ValueError("--task-submit-device must not be empty when specified")
+    exe, resolved_out = python_exe or sys.executable, out_dir.resolve()
     prepared_dir = resolved_out / "prepared_cases"
     has_two_phase = suite.precompile_workers > 0 and suite.device_workers > 0
 
-    env_overrides: dict[str, str] = dict(suite.extra_env)
+    env_overrides = dict(suite.extra_env)
     env_overrides.setdefault("PYPTO_CI_TIER", _TIER_TO_ENV[suite.tier])
     if "vpto_reg_extended" in suite.prebuild_hooks:
         env_overrides["PYPTO_REG_EXTENDED_ARTIFACTS"] = str(resolved_out / "reg")
@@ -97,113 +94,75 @@ def build_suite_plan(
     stages: list[dict[str, Any]] = []
     for hook in suite.prebuild_hooks:
         cmd = _prebuild_hook_command(hook, resolved_out, exe)
-        stages.append({"stage": "prebuild", "name": hook, "cmd": cmd, "shell": shlex.join(cmd)})
+        stages.append(dict(stage="prebuild", name=hook, cmd=cmd, shell=shlex.join(cmd)))
 
-    common = _suite_common_pytest_args(suite)
+    pytest_base = [exe, "-m", "pytest", *_suite_common_pytest_args(suite)]
     merged_extra = [*suite.extra_pytest_args, *extra_pytest_args]
-
     if has_two_phase:
+        prep_flags = [f"--prepared-cases={prepared_dir}", f"--precompile-workers={suite.precompile_workers}"]
         prep_cmd = [
-            exe,
-            "-m",
-            "pytest",
-            *common,
+            *pytest_base,
             "--collect-only",
             "-q",
-            f"--prepared-cases={prepared_dir}",
-            f"--precompile-workers={suite.precompile_workers}",
+            *prep_flags,
             "--strict-case-discovery",
             *merged_extra,
         ]
-        stages.append(
-            {"stage": "prepare", "name": "prepare_cases", "cmd": prep_cmd, "shell": shlex.join(prep_cmd)}
-        )
+        stages.append(dict(stage="prepare", name="prepare_cases", cmd=prep_cmd, shell=shlex.join(prep_cmd)))
 
     exec_cmd = [
-        exe,
-        "-m",
-        "pytest",
-        *common,
-        "-p",
-        "pytest_ci_progress",
-        "--tb=short",
-        "-rfE",
-        f"--junitxml={resolved_out / 'junit.xml'}",
-        f"--ci-collected-json={resolved_out / 'collected.json'}",
-        f"--ci-diagnostics-json={resolved_out / 'diagnostics.json'}",
+        *pytest_base,
+        *"-p pytest_ci_progress --tb=short -rfE".split(),
         f"--ci-suite-name={suite.name}",
     ]
+    for flag, fname in (
+        ("junitxml", "junit.xml"),
+        ("ci-collected-json", "collected.json"),
+        ("ci-diagnostics-json", "diagnostics.json"),
+    ):
+        exec_cmd.append(f"--{flag}={resolved_out / fname}")
     if has_two_phase:
-        exec_cmd.extend([f"--prepared-cases={prepared_dir}", "--strict-case-discovery"])
+        exec_cmd += [f"--prepared-cases={prepared_dir}", "--strict-case-discovery"]
     elif suite.precompile_workers > 0:
-        exec_cmd.extend([f"--precompile-workers={suite.precompile_workers}", "--strict-case-discovery"])
-
+        exec_cmd += [f"--precompile-workers={suite.precompile_workers}", "--strict-case-discovery"]
     if suite.forked:
         exec_cmd.append("--forked")
-
     if suite.device_workers > 0:
-        exec_cmd.extend(
-            [
-                f"--device-workers={suite.device_workers}",
-                f"--cards-per-worker={suite.cards_per_worker}",
-                f"--task-queue-timeout={suite.queue_timeout_sec}",
-                f"--task-max-time={suite.max_time_sec}",
-            ]
-        )
-        if task_submit_device:
-            exec_cmd.append(f"--task-submit-device={task_submit_device}")
+        exec_cmd += [
+            f"--device-workers={suite.device_workers}",
+            f"--cards-per-worker={suite.cards_per_worker}",
+        ]
+        exec_cmd += [
+            f"--task-queue-timeout={suite.queue_timeout_sec}",
+            f"--task-max-time={suite.max_time_sec}",
+        ]
+        if task_submit_device is not None:
+            exec_cmd.append(f"--task-submit-device={task_submit_device.strip()}")
     elif suite.host_workers > 0:
-        exec_cmd.extend(["-n", str(suite.host_workers)])
-
+        exec_cmd += ["-n", str(suite.host_workers)]
     exec_cmd.extend(merged_extra)
-    stages.append({"stage": "execute", "name": suite.name, "cmd": exec_cmd, "shell": shlex.join(exec_cmd)})
+    stages.append(dict(stage="execute", name=suite.name, cmd=exec_cmd, shell=shlex.join(exec_cmd)))
 
-    return {
-        "suite": suite.name,
-        "tier": suite.tier,
-        "platform": suite.platform,
-        "output_dir": str(resolved_out),
-        "requires_torch_npu": suite.requires_torch_npu,
-        "env": env_overrides,
-        "commands": stages,
-    }
+    plan: dict[str, Any] = dict(
+        suite=suite.name, tier=suite.tier, platform=suite.platform, output_dir=str(resolved_out)
+    )
+    plan.update(requires_torch_npu=suite.requires_torch_npu, env=env_overrides, commands=stages)
+    return plan
 
 
 def _build_subprocess_env(plan_env: dict[str, str]) -> dict[str, str]:
     env = os.environ.copy()
-    scripts_dir = str(_REPO_ROOT / ".github" / "scripts")
-    root_dir = str(_REPO_ROOT)
     existing_py = env.get("PYTHONPATH", "")
-    parts = [scripts_dir, root_dir, *([existing_py] if existing_py else [])]
+    parts = [
+        str(_REPO_ROOT / ".github" / "scripts"),
+        str(_REPO_ROOT),
+        *([existing_py] if existing_py else []),
+    ]
     env["PYTHONPATH"] = ":".join(parts)
     for key, val in plan_env.items():
-        if key == "PYPTO_CI_TIER" and env.get("PYPTO_CI_TIER"):
-            continue
-        env[key] = val
+        if not (key == "PYPTO_CI_TIER" and env.get("PYPTO_CI_TIER")):
+            env[key] = val
     return env
-
-
-def _run_streaming(cmd: Sequence[str], env: dict[str, str], cwd: Path) -> tuple[int, str, float]:
-    start = time.monotonic()
-    tail: deque[str] = deque(maxlen=_TAIL_LINE_LIMIT)
-    with subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    ) as proc:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            tail.append(line)
-        code = proc.wait()
-    elapsed = round(max(0.0, time.monotonic() - start), 3)
-    return code, "".join(tail), elapsed
 
 
 def parse_slowest_junit_items(junit_path: Path, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -216,47 +175,15 @@ def parse_slowest_junit_items(junit_path: Path, *, limit: int = 20) -> list[dict
         return []
     items: list[dict[str, Any]] = []
     for elem in root.iter("testcase"):
-        classname = elem.attrib.get("classname", "")
-        name = elem.attrib.get("name", "")
+        classname, name = elem.attrib.get("classname", ""), elem.attrib.get("name", "")
         try:
             duration = float(elem.attrib.get("time", "0") or 0.0)
         except ValueError:
             duration = 0.0
         nodeid = f"{classname}::{name}" if classname else name
-        items.append(
-            {
-                "nodeid": nodeid,
-                "classname": classname,
-                "name": name,
-                "time_sec": round(duration, 4),
-            }
-        )
+        items.append(dict(nodeid=nodeid, classname=classname, name=name, time_sec=round(duration, 4)))
     items.sort(key=lambda item: (-item["time_sec"], item["nodeid"]))
     return items[:limit]
-
-
-def _write_fallback_junit(
-    junit_path: Path, suite_name: str, stage: str, message: str, elapsed: float
-) -> None:
-    testsuite = ET.Element(
-        "testsuite",
-        {
-            "name": suite_name,
-            "tests": "1",
-            "failures": "0",
-            "errors": "1",
-            "skipped": "0",
-            "time": f"{elapsed:.3f}",
-        },
-    )
-    testcase = ET.SubElement(
-        testsuite,
-        "testcase",
-        {"classname": f"ci.{suite_name}", "name": stage, "time": f"{elapsed:.3f}"},
-    )
-    err = ET.SubElement(testcase, "error", {"message": f"{stage} stage failed"})
-    err.text = message[-4000:]
-    junit_path.write_text(ET.tostring(testsuite, encoding="unicode") + "\n", encoding="utf-8")
 
 
 def _ensure_artifacts_after_run(
@@ -269,17 +196,17 @@ def _ensure_artifacts_after_run(
     stage_elapsed: float,
 ) -> tuple[DiagnosticsReport, bool]:
     """Guarantee ``collected.json``, ``junit.xml``, and ``diagnostics.json`` exist on disk."""
-    collected_path = out_dir / "collected.json"
-    junit_path = out_dir / "junit.xml"
-    diag_path = out_dir / "diagnostics.json"
-
+    collected_path, junit_path, diag_path = (
+        out_dir / "collected.json",
+        out_dir / "junit.xml",
+        out_dir / "diagnostics.json",
+    )
     if not collected_path.is_file():
-        collected_path.write_text(
-            json.dumps({"suite": suite.name, "total_collected": 0, "items": []}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        col_payload: dict[str, Any] = {"suite": suite.name, "total_collected": 0, "items": []}
+        if exit_code != 0:
+            col_payload["stage_error"] = failed_stage or "execute"
+        write_json_file(collected_path, col_payload)
 
-    wrote_fallback_diag = False
     report: DiagnosticsReport | None = None
     if diag_path.is_file():
         try:
@@ -287,65 +214,45 @@ def _ensure_artifacts_after_run(
         except (OSError, ValueError, KeyError):
             report = None
 
-    if report is None:
-        wrote_fallback_diag = True
+    wrote_fallback = report is None or (
+        exit_code != 0 and report.total_failures == 0 and failed_cmd is not None
+    )
+    if wrote_fallback:
         if exit_code != 0 and failed_cmd is not None:
-            report = classify_command_failure(
-                suite.name,
-                failed_cmd,
-                exit_code,
-                tail_output,
-                nodeid=f"{suite.name}::{failed_stage or 'execute'}",
-                repo_root=_REPO_ROOT,
+            nid = f"{suite.name}::{failed_stage or 'execute'}"
+            fallback = classify_command_failure(
+                suite.name, failed_cmd, exit_code, tail_output, nodeid=nid, repo_root=_REPO_ROOT
             )
+            if report is None:
+                report = fallback
+            else:
+                report.clusters.extend(fallback.clusters)
         else:
             report = DiagnosticsReport(suite=suite.name)
-        diag_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
-    elif exit_code != 0 and report.total_failures == 0 and failed_cmd is not None:
-        wrote_fallback_diag = True
-        fallback = classify_command_failure(
-            suite.name,
-            failed_cmd,
-            exit_code,
-            tail_output,
-            nodeid=f"{suite.name}::{failed_stage or 'execute'}",
-            repo_root=_REPO_ROOT,
-        )
-        for cluster in fallback.clusters:
-            report.clusters.append(cluster)
-        diag_path.write_text(json.dumps(report.to_dict(), indent=2) + "\n", encoding="utf-8")
+        write_json_file(diag_path, report.to_dict())
 
     if not junit_path.is_file() and exit_code != 0:
         _write_fallback_junit(junit_path, suite.name, failed_stage or "execute", tail_output, stage_elapsed)
-
-    return report, wrote_fallback_diag
+    assert report is not None
+    return report, wrote_fallback
 
 
 def format_suites_table() -> str:
     """Format all registered suites as an aligned plain-text table."""
     rows: list[tuple[str, str, str, str, str]] = []
     for spec in SUITES.values():
-        if spec.device_workers > 0:
-            workers = f"dev={spec.device_workers}x{spec.cards_per_worker}"
-        elif spec.host_workers > 0:
-            workers = f"host={spec.host_workers}"
-        else:
-            workers = "serial"
+        workers = (
+            f"dev={spec.device_workers}x{spec.cards_per_worker}"
+            if spec.device_workers > 0
+            else (f"host={spec.host_workers}" if spec.host_workers > 0 else "serial")
+        )
         tag = " (supp)" if spec.is_supplementary else ""
         rows.append((spec.name + tag, spec.tier, spec.platform, workers, ", ".join(spec.targets[:3])))
-
     headers = ("Suite", "Tier", "Platform", "Workers", "Primary Targets")
-    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(4)]
-    header_line = (
-        f"{headers[0]:<{widths[0]}}  {headers[1]:<{widths[1]}}  "
-        f"{headers[2]:<{widths[2]}}  {headers[3]:<{widths[3]}}  {headers[4]}"
-    )
-    sep_line = "-" * len(header_line)
-    body = [
-        f"{r[0]:<{widths[0]}}  {r[1]:<{widths[1]}}  {r[2]:<{widths[2]}}  {r[3]:<{widths[3]}}  {r[4]}"
-        for r in rows
-    ]
-    return "\n".join([header_line, sep_line, *body])
+    w = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(4)]
+    hdr = "  ".join(f"{headers[i]:<{w[i]}}" for i in range(4)) + f"  {headers[4]}"
+    body = ["  ".join(f"{r[i]:<{w[i]}}" for i in range(4)) + f"  {r[4]}" for r in rows]
+    return "\n".join([hdr, "-" * len(hdr), *body])
 
 
 def execute_suite(
@@ -358,112 +265,66 @@ def execute_suite(
     """Execute *suite* through prebuild, preparation, execution, and artifact finalization."""
     resolved_out = out_dir.resolve()
     resolved_out.mkdir(parents=True, exist_ok=True)
-    for stale_name in ("collected.json", "junit.xml", "timings.json", "diagnostics.json"):
-        (resolved_out / stale_name).unlink(missing_ok=True)
+    clear_report_bundle(resolved_out)
     shutil.rmtree(resolved_out / "prepared_cases", ignore_errors=True)
     if "vpto_reg_extended" in suite.prebuild_hooks:
         (resolved_out / "reg").mkdir(parents=True, exist_ok=True)
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
 
     plan = build_suite_plan(
-        suite,
-        resolved_out,
-        task_submit_device=task_submit_device,
-        extra_pytest_args=extra_pytest_args,
+        suite, resolved_out, task_submit_device=task_submit_device, extra_pytest_args=extra_pytest_args
     )
-    env = _build_subprocess_env(plan["env"])
-
-    prebuild_sec = 0.0
-    prepare_sec = 0.0
-    execute_sec = 0.0
+    env, stage_sec = _build_subprocess_env(plan["env"]), {"prebuild": 0.0, "prepare": 0.0, "execute": 0.0}
     total_start = time.monotonic()
-    exit_code = 0
-    failed_stage: str | None = None
-    failed_cmd: list[str] | None = None
-    last_output = ""
-    last_elapsed = 0.0
+    exit_code, failed_stage, failed_cmd, last_out, last_elapsed = 0, None, None, "", 0.0
 
     for step in plan["commands"]:
-        stage = str(step["stage"])
-        cmd = list(step["cmd"])
+        stage, cmd = str(step["stage"]), list(step["cmd"])
         print(f"[ci:{suite.name}] Stage '{stage}': {step['shell']}", flush=True)
-        code, output, elapsed = _run_streaming(cmd, env, _REPO_ROOT)
-        if stage == "prebuild":
-            prebuild_sec = round(prebuild_sec + elapsed, 3)
-        elif stage == "prepare":
-            prepare_sec = round(prepare_sec + elapsed, 3)
-        else:
-            execute_sec = round(execute_sec + elapsed, 3)
-
+        code, output, elapsed = run_streaming_command(cmd, env=env, cwd=_REPO_ROOT)
+        bucket = stage if stage in stage_sec else "execute"
+        stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
         if code != 0:
-            exit_code = code
-            failed_stage = stage
-            failed_cmd = cmd
-            last_output = output
-            last_elapsed = elapsed
+            exit_code, failed_stage, failed_cmd, last_out, last_elapsed = code, stage, cmd, output, elapsed
             break
 
     total_sec = round(max(0.0, time.monotonic() - total_start), 3)
     report, wrote_fallback = _ensure_artifacts_after_run(
-        suite,
-        resolved_out,
-        failed_stage,
-        failed_cmd,
-        exit_code,
-        last_output,
-        last_elapsed,
+        suite, resolved_out, failed_stage, failed_cmd, exit_code, last_out, last_elapsed
     )
-
-    timings = {
-        "suite": suite.name,
-        "platform": suite.platform,
-        "tier": suite.tier,
-        "prebuild_sec": prebuild_sec,
-        "prepare_sec": prepare_sec,
-        "execute_sec": execute_sec,
-        "total_sec": total_sec,
-        "exit_code": exit_code,
-        "slowest_items": parse_slowest_junit_items(resolved_out / "junit.xml", limit=20),
-    }
-    (resolved_out / "timings.json").write_text(json.dumps(timings, indent=2) + "\n", encoding="utf-8")
-
+    slowest = parse_slowest_junit_items(resolved_out / "junit.xml", limit=20)
+    write_timings_json(
+        resolved_out / "timings.json",
+        suite.name,
+        suite.platform,
+        suite.tier,
+        exit_code,
+        slowest,
+        stage_sec=stage_sec,
+        total_sec=total_sec,
+        failed_stage=failed_stage,
+    )
     if wrote_fallback:
-        print(format_job_digest(report), flush=True)
-        if os.environ.get("GITHUB_ACTIONS") == "true" and report.total_failures > 0:
-            annotations = format_github_annotations(report)
-            if annotations:
-                print(annotations, flush=True)
-
+        emit_console_diagnostics(report)
     return exit_code
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for listing, dry-running, or executing a declarative CI suite."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", help="Registered suite name from tests/ci/suites.py")
-    parser.add_argument("--output-dir", type=Path, default=None, help="Report output directory")
-    parser.add_argument("--dry-run", action="store_true", help="Print planned commands as JSON and exit 0")
-    parser.add_argument("--list", action="store_true", help="Print registered suites table and exit 0")
-    parser.add_argument(
-        "--task-submit-device",
-        default=None,
-        help="Optional value forwarded to --task-submit-device for device suites",
-    )
-    parser.add_argument(
-        "--extra-pytest-arg",
-        action="append",
-        default=[],
-        help="Additional argument forwarded to pytest (repeatable)",
-    )
+    parser.add_argument("--suite")
+    parser.add_argument("--output-dir", type=Path, default=None)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--list", action="store_true")
+    parser.add_argument("--task-submit-device", default=None)
+    parser.add_argument("--extra-pytest-arg", action="append", default=[])
     args = parser.parse_args(argv)
 
     if args.list:
         print(format_suites_table())
         return 0
-
     if not args.suite:
         parser.error("--suite is required unless --list is specified")
-
     try:
         suite = get_suite(args.suite)
     except KeyError as exc:
@@ -479,12 +340,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(plan, indent=2))
         return 0
-
     return execute_suite(
-        suite,
-        out_dir,
-        task_submit_device=args.task_submit_device,
-        extra_pytest_args=args.extra_pytest_arg,
+        suite, out_dir, task_submit_device=args.task_submit_device, extra_pytest_args=args.extra_pytest_arg
     )
 
 

@@ -10,18 +10,18 @@
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import warnings
 from collections import Counter
 from collections.abc import Generator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from time import monotonic as _monotonic
 from typing import Any, cast
 
 import pytest
+from _pytest.skipping import evaluate_skip_marks
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -31,19 +31,17 @@ from tests.ci.diagnostics import (  # noqa: E402
     DiagnosticsReport,
     format_github_annotations,
     format_job_digest,
+    write_json_file,
 )
 
 _BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
-_TRACKED_MARKERS = (
-    "platforms",
-    "ci_unscheduled",
-    "skip",
-    "skipif",
-    "platform_xfail",
-    "xfail",
-    "dfx",
-    "multi_card",
-)
+_TRACKED_MARKERS = tuple("platforms ci_unscheduled skip skipif platform_xfail xfail dfx multi_card".split())
+_TIER_SKIP_SETS: dict[str, frozenset[str]] = {
+    "": frozenset({"manual"}),
+    "pr": frozenset({"daily", "manual", "quarantine"}),
+    "daily": frozenset({"manual", "quarantine"}),
+    "manual": frozenset({"quarantine"}),
+}
 
 
 def _group_name(nodeid: str) -> str:
@@ -80,35 +78,63 @@ def _resolve_opt_path(config: pytest.Config, opt_name: str, env_name: str) -> Pa
     return Path(text) if text else None
 
 
-def _resolve_suite_name(config: pytest.Config) -> str:
-    raw = cast(Any, config).getoption("ci_suite_name", default=None) or os.environ.get("PYPTO_CI_SUITE_NAME")
-    text = str(raw).strip() if raw else ""
-    return text or "pytest"
+def _count_configured_devices(raw: str) -> int:
+    count = 0
+    for token in raw.split(","):
+        part = token.strip()
+        lo_s, sep, hi_s = part.partition("-")
+        if sep and lo_s.strip().isdigit() and hi_s.strip().isdigit() and int(lo_s) <= int(hi_s):
+            count += int(hi_s) - int(lo_s) + 1
+        elif part.isdigit():
+            count += 1
+    return count
+
+
+def _active_item_platforms(item: pytest.Item, *, codegen_only: bool) -> set[str]:
+    callspec = getattr(item, "callspec", None)
+    params: dict[str, Any] = callspec.params if callspec else {}
+    plat = params.get("platform") or params.get("_st_platform")
+    if not plat:
+        raw_cli = cast(Any, item.config).getoption("--platform", default=None)
+        tokens = [t.strip() for t in raw_cli.split(",") if t.strip()] if isinstance(raw_cli, str) else []
+        plat = tokens[0] if tokens else "a2a3"
+    return {str(plat), *(["codegen"] if codegen_only else [])}
+
+
+def _effective_harness_skip_reason(item: pytest.Item) -> str | None:
+    codegen_only = bool(cast(Any, item.config).getoption("--codegen-only", default=False))
+    skipped_tiers = _TIER_SKIP_SETS.get(os.environ.get("PYPTO_CI_TIER", "").strip(), frozenset({"manual"}))
+    active_plats = _active_item_platforms(item, codegen_only=codegen_only)
+    for mark in item.iter_markers(name="ci_unscheduled"):
+        tier = mark.kwargs["tier"] if "tier" in mark.kwargs else (mark.args[0] if mark.args else None)
+        if not isinstance(tier, str) or tier not in skipped_tiers:
+            continue
+        if "platforms" in mark.kwargs:
+            raw_p = mark.kwargs["platforms"]
+            if not (active_plats & ({raw_p} if isinstance(raw_p, str) else set(raw_p))):
+                continue
+        return f"ci_unscheduled ({tier}): {str(mark.kwargs.get('reason') or tier).strip()}"
+    if codegen_only and any(item.iter_markers(name="dfx")):
+        return "dfx: --codegen-only skips device execution"
+    if not codegen_only and (mc := item.get_closest_marker("multi_card")) is not None:
+        wanted = mc.kwargs.get("n") or (mc.args[0] if mc.args else None)
+        if isinstance(wanted, int) and not isinstance(wanted, bool) and wanted >= 2:
+            avail = _count_configured_devices(
+                str(cast(Any, item.config).getoption("--device", default="0") or "0")
+            )
+            if avail < wanted:
+                return f"multi_card: needs {wanted} devices, run has {avail}"
+    return None
 
 
 def _extract_item_skip_meta(item: pytest.Item) -> tuple[bool, str | None, list[str]]:
     """Inspect declared markers on *item* and return ``(declared_skip, reason, markers)``."""
-    found_markers: list[str] = []
-    reason: str | None = None
-    declared = False
-    codegen_only = bool(cast(Any, item.config).getoption("--codegen-only", default=False))
-
-    for name in _TRACKED_MARKERS:
-        marks = list(item.iter_markers(name=name))
-        if not marks:
-            continue
-        found_markers.append(name)
-        mark = marks[0]
-        if name in ("skip", "skipif", "ci_unscheduled", "xfail", "platform_xfail", "multi_card") or (
-            name == "dfx" and codegen_only
-        ):
-            declared = True
-            if reason is None:
-                kw_reason = mark.kwargs.get("reason")
-                pos_reason = mark.args[0] if (name == "skip" and mark.args) else None
-                raw_reason = kw_reason or pos_reason or name
-                reason = f"{name}: {raw_reason}" if raw_reason != name else name
-    return declared, reason, found_markers
+    found = [name for name in _TRACKED_MARKERS if any(item.iter_markers(name=name))]
+    if (skip_info := evaluate_skip_marks(item)) is not None:
+        return True, ((skip_info.reason or "").strip() or "skip"), found
+    if (harness_reason := _effective_harness_skip_reason(item)) is not None:
+        return True, harness_reason, found
+    return False, None, found
 
 
 def _report_traceback_text(report: pytest.TestReport | pytest.CollectReport) -> str:
@@ -125,14 +151,6 @@ class _CollectedEntry:
     declared_skip: bool = False
     declared_skip_reason: str | None = None
     markers: list[str] = field(default_factory=lambda: list[str]())
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "nodeid": self.nodeid,
-            "declared_skip": self.declared_skip,
-            "declared_skip_reason": self.declared_skip_reason,
-            "markers": list(self.markers),
-        }
 
 
 @dataclass
@@ -160,14 +178,13 @@ class _CIWorkerMarkerPlugin:
         self, item: pytest.Item, call: pytest.CallInfo[Any]
     ) -> Generator[None, Any, None]:
         outcome: Any = yield
-        if call.when != "setup":
-            return
-        rep = cast(pytest.TestReport, outcome.get_result())
-        declared, reason, markers = _extract_item_skip_meta(item)
-        if declared:
-            rep.user_properties.append(("ci_declared_skip", reason or "declared"))
-        if markers:
-            rep.user_properties.append(("ci_markers", ",".join(markers)))
+        if call.when == "setup":
+            rep = cast(pytest.TestReport, outcome.get_result())
+            declared, reason, markers = _extract_item_skip_meta(item)
+            if declared:
+                rep.user_properties.append(("ci_declared_skip", reason or "declared"))
+            if markers:
+                rep.user_properties.append(("ci_markers", ",".join(markers)))
 
 
 class _CIProgressPlugin:
@@ -179,14 +196,14 @@ class _CIProgressPlugin:
         diagnostics_path: Path | None,
         collected_path: Path | None,
     ) -> None:
-        self._config, self._groups = config, dict[str, _Group]()
-        self._collect_only = collect_only
-        self._diagnostics_path = diagnostics_path
-        self._collected_path = collected_path
-        self._suite_name = _resolve_suite_name(config)
+        raw_suite = cast(Any, config).getoption("ci_suite_name", default=None) or os.environ.get(
+            "PYPTO_CI_SUITE_NAME"
+        )
+        self._config, self._groups, self._collect_only = config, dict[str, _Group](), collect_only
+        self._diagnostics_path, self._collected_path = diagnostics_path, collected_path
+        self._suite_name = (str(raw_suite).strip() if raw_suite else "") or "pytest"
         self._diagnostics = DiagnosticsReport(suite=self._suite_name)
-        self._collected = dict[str, _CollectedEntry]()
-        self._failed_recorded = set[str]()
+        self._collected, self._failed_recorded = dict[str, _CollectedEntry](), set[str]()
         self._recorded = self._in_summary = False
         self._total = self._done_groups = 0
         self._start = self._last_emit = _monotonic()
@@ -212,26 +229,19 @@ class _CIProgressPlugin:
     def _record_ids(self, nodeids: Sequence[str]) -> None:
         for nid in nodeids:
             self._collected.setdefault(nid, _CollectedEntry(nodeid=nid))
-        if self._recorded or self._collect_only:
-            return
-        self._recorded = True
-        for nid in nodeids:
-            gname = _group_name(nid)
-            self._groups.setdefault(gname, _Group(gname)).total += 1
-            self._total += 1
-        self._last_emit = _monotonic()
+        if not self._recorded and not self._collect_only:
+            self._recorded = True
+            for nid in nodeids:
+                gname = _group_name(nid)
+                self._groups.setdefault(gname, _Group(gname)).total += 1
+                self._total += 1
+            self._last_emit = _monotonic()
 
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, config: pytest.Config, items: list[pytest.Item]) -> None:
         del config
         for item in items:
-            declared, reason, markers = _extract_item_skip_meta(item)
-            self._collected[item.nodeid] = _CollectedEntry(
-                nodeid=item.nodeid,
-                declared_skip=declared,
-                declared_skip_reason=reason,
-                markers=markers,
-            )
+            self._collected[item.nodeid] = _CollectedEntry(item.nodeid, *_extract_item_skip_meta(item))
         self._record_ids([it.nodeid for it in items])
 
     @pytest.hookimpl(optionalhook=True)
@@ -244,11 +254,7 @@ class _CIProgressPlugin:
             nid = report.nodeid or "<collection>"
             if nid not in self._failed_recorded:
                 self._failed_recorded.add(nid)
-                self._diagnostics.record_failure(
-                    nid,
-                    _report_traceback_text(report),
-                    repo_root=_REPO_ROOT,
-                )
+                self._diagnostics.record_failure(nid, _report_traceback_text(report), repo_root=_REPO_ROOT)
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_report_teststatus(
@@ -256,12 +262,10 @@ class _CIProgressPlugin:
     ) -> Generator[None, Any, Any]:
         del config
         res: Any = yield
-        if (
-            not self._collect_only
-            and not self._in_summary
-            and not isinstance(report, pytest.CollectReport)
-            and isinstance(res, tuple)
-        ):
+        suppress = (
+            not self._collect_only and not self._in_summary and not isinstance(report, pytest.CollectReport)
+        )
+        if suppress and isinstance(res, tuple):
             seq = cast(tuple[Any, ...], res)
             return (seq[0], "", "") if len(seq) == 3 and getattr(report, "when", None) else seq
         return res
@@ -270,28 +274,19 @@ class _CIProgressPlugin:
         entry = self._collected.setdefault(report.nodeid, _CollectedEntry(nodeid=report.nodeid))
         for key, val in getattr(report, "user_properties", ()):
             if key == "ci_declared_skip" and isinstance(val, str):
-                entry.declared_skip = True
-                entry.declared_skip_reason = entry.declared_skip_reason or val
+                entry.declared_skip, entry.declared_skip_reason = True, (entry.declared_skip_reason or val)
             elif key == "ci_markers" and isinstance(val, str) and not entry.markers:
                 entry.markers = [part for part in val.split(",") if part]
-
-    def _record_test_failure(self, report: pytest.TestReport) -> None:
-        nid = report.nodeid
-        key = nid if report.when in ("setup", "call") else f"{nid}::teardown"
-        if report.when == "teardown" and nid in self._failed_recorded:
-            return
-        if key not in self._failed_recorded:
-            self._failed_recorded.add(key)
-            self._diagnostics.record_failure(
-                nid,
-                _report_traceback_text(report),
-                repo_root=_REPO_ROOT,
-            )
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         self._sync_report_meta(report)
         if report.failed:
-            self._record_test_failure(report)
+            key = report.nodeid if report.when in ("setup", "call") else f"{report.nodeid}::teardown"
+            if key not in self._failed_recorded:
+                self._failed_recorded.add(key)
+                self._diagnostics.record_failure(
+                    report.nodeid, _report_traceback_text(report), repo_root=_REPO_ROOT
+                )
         if self._collect_only:
             return
         now, nid, gname = _monotonic(), report.nodeid, _group_name(report.nodeid)
@@ -301,8 +296,10 @@ class _CIProgressPlugin:
             if report.failed:
                 is_setup = report.when == "setup"
                 grp.outcomes[nid] = "err" if is_setup else "fail"
-                label, suffix = ("ERROR ", " (setup)") if is_setup else ("FAILED", "")
-                self._emit(f"{label} [{gname}] {nid}{suffix}", red=True)
+                self._emit(
+                    f"{'ERROR ' if is_setup else 'FAILED'} [{gname}] {nid}{' (setup)' if is_setup else ''}",
+                    red=True,
+                )
             elif report.skipped:
                 grp.outcomes[nid] = "xfail" if hasattr(report, "wasxfail") else "skip"
             elif report.when == "call" and report.passed:
@@ -314,33 +311,28 @@ class _CIProgressPlugin:
             if grp.outcomes.get(nid) != "fail":
                 grp.outcomes[nid] = "err" if is_td else "fail"
         elif nid not in grp.outcomes:
-            state = ("xfail" if hasattr(report, "wasxfail") else "skip") if report.skipped else "pass"
-            grp.outcomes[nid] = state
+            grp.outcomes[nid] = (
+                ("xfail" if hasattr(report, "wasxfail") else "skip") if report.skipped else "pass"
+            )
         grp.finished.add(nid)
-        grp.end, done = now, len(grp.finished)
-        self._maybe_emit_progress(grp, gname, done, now)
+        grp.end = now
+        self._maybe_emit_progress(grp, gname, len(grp.finished), now)
 
     def _maybe_emit_progress(self, grp: _Group, gname: str, done: int, now: float) -> None:
         num_g = max(1, len(self._groups))
         gw, nw = len(str(num_g)), max(14, *(len(n) for n in self._groups))
         tot_done = sum(len(g.finished) for g in self._groups.values())
         if not grp.reported and grp.total > 0 and done >= grp.total:
-            grp.reported = True
-            self._done_groups += 1
+            grp.reported, self._done_groups, self._last_emit = True, self._done_groups + 1, now
             bar, pct = _bar_pct(tot_done, self._total)
-            self._emit(
-                f"[{self._done_groups:>{gw}}/{num_g:>{gw}}] {bar} {pct:3d}%  "
-                f"{gname:<{nw}}  {_counts_str(grp.counts())}  ({grp.elapsed(now):.1f}s)"
-            )
-            self._last_emit = now
+            prefix = f"[{self._done_groups:>{gw}}/{num_g:>{gw}}] {bar} {pct:3d}%"
+            self._emit(f"{prefix}  {gname:<{nw}}  {_counts_str(grp.counts())}  ({grp.elapsed(now):.1f}s)")
         elif (now - self._last_emit) >= _HEARTBEAT_SEC and tot_done < self._total:
+            self._last_emit = now
             bar, pct = _bar_pct(tot_done, self._total)
             agg = sum((g.counts() for g in self._groups.values()), Counter[str]())
-            self._emit(
-                f"[{'.' * gw}/{num_g:>{gw}}] {bar} {pct:3d}%  "
-                f"{'running...':<{nw}}  {_counts_str(agg)}  ({now - self._start:.1f}s)"
-            )
-            self._last_emit = now
+            prefix = f"[{'.' * gw}/{num_g:>{gw}}] {bar} {pct:3d}%  {'running...':<{nw}}"
+            self._emit(f"{prefix}  {_counts_str(agg)}  ({now - self._start:.1f}s)")
 
     def pytest_warning_recorded(
         self,
@@ -355,40 +347,26 @@ class _CIProgressPlugin:
         w_file = str(warning_message.filename or (location[0] if location else "<unknown>"))
         w_line = int(warning_message.lineno or (location[1] if location else 0))
         self._diagnostics.record_warning(
-            w_type,
-            w_file,
-            w_line,
-            str(warning_message.message),
-            repo_root=_REPO_ROOT,
+            w_type, w_file, w_line, str(warning_message.message), repo_root=_REPO_ROOT
         )
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         del session, exitstatus
         if self._collected_path is not None:
-            self._collected_path.parent.mkdir(parents=True, exist_ok=True)
-            ordered = [self._collected[k].to_dict() for k in sorted(self._collected)]
-            payload = {
-                "suite": self._suite_name,
-                "total_collected": len(ordered),
-                "items": ordered,
-            }
-            self._collected_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        if self._diagnostics_path is not None:
-            self._diagnostics_path.parent.mkdir(parents=True, exist_ok=True)
-            self._diagnostics_path.write_text(
-                json.dumps(self._diagnostics.to_dict(), indent=2) + "\n",
-                encoding="utf-8",
+            ordered = [asdict(self._collected[k]) for k in sorted(self._collected)]
+            write_json_file(
+                self._collected_path,
+                {"suite": self._suite_name, "total_collected": len(ordered), "items": ordered},
             )
-        should_print_digest = self._diagnostics.total_failures > 0 or (
+        if self._diagnostics_path is not None:
+            write_json_file(self._diagnostics_path, self._diagnostics.to_dict())
+        if self._diagnostics.total_failures > 0 or (
             self._diagnostics_path is not None and not self._collect_only
-        )
-        if should_print_digest:
-            digest = format_job_digest(self._diagnostics)
-            for line in digest.splitlines():
+        ):
+            for line in format_job_digest(self._diagnostics).splitlines():
                 self._emit(line)
             if os.environ.get("GITHUB_ACTIONS") == "true" and self._diagnostics.total_failures > 0:
-                annotations = format_github_annotations(self._diagnostics)
-                if annotations:
+                if annotations := format_github_annotations(self._diagnostics):
                     sys.stdout.write(annotations + "\n")
                     sys.stdout.flush()
 
@@ -405,47 +383,27 @@ class _CIProgressPlugin:
                 done, cnt = max(len(g.finished), len(g.outcomes)), g.counts()
                 tot_done, tot_items, agg = tot_done + done, tot_items + max(g.total, done), agg + cnt
                 terminalreporter.write_line(self._summary_line(g.name, done, g.total, cnt, g.elapsed(now)))
-            elapsed = max(0.0, now - self._start)
-            terminalreporter.write_line(self._summary_line("TOTAL", tot_done, tot_items, agg, elapsed))
+            terminalreporter.write_line(
+                self._summary_line("TOTAL", tot_done, tot_items, agg, max(0.0, now - self._start))
+            )
         return (yield)
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
     group = parser.getgroup("ci-progress", "CI progress and structured diagnostics")
-    group.addoption(
-        "--ci-diagnostics-json",
-        action="store",
-        default=None,
-        dest="ci_diagnostics_json",
-        help="Write clustered root-cause diagnostics and deduplicated warnings to JSON.",
-    )
-    group.addoption(
-        "--ci-collected-json",
-        action="store",
-        default=None,
-        dest="ci_collected_json",
-        help="Write collected item inventory and declared skip reasons to JSON.",
-    )
-    group.addoption(
-        "--ci-suite-name",
-        action="store",
-        default=None,
-        dest="ci_suite_name",
-        help="Logical CI suite name recorded in diagnostics and collected JSON outputs.",
-    )
+    group.addoption("--ci-diagnostics-json", action="store", default=None, dest="ci_diagnostics_json")
+    group.addoption("--ci-collected-json", action="store", default=None, dest="ci_collected_json")
+    group.addoption("--ci-suite-name", action="store", default=None, dest="ci_suite_name")
 
 
 def pytest_configure(config: pytest.Config) -> None:
     collect_only = bool(cast(Any, config).getoption("collectonly", default=False))
     diagnostics_path = _resolve_opt_path(config, "ci_diagnostics_json", "PYPTO_CI_DIAGNOSTICS_JSON")
     collected_path = _resolve_opt_path(config, "ci_collected_json", "PYPTO_CI_COLLECTED_JSON")
-
     if hasattr(config, "workerinput"):
         if (diagnostics_path is not None or collected_path is not None) and not collect_only:
             config.pluginmanager.register(_CIWorkerMarkerPlugin(), "_ci_progress_worker")
-        return
-
-    if not collect_only or diagnostics_path is not None or collected_path is not None:
+    elif not collect_only or diagnostics_path is not None or collected_path is not None:
         plugin = _CIProgressPlugin(
             config,
             collect_only=collect_only,
