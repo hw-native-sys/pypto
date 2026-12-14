@@ -10,6 +10,7 @@
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,47 +24,86 @@ ROOT = Path(__file__).resolve().parents[3]
 def test_distributed_job_routes_and_propagates_failure(
     tmp_path: Path, has_suite: bool, exit_code: int
 ) -> None:
-    """Run the actual workflow shell with recording substitutes for execution."""
+    """Run the composite suite action with the A5 distributed workflow inputs and recording substitutes."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci-a5-distributed.yml").read_text())
     steps = workflow["jobs"]["onboard-tests-a5-distributed"]["steps"]
-    command = next(step["run"] for step in steps if "-m pytest" in step.get("run", ""))
+    suite_step = next(step for step in steps if step.get("uses") == "./.github/actions/run-ci-suite")
+    inputs = suite_step["with"]
+    assert inputs["checkout-path"] == "a5-dist-checkout"
+    assert inputs["suite"] == "st-a5-dist-optin"
+    assert inputs["task-submit-device"] == "auto"
+    assert inputs["placeholder-if-missing"] == "tests/st/distributed/test_l3_urma_async.py"
+    assert inputs["kill-orphaned-tasks"] == "true"
+
+    action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
+    execute_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "execute")
+
     checkout = tmp_path / "a5-dist-checkout"
     checkout.mkdir()
     (checkout / "activate.sh").touch()
     if has_suite:
-        # Simulate a future test checkout; this file exists only under tmp_path.
-        # The recording task-submit below never executes its empty contents.
         suite = checkout / "tests/st/distributed/test_l3_urma_async.py"
         suite.parent.mkdir(parents=True)
         suite.touch()
+
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "commands.log"
-    for name in ["python", "task-submit"]:
-        executable = bin_dir / name
-        executable.write_text(
-            f'#!/bin/bash\nprintf "%s %s\\n" "{name}" "$*" >> "$COMMAND_LOG"\nexit {exit_code}\n'
-        )
-        executable.chmod(0o755)
+    python_wrapper = bin_dir / "python"
+    python_wrapper.write_text(
+        "#!/bin/bash\n"
+        'printf "python %s\\n" "$*" >> "$COMMAND_LOG"\n'
+        'if [[ "$1" == "-m" && "$2" == "tests.ci.run_suite" ]]; then\n'
+        f'  exec "{sys.executable}" "$@"\n'
+        "fi\n"
+        f"exit {exit_code}\n"
+    )
+    python_wrapper.chmod(0o755)
+    pytest_stub = tmp_path / "site" / "pytest.py"
+    pytest_stub.parent.mkdir()
+    pytest_stub.write_text(
+        "import os, subprocess, sys\n"
+        "if any(a.startswith('--device-workers=') for a in sys.argv[1:]):\n"
+        "    res = subprocess.run(\n"
+        "        ['task-submit', '--device', 'auto', '--device-num', '2', "
+        "'--timeout', '3600', '--max-time', '1800', '--run', ' '.join(sys.argv[1:])],\n"
+        "        check=False,\n"
+        "    )\n"
+        "    raise SystemExit(res.returncode)\n"
+        f"raise SystemExit({exit_code})\n"
+    )
+    task_submit = bin_dir / "task-submit"
+    task_submit.write_text(
+        f'#!/bin/bash\nprintf "task-submit %s\\n" "$*" >> "$COMMAND_LOG"\nexit {exit_code}\n'
+    )
+    task_submit.chmod(0o755)
+
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", command],
+        ["bash", "-e", "-o", "pipefail", "-c", execute_script],
         cwd=checkout,
         env={
             **os.environ,
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PYTHONPATH": f"{pytest_stub.parent}:{ROOT}",
             "GITHUB_WORKSPACE": str(tmp_path),
             "COMMAND_LOG": str(log),
+            "SUITE_NAME": inputs["suite"],
+            "OUTPUT_DIR": f"build/ci/{inputs['suite']}",
+            "TASK_SUBMIT_DEVICE_IN": inputs["task-submit-device"],
+            "PLACEHOLDER_IF_MISSING": inputs["placeholder-if-missing"],
         },
         capture_output=True,
         text=True,
         check=False,
     )
-    assert result.returncode == exit_code, result.stderr
+    assert result.returncode == exit_code, result.stdout + result.stderr
     executed = log.read_text()
     if has_suite:
+        assert "python -m tests.ci.run_suite --suite st-a5-dist-optin" in executed
         assert "task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800" in executed
         assert "tests/st/distributed/test_l3_urma_async.py" in executed
         assert "test_ci_placeholder.py" not in executed
+        assert (checkout / "build/ci/st-a5-dist-optin/ascend").is_dir()
     else:
         assert "python -m pytest tests/lint/test_ci_placeholder.py" in executed
         assert "task-submit" not in executed

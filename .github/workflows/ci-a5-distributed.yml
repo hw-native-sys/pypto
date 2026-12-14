@@ -148,44 +148,16 @@ jobs:
           unset-ring: 'true'
           toolchain: bundle
 
-      - name: Run distributed tests
-        id: distributed
+      - name: Run A5 distributed suite
         timeout-minutes: 70
-        run: |
-          source activate.sh
-          # Select tests from the pinned PR checkout, including suites added by the PR.
-          if [ -f tests/st/distributed/test_l3_urma_async.py ]; then
-            LOGDIR="$GITHUB_WORKSPACE/a5-dist-checkout/outputs/urma_async/ascend"
-            mkdir -p "$LOGDIR"
-            export ASCEND_PROCESS_LOG_PATH="$LOGDIR"
-            # The runner allocates two connected cards. The suite skips P=4 cases.
-            # --timeout includes queueing, while --max-time caps execution.
-            # No --forked: JIT compilation can leave a child waiting past the timeout.
-            task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800 \
-              --run "cd $GITHUB_WORKSPACE/a5-dist-checkout && source activate.sh && python -m pytest \
-                tests/st/distributed/test_l3_urma_async.py \
-                -v --platform=a5 --device=\$TASK_DEVICE --durations=0 \
-                --junitxml=$GITHUB_WORKSPACE/a5-dist-checkout/ci-distributed-junit.xml"
-          else
-            python -m pytest tests/lint/test_ci_placeholder.py -v \
-              --junitxml=ci-distributed-junit.xml
-          fi
-
-      - name: Upload distributed test results
-        if: always() && (steps.distributed.outcome == 'success' || steps.distributed.outcome == 'failure')
-        uses: actions/upload-artifact@v4
-        with:
-          name: a5-distributed-${{ github.run_id }}-${{ github.run_attempt }}
-          if-no-files-found: warn
-          path: |
-            a5-dist-checkout/ci-distributed-junit.xml
-            a5-dist-checkout/outputs/urma_async/ascend/**
-
-      - name: Kill orphaned task-submit tasks
-        if: always()
-        uses: ./.github/actions/kill-orphaned-tasks
+        uses: ./.github/actions/run-ci-suite
         with:
           checkout-path: a5-dist-checkout
+          suite: st-a5-dist-optin
+          task-submit-device: auto
+          placeholder-if-missing: tests/st/distributed/test_l3_urma_async.py
+          artifact-name: a5-distributed-${{ github.run_id }}-${{ github.run_attempt }}
+          kill-orphaned-tasks: 'true'
 
   result:
     concurrency:

@@ -584,19 +584,26 @@ def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkey
 def test_a5_workflow_runs_both_suites_in_one_allocation(
     tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
 ):
+    import dataclasses  # noqa: PLC0415
+
+    from tests.ci import run_suite  # noqa: PLC0415
+    from tests.ci.suites import SUITES  # noqa: PLC0415
+
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
     job = workflow["jobs"]["onboard-tests-a5"]
-    steps = job["steps"]
-    (onboard,) = [step for step in steps if "--device-workers=" in step.get("run", "")]
-    for prepare in ("prepare", "reg-extended-build"):
-        assert next(i for i, step in enumerate(steps) if step.get("id") == prepare) < steps.index(onboard)
+    (suite_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert suite_step["with"]["suite"] == "st-a5-onboard"
+    assert suite_step["with"]["task-submit-device"] == "auto"
+    assert suite_step["with"]["kill-orphaned-tasks"] == "true"
 
-    # Run the workflow body through real pytest/xdist/forked with a tiny mixed suite.
+    base_spec = SUITES["st-a5-onboard"]
+    plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
+    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+
+    # Run the registered st-a5-onboard execution contract through real pytest/xdist/forked.
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
     (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
-    for name in ("vf", "reg", "cases", "vpto"):
-        (tmp_path / name).mkdir()
-    (tmp_path / "cases/prepared.json").write_text("[]")
+    (tmp_path / "vpto").mkdir()
     (tmp_path / "test_ops.py").write_text(
         "import os\nfrom pathlib import Path\ndef test_operator(test_config, tmp_path):\n"
         "    assert tmp_path.is_relative_to(Path(__file__).resolve().parent)\n"
@@ -614,26 +621,23 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
     monkeypatch.setenv("TASK_DEVICE", "")
     monkeypatch.setenv("IDS", "7,2")
-    monkeypatch.setenv("A5_DEVICE_WORKERS", "2")
-    monkeypatch.setenv("A5_TEST_PATHS", "test_ops.py\nvpto")
-    monkeypatch.setenv("A5_TEST_FILTER", job["env"]["A5_TEST_FILTER"])
-    monkeypatch.setenv("OUTPUT", str(tmp_path))
-    # The workflow invokes python by name after sourcing activate.sh.
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", onboard["run"]],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=90,
+
+    mini_a5_spec = dataclasses.replace(
+        base_spec,
+        targets=("test_ops.py", "vpto"),
+        precompile_workers=0,
+        device_workers=2,
+        prebuild_hooks=(),
     )
-    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    out_dir = tmp_path / "ci-out"
+    rc = run_suite.execute_suite(mini_a5_spec, out_dir, task_submit_device="auto", cwd=tmp_path)
+    assert rc == pytest.ExitCode.TESTS_FAILED
     assert fake_device_queue.read_text().splitlines() == [
         "--device auto --device-num 2 --timeout 7200 --max-time 3600 --run"
     ]
-    report = tmp_path / "vf/junit.xml"
-    assert report.read_bytes() == (tmp_path / "reg/junit.xml").read_bytes()
+    report = out_dir / "junit.xml"
+    assert report.is_file() and (out_dir / "timings.json").is_file()
     cases = {node.attrib["name"]: node.find("failure") for node in ET.parse(report).iter("testcase")}
     assert set(cases) == {"test_operator", "test_persistent", "test_reg_extended_onboard"}
     assert cases["test_operator"] is None and cases["test_persistent"] is None

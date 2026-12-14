@@ -217,7 +217,7 @@ pytest tests/st/ -v --forked -k "matmul"
 pytest tests/st/ -v --forked -k "not matmul"
 
 # Run tests with specific marker
-pytest tests/st/ -v --forked -m "device_batch"
+pytest tests/st/ -v --forked -m "dfx"
 
 # Filter by parametrized platform id (works because variants are
 # named after the platform, e.g. ``test_foo[a5sim]``)

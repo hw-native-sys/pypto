@@ -9,11 +9,14 @@
 """Unit tests for the declarative CI suite registry, report bundle IO, and unified suite/model runners."""
 
 import json
+import os
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -42,6 +45,8 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
     assert (
         SUITES["st-a2a3-torch-npu"].forked is True and SUITES["st-a2a3-torch-npu"].requires_torch_npu is True
     )
+    assert dict(SUITES["st-a2a3-torch-npu"].extra_env)["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+    assert SUITES["ut-ptoas-sim"].prebuild_hooks == ("verify_sim_toolchain",)
     with pytest.raises(KeyError, match="Unknown CI suite"):
         get_suite("nonexistent-suite")
 
@@ -151,6 +156,92 @@ def test_pypto_lib_model_runner_dry_run_shorthand_bundle_and_setup_failure(
     assert rc == 1
     fail_timings = json.loads((model_out / "timings.json").read_text(encoding="utf-8"))
     assert fail_timings["failed_stage"] == "setup"
+
+
+def test_suite_env_isolation_clang_probe_and_composite_action(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_bin = tmp_path / "user-bin"
+    toolchain_bin = tmp_path / "toolchain" / "bin"
+    user_bin.mkdir()
+    toolchain_bin.mkdir(parents=True)
+    for directory in (user_bin, toolchain_bin):
+        ptoas_exe = directory / "ptoas"
+        ptoas_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        ptoas_exe.chmod(0o755)
+    env = {
+        "PATH": f"{user_bin}:{toolchain_bin}:/usr/bin:/bin",
+        "PYPTO_TOOLCHAIN": str(tmp_path / "toolchain"),
+        "PTOAS_ROOT": "/stale/ptoas",
+    }
+    empty_ptoas = tmp_path / "empty-ptoas"
+    run_suite._isolate_no_ptoas_env(env, empty_ptoas)
+    assert env["PTOAS_ROOT"] == str(empty_ptoas) and empty_ptoas.is_dir()
+    assert env["PATH"].split(":") == [str(toolchain_bin), "/usr/bin", "/bin"]
+
+    # Legacy pre-opaque-pointer clang on PATH is masked via a symlink shim when no modern clang exists.
+    legacy_bin = tmp_path / "legacy-bin"
+    legacy_bin.mkdir()
+    bad_clang = legacy_bin / "clang"
+    bad_clang.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    bad_clang.chmod(0o755)
+    helper_tool = legacy_bin / "helper-tool"
+    helper_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    helper_tool.chmod(0o755)
+    monkeypatch.setattr(run_suite.glob, "glob", lambda _pat: [])
+    probed_path, created = run_suite._probe_opaque_pointer_clang_path(
+        {"PATH": str(legacy_bin)}, temp_root=tmp_path
+    )
+    assert len(created) == 1
+    assert not (Path(probed_path) / "clang").exists()
+    assert (Path(probed_path) / "helper-tool").is_symlink()
+
+    sim_plan = run_suite.build_suite_plan(SUITES["ut-ptoas-sim"], tmp_path / "sim-out")
+    assert [step["stage"] for step in sim_plan["commands"]] == ["prebuild", "execute"]
+    assert sim_plan["commands"][0]["name"] == "verify_sim_toolchain"
+
+    dist_plan = run_suite.build_suite_plan(SUITES["st-a5-dist-optin"], tmp_path / "dist-out")
+    assert dist_plan["env"]["ASCEND_PROCESS_LOG_PATH"] == str((tmp_path / "dist-out").resolve() / "ascend")
+
+    # Verify run-ci-suite/action.yml rejects path traversal and enforces DEVICE_ID on 'runner'.
+    action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
+    meta_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "meta")
+    exec_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "execute")
+
+    gh_out = tmp_path / "gh_output"
+    gh_out.touch()
+    bad_meta = subprocess.run(
+        ["bash", "-c", meta_script],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(gh_out),
+            "SUITE_NAME": "ut-host",
+            "OUTPUT_DIR_IN": "../escape",
+            "ARTIFACT_NAME_IN": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_meta.returncode != 0 and "checkout-relative" in bad_meta.stdout
+
+    (tmp_path / "activate.sh").touch()
+    missing_dev = subprocess.run(
+        ["bash", "-c", exec_script],
+        cwd=tmp_path,
+        env={
+            **os.environ,
+            "SUITE_NAME": "st-a2a3-shard-a",
+            "OUTPUT_DIR": "build/ci/st-a2a3-shard-a",
+            "TASK_SUBMIT_DEVICE_IN": "runner",
+            "PLACEHOLDER_IF_MISSING": "",
+            "DEVICE_ID": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_dev.returncode != 0 and "DEVICE_ID is empty" in missing_dev.stdout
 
 
 if __name__ == "__main__":

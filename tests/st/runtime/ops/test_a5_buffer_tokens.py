@@ -113,7 +113,10 @@ def test_matrix_fix_slot_reuse(case_run):
 @st.cases(_token_case(1, stage_l1=True), _token_case(2, stage_l1=True))
 def test_l1_staging_slot_reuse(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return
     assert case_run.work_dir is not None
     (kernel,) = (case_run.work_dir / "kernels" / "aic").glob("*.cpp")
@@ -216,7 +219,10 @@ def _assert_alternating_ub_addresses(pto):
 @st.cases(_vector_token_case(1), _vector_token_case(2))
 def test_vector_slot_reuse(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return  # The inline harness does not publish a compiled artifact.
     assert case_run.work_dir is not None
     (kernel,) = (case_run.work_dir / "kernels" / "aiv").glob("*.cpp")

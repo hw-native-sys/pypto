@@ -96,6 +96,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         keyword_expr="test_cpu_sim_target or tcvt_",
         require_ptoas=True,
         host_workers=16,
+        prebuild_hooks=("verify_sim_toolchain",),
         is_supplementary=True,
     ),
     SuiteSpec(
@@ -151,6 +152,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         forked=True,
         device_workers=1,
         requires_torch_npu=True,
+        extra_env=(("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),),
     ),
     SuiteSpec(
         name="st-a2a3-dist",

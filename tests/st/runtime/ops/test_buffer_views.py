@@ -76,7 +76,10 @@ def _make_source(dtype: torch.dtype) -> torch.Tensor:
 def test_public_buffer_views(case_run, request):
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -299,7 +302,10 @@ def _reinterpret_window_golden(tensors):
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Static Buffer views default to a2/a3.")
 def test_default_static_buffer_windows(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -601,7 +607,10 @@ def _dynamic_golden(tensors: dict[str, torch.Tensor], *, kind: str) -> dict[str,
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Dynamic Vec Buffer rollout is limited to a2/a3.")
 def test_default_dynamic_buffer_windows(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -746,7 +755,10 @@ def _dynamic_state_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.T
 @pytest.mark.platforms("a2a3", "a2a3sim", reason="Dynamic Buffer state rollout is limited to a2/a3.")
 def test_default_dynamic_buffer_state(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)

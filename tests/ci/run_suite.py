@@ -9,11 +9,15 @@
 """Unified two-phase CI pytest suite driver producing standardized report bundles."""
 
 import argparse
+import ctypes
+import glob
 import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
@@ -63,6 +67,14 @@ def _prebuild_hook_command(hook: str, out_dir: Path, python_exe: str) -> list[st
             "--build",
             str(out_dir / "reg"),
         ]
+    if hook == "verify_sim_toolchain":
+        return [
+            python_exe,
+            "-c",
+            "import shutil, simpler_setup, subprocess; "
+            "assert shutil.which('g++-15'), 'g++-15 not found on PATH'; "
+            "subprocess.run(['g++-15', '--version'], check=True)",
+        ]
     raise ValueError(f"Unknown prebuild hook {hook!r}")
 
 
@@ -87,6 +99,8 @@ def build_suite_plan(
     if "vpto_reg_extended" in suite.prebuild_hooks:
         env_overrides["PYPTO_REG_EXTENDED_ARTIFACTS"] = str(resolved_out / "reg")
         env_overrides["PYPTO_VPTO_RUNTIME_OUTPUT"] = str(resolved_out / "vf")
+    if suite.name == "st-a5-dist-optin":
+        env_overrides.setdefault("ASCEND_PROCESS_LOG_PATH", str(resolved_out / "ascend"))
 
     stages: list[dict[str, Any]] = []
     for hook in suite.prebuild_hooks:
@@ -212,6 +226,93 @@ def format_suites_table() -> str:
     return "\n".join([hdr, "-" * len(hdr), *body])
 
 
+_OPAQUE_PTR_PROBE_IR = (
+    "define void @f(ptr %p) {\n  %v = load i32, ptr %p\n  store i32 %v, ptr %p\n  ret void\n}\n"
+)
+
+
+def _isolate_no_ptoas_env(env: dict[str, str], empty_ptoas_dir: Path) -> None:
+    """Point ``PTOAS_ROOT`` at an empty dir and strip unpinned ``ptoas`` dirs from ``PATH``."""
+    empty_ptoas_dir.mkdir(parents=True, exist_ok=True)
+    env["PTOAS_ROOT"] = str(empty_ptoas_dir)
+    toolchain_root = env.get("PYPTO_TOOLCHAIN") or env.get("_PYPTO_TOOLCHAIN") or ""
+    kept: list[str] = []
+    for entry in env.get("PATH", "").split(":"):
+        if not entry:
+            continue
+        in_toolchain = bool(toolchain_root and entry.startswith(f"{toolchain_root}/"))
+        if entry not in ("/bin", "/usr/bin", "/usr/local/bin") and not in_toolchain:
+            cand = Path(entry) / "ptoas"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                continue
+        kept.append(entry)
+    env["PATH"] = ":".join(kept)
+
+
+def _clang_supports_opaque_ptr(exe: str, env: dict[str, str]) -> bool:
+    with tempfile.TemporaryDirectory() as td:
+        ll_path, so_path = Path(td) / "p.ll", Path(td) / "p.so"
+        ll_path.write_text(_OPAQUE_PTR_PROBE_IR, encoding="utf-8")
+        res = subprocess.run(
+            [exe, "-shared", "-fPIC", "-O2", str(ll_path), "-o", str(so_path)],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        try:
+            fn = ctypes.CDLL(str(so_path)).f
+            val = ctypes.c_int32(42)
+            fn(ctypes.byref(val))
+            return val.value == 42
+        except OSError:
+            return False
+
+
+def _probe_opaque_pointer_clang_path(
+    env: dict[str, str], *, temp_root: Path | None = None
+) -> tuple[str, list[Path]]:
+    """Ensure ``clang`` on ``PATH`` supports LLVM 15+ opaque pointers, or mask legacy ``clang``."""
+    raw_path = env.get("PATH", "")
+    cur = shutil.which("clang", path=raw_path)
+    if cur and _clang_supports_opaque_ptr(cur, env):
+        return raw_path, []
+
+    base_tmp = str(temp_root) if temp_root is not None else (env.get("RUNNER_TEMP") or None)
+    candidates: list[str | None] = [shutil.which(f"clang-{v}", path=raw_path) for v in range(21, 14, -1)]
+    for tidy in ("clang-tidy-18", "clang-tidy"):
+        found = shutil.which(tidy, path=raw_path)
+        if found:
+            candidates.append(str(Path(found).resolve().parent / "clang"))
+    for pat in ("/usr/lib/llvm-*/bin/clang", "/usr/local/*llvm*/bin/clang", "/opt/*llvm*/bin/clang"):
+        candidates.extend(sorted(glob.glob(pat), reverse=True))
+    conda = env.get("CONDA_ROOT", "")
+    if conda:
+        candidates.extend([f"{conda}/bin/clang", *glob.glob(f"{conda}/envs/*/bin/clang")])
+
+    for cand in dict.fromkeys(candidates):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            wrap_dir = Path(tempfile.mkdtemp(prefix="pypto-clang-wrap-", dir=base_tmp))
+            wrap = wrap_dir / "clang"
+            wrap.write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(cand)} "$@"\n', encoding="utf-8")
+            wrap.chmod(0o755)
+            if _clang_supports_opaque_ptr(str(wrap), env):
+                return f"{wrap_dir}:{raw_path}" if raw_path else str(wrap_dir), [wrap_dir]
+            shutil.rmtree(wrap_dir, ignore_errors=True)
+
+    if not cur:
+        return raw_path, []
+    bad_real = os.path.realpath(os.path.dirname(cur))
+    shim_dir = Path(tempfile.mkdtemp(prefix="pypto-no-legacy-clang-", dir=base_tmp))
+    for entry in os.listdir(bad_real):
+        if entry != "clang":
+            os.symlink(os.path.join(bad_real, entry), shim_dir / entry)
+    parts = [str(shim_dir) if p and os.path.realpath(p) == bad_real else p for p in raw_path.split(":")]
+    return ":".join(dict.fromkeys(p for p in parts if p)), [shim_dir]
+
+
 def execute_suite(
     suite: SuiteSpec,
     out_dir: Path,
@@ -228,32 +329,48 @@ def execute_suite(
     if "vpto_reg_extended" in suite.prebuild_hooks:
         (resolved_out / "reg").mkdir(parents=True, exist_ok=True)
         (resolved_out / "vf").mkdir(parents=True, exist_ok=True)
+    if suite.name == "st-a5-dist-optin":
+        (resolved_out / "ascend").mkdir(parents=True, exist_ok=True)
 
     plan = build_suite_plan(
         suite, resolved_out, task_submit_device=task_submit_device, extra_pytest_args=extra_pytest_args
     )
     base_env = _build_subprocess_env(plan["env"])
+    cleanup_dirs: list[Path] = []
+    if suite.platform in ("host", "codegen") and not suite.require_ptoas:
+        empty_ptoas = resolved_out / ".empty_ptoas"
+        _isolate_no_ptoas_env(base_env, empty_ptoas)
+        cleanup_dirs.append(empty_ptoas)
+    elif suite.name == "ut-ptoas":
+        probed_path, clang_dirs = _probe_opaque_pointer_clang_path(base_env)
+        base_env["PATH"] = probed_path
+        cleanup_dirs.extend(clang_dirs)
+
     stage_sec = {"prebuild": 0.0, "prepare": 0.0, "execute": 0.0}
     total_start = time.monotonic()
     exit_code, failed_stage, last_out, last_elapsed = 0, None, "", 0.0
 
-    for step in plan["commands"]:
-        stage, cmd = str(step["stage"]), list(step["cmd"])
-        stage_env = dict(base_env)
-        if stage == "execute":
-            stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
-        print(f"[ci:{suite.name}] Stage '{stage}': {step['shell']}", flush=True)
-        stage_t0 = time.monotonic()
-        try:
-            code, output, elapsed = run_streaming_command(cmd, env=stage_env, cwd=cwd or _REPO_ROOT)
-        except OSError as exc:
-            code, output = 127, f"{type(exc).__name__}: {exc}"
-            elapsed = round(max(0.0, time.monotonic() - stage_t0), 3)
-        bucket = stage if stage in stage_sec else "execute"
-        stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
-        if code != 0:
-            exit_code, failed_stage, last_out, last_elapsed = code, stage, output, elapsed
-            break
+    try:
+        for step in plan["commands"]:
+            stage, cmd = str(step["stage"]), list(step["cmd"])
+            stage_env = dict(base_env)
+            if stage == "execute":
+                stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
+            print(f"[ci:{suite.name}] Stage '{stage}': {step['shell']}", flush=True)
+            stage_t0 = time.monotonic()
+            try:
+                code, output, elapsed = run_streaming_command(cmd, env=stage_env, cwd=cwd or _REPO_ROOT)
+            except OSError as exc:
+                code, output = 127, f"{type(exc).__name__}: {exc}"
+                elapsed = round(max(0.0, time.monotonic() - stage_t0), 3)
+            bucket = stage if stage in stage_sec else "execute"
+            stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
+            if code != 0:
+                exit_code, failed_stage, last_out, last_elapsed = code, stage, output, elapsed
+                break
+    finally:
+        for d in cleanup_dirs:
+            shutil.rmtree(d, ignore_errors=True)
 
     total_sec = round(max(0.0, time.monotonic() - total_start), 3)
     _ensure_artifacts_after_run(suite, resolved_out, failed_stage, exit_code, last_out, last_elapsed)

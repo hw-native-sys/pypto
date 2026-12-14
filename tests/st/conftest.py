@@ -939,16 +939,6 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "device_batch: auto-applied to tests that execute via test_runner.run "
-        "(PTOTestCase) — compile/golden card-free, device run batched through "
-        "task-submit. Tests WITHOUT it call the device directly (@pl.jit / "
-        "config=test_config) and must run in-process. CI selects them with "
-        "`-m device_batch` (batched step) vs `-m 'not device_batch'` (in-process "
-        "step); the split is by fixture usage, so new tests self-classify with no "
-        "ci.yml change.",
-    )
-    config.addinivalue_line(
-        "markers",
         "multi_card(n): the test needs n devices. Declared rather than checked in the "
         "body, so the requirement is visible to selection: `-m multi_card` routes these "
         "to the job that borrows enough cards, and the single-card steps deselect them "
@@ -1500,25 +1490,6 @@ def pytest_make_collect_report(collector: pytest.Collector):
         yield
         return
     yield from _run_under_collection_guard(Path(str(collector_path)))
-
-
-def pytest_itemcollected(item):
-    """Auto-classify each test into the batched (A) vs in-process (B) execute path.
-
-    The discriminator is fixture usage, resolved at collection time — so a new
-    test needs no ci.yml edit to be routed correctly, and a file mixing both
-    styles is split per-test:
-
-    - Uses the ``test_runner`` fixture (``test_runner.run(PTOTestCase)``) → mark
-      ``device_batch``: the harness pre-compiles it card-free and runs its device
-      step through the batched task-submit pipeline.
-    - Otherwise (direct ``@pl.jit`` kernel call / ``config=test_config``, or no
-      device at all) → left unmarked: CI runs it in-process via
-      ``-m 'not device_batch'`` (one task-submit card session), which is the only
-      correct path for a synchronous direct-device call.
-    """
-    if isinstance(item, pytest.Function) and "test_runner" in getattr(item, "fixturenames", ()):
-        item.add_marker("device_batch")
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:

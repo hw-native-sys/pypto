@@ -276,7 +276,10 @@ def _make_config(kind: str) -> torch.Tensor:
 def test_public_buffer_control_flow(case_run, request):
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)

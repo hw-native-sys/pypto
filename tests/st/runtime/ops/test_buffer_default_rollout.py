@@ -249,7 +249,10 @@ def test_default_recipe_device_results(case_run, request):
 
 def _assert_buffer_result(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
         receipt = case_run.work_dir / "buffer_ir.msgpack"
         if not case_run.case.get_enable_buffer_ir():

@@ -156,6 +156,16 @@ inputs:
       host at a time, allowing higher parallelism than normal job steps.
     required: false
     default: '32'
+  with-torch-npu:
+    description: >-
+      When 'true', install pinned torch-npu into the job venv, build and cache
+      the optional pypto._torch_npu CMake extension under $CI_CACHE_ROOT/wheels
+      (flock-serialized across concurrent jobs on the same host), and export
+      TORCH_DEVICE_BACKEND_AUTOLOAD=0 in activate.sh so importing torch stays
+      device-free until a test explicitly imports torch_npu. Requires
+      needs-device='true' and install-toolchain='true'.
+    required: false
+    default: 'false'
 
 runs:
   using: composite
@@ -173,8 +183,20 @@ runs:
         PTO_ISA_COMMIT_IN: ${{ inputs.pto-isa-commit }}
         PIP_CACHE_NAME: ${{ inputs.pip-cache-name }}
         TOOLCHAIN_IN: ${{ inputs.toolchain }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         set -uo pipefail
+        case "$WITH_TORCH_NPU" in
+          true|false) ;;
+          *)
+            echo "::error::with-torch-npu must be 'true' or 'false', got '$WITH_TORCH_NPU'"
+            exit 1
+            ;;
+        esac
+        if [ "$WITH_TORCH_NPU" = "true" ] && { [ "$NEEDS_DEVICE" != "true" ] || [ "$INSTALL_TOOLCHAIN" != "true" ]; }; then
+          echo "::error::with-torch-npu=true requires needs-device=true and install-toolchain=true"
+          exit 1
+        fi
         # A device job that installs the toolchain must have a pto-isa commit to
         # pin; fail here rather than clone HEAD or leave ccache mis-namespaced.
         if [ "$INSTALL_TOOLCHAIN" = "true" ] && [ -z "$PTO_ISA_COMMIT_IN" ]; then
@@ -337,6 +359,7 @@ runs:
       env:
         NEEDS_DEVICE: ${{ inputs.needs-device }}
         UNSET_RING: ${{ inputs.unset-ring }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
         # Part of the runner's provisioning contract, like having task-submit
         # on PATH: the host provides a conda env under this name.
         CONDA_ENV: py310
@@ -412,6 +435,9 @@ runs:
         if [ "$UNSET_RING" = "true" ]; then
           printf '%s\n' 'unset PTO2_RING_HEAP PTO2_RING_TASK_WINDOW PTO2_RING_DEP_POOL' >> activate.sh
         fi
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          printf '%s\n' 'export TORCH_DEVICE_BACKEND_AUTOLOAD=0' >> activate.sh
+        fi
 
     - name: Enter the toolchain bundle + per-job venv + write activate.sh
       if: ${{ inputs.toolchain == 'bundle' }}
@@ -423,6 +449,7 @@ runs:
       env:
         NEEDS_DEVICE: ${{ inputs.needs-device }}
         UNSET_RING: ${{ inputs.unset-ring }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         # Assert what this build needs rather than a bundle version, so the
         # fleet can be upgraded without editing this file. ccache >= 4.8 is a
@@ -622,6 +649,9 @@ runs:
         EOF
         if [ "$UNSET_RING" = "true" ]; then
           printf '%s\n' 'unset PTO2_RING_HEAP PTO2_RING_TASK_WINDOW PTO2_RING_DEP_POOL' >> activate.sh
+        fi
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          printf '%s\n' 'export TORCH_DEVICE_BACKEND_AUTOLOAD=0' >> activate.sh
         fi
 
         # Prove the file works before ten minutes of building depend on it. This
@@ -834,6 +864,7 @@ runs:
         PTO_ISA_COMMIT: ${{ inputs.pto-isa-commit }}
         RUNTIME_TARGETS: ${{ inputs.runtime-targets }}
         WHEEL_BUILD_PARALLEL_LEVEL: ${{ inputs.wheel-build-parallel-level }}
+        WITH_TORCH_NPU: ${{ inputs.with-torch-npu }}
       run: |
         source activate.sh
         rm -rf ./build ./_skbuild ./runtime/build ./runtime/_skbuild
@@ -1263,6 +1294,112 @@ runs:
           python -c "import pypto, simpler; print('env OK:', pypto.__file__)"
         else
           python -c "import pypto; print('env OK:', pypto.__file__)"
+        fi
+
+        if [ "$WITH_TORCH_NPU" = "true" ]; then
+          TORCH_NPU_PIN='torch-npu==2.10.0.post2'
+          TORCH_VER="$(python -c 'import importlib.metadata as m; print(m.version("torch"))')"
+          if [ "${PYPTO_USE_UV:-false}" = "true" ]; then
+            uv pip install \
+              --extra-index-url https://download.pytorch.org/whl/cpu \
+              --index-strategy unsafe-best-match \
+              "torch==${TORCH_VER}" "$TORCH_NPU_PIN"
+          else
+            pip install \
+              --extra-index-url https://download.pytorch.org/whl/cpu \
+              "torch==${TORCH_VER}" "$TORCH_NPU_PIN"
+          fi
+          PYPTO_PKG_DIR="$(python -c 'import pathlib, pypto; print(pathlib.Path(pypto.__file__).resolve().parent)')"
+          NANOBIND_CMAKE_DIR="$(python -m nanobind --cmake_dir)"
+          torch_npu_inputs="$(python -c 'import importlib.metadata as m; print(" ".join(f"{n}=={m.version(n)}" for n in ("torch", "torch-npu", "nanobind", "cmake", "ninja")))')"
+          torch_npu_inputs_id="$(printf '%s' "$torch_npu_inputs" | sha256sum | cut -c1-12)"
+          _tn_cann="$(basename "$(readlink -f "${CANN_ROOT:-}")" 2>/dev/null || echo unknown)"
+          _tn_cann_info="$(ls "${CANN_ROOT:-}"/*-linux/ascend_toolkit_install.info 2>/dev/null | head -1)"
+          if [ -n "$_tn_cann_info" ]; then
+            _tn_cann="$_tn_cann-$(sha256sum "$_tn_cann_info" | cut -c1-12)"
+          fi
+          torch_npu_key="torch-npu-${pypto_tree}-${simpler_tree}-${abi_tag}-${toolchain_id}-${_tn_cann}-g${debug_level}-t${torch_npu_inputs_id}-e${cache_epoch}"
+          torch_npu_slot="$wheel_cache/$torch_npu_key"
+
+          build_torch_npu_so() {  # <dest-dir> <parallel-level>
+            _dest="$1"
+            _jobs="$2"
+            _bdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-torch-npu-XXXXXX")" || return 1
+            rm -f python/pypto/_torch_npu*.so
+            if ! cmake -S . -B "$_bdir" -G Ninja \
+                 -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+                 -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON \
+                 -DPYPTO_DEBUG_INFO_LEVEL="$debug_level" \
+                 -DPYPTO_BUILD_TORCH_NPU=ON \
+                 -DPython_EXECUTABLE="$(command -v python)" \
+                 -Dnanobind_DIR="$NANOBIND_CMAKE_DIR" ||
+               ! cmake --build "$_bdir" --target _torch_npu --parallel "$_jobs" ||
+               ! ls python/pypto/_torch_npu*.so >/dev/null 2>&1; then
+              rm -rf "$_bdir" python/pypto/_torch_npu*.so
+              return 1
+            fi
+            cp -f python/pypto/_torch_npu*.so "$_dest/" || {
+              rm -rf "$_bdir" python/pypto/_torch_npu*.so
+              return 1
+            }
+            rm -rf "$_bdir" python/pypto/_torch_npu*.so
+          }
+
+          ensure_torch_npu_slot() {  # <slot-dir>
+            [ "$cache_ready" = true ] || return 1
+            [ -f "$1/.ok" ] && return 0
+            _lock="$wheel_cache/.lock-$(basename "$1")"
+            touch "$_lock" 2>/dev/null || return 1
+            exec 9>"$_lock"
+            if ! flock -w 1800 9; then
+              echo "::warning::wheel cache: lock wait timed out for $(basename "$1")"
+              return 1
+            fi
+            if [ ! -f "$1/.ok" ]; then
+              _old_umask="$(umask)"
+              umask 000
+              _stage="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-tnpu-stage-XXXXXX")" ||
+                { umask "$_old_umask"; flock -u 9; return 1; }
+              if ! build_torch_npu_so "$_stage" "${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}"; then
+                rm -rf "$_stage"
+                umask "$_old_umask"
+                flock -u 9
+                echo "::error::building pypto._torch_npu failed"
+                return 2
+              fi
+              if _tmp="$(mktemp -d "$wheel_cache/.tmp-XXXXXX" 2>/dev/null)" &&
+                 cp "$_stage"/_torch_npu*.so "$_tmp/" 2>/dev/null &&
+                 touch "$_tmp/.ok" 2>/dev/null; then
+                mv -T "$_tmp" "$1" 2>/dev/null || rm -rf "$_tmp"
+              else
+                [ -n "${_tmp:-}" ] && rm -rf "$_tmp"
+                echo "::warning::could not publish $(basename "$1") to the wheel cache — the build itself was fine"
+              fi
+              rm -rf "$_stage"
+              umask "$_old_umask"
+            fi
+            flock -u 9
+            [ -f "$1/.ok" ]
+          }
+
+          install_torch_npu_slot() {  # <slot-dir> <pkg-dir>
+            ls "$1"/_torch_npu*.so >/dev/null 2>&1 || return 1
+            touch "$1" 2>/dev/null || true
+            cp -f "$1"/_torch_npu*.so "$2/"
+          }
+
+          rc=0; ensure_torch_npu_slot "$torch_npu_slot" || rc=$?
+          case "$rc" in
+            0) echo "wheel cache: _torch_npu <- $torch_npu_key"
+               install_torch_npu_slot "$torch_npu_slot" "$PYPTO_PKG_DIR" || {
+                 echo "::warning::wheel cache slot vanished — building _torch_npu in place"
+                 build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}"
+               } ;;
+            2) exit 1 ;;
+            *) echo "::warning::wheel cache unusable — building _torch_npu in place"
+               build_torch_npu_so "$PYPTO_PKG_DIR" "${CMAKE_BUILD_PARALLEL_LEVEL:-16}" ;;
+          esac
+          TORCH_DEVICE_BACKEND_AUTOLOAD=0 python -c 'import torch, torch_npu, pypto._torch_npu; assert torch.__version__.startswith("2.10.0"), torch.__version__; assert torch_npu.__version__.startswith("2.10.0.post2"), torch_npu.__version__; print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)'
         fi
 
 
