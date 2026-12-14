@@ -526,9 +526,11 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 一条活动流。在 `flush` 前，目标及其别名由该流独占。
 
 追加写入期间，在同一个 RegScope 中可对完整的 256 字节向量使用 `add`、
-`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。例如，对于 64 个 lane
-的 UINT32 前缀计数向量，`pl.reg.duplicate_highest(counts)` 广播第 63 号 lane
-的值，下一块即可在每个 lane 上加上这个累计值。
+`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。
+当 64 个 lane 的前缀计数都包含当前 lane 时，`pl.reg.duplicate_highest(counts)`
+会广播第 63 号 lane 中的整块计数。`pl.reg.mask_prefix_sum` 的结果不包含当前 lane，
+因此应先为每个 lane 加上它自己的贡献值（0 或 1）。例如，64 个 lane 全部激活时，
+最后一个 lane 的计数从 63 变为 64。
 
 ```python
 with pl.reg_scope():

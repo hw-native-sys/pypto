@@ -621,9 +621,11 @@ Give that stream exclusive access to its destination and all aliases until
 `flush`.
 
 While appending, you can use `add`, `adds`, `bitwise_xor`, `duplicate_highest`
-and `gather` on full 256-byte vectors in the same RegScope. For example,
-`pl.reg.duplicate_highest(counts)` broadcasts lane 63 of a 64-lane UINT32
-prefix count so that the next chunk can add the carry to every lane.
+and `gather` on full 256-byte vectors in the same RegScope.
+For a 64-lane vector of inclusive prefix counts, `pl.reg.duplicate_highest(counts)`
+broadcasts the chunk total from lane 63. If you start with `pl.reg.mask_prefix_sum`,
+add each lane’s 0/1 contribution first. Its exclusive counts end at 63 when
+all 64 lanes are active.
 
 ```python
 with pl.reg_scope():
