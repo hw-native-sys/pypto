@@ -39,6 +39,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/pipe.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -66,6 +67,10 @@ std::string GraphFunctionSymbol(const std::string& func_name) {
 }
 
 namespace {
+
+bool IsDeferredCompletionWaiter(const FunctionPtr& func) {
+  return func != nullptr && func->GetAttr<bool>(kAttrDeferredCompletionWaiter, false);
+}
 
 // AIV functions that run on both vector sub-lanes carry `dual_aiv_dispatch`.
 // The post-pass attribute is the dispatch source of truth: DSL split passes
@@ -108,13 +113,13 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   if (deps_before_launch) {
     // Direct-call order: deps -> launch_spec -> task metadata.
     cg.EmitManualDeps(call, task_var);
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start);
+    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start, launch_may_defer);
     cg.EmitEarlyResolveHint(task_var, call);
     cg.EmitTaskTimingSlot(task_var, call);
     cg.EmitPredicateHint(task_var, call);
   } else {
     // Wrapper (Spmd/Group/Mixed) order: launch_spec -> task metadata -> deps.
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start);
+    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start, launch_may_defer);
     cg.EmitEarlyResolveHint(task_var, call);
     cg.EmitTaskTimingSlot(task_var, call);
     cg.EmitPredicateHint(task_var, call);
@@ -634,7 +639,7 @@ std::pair<ExprPtr, bool> OrchestrationStmtCodegen::EffectiveLaunchSpec(const Cal
 }
 
 void OrchestrationStmtCodegen::EmitLaunchSpec(const std::string& task_var, const ExprPtr& core_num_expr,
-                                              bool sync_start) {
+                                              bool sync_start, bool may_defer) {
   if (core_num_expr) {
     const std::string method = backend::GetBackend()
                                    ->RequireExtension<backend::AscendTargetSpec>()
@@ -643,6 +648,9 @@ void OrchestrationStmtCodegen::EmitLaunchSpec(const std::string& task_var, const
   }
   if (sync_start) {
     EmitIndentedLine(task_var + ".launch_spec.set_require_sync_start(true);");
+  }
+  if (may_defer && ir::IsHostBuildGraph(runtime_)) {
+    EmitIndentedLine(task_var + ".launch_spec.set_may_defer(true);");
   }
 }
 
@@ -905,7 +913,7 @@ void OrchestrationStmtCodegen::AppendExternalPreflight(TaskDispatchPlan& plan,
 OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDispatchPlan(
     const std::string& comment, const CallPtr& call, std::vector<ParamEntry>&& params,
     const ExprPtr& launch_core_num, bool launch_sync_start, const std::string& submit_expr,
-    bool capture_outputs, std::vector<std::string>&& pre_lines) {
+    bool capture_outputs, std::vector<std::string>&& pre_lines, bool launch_may_defer) {
   TaskDispatchPlan plan;
   plan.comment = comment;
   plan.task_var = CurrentTaskVarName();
@@ -914,6 +922,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildTaskDi
   plan.call = call;
   plan.launch_core_num = launch_core_num;
   plan.launch_sync_start = launch_sync_start;
+  plan.launch_may_defer = launch_may_defer;
   plan.submit_expr = submit_expr;
   plan.capture_outputs = capture_outputs;
   return plan;
@@ -957,7 +966,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildDirect
   TaskDispatchPlan plan = BuildTaskDispatchPlan(
       "// Task " + std::to_string(task_counter_) + ": " + callee_name, call, std::move(params),
       launch_core_num, launch_sync_start, submit.expr, ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-      std::move(submit.pre_lines));
+      std::move(submit.pre_lines), IsDeferredCompletionWaiter(callee_func));
   // Direct calls historically emit set_dependencies before the launch spec.
   plan.deps_before_launch = true;
   plan.guard_lines = BuildContiguityGuardLines(call, callee_func);
@@ -1036,7 +1045,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildSpmdCa
   auto plan = BuildTaskDispatchPlan("// Spmd " + spmd_func->name_ + ": " + callee_name, call,
                                     std::move(params), launch_core_num, launch_sync_start, submit.expr,
                                     ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                                    std::move(submit.pre_lines));
+                                    std::move(submit.pre_lines), IsDeferredCompletionWaiter(kernel_func));
   AppendExternalPreflight(plan, kernel_func);
   return plan;
 }
@@ -1051,7 +1060,7 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildAivOnl
   auto plan = BuildTaskDispatchPlan("// Group " + group_name + ": AIV-only SPMD", call, std::move(params),
                                     launch_core_num, launch_sync_start, submit.expr,
                                     ShouldCaptureTaskOutputs(call, capture_plain_task_id),
-                                    std::move(submit.pre_lines));
+                                    std::move(submit.pre_lines), IsDeferredCompletionWaiter(aiv_func));
   AppendExternalPreflight(plan, aiv_func);
   return plan;
 }
@@ -1069,10 +1078,10 @@ OrchestrationStmtCodegen::TaskDispatchPlan OrchestrationStmtCodegen::BuildMixedG
   std::vector<std::string> pre_lines{"MixedKernels mixed_" + std::to_string(task_counter_) + " = {" +
                                      std::to_string(aic_id) + ", " + std::to_string(aiv_id) + ", " +
                                      third_id + "};"};
-  auto plan =
-      BuildTaskDispatchPlan("// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call,
-                            std::move(params), launch_core_num, launch_sync_start, submit_expr,
-                            ShouldCaptureTaskOutputs(call, capture_plain_task_id), std::move(pre_lines));
+  auto plan = BuildTaskDispatchPlan(
+      "// Group " + group_name + ": MixedKernels (AIC + AIV lanes)", call, std::move(params), launch_core_num,
+      launch_sync_start, submit_expr, ShouldCaptureTaskOutputs(call, capture_plain_task_id),
+      std::move(pre_lines), IsDeferredCompletionWaiter(aic_func) || IsDeferredCompletionWaiter(aiv_func));
   AppendExternalPreflight(plan, aic_func);
   AppendExternalPreflight(plan, aiv_func);
   return plan;

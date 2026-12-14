@@ -38,6 +38,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/type.h"
@@ -51,8 +52,9 @@ OrchestrationStmtCodegen::OrchestrationStmtCodegen(
     const ProgramPtr& prog, KernelRegistrations* registrations, const std::vector<VarPtr>& params,
     std::unordered_map<const Var*, std::string> param_to_emit_name, std::set<std::string> param_name_set,
     std::map<std::string, int> param_name_to_orch_index,
-    std::unordered_map<std::string, std::string> dist_param_to_ctx_param)
+    std::unordered_map<std::string, std::string> dist_param_to_ctx_param, ir::RuntimeKind runtime)
     : program_(prog),
+      runtime_(runtime),
       registrations_(registrations),
       emit_name_map_(std::move(param_to_emit_name)),
       param_name_set_(std::move(param_name_set)),

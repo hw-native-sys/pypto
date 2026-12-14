@@ -3255,7 +3255,9 @@ def _generate_single_chip(
                     "The compiled .o files are retained; runtime execution is unsupported."
                 )
             with _profiling_stage(prof, "orchestration_codegen"):
-                orch_result = _codegen_core.generate_orchestration(transformed_program, orch_func)
+                orch_result = _codegen_core.generate_orchestration(
+                    transformed_program, orch_func, runtime=runtime
+                )
             orchestration_results[orch_func.name] = orch_result
             builtin_sources = orch_result.builtin_sources
             result_files[f"orchestration/{orch_func.name}.cpp"] = (

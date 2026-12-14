@@ -1523,7 +1523,13 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
     reserved_func_names_->insert(outlined_func_name);
   }
 
-  auto deferred_wait = DeferredWaitContractValidator::Validate(op->body_, op->span_);
+  // A Graph is an orchestration body. Its nested CORE_GROUP tasks are outlined
+  // next and validated individually. ExpandMixedKernel rejects any registration
+  // that remains directly in the Graph instead of a marked kernel.
+  DeferredWaitContractValidator::Result deferred_wait;
+  if (op->GetScopeKind() != ScopeKind::Graph) {
+    deferred_wait = DeferredWaitContractValidator::Validate(op->body_, op->span_);
+  }
   if (deferred_wait.has_deferred_wait) {
     CHECK_SPAN(op->GetScopeKind() == ScopeKind::InCore, op->span_)
         << "pld.system.defer_wait must be the body of a CORE_GROUP / InCore task";

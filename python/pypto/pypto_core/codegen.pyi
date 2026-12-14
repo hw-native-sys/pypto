@@ -11,6 +11,7 @@
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import CoreType, Expr, Function, Program, Var
+from pypto.pypto_core.passes import RuntimeKind
 
 def _shmem_comm_layout() -> tuple[int, int, int, int, int, int, int, int]:
     """Return size, rank capacity, field offsets, and communication buffer alignment."""
@@ -231,7 +232,9 @@ class DistributedCodegen:
         """Return builtin ``next_levels`` variants referenced by the generated host orchestration."""
         ...
 
-def generate_orchestration(program: Program, func: Function) -> OrchestrationResult:
+def generate_orchestration(
+    program: Program, func: Function, runtime: RuntimeKind | None = None
+) -> OrchestrationResult:
     """Generate C++ orchestration code for a function.
 
     Uses simpler runtime API. This is backend-agnostic.
@@ -239,6 +242,7 @@ def generate_orchestration(program: Program, func: Function) -> OrchestrationRes
     Args:
         program: The IR Program containing all functions
         func: The orchestration function to generate code for
+        runtime: Target runtime. Defaults to the active PassContext or the default runtime.
 
     Returns:
         OrchestrationResult with generated code and function metadata

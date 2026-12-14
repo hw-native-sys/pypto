@@ -45,13 +45,15 @@ dependency, and persistent-reset contract without making an A5 core-saturation
 claim.
 """
 
+import re
 import sys
+from dataclasses import replace
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
+from pypto import ir, passes
 from pypto.ir import DistributedConfig
 
 _N_RANKS = 2
@@ -263,6 +265,137 @@ def test_deferred_completion_a5_cross_rank_correctness(test_config, device_ids, 
             outputs.fill_(-1)
             worker(inputs, outputs, config=test_config)
             _assert_peer_tags(outputs, _A5_SMOKE_WAITS, epoch)
+
+
+def _build_hbg_deferred_program(in_graph: bool):
+    rounds = 2 if in_graph else 1
+
+    @pl.jit.inline(auto_scope=False)
+    def exchange(
+        inp: pl.Tensor[[rounds, _PAYLOAD_WIDTH], pl.INT32],
+        payload: pld.DistributedTensor[[1, _PAYLOAD_WIDTH], pl.INT32],
+        signal: pld.DistributedTensor[[1, 1], pl.INT32],
+        ready: pld.DistributedTensor[[1, 1], pl.INT32],
+        out: pl.Tensor[[rounds, _PAYLOAD_WIDTH], pl.INT32],
+        peer: pl.Scalar[pl.INT32],
+        row: pl.Scalar[pl.INDEX],
+    ):
+        # Waiter threshold depends only on the input epoch, never on an unordered
+        # read of `out` that a measured warm plan could reorder after `gate`.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter") as wait_tid:
+            epoch = pl.read(inp, [row, 0])
+            pld.system.defer_wait(signal, offsets=[0, 0], expected=epoch, cmp=pld.WaitCmp.Ge)
+
+        # The waiter is already runnable when the arming task is submitted.
+        # `gate` acquires every AIV and completes its sentinel write before
+        # `publisher` notifies `ready` and triggers the peer's `signal`.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="arm") as arm_tid:
+            pl.write(out, [row, 1], pl.const(-2, pl.INT32))
+        with pl.spmd(pl.system.available_aiv_count(), sync_start=True, deps=[arm_tid]) as gate_tid:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate"):
+                if pl.tile.get_block_idx() == 0:
+                    pl.write(out, [row, 0], pl.const(-2, pl.INT32))
+
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="publisher", deps=[gate_tid]):
+            epoch = pl.read(inp, [row, 0])
+            # Each rank announces readiness after its gate has flushed the output row.
+            # The peer can then signal the waiter and release the consumer.
+            pld.system.notify(ready, peer=peer, offsets=[0, 0], value=epoch, op=pld.NotifyOp.Set)
+            pld.system.wait(ready, offsets=[0, 0], expected=epoch, cmp=pld.WaitCmp.Ge)
+            tile = pl.load(inp, [row, 0], [1, _PAYLOAD_WIDTH])
+            pld.tile.remote_store(tile, target=payload, peer=peer, offsets=[0, 0])
+            pld.system.notify(signal, peer=peer, offsets=[0, 0], value=epoch, op=pld.NotifyOp.Set)
+
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer", deps=[wait_tid]):
+            received = pl.load(payload, [0, 0], [1, _PAYLOAD_WIDTH])
+            pl.store(received, [row, 0], out)
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[rounds, _PAYLOAD_WIDTH], pl.INT32],
+        payload: pl.InOut[pld.DistributedTensor[[1, _PAYLOAD_WIDTH], pl.INT32]],
+        signal: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+        ready: pl.InOut[pld.DistributedTensor[[1, 1], pl.INT32]],
+        out: pl.InOut[pl.Tensor[[rounds, _PAYLOAD_WIDTH], pl.INT32]],
+        peer: pl.Scalar[pl.INT32],
+    ):
+        with pl.manual_scope():
+            if in_graph:
+                done = pl.system.task_invalid()
+                for row in pl.range(rounds):
+                    with pl.graph("exchange_round", deps=[done]) as done:
+                        exchange(inp, payload, signal, ready, out, peer, row)
+            else:
+                exchange(inp, payload, signal, ready, out, peer, 0)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[_N_RANKS, rounds, _PAYLOAD_WIDTH], pl.INT32],
+        outputs: pl.InOut[pl.Tensor[[_N_RANKS, rounds, _PAYLOAD_WIDTH], pl.INT32]],
+    ) -> pl.Tensor[[_N_RANKS, rounds, _PAYLOAD_WIDTH], pl.INT32]:
+        payload_buf = pld.alloc_window_buffer(_PAYLOAD_WIDTH * pl.INT32.get_byte())
+        signal_buf = pld.alloc_window_buffer(pl.INT32.get_byte())
+        ready_buf = pld.alloc_window_buffer(pl.INT32.get_byte())
+        for rank in pl.range(pld.world_size()):
+            payload = pld.window(payload_buf, [1, _PAYLOAD_WIDTH], dtype=pl.INT32)
+            signal = pld.window(signal_buf, [1, 1], dtype=pl.INT32)
+            ready = pld.window(ready_buf, [1, 1], dtype=pl.INT32)
+            chip_orch(inputs[rank], payload, signal, ready, outputs[rank], (rank + 1) % _N_RANKS, device=rank)
+        return outputs
+
+    return host_orch
+
+
+@pytest.mark.platforms("a5", "a5sim")
+@pytest.mark.parametrize("in_graph", [False, True], ids=["ordinary", "graph"])
+def test_hbg_deferred_completion(test_config, device_ids, tmp_path, in_graph, _st_platform):
+    if len(device_ids) < _N_RANKS:
+        pytest.skip("HBG deferred completion requires two devices")
+    rounds = 2 if in_graph else 1
+    inputs = _inputs().repeat(1, rounds, 1).share_memory_()
+    outputs = torch.full_like(inputs, -1).share_memory_()
+    config = replace(
+        test_config,
+        platform=_st_platform,
+        save_kernels=True,
+        save_kernels_dir=str(tmp_path),
+        distributed_config=DistributedConfig(device_ids=device_ids[:_N_RANKS], num_sub_workers=0),
+    )
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        compiled = _build_hbg_deferred_program(in_graph).compile(inputs, outputs, config=config)
+    (cpp,) = compiled.output_dir.glob("next_levels/*/orchestration/*.cpp")
+    source = cpp.read_text()
+    before_entry, entry = source.split("aicpu_orchestration_entry", 1)
+    if in_graph:
+        config_decl, body = before_entry.split("struct pypto_graph_exchange_roundConfig", 1)[1].split(
+            "static void pypto_graph_exchange_round", 1
+        )
+        assert "rt_submit_graph(&pypto_graph_exchange_round" in entry
+        assert ".add_scalar(row);" in entry
+        assert re.search(r"\brow = args\.scalar\(\d+\);", body)
+        assert "scalar_" not in config_decl
+    else:
+        body = entry
+        assert "rt_submit_graph(" not in entry
+    assert source.count("set_may_defer") == 1
+    waiter = re.search(
+        r"// Task \d+: waiter\w*\s+CoreTaskArgs (\w+);(.*?)rt_submit_aiv_task\(\d+, \1\)", body, re.S
+    )
+    assert waiter is not None, body
+    assert f"{waiter[1]}.launch_spec.set_may_defer(true);" in waiter[2]
+    assert ".launch_spec.set_require_sync_start(true);" in body
+    if test_config.codegen_only:
+        return
+
+    with compiled.prepare(config=config, persistent=True, reset_persistent_windows=False) as worker:
+        for invocation in range(2):
+            # A Graph definition lives for one chip run. Two submissions within
+            # that run exercise recording and replay with distinct scalar rows.
+            for row in range(rounds):
+                inputs[:, row, 0] = invocation * rounds + row + 1
+            outputs.fill_(-1)
+            worker(inputs, outputs, config=config)
+            assert torch.equal(outputs, inputs.flip(0))
 
 
 if __name__ == "__main__":

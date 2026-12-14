@@ -131,15 +131,18 @@ void BindCodegen(nb::module_& m) {
               "orch_args tensor order; sets the ChipCallable signature");
 
   // Free functions for orchestration codegen (backend-agnostic)
-  codegen_module.def("generate_orchestration", &GenerateOrchestration, nb::arg("program"), nb::arg("func"),
-                     "Generate C++ orchestration code for a function.\n\n"
-                     "Uses simpler runtime API (rt_submit_task, make_tensor_external, etc.).\n"
-                     "This is backend-agnostic.\n\n"
-                     "Args:\n"
-                     "    program: The IR Program containing all functions\n"
-                     "    func: The orchestration function to generate code for\n\n"
-                     "Returns:\n"
-                     "    OrchestrationResult with generated code and function metadata");
+  codegen_module.def(
+      "generate_orchestration", &GenerateOrchestration, nb::arg("program"), nb::arg("func"),
+      nb::arg("runtime") = std::nullopt,
+      "Generate C++ orchestration code for a function.\n\n"
+      "Uses simpler runtime API (rt_submit_task, make_tensor_external, etc.).\n"
+      "This is backend-agnostic.\n\n"
+      "Args:\n"
+      "    program: The IR Program containing all functions\n"
+      "    func: The orchestration function to generate code for\n"
+      "    runtime: Target runtime. Defaults to the active PassContext or the default runtime.\n\n"
+      "Returns:\n"
+      "    OrchestrationResult with generated code and function metadata");
 
   nb::class_<BuiltinNextLevelSpec>(codegen_module, "BuiltinNextLevelSpec",
                                    "Materialization spec for a compiler-generated builtin chip callable")

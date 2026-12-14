@@ -565,6 +565,10 @@ code = result.code
 orch_code = files["orchestration/orch_func_name.cpp"]
 ```
 
+可选参数 `runtime` 指定 Simpler 运行时 ABI。省略时使用当前 `PassContext` 的运行时，若无上下文则使用默认的
+`tensormap_and_ringbuffer`。在 `host_build_graph` 下，带有 `deferred_completion_waiter` 属性的内核在提交时设置
+`may_defer`，Graph 函数体内的提交也遵循此规则。
+
 编排文件在生成的文件映射中命名为 `orchestration/<func_name>.cpp`。
 
 `OrchestrationResult.ccu_modules` 按顺序返回当前 callable 使用的 native CCU
