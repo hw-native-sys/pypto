@@ -936,14 +936,12 @@ class TestFuseCreateAssembleToSlice:
     def test_spmd_returns_only_live_outputs(self, scratch_shape, capture_tid):
         """The outlined wrapper drops scratch, but the kernel still writes it (#3824).
 
-        With equal types the wrong mapping also compiles. Check which allocations
-        become views, including when a Submit appends a TaskId to the tuple.
+        With equal types the wrong mapping also compiles. Check the wrapper's
+        return order and the caller's views, including the Submit task ID.
         """
         capture = " as tid" if capture_tid else ""
 
-        before = pl.parse_program(f"""
-@pl.program
-class Kernel:
+        write = f"""
     @pl.function(type=pl.FunctionType.InCore)
     def write(
         self,
@@ -952,7 +950,12 @@ class Kernel:
         b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
     ) -> tuple[pl.Tensor[{scratch_shape}, pl.FP32], pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
         return scratch, a, b
+"""
 
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+{write}
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
         self,
@@ -969,25 +972,38 @@ class Kernel:
         return ids, values
 """)
 
-        after = _run_prereqs_and_fuse(before)
-        main = after.get_function("main")
-        assert main is not None
-        bindings = {
-            s.var: s.value
-            for s in ir.flatten_to_stmts(main.body)
-            if isinstance(s, ir.AssignStmt) and isinstance(s.value, (ir.Call, ir.Submit))
-        }
-        dispatch = next(v for v in bindings.values() if isinstance(v.op, ir.GlobalVar))
-        assert isinstance(dispatch, ir.Submit if capture_tid else ir.Call)
-        scratch, a, b = dispatch.args
-        assert isinstance(scratch, ir.Var)
-        assert bindings[scratch].op.name == ir.get_op("tensor.create").name
-        for result, destination in zip((a, b), main.params, strict=True):
-            assert isinstance(result, ir.Var)
-            view = bindings[result]
-            assert view.op.name == ir.get_op("tensor.slice").name
-            assert view.args[0].same_as(destination)
-        assert _collect_tensor_ops_in_orch(after) == ["tensor.create", "tensor.slice", "tensor.slice"]
+        dispatch = (
+            "(a_out, b_out), tid = pl.spmd_submit(self.main_spmd_0, scratch, a, b, core_num=1)"
+            if capture_tid
+            else 'a_out, b_out = self.main_spmd_0(scratch, a, b, attrs={"core_num": 1})'
+        )
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+{write}
+    @pl.function(type=pl.FunctionType.Spmd)
+    def main_spmd_0(
+        self,
+        scratch: pl.Out[pl.Tensor[{scratch_shape}, pl.FP32]],
+        a: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+        b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
+        scratch_out, a_out, b_out = self.write(scratch, a, b)
+        return a, b
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        ids: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+        values: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
+        a = pl.slice(ids, [8, 8], [0, 0])
+        b = pl.slice(values, [8, 8], [0, 0])
+        scratch = pl.create_tensor({scratch_shape}, dtype=pl.FP32)
+        {dispatch}
+        return ids, values
+""")
+        ir.assert_structural_equal(_run_prereqs_and_fuse(before), passes.convert_to_ssa()(expected))
 
     def test_tuple_input_and_fresh_result_do_not_alias_writable_arguments(self):
         """Neither a forwarded input nor a fresh result proves a writable buffer root."""

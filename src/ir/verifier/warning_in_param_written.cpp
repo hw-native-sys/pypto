@@ -74,6 +74,7 @@
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scope_outline_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -305,6 +306,8 @@ class InParamWrittenWarningVerifierImpl : public PropertyVerifier {
 
   void Verify(const ProgramPtr& program, std::vector<Diagnostic>& diagnostics) override {
     if (!program) return;
+    // Callers of the same tuple-returning kernel share its return map.
+    return_lineage::ScopedTraceCache return_cache;
     for (const auto& [gvar, func] : program->functions_) {
       if (!func || !func->body_) continue;
       // Only signatures the compiler derived. An Orchestration function is the
