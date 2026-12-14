@@ -31,10 +31,12 @@
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -287,7 +289,6 @@ namespace {
 
 constexpr int64_t kSortBlock = 32;
 constexpr int64_t kMaxSortRepeats = 255;
-constexpr int64_t kPairBytes = 8;
 constexpr uint64_t kMergeRepeatMask = 0xff;
 constexpr uint64_t kMergeChannelMask = 0xf;
 constexpr uint64_t kMergeConfigMask = 0x1fff;
@@ -320,7 +321,7 @@ TypePtr DeduceVbitsortType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(idx->dtype_ == DataType::UINT32, args[1]->span_) << "tile.vbitsort requires UINT32 indices";
   CheckNativeSortScalar(args[2], "repeat_times");
   auto result = As<TileType>(DeduceTileSort32Type({args[0], args[1]}, kwargs, "tile.vbitsort"));
-  const auto pair_cols = kPairBytes / static_cast<int64_t>(src->dtype_.GetByte());
+  const auto pair_cols = GetSort32OutputWidthFactor(src->dtype_);
   const auto repeat = As<ConstInt>(args[2]);
   auto view = tile_view_semantics::GetEffectiveTileView(*result);
   if (repeat) {
@@ -362,7 +363,8 @@ TypePtr DeduceVmrgsort4Type(const std::vector<ExprPtr>& args,
   CHECK_SPAN(offsets && offsets->elements_.size() == 4, args[7]->span_)
       << "tile.vmrgsort4 offsets must be a tuple of four integer scalars";
   const auto out_cols = GetKwarg<int>(kwargs, "out_cols");
-  const auto pair_cols = kPairBytes / static_cast<int64_t>(src->dtype_.GetByte());
+  // Native merge sort uses the same 8-byte value-index pairs as block sort.
+  const auto pair_cols = GetSort32OutputWidthFactor(src->dtype_);
   for (const auto& offset : offsets->elements_) {
     CheckNativeSortScalar(offset, "source offset");
     const auto constant = As<ConstInt>(offset);
