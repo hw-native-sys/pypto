@@ -4290,6 +4290,35 @@ class TestColumnVectorCodegen:
             assert f"outs({row} :" in load
             assert "blayout=row_major" in load
 
+    @pytest.mark.parametrize("mode, signal_cols", [("mesh", 1), ("ring", 2)])
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+    def test_singleton_allreduce_uses_explicit_nd_view(self, mode, signal_cols, dtype):
+        """AllReduce creates an ND target view of the same pointer as a DN parameter."""
+
+        @pl.program
+        class SingletonAllReduce:
+            @pl.function(type=pl.FunctionType.InCore)
+            def reduce_step(
+                self,
+                data: pl.InOut[pld.DistributedTensor[[1, 1], dtype]],
+                signal: pl.InOut[pld.DistributedTensor[[2, signal_cols], pl.INT32]],
+            ):
+                data = pld.tensor.allreduce(data, signal, mode=mode)
+
+        lines = _get_mlir_lines(_generate_default_mlir(SingletonAllReduce))
+        views = _find_lines(lines, "pto.make_tensor_view %arg0")
+        assert any("#pto.layout<dn>" in view for view in views)
+        target = _single_line(views, "#pto.layout<nd>").split(" = ")[0]
+        partitions = _find_lines(lines, f"pto.partition_view {target},")
+        loads = [
+            load
+            for partition in partitions
+            if "partition_tensor_view<1x1x" in partition
+            for load in _find_lines(lines, f"pto.tload ins({partition.split(' = ')[0]} :")
+        ]
+        assert loads
+        assert all("blayout=row_major" in load for load in loads)
+
     def test_column_vector_auto_dn_layout(self):
         """[M, 1] tensor without DN annotation emits shape=[M,1] strides=[1,M] layout=dn."""
 

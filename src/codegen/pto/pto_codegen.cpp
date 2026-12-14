@@ -75,6 +75,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/scalar_offset_facts.h"
 #include "pypto/ir/transforms/utils/slot_index_qualification.h"
+#include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/transforms/utils/tile_buf_signature.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
@@ -1846,6 +1847,12 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
         GetOrEmitConstant(static_cast<int64_t>(1), DataType::INDEX);
       }
     }
+  }
+
+  // The body is generated before the prologue. Expose the planned layouts to its transfers now.
+  for (const auto& view : parameters.views) {
+    const auto& name = fs_->views.tensor_to_view.at(GetVarKey(view.parameter));
+    fs_->views.parameter_view_layouts.emplace(name, view.layout);
   }
 
   auto saved_stream = std::move(stream_);
@@ -4101,6 +4108,13 @@ std::string PTOCodegen::TryGetTensorView(const VarPtr& tensor_var) const {
     if (auto init_iter = As<ir::IterArg>(iter_arg->initValue_)) return TryGetTensorView(init_iter);
   }
   return "";
+}
+
+ir::TensorLayout PTOCodegen::GetTensorViewLayout(const std::string& view,
+                                                 const ir::TensorType& tensor) const {
+  const auto& layouts = fs_->views.parameter_view_layouts;
+  const auto it = layouts.find(view);
+  return it == layouts.end() ? ir::tensor_view_semantics::GetTensorLayout(tensor) : it->second;
 }
 
 std::string PTOCodegen::GetOrCreateTensorView(const VarPtr& tensor_var) {

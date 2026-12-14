@@ -132,7 +132,8 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
 // either layout. The same holds for a static [1,1] load into a padded vector.
 // Only the transfer uses this alias. Consumers such as fillpad keep the original view.
 static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::TensorTypePtr& tensor,
-                                     codegen::PTOCodegen& codegen, std::string& value, std::string& type,
+                                     const std::string& tensor_view, codegen::PTOCodegen& codegen,
+                                     std::string& value, std::string& type,
                                      const std::vector<ExprPtr>& load_valid_shape = {}) {
   const auto singleton = [](const std::vector<ExprPtr>& shape) {
     return shape.size() == 2 && ir::IsConstValue(shape[0], 1) && ir::IsConstValue(shape[1], 1);
@@ -141,12 +142,12 @@ static void UseSingletonTransferView(const ir::TileTypePtr& tile, const ir::Tens
       (!singleton(tile->shape_) && !singleton(load_valid_shape))) {
     return;
   }
-  const auto gm_layout = ir::tensor_view_semantics::GetTensorLayout(*tensor);
+  const auto gm_layout = codegen.GetTensorViewLayout(tensor_view, *tensor);
   if ((gm_layout != ir::TensorLayout::ND && gm_layout != ir::TensorLayout::DN) ||
       tensor->dtype_.IsPackedFp4()) {
     return;
   }
-  const bool column = gm_layout == ir::TensorLayout::DN || codegen::UsesImplicitColumnTensorLayout(*tensor);
+  const bool column = gm_layout == ir::TensorLayout::DN;
   const auto layout = column ? ir::TileLayout::col_major : ir::TileLayout::row_major;
   const auto view = ir::tile_view_semantics::GetEffectiveTileView(*tile);
   if (view.blayout == layout) return;
@@ -285,8 +286,8 @@ static std::string MakeTileLoadCodegenPTO(AscendPtoTarget pto_target, const Call
   std::string partition_view = EmitPartitionViewPTO(tensor->name_hint_, tensor_view, tensor_view_type,
                                                     partition_type, offset_codes, size_codes, codegen);
 
-  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, codegen, tile_buf, tile_buf_type,
-                           valid_shape_tuple->elements_);
+  UseSingletonTransferView(codegen.GetCurrentResultTileType(), tensor_type, tensor_view, codegen, tile_buf,
+                           tile_buf_type, valid_shape_tuple->elements_);
   std::ostringstream tload_line;
   tload_line << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(";
   tload_line << tile_buf << " : " << tile_buf_type << ")";
@@ -607,7 +608,7 @@ static std::string MakeTileStoreCodegenPTO(AscendPtoTarget pto_target, const Cal
                                           partition_type, offset_codes, size_codes, codegen);
   }
 
-  UseSingletonTransferView(tile_type, tensor_type, codegen, tile_buf, tile_buf_type);
+  UseSingletonTransferView(tile_type, tensor_type, tensor_view, codegen, tile_buf, tile_buf_type);
   std::ostringstream tstore_line;
   tstore_line << "pto.tstore ins(" << tile_buf;
   if (!tile_buf_type.empty()) {
