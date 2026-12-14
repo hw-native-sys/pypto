@@ -139,6 +139,7 @@ class _CollectedEntry:
     declared_skip: bool = False
     declared_skip_reason: str | None = None
     markers: list[str] = field(default_factory=lambda: list[str]())
+    collection_skip: bool = False
 
 
 @dataclass
@@ -231,7 +232,9 @@ class _CIProgressPlugin:
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.skipped and report.nodeid:
-            self._collected.setdefault(report.nodeid, _CollectedEntry(nodeid=report.nodeid))
+            self._collected.setdefault(
+                report.nodeid, _CollectedEntry(nodeid=report.nodeid, collection_skip=True)
+            )
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_report_teststatus(
@@ -306,9 +309,15 @@ class _CIProgressPlugin:
         del session, exitstatus
         if self._collected_path is not None:
             ordered = [asdict(self._collected[k]) for k in sorted(self._collected)]
+            real_count = sum(1 for r in self._collected.values() if not r.collection_skip)
             _write_json_file(
                 self._collected_path,
-                {"suite": self._suite_name, "total_collected": len(ordered), "items": ordered},
+                {
+                    "suite": self._suite_name,
+                    "total_collected": len(ordered),
+                    "real_item_count": real_count,
+                    "items": ordered,
+                },
             )
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)

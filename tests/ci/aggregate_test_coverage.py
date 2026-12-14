@@ -136,6 +136,7 @@ def _load_collected_index(
         raise ValueError("collected.json must contain an object with an 'items' list")
     stage_error = str(data.get("stage_error") or "").strip()
     declared_map, junit_map, errs = dict[str, bool](), dict[tuple[str, str], str](), list[str]()
+    real_items = 0
     for entry in data.get("items", []):
         if not isinstance(entry, dict) or not entry.get("nodeid"):
             errs.append(f"{suite_name}: malformed item in collected.json")
@@ -146,13 +147,19 @@ def _load_collected_index(
             continue
         declared_map[nid] = bool(entry.get("declared_skip", False))
         junit_map[_nodeid_to_junit_key(nid)] = nid
+        if not bool(entry.get("collection_skip", False)):
+            real_items += 1
     raw_total = int(data.get("total_collected", len(declared_map)))
     if raw_total != len(declared_map):
         errs.append(f"{suite_name}: collected.json total_collected={raw_total} != {len(declared_map)} items")
+    if "real_item_count" in data and int(data["real_item_count"]) != real_items:
+        errs.append(f"{suite_name}: collected.json real_item_count={data['real_item_count']} != {real_items}")
     if stage_error:
         errs.append(f"{suite_name}: stage {stage_error!r} failed before test execution")
     elif not declared_map:
         errs.append(f"{suite_name}: 0 tests collected")
+    elif real_items == 0:
+        errs.append(f"{suite_name}: 0 real test items collected (all modules skipped during collection)")
     return declared_map, junit_map, stage_error, errs
 
 
@@ -240,6 +247,20 @@ def _reconcile_one_suite(suite_name: str, suite_dir: Path) -> SuiteLedger:
             ledger.integrity_errors.append(f"{suite_name}: uncollected testcase in JUnit {raw_id!r}")
 
     _reconcile_collected_items(suite_name, ledger, declared_by_nid, per_nid)
+    timings_path = suite_dir / "timings.json"
+    if timings_path.is_file():
+        try:
+            tdata = json.loads(timings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            tdata = None
+        if isinstance(tdata, dict):
+            failed_stage = str(tdata.get("failed_stage") or "").strip()
+            t_exit = int(tdata.get("exit_code", 0) or 0)
+            if (failed_stage or t_exit != 0) and not stage_err and ledger.failed == 0:
+                stg = failed_stage or "execute"
+                ledger.integrity_errors.append(
+                    f"{suite_name}: suite runner failed (stage={stg}, exit_code={t_exit})"
+                )
     return ledger
 
 

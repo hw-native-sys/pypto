@@ -512,8 +512,12 @@ def _extract_param_dimensions(decorators: Sequence[ast.expr], base_ctx: _ItemCtx
         if _is_attr_call(target, "st", "cases"):
             if rows := [r for arg in target.args for r in _inspect_dimension_values(arg, base_ctx)]:
                 dimensions.append(list(dict.fromkeys(rows)))
-        elif _marker_name_from_func(target.func) == "parametrize" and len(target.args) >= 2:
-            arg0 = target.args[0]
+        elif _marker_name_from_func(target.func) == "parametrize":
+            kw_map = {kw.arg: kw.value for kw in target.keywords if kw.arg is not None}
+            arg0 = target.args[0] if len(target.args) >= 1 else kw_map.get("argnames")
+            arg1 = target.args[1] if len(target.args) >= 2 else kw_map.get("argvalues")
+            if arg0 is None or arg1 is None:
+                continue
             names = [p.strip() for p in s.split(",") if p.strip()] if (s := _const_str(arg0)) else []
             if (
                 not names
@@ -528,7 +532,7 @@ def _extract_param_dimensions(decorators: Sequence[ast.expr], base_ctx: _ItemCtx
             rows = list(
                 dict.fromkeys(
                     _inspect_dimension_values(
-                        target.args[1], replace(base_ctx, plat_idx=plat_idx, arity=max(1, len(names)))
+                        arg1, replace(base_ctx, plat_idx=plat_idx, arity=max(1, len(names)))
                     )
                 )
             )

@@ -74,6 +74,8 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
         "_NAMED_CASES = [pytest.param(1, marks=pytest.mark.platforms('a5'))]\n"
         "@pytest.mark.parametrize('case', _NAMED_CASES)\n"
         "def test_named_non_plat_cases(case):\n    pass\n"
+        "@pytest.mark.parametrize(argnames='platform', argvalues=['a5'])\n"
+        "def test_kw_plat(platform):\n    pass\n"
         "@st.cases(pytest.param(1, marks=pytest.mark.platforms('a5smi')))\n"
         "def test_typo():\n    pass\n"
         "@st.cases(\n"
@@ -88,6 +90,7 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
     errs = coverage_gate.check_suite_coverage(tmp_path, suites=suites, baseline=frozenset())
     assert any("test_param_plats.py::test_named_a5@a5: unscheduled" in e for e in errs)
     assert any("test_param_plats.py::test_named_non_plat_cases@a5: unscheduled" in e for e in errs)
+    assert any("test_param_plats.py::test_kw_plat@a5: unscheduled" in e for e in errs)
     assert any("unknown platform(s) ['a5smi']" in e for e in errs)
     assert any("test_param_plats.py::test_partial_row_exemption@a5: unscheduled" in e for e in errs)
     assert any("unresolvable platform expression 'dynamic_platforms()'" in e for e in errs)
@@ -269,6 +272,32 @@ def test_pytest_plugin_and_closed_loop_reconciler_handle_collection_skips_and_in
     _, led_bundle_dup, rc_bundle_dup = aggregate_test_coverage.aggregate_reports(tmp_path / "partial")
     assert rc_bundle_dup == 1 and any(
         "duplicate report bundles" in e for e in led_bundle_dup["integrity_errors"]
+    )
+
+    skip_only_dir = tmp_path / "skip-only" / "s_skip"
+    _write(
+        skip_only_dir / "collected.json",
+        json.dumps(
+            {
+                "suite": "s_skip",
+                "total_collected": 1,
+                "real_item_count": 0,
+                "items": [
+                    {"nodeid": "pkg/test_mod_skip.py", "declared_skip": False, "collection_skip": True}
+                ],
+            }
+        ),
+    )
+    _write(
+        skip_only_dir / "junit.xml",
+        '<testsuite name="s_skip" tests="1"><testcase classname="" name="pkg.test_mod_skip">'
+        '<skipped message="collection skipped">missing</skipped></testcase></testsuite>',
+    )
+    _, led_skip_only, rc_skip_only = aggregate_test_coverage.aggregate_reports(
+        tmp_path / "skip-only", strict_runtime_skips=False
+    )
+    assert rc_skip_only == 1 and any(
+        "0 real test items collected" in e for e in led_skip_only["integrity_errors"]
     )
 
 
