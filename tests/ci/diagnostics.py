@@ -15,10 +15,22 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
-DIAGNOSTIC_CATEGORIES: tuple[str, ...] = ("infra", "compile", "runtime_crash", "assertion", "warning")
+
+class DiagnosticCategory(str, Enum):
+    """Canonical five-category CI failure and warning taxonomy."""
+
+    INFRA = "infra"
+    COMPILE = "compile"
+    RUNTIME_CRASH = "runtime_crash"
+    ASSERTION = "assertion"
+    WARNING = "warning"
+
+
+DIAGNOSTIC_CATEGORIES: tuple[DiagnosticCategory, ...] = tuple(DiagnosticCategory)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _HEX_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
@@ -51,8 +63,9 @@ _EPHEMERAL_LOC_RE = re.compile(r"(?:<TMP(?:_PYTEST)?>|<EPHEMERAL_DIR>|build_outp
 _CASE_PREFIX_RE = re.compile(r"^(AssertionError:\s+)\S+(\s+failed:\s+)")
 _INFRA_RE = re.compile(
     r"\btask-submit\b[^\n]*(?:timed out|(?<![-\w])timeout\b|failed|cannot start)"
-    r"|timed out waiting for device|timed out after \d+s|\bqueue (?:wait timed out|timeout)\b"
-    r"|killed by task-submit watchdog"
+    r"|timed out waiting for device|timed out after \d+(?:\.\d+)?\s*(?:s|sec|secs|second|seconds)\b"
+    r"|\bqueue (?:wait timed out|timeout)\b|killed by task-submit watchdog"
+    r"|PYPTO_EXEC_RESULT=INFRA|artifact reconstruction/setup failed"
     r"|\bSIG(?:KILL|TERM)\b|\bexit (?:code|status) (?:137|143|-9|-15)(?!\d)"
     r"|\b(?:507018|507033|halMemCtl|EACCES)\b|\b(?:ACL|DRV)_ERROR\w*"
     r"|DEVICE_ID is empty|simpler_init failed|force_reset_device|aclrtSetDevice|Cannot probe VF device",
@@ -90,7 +103,17 @@ def write_json_file(path: Path, payload: Any) -> None:
 
 
 def _strip_test_params(text: str) -> str:
-    """Strip ``[param]`` suffixes from ``test_name[...]`` tokens in single-pass O(N) time."""
+    """Strip ``[param]`` suffixes from ``test_name[...]`` tokens in single-pass O(N) time.
+
+    Invariants:
+    - ``stack`` stores ``(bracket_start, is_test_open)`` for open ``[`` tokens on the current
+      line (``True`` for ``test_name[``, ``False`` for nested ``[`` inside a parameter ID).
+    - ``spans`` maintains strictly sorted, disjoint closed ``(start, end)`` intervals to remove;
+      when an outer ``test_outer[...]`` closes, any already-recorded inner ``test_inner[...]``
+      spans with ``prev_start >= b_start`` are popped so slices never overlap.
+    - Newlines clear ``stack`` because pytest parameter IDs never span lines, preventing an
+      unclosed ``[`` on one line from swallowing tokens on later lines.
+    """
     if "[" not in text:
         return text
     stack: list[tuple[int, bool]] = []
@@ -201,42 +224,46 @@ def _extract_exception_evidence(text: str) -> str:
     return "\n".join(e_lines) if e_lines else clean
 
 
-def classify_error_category(text: str, *, exit_code: int | None = None) -> str:
+def _coerce_failure_category(raw: DiagnosticCategory | str) -> DiagnosticCategory:
+    try:
+        cat = raw if isinstance(raw, DiagnosticCategory) else DiagnosticCategory(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid failure diagnostic category: {raw!r}") from exc
+    if cat is DiagnosticCategory.WARNING:
+        raise ValueError(f"Invalid failure diagnostic category: {raw!r}")
+    return cat
+
+
+def classify_error_category(text: str, *, exit_code: int | None = None) -> DiagnosticCategory:
     """Classify failure output into ``infra``, ``compile``, ``runtime_crash``, or ``assertion``."""
     evidence = _extract_exception_evidence(text)
     if exit_code in (137, 143, -9, -15) or _INFRA_RE.search(evidence):
-        return "infra"
+        return DiagnosticCategory.INFRA
     is_crash_code = exit_code in (134, 136, 139) or (exit_code is not None and exit_code < 0)
     if is_crash_code or _RUNTIME_CRASH_RE.search(evidence):
-        return "runtime_crash"
-    return "compile" if _COMPILE_RE.search(evidence) else "assertion"
+        return DiagnosticCategory.RUNTIME_CRASH
+    return DiagnosticCategory.COMPILE if _COMPILE_RE.search(evidence) else DiagnosticCategory.ASSERTION
 
 
-def _scrub_case_identity(text: str, nodeid: str | None) -> str:
-    out = _CASE_PREFIX_RE.sub(r"\1<CASE>\2", text)
-    if nodeid and nodeid.endswith("]") and "[" in nodeid:
-        param_id = nodeid[nodeid.find("[") + 1 : -1]
-        if len(param_id) >= 4 and not param_id.isdigit():
-            out = re.sub(rf"(?<!\w){re.escape(param_id)}(?!\w)", "<CASE>", out)
-    return out
+def _scrub_case_identity(text: str) -> str:
+    return _CASE_PREFIX_RE.sub(r"\1<CASE>\2", text)
 
 
 def normalize_error_signature(
     traceback_text: str,
     *,
-    category: str | None = None,
+    category: DiagnosticCategory | str | None = None,
     repo_root: Path | None = None,
     source_location: str | None = None,
     headline: str | None = None,
-    nodeid: str | None = None,
 ) -> str:
     """Compute a stable root-cause fingerprint across parametrized runs and temp dirs."""
-    cat = category or classify_error_category(traceback_text)
+    cat = classify_error_category(traceback_text) if category is None else _coerce_failure_category(category)
     loc = extract_source_location(traceback_text, repo_root) if source_location is None else source_location
-    head = _scrub_case_identity(extract_headline(traceback_text) if headline is None else headline, nodeid)
-    detail = _scrub_case_identity(_extract_diagnostic_detail(traceback_text, category=cat), nodeid)
-    raw = f"{cat}|{loc}|{head}|{detail}" if detail else f"{cat}|{loc}|{head}"
-    return f"{cat}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
+    head = _scrub_case_identity(extract_headline(traceback_text) if headline is None else headline)
+    detail = _scrub_case_identity(_extract_diagnostic_detail(traceback_text, category=cat.value))
+    raw = f"{cat.value}|{loc}|{head}|{detail}" if detail else f"{cat.value}|{loc}|{head}"
+    return f"{cat.value}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
 
 
 def _trim_traceback(text: str) -> str:
@@ -251,7 +278,7 @@ def _trim_traceback(text: str) -> str:
 class ErrorCluster:
     """Aggregated root-cause failure cluster."""
 
-    category: str
+    category: DiagnosticCategory
     signature: str
     headline: str
     source_location: str = ""
@@ -260,12 +287,18 @@ class ErrorCluster:
     sample_traceback: str = ""
     affected_nodeids: list[str] = field(default_factory=list)
 
+    def __post_init__(self) -> None:
+        self.category = _coerce_failure_category(self.category)
+
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {**asdict(self), "category": self.category.value}
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "ErrorCluster":
-        return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
+        kwargs = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        if "category" in kwargs:
+            kwargs["category"] = _coerce_failure_category(kwargs["category"])
+        return cls(**kwargs)
 
 
 @dataclass
@@ -279,7 +312,7 @@ class WarningCluster:
     sample_message: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {"category": "warning", **asdict(self)}
+        return {"category": DiagnosticCategory.WARNING.value, **asdict(self)}
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "WarningCluster":
@@ -317,12 +350,14 @@ class DiagnosticsReport:
         traceback_text: str,
         *,
         exit_code: int | None = None,
-        category: str | None = None,
+        category: DiagnosticCategory | str | None = None,
         repo_root: Path | None = None,
     ) -> ErrorCluster:
-        cat = category or classify_error_category(traceback_text, exit_code=exit_code)
-        if cat not in DIAGNOSTIC_CATEGORIES or cat == "warning":
-            raise ValueError(f"Invalid failure diagnostic category: {cat!r}")
+        cat = (
+            classify_error_category(traceback_text, exit_code=exit_code)
+            if category is None
+            else _coerce_failure_category(category)
+        )
         loc = extract_source_location(traceback_text, repo_root)
         head = extract_headline(traceback_text)
         sig = normalize_error_signature(
@@ -331,7 +366,6 @@ class DiagnosticsReport:
             repo_root=repo_root,
             source_location=loc,
             headline=head,
-            nodeid=nodeid,
         )
         if (existing := self._cluster_index.get(sig)) is not None:
             existing.count += 1
@@ -361,7 +395,7 @@ class DiagnosticsReport:
         return entry
 
     def to_dict(self) -> dict[str, Any]:
-        sc = sorted(self.clusters, key=lambda c: (-c.count, c.category, c.signature))
+        sc = sorted(self.clusters, key=lambda c: (-c.count, c.category.value, c.signature))
         sw = sorted(self.warnings, key=lambda w: (-w.count, w.warning_type, w.file, w.line))
         return {
             "suite": self.suite,
@@ -408,9 +442,9 @@ def classify_command_failure(
     cmd_str = command if isinstance(command, str) else shlex.join(command)
     report = DiagnosticsReport(suite=suite)
     tb = f"Command {'timed out' if timed_out else 'failed'} (exit={exit_code}): {cmd_str}\n{output}".strip()
-    cat = "infra" if timed_out else classify_error_category(output, exit_code=exit_code)
-    if not timed_out and cat == "assertion" and _is_compiler_command(command):
-        cat = "compile"
+    cat = DiagnosticCategory.INFRA if timed_out else classify_error_category(output, exit_code=exit_code)
+    if not timed_out and cat is DiagnosticCategory.ASSERTION and _is_compiler_command(command):
+        cat = DiagnosticCategory.COMPILE
     report.record_failure(
         nodeid or f"{suite}::<command>", tb, exit_code=exit_code, category=cat, repo_root=repo_root
     )
@@ -427,7 +461,7 @@ def format_job_digest(report: DiagnosticsReport, *, max_lines: int = 45) -> str:
         f"{report.filtered_warning_count} noisy host warnings filtered)"
     )
     lines = [hdr, summary]
-    sc = sorted(report.clusters, key=lambda c: (-c.count, c.category, c.signature))
+    sc = sorted(report.clusters, key=lambda c: (-c.count, c.category.value, c.signature))
     sw = sorted(report.warnings, key=lambda w: (-w.count, w.warning_type, w.file, w.line))
     if sc:
         lines.append("Top Root-Cause Error Clusters:")
@@ -435,7 +469,7 @@ def format_job_digest(report: DiagnosticsReport, *, max_lines: int = 45) -> str:
         for idx, c in enumerate(sc[:shown], start=1):
             loc = f" @ {c.source_location}" if c.source_location else ""
             lines += [
-                f"  {idx}. [{c.category}] (x{c.count}){loc} {c.headline}",
+                f"  {idx}. [{c.category.value}] (x{c.count}){loc} {c.headline}",
                 f"     rep: {c.representative_nodeid}",
             ]
         if len(sc) > shown:
@@ -460,10 +494,11 @@ def _escape_gha(value: str, *, prop: bool) -> str:
 
 def format_github_annotations(report: DiagnosticsReport, *, max_annotations: int = 10) -> str:
     """Format GitHub Actions ``::error`` workflow commands for top root-cause clusters."""
-    sc = sorted(report.clusters, key=lambda c: (-c.count, c.category, c.signature))
+    sc = sorted(report.clusters, key=lambda c: (-c.count, c.category.value, c.signature))
     commands: list[str] = []
     for c in sc[:max_annotations]:
-        props = [f"title={_escape_gha(f'[{report.suite}] {c.category} (x{c.count})', prop=True)}"]
+        title_str = f"[{report.suite}] {c.category.value} (x{c.count})"
+        props = [f"title={_escape_gha(title_str, prop=True)}"]
         raw_file, sep, raw_line = c.source_location.rpartition(":")
         if sep and raw_file and raw_line.isdigit() and not raw_file.startswith("<"):
             props = [f"file={_escape_gha(raw_file, prop=True)}", f"line={raw_line}", *props]

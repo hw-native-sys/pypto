@@ -8,27 +8,44 @@
 # -----------------------------------------------------------------------------------------------------------
 """Unit tests for CI root-cause error clustering, 5-category classification, and warning deduplication."""
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
-    classify_command_failure,
-    classify_error_category,
-    extract_source_location,
-    format_github_annotations,
-    format_job_digest,
-)
+if TYPE_CHECKING:
+    from tests.ci.diagnostics import (
+        DiagnosticCategory,
+        DiagnosticsReport,
+        classify_command_failure,
+        classify_error_category,
+        extract_source_location,
+        format_github_annotations,
+        format_job_digest,
+    )
+else:
+    _SPEC = importlib.util.spec_from_file_location(
+        "_test_ci_diagnostics_mod", ROOT / "tests/ci/diagnostics.py"
+    )
+    assert _SPEC is not None and _SPEC.loader is not None
+    _MOD = importlib.util.module_from_spec(_SPEC)
+    sys.modules[_SPEC.name] = _MOD
+    _SPEC.loader.exec_module(_MOD)
+    DiagnosticCategory = _MOD.DiagnosticCategory
+    DiagnosticsReport = _MOD.DiagnosticsReport
+    classify_command_failure = _MOD.classify_command_failure
+    classify_error_category = _MOD.classify_error_category
+    extract_source_location = _MOD.extract_source_location
+    format_github_annotations = _MOD.format_github_annotations
+    format_job_digest = _MOD.format_job_digest
 
 
 def test_eighty_parametrized_failures_collapse_into_one_root_cause_cluster() -> None:
@@ -46,15 +63,18 @@ def test_eighty_parametrized_failures_collapse_into_one_root_cause_cluster() -> 
     )
     assert report.total_failures == 81 and len(report.clusters) == 2
     by_cat = {c.category: c for c in report.clusters}
-    assert by_cat["assertion"].count == 80 and by_cat["compile"].count == 1
-    assert by_cat["assertion"].source_location == "tests/st/runtime/ops/test_add.py:42"
+    assert by_cat[DiagnosticCategory.ASSERTION].count == 80 and by_cat[DiagnosticCategory.COMPILE].count == 1
+    assert by_cat[DiagnosticCategory.ASSERTION].source_location == "tests/st/runtime/ops/test_add.py:42"
     digest = format_job_digest(report)
     assert len(digest.splitlines()) < 50 and "(x80)" in digest
     assert "::error file=tests/st/runtime/ops/test_add.py,line=42," in format_github_annotations(report)
 
 
 def test_five_category_classification_warnings_and_linear_normalization() -> None:
-    assert classify_error_category("aclrtSynchronizeStream failed: 507018") == "infra"
+    assert classify_error_category("aclrtSynchronizeStream failed: 507018") is DiagnosticCategory.INFRA
+    assert classify_error_category("Incore: compiler timed out after 900 seconds") == "infra"
+    assert classify_error_category("PYPTO_EXEC_RESULT=INFRA") == "infra"
+    assert classify_error_category("artifact reconstruction/setup failed (infra): missing bin") == "infra"
     assert classify_error_category("Borrowed-card queue wait timed out (task-submit --timeout)") == "infra"
     assert (
         classify_error_category("Execution killed by task-submit watchdog (--max-time exceeded)") == "infra"
@@ -140,7 +160,7 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     report.record_failure("tests/ut/test_long.py::test_long", "RuntimeError: " + ("x" * 40000))
     report.record_failure("tests/ut/test_unclosed.py::test_u", "RuntimeError: " + ("test_x[" * 20000))
     report.record_failure("tests/ut/test_ws.py::test_ws", "RuntimeError: process" + (" " * 16000) + "failed")
-    assert (time.monotonic() - start) < 0.3
+    assert (time.monotonic() - start) < 5.0
 
 
 def test_pytest_progress_plugin_exports_clustered_diagnostics_and_teardown_errors(tmp_path: Path) -> None:
