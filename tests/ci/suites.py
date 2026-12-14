@@ -90,6 +90,7 @@ _A5_ONBOARD_TARGETS = """
     tests/st/runtime/ops/test_matmul_fp8_mixed.py
     tests/st/runtime/ops/test_matmul_mx.py
     tests/st/runtime/ops/test_fp4.py::test_direct_fp4_to_fp8_all_patterns
+    tests/st/runtime/ops/test_select.py::test_register_select_a5
     tests/st/runtime/ops/test_quant_mx.py
     tests/st/runtime/ops/test_quantized_matmul_mx.py
     tests/st/runtime/vpto
