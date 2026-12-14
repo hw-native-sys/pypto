@@ -126,7 +126,7 @@ def duplicate_highest(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None) -
 def index_gen(
     base: Scalar | ir.Expr | int | float, *, lanes: int, dtype: DataType, order: str = "ascending"
 ) -> Reg:
-    """Generate ascending lane indices beginning at base."""
+    """Generate `base + i` (ascending) or `base - i` (descending) at lane i."""
     return Reg(_call("index_gen", [_expr(base, dtype)], lanes=_lanes(lanes), dtype=dtype, order=order))
 
 
@@ -327,6 +327,19 @@ def select(
     return Reg(_call("select", [mask_expr, *branches]))
 
 
+def copy(dst: Reg | ir.Expr, src: Reg | ir.Expr, mask: Reg | ir.Expr) -> Reg:
+    """Return src on active lanes and dst on inactive lanes.
+
+    The vectors must have the same dtype and the mask must match their lane count.
+    """
+    return Reg(_call("copy", [_expr(dst), _expr(src), _expr(mask)]))
+
+
+def copy_mask(src_mask: Reg | ir.Expr, control_mask: Reg | ir.Expr) -> Reg:
+    """Copy the source predicate on active control lanes and clear other lanes."""
+    return Reg(_call("copy_mask", [_expr(src_mask), _expr(control_mask)]))
+
+
 def mask_and(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:
     """Compute boolean mask and."""
     return Reg(_call("mask_and", [_expr(lhs), _expr(rhs)]))
@@ -394,7 +407,7 @@ def sqrt(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str 
 
 
 def bitwise_not(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None, *, pmode: str = "zero") -> Reg:
-    """Apply bitwise_not lane-wise; inactive masked lanes become zero."""
+    """Invert integer or FP16/FP32 storage bits; inactive lanes become zero."""
     return _unary("bitwise_not", value, mask, pmode)
 
 

@@ -1427,7 +1427,7 @@ def test_integer_scalar_compiles(op, dtype, tmp_path):
         ("exp", DataType.INT32),
         ("log", DataType.INT32),
         ("sqrt", DataType.INT32),
-        ("bitwise_not", DataType.FP32),
+        ("bitwise_not", DataType.BF16),
         ("shift_left", DataType.FP32),
         ("muls", DataType.INT8),
         ("reduce_sum", DataType.INT8),
@@ -1940,6 +1940,34 @@ def view_origin(src: pl.Tile[[{lanes}], pl.{dtype}, pl.Mem.Vec],
     store = next(line for line in source.splitlines() if "pto.vstur " in line)
     flush = next(line for line in source.splitlines() if "pto.vstar " in line)
     assert "%squeeze_base" in store and "%squeeze_base" in flush
+    compile_review_pto(source, tmp_path, level="level3")
+
+
+@pytest.mark.ptoas_compile
+def test_reg_copy_and_descending_in_squeeze_store_scope(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tile[[64], pl.FP32, pl.Mem.Vec], dst: pl.Tile[[128], pl.UINT32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        values = pl.reg.load(src, lanes=64)
+        full = pl.reg.full_mask(lanes=64)
+        first = pl.reg.active_mask(16, lanes=64)
+        keep = pl.reg.copy_mask(full, first)
+        inverted = pl.reg.bitwise_not(values, keep)
+        ramp = pl.reg.index_gen(10.0, lanes=64, dtype=pl.FP32, order="descending")
+        merged = pl.reg.copy(ramp, inverted, keep)
+        bits = pl.reg.interpret_cast(merged, dtype=pl.UINT32)
+        updated = pl.reg.squeeze_store_step(initial, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreRegCopy", SPAN))
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    for opcode in ("pto.pand ", "pto.vnot ", "pto.vsub ", "pto.vsel "):
+        assert opcode in source
     compile_review_pto(source, tmp_path, level="level3")
 
 

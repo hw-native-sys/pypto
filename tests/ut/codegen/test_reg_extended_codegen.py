@@ -244,6 +244,57 @@ def kernel():
     assert definitions[predicate].startswith(producer)
 
 
+REG_PARITY_CASES = [
+    (
+        "FP32",
+        "src_reg = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)\n        y = pl.reg.copy(x, src_reg, m)",
+        "vsel",
+    ),
+    ("BF16", "y = pl.reg.copy(x, x, m)", "vsel"),
+    ("FP32", "copied = pl.reg.copy_mask(m, m)\n        y = pl.reg.select(copied, x, x)", "vand"),
+    ("FP16", "y = pl.reg.bitwise_not(x, m)", "vnot"),
+    ("FP32", "y = pl.reg.bitwise_not(x, m)", "vnot"),
+    ("FP32", 'y = pl.reg.index_gen(10.0, lanes=64, dtype=pl.FP32, order="descending")', "vci"),
+]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,statement,opcode", REG_PARITY_CASES)
+def test_reg_parity_roundtrip_and_compile(dtype, statement, opcode, tmp_path):
+    function = frontend("parity", dtype, statement)
+    ir.assert_structural_equal(
+        function, pl.parse(python_print(function, format=False)), enable_auto_mapping=True
+    )
+    source = codegen.PTOCodegen().generate(lower(function), emit_source_loc=False)
+    assert f"pto.vmi.{opcode}" in source
+    if opcode == "vci":
+        assert 'order = "DESC"' in source
+    elif opcode == "vnot":
+        assert source.count("pto.vmi.vinterpret_cast") == 2
+
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
+    path = tmp_path / "parity.pto"
+    path.write_text(source)
+    result = subprocess.run(
+        [
+            compiler,
+            str(path),
+            "--pto-arch=a5",
+            "--pto-level=level3",
+            "--emit-vpto",
+            "-o",
+            str(tmp_path / "out"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize(
     "name,dtype,statement",
     [case for case in CASES if case[0] in ("mull", "scatter", "gather") and case[1] != "INT8"],

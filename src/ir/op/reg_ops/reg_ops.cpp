@@ -433,7 +433,7 @@ TypePtr Unary(const Args& args, const Kwargs& kwargs, const std::string& name) {
   } else if (name == "relu") {
     CHECK(Float(dtype) || dtype == DataType::INT32) << "reg.relu requires FP16/FP32/INT32 dtype";
   } else if (name == "bitwise_not") {
-    CHECK(Integer(dtype)) << "Bitwise operations require integer dtype";
+    CHECK(Integer(dtype) || Float(dtype)) << "reg.bitwise_not requires integer or FP16/FP32 dtype";
   } else if (name != "neg") {
     CHECK(Float(dtype)) << "Transcendental VF requires FP16/FP32 dtype";
   }
@@ -835,7 +835,9 @@ static bool RegisterGenerators() {
         // DSL, Builder and raw-IR verification fail before reaching codegen.
         CHECK_SPAN(dtype != DataType::BF16, a[0]->span_)
             << "reg.index_gen does not support BF16 VCI; use an integer index dtype";
-        CHECK(GetStringKwarg(k, "order", "ascending") == "ascending") << "P0 order must be ascending";
+        auto order = GetStringKwarg(k, "order", "ascending");
+        CHECK(order == "ascending" || order == "descending")
+            << "reg.index_gen order must be ascending or descending";
       }
       return std::make_shared<RegType>(n, dtype, mask ? RegKind::MaskReg : RegKind::VecReg);
     });
@@ -907,6 +909,34 @@ REGISTER_OP("reg.select")
       Match(v, Register(a[2], RegKind::VecReg));
       CHECK(v->GetShape() == m->GetShape()) << "Mask lane mismatch";
       return v;
+    });
+REGISTER_OP("reg.copy")
+    .set_op_category("RegOp")
+    .set_description("Copy active vector lanes, preserving inactive destination lanes")
+    .set_reg_op("pto.vmi.vsel")
+    .add_argument("dst", "Destination VecReg")
+    .add_argument("src", "Source VecReg")
+    .add_argument("mask", "MaskReg")
+    .no_arg_writes()
+    .f_deduce_type([](const Args& a, const Kwargs&) -> TypePtr {
+      CHECK(a.size() == 3) << "reg.copy expects dst, src, mask";
+      auto dst = Register(a[0], RegKind::VecReg);
+      Match(dst, Register(a[1], RegKind::VecReg));
+      Mask(a[2], dst);
+      return dst;
+    });
+REGISTER_OP("reg.copy_mask")
+    .set_op_category("RegOp")
+    .set_description("Copy active predicate lanes and clear inactive lanes")
+    .set_reg_op("pto.vmi.vand")
+    .add_argument("src_mask", "Source MaskReg")
+    .add_argument("control_mask", "Control MaskReg")
+    .no_arg_writes()
+    .f_deduce_type([](const Args& a, const Kwargs&) -> TypePtr {
+      CHECK(a.size() == 2) << "reg.copy_mask expects src_mask, control_mask";
+      auto src = Register(a[0], RegKind::MaskReg);
+      Match(src, Register(a[1], RegKind::MaskReg));
+      return src;
     });
 static bool RegisterMaskLogic() {
   for (const auto& name : {"and", "or", "xor", "not"}) {
