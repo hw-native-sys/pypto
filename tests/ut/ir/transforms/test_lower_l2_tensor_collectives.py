@@ -98,6 +98,128 @@ def _callee_names(func: ir.Function) -> list[str]:
     return [c.op.name for c in _collect_calls(func.body)]
 
 
+def test_fixed_all_to_all_chip_signature_and_contexts():
+    """Both local and window sources use the same kernel. Only target and signal need contexts."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            inp: pl.Tensor[[2, 64], pl.FP32],
+            first: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            second: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            sig: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+        ) -> pld.DistributedTensor[[2, 64], pl.FP32]:
+            received = pld.tensor.all_to_all(inp, first, sig)
+            return pld.tensor.all_to_all(received, second, sig)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV, level=pl.Level.AIV, role=pl.Role.SubWorker)
+        def __builtin_all_to_all__fp32(
+            self,
+            input: pl.Tensor[[2, 64], pl.FP32],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+        ) -> tuple[pld.DistributedTensor[[2, 64], pl.FP32], pld.DistributedTensor[[2], pl.INT32]]:
+            pl.func_attr(
+                {
+                    "builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all",
+                    "builtin_template_vars": "dtype_cpp=float",
+                    "require_contiguous_operands": True,
+                }
+            )
+            return target, signal
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            inp: pl.Tensor[[2, 64], pl.FP32],
+            first: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            second: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            sig: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+        ) -> pld.DistributedTensor[[2, 64], pl.FP32]:
+            received, next_sig = self.__builtin_all_to_all__fp32(inp, first, sig)
+            self.__builtin_all_to_all__fp32(received, second, next_sig)
+            return second
+
+    after = passes.lower_l2_tensor_collectives()(Before)
+    ir.assert_structural_equal(after, Expected)
+    kernel = _get_func(after, "__builtin_all_to_all__fp32")
+    assert kernel is not None
+    _check_kernel_abi(kernel)
+    after = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(after))
+    chip = _get_func(after, "chip")
+    assert chip is not None
+    calls = _collect_calls(chip.body)
+    assert len(calls) == 2
+    first_ctx, second_ctx, sig_ctx = chip.params[-3:]
+    assert calls[0].args[3:] == [first_ctx, sig_ctx]
+    assert calls[1].args[3:] == [second_ctx, sig_ctx]
+
+
+@pytest.mark.parametrize(
+    ("dtype", "ranks", "width", "message"),
+    [
+        ("INT8", 2, 64, "FP32"),
+        ("FP32", 17, 64, "rank count"),
+        ("FP32", 2, 128, "not provably row-major"),
+    ],
+)
+def test_fixed_all_to_all_chip_rejects_unsupported_operands(dtype, ranks, width, message):
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, inp: pl.Tensor[[{ranks}, {width}], pl.{dtype}],
+             target: pl.InOut[pld.DistributedTensor[[{ranks}, 64], pl.{dtype}]],
+             signal: pl.InOut[pld.DistributedTensor[[{ranks}, 1], pl.INT32]]):
+        source = pl.slice(inp, [{ranks}, 64], [0, 0])
+        pld.tensor.all_to_all(source, target, signal)
+""")
+    with pytest.raises(ValueError, match=message):
+        passes.lower_l2_tensor_collectives()(before)
+
+
+def test_fixed_all_to_all_rejects_mismatched_windows_with_dynamic_input():
+    # The deducer can only compare each window against the dynamic input NR.
+    # The kernel still needs a signal cell for every target row.
+    nr = pl.dynamic("nr")
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            inp: pl.Tensor[[nr, 64], pl.FP32],
+            target: pl.InOut[pld.DistributedTensor[[4, 64], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+        ):
+            pld.tensor.all_to_all(inp, target, signal)
+
+    with pytest.raises(ValueError, match="rank count mismatch for signal"):
+        passes.lower_l2_tensor_collectives()(Before)
+
+
+def test_fixed_all_to_all_rejects_partial_rows():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            inp: pl.Tensor[
+                [2, 64], pl.FP32, pl.TensorView(valid_shape=[2, 32], stride=[], layout=pl.TensorLayout.ND)
+            ],
+            target: pl.InOut[pld.DistributedTensor[[2, 64], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2], pl.INT32]],
+        ):
+            pld.tensor.all_to_all(inp, target, signal)
+
+    with pytest.raises(ValueError, match="input requires a full valid_shape"):
+        passes.lower_l2_tensor_collectives()(Before)
+
+
 def test_collective_becomes_a_local_builtin_kernel_call():
     """The public collective is replaced by a call to the synthesized kernel."""
     result = passes.lower_l2_tensor_collectives()(_build_program())
