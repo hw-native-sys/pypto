@@ -594,15 +594,22 @@ class YieldFixupMutator : public StorageBoundaryMutator {
   StmtPtr FinishSelection(const std::vector<VarPtr>& original, const std::shared_ptr<IfStmt>& rewritten,
                           const StorageSelectionPlan& plan) {
     std::vector<StmtPtr> suffix;
+    bool needs_barrier = !plan.use_event_sync_for_static_slots;
     for (size_t i = 0; i < original.size(); ++i) {
-      if (!plan.tiles.count(original[i].get())) continue;
+      const auto selected = plan.tiles.find(original[i].get());
+      if (selected == plan.tiles.end()) continue;
+      const auto memory = GetDefinedMemRef(As<TileType>(selected->second->GetType()));
+      needs_barrier |= memory->slot_count_ > 1;
       rewritten->return_vars_[i] = AsVarLike(plan.indices.at(original[i].get()));
       suffix.push_back(SelectionDescriptor(original[i], plan));
     }
     if (suffix.empty()) return rewritten;
-    // Wait after the region so branch-local asynchronous producers are also
-    // complete before a selected descriptor is consumed.
-    std::vector<StmtPtr> statements{rewritten, SelectionBarrier(rewritten->span_)};
+    // In a coalesced selection both producers and the result have the same
+    // static storage window. InsertSync can order all accesses to that window
+    // across the join, so a full drain here would duplicate its pipe events.
+    // A runtime-selected slot still needs the existing join barrier.
+    std::vector<StmtPtr> statements{rewritten};
+    if (needs_barrier) statements.push_back(SelectionBarrier(rewritten->span_));
     statements.insert(statements.end(), suffix.begin(), suffix.end());
     return SeqStmts::Flatten(statements, rewritten->span_);
   }

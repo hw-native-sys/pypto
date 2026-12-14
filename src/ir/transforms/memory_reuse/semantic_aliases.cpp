@@ -45,6 +45,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/transforms/utils/buffer_ir_selection.h"
 #include "pypto/ir/transforms/utils/buffer_view_analysis.h"
+#include "pypto/ir/transforms/utils/cross_core_pipe.h"
 #include "pypto/ir/transforms/utils/l0c_footprint.h"
 #include "pypto/ir/transforms/utils/memref_collectors.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
@@ -296,6 +297,7 @@ class DefMapVisitor : public IRVisitor {
   BindingReads binding_reads;
   std::vector<LoopStmtPtr> loops;  // Lexical preorder
   StmtPtr root;
+  bool has_explicit_pipe_flags = false;
 
   void Run(const StmtPtr& body) {
     root = body;
@@ -435,6 +437,7 @@ class DefMapVisitor : public IRVisitor {
   }
 
   void VisitExpr_(const CallPtr& call) override {
+    has_explicit_pipe_flags |= IsOp(call, "system.set_flag") || IsOp(call, "system.wait_flag");
     auto& registry = OpRegistry::GetInstance();
     const auto* entry =
         call->op_ && registry.IsRegistered(call->op_->name_) ? &registry.GetEntry(call->op_->name_) : nullptr;
@@ -564,7 +567,7 @@ std::set<const Var*> FindSingleSlotSelections(const FunctionPtr& function, const
 // Definitions and binding edges are indexed once; union/find and cached slot
 // resolution keep the analysis O(N log N). Loop storage retains its existing
 // path; this repair only selects between two existing producer windows.
-StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
+StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function, bool use_event_sync) {
   const auto& body = function->body_;
   const auto& parameters = function->params_;
   DefMapVisitor index;
@@ -656,6 +659,11 @@ StorageSelectionPlan BuildStorageSelectionPlan(const FunctionPtr& function) {
   reuse_protected_bases.insert(contracts.pipeline_bases.begin(), contracts.pipeline_bases.end());
   const auto single_slot = FindSingleSlotSelections(function, index, components, reuse_protected_bases);
   StorageSelectionPlan plan;
+  // Explicit pipe flags can disable PTOAS InsertSync for the entire function,
+  // even when they occur in a different region from the selection.
+  plan.use_event_sync_for_static_slots =
+      use_event_sync && !index.has_explicit_pipe_flags &&
+      !function->GetAttr<bool>(cross_core_pipe::kAttrPtoasBufferIdSync, false);
   const auto integer = [](uint64_t value, const Span& span) -> ExprPtr {
     return std::make_shared<ConstInt>(static_cast<int64_t>(value), DataType::INDEX, span);
   };
@@ -3047,6 +3055,10 @@ StmtPtr CoalesceAccumulatorIfPhis(const StmtPtr& body) {
 // the must-alias buffers and ptoas PlanMemory does the reuse.
 FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   INTERNAL_CHECK(func) << "MaterializeSemanticAliases cannot run on null function";
+  // Synchronization is chosen by the caller's compiler context. The per-function
+  // storage scope below only controls the Buffer IR legalization path.
+  const auto* caller_context = PassContext::Current();
+  const bool use_event_sync = caller_context && caller_context->GetSyncStrategy() == AutoSyncStrategy::Event;
   BufferIRFunctionScope buffer_scope(func);
 
   // Orchestration bodies submit tasks and never hold TileType variables; a
@@ -3138,7 +3150,7 @@ FunctionPtr TransformMaterializeSemanticAliases(const FunctionPtr& func) {
   if (ctx == nullptr || !ctx->GetEnableBufferIR()) {
     auto selection_function = MutableCopy(func);
     selection_function->body_ = new_body;
-    auto plan = BuildStorageSelectionPlan(selection_function);
+    auto plan = BuildStorageSelectionPlan(selection_function, use_event_sync);
     new_body = MaterializeStorageSelections(new_body, func->params_, std::move(plan));
   }
   if (ctx != nullptr && ctx->GetEnableBufferIR()) {

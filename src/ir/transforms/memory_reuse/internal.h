@@ -47,6 +47,7 @@ struct StorageSelectionPlan {
   std::map<const Var*, VarPtr> tiles;
   std::map<const Var*, ExprPtr> indices;
   std::vector<StmtPtr> allocations;
+  bool use_event_sync_for_static_slots = false;
 };
 StmtPtr MaterializeStorageSelections(const StmtPtr& body, const std::vector<VarPtr>& parameters,
                                      StorageSelectionPlan plan);

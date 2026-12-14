@@ -14,6 +14,7 @@
 #include <exception>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -33,6 +34,7 @@
 #include "pypto/ir/transforms/utils/attrs.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/ir/transforms/memory_reuse/internal.h"
 
 namespace {
 namespace ir = pypto::ir;
@@ -69,6 +71,49 @@ ir::Function Function(std::vector<ir::StmtPtr> stmts, const std::vector<ir::VarP
   return ir::Function("kernel", params,
                       std::vector<ir::ParamDirection>(params.size(), ir::ParamDirection::In), {},
                       std::make_shared<ir::SeqStmts>(std::move(stmts), span), span);
+}
+
+void CheckSelectionJoinBarrier() {
+  const auto storage = Storage("selection");
+  const auto type = Tile(storage, {}, {4, 8});
+  const auto current = Var("current", type);
+  const auto reset = Var("reset", type);
+  const auto result = Var("result", type);
+  const auto predicate = Var("choose_reset", std::make_shared<ir::ScalarType>(DataType::BOOL));
+  const auto selected_slot = Var("selected_slot", std::make_shared<ir::ScalarType>(DataType::INDEX));
+  const auto then_body = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{},
+                                                               std::vector<ir::ExprPtr>{reset}, span);
+  const auto else_body = std::make_shared<ir::ControlFlowBody>(std::vector<ir::StmtPtr>{},
+                                                               std::vector<ir::ExprPtr>{current}, span);
+  const auto selection =
+      std::make_shared<ir::IfStmt>(predicate, then_body, else_body, std::vector<ir::VarPtr>{result}, span);
+
+  const auto check = [&](uint64_t slots, bool event_sync, bool needs_barrier) {
+    const auto offset = slots == 1 ? Index(0) : selected_slot;
+    const auto slot_index = slots == 1 ? std::nullopt : std::optional<ir::ExprPtr>{selected_slot};
+    const auto window =
+        std::make_shared<ir::MemRef>(storage->base_, offset, storage->size_, span, false, slots, slot_index);
+    const auto descriptor = Var("result", Tile(window, {}, {4, 8}));
+    ir::memory_reuse::StorageSelectionPlan plan;
+    plan.tiles.emplace(result.get(), descriptor);
+    plan.indices = {
+        {result.get(), selected_slot}, {current.get(), Index(0)}, {reset.get(), Index(slots - 1)}};
+    plan.use_event_sync_for_static_slots = event_sync;
+    const auto rewritten = ir::As<ir::SeqStmts>(ir::memory_reuse::MaterializeStorageSelections(
+        selection, {current, reset, predicate}, std::move(plan)));
+    assert(rewritten && rewritten->stmts_.size() == (needs_barrier ? 3 : 2));
+    assert(ir::As<ir::IfStmt>(rewritten->stmts_.front())->return_vars_.front() == selected_slot);
+    assert(ir::As<ir::AssignStmt>(rewritten->stmts_.back())->var_ == descriptor);
+    if (needs_barrier) {
+      const auto barrier = ir::As<ir::EvalStmt>(rewritten->stmts_[1]);
+      assert(barrier && ir::IsOp(ir::As<ir::Call>(barrier->expr_), "system.bar_all"));
+    }
+  };
+  // Only a static window under automatic event synchronization has the
+  // address provenance needed to leave the entire join to InsertSync.
+  check(1, true, false);
+  check(2, true, true);
+  check(1, false, true);
 }
 
 void CheckGroupsAndPhi() {
@@ -224,6 +269,7 @@ void CheckValidation() {
 
 int main() {
   try {
+    CheckSelectionJoinBarrier();
     CheckGroupsAndPhi();
     CheckBodyFacts();
     CheckValidation();
