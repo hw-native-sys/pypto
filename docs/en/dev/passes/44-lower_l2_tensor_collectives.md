@@ -11,14 +11,9 @@ It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 Al
 
 It handles `pld.tensor.all_to_all_v` with either a compile-time or a runtime
 `core_num`, indexed all-to-all-v, and the CCU BF16 allgather path described
-below -- **except inside a `FunctionType::Graph` body**, where `core_num` must
-still be a compile-time constant. `IsChipOrch` intentionally routes a Graph-body
-collective through this rail too (a Graph derives `Level::CHIP`), but a runtime
-width becomes a non-literal launch attribute, and `LegalizeGraphBoundary`'s
-`LaunchSpecChecker` rejects every non-constant launch there: Graph recording
-copies the launch spec into the replay node and restores it unchanged on every
-later call, so a runtime width would silently replay the first call's block
-count for every subsequent one.
+below. A recorded Graph requires a replay-invariant launch width. For ordinary
+all-to-all-v, literal limits 1 and 2 fold for every nonempty domain. Larger
+literal limits depend on the live communicator and require ordinary CHIP orchestration.
 
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
@@ -41,6 +36,8 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ```text
 ... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
+
+The pass requires `NoNestedCalls`, established by `FlattenCallExpr`, and `ReturnParamsExplicit`.
 
 The position is load-bearing. The emitted call must reach
 [`DeriveCallDirections`](46-derive_call_directions.md) and
@@ -207,14 +204,10 @@ Both rails reach the kernel with the same argument layout:
 | `args[5]` | send-count context | same |
 | `args[6..7]` | target and signal contexts | same |
 
-Neither rail passes a rank-count scalar. The kernel reads
-`CommContext::rankNum`, which is the same number the HOST dispatch used to pass
-as `domain_size`: `comm_derive_context` builds a context **per comm domain**, so
-its `rankNum` is that domain's rank count. Dropping the scalar costs one GM load
-at kernel entry and buys a single shared source. The orchestration-side launch
-width does not read that context: a CHIP orchestration receives the per-rank
-*device* pointer, so the width uses the signal's static `NR` instead (see
-*Launch width*).
+Both AIV kernels read `rankNum` from the target context. Device-side CHIP
+orchestration reads the same field before submission. With `host_build_graph`,
+HOST forwards the rank count from the target's per-worker domain handle, which
+supplies the value used to initialize the device context.
 
 `MaterializeDistTensorCtx` appends one context per remote operand in canonical
 parameter order (send counts, target, signal). Local input and receive counts
@@ -231,36 +224,21 @@ contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.
 
 `core_num` is the requested block limit `L`, and the admitted block count is
 `B = CalAllToAllVBlocks(P, L)`: `L` while `L < P`, otherwise the largest multiple of `P` not exceeding `L`.
-Where `B` is computed depends on whether `L` is known at compile time.
-
-**Compile-time `L`.** The pass folds `B` itself, with `P` taken from the static `NR` of the `[NR, S]` signal.
-
-- `B == 1` leaves the kernel call untouched.
-- `B > 1` attaches `core_num=B` and `sync_start=True` to the kernel call. The block-aware barrier needs every
-  admitted block resident together, and the runtime rejects an over-capacity sync-start launch instead of
-  part-starting it.
-
-`B` — never `L` — is what is validated: `signal` must satisfy `S >= B`, so `L=10, P=8` (which launches 8
-blocks) accepts `S=8`.
-
-**Runtime `L`.** Nothing can be folded, so the pass emits the same formula as orchestration arithmetic ahead
-of the dispatch, branch-free because the expression codegen has no ternary and `min`/`max` alone cannot
-express the split:
+For both literal and runtime limits the rank count belongs to the target domain:
 
 ```text
-NR = signal.shape[0]                  # static; must equal the runtime domain size
-B = L - (L % NR) * (L >= NR)
+P = dst_ctx->rankNum
+B = L - (L % P) * (L >= P)
 ```
 
-`NR` is deducer-enforced positive, so the divisor is always defined; no runtime
-context read and no floored-divisor guard is emitted. The resulting `B` is
-attached to the launch spec as computed. [`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md) cannot prove a runtime `B`
-positive, so it emits the dispatch inside `if (B > 0)` and preserves the empty path; clamping the width to
-`max(B, 1)` would instead launch one block for a malformed call.
-
-Dynamic parameter validity — `L > 0`, `P == NR`, `S >= B`, and admission within the AIV count — is
-the caller's responsibility and is **not** validated by this pass. The runtime still enforces launch
-admission: an over-capacity `require_sync_start` launch is rejected at submit instead of being part-started.
+Literal limits 1 and 2 have the same result for every positive `P` and fold at
+compile time. A one-block literal needs no launch attributes. Other launches
+carry the computed width and request synchronized start. All participating
+ranks must use the same positive `L` and provide enough signal rows for the
+participants and enough columns (`S >= B`) for the block lanes.
+For a literal request, a provably insufficient stride fails during lowering.
+When capacity depends on the communicator, the orchestration checks it before
+submission. Dynamic request validity remains the caller's responsibility.
 
 The indexed variant (`pld.tensor.indexed_all_to_all_v`) launches exactly its `L` — `B = L`, with no rank
 arithmetic — and accepts the same compile-time or runtime form.
@@ -274,7 +252,7 @@ generated entry.
 | Condition | Diagnostic |
 | --------- | ---------- |
 | compile-time `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
-| compile-time `signal` stride `S < B` | rejected — `B` is the folded block count (see *Launch width*), not the raw `core_num` |
+| literal request with `S < B` | rejected at lowering when provable, otherwise before dispatch |
 | runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility; the runtime still rejects an over-capacity sync-start launch at submit |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
@@ -298,7 +276,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 ## Current limitations
 
-- **Runtime `core_num` validation is deferred.** A non-positive `L`, `NR != P`, and `S < B` are not
+- **Runtime `core_num` validation is deferred.** A non-positive `L` and `S < B` are not
   diagnosed at compile time, and no runtime guard is emitted in this change. Representing those checks
   in IR (a side-effecting runtime assertion lowered by common codegen) is a follow-up. Until then the
   caller owns dynamic validity; a one-sided failure is per-rank — its peers block in the kernel's
@@ -342,13 +320,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   `is_contiguous` check per tensor operand ahead of the submit, latching
   `SIMPLER_ERROR_INVALID_ARGS` on the first violation, as a backstop for
   caller-supplied operands: argument packing rejects a non-contiguous host torch
-  tensor, but a prebuilt runtime `Tensor` is checked only there. The signal-stride
-  check `S >= B` is a compile-time diagnostic only: it applies when `core_num` is
-  compile-time and `B` is folded. For a runtime `core_num`, `S` is still a static
-  literal but `B` is not, so the comparison is left to the caller.
-- **Rank count.** The kernel reads `CommContext::rankNum`, so an explicit device
-  subset smaller than the context's rank count would be handled differently from
-  the HOST rail, which passes the comm domain's `domain_size`.
+  tensor, but a prebuilt runtime `Tensor` is checked only there. The launch-width capacity check for literal requests is described above.
 - **Domain compatibility is the caller's responsibility.** Remote operands
   use separate contexts, so different domains are supported. Their participants
   and rank ordering must agree with the collective's target domain.
@@ -358,7 +330,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` — lowered shape,
   synthesized signature and directions, template attrs, variant sharing,
   InCore pass-through, launch-spec attachment and block-count fold, capacity check, runtime `core_num`
-  width emission and the empty runtime prelude for a literal, INT8 variant.
+  width emission and rank-independent literal widths, INT8 variant.
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` —
   HOST and CHIP rails render a byte-identical kernel for FP32 and INT8.
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` — the composite rail

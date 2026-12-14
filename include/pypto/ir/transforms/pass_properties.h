@@ -117,10 +117,12 @@ inline const PassProperties kMaterializeAsyncSessionsProperties{
 //    an SSA alias; ``CanonicalizeParamReturns`` re-expresses such a writeback
 //    return as its parameter again. Declaring the property produced keeps that
 //    restoration verified at the pass boundary instead of surfacing at codegen.
+//    FlattenCallExpr lifts nested calls before operands become launch attributes.
 //    The contiguity check reads each kernel's writeback map off its ReturnStmt,
 //    hence the ReturnParamsExplicit requirement.
 inline const PassProperties kLowerL2TensorCollectivesProperties{
-    .required = {IRProperty::ReturnParamsExplicit}, .produced = {IRProperty::ReturnParamsExplicit}};
+    .required = {IRProperty::NoNestedCalls, IRProperty::ReturnParamsExplicit},
+    .produced = {IRProperty::ReturnParamsExplicit}};
 
 // Rebuild control flow before direction/dependency/runtime-scope analysis.
 // ReturnParamsExplicit supplies the unambiguous return-slot -> parameter map.

@@ -903,12 +903,8 @@ def lower_l2_tensor_collectives() -> Pass:
     share local copies between remote submission and CQ waits without sharing
     remote queues.
     ``pld.tensor.all_to_all_v`` accepts either a compile-time or a runtime
-    ``core_num``. A compile-time one folds the admitted block count
-    ``B = CalAllToAllVBlocks(P, L)`` at lowering; a runtime one emits the same
-    formula as orchestration arithmetic over the signal's static ``NR`` and
-    launches the computed ``B``. Dynamic parameter validity is the caller's
-    responsibility; only compile-time values are diagnosed. The runtime still
-    enforces launch admission.
+    ``core_num``. The launch width uses the destination communicator's rank
+    count. Literal limits 1 and 2 are independent of the communicator.
     """
 
 def materialize_dist_tensor_ctx() -> Pass:

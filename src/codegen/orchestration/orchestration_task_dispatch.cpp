@@ -1053,6 +1053,12 @@ std::vector<std::string> OrchestrationStmtCodegen::BuildContiguityGuardLines(con
                     " must be a contiguous row-major view\");");
     keyword = "} else if";
   }
+  if (call->HasAttr(kAttrLaunchBlockCapacity)) {
+    const auto count = call->GetAttr<ExprPtr>(kAttrCoreNum);
+    const auto capacity = call->GetAttr<int>(kAttrLaunchBlockCapacity);
+    lines.push_back(keyword + " (" + RenderLaunchCoreNum(count) + " > " + std::to_string(capacity) + ") {");
+    lines.push_back("    " + prefix + "launch width exceeds signal stride\");");
+  }
   if (!lines.empty()) {
     lines.insert(lines.begin(), "// " + callee_func->name_ +
                                     " reads every operand as dense row-major (require_contiguous_operands)");

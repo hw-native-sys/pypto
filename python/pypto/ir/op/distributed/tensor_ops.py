@@ -702,7 +702,8 @@ def all_to_all_v(
     CHIP/L2 or HOST rail (``LowerL2TensorCollectives`` /
     ``LowerHostTensorCollectives``) — a maximum, not a promise: the admitted
     block count ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may
-    be less than ``L``. Accepts a compile-time positive ``int`` or a genuine
+    be less than ``L``. For each exchange, all participating ranks must pass the
+    same positive value of ``L``. Accepts a compile-time positive ``int`` or a genuine
     ``Scalar[INDEX]`` ``Expr`` — a dynamic value is type-checked here but not
     evaluated at compile time; its validity — including positivity — is the
     caller's responsibility, and only compile-time values are diagnosed here.

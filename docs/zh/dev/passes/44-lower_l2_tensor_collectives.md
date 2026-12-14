@@ -8,13 +8,8 @@
 
 目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
-目前支持 `pld.tensor.all_to_all_v`，`core_num` 可以是编译期常量，也可以是运行期值——
-**但 `FunctionType::Graph` 函数体内例外**：那里 `core_num` 仍必须是编译期常量。
-`IsChipOrch` 特意把 Graph 函数体内的集合通信也路由到这条通路（Graph 也派生
-`Level::CHIP`），但运行期宽度会变成一个非字面量的 launch attribute，而
-`LegalizeGraphBoundary` 的 `LaunchSpecChecker` 会拒绝那里任何非常量的 launch：
-Graph 录制会把 launch spec 原样拷贝进 replay 节点并在每次调用时原样恢复，
-所以运行期宽度会悄悄把第一次调用的 block count 重放到之后的每一次调用上。
+普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制的 Graph 要求启动宽度在重放时保持一致。
+普通交换的字面量 1 和 2 对任何非空通信域都能折叠。更大的字面量取决于当前通信域，应在普通 CHIP 编排中使用。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
 在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
@@ -37,6 +32,8 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ```text
 ... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
+
+该 Pass 要求输入满足 `FlattenCallExpr` 建立的 `NoNestedCalls` 属性，以及 `ReturnParamsExplicit`。
 
 这个位置是必要条件而非偏好。改写后的调用必须像任何其他 kernel 调用一样经过
 [`DeriveCallDirections`](46-derive_call_directions.md) 和
@@ -181,12 +178,8 @@ kernel 走同一条路径，区别只在于文本来自模板而非 ptoas。
 | `args[5]` | send-count context | 相同 |
 | `args[6..7]` | target 和 signal context | 相同 |
 
-两条通路都不传 rank 数标量。kernel 读 `CommContext::rankNum`，它与 HOST dispatch
-过去传的 `domain_size` 是同一个数：`comm_derive_context` **按 comm domain** 建
-context，其 `rankNum` 就是该域的 rank 数。去掉这个标量的代价是入口处多一次 GM
-读取，换来的是一份共享源码。orchestration 侧的启动宽度不读取该 context：CHIP
-orchestration 拿到的是每 rank 的*设备*指针，因此宽度改用 signal 的静态 `NR`
-（见*启动宽度*）。
+两条通路的 AIV kernel 都从目标 context 读取 `rankNum`。设备侧 CHIP 编排在提交前读取同一字段。
+使用 `host_build_graph` 时，HOST 从目标窗口所在域的 worker 句柄传入初始化设备 context 时的 rank 数。
 
 `MaterializeDistTensorCtx` 按规范化参数顺序追加每个远端操作数的 context：
 send counts、target、signal。本地 input 和 receive counts 在合成签名中始终为
@@ -202,31 +195,17 @@ Indexed all-to-all-v 在 `args[2]` 插入本地 index tensor，将三个 context
 `core_num` 是请求的 block 上限 `L`，准入的 block 数为 `B = CalAllToAllVBlocks(P, L)`：当 `L < P`
 时取 `L`，否则取不超过 `L` 的最大 `P` 的倍数。`B` 在何处计算取决于 `L` 是否为编译期已知。
 
-**编译期 `L`**。pass 自己折叠 `B`，其中 `P` 取 `[NR, S]` signal 的静态 `NR`。
-
-- `B == 1` 时 kernel 调用保持不变。
-- `B > 1` 时在 kernel 调用上附加 `core_num=B` 与 `sync_start=True`。感知 block 的 barrier 要求所有
-  准入的 block 同时驻留，而 runtime 会拒绝超出容量的 sync-start 启动，而不是只启动一部分。
-
-被校验的是 `B` 而不是 `L`：`signal` 必须满足 `S >= B`，因此 `L=10, P=8`（实际启动 8 个 block）
-接受 `S=8`。
-
-**运行期 `L`**。此时无法折叠，因此 pass 在 dispatch 之前把同一个公式作为 orchestration 算术发射
-出来。由于表达式代码生成没有三元运算符，而仅用 `min`/`max` 也无法表达这一分支，公式采用无分支形式：
+字面量和运行期请求都按目标通信域计算启动块数：
 
 ```text
-NR = signal.shape[0]                  # 静态；必须等于运行期域大小
-B = L - (L % NR) * (L >= NR)
+P = dst_ctx->rankNum
+B = L - (L % P) * (L >= P)
 ```
 
-`NR` 由 deducer 保证为正，因此除数始终有定义；不发射运行期 context 读取，也不需要向下取整保护。
-得到的 `B` 原样附加到启动规格上。
-[`LegalizeSpmdLaunches`](45-legalize_spmd_launches.md) 无法证明运行期 `B` 为正，因此会把 dispatch
-包进 `if (B > 0)` 并保留空分支；若把宽度钳位成 `max(B, 1)`，畸形调用反而会启动一个 block。
-
-动态参数的有效性 —— `L > 0`、`P == NR`、`S >= B` 以及不超过 AIV 数 —— 由调用方负责，本 pass
-**不**校验。runtime 仍会强制启动准入：超容量的 `require_sync_start` 启动会在提交时被拒绝，而不是
-只启动一部分。
+字面量 1 和 2 在任意非空域中均得到原值，可在编译期折叠。单 block 的字面量无需启动属性；
+其他启动携带计算出的宽度并请求同步启动。各参与 rank 须使用相同的正 `L`，signal 行数须覆盖参与者，
+列数须满足 `S >= B`。对于字面量请求，编译期可证明容量不足时，降级直接报错；
+容量取决于通信域时，编排在提交前校验。动态请求的有效性由调用方保证。
 
 indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 即 `B = L`，不做 rank 算术 ——
 同样接受编译期或运行期形式。
@@ -239,7 +218,7 @@ indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 
 | 条件 | 诊断 |
 | ---- | ---- |
 | 编译期 `core_num` 不在 `[1, INT32_MAX]` 内 | 拒绝 —— 与 HOST 通路 entry 在运行期强制的上界相同 |
-| 编译期 `signal` 步长 `S < B` | 拒绝 —— `B` 是折叠后的 block 数（见 *启动宽度*），不是原始 `core_num` |
+| 字面量请求的 signal 步长 `S < B` | 能静态证明时在降级中报错，其余情况在提交前报错 |
 | 运行期 `core_num` / signal 步长 | 不在此诊断 —— 动态有效性由调用方负责；runtime 仍会在提交时拒绝超容量的 sync-start 启动 |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
 | 集合通信残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
@@ -260,7 +239,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 ## 当前限制
 
-- **运行期 `core_num` 校验被推迟**。非正的 `L`、`NR != P` 以及 `S < B` 都不在编译期诊断，本变更也
+- **运行期 `core_num` 校验被推迟**。非正的 `L` 以及 `S < B` 都不在编译期诊断，本变更也
   不会发射运行期守卫。将其表示为 IR（由通用代码生成降低的带副作用运行期断言）属于后续工作。在此之前，
   动态参数的有效性由调用方负责；故障仍是逐 rank 的：其对端会阻塞在没有超时的 exchange barrier 上，
   因此畸形请求会一直挂到看门狗触发。
@@ -292,11 +271,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
   kernel 仍带有 `require_contiguous_operands`，orchestration codegen 会在提交之前为每个
   tensor 操作数生成一条 `is_contiguous` 检查，并在第一个违规处锁存
   `SIMPLER_ERROR_INVALID_ARGS`，作为调用方提供的操作数的兜底：参数打包会拒绝非连续的 host
-  torch tensor，但预先构建的运行期 `Tensor` 只在这里检查。signal stride 检查 `S >= B`
-  只是编译期诊断：它适用于 `core_num` 为编译期、`B` 已折叠的情况。对运行期 `core_num`，
-  `S` 仍是静态字面量而 `B` 不是，因此该比较交由调用方负责。
-- **rank 数**。kernel 读取 `CommContext::rankNum`，因此当显式设备子集小于 context
-  的 rank 数时，其行为与传入 comm domain `domain_size` 的 HOST 通路不同。
+  torch tensor，但预先构建的运行期 `Tensor` 只在这里检查。字面量请求的容量校验见上文“启动宽度”。
 - **域兼容性由调用者保证**。远端操作数使用各自的 context，因此支持不同域；
   参与设备和 rank 顺序必须与 collective 的 target 域兼容。
 
@@ -304,7 +279,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` —— 改写后的形态、
   合成签名与方向、模板 attrs、variant 共享、InCore 透传、启动规格附加与 block 数折叠、
-  容量检查、运行期 `core_num` 的宽度发射、编译期请求不发射运行期前奏、INT8 variant。
+  容量检查、运行期 `core_num` 的宽度发射、域大小无关的字面量可静态折叠、INT8 variant。
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` ——
   HOST 与 CHIP 通路对 FP32 / INT8 渲染逐字节相同的 kernel。
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` —— composite 通路把

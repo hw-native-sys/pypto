@@ -1282,7 +1282,8 @@ def all_to_all_v(
         core_num: Requested AIV block *limit* ``L`` for the managed CHIP/L2 or
             HOST rail — a maximum, not a promise: the admitted block count
             ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may be
-            less than ``L``. Accepts a compile-time :class:`int` or a runtime
+            less than ``L``. For each exchange, all participating ranks must pass
+            the same positive value of ``L``. Accepts a compile-time :class:`int` or a runtime
             :class:`pld.Scalar`/:class:`ir.Expr` (``Scalar[INDEX]``) — a
             dynamic value is type-checked but not evaluated at compile time.
             Called from an InCore function, the composite rail expands the

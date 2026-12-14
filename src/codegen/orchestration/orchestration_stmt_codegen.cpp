@@ -323,6 +323,15 @@ void OrchestrationStmtCodegen::VisitStmt_(const AssignStmtPtr& assign) {
       EmitIndentedLine("int32_t " + var_name + " = " + RenderAvailableCoreCount(call) + ";");
       return;
     }
+    if (IsOp(call, "pld.system.nranks")) {
+      const auto* ctx = PassContext::Current();
+      CHECK_SPAN(!ctx || ctx->GetRuntime() != RuntimeKind::HostBuildGraph, call->span_)
+          << "Host-side nranks requires the destination domain count from MaterializeDistTensorCtx";
+      needs_comm_context_include_ = true;
+      EmitIndentedLine("int32_t " + var_name + " = reinterpret_cast<const CommContext*>(" +
+                       GenerateExprString(call->args_.at(0)) + ")->rankNum;");
+      return;
+    }
     if (IsOp(call, "pld.system.get_comm_ctx")) {
       INTERNAL_CHECK_SPAN(call->args_.size() == 1, assign->span_)
           << "Internal error: pld.system.get_comm_ctx expects exactly 1 argument";

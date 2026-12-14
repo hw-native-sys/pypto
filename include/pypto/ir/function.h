@@ -579,6 +579,9 @@ inline constexpr const char* kAttrBuiltinTemplateVars = "builtin_template_vars";
  */
 inline constexpr const char* kAttrRequireContiguousOperands = "require_contiguous_operands";
 
+/// Call-site signal capacity for a literal collective width requiring runtime admission.
+inline constexpr const char* kAttrLaunchBlockCapacity = "launch_block_capacity";
+
 /**
  * @brief Reserved Function attr key opting a function out of automatic
  * ``RuntimeScopeStmt`` materialization.

@@ -108,7 +108,8 @@ class DistributedCodegen : public CodegenBase {
   /// the runtime device_ctx expression for the current dispatch rank.
   /// External HOST contexts contribute their domain to the ordering-token list.
   [[nodiscard]] std::string ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                              const ir::Span& span, std::vector<size_t>& external_args) const;
+                                              const ir::Span& span, std::vector<size_t>& external_args,
+                                              bool rank_count = false) const;
 
   /// Return the emitted Python handle variable for the comm domain that owns
   /// ``wb``.

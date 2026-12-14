@@ -563,10 +563,10 @@ actually running. Both rails apply the identical two-sided clamp and the same
 **InCore composite** (`LowerCompositeOps`): the primitive above, decomposed
 into `pld.tile.put` + `pld.system.notify`/`wait` inside a chip kernel.
 
-`core_num` is the requested AIV block limit `L` — a maximum, not a promise: the
-admitted block count `B` is the entry's `CalAllToAllVBlocks(NR, L)`, i.e. `L`
-itself while `L < NR`, and otherwise the largest multiple of `NR` not exceeding
-`L`.
+`core_num` is the requested AIV block limit `L`. **For each exchange, all participating ranks
+must pass the same positive value of `L`.** The value can change between exchanges.
+Given the target domain's rank count `P`, the admitted block count `B` is `L` when
+`L < P`, and otherwise the largest multiple of `P` that does not exceed `L`.
 It is a genuine dynamic argument (`int | Scalar[INDEX]`, mirroring
 `pld.tensor.remote_store`'s `peer` parameter), so one compiled binary serves any
 `L` without recompilation: neither `L` nor `B` enters the builtin variant name.
@@ -613,10 +613,9 @@ self-clearing credit lanes.
 
 The InCore composite rail rejects any `core_num` other than a compile-time `1`,
 naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts either
-form. A compile-time `core_num` folds the same `B = CalAllToAllVBlocks(P, L)` at
-lowering and attaches it as the launch spec (`core_num=B`, `sync_start`) when
-`B > 1`. A runtime `core_num` emits that formula as orchestration arithmetic over the signal's static `NR`
-and attaches the computed `B`; dynamic-value validity is the caller's responsibility — see
+form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` using the target
+communication context's `rankNum`. Limits 1 and 2 fold for all nonempty domains.
+See
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
 
 **CHIP builtin** (`LowerL2TensorCollectives`): the same call written one level

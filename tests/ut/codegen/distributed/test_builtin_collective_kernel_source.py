@@ -87,7 +87,9 @@ def _l2_kernel_of(name: str) -> str:
     return f"__builtin_all_to_all_v__{name}.cpp"
 
 
-def _build_chip_rail_program(dtype_name: str = "fp32", core_num: int = 1, signal_stride: int = 1):
+def _build_chip_rail_program(
+    dtype_name: str = "fp32", core_num: int = 1, signal_stride: int = 1, *, nr: int = NR
+):
     """CHIP/L2 rail: the collective written in a CHIP orchestration body.
 
     Identical to the HOST program below except for *where* the collective is
@@ -95,23 +97,24 @@ def _build_chip_rail_program(dtype_name: str = "fp32", core_num: int = 1, signal
     one difference is the whole point of the comparison.
 
     ``core_num`` / ``signal_stride`` choose the requested block limit and the
-    signal's per-block lane count ``S`` (the signal is ``[NR, S]``).
+    signal's per-block lane count ``S`` (the signal is ``[nr, S]``).
     """
     dtype = _dtype_of(dtype_name)
-    payload_bytes = TOTAL * SIZE * dtype.get_byte()
-    i32_bytes = NR * pl.INT32.get_byte()
-    signal_bytes = NR * signal_stride * pl.INT32.get_byte()
+    total = nr * MAX_RECV
+    payload_bytes = total * SIZE * dtype.get_byte()
+    i32_bytes = nr * pl.INT32.get_byte()
+    signal_bytes = nr * signal_stride * pl.INT32.get_byte()
 
     @pl.program
     class ChipRail:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
-            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
-            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
-            signal: pl.InOut[pld.DistributedTensor[[NR, signal_stride], pl.INT32]],
-            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            stage: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
+            data: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, signal_stride], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
         ):
             pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
@@ -124,39 +127,40 @@ def _build_chip_rail_program(dtype_name: str = "fp32", core_num: int = 1, signal
             recv_buf = pld.alloc_window_buffer(i32_bytes)
 
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf, [TOTAL, SIZE], dtype=dtype)
-                data = pld.window(data_buf, [TOTAL, SIZE], dtype=dtype)
-                sig = pld.window(signal_buf, [NR, signal_stride], dtype=pl.INT32)
-                counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
-                recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
+                stage = pld.window(stage_buf, [total, SIZE], dtype=dtype)
+                data = pld.window(data_buf, [total, SIZE], dtype=dtype)
+                sig = pld.window(signal_buf, [nr, signal_stride], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
                 self.chip_pipeline(stage, data, sig, counts, recv, device=r)
 
     return ChipRail
 
 
-def _build_runtime_core_num_program(signal_stride: int = 8):
+def _build_runtime_core_num_program(signal_stride: int = 8, *, nr: int = NR):
     """CHIP rail with ``core_num`` as a runtime scalar rather than a literal.
 
     Same five windows as ``_build_chip_rail_program``; the only difference is
     that the block limit arrives at run time, which is what RFC #2521 O2 adds.
     """
     dtype = pl.FP32
-    payload_bytes = TOTAL * SIZE * dtype.get_byte()
-    i32_bytes = NR * pl.INT32.get_byte()
-    signal_bytes = NR * signal_stride * pl.INT32.get_byte()
+    total = nr * MAX_RECV
+    payload_bytes = total * SIZE * dtype.get_byte()
+    i32_bytes = nr * pl.INT32.get_byte()
+    signal_bytes = nr * signal_stride * pl.INT32.get_byte()
 
     @pl.program
     class RuntimeCoreNum:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
-            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
-            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
-            signal: pl.InOut[pld.DistributedTensor[[NR, signal_stride], pl.INT32]],
-            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            stage: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
+            data: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[nr, signal_stride], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             core_num: pl.Scalar[pl.INDEX],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], dtype]:
+        ) -> pld.DistributedTensor[[total, SIZE], dtype]:
             return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
@@ -168,11 +172,11 @@ def _build_runtime_core_num_program(signal_stride: int = 8):
             recv_buf = pld.alloc_window_buffer(i32_bytes)
 
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf, [TOTAL, SIZE], dtype=dtype)
-                data = pld.window(data_buf, [TOTAL, SIZE], dtype=dtype)
-                sig = pld.window(signal_buf, [NR, signal_stride], dtype=pl.INT32)
-                counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
-                recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
+                stage = pld.window(stage_buf, [total, SIZE], dtype=dtype)
+                data = pld.window(data_buf, [total, SIZE], dtype=dtype)
+                sig = pld.window(signal_buf, [nr, signal_stride], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
                 self.chip_pipeline(stage, data, sig, counts, recv, core_num, device=r)
 
     return RuntimeCoreNum
@@ -461,25 +465,68 @@ def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):
     assert ".launch_spec.set_require_sync_start(true);" in source, source
 
 
-def test_runtime_core_num_computes_the_width_from_the_static_rank_count(tmp_path):
-    """``B`` is emitted arithmetic over the signal's static ``NR``.
-
-    RFC #2521 frozen item #3 fixes ``B = CalAllToAllVBlocks(P, L)`` as a pure
-    function of ``(P, L)``. With ``L`` only known at run time the compiler
-    cannot fold it, so the same formula is emitted branch-free -- the
-    expression codegen has no ternary, and ``min``/``max`` alone cannot
-    express ``L < P ? L : (L / P) * P``.
-
-    ``P`` is the static ``NR`` the signal already carries; the orchestration
-    must not dereference the per-rank *device* CommCtx pointer it receives.
-    """
-    chip = _compile(_build_runtime_core_num_program(), tmp_path, "chip_runtime")
+@pytest.mark.parametrize("literal", [False, True])
+def test_launch_width_uses_destination_communicator(tmp_path, literal):
+    """Run the generated arithmetic for different destination contexts with one signal shape."""
+    program = (
+        _build_chip_rail_program(core_num=6, signal_stride=4, nr=8)
+        if literal
+        else _build_runtime_core_num_program(nr=16, signal_stride=16)
+    )
+    chip = _compile(program, tmp_path, "chip_domain_width")
     source = _chip_orchestration_sources(chip.output_dir)
-    assert "reinterpret_cast<const int32_t*>" not in source, source
-    assert "pld.system.nranks" not in source, source
-    assert re.search(r"= \(\w+ % 2\);", source), source
-    assert re.search(r"= static_cast<int64_t>\(\(\w+ [<>=]+ \w+\)\);", source), source
-    assert re.search(r"= \(\w+ - \(\w+ \* \w+\)\);", source), source
+    assert "reinterpret_cast<const CommContext*>(data_ctx)->rankNum" in source
+    launch = re.search(r"set_block_num\((\w+)\)", source)
+    assert launch, source
+    width = launch.group(1)
+    if literal:
+        assert f"({width} > 4)" in source
+        assert "launch width exceeds signal stride" in source
+    start = source.index("SIMPLER_SCOPE() {") + len("SIMPLER_SCOPE() {")
+    end = source.index(";", source.index(" " + width + " =", start)) + 1
+    arithmetic = source[start:end]
+    compiler = shutil.which("c++")
+    if compiler is None:
+        pytest.skip("C++ compiler required to run the generated orchestration arithmetic")
+    common = Path(__file__).resolve().parents[4] / "runtime" / "src" / "common"
+    runtime_limits = (
+        ""
+        if literal
+        else """
+    if (width(dst, 1) != 1 || width(dst, 7) != 7 || width(dst, 8) != 8 ||
+        width(dst, 10) != 8 || width(dst, 15) != 8 || width(dst, 16) != 16) return 4;
+    dst.rankNum = 16;
+    if (width(dst, 7) != 7 || width(dst, 16) != 16) return 5;
+"""
+    )
+    harness = f"""
+#include "platform_comm/comm_context.h"
+#include <cstdint>
+int64_t width(const CommContext& dst, int64_t core_num) {{
+    auto data_ctx = reinterpret_cast<uintptr_t>(&dst);
+    {arithmetic}
+    return {width};
+}}
+int main() {{
+    CommContext dst{{}};
+    dst.rankNum = 2;
+    if (width(dst, 6) != 6) return 1;
+    dst.rankNum = 4;
+    if (width(dst, 6) != 4) return 2;
+    dst.rankNum = 8;
+    if (width(dst, 6) != 6) return 3;
+    {runtime_limits}
+    return 0;
+}}
+"""
+    binary = tmp_path / "width"
+    subprocess.run(
+        [compiler, "-std=c++17", "-I", str(common), "-x", "c++", "-", "-o", str(binary)],
+        input=harness,
+        text=True,
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
 
 
 def test_runtime_core_num_launch_width_is_the_admitted_width(tmp_path):
@@ -502,25 +549,50 @@ def test_runtime_core_num_launch_width_is_the_admitted_width(tmp_path):
     assert re.search(rf"if \(\(?0 < {re.escape(blocks)}\)", source), source
     # The lowered return references the writeback param directly
     # (ReturnParamsExplicit), so the empty path has nothing to rebind.
-    assert re.search(r"\} else \{\s*SIMPLER_SCOPE\(\) \{\s*\}\s*\}", source), source
+    assert source.count("rt_submit_aiv_task(") == 1, source
     assert "a2av_result_" not in source, source
     assert "rt_available_aiv_count" not in source, source
 
 
-def test_runtime_core_num_uses_the_static_rank_count(tmp_path):
-    """The divisor is the static ``NR``; no runtime context read is emitted.
+def test_host_build_graph_forwards_destination_rank_count(tmp_path):
+    # External windows keep distinct domain references even when their shapes match.
+    @pl.program
+    class ExternalDomains:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            stage: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 8], pl.INT32]],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            limit: pl.Scalar[pl.INDEX],
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=limit)
 
-    ``NR`` is deducer-enforced positive, so ``L % P`` is always defined and no
-    floored-divisor guard is needed. Dynamic ``L`` validity remains the
-    caller's responsibility.
-    """
-    chip = _compile(_build_runtime_core_num_program(), tmp_path, "chip_runtime_div")
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(
+            self,
+            stage: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, 8], pl.INT32]],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            limit: pl.Scalar[pl.INDEX],
+        ):
+            self.chip_pipeline(stage, data, signal, counts, recv, limit, device=1)
+
+    with passes.PassContext(
+        [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    ):
+        chip = _compile(ExternalDomains, tmp_path, "chip_host_domain_width")
     source = _chip_orchestration_sources(chip.output_dir)
-    assert "std::max<int64_t>" not in source, source
-    assert "a2av_divisor_" not in source, source
-    assert "% 2)" in source, source
-    assert "pld.system.get_comm_ctx" not in source, source
-    assert "pld.system.nranks" not in source, source
+    assert "int32_t data_nranks = orch_args.scalar<int32_t>(0)" in source
+    assert "->rankNum" not in source
+    host = (chip.output_dir / "orchestration" / "host_orch.py").read_text()
+    assert re.search(r"domain_nranks = __domain_1\[\w+\]\.domain_size", host), host
+    assert ".add_scalar(domain_nranks)" in host
 
 
 def test_literal_core_num_emits_no_runtime_prelude(tmp_path):

@@ -9,7 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <algorithm>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -31,10 +33,12 @@
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/dist_tensor_alias_utils.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/verifier/verifier.h"
@@ -166,9 +170,14 @@ class UsedNameCollector : public IRVisitor {
 
 class MaterializeDistTensorCtxMutator : public IRMutator {
  public:
+  using RankInputs = std::vector<std::pair<size_t, VarPtr>>;
+  using CalleeRankInputs = std::function<const RankInputs&(const FunctionPtr&)>;
   MaterializeDistTensorCtxMutator(ProgramPtr program,
-                                  const std::unordered_map<std::string, FunctionCtxPlan>& plans)
-      : program_(std::move(program)), plans_(plans) {}
+                                  const std::unordered_map<std::string, FunctionCtxPlan>& plans,
+                                  CalleeRankInputs rank_inputs_for = {})
+      : program_(std::move(program)), plans_(plans), rank_inputs_for_(std::move(rank_inputs_for)) {}
+
+  RankInputs rank_inputs;
 
   FunctionPtr VisitFunction(const FunctionPtr& func) override {
     current_func_ = func;
@@ -185,6 +194,12 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto it = plans_.find(func->name_);
     if (it != plans_.end()) {
       current_plan_ = &it->second;
+      if (rank_inputs_for_ && !IsHostOrch(func) && IsOrchestrationLike(func->func_type_)) {
+        for (auto idx : current_plan_->dist_param_indices) {
+          auto ctx = current_plan_->param_to_ctx.at(func->params_[idx].get());
+          ctx_to_window_[ctx.get()] = idx;
+        }
+      }
       DistParamAliasCollector alias_collector(program_, &plans_, current_plan_);
       alias_collector.VisitStmt(func->body_);
       current_alias_to_ctx_ = std::move(alias_collector.alias_to_ctx);
@@ -200,6 +215,14 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
                                      new_body, func->span_, func->func_type_, func->level_, func->role_,
                                      func->attrs_, func->requires_runtime_binding_, func->ir_stage_);
     }
+    if (!rank_inputs.empty()) {
+      auto copy = MutableCopy(out);
+      std::vector<VarPtr> prefix;
+      for (const auto& input : rank_inputs) prefix.push_back(input.second);
+      copy->params_.insert(copy->params_.begin(), prefix.begin(), prefix.end());
+      copy->param_directions_.insert(copy->param_directions_.begin(), prefix.size(), ParamDirection::In);
+      out = copy;
+    }
     current_func_ = nullptr;
     current_plan_ = nullptr;
     current_alias_to_ctx_.clear();
@@ -211,6 +234,10 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     pending_prefix_.clear();
     auto value = VisitExprWithPrefixSynthesis(op->value_);
+    if (auto source = AsVarLike(value); source && IsA<CommCtxType>(source->GetType())) {
+      auto it = ctx_to_window_.find(source.get());
+      if (it != ctx_to_window_.end()) ctx_to_window_.emplace(op->var_.get(), it->second);
+    }
     if (pending_prefix_.empty() && value.get() == op->value_.get()) return op;
 
     auto assign = op;
@@ -287,6 +314,11 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
       return ctx;
     }
 
+    if (rank_inputs_for_ && !IsHostOrch(current_func_) && IsOrchestrationLike(current_func_->func_type_) &&
+        IsOp(call, "pld.system.nranks")) {
+      return RankParameter(call->args_.front(), call->span_);
+    }
+
     const bool is_put = IsOp(call, "pld.tile.put_async");
     if (IsInCoreType(current_func_->func_type_) && (is_put || IsOp(call, "pld.tile.get_async"))) {
       const auto& window = call->args_[is_put ? 0 : 2];
@@ -310,17 +342,7 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto plan_it = plans_.find(callee->name_);
     if (plan_it == plans_.end()) return call;
 
-    std::vector<ExprPtr> new_args = call->args_;
-    AppendCtxArgs(plan_it->second, call->args_, call->span_, &new_args);
-
-    auto attrs = call->attrs_;
-    if (call->HasArgDirections()) {
-      attrs = WithArgDirectionsAttr(
-          std::move(attrs),
-          AppendCtxArgDirections(call->GetArgDirections(), plan_it->second.dist_param_indices.size()));
-    }
-    return std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, std::move(attrs),
-                                  call->GetType(), call->span_);
+    return MaterializeCallArgs(call, callee, plan_it->second);
   }
 
   ExprPtr VisitExpr_(const SubmitPtr& op) override {
@@ -332,21 +354,71 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto plan_it = plans_.find(callee->name_);
     if (plan_it == plans_.end()) return submit;
 
-    std::vector<ExprPtr> new_args = submit->args_;
-    AppendCtxArgs(plan_it->second, submit->args_, submit->span_, &new_args);
-
-    auto attrs = submit->attrs_;
-    if (submit->HasArgDirections()) {
-      attrs = WithArgDirectionsAttr(
-          std::move(attrs),
-          AppendCtxArgDirections(submit->GetArgDirections(), plan_it->second.dist_param_indices.size()));
-    }
-    return std::make_shared<Submit>(submit->op_, std::move(new_args), submit->deps_, submit->kwargs_,
-                                    std::move(attrs), submit->GetType(), submit->span_, submit->core_num_,
-                                    submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
+    return MaterializeCallArgs(submit, callee, plan_it->second);
   }
 
  private:
+  // host_build_graph runs the CHIP orchestration on the host. Carry the
+  // immutable rankNum from the corresponding domain together with its device
+  // pointer. Only queried windows acquire a scalar, forwarded through callers.
+  VarPtr RankParameter(const ExprPtr& ctx, const Span& span) {
+    auto var = AsVarLike(ctx);
+    auto it = ctx_to_window_.find(var.get());
+    CHECK_SPAN(it != ctx_to_window_.end(), span)
+        << "Cannot associate nranks with a communication-domain parameter in '" << current_func_->name_
+        << "'";
+    auto& param = window_rank_params_[it->second];
+    if (!param) {
+      param = std::make_shared<Var>(
+          MakeUniqueName(auto_name::GetBaseName(current_func_->params_[it->second]->name_hint_) + "_nranks",
+                         &local_ctx_names_),
+          std::make_shared<ScalarType>(DataType::INT32), span);
+      rank_inputs.emplace_back(it->second, param);
+    }
+    return param;
+  }
+
+  template <class CallLike>
+  ExprPtr MaterializeCallArgs(const std::shared_ptr<const CallLike>& call, const FunctionPtr& callee,
+                              const FunctionCtxPlan& plan) {
+    std::vector<ExprPtr> args = call->args_;
+    AppendCtxArgs(plan, call->args_, call->span_, &args);
+    std::vector<ExprPtr> ranks;
+    if (rank_inputs_for_ && IsOrchestrationLike(callee->func_type_) && !IsHostOrch(callee)) {
+      for (const auto& input : rank_inputs_for_(callee)) {
+        const auto pos =
+            std::lower_bound(plan.dist_param_indices.begin(), plan.dist_param_indices.end(), input.first);
+        INTERNAL_CHECK(pos != plan.dist_param_indices.end() && *pos == input.first)
+            << "Missing destination context";
+        auto ctx = args[call->args_.size() + static_cast<size_t>(pos - plan.dist_param_indices.begin())];
+        if (!IsHostOrch(current_func_)) {
+          ranks.push_back(RankParameter(ctx, call->span_));
+          continue;
+        }
+        // Select the same per-worker handle as the ctx suffix. The rank count
+        // is the host mirror of CommContext::rankNum, including for subgroups.
+        auto query =
+            MutableCopy(OpRegistry::GetInstance().Create("pld.system.nranks", {ctx}, {}, call->span_));
+        auto device = call->template GetAttr<ExprPtr>(kAttrDevice, nullptr);
+        CHECK_SPAN(device, call->span_) << "Dispatching a distributed CHIP function requires device=";
+        query->attrs_.emplace_back(kAttrDevice, device);
+        auto rank = std::make_shared<Var>(MakeUniqueName("domain_nranks", &local_ctx_names_),
+                                          query->GetType(), call->span_);
+        pending_prefix_.push_back(std::make_shared<AssignStmt>(rank, query, call->span_));
+        ranks.push_back(rank);
+      }
+    }
+    auto copy = MutableCopy(call);
+    copy->args_ = std::move(args);
+    copy->args_.insert(copy->args_.begin(), ranks.begin(), ranks.end());
+    if (call->HasArgDirections()) {
+      auto dirs = AppendCtxArgDirections(call->GetArgDirections(), plan.dist_param_indices.size());
+      dirs.insert(dirs.begin(), ranks.size(), ArgDirection::Scalar);
+      copy->attrs_ = WithArgDirectionsAttr(call->attrs_, std::move(dirs));
+    }
+    return copy;
+  }
+
   class PrefixSynthesisScope {
    public:
     explicit PrefixSynthesisScope(MaterializeDistTensorCtxMutator* owner)
@@ -473,6 +545,9 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
 
   ProgramPtr program_;
   const std::unordered_map<std::string, FunctionCtxPlan>& plans_;
+  CalleeRankInputs rank_inputs_for_;
+  std::unordered_map<const Var*, size_t> ctx_to_window_;
+  std::unordered_map<size_t, VarPtr> window_rank_params_;
   FunctionPtr current_func_;
   const FunctionCtxPlan* current_plan_ = nullptr;
   std::unordered_map<const Var*, VarPtr> current_alias_to_ctx_;
@@ -520,8 +595,30 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto it = plans.find(func->name_);
     extended[gvar] = (it == plans.end()) ? func : ExtendFunctionSignature(func, it->second);
   }
-  auto with_signatures = std::make_shared<Program>(std::move(extended), program->name_, program->span_);
+  ProgramPtr with_signatures = std::make_shared<Program>(std::move(extended), program->name_, program->span_);
 
+  const auto* ctx = PassContext::Current();
+  if (ctx && ctx->GetRuntime() == RuntimeKind::HostBuildGraph) {
+    using RankInputs = MaterializeDistTensorCtxMutator::RankInputs;
+    std::unordered_map<const Function*, RankInputs> ranks;
+    std::unordered_set<const Function*> active;
+    auto result = MutableCopy(with_signatures);
+    MaterializeDistTensorCtxMutator::CalleeRankInputs lower =
+        [&](const FunctionPtr& func) -> const RankInputs& {
+      if (auto it = ranks.find(func.get()); it != ranks.end()) {
+        return it->second;
+      }
+      CHECK_SPAN(active.insert(func.get()).second, func->span_)
+          << "Recursive CHIP orchestration: " << func->name_;
+      MaterializeDistTensorCtxMutator mutator(with_signatures, plans, lower);
+      auto updated = mutator.VisitFunction(func);
+      result->functions_.at(with_signatures->GetGlobalVar(func->name_)) = updated;
+      active.erase(func.get());
+      return ranks.emplace(func.get(), std::move(mutator.rank_inputs)).first->second;
+    };
+    for (const auto& [gvar, func] : with_signatures->functions_) lower(func);
+    return result;
+  }
   MaterializeDistTensorCtxMutator mutator(with_signatures, plans);
   return mutator.VisitProgram(with_signatures);
 }
