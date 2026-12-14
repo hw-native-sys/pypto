@@ -542,7 +542,13 @@ class TestDfxExecutionIsolationAndParity:
         monkeypatch.setattr(tr, "_compile_case_program", lambda *_a, **_kw: None)
         monkeypatch.setattr(tr, "_write_golden_for_test_case", lambda *_a: None)
         monkeypatch.setattr(dev_runner_mod, "_compile_and_assemble", lambda *_a: (Mock(), None, {}))
-        monkeypatch.setattr(tr, "_execute_golden_case", lambda *_a, **_kw: None)
+
+        def execute(work_dir, *_args, **_kwargs):
+            dump = work_dir / "dfx_outputs/recording_0/execution_1/args_dump"
+            dump.mkdir(parents=True)
+            (dump / "args_dump.json").write_text("{}", encoding="utf-8")
+
+        monkeypatch.setattr(tr, "_execute_golden_case", execute)
 
         cfg = RunConfig(
             backend_type=BackendType.Ascend910,
@@ -551,9 +557,19 @@ class TestDfxExecutionIsolationAndParity:
             enable_dump_args=1,
             save_kernels=True,
         )
-        res = tr.TestRunner(cfg).run(case)
-        assert res.passed
+        runner = tr.TestRunner(cfg)
+        first = runner.run(case)
+        assert first.passed
         assert tr.artifact_work_dir(case) == inline_dir
+        manifest = st.CaseRun(case, first).dfx("args_dump/args_dump.json")
+        manifest.write_text("previous", encoding="utf-8")
+
+        second = runner.run(case)
+        assert second.passed
+        current = st.CaseRun(case, second).dfx("args_dump/args_dump.json")
+        assert current.read_text(encoding="utf-8") == "{}"
+        archived = inline_dir.glob("previous-*/dfx_outputs/recording_0/execution_1/args_dump/args_dump.json")
+        assert [path.read_text(encoding="utf-8") for path in archived] == ["previous"]
 
     def test_task_submit_unbatched_dfx_and_forked_child_direct_execution(self, tmp_path, monkeypatch):
         case = st.case(

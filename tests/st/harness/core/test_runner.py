@@ -292,6 +292,14 @@ def _dfx_run_tag(dfx: DfxOptions | None) -> str:
     )
 
 
+def _archive_dfx_outputs(work_dir: Path, dfx: DfxOptions) -> None:
+    """Keep prior recordings and their sidecars together outside the current CaseRun lookup."""
+    outputs = work_dir / "dfx_outputs"
+    if dfx.any() and outputs.is_dir():
+        archive = Path(tempfile.mkdtemp(prefix="previous-", dir=work_dir))
+        outputs.rename(archive / outputs.name)
+
+
 def _exec_cache_key(cache_k: str, dfx: DfxOptions | None) -> str:
     """Combine Stage 1 *cache_k* with Stage 2 *dfx* tag for execution isolation."""
     tag = _dfx_run_tag(dfx)
@@ -2142,12 +2150,7 @@ class TestRunner:
                 recorded_id = done_marker.read_text(encoding="utf-8").strip() if done_marker.is_file() else ""
                 already_ran = exec_k in _prepared_executed or (bool(session_id) and recorded_id == session_id)
                 if not already_ran:
-                    # Keep previous recordings out of CaseRun's lookup, but preserve
-                    # their sidecars together for offline analysis across sessions.
-                    outputs = exec_dir / "dfx_outputs"
-                    if _dfx_run_tag(eff_dfx) and outputs.is_dir():
-                        archive = Path(tempfile.mkdtemp(prefix="previous-", dir=exec_dir))
-                        outputs.rename(archive / outputs.name)
+                    _archive_dfx_outputs(exec_dir, eff_dfx)
                     execute_artifact_dir(
                         exec_dir, platform, self.config.device_id, dfx=eff_dfx, validate=False
                     )
@@ -2263,6 +2266,9 @@ class TestRunner:
                 resolved_platform,
             )
             enable_sdma = bool(runtime_config.get("enable_sdma", False))
+            # Saved inline runs can share the same --kernels-dir across test items.
+            if not use_temp:
+                _archive_dfx_outputs(work_dir, eff_dfx)
             # Undiscovered cases (the minority the collection scan can't see)
             # borrow a card via task-submit too, so EVERY device run goes through
             # task-submit's per-card lock. Running these in-process would bypass
