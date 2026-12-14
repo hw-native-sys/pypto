@@ -36,6 +36,11 @@ program_fused = fuse_pass(program)
 
 1. **缓冲区根分析**：`BufferRootCollector` 遍历函数体，构建 `var → root` 映射。函数参数 (Parameter) 是自身的根；`tensor.create` 与 `tensor.slice` 的结果定义新根；变量别名 (Alias) 类的赋值继承其源的根；`tensor.assemble(target, source, offsets)` 的结果则继承 `target`（第 0 个参数）的根。该收集器还会沿 `ForStmt` / `WhileStmt` 的 iter args 传递根（关联 `iter_arg`、对应的 `return_var`、以及循环体中的使用），记录“返回 tuple 的函数调用”的输出 root，并在 `TupleGetItemExpr` 从这些调用结果解包时使用，还会沿 `Out` / `InOut` 方向的函数调用输出参数传递。最终结果是即使穿过循环、特定的 tuple 调用结果解包和跨函数别名，每个 `var` 也只有一个缓冲身份。
 
+   从 `Call` 或 `Submit` 返回的 tuple 中提取 tensor 时，收集器按被调函数的返回值与形参映射追踪缓冲区。
+   例如，提取出的 SPMD 包装函数有三个可写参数 `(scratch, a, b)`，但只返回 `(a, b)`。
+   即使三个缓冲区的形状和数据类型完全相同，第 0 个结果也对应 `a`。
+   若无法确定结果对应的可写参数，则跳过该结果的融合。`Submit` 末尾的任务 ID 不对应任何缓冲区。
+
 2. **模式检测**：`AssemblePatternCollector` 扫描可融合的配对：
    - 每个 `tensor.create`，若其根解析到自身（即该 create 是该缓冲的源头），记录在 `create_vars` 中。
    - 每个 `tensor.assemble(target, source, offsets)`，若其 `source` 解析回某个已记录的 create 根，则记录为候选融合：`FuseInfo{target_expr, offset_tuple}`。
