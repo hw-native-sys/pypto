@@ -209,7 +209,18 @@ class RegionChecker : public IRVisitor {
     const auto previous = yield_region_;
     yield_region_ = region_;
     if (collecting_) {
-      for (const auto& var : op->return_vars_) RecordControlFlowValue(var);
+      if (region_) {
+        const auto condition = As<ScalarType>(op->condition_->GetType());
+        if (!condition || condition->dtype_ != DataType::BOOL) {
+          Error("RegScope if condition must be a Bool-typed scalar expression", op->span_);
+        }
+      }
+      for (const auto& var : op->return_vars_) {
+        if (region_ && IsURegType(var->GetType())) {
+          Error("Squeeze-store state cannot cross RegScope if branches", var->span_);
+        }
+        RecordControlFlowValue(var);
+      }
     }
     IRVisitor::VisitStmt_(op);
     yield_region_ = previous;
@@ -610,8 +621,19 @@ class SqueezeStreamChecker : public IRVisitor {
   void VisitStmt_(const IfStmtPtr& stmt) override {
     if (state_) {
       Error("Use lane masks instead of conditionals while squeeze-store state is active", stmt->span_);
+      return;
     }
-    IRVisitor::VisitStmt_(stmt);
+    // Each taken arm must finish any stream it starts. The other arm can
+    // neither consume that state nor rely on its effects having executed.
+    VisitExpr(stmt->condition_);
+    for (const auto& body : {stmt->then_body_, stmt->else_body_}) {
+      VisitControlFlowBody(body);
+      if (state_) {
+        Error("Flush squeeze-store state before leaving a RegScope if branch", stmt->span_);
+        state_.reset();
+        destination_.reset();
+      }
+    }
   }
   void VisitStmt_(const WhileStmtPtr& stmt) override {
     if (state_) Error("Squeeze-store state currently supports sequential for loops", stmt->span_);

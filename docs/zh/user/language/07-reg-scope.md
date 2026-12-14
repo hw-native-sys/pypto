@@ -60,11 +60,30 @@ with pl.reg_scope():
 
 ### `pl.reg_scope(*, auto_sync=True)`
 
-在设备执行上下文中使用，例如 InCore AIV 函数或混合核的 AIV 部分。可用 `pl.at(level=pl.Level.CORE_GROUP)` 建立设备执行上下文。作用域内可以使用外部 Vec Tile 和只读 Scalar。寄存器和作用域内定义的 Scalar 仅在该作用域内有效。寄存器作用域不能嵌套，也不能直接用于编排。
+在设备执行上下文中使用，例如 InCore AIV 函数或混合核的 AIV 部分。可用
+`pl.at(level=pl.Level.CORE_GROUP)` 建立设备执行上下文。作用域内可以使用外部
+Vec Tile 和只读 Scalar。寄存器和作用域内定义的 Scalar 仅在该作用域内有效。
+寄存器作用域不能嵌套，也不能直接用于编排。
+
+### 标量分支
+
+`if` 和 `if`/`else` 的条件是 `pl.BOOL` 标量，例如 `n > 0`。分支可以按条件
+写入已有的 Vec Tile，可以嵌套，也可以放在 `pl.hardware_loop` 中。分支之后要使用
+的值，可以在两个分支中分别赋值，或通过 `pl.yield_` 传出。Scalar、VecReg 和
+MaskReg 结果仅在当前 RegScope 内有效。Tile 写入结果在各条路径上必须引用同一个
+外部视图。
+
+逐 lane 选择时，可将掩码传给 `pl.reg.select` 或 `pl.reg.store`。进入分支前须
+结束已有的连续写出流。在分支内开启的写出流须在离开该分支前调用
+`pl.reg.squeeze_store_flush` 结束。RegScope 不支持 `while`。
 
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
-在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递 VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的对齐状态用第 7.5 节的顺序 `pl.range` 模式。逐 lane 选择可以使用掩码和 `pl.reg.select`。RegScope 不支持运行时分支和 `while`。
+在 RegScope 内使用该接口要求生成顺序硬件循环。循环范围为 `[0, stop)`，步长为 1，
+最多嵌套四层。`stop` 可以是静态整数或动态整数。非空静态循环最多迭代 65,535 次。
+调用方保证动态计数与访存范围有效。`init_values` 和 `pl.yield_` 支持跨迭代传递
+VecReg 或 MaskReg。硬件循环携带值暂不支持 Scalar、Tile 和 Tensor。连续写出的
+对齐状态用第 7.5 节的顺序 `pl.range` 模式。
 
 [控制流](02-control-flow.md) · [硬件循环约束](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 

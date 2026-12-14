@@ -464,16 +464,14 @@ def test_unsupported_scalar_capture_reports_source(dtype):
     assert "register_kernel.py" in str(error.value)
 
 
-@pytest.mark.parametrize("control_flow", ["for", "while", "if"])
+@pytest.mark.parametrize("control_flow", ["for", "while", "mask_if"])
 def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
     builder = IRBuilder()
     generator = codegen.PTOCodegen()
-    # The IR verifier rejects while before codegen; other control flow remains
-    # legal diagnostic IR but is outside executable helper admission.
     message = {
         "while": "WhileStmt.*RegScope",
         "for": "hardware loop lowering requires",
-        "if": "straight-line RegScope",
+        "mask_if": "if condition must be a Bool-typed scalar expression",
     }[control_flow]
     with pytest.raises(ValueError, match=message):
         with builder.function("control_flow", span=SPAN, type=ir.FunctionType.AIV) as f:
@@ -484,7 +482,8 @@ def test_control_flow_in_helper_is_explicitly_rejected(control_flow):
                 elif control_flow == "while":
                     context = builder.while_loop(ir.ConstBool(True, SPAN), span=SPAN)
                 else:
-                    context = builder.if_stmt(ir.ConstBool(True, SPAN), span=SPAN)
+                    mask = builder.emit_reg("condition", "reg.full_mask", [], {"lanes": 64}, SPAN)
+                    context = builder.if_stmt(mask, span=SPAN)
                 with context:
                     builder.emit_reg("mask", "reg.full_mask", [], {"lanes": 64}, SPAN)
         generator.generate_bundle(ir.Program([f.get_result()], "ControlFlow", SPAN))

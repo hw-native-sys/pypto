@@ -85,6 +85,19 @@ Vec Tiles and read-only Scalars defined outside the region are available inside.
 Registers and locally defined Scalars stay inside their defining region.
 RegScopes cannot nest or run directly in orchestration.
 
+### Scalar branches
+
+Use `if` or `if`/`else` with a `pl.BOOL` Scalar, such as `n > 0`. A branch can
+conditionally write to an existing Vec Tile. Branches can nest and can run
+inside `pl.hardware_loop`. A value used after a branch can come from both arms
+through an assignment or `pl.yield_`. Scalar, VecReg, and MaskReg results stay
+inside the RegScope. Tile store results must keep the same backing view on
+every path.
+
+Use a mask with `pl.reg.select` or `pl.reg.store` for per-lane choices. Finish a
+squeeze-store stream before branching, and flush a stream opened in a branch
+before leaving that branch. `while` is unsupported in a RegScope.
+
 ### `pl.hardware_loop(stop, *, init_values=None)`
 
 Use this interface inside a RegScope to require a sequential hardware loop.
@@ -94,8 +107,7 @@ iterate up to 65,535 times. The caller keeps dynamic counts and memory accesses
 in range. `init_values` and `pl.yield_` accept VecReg and MaskReg loop carries.
 Scalar, Tile, and Tensor values are unsupported as hardware loop carries.
 To carry dense-store alignment state, use the sequential `pl.range` pattern in
-section 7.5. Use masks and `pl.reg.select` for per-lane choices. RegScope rejects
-runtime branches and `while`.
+section 7.5.
 
 [Control flow](02-control-flow.md) · [Hardware loop constraints](../../dev/codegen/03-vpto-vf-integration.md#required-hardware-loops)
 

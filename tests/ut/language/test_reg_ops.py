@@ -665,6 +665,16 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
 """)
 
 
+def test_squeeze_store_state_cannot_leave_if_branch():
+    with pytest.raises((ParserError, ValueError), match="Flush squeeze-store state before leaving"):
+        pl.parse("""@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec], choose: pl.Scalar[pl.BOOL]):
+    with pl.reg_scope():
+        if choose:
+            state = pl.reg.squeeze_store_init(dst)
+""")
+
+
 @pytest.mark.parametrize("stale", ["original", "other", "reopened", "prior_scope", "conditional"])
 def test_squeeze_status_requires_own_completed_stream(stale):
     if stale == "prior_scope":

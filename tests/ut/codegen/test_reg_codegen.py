@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import subprocess
+from textwrap import indent
 from types import SimpleNamespace
 from typing import cast
 
@@ -24,7 +25,9 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.compile_profiling import StageRecord
 from pypto.ir.builder import IRBuilder
 from pypto.ir.op import tile
-from pypto.runtime._vpto import LLVM_IR_FLAG, PTOAS_FLAGS
+from pypto.language.diagnostics import ParserTypeError
+from pypto.runtime._device_image import device_object_exports
+from pypto.runtime._vpto import DEVICE_OBJECT_FLAG, LLVM_IR_FLAG, PTOAS_FLAGS
 
 SPAN = ir.Span("register_kernel.py", 10, 1, 10, 60)
 
@@ -785,7 +788,8 @@ def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=(), emit
     if compiler is None:
         pytest.skip("PTOAS is unavailable")
     path = tmp_path / "review.pto"
-    output = tmp_path / ("review.ll" if emit == LLVM_IR_FLAG else "review.vpto")
+    suffix = {LLVM_IR_FLAG: "ll", DEVICE_OBJECT_FLAG: "o"}.get(emit, "vpto")
+    output = tmp_path / f"review.{suffix}"
     path.write_text(source)
     result = subprocess.run(
         [
@@ -805,6 +809,103 @@ def compile_review_pto(source, tmp_path, level="level2", *, extra_flags=(), emit
     )
     assert result.returncode == 0, result.stderr
     return output
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "body,markers",
+    [
+        pytest.param(
+            "if flag:\n    _stored = pl.reg.store(dst, value=value)",
+            ("scf.if ", "pto.vmi.vstore "),
+            id="no_else",
+        ),
+        pytest.param(
+            """if flag:
+    if n > 0:
+        _stored = pl.reg.store(dst, value=value)
+else:
+    _stored = pl.reg.store(dst, value=pl.reg.add(value, value))""",
+            ("scf.if ", "scf.if ", "pto.vmi.vstore ", "} else {", "pto.vmi.vstore "),
+            id="nested_with_else",
+        ),
+        pytest.param(
+            """for i in pl.hardware_loop(n):
+    if i == 0:
+        _stored = pl.reg.store(dst, value=value)""",
+            ("scf.for ", "scf.if ", "pto.vmi.vstore "),
+            id="in_loop",
+        ),
+        pytest.param(
+            """if flag:
+    selected = pl.reg.add(value, value)
+    count = n
+else:
+    selected = value
+    count = n - 1
+_stored = pl.reg.store(dst, value=selected, mask=pl.reg.active_mask(count, lanes=64))""",
+            ("scf.if ", " -> (", "!pto.vmi.vreg<64xf32>", "scf.yield ", "} else {", "scf.yield "),
+            id="implicit_ssa_results",
+        ),
+        pytest.param(
+            """if flag:
+    selected, mask = pl.yield_(pl.reg.add(value, value), pl.reg.active_mask(n, lanes=64))
+else:
+    selected, mask = pl.yield_(value, pl.reg.full_mask(lanes=64))
+_stored = pl.reg.store(dst, value=selected, mask=mask)""",
+            ("scf.if ", " -> (", "!pto.vmi.mask<64xpred>", "scf.yield ", "} else {", "scf.yield "),
+            id="explicit_register_and_mask_yields",
+        ),
+        pytest.param(
+            """if flag:
+    dst = pl.reg.store(dst, value=value)
+observed = pl.reg.load(dst, lanes=64)
+_stored = pl.reg.store(dst, value=pl.reg.add(observed, observed))""",
+            ("scf.if ", "pto.vmi.vstore ", "} else {", "pto.vmi.vload "),
+            id="store_version_keeps_external_tile",
+        ),
+    ],
+)
+def test_reg_scope_scalar_if_emits_a5_object(body, markers, tmp_path):
+    program = pl.parse(
+        """@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(self, x: pl.Tensor[[1, 64], pl.FP32], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]],
+               flag: pl.Scalar[pl.BOOL], n: pl.Scalar[pl.INDEX]):
+        src = pl.reshape(pl.load(x, [0, 0], [1, 64], target_memory=pl.Mem.Vec), [64])
+        dst = pl.tile.full([64], pl.FP32, 0.0)
+        with pl.reg_scope():
+            value = pl.reg.load(src, lanes=64)
+"""
+        + indent(body, "            ")
+        + "\n        pl.store(pl.reshape(dst, [1, 64]), [0, 0], out)\n"
+    )
+    assert isinstance(program, ir.Program)
+    optimized = ir.PassManager(ir.OptimizationStrategy.Default).run_passes(program)
+    (helper,) = codegen.PTOCodegen().generate_bundle(optimized, emit_source_loc=False).helpers
+    end = 0
+    for marker in markers:
+        end = helper.source.index(marker, end) + len(marker)
+
+    # This is the runtime's separate-helper path. Validate the object header
+    # and the device symbol the EmitC caller will link against.
+    output = compile_review_pto(
+        helper.source, tmp_path, level="level3", extra_flags=PTOAS_FLAGS, emit=DEVICE_OBJECT_FLAG
+    )
+    exports = device_object_exports(output.read_bytes())
+    assert exports & {helper.symbol, f"{helper.symbol}.vector", f"{helper.symbol}_mix_aiv"}
+
+
+def test_reg_scope_scalar_if_rejects_mask_condition():
+    with pytest.raises(ParserTypeError, match="if condition must be a Bool-typed scalar expression"):
+        pl.parse("""@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        if mask:
+            pass
+""")
 
 
 @pytest.mark.ptoas_compile

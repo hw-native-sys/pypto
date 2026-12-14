@@ -46,7 +46,7 @@ inline FunctionPtr ResolveVFCall(const CallPtr& call, const ProgramPtr& program)
 
 /// The logical helper borrows caller storage. Rebind only for analysis/emission;
 /// the Program retains its early-outlined function boundary throughout lowering.
-/// Store-version types follow the actual Tile, including its final MemRef/view.
+/// Store versions and their joins follow the actual Tile's final MemRef/view.
 inline RegScopeStmtPtr BindVFRegion(const FunctionPtr& function, const CallPtr& call,
                                     std::vector<std::pair<VarPtr, ExprPtr>>* borrowed_args = nullptr) {
   CHECK_SPAN(function->params_.size() == call->args_.size(), call->span_)
@@ -89,7 +89,7 @@ inline RegScopeStmtPtr BindVFRegion(const FunctionPtr& function, const CallPtr& 
   auto bound = transform_utils::SimplifyFunction(bound_function, /*constants_only=*/true,
                                                  /*fold_constant_control_flow=*/true)
                    ->body_;
-  class RetypeStores : public IRMutator {
+  class RetypeTileAliases : public IRMutator {
    protected:
     StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
       auto value = VisitExpr(op->value_);
@@ -105,6 +105,28 @@ inline RegScopeStmtPtr BindVFRegion(const FunctionPtr& function, const CallPtr& 
         return std::make_shared<AssignStmt>(var, typed_call, op->span_, op->leading_comments_);
       }
       return IRMutator::VisitStmt_(op);
+    }
+
+    StmtPtr VisitStmt_(const IfStmtPtr& op) override {
+      const auto branch = As<IfStmt>(IRMutator::VisitStmt_(op));
+      auto results = branch->return_vars_;
+      for (size_t i = 0; i < results.size(); ++i) {
+        const auto& result = results[i];
+        if (!As<TileType>(result->GetType())) continue;
+        const auto& type = branch->then_body_->yield_values_[i]->GetType();
+        if (!As<TileType>(type) || type != branch->else_body_->yield_values_[i]->GetType() ||
+            type == result->GetType()) {
+          continue;
+        }
+        // Track the caller's allocation through a store-version join so the
+        // initialization checker can still see accesses through the result.
+        results[i] = std::make_shared<Var>(result->name_hint_, type, result->span_);
+        var_remap_[op->return_vars_[i].get()] = results[i];
+      }
+      if (results == branch->return_vars_) return branch;
+      auto typed = MutableCopy(branch);
+      typed->return_vars_ = std::move(results);
+      return typed;
     }
   } retype;
   return As<RegScopeStmt>(retype.VisitStmt(bound));

@@ -42,20 +42,37 @@ using namespace ir;  // NOLINT(build/namespaces)
 
 class VFOperands : public var_collectors::VarDefUseCollector {
  public:
+  struct TileJoin {
+    VarPtr result;
+    VarPtr then_value;
+    VarPtr else_value;
+  };
+
   std::vector<CallPtr> memory;
   std::map<const Var*, VarPtr> aliases;
   std::map<const Var*, VarPtr> references;
-  bool has_control_flow = false;
+  std::vector<TileJoin> tile_joins;
   bool micro = false;
   std::vector<ForStmtPtr> loops;
 
-  void VisitStmt(const StmtPtr& stmt) override {
-    has_control_flow |= As<WhileStmt>(stmt) || As<IfStmt>(stmt);
-    if (auto loop = As<ForStmt>(stmt)) loops.push_back(loop);
-    var_collectors::VarDefUseCollector::VisitStmt(stmt);
-  }
-
  protected:
+  void VisitStmt_(const ForStmtPtr& stmt) override {
+    loops.push_back(stmt);
+    var_collectors::VarDefUseCollector::VisitStmt_(stmt);
+  }
+  void VisitStmt_(const IfStmtPtr& stmt) override {
+    for (size_t i = 0; i < stmt->return_vars_.size(); ++i) {
+      const auto& result = stmt->return_vars_[i];
+      if (!As<TileType>(result->GetType())) continue;
+      auto then_value = AsVarLike(stmt->then_body_->yield_values_[i]);
+      auto else_value = AsVarLike(stmt->else_body_->yield_values_[i]);
+      CHECK_SPAN(then_value && else_value, stmt->span_) << "Register Tile branch yields must be named views";
+      aliases.emplace(result.get(), then_value);
+      references.emplace(result.get(), result);
+      tile_joins.push_back({result, then_value, else_value});
+    }
+    var_collectors::VarDefUseCollector::VisitStmt_(stmt);
+  }
   void VisitExpr_(const VarPtr& var) override {
     references.emplace(var.get(), var);
     var_collectors::VarDefUseCollector::VisitExpr_(var);
@@ -131,10 +148,6 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
-  // Preserve canonical hardware loops in the generated PTO. Backend lowering
-  // and synchronization belong to PTOAS; runtime branches are not admitted here.
-  CHECK_SPAN(!operands.has_control_flow, scope->span_)
-      << "VF execution supports straight-line RegScope or canonical hardware loops nested up to four levels";
   if (!operands.loops.empty()) {
     for (const auto& loop : operands.loops) {
       const auto stop_type = ir::As<ir::ScalarType>(loop->stop_->GetType());
@@ -171,6 +184,12 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     for (const auto& item : path) roots[item.get()] = var;
     return var;
   };
+  for (const auto& join : operands.tile_joins) {
+    // The helper receives fixed external UB views. Store versions can share
+    // a view across the join, but the ABI cannot select a new view at runtime.
+    CHECK_SPAN(resolve(join.then_value) == resolve(join.else_value), join.result->span_)
+        << "Register Tile branch results require a shared external view";
+  }
 
   PTOCodegen helper(backend_);
   helper.emit_source_loc_ = emit_source_loc_;
@@ -347,9 +366,19 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   }
   for (const auto& call : operands.memory) {
     const auto target = ir::AsVarLike(ir::GetRegMemoryEffect(call).target);
-    const auto& address = addresses[captures.at(resolve(target).get())];
+    const auto root = resolve(target);
+    const auto& address = addresses[captures.at(root.get())];
     helper.reg_addresses_[target.get()] = address;
     helper.BindVarToMlir(target, address);
+    helper.BindVarToMlir(root, address);
+  }
+  for (const auto& join : operands.tile_joins) {
+    const auto root = resolve(join.result);
+    // Tile merges only need an SSA binding for the shared pointer. A join
+    // whose Tile is never accessed needs no helper parameter.
+    if (auto capture = captures.find(root.get()); capture != captures.end()) {
+      helper.BindVarToMlir(join.result, addresses[capture->second]);
+    }
   }
   for (const auto* raw : operands.var_uses_ordered) {
     if (operands.var_defs.count(raw) || ir::As<ir::TileType>(raw->GetType())) continue;
@@ -357,8 +386,10 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     auto scalar = ir::As<ir::ScalarType>(var->GetType());
     CHECK_SPAN(scalar, var->span_) << "VF captures must be UB views or supported scalars";
     const auto dtype = scalar->dtype_;
-    CHECK_SPAN(dtype.IsInt() || dtype == DataType::FP32 || dtype == DataType::INDEX, var->span_)
-        << "VF scalar capture supports integers, f32 and index only";
+    CHECK_SPAN(
+        dtype.IsInt() || dtype == DataType::BOOL || dtype == DataType::FP32 || dtype == DataType::INDEX,
+        var->span_)
+        << "VF scalar capture supports bool, integers, f32 and index only";
     // Reserve manually spelled parameters before body emission, just as the
     // normal function emitter does. Local DSL names may also be argN/captureN.
     const auto argument_name = "arg" + std::to_string(artifact.parameter_types.size());

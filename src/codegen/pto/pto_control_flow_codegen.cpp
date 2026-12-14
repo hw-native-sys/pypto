@@ -296,11 +296,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         returns_via_scf[i] = true;
       } else if (auto tile_type = As<TileType>(return_var->GetType())) {
         if (inside_reg_scope_) {
-          // The RegScope pre-scan proved both arms alias one external view and
-          // bound this result to its dominating handle. Keep that alias rather
-          // than creating a phi buffer and copying Tiles inside vecscope.
-          INTERNAL_CHECK_SPAN(fs_->core.var_to_mlir.count(GetVarKey(return_var)), op->span_)
-              << "Register Tile branch result lacks a prepared external handle";
+          // The RegScope pre-scan resolves both arms to the same external
+          // view. The Tile result has no scf.if value or copy to emit.
           continue;
         }
         const auto then_value = then_yield && i < then_yield->yield_values_.size()
@@ -509,6 +506,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       std::vector<std::string> ssa_yields;
       ssa_yields.reserve(scf_return_types.size());
       for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+        if (inside_reg_scope_ && As<TileType>(op->return_vars_[i]->GetType())) continue;
         auto yielded_tile = yield && i < yield->yield_values_.size()
                                 ? As<TileType>(yield->yield_values_[i]->GetType())
                                 : nullptr;

@@ -137,7 +137,7 @@ is position independent; helpers still have to obey the device-call ABI.
 | -------- | --------------- |
 | Target | A5, AIV, ONBOARD, PyPTO Tile memory planner |
 | Grouping | Standalone AIV or a mixed Group with one AIC function and one AIV function; the AIV may execute on one or both vector lanes |
-| Scope | Register operations and canonical hardware loops nested up to four levels |
+| Scope | Register operations, scalar `if`/`else`, and canonical hardware loops nested up to four levels |
 | Memory | Register loads/stores and indexed accesses supported by the frontend and PTOAS; mixed dtypes and FIFO/local captures |
 | Aliasing | Common pointer for aliases of each receive, static displacements and store SSA aliases |
 | Masks and scalars | Runtime masks and supported scalar captures |
@@ -158,7 +158,7 @@ this caller because PTOAS can skip automatic event insertion.
 Parameter-backed Tiles, strided or dynamic FIFO
 windows, ungrouped peers, broader Group layouts, grouped SIMT, CPU simulation
 of device objects, Bridge operations requiring additional runtime services, and
-general helper control flow remain unsupported.
+`while` inside a register scope remain unsupported.
 Memory-mode and alignment constraints are checked by the
 frontend and toolchain; supported combinations require compiler and hardware
 coverage. See the [register operation reference](../language/06-register-operations.md)
@@ -192,6 +192,14 @@ artifact relocation. The direct FP32 variants exercise seven distinct producer
 payloads on a two-slot ring, masked writeback, a subsequent Tile consumer and
 the native MTE3 → V edge before credit return.
 
+## Scalar branches
+
+The helper emits a scalar BOOL `IfStmt` as `scf.if` inside `pto.vecscope`,
+including nested branches and branches inside supported loops. Scalar, VecReg,
+and MaskReg joins use `scf.yield`. Tile store versions can join when both arms
+resolve to the same external view. The caller adapter reports `readwrite` for
+any Tile written by a branch, even when execution can skip the store.
+
 ## Required hardware loops
 
 A5 PTO codegen accepts canonical `pl.hardware_loop(stop)` inside `pl.reg_scope()`
@@ -202,7 +210,6 @@ and unsigned 8-, 16-, 32-, and 64-bit integers and index values. The verifier
 rejects a nonempty loop when the computed stop exceeds 65535. Static evaluation accounts for the result dtype when it can prove the value,
 including narrow unsigned wraparound. Unproven bounds pass through; callers must keep counts
 and memory accesses within their valid ranges.
-Runtime branches and while loops are rejected.
 
 Scalar integer powers with nonnegative constant exponents, such as `n ** 2`,
 lower to scalar multiplications without adding loops. Dynamic or negative

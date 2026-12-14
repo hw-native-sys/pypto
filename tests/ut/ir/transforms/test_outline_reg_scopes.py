@@ -1069,7 +1069,7 @@ z = pl.tile.add(out, out)
     assert helper.source.count("pto.vmi.vadd") == int(flag < 0 and has_else)
 
 
-def test_vf_binding_keeps_runtime_dependent_branch_restriction():
+def test_vf_binding_preserves_runtime_dependent_conditional_store():
     source = program("""
 with pl.reg_scope():
     value = pl.reg.load(src, lanes=64)
@@ -1078,8 +1078,28 @@ with pl.reg_scope():
 z = pl.tile.add(dst, dst)
 """)
     result = PassManager.get_strategy().run_passes(source)
-    with pytest.raises(ValueError, match="supports straight-line RegScope"):
-        codegen.PTOCodegen().generate_bundle(result)
+    (helper,) = codegen.PTOCodegen().generate_bundle(result, emit_source_loc=False).helpers
+    assert " else " not in helper.source
+    assert helper.source.index("scf.if ") < helper.source.index("pto.vmi.vstore ")
+    assert "readwrite" in helper.parameter_effects
+
+
+def test_vf_tile_join_preserves_definite_initialization():
+    source = program(
+        """
+with pl.reg_scope():
+    value = pl.reg.load(dst, lanes=64)
+    if n > 0:
+        src = pl.reg.store(src, value=value)
+    observed = pl.reg.load(src, lanes=64)
+    unused = pl.reg.store(dst, value=observed)
+""",
+        initialized=False,
+    )
+    # The join aliases src on both paths. Its original storage is still
+    # uninitialized on the path that skipped the store.
+    with pytest.raises(ValueError, match="uninitialized"):
+        PassManager.get_strategy().run_passes(source)
 
 
 @pytest.mark.parametrize("count", [0, 1])

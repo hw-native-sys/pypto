@@ -13,17 +13,22 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <string>
 #include <type_traits>
 #include <vector>
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/ir/expr.h"
+#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/type.h"
+#include "pypto/ir/verifier/reg_scope.h"
+#include "pypto/ir/verifier/verifier.h"
 
 namespace {
 
@@ -90,6 +95,31 @@ void CheckStatementContracts(uint8_t invalid_policy) {
   });
 }
 
+void CheckRegScopeIfCondition() {
+  const auto span = Span::unknown();
+  const auto mask_call = OpRegistry::GetInstance().Create("reg.full_mask", {}, {{"lanes", 64}}, span);
+  const auto mask = std::make_shared<Var>("mask", mask_call->GetType(), span);
+  const auto define_mask = std::make_shared<AssignStmt>(mask, mask_call, span);
+  const auto flag = std::make_shared<Var>("flag", std::make_shared<ScalarType>(DataType::BOOL), span);
+  auto verify = [&](const ExprPtr& condition) {
+    auto arm = std::make_shared<ControlFlowBody>(span);
+    auto branch = std::make_shared<IfStmt>(condition, arm, arm, std::vector<VarPtr>{}, span);
+    auto body = std::make_shared<SeqStmts>(std::vector<StmtPtr>{define_mask, branch}, span);
+    auto scope = std::make_shared<RegScopeStmt>("vf", body, span);
+    auto function = std::make_shared<Function>("kernel", std::vector<VarPtr>{flag},
+                                               std::vector<ParamDirection>{ParamDirection::In},
+                                               std::vector<TypePtr>{}, scope, span, FunctionType::AIV);
+    std::vector<Diagnostic> diagnostics;
+    VerifyRegScopes(function, diagnostics, true);
+    return diagnostics;
+  };
+
+  assert(verify(flag).empty());
+  const auto diagnostics = verify(mask);
+  assert(diagnostics.size() == 1);
+  assert(diagnostics.front().message.find("Bool-typed scalar") != std::string::npos);
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -101,4 +131,5 @@ int main(int argc, char* argv[]) {
   auto invalid_policy = static_cast<uint8_t>(std::strtoul(argv[3], nullptr, 10));
   CheckRegisterContracts(invalid_kind, invalid_wide_kind);
   CheckStatementContracts(invalid_policy);
+  CheckRegScopeIfCondition();
 }

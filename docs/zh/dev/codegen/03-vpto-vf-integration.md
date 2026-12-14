@@ -118,7 +118,7 @@ PyPTO 会通过可重定位链接补上逻辑名。例如，调用方可用 `hel
 | ---- | -------- |
 | 目标 | A5、AIV、ONBOARD、PyPTO Tile 内存规划器 |
 | 分组 | 独立 AIV，或包含一个 AIC 函数和一个 AIV 函数的 mixed Group；同一个 AIV 函数可以在一个或两个 vector lane 上执行 |
-| 作用域 | 寄存器操作和最多四层嵌套的规范硬件循环 |
+| 作用域 | 寄存器操作、标量 `if`/`else` 和最多四层嵌套的规范硬件循环 |
 | 内存 | 前端与 PTOAS 支持的寄存器读写和索引访存；支持不同 dtype 及 FIFO 与局部 UB 混合捕获 |
 | 别名 | 同一接收值的别名共用指针、静态 view 位移、store SSA 别名 |
 | Mask 与标量 | 运行时 mask 与受支持的标量捕获 |
@@ -134,7 +134,7 @@ PTOAS 据此插入 MTE3 → V 事件对。调用方手写 `get_buf` / `rls_buf` 
 调用方显式使用 `set_flag` / `wait_flag` 时，PTOAS 可能跳过自动事件插入，因此 PyPTO 也会拒绝这种组合。
 参数支持的 Tile、跨行不连续或动态起点的 FIFO 窗口、
 未分组 peer、更广泛的 Group 组合、grouped SIMT、设备对象的 CPU 模拟执行、
-依赖额外运行时服务的 Bridge 操作及一般 helper 控制流仍不受支持。
+依赖额外运行时服务的 Bridge 操作，以及寄存器作用域内的 `while` 均不受支持。
 访存模式与对齐约束由前端和工具链检查，支持的组合需要编译与硬件测试覆盖。
 具体 dtype、mask 与索引访存契约见[寄存器操作参考](../language/06-register-operations.md)。
 
@@ -163,6 +163,13 @@ def mixed_reg(a: pl.Tensor[[32, 32], pl.BF16],
 缓存命中、helper 内容变更失效和产物迁移。直接接收 FP32 的用例在双槽环上连续传送七批不同数据，
 覆盖掩码写回、后续 Tile 消费以及归还槽位前的 MTE3 → V 事件。
 
+## 标量分支
+
+VF helper 将条件为 BOOL 标量的 `IfStmt` 生成为 `pto.vecscope` 内的 `scf.if`，
+支持分支嵌套，也支持在符合约束的循环内使用分支。Scalar、VecReg 和 MaskReg
+通过 `scf.yield` 在分支结束时合流。Tile 写入结果合流时，两条分支必须引用同一个
+外部视图。只要某个分支可能写入 Tile，调用方适配器就会将其标记为 `readwrite`。
+
 ## Required hardware loops
 
 A5 PTO codegen 支持 `pl.reg_scope()` 内的规范 `pl.hardware_loop(stop)`，
@@ -172,7 +179,6 @@ A5 PTO codegen 支持 `pl.reg_scope()` 内的规范 `pl.hardware_loop(stop)`，
 对于非空循环，只有在静态算出的 stop 超过 65535 时才拒绝。静态求值在能够证明结果时遵循结果 dtype 的语义，
 包括窄位宽无符号整数的回绕。无法证明范围的 stop 继续放行；
 调用方需要保证计数和内存访问处于有效范围。
-运行时分支和 while 会被拒绝。
 
 指数为非负常量的整数幂（如 `n ** 2`）降低为标量乘法，不增加循环。
 标量 PTO emitter 当前不支持动态或负指数；这是算子实现限制，不是 hardware loop 的范围要求。
