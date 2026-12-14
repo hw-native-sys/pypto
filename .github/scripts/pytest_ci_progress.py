@@ -9,7 +9,6 @@
 """CI-only pytest plugin emitting grouped progress and clustered root-cause diagnostics."""
 
 from __future__ import annotations
-import __future__
 
 import os
 import sys
@@ -42,7 +41,7 @@ else:
         _DIAG_PATH.read_text(encoding="utf-8"),
         str(_DIAG_PATH),
         "exec",
-        flags=__future__.annotations.compiler_flag,
+        flags=annotations.compiler_flag,
         dont_inherit=True,
     )
     exec(_DIAG_CODE, _DIAG_MOD.__dict__)  # noqa: S102

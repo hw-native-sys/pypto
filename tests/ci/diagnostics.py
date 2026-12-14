@@ -68,7 +68,8 @@ _COMPILE_RE = re.compile(
     r"\b(?:ParserSyntax|ParserType|InvalidOperation|Syntax|Indentation|Specialization)Error\b"
     r"|\b(?:PassManager|InternalError|VerificationError|INTERNAL_CHECK|KernelCompiler)\b"
     r"|\bptoas\b(?!_)|(?:^|[\s/'\x22(\[])(?:g\+\+|clang\+\+|bisheng|ccec)(?:-[0-9.]+)?(?!\w)[^\n]*error"
-    r"|(?<![A-Za-z0-9_./-])(?:<stdin>|[A-Za-z0-9_./-]+\.(?:c|cc|cpp|cxx|cu|h|hpp|pto)):\d+(?::\d+)?:\s*(?:fatal\s+)?error:"
+    r"|(?<![A-Za-z0-9_./-])(?:<stdin>|[A-Za-z0-9_./-]+\.(?:c|cc|cpp|cxx|cu|h|hpp|pto))"
+    r":\d+(?::\d+)?:\s*(?:fatal\s+)?error:"
     r"|\bCompilation failed\b|undefined reference to|CMake Error|ninja: build stopped",
     re.IGNORECASE,
 )
