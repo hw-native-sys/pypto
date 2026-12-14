@@ -25,11 +25,11 @@ import sys
 import threading
 import warnings
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
@@ -51,6 +51,7 @@ from pypto.runtime.distributed_runner import (
     DistributedWorker,
     ReadOnlyHostTensor,
     _assemble_chip_callables,
+    _can_group_chip_dispatch,
     _ChipCallables,
     _clear_dfx_dispatch_dirs,
     _collect_l3_swimlane,
@@ -59,12 +60,44 @@ from pypto.runtime.distributed_runner import (
     _register_callables,
     _reset_dfx_dispatch_state,
     _submit_chip,
+    _submit_chip_group,
     _submit_dispatch,
     add_chip_tensor_arg,
     prepare_rank_column,
     validate_host_domain_runtime,
 )
 from pypto.runtime.runner import RunConfig
+
+if TYPE_CHECKING:
+    from simpler.task_interface import TaskArgs
+
+
+@pytest.mark.parametrize("rank_count", [1, 2])
+def test_group_rejects_unsliced_device_input(rank_count):
+    orch = SimpleNamespace(_worker=None, submit_next_level_group=MagicMock())
+    # INPUT still requires the allocation's owner to match the target worker.
+    device = DeviceTensor(0x1000, (4,), torch.float32)
+    sources = (("x", False, False),)
+    assert not _can_group_chip_dispatch(orch, range(rank_count), {"x": device}, sources)
+    assert _can_group_chip_dispatch(orch, range(2), {"x": torch.zeros(4)}, sources)
+
+
+@pytest.mark.parametrize("writes", [False, True])
+@pytest.mark.parametrize(
+    "worker_ids,sliced,eligible",
+    [
+        ((0, 1), True, True),
+        ((0, 1, 2), True, True),  # The group consumes the leading two shards.
+        ((0,), True, False),
+        ((1, 0), True, False),
+        ((0, 1), False, False),
+    ],
+)
+def test_group_requires_rank_matched_device_shards(worker_ids, sliced, eligible, writes):
+    orch = SimpleNamespace(_worker=None, submit_next_level_group=MagicMock())
+    shards = [DeviceTensor(0x1000 * (i + 1), (4,), torch.float32) for i in worker_ids]
+    stack = StackedDeviceTensor(shards, (len(shards), 4), worker_ids)
+    assert _can_group_chip_dispatch(orch, range(2), {"x": stack}, (("x", sliced, writes),)) is eligible
 
 
 def test_rank_column_tracks_registered_storage(monkeypatch):
@@ -2838,6 +2871,44 @@ class TestSubmitChip:
         for r in (0, 1, 2):
             assert (tmp_path / f"rank{r}" / "d0" / "dispatch_program.json").is_file()
         assert [c[2] for c in orch.calls] == [str(tmp_path)] * 3
+
+    @pytest.mark.parametrize("reject", [False, True])
+    def test_group_stamps_every_member_before_submit(self, tmp_path, reject):
+        task_args = pytest.importorskip("simpler.task_interface").TaskArgs
+        ids = {"chip": object()}
+        counters = {"rank2": 5, "rank0": 3}
+        config = _SpyDfxConfig(output_prefix=str(tmp_path))
+        args: list[TaskArgs] = [task_args(), task_args()]
+        registrations = [object(), object()]
+
+        def group_submit(cid, args_list, cfg, *, workers, ccu_bindings):
+            assert cid is ids["chip"] and cfg is config
+            assert args_list == args and workers == [2, 0]
+            assert ccu_bindings == {2: [registrations[0]], 0: [registrations[1]]}
+            assert counters == {"rank2": 5, "rank0": 3}
+            for rel in ("rank2/d5", "rank0/d3"):
+                marker = tmp_path / rel / "dispatch_program.json"
+                assert json.loads(marker.read_text()) == {"program": "chip"}
+            if reject:
+                raise ValueError("group rejected")
+            return "submitted"
+
+        submit_group = MagicMock(side_effect=group_submit)
+        submit_single = MagicMock()
+        orch = SimpleNamespace(submit_next_level_group=submit_group, submit_next_level=submit_single)
+        _reset_dfx_dispatch_state(orch, ids, dispatch_idx=counters)
+        members: list[tuple[TaskArgs, Sequence[object] | None]] = [
+            (arg, [reg]) for arg, reg in zip(args, registrations, strict=True)
+        ]
+        if reject:
+            with pytest.raises(ValueError, match="group rejected"):
+                _submit_chip_group(orch, ids["chip"], members, config, workers=[2, 0])
+            assert counters == {"rank2": 5, "rank0": 3}
+        else:
+            assert _submit_chip_group(orch, ids["chip"], members, config, workers=[2, 0]) == "submitted"
+            assert counters == {"rank2": 6, "rank0": 4}
+        submit_group.assert_called_once()
+        submit_single.assert_not_called()
 
     def test_multiple_dispatches_same_card_get_distinct_dirs(self, tmp_path):
         # Several dispatches to ONE card must not share a dir (the runtime

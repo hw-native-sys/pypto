@@ -72,6 +72,37 @@ orchestrator it indexes the configured devices, and in a POD orchestrator
 it indexes HOST workers. `pld.num_workers()` returns the number of immediate
 children. HOST code can still use `device=` and `pld.world_size()`.
 
+## Grouped rank dispatch
+
+In a HOST orchestrator, a loop such as `for rank in pl.range(pld.world_size())`
+can batch per-rank device orchestrator calls into a single group submission:
+all members' arguments are packed first, then submitted together in loop order
+to avoid cross-rank dispatch skew.
+
+Grouped dispatch activates when both compile-time and runtime checks hold:
+
+- **Loop shape (compile time)**: the loop body ends with a single device
+  orchestrator call pinned to `worker=rank`, carries no loop-carried state, and
+  performs only leading-axis unit rank slices (with loop-invariant trailing
+  extents and offsets), scalar arithmetic, or communication window metadata
+  preparation beforehand.
+- **Locality and aliasing (runtime)**: all target workers are local, and no
+  writable tensor view overlaps the storage accessed by any other rank.
+- **Communication isolation (compile time)**: when a HOST callback can
+  dispatch cross-device communication or opaque work, the rank loop must be
+  the callback's only dispatch site and must sit outside any enclosing loop.
+  This includes CCU calls and HOST SubWorkers. A group shares predecessor
+  and completion dependencies across members and reserves all its worker
+  lanes, which can prevent an independent notifier from launching. A
+  compute-only callback can group several rank loops consecutively.
+- **Tensor ownership**: a single `DeviceTensor` belongs to one target worker
+  even when read-only. Use a `StackedDeviceTensor` (one shard per target
+  worker) for rank-sliced resident data, or a CPU tensor for shared read-only
+  inputs.
+
+If any check fails, or the Simpler orchestrator does not support group
+submission, the HOST code falls back to submitting each iteration individually.
+
 ## DistributedWorker
 
 Obtained via `compiled.prepare()`. Setup (fork, comm bootstrap, kernel assembly)
