@@ -33,7 +33,7 @@ buffer 的 signal credit。同一个 buffer 内共享缓存行的多个 view 仍
 | `pld.tensor.broadcast` | 将 root rank 的数据复制到所有 rank | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.reduce_scatter` | 跨 rank 规约并分散 | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.allgather` | 从所有 rank 收集数据到窗口 | `DistributedTensorType`（同 src） | builtin collective |
-| `pld.tensor.all_to_all` | 基于推送的对称个性化交换——每个 rank 通过 `pld.tensor.put`（TPUT）将自己的各目标 block 推送到每个对等方的窗口中，返回窗口作为结果 | `DistributedTensorType`（同 src） | composite / HOST builtin |
+| `pld.tensor.all_to_all` | 基于推送的对称个性化交换——每个 rank 通过 `pld.tensor.put`（TPUT）将自己的各目标 block 推送到每个对等方的窗口中，返回窗口作为结果 | `DistributedTensorType`（与 target 相同） | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.all_to_all_v` | 变长 all-to-all（MPI_Alltoallv）——按每个目标推送 `clamp(send_counts[dest], 0, MAX_RECV)` 行，写入平面 2D 暂存窗口（传输大小是运行时行数，因此填充不会经过链路），并填充 `recv_counts[src, 0]` 使接收方知道哪些行有效——builtin 内核从每个对端自己的 `send_counts` 窗口中读取自己所需的**一个字**（标量读取，无固定宽度要求）并在读取方做钳制，由两轮信用屏障守护；composite 通路先原子清零本地计数并向所有对端宣布就绪，再逐目标等待就绪，用 `pld.system.notify`（AtomicAdd）发布非零计数并推送载荷，最后通过屏障完成交换；返回窗口作为结果（与对称 `all_to_all` 相同的窗口即结果模式） | `DistributedTensorType`（与 target 相同） | composite / HOST builtin / CHIP builtin |
 | `pld.system.notify` | 给 peer 的槽位发信号 | `Unknown`（副作用） | TNOTIFY |
 | `pld.system.wait` | 在自身槽位上阻塞 | `Unknown`（副作用） | TWAIT |
@@ -185,7 +185,8 @@ DSL 在 `pld` 下提供这五种枚举。C++ 类型推导器会校验 IR 中保�
 每个 `pld.tensor.*` 集合通信算子（`allreduce`、`barrier`、`broadcast`、
 `reduce_scatter`、`allgather`、`all_to_all`、`all_to_all_v`）都使用同一个**自清理信用屏障**
 （self-clearing credit barrier）进行同步，该屏障由 `pld.system.notify` /
-`pld.system.wait` 构建。`all_to_all_v` 使用本节末尾描述的**两轮**变体：
+`pld.system.wait` 构建。HOST 和 CHIP 的定长 AllToAll 内置内核以及
+`all_to_all_v` 的所有通路均使用两轮信用屏障。
 
 ```text
 Body:      barrier(1); barrier(2); ...; barrier(N)   # g 在本次调用内计数
@@ -213,6 +214,12 @@ cell 上 —— set 可能会覆盖已经被推高的计数器。
 `N`（尾声要减去的信用总数）可以是**运行时常量** —— `pld.system.notify` 的
 `value` 只需要 `ScalarType` —— 因此 mesh allreduce 的每块信用计数不需要在编译期
 已知。
+
+对于 HOST 和 CHIP 的定长 `all_to_all`，每个 rank 在本地消费者读完上一轮的
+目标窗口后进入第一道屏障。首次推送前等待 `Ge(1)`，防止较快的对端提前覆盖
+该窗口。推送结束后，第二道屏障等待 `Ge(2)`。每个 rank 再用 `AtomicAdd(-2)`
+扣除本次调用的两个信用，保留下一次调用提前到达的信用。InCore 组合算子
+只使用完成屏障。
 
 `all_to_all_v` 的 builtin 与 InCore composite 通路都使用**两轮**变体。builtin
 在计数拉取前执行 Barrier A（`+1` / 等待 `Ge(1)`），在载荷推送后执行 Barrier B
@@ -823,7 +830,7 @@ host_orch 函数体包裹进嵌套的 `CommDomainScopeStmt` 节点（按推断�
   `test_l3_ep_dispatch_combine.py`、`test_l3_notify_wait.py`、
   `test_l3_tensor_all_to_all_v_intrinsic.py`（InCore composite）、
   `test_l3_host_tensor_all_to_all_v.py`（HOST builtin）、
-  `test_l2_tensor_all_to_all_v.py`（CHIP builtin），以及
+  `collectives/test_l2_tensor_all_to_all.py`、`collectives/test_l2_tensor_all_to_all_v.py`（CHIP builtin），以及
   `tests/st/distributed/` 下其他 L3 ST。**Put/Get 端到端权威契约** 已启用：
   `test_l3_put.py`（环形覆写、行偏移 put、原子加 put、分块/流水 transfer ✅）、
   `test_l3_get.py`（环形读、行偏移 get ✅）、以及 `test_l3_remote_store.py`

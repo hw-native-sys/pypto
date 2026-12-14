@@ -1230,15 +1230,14 @@ def all_to_all(
     barrier.  Returns ``target`` in-place (window-as-result — same idiom as
     ``reduce_scatter`` / ``broadcast``).
 
-    ``input`` must be a DIFFERENT buffer from ``target`` — never pass the same
-    window for both.  For the HOST-level builtin dispatch, ``input`` is
-    typically a second window (e.g. a :class:`pld.DistributedTensor` staged
-    by an earlier InCore step) rather than the InCore composite's plain
-    :class:`pl.Tensor` — both are accepted.
+    In a CHIP orchestrator (``@pl.jit``), this submits one AIV task in the
+    caller's pipeline. Use packed, full FP32 rows and separate input, target
+    and signal buffers. The input may be a local tensor or a window. HOST
+    orchestration requires a window for the input as well.
 
-    **Signal shape:** host builtins accept rank-1 ``[world_size]`` or rank-2
-    ``[world_size, 1]``. InCore composites take rank-2 ``[nranks, 1]`` -- the
-    rank count may be dynamic.
+    CHIP and HOST use the same single-block kernel for 1–16 ranks and accept
+    an INT32 signal of shape ``[NR]`` or ``[NR, 1]``. NR must match the communication
+    domain size. InCore composites require a rank-2 signal.
 
     Args:
         input: [NR, SIZE] Tensor or DistributedTensor with per-destination

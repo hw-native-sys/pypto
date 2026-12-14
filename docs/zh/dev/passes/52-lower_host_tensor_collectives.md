@@ -171,12 +171,10 @@ notify 与 count 发布竞争。`LowerHostTensorCollectives` 在生成 builtin d
 它必须满足 `root < participating device count`。完全动态的 "all device" 域在编译期无法
 校验（那里没有可用的设备数）——与 signal 容量检查存在相同的已记录限制。
 
-signal 可复用（对自清理的 host builtin 而言）：这些 kernel 会在每次调用后
-自清理屏障 cell（信用屏障尾声），因此一个合成或用户分配的 signal 可以支撑
-任意数量的连续调用或循环迭代，无需重新分配。`all_to_all_v` 的 signal 同样
-可复用，只是机制不同：其 builtin 内核是唯一的**两轮**信用屏障（拉取前
-`+1` / `Ge(1)`，推送后 `+1` / `Ge(2)`，尾声对每个本地槽位做一次
-`AtomicAdd(-2)`），因此连续调用不会留下残留的“已满足” cell。
+自清理的 HOST 内置内核在每次调用后扣除本次屏障信用，因此连续调用可以
+复用同一个 signal。`all_to_all` 和 `all_to_all_v` 均使用
+[两轮信用屏障](../distributed_ops.md#屏障-信号协议)。第一轮保护上一轮的
+接收窗口，对 `all_to_all_v` 还确保发送计数已就绪。第二轮确认载荷已送达。
 
 `all_to_all_v` 在 `host_orch` 的 `for`/`while` 循环中调用仍会被本 pass 之前
 紧邻运行的 [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)

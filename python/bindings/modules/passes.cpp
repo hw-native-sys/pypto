@@ -798,6 +798,7 @@ void BindPass(nb::module_& m) {
              "Mesh and ring allreduce require an explicit INT32 signal and take a positive\n"
              "constant or runtime Scalar[INT16] width. The kernel checks the bound domain.\n"
              "Ring supports FP32 Sum only.\n"
+             "Fixed-size pld.tensor.all_to_all uses one AIV block for FP32 payloads.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,

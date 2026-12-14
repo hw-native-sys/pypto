@@ -900,6 +900,7 @@ def lower_l2_tensor_collectives() -> Pass:
 
     Runs before :func:`derive_call_directions` so the emitted call
     gets its argument directions and task edges derived like any kernel call.
+    ``pld.tensor.all_to_all`` uses one AIV block for FP32 payloads and returns the target window.
     ``pld.tensor.indexed_all_to_all_v`` also lowers on this rail (A5 URMA only),
     with six tensor operands and a positive core_num. All AIVs
     share local copies between remote submission and CQ waits without sharing

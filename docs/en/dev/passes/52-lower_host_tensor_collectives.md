@@ -199,14 +199,11 @@ subset it must satisfy `root < participating device count`. The fully-dynamic
 "all device" domain cannot be checked at compile time (no device count is
 known there) — the same documented limitation as the signal-capacity check.
 
-Signals are reusable for the self-clearing host builtins: those kernels clear
-their barrier cells after every call (credit-barrier epilogue), so one
-synthesized or user-allocated signal can back any number of consecutive or
-loop-carried collective calls without re-allocation. `all_to_all_v`'s signal is
-reusable too, through a different mechanism: its builtin kernel is the one
-**two-round** credit barrier (+1 / `Ge(1)` before the pull, +1 / `Ge(2)` after
-the push, a single `AtomicAdd(-2)` per local slot in the epilogue), so a
-consecutive call leaves no stale satisfied cell behind.
+Self-clearing HOST builtins retire their barrier credits after each call,
+so consecutive calls can reuse a signal. Both `all_to_all` and `all_to_all_v`
+use a [two-round credit barrier](../distributed_ops.md#barrier-signal-protocol).
+The first round protects the previous receive window and, for `all_to_all_v`,
+also makes the send counts available. The second confirms payload delivery.
 
 `all_to_all_v` calls inside a `for`/`while` loop in `host_orch` are still
 rejected up front by
