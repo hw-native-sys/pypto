@@ -18,7 +18,7 @@
 #include "allgather_schedule_{{ccu_mode}}.hpp"
 #include "hcomm/ccu/ccu_primitives.hpp"
 #include "hcomm/ccu/ccu_res.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 #if !defined(SIMPLER_CCU_ABI_VERSION) || SIMPLER_CCU_ABI_VERSION != 2
 #error "Native CCU module requires domain-logical registration ABI v2"
 #endif

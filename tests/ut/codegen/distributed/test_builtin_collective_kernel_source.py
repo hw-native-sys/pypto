@@ -1225,6 +1225,7 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_
         header.parent.mkdir(parents=True, exist_ok=True)
         header.write_text("")
     source = Path(__file__).with_name(fixture)
+    runtime_src = Path(__file__).resolve().parents[4] / "runtime/src"
     binary = tmp_path / "contract_test"
     built = subprocess.run(
         [
@@ -1233,8 +1234,9 @@ def test_ccu_allgather_generated_abi_and_data_path(tmp_path, native, ranks, ccu_
             "-Wno-attributes",
             f"-DTEST_RANKS={ranks}",
             *([f'-DTEST_CCU_SCHEDULE="{schedule}"'] if native else ["-DSIMPLER_CCU_ABI_VERSION=2"]),
+            *(["-I", str(runtime_src / "a5/platform/include")] if native else []),
             "-I",
-            str(Path(__file__).resolve().parents[4] / "runtime/src/common"),
+            str(runtime_src / "common"),
             "-I",
             str(tmp_path),
             "-I",

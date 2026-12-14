@@ -273,9 +273,46 @@ def compare(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr, seed: Reg | ir.Expr, *, pred
     return Reg(_call("compare", [_expr(lhs), _expr(rhs), _expr(seed)], predicate=predicate))
 
 
-def select(mask: Reg | ir.Expr, true_value: Reg | ir.Expr, false_value: Reg | ir.Expr) -> Reg:
-    """Select each lane from true_value or false_value."""
-    return Reg(_call("select", [_expr(mask), _expr(true_value), _expr(false_value)]))
+def _vector_type(value: object) -> ir.RegType | None:
+    expr = value.unwrap() if isinstance(value, Reg) else value
+    if (
+        isinstance(expr, ir.Expr)
+        and isinstance(expr.type, ir.RegType)
+        and expr.type.kind == ir.RegKind.VecReg
+    ):
+        return expr.type
+    return None
+
+
+def select(
+    mask: Reg | ir.Expr,
+    true_value: Reg | Scalar | ir.Expr | int | float,
+    false_value: Reg | Scalar | ir.Expr | int | float,
+) -> Reg:
+    """Select lanes under a MaskReg, broadcasting a scalar branch to the other VecReg's type."""
+    mask_expr = _expr(mask)
+    if not isinstance(mask_expr.type, ir.RegType) or mask_expr.type.kind != ir.RegKind.MaskReg:
+        raise TypeError("reg.select requires a MaskReg condition")
+    true_type = _vector_type(true_value)
+    false_type = _vector_type(false_value)
+    if true_type is not None and false_type is not None:
+        return Reg(_call("select", [mask_expr, _expr(true_value), _expr(false_value)]))
+
+    vector = true_type or false_type
+    if vector is None:
+        raise TypeError("reg.select requires at least one VecReg value operand")
+    lanes, dtype = vector.shape, vector.dtype
+    assert lanes is not None and dtype is not None  # VecReg geometry
+    if lanes != mask_expr.type.shape:
+        raise TypeError(f"reg.select mask has {mask_expr.type.shape} lanes, but VecReg has {lanes} lanes")
+    scalar = _expr(false_value if true_type is not None else true_value, dtype)
+    if isinstance(scalar, ir.ConstBool):
+        raise TypeError("reg.select does not accept bool values")
+    if not isinstance(scalar.type, ir.ScalarType) or scalar.type.dtype != dtype:
+        raise TypeError(f"reg.select requires a VecReg or scalar with dtype {dtype}, got {scalar.type}")
+    expanded = broadcast(scalar, lanes=lanes, dtype=dtype).unwrap()
+    branches = [_expr(true_value), expanded] if true_type is not None else [expanded, _expr(false_value)]
+    return Reg(_call("select", [mask_expr, *branches]))
 
 
 def mask_and(lhs: Reg | ir.Expr, rhs: Reg | ir.Expr) -> Reg:

@@ -528,13 +528,10 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源�
 普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
 存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
 
-可变二进制缓存 context 使用 schema 3：旧 stamp 会使原始代码缓存和 ELF sidecar 均失效，
-即使文件摘要匹配也不能复用。已发布的 `BINARY_READY` manifest 同样使用 schema 3，包含
-分布式父级和子级 manifest（Simpler #3262 使 A5 HBG manifest 记录的运行时名在已废弃/
-改名的实现之间产生歧义后，从 schema 2 升级而来；详见
-`docs/zh/dev/codegen/02-kernel_wrapper.md`）。旧 prebuilt manifest 会在构造 callable
-前被拒绝，需要从源码重新构建这些产物。仅凭原始代码字节无法证明原 ELF 的入口位置。
-新生成且通过校验的缓存仍可复用。
+可变二进制缓存和 `BINARY_READY` manifest 均使用 schema 4，包括分布式父级和子级
+manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
+`.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
+仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。旧版预构建产物需从源码重新构建。
 
 ## 版本与缓存身份
 

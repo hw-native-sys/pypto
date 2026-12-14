@@ -88,11 +88,7 @@ class OpParser:
 
     def parse_reg_op(self, name: str, call: ast.Call) -> ir.Expr:
         """Require a lexical register region before schema-validated dispatch."""
-        if not self.regions.is_inside_scope(ir.ScopeKind.Reg):
-            raise ParserSyntaxError(
-                "reg operations require RegScope; values cannot escape outside",
-                span=self.services.span_tracker.get_span(call),
-            )
+        self.regions.require_reg_scope(self.services.span_tracker.get_span(call))
         if name == "mem_bar":
             span = self.services.span_tracker.get_span(call)
             if len(call.args) == 1 and not call.keywords:
@@ -815,8 +811,14 @@ class OpParser:
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)
         span = self.services.span_tracker.get_span(call)
+        if module_name == "pl" and any(
+            isinstance(arg, ir.Expr) and isinstance(arg.type, ir.RegType) for arg in (*args, *kwargs.values())
+        ):
+            self.regions.require_reg_scope(span)
         try:
             result = invoke_dsl(op_func, args, kwargs, span)
+            if module_name == "pl" and isinstance(result, ir.Expr) and isinstance(result.type, ir.RegType):
+                self.regions.require_reg_scope(span)
             if preserve_omitted_kwargs and isinstance(result, ir.Call):
                 # DSL wrappers materialize conversion defaults, but raw IR may
                 # intentionally omit them. Keep only attributes present in the
