@@ -1832,6 +1832,31 @@ def squeeze_carried_value(rows: pl.Scalar[pl.INDEX]):
     assert "pto.vstar" in after
 
 
+def test_squeeze_store_rejects_gather_from_outlined_destination_view():
+    # Outlining gives the view and destination distinct formal parameters.
+    # Only binding the caller's captures reveals their shared allocation.
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def pending_view():
+    dst = pl.tile.full([1, 128], pl.UINT32, 7)
+    alias = pl.tile.reshape(dst, [128])
+    with pl.reg_scope():
+        indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        one = pl.reg.active_mask(1, lanes=64)
+        state = pl.reg.squeeze_store_init(dst)
+        state = pl.reg.squeeze_store_step(state, dst, indices, one)
+        pending = pl.reg.gather(alias, indices, one)
+        state = pl.reg.squeeze_store_step(state, dst, pending, one)
+        written = pl.reg.squeeze_store_flush(state, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "PendingView", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        with pytest.raises(ValueError, match="Flush the squeeze stream before accessing its destination"):
+            passes.init_mem_ref()(program)
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,offset_dtype,lanes", [("FP32", "UINT32", 64), ("UINT8", "UINT16", 128)])
 def test_squeeze_gather_adds_view_and_dynamic_base_once(dtype, offset_dtype, lanes, tmp_path):

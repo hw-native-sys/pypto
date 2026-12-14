@@ -15,6 +15,7 @@
 
 #include "pypto/core/error.h"
 #include "pypto/ir/function.h"
+#include "pypto/ir/stmt.h"
 
 namespace pypto::ir {
 /// Derive region ownership from definitions; captures are never persisted.
@@ -23,5 +24,7 @@ void VerifyRegScopes(const FunctionPtr& function, std::vector<Diagnostic>& diagn
                      bool final_placement = false);
 /// Builder/parser boundary: report the first user-facing, source-located error.
 void CheckRegScopes(const FunctionPtr& function);
+/// Recheck stream lifetimes with the caller's actual Tile allocations.
+void CheckBoundSqueezeStreams(const RegScopeStmtPtr& scope);
 }  // namespace pypto::ir
 #endif  // PYPTO_IR_VERIFIER_REG_SCOPE_H_

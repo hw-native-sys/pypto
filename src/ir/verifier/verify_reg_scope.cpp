@@ -738,6 +738,13 @@ void CheckRegScopes(const FunctionPtr& function) {
     CHECK_SPAN(false, diagnostics.front().span) << diagnostics.front().message;
   }
 }
+void CheckBoundSqueezeStreams(const RegScopeStmtPtr& scope) {
+  std::vector<Diagnostic> diagnostics;
+  SqueezeStreamChecker(diagnostics).VisitStmt(scope);
+  if (!diagnostics.empty()) {
+    CHECK_SPAN(false, diagnostics.front().span) << diagnostics.front().message;
+  }
+}
 class RegScopePropertyVerifier : public PropertyVerifier {
  public:
   [[nodiscard]] std::string GetName() const override { return "RegScopeValid"; }
