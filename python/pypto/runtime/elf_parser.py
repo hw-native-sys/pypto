@@ -135,7 +135,10 @@ def _find_build_id_note(data: bytes, start: int, end: int) -> int | None:
 
 
 def extract_text_section(obj_input: str | Path | bytes) -> bytes:
-    """Extract .text section from an ELF64 or Mach-O .o file.
+    """Inspect raw .text bytes in an ELF64 or Mach-O object without loading Simpler.
+
+    For hardware registration use _device_image.extract_device_text instead.
+    Plain bytes discard the section alignment required by CoreCallable.build.
 
     Args:
         obj_input: Either a path to the .o file (str/Path) or the binary data (bytes).

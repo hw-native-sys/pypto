@@ -285,16 +285,12 @@ def _run(output: Path, device: int) -> None:
         cached_elf = binaries[0].read_bytes()
         assert cached_elf == (output / "compilation-1/kernel.elf").read_bytes()
         cold_text = extract_text_section(cached_elf)
-        child = compiled.chip_callable.child(0)
-        assert child.binary_size == len(cold_text)
-        assert child.binary_align == max(16, cold_text.alignment)
         (output / "cold.text.bin").write_bytes(cold_text)
         with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
             results.append({"stage": "cold", "checks": _check_values(worker, compiled, "cold")})
             warm = CompiledProgram.from_dir(directory)
             warm.load()
             assert len(calls) == 1, "Warm artifact missed the binary cache"
-            assert warm.chip_callable.child(0).binary_align == child.binary_align
             results.append({"stage": "warm", "checks": _check_values(worker, warm, "warm")})
 
             # Deliberate invalidation experiment, after normal DSL execution.

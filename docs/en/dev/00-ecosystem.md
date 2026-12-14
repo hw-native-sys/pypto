@@ -261,6 +261,12 @@ Executes compiled programs on Ascend hardware. Manages the three-program executi
 
 **Interface with pypto:** The orchestration C++ code that pypto generates uses the simpler runtime API (`rt_submit_task`, `make_tensor_external`, etc.), which simpler implements. The runtime API is the contract between pypto's orchestration codegen and simpler.
 
+Building Simpler for A2/A3 hardware requires HCCP and libibverbs development
+headers even for SDMA-only workloads. Set `PTO_HCCP_INCLUDE_DIR` to the directory
+containing `hccp.h` and `hccp_common.h`. If `infiniband/verbs.h` is outside the
+default search path, add its include root to `CMAKE_INCLUDE_PATH` before building
+`runtime/`. Simulator-only builds do not need these headers.
+
 #### The runtime pin
 
 `runtime/` *is* the simpler submodule, so PyPTO's pin on it is the gitlink —

@@ -735,6 +735,26 @@ def test_implicit_simpler_runtime_quoted_includes_are_not_copied(tmp_path, monke
     assert kernel["extra_include_dirs"] == []
 
 
+def test_package_implicit_cann_header(tmp_path, cann_root, monkeypatch):
+    from pypto.jit import _toolchain  # noqa: PLC0415
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    compiler = SimpleNamespace(
+        project_root=runtime,
+        get_incore_include_dirs=lambda: [str(cann_root / "asc")],
+    )
+    monkeypatch.setattr(_toolchain, "_selected_compiler", lambda platform: compiler)
+    source = tmp_path / "workspace/kernel.cpp"
+    _write(source, '#include "sdk.h"\n')
+    kernel = {"source": str(source)}
+    artifact = tmp_path / "artifact"
+    roots = {"cann": _toolchain.SdkRoot(cann_root.resolve(), "build1")}
+    _package_external(artifact, kernel, 0, sdk_roots=roots, platform="a5")
+    assert (artifact / "extern/0/kernel.cpp").is_file()
+    assert not list(artifact.rglob("sdk.h"))
+
+
 def test_implicit_runtime_include_precedence_and_containment(tmp_path, monkeypatch):
     from pypto.jit import _toolchain  # noqa: PLC0415
 
@@ -826,7 +846,9 @@ def test_implicit_extern_include_dirs_gracefully_handles_missing_simpler(tmp_pat
     isa_root = tmp_path / "pto-isa"
     (isa_root / "include/pto").mkdir(parents=True)
     (isa_root / "pkg_inc/pto").mkdir(parents=True)
-    dirs = implicit_extern_include_dirs(sdk_roots={"pto_isa": SdkRoot(isa_root.resolve(), "rev1")})
+    roots = {"pto_isa": SdkRoot(isa_root.resolve(), "rev1")}
+    dirs = implicit_extern_include_dirs("a2a3", sdk_roots=roots)
+    assert implicit_extern_include_dirs("a2a3sim", sdk_roots=roots) == dirs[:2]
     assert dirs == (
         ((isa_root / "include").resolve(), isa_root.resolve()),
         ((isa_root / "include/pto").resolve(), isa_root.resolve()),

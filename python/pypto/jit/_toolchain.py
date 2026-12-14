@@ -935,6 +935,7 @@ def _compiler_implicit_include_dirs(
     compiler: Any,
     runtime_name: str | None,
     setup_root: Path | None,
+    cann: SdkRoot | None,
 ) -> None:
     project_root = getattr(compiler, "project_root", None)
     if project_root is None:
@@ -943,7 +944,7 @@ def _compiler_implicit_include_dirs(
         runtime_root = Path(project_root).resolve(strict=True)
     except (OSError, RuntimeError):
         runtime_root = None
-    roots = tuple(r for r in (runtime_root, setup_root) if r is not None)
+    roots = tuple(r for r in (runtime_root, setup_root, cann.root if cann else None) if r is not None)
     if not roots:
         return
     raw_dirs: list[str] = []
@@ -1005,7 +1006,7 @@ def implicit_extern_include_dirs(
     seen: set[Path] = set()
 
     if sdk_roots and (isa := sdk_roots.get("pto_isa")) is not None:
-        for sub in pto_isa_include_dirs(isa.root):
+        for sub in pto_isa_include_dirs(isa.root, platform):
             _add_contained_include_dir(result, seen, sub, (isa.root,))
 
     setup_root, package_runtime_root = _simpler_roots_from_package()
@@ -1016,7 +1017,9 @@ def implicit_extern_include_dirs(
             compiler = None
 
     if compiler is not None:
-        _compiler_implicit_include_dirs(result, seen, compiler, runtime_name, setup_root)
+        _compiler_implicit_include_dirs(
+            result, seen, compiler, runtime_name, setup_root, sdk_roots.get("cann") if sdk_roots else None
+        )
     elif platform is None:
         # Standalone packaging calls without target metadata fall back to the
         # installed Simpler runtime's standard incore/runtime header layout.
@@ -1090,7 +1093,7 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
         for p in (
             *includes,
             *compiler.get_kernel_include_dirs(runtime_name),
-            *compiler.get_incore_include_dirs(),
+            *compiler.sdk.get_incore_include_dirs(),
         )
         if Path(p).exists()
     )
@@ -1102,6 +1105,8 @@ def _discover(compiler: Any, ptoas: str, runtime_name: str) -> ToolchainInputs:
     if compiler.platform.endswith("sim"):
         device.update(_gcc_inputs(_invocable(compiler.sdk.gxx15.cxx_path)))
     else:
+        # CANN headers belong to the device SDK version, not the Simpler source inventory.
+        device.update(Path(p).resolve(strict=True) for p in compiler.sdk.get_ascend_incore_include_dirs())
         ccec = _executable(compiler.sdk.ccec.cxx_path)
         device.update(_elf_inputs(ccec))
         device.update(_elf_inputs(_executable(compiler.sdk.ccec.linker_path)))

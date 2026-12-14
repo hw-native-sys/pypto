@@ -368,6 +368,10 @@ class CoreCallable:
     def binary_size(self) -> int:
         """Size of the binary payload in bytes."""
 
+    @property
+    def binary_align(self) -> int:
+        """Effective device alignment in bytes, or zero for untagged payloads."""
+
     def buffer_ptr(self) -> int:
         """Return the memory address of the underlying buffer."""
 

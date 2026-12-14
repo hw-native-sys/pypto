@@ -23,10 +23,18 @@ from unittest.mock import Mock
 
 import pytest
 from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
-from pypto.runtime._device_image import validate_device_image
+from pypto.runtime._device_image import extract_device_text, validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
 from pypto.runtime._vpto import device_callable_llvm
 from pypto.runtime.elf_parser import extract_text_section
+
+
+def test_native_callable_preserves_device_alignment(device_elf):
+    """Only Simpler's exact ExtractedText type carries alignment across the native boundary."""
+    native = pytest.importorskip("_task_interface")
+    for alignment in (64, 256):
+        code = extract_device_text(device_elf(alignment=alignment))
+        assert native.CoreCallable.build(signature=[], binary=code).binary_align == alignment
 
 
 @pytest.fixture
@@ -116,8 +124,8 @@ def test_incore_build_and_link_are_owned_by_pypto(
     assert result == (b"object" if platform.endswith("sim") else device_elf())
     assert len(commands) == (1 if platform.endswith("sim") else 2)
     assert f"-I{tmp_path / 'sdk include'}" in commands[0]
-    assert f"-I{tmp_path / 'pkg_inc'}" in commands[0]
-    assert f"-I{tmp_path / 'pkg_inc/pto'}" in commands[0]
+    assert (f"-I{tmp_path / 'pkg_inc'}" in commands[0]) == (not platform.endswith("sim"))
+    assert (f"-I{tmp_path / 'pkg_inc/pto'}" in commands[0]) == (not platform.endswith("sim"))
     assert ("-DPTO_RDMA_SUPPORTED" in commands[0]) == (not platform.endswith("sim"))
     assert (f"-I{tmp_path / 'ascend include'}" in commands[0]) == (not platform.endswith("sim"))
     assert ("-DSDK_SIM_TARGET" in commands[0]) == platform.endswith("sim")

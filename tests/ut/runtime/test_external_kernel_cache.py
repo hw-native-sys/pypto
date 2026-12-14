@@ -128,6 +128,23 @@ def test_external_cache_tracks_compiler_include_headers_at_same_root(tmp_path):
     assert runtime_changed_path != pto_changed_path
 
 
+def test_package_headers_only_invalidate_hardware_cache(tmp_path):
+    source = tmp_path / "entry.cpp"
+    source.write_text("#include <pto/rdma.h>\n")
+    header = tmp_path / "isa/pkg_inc/pto/rdma.h"
+    header.parent.mkdir(parents=True)
+    header.touch()
+    kernel = _kernel(source, "aiv", 0)
+
+    def key(platform):
+        return _cache_path(tmp_path, kernel, platform, pto_isa_root=tmp_path / "isa")
+
+    hardware, simulator = key("a5"), key("a5sim")
+    header.write_text("// changed\n")
+    assert key("a5") != hardware
+    assert key("a5sim") == simulator
+
+
 def test_external_compile_ignores_source_sidecar(tmp_path, device_runner):
     source = tmp_path / "entry.cpp"
     source.write_text("// external\n")

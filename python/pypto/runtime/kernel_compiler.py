@@ -226,7 +226,7 @@ class KernelCompiler:
             from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
             pto_isa_root = ensure_pto_isa_root()
-        includes = [str(path) for path in pto_isa_include_dirs(pto_isa_root)]
+        includes = [str(path) for path in pto_isa_include_dirs(pto_isa_root, self.platform)]
         includes.extend(self.get_incore_include_dirs())
         if runtime_name is not None:
             includes.extend(self.get_kernel_include_dirs(runtime_name))
