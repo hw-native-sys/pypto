@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/core/dtype.h"
 #include "pypto/core/error.h"
 #include "pypto/core/logging.h"
 #include "pypto/ir/expr.h"
@@ -370,8 +371,9 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
     auto& param = window_rank_params_[it->second];
     if (!param) {
       param = std::make_shared<Var>(
-          MakeUniqueName(auto_name::GetBaseName(current_func_->params_[it->second]->name_hint_) + "_nranks",
-                         &local_ctx_names_),
+          auto_name::ReserveUniqueName(
+              auto_name::GetBaseName(current_func_->params_[it->second]->name_hint_) + "_nranks",
+              local_names_, &local_name_cursors_),
           std::make_shared<ScalarType>(DataType::INT32), span);
       rank_inputs.emplace_back(it->second, param);
     }
@@ -402,8 +404,9 @@ class MaterializeDistTensorCtxMutator : public IRMutator {
         auto device = call->template GetAttr<ExprPtr>(kAttrDevice, nullptr);
         CHECK_SPAN(device, call->span_) << "Dispatching a distributed CHIP function requires device=";
         query->attrs_.emplace_back(kAttrDevice, device);
-        auto rank = std::make_shared<Var>(MakeUniqueName("domain_nranks", &local_ctx_names_),
-                                          query->GetType(), call->span_);
+        auto rank = std::make_shared<Var>(
+            auto_name::ReserveUniqueName("domain_nranks", local_names_, &local_name_cursors_),
+            query->GetType(), call->span_);
         pending_prefix_.push_back(std::make_shared<AssignStmt>(rank, query, call->span_));
         ranks.push_back(rank);
       }

@@ -534,8 +534,9 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
           << "CHIP pld.tensor.all_to_all_v: signal stride (" << (stride ? stride->value_ : 0)
           << ") is smaller than the minimum admitted block count (" << minimum
           << ") for core_num=" << requested_blocks;
-      if (!fixed_width && stride->value_ < requested_blocks)
+      if (!fixed_width && stride->value_ < requested_blocks) {
         runtime_capacity = static_cast<int>(stride->value_);
+      }
     }
 
     // send_counts is read REMOTELY by every peer (the hand-written kernel
