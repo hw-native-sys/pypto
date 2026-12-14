@@ -37,6 +37,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/span.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
 #include "pypto/ir/type.h"
 
@@ -93,7 +94,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
                                     std::unordered_map<const ir::Var*, std::string> param_to_emit_name,
                                     std::set<std::string> param_name_set,
                                     std::map<std::string, int> param_name_to_orch_index,
-                                    std::unordered_map<std::string, std::string> dist_param_to_ctx_param);
+                                    std::unordered_map<std::string, std::string> dist_param_to_ctx_param,
+                                    ir::RuntimeKind runtime = ir::kDefaultRuntimeKind);
 
   void SetCallTupleElements(const std::map<std::string, std::vector<TupleElement>>& elements);
 
@@ -293,7 +295,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   [[nodiscard]] std::pair<ir::ExprPtr, bool> EffectiveLaunchSpec(const ir::CallPtr& call,
                                                                  const ir::FunctionPtr& launch_func) const;
 
-  void EmitLaunchSpec(const std::string& task_var, const ir::ExprPtr& core_num_expr, bool sync_start);
+  void EmitLaunchSpec(const std::string& task_var, const ir::ExprPtr& core_num_expr, bool sync_start,
+                      bool may_defer = false);
 
   void EmitEarlyResolveHint(const std::string& task_var, const ir::CallPtr& call);
 
@@ -342,6 +345,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
     ir::CallPtr call;
     ir::ExprPtr launch_core_num;
     bool launch_sync_start{false};
+    bool launch_may_defer{false};
     std::string submit_expr;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
@@ -366,7 +370,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
   TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
                                          std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
                                          bool launch_sync_start, const std::string& submit_expr,
-                                         bool capture_outputs, std::vector<std::string>&& pre_lines = {});
+                                         bool capture_outputs, std::vector<std::string>&& pre_lines = {},
+                                         bool launch_may_defer = false);
 
   /// A submit expression plus the lines that must precede it (emitted by
   /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).
@@ -576,6 +581,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
   void RegisterArrayCarry(const ir::Var* var, const std::string& array_name, int64_t size);
 
   const ir::ProgramPtr& program_;
+  ir::RuntimeKind runtime_;
   bool require_task_completion_{false};
   KernelRegistrations* registrations_;
   std::unordered_map<const ir::Var*, std::string> emit_name_map_;

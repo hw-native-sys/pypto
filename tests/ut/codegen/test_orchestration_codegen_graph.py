@@ -45,6 +45,7 @@ from pypto import backend
 from pypto.backend import BackendType, pto_backend
 from pypto.ir.compile import compile as ir_compile
 from pypto.ir.compiled_program import CompiledProgram
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.ir.printer import python_print
 from pypto.language.parser.diagnostics import ParserTypeError
 from pypto.pypto_core import codegen, passes
@@ -239,6 +240,53 @@ def test_generated_orchestration_compiles_against_the_pinned_runtime(artifact_ro
     confirms instead of catching.
     """
     _assert_orchestration_compiles(artifact_root / "orchestration" / "main.cpp")
+
+
+def test_graph_deferred_waiter_marks_only_its_recorded_launch(tmp_path, ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32], out: pl.Tensor[[1, 1], pl.INT32]):
+            with pl.manual_scope():
+                with pl.graph("layer"):
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="waiter") as wait_tid:
+                        pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                    with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer", deps=[wait_tid]):
+                        pl.write(out, [0, 0], pl.read(signal, [0, 0]))
+
+    runtime = passes.RuntimeKind.HOST_BUILD_GRAPH
+    with passes.PassContext([], runtime=runtime):
+        program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
+    # compile() also leaves its lowering context before invoking the backend.
+    files = pto_backend.generate(program, str(tmp_path), skip_ptoas=True, runtime=runtime)
+    source = files["orchestration/main.cpp"]
+    cpp = tmp_path / "main.cpp"
+    cpp.write_text(source)
+    body = _graph_body(source)
+    assert source.count("set_may_defer") == 1
+    assert (
+        body.index("// Task 0: waiter")
+        < body.index("g0_params_t0.launch_spec.set_may_defer(true);")
+        < body.index("rt_submit_aiv_task(0, g0_params_t0)")
+        < body.index("// Task 1: consumer")
+    )
+    assert "rt_submit_graph(&pypto_graph_layer" in _entry_body(source)
+    _assert_orchestration_compiles(cpp)
+
+
+def test_graph_rejects_defer_wait_outside_a_kernel(ascend_backend):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[1, 1], pl.INT32]):
+            with pl.graph("layer"):
+                pld.system.defer_wait(signal, offsets=[0, 0], expected=1, cmp=pld.WaitCmp.Ge)
+
+    with (
+        passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH),
+        pytest.raises(ValueError, match="bypasses the deferred-waiter task contract"),
+    ):
+        PassManager.get_strategy(OptimizationStrategy.Default).run_passes(Program)
 
 
 @pytest.mark.parametrize(

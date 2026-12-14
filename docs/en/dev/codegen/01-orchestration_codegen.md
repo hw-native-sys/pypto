@@ -593,6 +593,10 @@ code = result.code
 orch_code = files["orchestration/orch_func_name.cpp"]
 ```
 
+The optional `runtime` argument selects the Simpler runtime ABI. If omitted, codegen uses the active
+`PassContext` runtime or the default `tensormap_and_ringbuffer` runtime. For `host_build_graph`,
+kernels marked `deferred_completion_waiter` set `may_defer` on their launch, including inside Graph bodies.
+
 The orchestration file is named `orchestration/<func_name>.cpp` in the generated file map.
 
 `OrchestrationResult.ccu_modules` contains ordered `CcuModule` descriptors for
