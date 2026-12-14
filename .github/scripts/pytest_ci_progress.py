@@ -9,10 +9,11 @@
 """CI-only pytest plugin emitting grouped progress and clustered root-cause diagnostics."""
 
 from __future__ import annotations
+import __future__
 
-import importlib.util
 import os
 import sys
+import types
 import warnings
 from collections import Counter
 from collections.abc import Generator, Sequence
@@ -34,12 +35,17 @@ if TYPE_CHECKING:
     )
 else:
     _DIAG_PATH = _REPO_ROOT / "tests" / "ci" / "diagnostics.py"
-    _DIAG_SPEC = importlib.util.spec_from_file_location("_pypto_ci_diagnostics", _DIAG_PATH)
-    if _DIAG_SPEC is None or _DIAG_SPEC.loader is None:
-        raise ImportError(f"Cannot load CI diagnostics helper from {_DIAG_PATH}")
-    _DIAG_MOD = importlib.util.module_from_spec(_DIAG_SPEC)
-    sys.modules[_DIAG_SPEC.name] = _DIAG_MOD
-    _DIAG_SPEC.loader.exec_module(_DIAG_MOD)
+    _DIAG_MOD = types.ModuleType("_pypto_ci_diagnostics")
+    _DIAG_MOD.__file__ = str(_DIAG_PATH)
+    sys.modules[_DIAG_MOD.__name__] = _DIAG_MOD
+    _DIAG_CODE = compile(
+        _DIAG_PATH.read_text(encoding="utf-8"),
+        str(_DIAG_PATH),
+        "exec",
+        flags=__future__.annotations.compiler_flag,
+        dont_inherit=True,
+    )
+    exec(_DIAG_CODE, _DIAG_MOD.__dict__)  # noqa: S102
     DiagnosticsReport = _DIAG_MOD.DiagnosticsReport
     format_github_annotations = _DIAG_MOD.format_github_annotations
     format_job_digest = _DIAG_MOD.format_job_digest

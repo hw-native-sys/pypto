@@ -8,8 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Root-cause error clustering, 5-category classification, and warning deduplication (pure stdlib)."""
 
-from __future__ import annotations
-
 import hashlib
 import json
 import os
@@ -31,7 +29,7 @@ _PYPTO_EPHEMERAL_RE = re.compile(
 )
 _BUILD_OUTPUT_RE = re.compile(r"(?:^|(?<=[\s:'\"(\[]))[^\s:'\"(\[]*build_output/[^\s:'\"),\]]+")
 _PID_TID_RE = re.compile(r"\b(?P<key>pid|tid|PID|TID|process)\s*(?P<sep>[=:]|\s)\s*\d+\b")
-_TEST_PARAM_RE = re.compile(r"\b(test_[A-Za-z0-9_]+)\[[^\]]*\]")
+_TEST_PARAM_TOKEN_RE = re.compile(r"\b(?P<fn>test_[A-Za-z0-9_]+)\[|(?P<ch>[\[\]\n])")
 # Left token boundary prevents O(N^2) backtracking across long unmatched alphanumeric tokens.
 _FILE_COLON_LINE_RE = re.compile(
     r"(?<![A-Za-z0-9_./-])(?P<file>[A-Za-z0-9_./-]+\.(?:py|cpp|cc|c|h|hpp|pto)):(?P<line>\d+)\b"
@@ -70,7 +68,12 @@ _COMPILE_RE = re.compile(
     r"\b(?:ParserSyntax|ParserType|InvalidOperation|Syntax|Indentation|Specialization)Error\b"
     r"|\b(?:PassManager|InternalError|VerificationError|INTERNAL_CHECK|KernelCompiler)\b"
     r"|\bptoas\b(?!_)|(?:^|[\s/'\x22(\[])(?:g\+\+|clang\+\+|bisheng|ccec)(?:-[0-9.]+)?(?!\w)[^\n]*error"
+    r"|(?<![A-Za-z0-9_./-])(?:<stdin>|[A-Za-z0-9_./-]+\.(?:c|cc|cpp|cxx|cu|h|hpp|pto)):\d+(?::\d+)?:\s*(?:fatal\s+)?error:"
     r"|\bCompilation failed\b|undefined reference to|CMake Error|ninja: build stopped",
+    re.IGNORECASE,
+)
+_COMPILER_CMD_RE = re.compile(
+    r"^(?:g\+\+|clang\+\+|gcc|clang|cc|c\+\+|bisheng|ccec|ptoas|nvcc|cmake|ninja|make)(?:-[0-9.]+)?$",
     re.IGNORECASE,
 )
 _NOISY_WARNING_FILES = ("torch_npu/utils/collect_env.py", "torch_npu/utils/_path_manager.py")
@@ -83,13 +86,45 @@ def write_json_file(path: Path, payload: Any) -> None:
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
 
+def _strip_test_params(text: str) -> str:
+    """Strip ``[param]`` suffixes from ``test_name[...]`` tokens in single-pass O(N) time."""
+    if "[" not in text:
+        return text
+    stack: list[tuple[int, bool]] = []
+    spans: list[tuple[int, int]] = []
+    for m in _TEST_PARAM_TOKEN_RE.finditer(text):
+        if m.group("fn") is not None:
+            stack.append((m.end() - 1, True))
+        elif (ch := m.group("ch")) == "[":
+            if stack:
+                stack.append((m.start(), False))
+        elif ch == "]":
+            if stack:
+                b_start, is_test_open = stack.pop()
+                if is_test_open:
+                    while spans and spans[-1][0] >= b_start:
+                        spans.pop()
+                    spans.append((b_start, m.end()))
+        else:
+            stack.clear()
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for b_start, b_end in spans:
+        parts.append(text[cursor:b_start])
+        cursor = b_end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def normalize_text(text: str) -> str:
     """Replace ephemeral paths, hex addresses, PIDs/TIDs, and param brackets in linear time."""
     cleaned = _PYPTO_EPHEMERAL_RE.sub("<EPHEMERAL_DIR>", _ANSI_RE.sub("", text))
     cleaned = _TMP_PATH_RE.sub("<TMP>", _PYTEST_TMP_RE.sub("<TMP_PYTEST>", cleaned))
     cleaned = _HEX_RE.sub("<HEX>", _BUILD_OUTPUT_RE.sub("build_output/<RUN>", cleaned))
     cleaned = _PID_TID_RE.sub(lambda m: f"{m.group('key').lower()}=<ID>", cleaned)
-    return _TEST_PARAM_RE.sub(r"\1", cleaned)
+    return _strip_test_params(cleaned)
 
 
 def is_noisy_host_warning(warning_type: str, file: str, message: str) -> bool:
@@ -130,7 +165,7 @@ def _extract_diagnostic_detail(traceback_text: str, *, category: str | None = No
     if not raw_lines:
         return ""
     e_lines = [ln[4:].strip() for ln in raw_lines if ln.startswith("E   ") and len(ln) > 4]
-    pool = e_lines[1:] if len(e_lines) > 1 else [ln for ln in raw_lines if not _GENERIC_WRAPPER_RE.search(ln)]
+    pool = e_lines[1:] if e_lines else [ln for ln in raw_lines if not _GENERIC_WRAPPER_RE.search(ln)]
     candidates = [ln for ln in pool if not _SNIPPET_LINE_RE.match(ln) and not _GENERIC_WRAPPER_RE.search(ln)]
     diag_hits = [_normalize_diag_line(ln)[:240] for ln in candidates if _DIAG_DETAIL_RE.search(ln)]
     if diag_hits:
@@ -216,7 +251,7 @@ class ErrorCluster:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> ErrorCluster:
+    def from_dict(cls, d: Mapping[str, Any]) -> "ErrorCluster":
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
 
 
@@ -234,7 +269,7 @@ class WarningCluster:
         return {"category": "warning", **asdict(self)}
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> WarningCluster:
+    def from_dict(cls, d: Mapping[str, Any]) -> "WarningCluster":
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
 
 
@@ -322,12 +357,23 @@ class DiagnosticsReport:
         }
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> DiagnosticsReport:
+    def from_dict(cls, d: Mapping[str, Any]) -> "DiagnosticsReport":
         clusters = [ErrorCluster.from_dict(x) for x in d.get("clusters", [])]
         warnings = [WarningCluster.from_dict(x) for x in d.get("warnings", [])]
         return cls(
             str(d.get("suite", "unknown")), clusters, warnings, int(d.get("filtered_warning_count", 0))
         )
+
+
+def _is_compiler_command(command: Sequence[str] | str) -> bool:
+    if isinstance(command, str):
+        try:
+            tokens = shlex.split(command)
+        except ValueError:
+            tokens = command.split()
+    else:
+        tokens = list(command)
+    return bool(tokens) and bool(_COMPILER_CMD_RE.match(Path(tokens[0]).name))
 
 
 def classify_command_failure(
@@ -345,6 +391,8 @@ def classify_command_failure(
     report = DiagnosticsReport(suite=suite)
     tb = f"Command {'timed out' if timed_out else 'failed'} (exit={exit_code}): {cmd_str}\n{output}".strip()
     cat = "infra" if timed_out else classify_error_category(output, exit_code=exit_code)
+    if not timed_out and cat == "assertion" and _is_compiler_command(command):
+        cat = "compile"
     report.record_failure(
         nodeid or f"{suite}::<command>", tb, exit_code=exit_code, category=cat, repo_root=repo_root
     )

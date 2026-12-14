@@ -59,6 +59,11 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     assert classify_error_category("ptoas exited with status 1: invalid operand") == "compile"
     assert classify_error_category("g++: error: unrecognized command-line option") == "compile"
     assert classify_error_category("clang++-18: fatal error: missing.h: No such file") == "compile"
+    assert classify_error_category("<stdin>:1:21: error: 'unknown_symbol' was not declared") == "compile"
+    stdin_rep = classify_command_failure(
+        "build", ["g++", "-x", "c++", "-"], 1, "<stdin>:1:21: error: 'unknown_symbol' was not declared"
+    )
+    assert stdin_rep.clusters[0].category == "compile"
     assert classify_error_category("Child crashed with SIGSEGV", exit_code=139) == "runtime_crash"
     assert classify_error_category("AssertionError: Max abs diff 0.25 exceeds rtol=1e-3") == "assertion"
     source_excerpt_tb = (
@@ -95,6 +100,15 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     )
     assert len(compile_rep.clusters) == 2 and all(c.category == "compile" for c in compile_rep.clusters)
 
+    shared_compile = DiagnosticsReport(suite="st-shared-compile")
+    for fn in ("test_a", "test_b"):
+        shared_compile.record_failure(
+            f"tests/st/test_k.py::{fn}",
+            f"tests/st/test_k.py:10: in {fn}\npython/pypto/helper.py:55: in build\n"
+            "E   RuntimeError: Compilation failed",
+        )
+    assert len(shared_compile.clusters) == 1 and shared_compile.clusters[0].count == 2
+
     report = DiagnosticsReport(suite="ut-host")
     for idx in range(3):
         report.record_warning("DeprecationWarning", "python/pypto/runner.py", 148, f"old in /tmp/r_{idx}")
@@ -103,7 +117,8 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
 
     start = time.monotonic()
     report.record_failure("tests/ut/test_long.py::test_long", "RuntimeError: " + ("x" * 40000))
-    assert (time.monotonic() - start) < 0.2
+    report.record_failure("tests/ut/test_unclosed.py::test_u", "RuntimeError: " + ("test_x[" * 20000))
+    assert (time.monotonic() - start) < 0.3
 
 
 def test_pytest_progress_plugin_exports_clustered_diagnostics_and_teardown_errors(tmp_path: Path) -> None:
