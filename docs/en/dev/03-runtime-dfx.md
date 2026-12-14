@@ -322,16 +322,11 @@ caused outer schedulers (e.g. taskqueue daemons) to SIGKILL the entire
 job tree. Render on demand instead:
 
 ```bash
-# Text summary (default) — grep-friendly, no Graphviz required.
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json
-
-# HTML graph — Graphviz `dot` engine, hierarchical layout (<500 nodes).
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json \
-    --format html
-
-# Large graphs — switch to the scalable force-directed engine.
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json \
-    --format html --engine sfdp
+# Use the graph path printed by the runner. This example uses a device graph.
+graph="dfx_outputs/recording_0/execution_1/deps.json"
+python -m simpler_setup.tools.deps_viewer "$graph"
+python -m simpler_setup.tools.deps_viewer "$graph" --format html
+python -m simpler_setup.tools.deps_viewer "$graph" --format html --engine sfdp
 ```
 
 The output is written next to the input as `deps_viewer.txt` (text, the
@@ -348,16 +343,12 @@ drag to pan, wheel to zoom, `f` to fit, `r` to reset.
 
 ### Human-readable kernel names (`name_map_*.json`)
 
-By default the swimlane / dependency-graph tools label tasks by numeric
-id (`task(rXtY)` / `func_<id>(...)`). To recover real kernel names
-(`matmul(rXtY)`), a name map must sit next to the records. Simpler's own
-SceneTest harness writes this file; pypto does not use SceneTest, so when
-`enable_chip_swimlane` or `enable_dep_gen` is set the runner synthesises
-`<work_dir>/dfx_outputs/name_map_<case>.json` from the `func_id` / `name`
-fields already in `kernel_config.py`. It is consumed automatically:
-`swimlane_converter` is invoked with `--func-names <name_map>`, and
-`deps_viewer` auto-discovers the sibling `name_map_*.json`. No manual
-step is required.
+To label tasks with kernel names, PyPTO builds
+`<work_dir>/dfx_outputs/name_map_<case>.json` from the `func_id` and `name`
+fields in `kernel_config.py` when L2 swimlane or dep_gen is enabled.
+PyPTO passes the map to `swimlane_converter` with `--func-names`. When
+several recordings share a prefix, pass `--func-names <name_map>` to
+`deps_viewer` as well so it can label the selected graph.
 
 ## Rendering `scope_stats.jsonl` to HTML
 
@@ -367,8 +358,8 @@ it into a single self-contained HTML report — one timeline per ring with
 the heap / task_window / tensormap peaks — with the offline renderer:
 
 ```bash
-python runtime/tools/scope_stats_plot.py \
-    <work_dir>/dfx_outputs/scope_stats/scope_stats.jsonl
+python -m simpler_setup.tools.tmr.scope_stats_plot \
+    dfx_outputs/recording_1/execution_2/scope_stats/scope_stats.jsonl
 ```
 
 The report is written next to the input as `scope_stats.html`. Like

@@ -261,7 +261,7 @@ class RunConfig:
             on device.  Useful for validating compilation output.
         enable_chip_swimlane: Chip swimlane collection **level** — per-task
             timing records written into
-            ``<work_dir>/dfx_outputs/chip_swimlane_records.json``. Mirrors the
+            ``<work_dir>/dfx_outputs/recording_N/execution_M/chip_swimlane_records.json``. Mirrors the
             runtime harness's ``--enable-chip-swimlane PERF_LEVEL``; each level
             is a real guard in the runtime collectors, so a lower level never
             stamps the data a higher one does and no post-processing recovers
@@ -283,7 +283,7 @@ class RunConfig:
             keyword and attribute) but emits a ``DeprecationWarning``.
 
             On onboard platforms, ``swimlane_converter`` then produces
-            ``merged_swimlane_*.json`` alongside the records. Because the converter joins
+            ``merged_swimlane_*.json`` in the call's output prefix. Because the converter joins
             the timing against a task graph that only ``deps.json`` carries,
             enabling this on an onboard platform runs the workload **twice**: a
             first dep_gen pass captures ``deps.json``, then a clean swimlane pass
@@ -299,7 +299,7 @@ class RunConfig:
             task metadata the converter needs. Mirrors runtime's
             ``CallConfig.enable_chip_swimlane`` field.
         enable_dump_args: Per-task argument dump **level** written into
-            ``<work_dir>/dfx_outputs/args_dump/``. Inspect with
+            ``<work_dir>/dfx_outputs/recording_N/execution_M/args_dump/``. Inspect with
             ``python -m simpler_setup.tools.dump_viewer``. Mirrors
             ``--dump-args``:
 
@@ -317,17 +317,18 @@ class RunConfig:
         enable_pmu: AICore PMU event type. ``0`` disables collection;
             ``>0`` enables and selects the event (``2`` = PIPE_UTILIZATION,
             ``4`` = MEMORY — see ``runtime/docs/dfx/pmu-profiling.md``).
-            Output: ``<work_dir>/dfx_outputs/pmu.csv``. Mirrors
+            Output: ``<work_dir>/dfx_outputs/recording_N/execution_M/pmu.csv``. Mirrors
             ``--enable-pmu N``.
         enable_dep_gen: Capture simpler dependency edges into
-            ``<work_dir>/dfx_outputs/deps.json``. Render to HTML on demand via
+            ``deps.json`` in the execution directory (Device graph) or directly
+            under ``dfx_outputs/`` (Host graph). Render to HTML on demand via
             ``python -m simpler_setup.tools.deps_viewer <deps.json> --format
             html`` (the CLI defaults to text output). Mirrors
             ``--enable-dep-gen``.
         enable_scope_stats: Capture per-scope heap / task_window / tensormap
             ring-fill peaks into
-            ``<work_dir>/dfx_outputs/scope_stats/scope_stats.jsonl``. Render to
-            HTML on demand via ``runtime/tools/scope_stats_plot.py``. Mirrors
+            ``<work_dir>/dfx_outputs/recording_N/execution_M/scope_stats/scope_stats.jsonl``. Render to
+            HTML on demand via ``python -m simpler_setup.tools.tmr.scope_stats_plot``. Mirrors
             ``--enable-scope-stats``.
         compile_profiling: If ``True``, enable compile profiling that records
             per-stage wall-clock timings (parse, passes, codegen).
@@ -1222,7 +1223,7 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
         print(
             f"dep_gen graph capture subprocess failed ({detail}); the swimlane will "
             f"render without dependency arrows / resolved kernel names (expected "
-            f"{dfx_dir / 'deps.json'}). Inputs kept at {spec_path} for re-run."
+            f"deps.json under {dfx_dir}). Inputs kept at {spec_path} for re-run."
         )
         return
     # Success: drop the transient staged inputs (argspec mode saves the full
@@ -1648,18 +1649,13 @@ def _collect_dfx_artifacts(
     if dfx.enable_pmu > 0 and pmu is not None:
         print(f"PMU CSV written to: {pmu}")
 
-    # scope_stats writes a ``scope_stats/`` subdir (sibling of the flat
-    # artefacts above), not a top-level file — the collector groups the
-    # JSONL alongside any future per-scope companions. ``scope_stats_plot``
-    # is an offline renderer; leave the JSONL in place and point the user
-    # at the HTML-report command rather than running Graphviz-style layout
-    # on the hot path.
+    # Keep the JSONL in its execution directory for offline rendering.
     scope_stats_jsonl = _dfx_file(dfx_dir, "scope_stats/scope_stats.jsonl", previous)
     if dfx.enable_scope_stats and scope_stats_jsonl is not None:
         jsonl_path = shlex.quote(str(scope_stats_jsonl))
         print(
             f"scope_stats written to {jsonl_path} — render an HTML report with:\n"
-            f"  python runtime/tools/scope_stats_plot.py {jsonl_path}"
+            f"  python -m simpler_setup.tools.tmr.scope_stats_plot {jsonl_path}"
         )
 
 
@@ -1667,17 +1663,16 @@ def _write_name_map(work_dir: Path, dfx_dir: Path, *, prebuilt: bool = False) ->
     """Synthesise a ``name_map_*.json`` in *dfx_dir* from ``kernel_config.py``.
 
     The profiling tools render human-readable kernel names (``QK(rXtY)``
-    instead of the anonymous ``task(rXtY)``) only when a name map sits next to
-    the records: ``swimlane_converter`` consumes it via ``--func-names`` and
-    ``deps_viewer`` auto-discovers any sibling ``name_map_*.json``. simpler's
+    instead of the anonymous ``task(rXtY)``) using a name map at the call
+    prefix. ``swimlane_converter`` consumes it via ``--func-names`` and
+    ``deps_viewer`` can discover it from the recording path. Simpler's
     SceneTest harness writes this file itself, but pypto does not use SceneTest,
     so we build the same ``callable_id_to_name`` mapping from the
     ``func_id``/``name`` fields already emitted into ``kernel_config.py``.
 
     Args:
         work_dir: Directory containing ``kernel_config.py``.
-        dfx_dir: ``dfx_outputs`` directory where the name map is written
-            (alongside ``chip_swimlane_records.json`` / ``deps.json``).
+        dfx_dir: Call prefix shared by the graph and timing recordings.
 
     Returns:
         The written path, or ``None`` when ``kernel_config.py`` is absent or

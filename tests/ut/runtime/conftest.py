@@ -61,14 +61,6 @@ def device_elf():
 
 
 @pytest.fixture
-def simpler_dfx_output(monkeypatch):
-    """Use the pinned discovery code without installing the Simpler package."""
-    source = Path(__file__).resolve().parents[3] / "runtime/simpler_setup/tools/dfx_output.py"
-    module = SimpleNamespace(**runpy.run_path(str(source)))
-    monkeypatch.setitem(sys.modules, "simpler_setup.tools.dfx_output", module)
-
-
-@pytest.fixture
 def simpler_elf(monkeypatch):
     """Exercise the pinned parser without importing the runtime toolchain or native bindings."""
     parser = Path(__file__).resolve().parents[3] / "runtime/simpler_setup/elf_parser.py"

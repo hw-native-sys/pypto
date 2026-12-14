@@ -11,9 +11,11 @@
 
 import importlib
 import os
+import runpy
 import subprocess
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Final
 from unittest.mock import MagicMock, patch
@@ -65,6 +67,14 @@ def pytest_configure(config: pytest.Config) -> None:
         check_ptoas_version(binary)
     except RuntimeError as exc:
         raise pytest.UsageError(str(exc)) from exc
+
+
+@pytest.fixture
+def simpler_dfx_output(monkeypatch):
+    """Use the pinned discovery code without installing the Simpler package."""
+    source = Path(__file__).resolve().parents[2] / "runtime/simpler_setup/tools/dfx_output.py"
+    module = SimpleNamespace(**runpy.run_path(str(source)))
+    monkeypatch.setitem(sys.modules, "simpler_setup.tools.dfx_output", module)
 
 
 @pytest.fixture

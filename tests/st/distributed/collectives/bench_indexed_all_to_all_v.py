@@ -21,8 +21,9 @@ import pypto.language.distributed as pld
 import torch
 from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
-from pypto.runtime._artifact_runtime import runtime_output_directory
 from pypto.runtime._binary_cache import invalidate_binary_context
+from pypto.runtime.distributed_runner import _pair_rank_captures
+from pypto.runtime.runner import _dfx_file
 
 
 def build_program(nr: int, capacity: int, width: int, cores: int, indexed: bool, repetitions: int):
@@ -116,15 +117,21 @@ def build_program(nr: int, capacity: int, width: int, cores: int, indexed: bool,
 def summarize(root: Path, capture: Path, nr: int, cores: int, rounds: int, warmup: int, peer_bytes: int):
     samples = {}
     for rank in range(nr):
+        rank_dir = capture / f"rank{rank}"
         paths = [
-            p
-            for p in capture.rglob("chip_swimlane_records.json")
-            if f"rank{rank}" in p.parts and "samples" not in p.parts
+            (dispatch, timing)
+            for dispatch in rank_dir.glob("d[0-9]*")
+            if dispatch.is_dir()
+            if (timing := _dfx_file(dispatch, "chip_swimlane_records.json")) is not None
         ]
-        assert len(paths) == 1, paths
-        path = paths[0]
+        assert len(paths) == 1, f"Expected one timing capture under {rank_dir}, got {paths}"
+        dispatch, path = paths[0]
+        # Prepared workers can issue the graph and timing passes in different dispatches.
+        graph = _pair_rank_captures(rank_dir).get(dispatch, dispatch)
+        deps_path = _dfx_file(graph, "deps.json")
+        assert deps_path is not None, f"Missing dependency graph for {dispatch}"
         records = json.loads(path.read_text())
-        deps = json.loads((path.parent / "deps.json").read_text())
+        deps = json.loads(deps_path.read_text())
         # The only repeated task is the collective; staging and consume each occur once.
         tasks = sorted(deps["tasks"], key=lambda task: int(task["task_id"]))
         assert len(tasks) == warmup + rounds + 2, len(tasks)
@@ -140,9 +147,9 @@ def summarize(root: Path, capture: Path, nr: int, cores: int, rounds: int, warmu
         samples[f"rank{rank}"] = times
         dest = root / "samples" / f"rank{rank}"
         dest.mkdir(parents=True, exist_ok=True)
-        for name in ("chip_swimlane_records.json", "deps.json", "func_names.json"):
-            if (path.parent / name).exists():
-                shutil.copy2(path.parent / name, dest / name)
+        for source in (path, deps_path, dispatch / "func_names.json", dispatch / "name_map.json"):
+            if source.is_file():
+                shutil.copy2(source, dest / source.name)
     means = {rank: statistics.fmean(times) for rank, times in samples.items()}
     # Keep the historical fastest-card statistic, and also report the whole-group bound.
     fastest = min(means.values())
@@ -221,10 +228,13 @@ def main():
         # Invalidate only this benchmark's generated chip builds before loading them.
         for kernel_config in compiled.output_dir.rglob("kernel_config.py"):
             invalidate_binary_context(kernel_config.parent)
-        capture = runtime_output_directory(compiled)
         with compiled.prepare(persistent=True, reset_persistent_windows=False) as worker:
-            handle = worker.register(compiled)
-            handle(*args, config=RunConfig(enable_chip_swimlane=1, save_kernels=True))
+            handle = worker.submit(
+                compiled, *args, config=RunConfig(enable_chip_swimlane=1, save_kernels=True)
+            )
+            handle.result()
+            capture = handle.capture_directory
+            assert capture is not None, "Swimlane capture directory missing for this run"
         if indexed:
             selected = torch.stack([inputs[s, ids[s].reshape(-1).long()] for s in range(nr)])
         else:

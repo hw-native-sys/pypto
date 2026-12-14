@@ -473,7 +473,7 @@ def _completion_us(tasks: list[tuple[int, float]], us_per_cycle: float) -> float
     return max(d for _, d in faithful)
 
 
-def _aiv_exec_us_from_raw_records(path: Path, needle: str = "all_to_all_v") -> float | None:
+def _aiv_exec_us_from_raw_records(path: Path, dispatch: Path, needle: str = "all_to_all_v") -> float | None:
     """Last-completing AIV block in the faithful trace view (raw records + ``name_map.json``).
 
     Level-1 records store ``func_id`` in ``task_token_raw & 0xFFFFFFFF``. Converted
@@ -486,7 +486,8 @@ def _aiv_exec_us_from_raw_records(path: Path, needle: str = "all_to_all_v") -> f
     duration in that view**: the collective completes when its slowest block
     finishes. For a single-view dispatch this is simply the maximum stamp.
     """
-    names = _load_name_map(path.parent / "name_map.json")
+    # The host writes the name map at the dispatch root, above the device recording.
+    names = _load_name_map(dispatch / "name_map.json")
     if not names:
         return None
     try:
@@ -513,10 +514,7 @@ def _aiv_exec_us_from_raw_records(path: Path, needle: str = "all_to_all_v") -> f
 
 
 def _gang_span_from_records(path: Path) -> float | None:
-    """Raw records first (name_map); converted event names only as fallback."""
-    raw = _aiv_exec_us_from_raw_records(path)
-    if raw is not None:
-        return raw
+    """Fall back to named events when the raw and merged trace lookups failed."""
     data = json.loads(path.read_text(encoding="utf-8"))
     tasks = data.get("tasks")
     if isinstance(tasks, list):
@@ -542,6 +540,8 @@ def collect_swimlane_spans_us(dfx: Path) -> dict[int, float]:
     often omits the builtin collective from converted traces; name_map on the
     CHIP pipeline dispatch is what actually names ``all_to_all_v``.
     """
+    from pypto.runtime.runner import _dfx_file  # noqa: PLC0415
+
     spans: dict[int, float] = {}
     if not dfx.is_dir():
         return spans
@@ -551,11 +551,17 @@ def collect_swimlane_spans_us(dfx: Path) -> dict[int, float]:
             continue
         rank = int(suffix)
         candidates: list[tuple[float, float]] = []
-        for path in rank_dir.glob("d*/chip_swimlane_records.json"):
-            if path.is_file():
-                span = _aiv_exec_us_from_raw_records(path)
-                if span is not None:
-                    candidates.append((path.stat().st_mtime, span))
+        records: list[Path] = []
+        for dispatch in rank_dir.glob("d[0-9]*"):
+            if not dispatch.is_dir():
+                continue
+            path = _dfx_file(dispatch, "chip_swimlane_records.json")
+            if path is None:
+                continue
+            records.append(path)
+            span = _aiv_exec_us_from_raw_records(path, dispatch)
+            if span is not None:
+                candidates.append((path.stat().st_mtime, span))
         if not candidates:
             for path in rank_dir.glob("d*/merged_swimlane_*.json"):
                 if path.is_file():
@@ -563,11 +569,10 @@ def collect_swimlane_spans_us(dfx: Path) -> dict[int, float]:
                     if span is not None:
                         candidates.append((path.stat().st_mtime, span))
         if not candidates:
-            for path in rank_dir.glob("d*/chip_swimlane_records.json"):
-                if path.is_file():
-                    span = _gang_span_from_records(path)
-                    if span is not None:
-                        candidates.append((path.stat().st_mtime, span))
+            for path in records:
+                span = _gang_span_from_records(path)
+                if span is not None:
+                    candidates.append((path.stat().st_mtime, span))
         if candidates:
             spans[rank] = max(candidates, key=lambda item: item[0])[1]
     return spans

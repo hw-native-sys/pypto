@@ -284,16 +284,11 @@ with pl.manual_scope():
 所以按需手动渲染：
 
 ```bash
-# 文本摘要（默认）—— 便于 grep，无需 Graphviz。
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json
-
-# HTML 图 —— Graphviz `dot` 引擎，层次化布局（<500 节点）。
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json \
-    --format html
-
-# 大图 —— 切换到可扩展的力导向引擎。
-python -m simpler_setup.tools.deps_viewer <work_dir>/dfx_outputs/deps.json \
-    --format html --engine sfdp
+# Use the graph path printed by the runner. This example uses a device graph.
+graph="dfx_outputs/recording_0/execution_1/deps.json"
+python -m simpler_setup.tools.deps_viewer "$graph"
+python -m simpler_setup.tools.deps_viewer "$graph" --format html
+python -m simpler_setup.tools.deps_viewer "$graph" --format html --engine sfdp
 ```
 
 输出会写到输入旁边的 `deps_viewer.txt`（默认文本）或 `deps_viewer.html`
@@ -309,14 +304,11 @@ twopi`。`dot` 是默认值，在 ~500 节点以内 DAG 风格最清晰；更大
 
 ### 可读的 kernel 名称（`name_map_*.json`）
 
-默认情况下，swimlane / 依赖图工具用数字 id 标注任务（`task(rXtY)` /
-`func_<id>(...)`）。要恢复真实 kernel 名称（`matmul(rXtY)`），records
-旁边必须有一份 name map。Simpler 自带的 SceneTest harness 会写这个文件；
-pypto 不使用 SceneTest，因此当开启 `enable_chip_swimlane` 或
-`enable_dep_gen` 时，runner 会从 `kernel_config.py` 已有的 `func_id` /
-`name` 字段合成 `<work_dir>/dfx_outputs/name_map_<case>.json`。它会被自动
-消费：`swimlane_converter` 通过 `--func-names <name_map>` 调用，
-`deps_viewer` 则自动发现同目录下的 `name_map_*.json`。无需手动操作。
+L2 开启泳道或 dep_gen 后，PyPTO 从 `kernel_config.py` 中的 `func_id` 和 `name`
+字段生成 `<work_dir>/dfx_outputs/name_map_<case>.json`，用于显示任务对应的
+kernel 名称。PyPTO 通过 `--func-names` 将映射传给 `swimlane_converter`。
+多次采集共用同一个前缀时，调用 `deps_viewer` 也请通过 `--func-names <name_map>`
+指定所选依赖图对应的名称映射。
 
 ## 将 `scope_stats.jsonl` 渲染为 HTML
 
@@ -326,8 +318,8 @@ pypto 不使用 SceneTest，因此当开启 `enable_chip_swimlane` 或
 tensormap 峰值：
 
 ```bash
-python runtime/tools/scope_stats_plot.py \
-    <work_dir>/dfx_outputs/scope_stats/scope_stats.jsonl
+python -m simpler_setup.tools.tmr.scope_stats_plot \
+    dfx_outputs/recording_1/execution_2/scope_stats/scope_stats.jsonl
 ```
 
 报告写在输入文件旁边，命名为 `scope_stats.html`。与 `deps_viewer`

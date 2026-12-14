@@ -54,6 +54,7 @@ import torch
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import RunConfig
 from pypto.runtime._artifact_runtime import runtime_output_directory
+from pypto.runtime.runner import _dfx_file
 
 SIZE = 4096
 REPEATS = 3
@@ -1840,8 +1841,9 @@ class TestL3UrmaAsyncEarlyResolve:
 
         dfx_base = runtime_output_directory(compiled) / "dfx_outputs"
         for r in range(n_ranks):
-            deps_path = dfx_base / f"rank{r}" / "d0" / "deps.json"
-            assert deps_path.is_file(), f"missing deps.json: {deps_path}"
+            dispatch = dfx_base / f"rank{r}" / "d0"
+            deps_path = _dfx_file(dispatch, "deps.json")
+            assert deps_path is not None, f"missing deps.json under {dispatch}"
             deps = json.loads(deps_path.read_text())
             assert any(task.get("early_dispatch") is True for task in deps.get("tasks", [])), (
                 f"rank {r}: no early_dispatch task in {deps_path}"

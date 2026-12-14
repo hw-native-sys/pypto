@@ -369,7 +369,7 @@ def pytest_addoption(parser):
         default=0,
         help=f"Enable chip swimlane capture at the full level ({_SWIMLANE_FULL_LEVEL}), matching the "
         "runtime harness's bare --enable-chip-swimlane. Use --chip-swimlane-level N for a lower "
-        "level. Records are written into <work_dir>/dfx_outputs/chip_swimlane_records.json. "
+        "level. Find chip_swimlane_records.json under dfx_outputs/recording_N/execution_M/. "
         "On onboard platforms, also render merged_swimlane_*.json and run the kernel twice: a dep_gen "
         "pass to capture deps.json (the converter's task graph) then a clean swimlane pass, since "
         "dep_gen collection perturbs the timing. Simulator platforms emit only the records (the merged "
@@ -426,8 +426,8 @@ def pytest_addoption(parser):
         "--enable-dep-gen",
         action="store_true",
         default=False,
-        help="Capture simpler dependency edges into <work_dir>/dfx_outputs/deps.json "
-        "and render deps_graph.html.",
+        help="Write deps.json under dfx_outputs/ for host graphs or "
+        "dfx_outputs/recording_N/execution_M/ for device graphs.",
     )
     parser.addoption(
         "--enable-pmu",
@@ -443,7 +443,8 @@ def pytest_addoption(parser):
         "--enable-scope-stats",
         action="store_true",
         default=False,
-        help="Capture per-scope ring-fill peaks into <work_dir>/dfx_outputs/scope_stats/scope_stats.jsonl.",
+        help="Write per-scope ring-fill peaks to "
+        "dfx_outputs/recording_N/execution_M/scope_stats/scope_stats.jsonl.",
     )
 
 

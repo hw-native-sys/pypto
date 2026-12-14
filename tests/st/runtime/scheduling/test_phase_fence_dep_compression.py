@@ -16,7 +16,6 @@ finish.
 """
 
 import os
-from pathlib import Path
 from typing import Any
 
 import pypto.language as pl
@@ -29,10 +28,7 @@ from examples.orchestration.phase_fence_dep_compression import (
 )
 from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
-from harness.swimlane import read_swimlane
 from pypto.ir.pass_manager import OptimizationStrategy
-
-_BUILD_OUTPUT_DIR = Path(__file__).resolve().parents[4] / "build_output"
 
 _BRANCHES = 4
 _TILE_M = 32
@@ -117,25 +113,6 @@ def _snapshot_swimlane_branches_from_env() -> int:
 # Read at import rather than inside the test: the chained-snapshot case is
 # declared, and a declared case has to exist before the pre-compile pool starts.
 _SNAPSHOT_SWIMLANE_BRANCHES = _snapshot_swimlane_branches_from_env()
-
-
-def _new_swimlane_file(test_runner, case: PTOTestCase, *, label: str) -> Path:
-    if not test_runner.config.enable_chip_swimlane:
-        pytest.skip(f"pass --enable-chip-swimlane to validate {label}")
-    before: set[Path] = set(_BUILD_OUTPUT_DIR.glob("*/dfx_outputs/chip_swimlane_records.json"))
-    result = test_runner.run(case)
-    assert result.passed, f"{label} failed: {result.error}"
-    after: set[Path] = set(_BUILD_OUTPUT_DIR.glob("*/dfx_outputs/chip_swimlane_records.json"))
-    candidates = list(after - before)
-    if not candidates:
-        candidates = sorted(after, key=lambda p: p.stat().st_mtime, reverse=True)[:1]
-    assert candidates, f"No chip_swimlane_records.json generated for {label}"
-    return max(candidates, key=lambda p: p.stat().st_mtime)
-
-
-def _new_swimlane_json(test_runner, case: PTOTestCase, *, label: str) -> dict:
-    path = _new_swimlane_file(test_runner, case, label=label)
-    return read_swimlane(path)
 
 
 def _build_submit_flattened_program(*, epochs: int, layers: int, phases: int):
