@@ -322,6 +322,34 @@ def test_the_fallback_honours_the_platforms_marker():
     assert _resolve(_FakeNode(marker_args=["a5"]), "a2a3,a5") == "a5"
 
 
+def test_collection_discovery_honours_platforms_marker_for_unexpanded_helper_fixture():
+    # Regression for st-sim (--platform=a2a3sim,a5sim): tests reaching test_runner
+    # via an indirect fixture (e.g. _cache_case_run) have no _st_platform param,
+    # so _collect_declared_case must resolve via @pytest.mark.platforms("a5", "a5sim")
+    # instead of binding session_platform ("a2a3sim").
+    conftest = _load_st_conftest()
+    st_mod = importlib.import_module("harness.st")
+    declared = st_mod.from_legacy(_Case())
+    declared_name = declared.name
+    a5_mark = pytest.mark.platforms("a5", "a5sim").mark
+    cfg = SimpleNamespace(
+        getoption=lambda name, default=None: "a2a3sim,a5sim" if name == "--platform" else default
+    )
+    callspec = SimpleNamespace(params={"_st_case": declared})
+    item = SimpleNamespace(
+        name="test_l2_hints_preserve_results",
+        nodeid="tests/st/runtime/cross_core/test_cross_core.py::test_l2_hints_preserve_results",
+        config=cfg,
+        callspec=callspec,
+        iter_markers=lambda name=None: iter([a5_mark] if name in (None, "platforms") else ()),
+        get_closest_marker=lambda name: a5_mark if name == "platforms" else None,
+    )
+    seen: dict[str, Any] = {}
+    assert conftest._collect_declared_case(item, callspec, callspec.params, seen, None, "a2a3sim") is True
+    assert list(seen) == [f"{declared_name}@a5sim@default@buffer_ir"]
+    assert callspec.params["_st_case"].get_platform() == "a5sim"
+
+
 # ---------------------------------------------------------------------------
 # platform_xfail
 # ---------------------------------------------------------------------------

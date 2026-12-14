@@ -713,6 +713,16 @@ def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
         assert not missing.passed and "No prepared artifact" in missing.error
         assert execute.call_count == 1
 
+        # Explicit codegen_only=True TestRunner calls bypass _run_prepared and compile inline.
+        codegen_runner = test_runner.TestRunner(RunConfig(platform="a5", codegen_only=True))
+        with patch.object(codegen_runner, "_run_inline") as run_inline:
+            run_inline.return_value = test_runner.RunResult(
+                passed=True, test_name="inline_codegen", execution_time=0.0
+            )
+            assert codegen_runner.run(case).passed
+            run_inline.assert_called_once()
+        assert execute.call_count == 1
+
 
 # ---------------------------------------------------------------------------
 # _run_batch_via_task_submit — one task-submit task per batch, marker parsing

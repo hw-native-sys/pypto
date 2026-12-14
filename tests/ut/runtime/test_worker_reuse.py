@@ -15,7 +15,12 @@ run without a device. The reuse path is observed by counting ``init`` /
 """
 
 import gc
+import importlib.util
+import sys
 import time
+import weakref
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -537,6 +542,206 @@ def test_program_initialization_claims_mode_but_construction_does_not(kernel_env
         kernel_env.state.ensure_worker(kernel_env.config)
     assert not kernel_env.calls.workers
     program.close()
+
+
+class _BoxedCallable:
+    """Weakref-capable stand-in for a native ``ChipCallable``."""
+
+
+class TestRegisteredCallableRetention:
+    def test_chip_worker_retains_registered_callables_until_close(self, fake_worker_cls):
+        fake_worker_cls.side_effect = lambda **_kw: SimpleNamespace(
+            init=lambda **_ikw: None,
+            register=lambda _cc: object(),
+            run=lambda *_a: None,
+            unregister=lambda _cid: None,
+            close=lambda: None,
+            check_exports_retired=lambda: None,
+        )
+        worker = ChipWorker(config=RunConfig(platform="a2a3sim"))
+
+        def dispatch_ephemeral() -> weakref.ReferenceType[_BoxedCallable]:
+            ephemeral = _BoxedCallable()
+            worker._run_chip(ephemeral, MagicMock(), MagicMock())
+            return weakref.ref(ephemeral)
+
+        ref = dispatch_ephemeral()
+        gc.collect()
+        assert ref() is not None, "registered callable must remain strongly referenced until close()"
+        assert len(worker._registered_callables) == 1
+
+        worker.close()
+        gc.collect()
+        assert not worker._registered_callables
+        assert ref() is None, "close() must release retained callables"
+
+
+def _load_worker_lease_module():
+    lease_path = Path(__file__).resolve().parents[2] / "st" / "harness" / "worker_lease.py"
+    spec = importlib.util.spec_from_file_location("_st_worker_lease_under_test", lease_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestSessionWorkerLease:
+    """Verify worker-session ``ChipWorker`` reuse, rotation, failure eviction, and yield."""
+
+    @pytest.fixture(autouse=True)
+    def mock_runtime_boundary(self, device_runner, monkeypatch):
+        """Exercise the real dispatch path without importing an installed native runtime."""
+        monkeypatch.setattr("pypto.runtime.runner._coerced_to_orch_args", MagicMock(name="pack_task_args"))
+
+    @pytest.fixture
+    def lease_mod(self):
+        mod = _load_worker_lease_module()
+        try:
+            yield mod
+        finally:
+            mod.shutdown_worker_lease()
+
+    def test_reuses_across_items_rotates_at_cap_and_upgrades_capabilities(
+        self, device_runner, lease_mod, fake_worker_cls
+    ):
+        _execute_on_device = device_runner._execute_on_device
+
+        impls: list[MagicMock] = []
+
+        def make_impl(**kwargs):
+            m = MagicMock(name=f"impl_{len(impls)}")
+            m.kwargs = kwargs
+            m.register.side_effect = lambda _cc: object()
+            impls.append(m)
+            return m
+
+        fake_worker_cls.side_effect = make_impl
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+
+        with (
+            patch("pypto.runtime.device_runner.CallConfig", MagicMock),
+            patch("pypto.runtime.runner._coerced_to_orch_args", return_value=MagicMock()),
+        ):
+            # Item 1 & Item 2 share the same leased ChipWorker across item boundaries.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 1 and impls[0].init.call_count == 1 and impls[0].close.call_count == 0
+            assert mgr.active_worker is not None
+
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 1 and impls[0].run.call_count == 2 and impls[0].close.call_count == 0
+
+            # Item 3 hits max_dispatches=2 at item setup -> rotates cleanly before running.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            assert impls[0].close.call_count == 1 and mgr.rotation_count == 1
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 2 and impls[1].init.call_count == 1
+
+            # Capability upgrade (enable_sdma=True) rotates the ordinary lease instead of raising.
+            _execute_on_device(
+                MagicMock(),
+                [],
+                platform="a2a3",
+                runtime_name="tensormap_and_ringbuffer",
+                device_id=0,
+                enable_sdma=True,
+            )
+            assert len(impls) == 3 and impls[1].close.call_count == 1
+            assert impls[2].kwargs["enable_sdma"] is True
+
+            # Runtime switch (host_build_graph) rotates cleanly on the same card.
+            _execute_on_device(MagicMock(), [], platform="a2a3", runtime_name="host_build_graph", device_id=0)
+            assert len(impls) == 4 and impls[2].close.call_count == 1
+            assert impls[3].kwargs["runtime"] == "host_build_graph"
+
+        lease_mod.shutdown_worker_lease()
+        assert impls[3].close.call_count == 1
+
+    def test_evicts_immediately_on_dispatch_failure_and_yields_to_user_worker_or_dfx(
+        self, device_runner, lease_mod, fake_worker_cls
+    ):
+        _execute_on_device = device_runner._execute_on_device
+
+        impls: list[MagicMock] = []
+
+        def make_impl(**kwargs):
+            m = MagicMock(name=f"impl_{len(impls)}")
+            m.kwargs = kwargs
+            m.register.side_effect = lambda _cc: object()
+            impls.append(m)
+            return m
+
+        fake_worker_cls.side_effect = make_impl
+        mgr = lease_mod.install_worker_lease(max_dispatches=64)
+
+        with (
+            patch("pypto.runtime.device_runner.CallConfig", MagicMock),
+            patch("pypto.runtime.device_runner.Worker", side_effect=make_impl),
+            patch("pypto.runtime.runner._coerced_to_orch_args", return_value=MagicMock()),
+        ):
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 1 and mgr.active_worker is not None
+
+            # Simulated poisoned lane (507901) immediately evicts and closes the leased worker.
+            impls[0].run.side_effect = RuntimeError("device error 507901")
+            with pytest.raises(RuntimeError, match="507901"):
+                _execute_on_device(
+                    MagicMock(),
+                    [],
+                    platform="a2a3",
+                    runtime_name="tensormap_and_ringbuffer",
+                    device_id=0,
+                )
+            assert mgr.active_worker is None and impls[0].close.call_count == 1
+
+            # Next dispatch gets a fresh worker automatically.
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 2 and mgr.active_worker is not None
+
+            # Explicit user `with ChipWorker(...):` evicts the leased worker before opening/entering.
+            with ChipWorker(config=RunConfig(platform="a2a3", device_id=0)) as user_worker:
+                assert impls[1].close.call_count == 1
+                assert mgr.active_worker is None
+                assert (
+                    ChipWorker.current(
+                        level=2, platform="a2a3", device_id=0, runtime="tensormap_and_ringbuffer"
+                    )
+                    is user_worker
+                )
+            assert impls[2].close.call_count == 1
+
+            # DFX dispatch evicts any active lease and runs one-shot without re-leasing.
+            _execute_on_device(
+                MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+            )
+            assert len(impls) == 4 and mgr.active_worker is not None
+            _execute_on_device(
+                MagicMock(),
+                [],
+                platform="a2a3",
+                runtime_name="tensormap_and_ringbuffer",
+                device_id=0,
+                enable_dump_args=1,
+                output_prefix="/tmp/fake_dfx",
+            )
+            assert impls[3].close.call_count == 1
+            assert mgr.active_worker is None
+            assert impls[4].close.call_count == 1
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ receive complete data), and each subblock's store writes only the localized
 valid region back to GM.
 """
 
+import dataclasses
 import sys
 from typing import Any
 
@@ -55,6 +56,7 @@ import pypto.language as pl
 import pytest
 import torch
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from harness.core.test_runner import TestRunner
 from pypto.runtime.runner import RunConfig
 
 ROWS = 16
@@ -394,7 +396,7 @@ class TestSplitParityRuntime:
 
     @pytest.mark.platforms("a2a3")
     @pytest.mark.parametrize("platform", [pytest.param("a2a3", id="a2a3")])
-    def test_left_right_narrowed_column_is_rejected(self, test_runner, platform):
+    def test_left_right_narrowed_column_is_rejected(self, test_config, platform):
         """LEFT_RIGHT narrows the SPLIT axis, which the transport cannot carry.
 
         pto-isa reconstructs the producer's rectangle from the popped tile's own
@@ -406,7 +408,8 @@ class TestSplitParityRuntime:
         because its operands were uniform constants.
         """
         case = _C2VValidShapeParityCase(ROWS, 9, pl.SplitMode.LEFT_RIGHT, platform=platform)
-        result = test_runner.run(case)
+        runner = TestRunner(dataclasses.replace(test_config, codegen_only=True))
+        result = runner.run(case)
 
         assert not result.passed, "a per-lane column extent must not compile"
         assert "LEFT_RIGHT splits the column axis" in result.error, result.error

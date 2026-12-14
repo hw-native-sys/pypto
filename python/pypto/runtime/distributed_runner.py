@@ -748,6 +748,10 @@ def _construct_worker(
         Worker,
     )
 
+    from .worker import evict_session_worker_lease  # noqa: PLC0415
+
+    evict_session_worker_lease()
+
     worker_config: dict[str, Any] = {
         "level": 3,
         "device_ids": dc.device_ids,

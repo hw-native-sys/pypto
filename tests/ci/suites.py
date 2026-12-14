@@ -122,6 +122,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         ),
         deselect_targets=(_JIT_CACHE_XPROC,),
         marker_expr="not multi_card",
+        forked=True,
         precompile_workers=16,
         device_workers=1,
     ),

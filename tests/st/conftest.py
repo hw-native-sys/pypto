@@ -47,7 +47,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pytest  # noqa: E402
 from _pytest.skipping import evaluate_skip_marks  # noqa: E402
-from harness import device_workers  # noqa: E402
+from harness import device_workers, worker_lease  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
     get_simpler_python_path,
@@ -1364,6 +1364,7 @@ class _IsolatedProcessPlugin:
         ):
             return None
         if _get_opt(item.config, "--forked", False) or item.get_closest_marker("forked") is not None:
+            worker_lease.evict_worker_lease()
             quiesce_pipeline_before_fork()
             return None
         if marker is None:
@@ -1375,6 +1376,7 @@ class _IsolatedProcessPlugin:
                 f"{item.nodeid}: @pytest.mark.isolated_process requires pytest-forked"
             ) from exc
 
+        worker_lease.evict_worker_lease()
         quiesce_pipeline_before_fork()
         ihook = item.ihook
         ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
@@ -1600,9 +1602,20 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     Raises:
         pytest.UsageError: The marker names no/unknown platforms, or no reason.
     """
-    set_current_item_platform(_resolve_item_platform(item, item.config))
-    set_current_item_dfx(_resolve_item_dfx(item, item.config))
+    item_platform = _resolve_item_platform(item, item.config)
+    item_dfx = _resolve_item_dfx(item, item.config)
+    set_current_item_platform(item_platform)
+    set_current_item_dfx(item_dfx)
     set_current_item_compile(_resolve_item_compile(item, item.config))
+    worker_lease.prepare_item_worker_lease(
+        suppress_lease=(
+            item_dfx.any()
+            or item_platform.endswith("sim")
+            or item.get_closest_marker("multi_card") is not None
+            or item.get_closest_marker("isolated_process") is not None
+            or item.get_closest_marker("forked") is not None
+        )
+    )
 
     # A DFX marker has always meant "needs its collection flag and skips without
     # it", but each DFX fixture implemented that skip itself. A test that
@@ -1630,6 +1643,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 def pytest_runtest_teardown(item: pytest.Item) -> None:  # noqa: ARG001
     """Drop the published platform, compile, DFX, and per-item inline temp directories."""
+    worker_lease.finish_item_worker_lease()
     set_current_item_platform(None)
     set_current_item_dfx(None)
     set_current_item_compile(None)
@@ -1804,12 +1818,21 @@ def _collect_declared_case(
     # this is the whole discovery step.
     declared = params.get("_st_case")
     if isinstance(declared, Case):
-        platform = params.get("platform") or params.get("_st_platform") or session_platform
+        cfg = getattr(item, "config", None)
+        platform = (
+            params.get("platform")
+            or params.get("_st_platform")
+            or (
+                _resolve_item_platform(item, cfg)
+                if cfg is not None and _get_opt(cfg, "--platform", None) is not None
+                else session_platform
+            )
+        )
         # One Case object may be shared across platform variants and even across
         # multiple test functions carrying different @pytest.mark.compile(...)
         # overrides. Bind onto a per-item clone and replace _st_case in this
         # item's callspec so the shared declaration is never mutated.
-        bound = _bind_declared_case_for_item(declared, item, platform, getattr(item, "config", None))
+        bound = _bind_declared_case_for_item(declared, item, platform, cfg)
         if bound is not declared and callspec is not None:
             callspec.params["_st_case"] = bound
         seen.setdefault(_cache_key(bound, bound.get_platform() or platform, session_memory_planner), bound)
@@ -1922,10 +1945,19 @@ def _collect_test_case_from_item(
         # Bind the item's platform so each matrix variant compiles its own
         # artefact; without this the variants share one cache key and only the
         # first platform is ever built. An item the matrix did not expand runs
-        # on the session platform, which is what the pipeline resolves for it.
-        platform = params.get("platform") or params.get("_st_platform") or session_platform
+        # on the platform _resolve_item_platform picks for it.
+        cfg = getattr(item, "config", None)
+        platform = (
+            params.get("platform")
+            or params.get("_st_platform")
+            or (
+                _resolve_item_platform(item, cfg)
+                if cfg is not None and _get_opt(cfg, "--platform", None) is not None
+                else session_platform
+            )
+        )
         instance.bind_platform(platform)
-        bind_compile_overrides(instance, _resolve_item_compile(item, getattr(item, "config", None)))
+        bind_compile_overrides(instance, _resolve_item_compile(item, cfg))
         # Effective platform, for the same reason as the declared branch above:
         # a case constructed with platform=... keeps its own, and bind_platform
         # leaves it alone.
@@ -1978,6 +2010,11 @@ def _discover_cases(
     for item in session.items:
         # Session hook: without this it walks tests/ut bodies too. See _is_st_item.
         if not _is_st_item(item):
+            continue
+        callspec = getattr(item, "callspec", None)
+        has_declared = bool(callspec and "_st_case" in callspec.params)
+        fixture_names = getattr(item, "fixturenames", None)
+        if not has_declared and fixture_names is not None and "test_runner" not in fixture_names:
             continue
         runs = not _will_not_run(item)
         item_cases: list[PTOTestCase] = []
@@ -2041,6 +2078,29 @@ def _precompile_directory(config: pytest.Config, prepared: Path | None, via_task
     path = Path(tempfile.mkdtemp(prefix="pypto_precompile_", dir=base))
     _temp_precompile_dirs.append(path)
     return path
+
+
+def _maybe_install_worker_lease(config: pytest.Config) -> None:
+    """Enable worker-session L2 ``ChipWorker`` reuse on single-card non-forked ST workers."""
+    opt = getattr(config, "option", None)
+    if getattr(opt, "collectonly", False) or _get_opt(config, "--codegen-only", False):
+        return
+    if _get_opt(config, "--forked", False) or _get_opt(config, "--execute-via-task-submit", False):
+        return
+    if _get_opt(config, "--precompile-workers", None) is not None:
+        return
+    if (_get_opt(config, "--cards-per-worker", 1) or 1) != 1:
+        return
+    if (_get_opt(config, "--device-group-size", 0) or 0) != 0:
+        return
+    if not hasattr(config, "workerinput") and getattr(opt, "dist", "no") not in (None, "no"):
+        return
+    platforms = _parse_platform_filter(_get_opt(config, "--platform", "a2a3")) or ALL_PLATFORM_IDS
+    if all(p.endswith("sim") for p in platforms):
+        return
+    if len(_parse_device_option(_get_opt(config, "--device", "0"))) != 1:
+        return
+    worker_lease.install_worker_lease()
 
 
 def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[str, PTOTestCase]) -> bool:
@@ -2119,6 +2179,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
     max_workers: int | None = session.config.getoption("--precompile-workers")
     prepared_dir: Path | None = session.config.getoption("--prepared-cases")
+    _maybe_install_worker_lease(session.config)
     if prepared_dir is not None and _configure_prepared_run(session.config, prepared_dir, seen):
         return
     # An undiscovered inline case still needs to go through the device queue
@@ -2195,6 +2256,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # noqa: ARG001
     """Tear down the pipeline and clean up temporary precompile directories."""
+    worker_lease.shutdown_worker_lease()
     shutdown_pipeline()
     for d in _temp_precompile_dirs:
         shutil.rmtree(d, ignore_errors=True)

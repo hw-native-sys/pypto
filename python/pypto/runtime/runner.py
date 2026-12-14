@@ -1204,6 +1204,9 @@ def _capture_deps_subprocess(spec: dict[str, Any], dfx_dir: Path, run_id: str = 
     still runs, just without a captured graph (lanes degrade to anonymous
     ``task(rXtY)`` with no arrows).
     """
+    from .worker import evict_session_worker_lease  # noqa: PLC0415
+
+    evict_session_worker_lease()
     dfx_dir.mkdir(parents=True, exist_ok=True)
     spec_path = dfx_dir / (f"_dep_gen_spec_{run_id}.json" if run_id else "_dep_gen_spec.json")
     spec_path.write_text(json.dumps(spec), encoding="utf-8")

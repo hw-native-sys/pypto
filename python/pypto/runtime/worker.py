@@ -46,7 +46,7 @@ import ctypes
 import threading
 import weakref
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from pypto._target import ExecutionMode
 from pypto.backend import BackendType
@@ -103,6 +103,65 @@ def _get_simpler_call_config_cls() -> type:
 _ACTIVE_WORKERS: contextvars.ContextVar[tuple[ChipWorker, ...]] = contextvars.ContextVar(
     "_pypto_active_workers", default=()
 )
+
+
+class SessionWorkerLease(Protocol):
+    """Cooperative worker-session lease controller for cross-item L2 worker reuse."""
+
+    def is_leased(self, worker: ChipWorker) -> bool: ...
+
+    def resolve_current(
+        self,
+        *,
+        level: int,
+        platform: str,
+        device_id: int,
+        runtime: str,
+        require_sdma: bool = False,
+        callable_id: int | None = None,
+    ) -> ChipWorker | None: ...
+
+    def on_dispatch_succeeded(self, worker: ChipWorker) -> None: ...
+
+    def on_dispatch_failed(self, worker: ChipWorker) -> None: ...
+
+    def evict(self, *, excluding: ChipWorker | None = None) -> None: ...
+
+
+_session_lease: SessionWorkerLease | None = None
+
+
+def set_session_worker_lease(lease: SessionWorkerLease | None) -> None:
+    """Install or clear the active worker-session lease controller."""
+    global _session_lease  # noqa: PLW0603
+    _session_lease = lease
+
+
+def get_session_worker_lease() -> SessionWorkerLease | None:
+    """Return the installed worker-session lease controller, if any."""
+    return _session_lease
+
+
+def evict_session_worker_lease(*, excluding: ChipWorker | None = None) -> None:
+    """Close and unpublish any active session-leased ChipWorker."""
+    lease = _session_lease
+    if lease is not None:
+        lease.evict(excluding=excluding)
+
+
+def notify_leased_dispatch_succeeded(worker: ChipWorker) -> None:
+    """Notify the session lease controller that *worker* completed a dispatch."""
+    lease = _session_lease
+    if lease is not None and lease.is_leased(worker):
+        lease.on_dispatch_succeeded(worker)
+
+
+def notify_leased_dispatch_failed(worker: ChipWorker) -> None:
+    """Immediately evict *worker* if a dispatch failed on a session-leased lane."""
+    lease = _session_lease
+    if lease is not None and lease.is_leased(worker):
+        lease.on_dispatch_failed(worker)
+
 
 # Default runtime name — matches the runtime that ``pto_backend`` bakes into
 # every generated ``kernel_config.py`` (``RUNTIME_CONFIG["runtime"]``). That is
@@ -227,6 +286,9 @@ class ChipWorker(Worker):
         # compiled program inside one `with ChipWorker:` block re-use the same
         # registration.
         self._cid_cache: dict[int, Any] = {}
+        # Retain strong references to registered callables for the worker's
+        # lifetime so GC cannot recycle ``id(chip_callable)`` while cached.
+        self._registered_callables: list[Any] = []
         # Live RegistrationHandles, so close() can mark them closed
         # synchronously. Weak refs so handles GC'd before close() don't
         # keep the dict alive forever.
@@ -269,6 +331,7 @@ class ChipWorker(Worker):
         """Initialize device state. Idempotent — a second call is a no-op."""
         if self._initialized:
             return
+        evict_session_worker_lease(excluding=self)
         if self._impl_close_pending:
             raise RuntimeError(
                 "ChipWorker.init() cannot reuse a simpler Worker whose close() failed; "
@@ -343,6 +406,7 @@ class ChipWorker(Worker):
         self._impl_finalizer.detach()
         self._owned_tensors.clear()
         self._cid_cache.clear()
+        self._registered_callables.clear()
         self._handles.clear()
         self._device_buffers.clear()
 
@@ -543,6 +607,8 @@ class ChipWorker(Worker):
         device_id: int,
         runtime: str,
         require_sdma: bool = False,
+        allow_session_lease: bool = True,
+        callable_id: int | None = None,
     ) -> ChipWorker | None:
         """Return the topmost active ChipWorker matching the binding, or ``None``.
 
@@ -553,11 +619,25 @@ class ChipWorker(Worker):
         the same device.
         """
         target = (level, platform, device_id, runtime)
+        lease = _session_lease
+        has_user_active = False
         for w in reversed(_ACTIVE_WORKERS.get()):
+            if lease is not None and lease.is_leased(w):
+                continue
+            has_user_active = True
             if w._binding == target:
                 if require_sdma and not w._enable_sdma:
                     raise RuntimeError("active ChipWorker was created without enable_sdma=True")
                 return w
+        if allow_session_lease and lease is not None and not has_user_active:
+            return lease.resolve_current(
+                level=level,
+                platform=platform,
+                device_id=device_id,
+                runtime=runtime,
+                require_sdma=require_sdma,
+                callable_id=callable_id,
+            )
         return None
 
     # ------------------------------------------------------------------
@@ -685,6 +765,7 @@ class ChipWorker(Worker):
         if cid is None:
             cid = self._impl.register(cc)
             self._cid_cache[key] = cid
+            self._registered_callables.append(cc)
         handle = RegistrationHandle(self, compiled, cid)
         self._handles.add(handle)
         return handle
@@ -708,6 +789,7 @@ class ChipWorker(Worker):
         if cid is None:
             cid = self._impl.register(chip_callable)
             self._cid_cache[key] = cid
+            self._registered_callables.append(chip_callable)
         self._impl.run(cid, orch_args, cfg)
 
     # ------------------------------------------------------------------
@@ -715,6 +797,7 @@ class ChipWorker(Worker):
     # ------------------------------------------------------------------
 
     def __enter__(self) -> ChipWorker:
+        evict_session_worker_lease(excluding=self)
         stack = _ACTIVE_WORKERS.get()
         if any(w._binding == self._binding for w in stack):
             level, platform, device_id, runtime = self._binding

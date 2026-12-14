@@ -1968,7 +1968,7 @@ class TestRunner:
         cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner, ovr)
         eff_dfx = self._effective_dfx(test_case)
         exec_k = _exec_cache_key(cache_k, eff_dfx)
-        if "prepared_cases" in _pipeline_ctx:
+        if "prepared_cases" in _pipeline_ctx and not self.config.codegen_only:
             return self._run_prepared(test_case, cache_k, resolved_platform, eff_dfx)
         in_forked_child = _pipeline_pid is not None and os.getpid() != _pipeline_pid
         cfut = _compile_futures.get(cache_k)

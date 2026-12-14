@@ -39,6 +39,7 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
         for selector in (*spec.targets, *spec.exclude_targets, *spec.deselect_targets):
             rel_path = selector.split("::", 1)[0]
             assert (ROOT / rel_path).exists(), f"Suite {spec.name!r} references missing path {rel_path!r}"
+    assert SUITES["st-a2a3-shard-a"].forked is True and SUITES["st-a2a3-shard-b"].forked is False
     assert (
         SUITES["st-a2a3-isolated"].forked is True and SUITES["st-a2a3-isolated"].requires_torch_npu is False
     )
