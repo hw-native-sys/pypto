@@ -129,6 +129,8 @@ from ._tile_indexing import scatter as scatter
 from ._tile_indexing import scatter_mask as scatter_mask
 from ._tile_indexing import scatter_update as scatter_update
 from ._tile_indexing import sort32 as sort32
+from ._tile_indexing import vbitsort as vbitsort
+from ._tile_indexing import vmrgsort4 as vmrgsort4
 from ._tile_linalg import batch_matmul as batch_matmul
 from ._tile_linalg import batch_matmul_acc as batch_matmul_acc
 from ._tile_linalg import gemv as gemv
@@ -353,6 +355,8 @@ __all__ = [
     "tpop_from_aic",
     "tpop_from_aiv",
     "sort32",
+    "vbitsort",
+    "vmrgsort4",
     "gather",
     "gatherb",
     "gather_mask",

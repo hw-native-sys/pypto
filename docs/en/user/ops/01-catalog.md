@@ -182,6 +182,55 @@ other synchronization or imply a performance improvement.
 | [`scatter`][pypto.language.tensor.scatter] [`scatter_update`][pypto.language.tensor.scatter_update] | `pl.` | Scatter by index; update in place |
 | [`mscatter`][pypto.language.tile.mscatter] | `pl.` (t) | Masked scatter |
 | [`sort32`][pypto.language.tensor.sort32] [`mrgsort`][pypto.language.tensor.mrgsort] | `pl.` | Sort a 32-element group; merge sorted runs |
+| [`vbitsort`][pypto.language.tile.vbitsort] | `pl.tile.` | Sort a runtime number of complete 32-element groups on A5 |
+| [`vmrgsort4`][pypto.language.tile.vmrgsort4] | `pl.tile.` | Merge sorted runs on A5 with packed runtime controls |
+
+### Native A5 sort controls
+
+Use these operations in a standalone AIV kernel compiled with PTOAS v0.80's
+VPTO backend. PyPTO selects VPTO when either operation is present. The
+resulting object uses the native PTOAS ABI. PyPTO orchestration currently
+requires the EmitC device-call ABI.
+
+`pl.tile.vbitsort(values, indices, repeat_times)` reads exactly
+`32 * repeat_times` valid elements from each single-row input. Values are
+FP16 or FP32 and indices are UINT32. Each group produces 32 descending
+value/index pairs. Each pair occupies 8 bytes, or four FP16 elements or two
+FP32 elements. The hardware repeat count is 1–255 per instruction. Pad a
+partial group before calling, or use `pl.sort32` for tile-managed tails.
+
+`pl.tile.vmrgsort4` takes four single-row, row-major FP16 or FP32 Vec tile
+views of the same dtype. Align source view addresses to 8 bytes. Pass the
+first tile again in positions for disabled channels.
+
+| Argument | Encoding |
+| -------- | -------- |
+| `count` | Four unsigned 16-bit lengths in 8-byte pairs. Channel `i` starts at bit `16 * i`. |
+| `config` | Repeat count (1–255) in bits 0–7, channel mask (`0x3`, `0x7`, or `0xf`) in bits 8–11, stop on input exhaustion in bit 12. Set higher bits to zero. |
+| `out_cols` | Static physical capacity in FP16 or FP32 elements. Reserve space for all enabled runs across all repeats. |
+| `valid_cols` | Pair-aligned output prefix that the caller guarantees is written, in the same units as `out_cols`. |
+| `offsets` | Four optional scalar source offsets in storage elements, defaulting to zero. Align each offset to a pair. |
+
+For example, merge two FP32 runs of 32 pairs each in one instruction.
+
+```python
+merged = pl.tile.vmrgsort4(
+    run0, run1, run0, run0, 32 | (32 << 16), 1 | (0x3 << 8),
+    128, out_cols=128,
+)
+```
+
+You can supply `count` and `config` as runtime 64-bit scalars and
+`valid_cols` as an integer scalar. To merge from a shared backing tile,
+pass it for every source and supply a tuple such as
+`(0, stride, 2 * stride, 3 * stride)` for `offsets`. The offsets form
+UB addresses directly. With multiple repeats, the source
+addresses must describe the starts of runs in consecutive merge groups
+in UB. Each source view must cover every run read through its channel,
+including later repeats. Keep runtime lengths and offsets within these
+views and the destination capacity. In exhausted mode the instruction can stop
+before writing the full destination. Set `valid_cols` to a guaranteed
+prefix. The operation exposes no per-channel consumed counts.
 
 ## Block identity
 

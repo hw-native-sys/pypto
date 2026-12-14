@@ -170,6 +170,54 @@ Matmul 的 `acc_phase` 仅接受关键字传参；`matmul_acc` 保留现有 `ini
 | [`scatter`][pypto.language.tensor.scatter] [`scatter_update`][pypto.language.tensor.scatter_update] | `pl.` | 按索引 scatter；原地更新 |
 | [`mscatter`][pypto.language.tile.mscatter] | `pl.` (t) | 带掩码的 scatter |
 | [`sort32`][pypto.language.tensor.sort32] [`mrgsort`][pypto.language.tensor.mrgsort] | `pl.` | 对 32 元素组排序；归并已排序段 |
+| [`vbitsort`][pypto.language.tile.vbitsort] | `pl.tile.` | A5 分组排序 |
+| [`vmrgsort4`][pypto.language.tile.vmrgsort4] | `pl.tile.` | A5 多路归并 |
+
+### A5 原生排序控制
+
+在独立 AIV 内核中使用这两个算子，由 PTOAS v0.80 的 VPTO 后端编译。
+包含任一算子时，PyPTO 会选用 VPTO。生成的目标文件使用 PTOAS 原生
+ABI。目前 PyPTO 编排需要 EmitC 的设备调用 ABI。
+
+`pl.tile.vbitsort(values, indices, repeat_times)` 从两个单行输入中各读取
+`32 * repeat_times` 个有效元素。数值类型为 FP16 或 FP32，索引类型为
+UINT32。每组输出 32 个按数值降序排列的数值与索引对。每对占 8 字节，
+对应 4 个 FP16 元素或 2 个 FP32 元素。每条指令可处理 1 至 255 组。
+不足 32 个元素的一组需要先填充，也可用 `pl.sort32` 处理尾部。
+
+`pl.tile.vmrgsort4` 接收四个数据类型相同的单行、行主序 Vec Tile
+视图，元素类型为 FP16 或 FP32。输入视图的起始地址须按 8 字节对齐。
+禁用通道的位置可以传入第一个 Tile。
+
+- `count` 包含四个无符号 16 位段长，以 8 字节数据对为单位。第 `i`
+  个通道的字段从第 `16 * i` 位开始。
+- `config` 的第 0–7 位为重复次数（1 至 255），第 8–11 位为通道
+  掩码（`0x3`、`0x7` 或 `0xf`），第 12 位控制输入耗尽时暂停。
+  更高位保留，须置零。
+- `out_cols` 为静态物理容量，以 FP16 或 FP32 元素为单位，须容纳
+  所有重复组中启用的有序段。
+- `valid_cols` 使用相同单位，表示调用者保证已写入的输出前缀长度，
+  须按数据对对齐。
+- `offsets` 为四个输入的标量偏移，默认全为零，以存储元素为单位，
+  须按数据对对齐。
+
+例如，用一条指令归并两个各含 32 对数据的 FP32 有序段。
+
+```python
+merged = pl.tile.vmrgsort4(
+    run0, run1, run0, run0, 32 | (32 << 16), 1 | (0x3 << 8),
+    128, out_cols=128,
+)
+```
+
+`count` 和 `config` 支持运行时 64 位整数标量，`valid_cols` 支持
+整数标量。多路输入共用一个 Tile 时，可将同一 Tile 传入四个位置，并用
+`(0, stride, 2 * stride, 3 * stride)` 指定 `offsets`，直接生成统一
+缓冲区（UB）地址。重复执行时，各来源地址须指向 UB 内连续归并组中
+各段的起点。每个输入视图须覆盖对应通道读取的所有有序段，包括后续
+重复组。运行时的段长和偏移须满足输入视图及输出容量的限制。
+开启耗尽暂停后，指令可能提前停止。请将 `valid_cols` 设为可保证写入
+的前缀长度。算子不返回各通道已消费的数据对数量。
 
 ## Block 身份
 

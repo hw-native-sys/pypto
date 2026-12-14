@@ -18,12 +18,14 @@ from pypto.pypto_core.ir import (
     Call,
     ConstInt,
     Expr,
+    MakeTuple,
     MemorySpace,
     Span,
 )
 
 from ..utils import (
     _get_span_or_capture,
+    _normalize_expr,
     _to_make_tuple,
 )
 
@@ -548,3 +550,64 @@ def mrgsort_format2(*args: Expr, exhausted: bool = False, span: Span | None = No
     src2 = srcs[2] if len(srcs) > 2 else None
     src3 = srcs[3] if len(srcs) > 3 else None
     return mrgsort(src0, src1, src2, src3, tmp=tmp, exhausted=exhausted, span=span)
+
+
+def vbitsort(src: Expr, idx: Expr, repeat_times: int | Expr, span: Span | None = None) -> Call:
+    """Build an A5 native block sort with a scalar repeat count.
+
+    Args:
+        src: Single-row FP16 or FP32 value tile.
+        idx: Matching single-row UINT32 index tile.
+        repeat_times: Number of complete 32-element groups, in [1, 255].
+        span: Optional source span.
+
+    Returns:
+        Call producing interleaved 8-byte value/index pairs.
+    """
+    actual_span = _get_span_or_capture(span)
+    repeats = _normalize_expr(repeat_times, actual_span)
+    return _ir_core.create_op_call("tile.vbitsort", [src, idx, repeats], {}, actual_span)
+
+
+def vmrgsort4(
+    src0: Expr,
+    src1: Expr,
+    src2: Expr,
+    src3: Expr,
+    count: int | Expr,
+    config: int | Expr,
+    valid_cols: int | Expr,
+    offsets: Sequence[int | Expr] | MakeTuple | None = None,
+    *,
+    out_cols: int,
+    span: Span | None = None,
+) -> Call:
+    """Build an A5 native merge with packed scalar control operands.
+
+    Args:
+        src0: First sorted run tile.
+        src1: Second sorted run tile.
+        src2: Third sorted run tile, or an alias of src0 if disabled.
+        src3: Fourth sorted run tile, or an alias of src0 if disabled.
+        count: Four 16-bit run lengths in 8-byte pairs, low channel first.
+        config: Repeat count in bits 0–7, channel mask in bits 8–11, and
+            exhaustion suspension in bit 12. Higher bits are reserved.
+        valid_cols: Length of the initialized output prefix, in storage elements.
+        offsets: Four source offsets in storage elements, zero by default.
+            Scalar offsets form source addresses directly inside the backing tiles.
+        out_cols: Physical output capacity in storage elements.
+        span: Optional source span.
+
+    Returns:
+        Call producing a new single-row tile of merged pairs.
+    """
+    actual_span = _get_span_or_capture(span)
+    controls = [_normalize_expr(value, actual_span, DataType.INT64) for value in (count, config)]
+    cols = _normalize_expr(valid_cols, actual_span)
+    origins = _to_make_tuple((0, 0, 0, 0) if offsets is None else offsets, actual_span)
+    return _ir_core.create_op_call(
+        "tile.vmrgsort4",
+        [src0, src1, src2, src3, *controls, cols, origins],
+        {"out_cols": out_cols},
+        actual_span,
+    )

@@ -1239,6 +1239,74 @@ static std::string MakeMrgSort1CodegenPTO(const std::string& pto_op_name, const 
   return "";
 }
 
+static std::string MakeNativeSortCodegenPTO(const CallPtr& op, codegen::CodegenBase& codegen_base,
+                                            bool merge) {
+  auto& codegen = AsPto(codegen_base);
+  CHECK_SPAN(codegen.GetBackend().RequireExtension<AscendTargetSpec>().toolchain.pto_target_arch == "a5" &&
+                 codegen.IsAIVFunction(),
+             op->span_)
+      << op->op_->name_ << " requires an A5 AIV function";
+
+  std::vector<std::string> operands, types;
+  auto append_tile = [&](const std::string& value, const std::string& type, DataType dtype,
+                         const ExprPtr& offset = nullptr) {
+    auto ptr_type = "!pto.ptr<" + codegen.GetTypeString(dtype) + ", ub>";
+    auto ptr = codegen.NewNamedTemp("sort_ptr");
+    codegen.Emit(ptr + " = pto.tile_buf_addr " + value + " : " + type + " -> " + ptr_type);
+    const auto constant = As<ir::ConstInt>(offset);
+    if (offset && (!constant || constant->value_ != 0)) {
+      const auto elements = codegen.EmitCastToIndex(offset, codegen.GetExprAsCode(offset));
+      const auto base = codegen.NewNamedTemp("sort_src");
+      codegen.Emit(base + " = pto.addptr " + ptr + ", " + elements + " : " + ptr_type + ", index -> " +
+                   ptr_type);
+      ptr = base;
+    }
+    operands.push_back(ptr);
+    types.push_back(ptr_type);
+  };
+  auto dst = As<ir::TileType>(codegen.GetCurrentResultVar()->GetType());
+  INTERNAL_CHECK_SPAN(dst, op->span_) << "Native sort requires a Tile result";
+  append_tile(codegen.GetCurrentResultTarget(), codegen.GetCurrentResultTileBufTypeString(), dst->dtype_);
+
+  const size_t tile_count = merge ? 4 : 2;
+  const auto offsets = merge ? As<ir::MakeTuple>(op->args_[7]) : nullptr;
+  INTERNAL_CHECK_SPAN(!merge || offsets, op->span_) << "Native merge requires a source offset tuple";
+  for (size_t i = 0; i < tile_count; ++i) {
+    const auto& arg = op->args_[i];
+    auto tile = As<ir::TileType>(arg->GetType());
+    INTERNAL_CHECK_SPAN(tile, op->span_) << "Native sort requires Tile inputs";
+    append_tile(codegen.GetExprAsCode(arg), codegen.GetExprTypeAnnotation(arg), tile->dtype_,
+                offsets ? offsets->elements_[i] : nullptr);
+  }
+  // valid_cols describes the result view and is not a machine operand.
+  const size_t control_count = merge ? 2 : 1;
+  for (size_t i = tile_count; i < tile_count + control_count; ++i) {
+    const auto& arg = op->args_[i];
+    const auto value = codegen.GetExprAsCode(arg);
+    operands.push_back(merge ? codegen.EmitCastToI64(arg, value) : codegen.EmitCastToIndex(arg, value));
+    types.emplace_back(merge ? "i64" : "index");
+  }
+
+  std::ostringstream line;
+  line << (merge ? "pto.vmrgsort4 " : "pto.vbitsort ");
+  for (size_t i = 0; i < operands.size(); ++i) {
+    if (i) line << ", ";
+    line << operands[i];
+  }
+  line << " : ";
+  for (size_t i = 0; i < types.size(); ++i) {
+    if (i) line << ", ";
+    line << types[i];
+  }
+  // In v0.80 the raw pointer operations do not expose tile dependencies to
+  // InsertSync (merge also lacks MemoryEffects). Fence both sides so loads,
+  // stores and subsequent sort stages cannot race these UB accesses.
+  codegen.Emit("pto.barrier <PIPE_ALL>");
+  codegen.Emit(line.str());
+  codegen.Emit("pto.barrier <PIPE_ALL>");
+  return "";
+}
+
 // Resolve the exact tile_buf type carried by a view source's emitted SSA.
 static std::string GetViewSourceType(codegen::PTOCodegen& codegen, const ir::ExprPtr& src_arg) {
   std::string src_type = codegen.GetExprTypeAnnotation(src_arg);
@@ -1616,6 +1684,18 @@ void RegisterDataMoveOps(Backend& backend, AscendPtoTarget pto_target,
         .set_input_layout(0, ir::TileLayout::row_major)
         .set_input_layout(1, ir::TileLayout::row_major)
         .set_output_layout(ir::TileLayout::row_major);
+  }
+
+  if (pto_target == AscendPtoTarget::kA5) {
+    for (const bool merge : {false, true}) {
+      const char* name = merge ? "tile.vmrgsort4" : "tile.vbitsort";
+      if (!ShouldRegister(exclude_ops, name)) continue;
+      backend.RegisterOp(name)
+          .f_codegen([merge](const CallPtr& op, codegen::CodegenBase& codegen) {
+            return MakeNativeSortCodegenPTO(op, codegen, merge);
+          })
+          .f_infer_pipe([](const CallPtr&) { return ir::PipeType::V; });
+    }
   }
 
   // tile.gather_mask (TGATHER mask form): only src operand + maskPattern attribute

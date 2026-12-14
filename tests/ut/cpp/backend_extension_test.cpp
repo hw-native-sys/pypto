@@ -284,6 +284,26 @@ void ExpectSupport(const b::Backend& backend, const ir::CallPtr& call, bool supp
   assert(result.reason.empty() == supported);
 }
 
+void TestNativeSortSupport(const b::Backend& backend, bool is_910) {
+  const auto span = ir::Span::unknown();
+  auto make_row = [&](const char* name, DataType dtype) {
+    auto type = std::make_shared<ir::TileType>(std::vector<int64_t>{1, 128}, dtype, std::nullopt,
+                                               std::nullopt, ir::MemorySpace::Vec);
+    return std::make_shared<ir::Var>(name, type, span);
+  };
+  auto values = make_row("values", DataType::FP32);
+  auto indices = make_row("indices", DataType::UINT32);
+  auto repeats =
+      std::make_shared<ir::Var>("repeat_times", std::make_shared<ir::ScalarType>(DataType::INT32), span);
+  auto sorted = ir::OpRegistry::GetInstance().Create("tile.vbitsort", {values, indices, repeats}, {}, span);
+  auto result = ir::As<ir::TileType>(sorted->GetType());
+  assert(result && ir::As<ir::ConstInt>(result->shape_[1])->value_ == 256);
+  assert(ir::As<ir::Mul>(result->tile_view_->valid_shape[1]));
+  ExpectSupport(backend, sorted, !is_910);
+  if (!is_910) assert(backend.TryInferPipe(sorted) == ir::PipeType::V);
+  assert((backend.CheckOpSupport("tile.vmrgsort4").status == b::OpSupportStatus::Supported) == !is_910);
+}
+
 void TestStorageRules(const b::Backend& backend, bool is_910) {
   using ir::MemorySpace;
   const auto& l0 = backend.RequireExtension<b::AscendL0Spec>();
@@ -484,6 +504,7 @@ void TestBuiltInBackends() {
             b::OpSupportStatus::Unsupported) == is_910);
     assert(ir::VerifyBackendCapabilities(program, *backend).size() == (is_910 ? 2 : 0));
     TestStorageRules(*backend, is_910);
+    TestNativeSortSupport(*backend, is_910);
     TestL0Spec(*backend, is_910);
     TestCrossCore(*backend, is_910);
     TestOptionalExtensions(*backend, is_910);

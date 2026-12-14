@@ -94,6 +94,15 @@ with ib.function("tensor_example") as f:
 
 ## TileOp: Hardware-Optimized Tile Operations
 
+Native A5 sort ops `tile.vbitsort` and `tile.vmrgsort4` keep machine
+controls in scalar SSA operands. `tile.vbitsort` derives its result validity
+from the number of 32-element groups. `tile.vmrgsort4` takes the guaranteed
+valid prefix and source offset tuple as operands and the static capacity as the
+`out_cols` attribute. PTO codegen adds the offsets to the UB pointers and emits the raw operations outside
+`pto.vecscope`, with fences around the UB accesses. See the
+[native sort controls](../../user/ops/01-catalog.md#native-a5-sort-controls)
+for the packed fields and kernel ABI.
+
 **Purpose**: Hardware-optimized tile operations with explicit memory management
 **Type**: `TileType` (tiles in unified buffers)
 **Location**: `src/ir/op/tile_ops/`

@@ -69,6 +69,7 @@ _KWARGS: dict[str, dict] = {
     "tile.scatter_mask": {"mask_pattern": 1},
     "tile.tmov_x2zz": {"group_axis": 1},
     "tile.tquant_mx_raw": {"group_axis": 1},
+    "tile.vmrgsort4": {"out_cols": 128},
 }
 
 _DTYPES = [
@@ -206,6 +207,22 @@ def _find_baseline(op_name, n_args, tile_idx):
             _tile("src", [64, 64], DataType.INT8),
             _tile("scale", [64, 1], DataType.FP32),
             _tile("offset", [64, 1], DataType.FP32),
+        ]
+        return args, _deduce(op_name, args)
+    if op_name == ir.get_op("tile.vbitsort").name:
+        args = [
+            _tile("src", [1, 64], DataType.FP32),
+            _tile("idx", [1, 64], DataType.UINT32),
+            _scalar("repeats", DataType.INT32),
+        ]
+        return args, _deduce(op_name, args)
+    if op_name == ir.get_op("tile.vmrgsort4").name:
+        args = [
+            *(_tile(f"src{i}", [1, 32], DataType.FP32) for i in range(4)),
+            _scalar("count", DataType.INT64),
+            _scalar("config", DataType.INT64),
+            _scalar("valid_cols", DataType.INDEX),
+            ir.MakeTuple([ir.ConstInt(0, DataType.INDEX, SPAN) for _ in range(4)], SPAN),
         ]
         return args, _deduce(op_name, args)
     ordered = sorted(tile_idx)

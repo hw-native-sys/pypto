@@ -82,6 +82,15 @@ with ib.function("tensor_example") as f:
 
 ## TileOp：硬件优化 Tile 操作
 
+A5 原生排序算子 `tile.vbitsort` 和 `tile.vmrgsort4` 使用标量 SSA
+操作数传递硬件控制字段。`tile.vbitsort` 根据 32 元素组的数量推导
+结果有效范围。`tile.vmrgsort4` 用操作数传递保证写入的前缀长度和
+输入偏移元组，用属性 `out_cols` 传递静态容量。PTO 代码生成将偏移量
+加到统一缓冲区（UB）指针，在 `pto.vecscope` 之外发射原生指令，
+并在访问 UB 前后插入同步。
+字段编码和内核 ABI 见
+[A5 原生排序控制](../../user/ops/01-catalog.md#a5-原生排序控制)。
+
 **用途**：带有显式内存管理的硬件优化 Tile 操作
 **类型**：`TileType`（统一缓冲区中的 Tile）
 **位置**：`src/ir/op/tile_ops/`

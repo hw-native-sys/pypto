@@ -933,11 +933,18 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   const std::string target_arch =
       backend_->RequireExtension<backend::AscendTargetSpec>().toolchain.pto_target_arch;
   // Select the compiler from structured IR, before serializing it. EmitC cannot
-  // legalize vecscope; PTOAS honors this attribute without a global CLI override.
+  // legalize vecscope or the native sort operations.
   class NativeHelperDetector : public ir::IRVisitor {
    public:
     bool found = false;
     bool manual_sync = false;
+    std::set<const ir::Function*> native_sort_entries;
+
+    void VisitFunction(const ir::FunctionPtr& function) override {
+      native_sort_ = false;
+      IRVisitor::VisitFunction(function);
+      if (native_sort_) native_sort_entries.insert(function.get());
+    }
 
    protected:
     void VisitStmt_(const ir::RegScopeStmtPtr& scope) override {
@@ -945,13 +952,22 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
       manual_sync |= !scope->AutoSync();
     }
     void VisitStmt_(const ir::SimtLaunchStmtPtr&) override { found = true; }
+    void VisitExpr_(const ir::CallPtr& call) override {
+      native_sort_ |= ir::IsOp(call, "tile.vbitsort") || ir::IsOp(call, "tile.vmrgsort4");
+      IRVisitor::VisitExpr_(call);
+    }
+
+   private:
+    bool native_sort_ = false;
   } detector;
   detector.VisitProgram(program);
   // A manual RegScope carries its own PTOAS synchronization option, so even
   // a diagnostic bundle needs the individual helper modules in this case.
   separate_vf_ |= bundle_output_ && detector.manual_sync;
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
-  if (detector.found && !separate_vf_) stream_ << ", pto.backend = \"vpto\"";
+  if ((detector.found && !separate_vf_) || !detector.native_sort_entries.empty()) {
+    stream_ << ", pto.backend = \"vpto\"";
+  }
   stream_ << "} {\n";
 
   for (const auto& [gvar, func] : program->functions_) {
@@ -962,7 +978,7 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     // Keep empty entries as well, so consumers can distinguish an emitted
     // function with no helper dependencies from a missing ownership record.
     entry_helpers_.try_emplace(func->name_);
-    GenerateFunction(func);
+    GenerateFunction(func, detector.native_sort_entries.count(func.get()) != 0);
   }
   if (!separate_vf_) {
     for (const auto& name : used_simt_functions_) stream_ << GenerateSimtFunction(simt_functions_.at(name));
@@ -1167,7 +1183,7 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
   }
 }
 
-void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
+void PTOCodegen::GenerateFunction(const FunctionPtr& func, bool native_sort_entry) {
   if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
   }
@@ -1776,7 +1792,9 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
       stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<cube>}";
       break;
     case ir::FunctionType::AIV:
-      stream_ << " attributes {pto.kernel_kind = #pto.kernel_kind<vector>}";
+      // The native ABI needs an entry marker for PTOAS to package a launch stub.
+      stream_ << " attributes {" << (native_sort_entry ? "pto.kernel, " : "")
+              << "pto.kernel_kind = #pto.kernel_kind<vector>}";
       break;
     default:
       // Other function types like InCore are not expected here and have no kernel_kind.

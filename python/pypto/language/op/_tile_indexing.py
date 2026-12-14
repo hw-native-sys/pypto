@@ -25,6 +25,7 @@ from pypto.pypto_core.ir import (
 
 from ..typing import Scalar, Tensor, Tile
 from ._tile_common import _TensorT
+from ._utils import _normalize_intlike
 
 
 def scatter_update(input: Tile, *args: Any, **kwargs: Any) -> Tile:
@@ -74,6 +75,77 @@ def sort32(src: Tile, idx: Tile, *, tmp: Tile | None = None) -> Tile:
     """
     call_expr = _ir_ops.sort32(src.unwrap(), idx.unwrap(), tmp=None if tmp is None else tmp.unwrap())
     return Tile(expr=call_expr)
+
+
+def vbitsort(src: Tile, idx: Tile, repeat_times: int | Scalar) -> Tile:
+    """Sort complete groups of 32 values on the A5 native VPTO backend.
+
+    Args:
+        src: Single-row, row-major FP16 or FP32 Vec tile.
+        idx: UINT32 Vec tile with the same shape. Each index travels with its value.
+        repeat_times: Scalar group count in [1, 255]. Both inputs must contain
+            at least ``32 * repeat_times`` valid elements.
+
+    Returns:
+        New tile with the source dtype and a valid prefix of
+        ``32 * repeat_times`` 8-byte value/index pairs.
+    """
+    repeats = repeat_times.unwrap() if isinstance(repeat_times, Scalar) else repeat_times
+    return Tile(expr=_ir_ops.vbitsort(src.unwrap(), idx.unwrap(), repeats))
+
+
+def vmrgsort4(
+    src0: Tile,
+    src1: Tile,
+    src2: Tile,
+    src3: Tile,
+    count: int | Scalar,
+    config: int | Scalar,
+    valid_cols: int | Scalar,
+    offsets: Sequence[int | Scalar] | None = None,
+    *,
+    out_cols: int,
+) -> Tile:
+    """Merge sorted runs on the A5 native VPTO backend.
+
+    Args:
+        src0: First run tile, a single-row FP16 or FP32 Vec tile.
+        src1: Second run tile, with the same dtype.
+        src2: Third run tile, or ``src0`` when the channel is disabled.
+        src3: Fourth run tile, or ``src0`` when the channel is disabled.
+        count: Scalar with four 16-bit run lengths in 8-byte pairs,
+            starting at bit 0 for channel 0.
+        config: Scalar with a repeat count of 1–255 in bits 0–7,
+            channel mask 0x3, 0x7, or 0xf in bits 8–11, and an optional
+            stop-on-exhaustion bit at bit 12. Leave higher bits at zero.
+        valid_cols: Pair-aligned output prefix guaranteed to be written,
+            measured in FP16 or FP32 storage elements. Exhaustion can shorten
+            this prefix. The op has no consumed-length result.
+        offsets: Four pair-aligned offsets in the source tiles, measured in
+            storage elements. Scalars address the original tiles directly,
+            so multiple channels can share the same backing tile.
+        out_cols: Pair-aligned output allocation in storage elements, large
+            enough for all enabled runs across all repeats.
+
+    Returns:
+        New single-row tile containing the merged pairs.
+    """
+    packed_count = count.unwrap() if isinstance(count, Scalar) else count
+    packed_config = config.unwrap() if isinstance(config, Scalar) else config
+    cols = valid_cols.unwrap() if isinstance(valid_cols, Scalar) else valid_cols
+    return Tile(
+        expr=_ir_ops.vmrgsort4(
+            src0.unwrap(),
+            src1.unwrap(),
+            src2.unwrap(),
+            src3.unwrap(),
+            packed_count,
+            packed_config,
+            cols,
+            _normalize_intlike(offsets) if offsets is not None else None,
+            out_cols=out_cols,
+        )
+    )
 
 
 def gather(src: Tile, indices: Tile, tmp: Tile) -> Tile:

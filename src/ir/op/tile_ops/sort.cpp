@@ -19,7 +19,9 @@
  */
 
 #include <any>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +35,7 @@
 #include "pypto/ir/memory_space.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/tile_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/ir/op/sort_utils.h"
@@ -279,6 +282,181 @@ REGISTER_OP("tile.mrgsort_format1")
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTileMrgSort1Type(args, kwargs, "tile.mrgsort_format1");
     });
+
+namespace {
+
+constexpr int64_t kSortBlock = 32;
+constexpr int64_t kMaxSortRepeats = 255;
+constexpr int64_t kPairBytes = 8;
+constexpr uint64_t kMergeRepeatMask = 0xff;
+constexpr uint64_t kMergeChannelMask = 0xf;
+constexpr uint64_t kMergeConfigMask = 0x1fff;
+
+void CheckNativeSortRow(const TileTypePtr& tile, const Span& span) {
+  CHECK_SPAN(tile && tile->shape_.size() == 2, span) << "Native sort requires single-row Vec tiles";
+  auto view = tile_view_semantics::GetEffectiveTileView(*tile);
+  CHECK_SPAN(ProveValidExtentEqual(tile->shape_[0], MakeIndexConst(1, span)) == ProofResult::kTrue &&
+                 view.blayout == TileLayout::row_major && view.slayout == TileLayout::none_box &&
+                 tile->memory_space_.value_or(MemorySpace::Vec) == MemorySpace::Vec,
+             span)
+      << "Native sort requires single-row, unboxed row-major Vec tiles";
+}
+
+void CheckNativeSortScalar(const ExprPtr& expr, const char* field, bool packed = false) {
+  auto scalar = As<ScalarType>(expr->GetType());
+  CHECK_SPAN(scalar && (scalar->dtype_.IsInt() || scalar->dtype_ == DataType::INDEX) &&
+                 (!packed || scalar->dtype_.GetBit() == 64),
+             expr->span_)
+      << field << (packed ? " must be a 64-bit integer scalar" : " must be an integer scalar");
+}
+
+TypePtr DeduceVbitsortType(const std::vector<ExprPtr>& args,
+                           const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  CHECK(args.size() == 3) << "tile.vbitsort requires src, idx and repeat_times";
+  auto src = As<TileType>(args[0]->GetType());
+  auto idx = As<TileType>(args[1]->GetType());
+  CheckNativeSortRow(src, args[0]->span_);
+  CheckNativeSortRow(idx, args[1]->span_);
+  CHECK_SPAN(idx->dtype_ == DataType::UINT32, args[1]->span_) << "tile.vbitsort requires UINT32 indices";
+  CheckNativeSortScalar(args[2], "repeat_times");
+  auto result = As<TileType>(DeduceTileSort32Type({args[0], args[1]}, kwargs, "tile.vbitsort"));
+  const auto pair_cols = kPairBytes / static_cast<int64_t>(src->dtype_.GetByte());
+  const auto repeat = As<ConstInt>(args[2]);
+  auto view = tile_view_semantics::GetEffectiveTileView(*result);
+  if (repeat) {
+    CHECK_SPAN(repeat->value_ >= 1 && repeat->value_ <= kMaxSortRepeats, repeat->span_)
+        << "tile.vbitsort requires repeat_times in [1, 255]";
+    const auto input_cols = repeat->value_ * kSortBlock;
+    for (const auto& operand : {src, idx}) {
+      const auto cols = As<ConstInt>(GetValidShape(operand).back());
+      CHECK_SPAN(!cols || input_cols <= cols->value_, repeat->span_)
+          << "tile.vbitsort repeat_times exceeds an input's valid width";
+    }
+    view.valid_shape[1] = MakeIndexConst(input_cols * pair_cols, repeat->span_);
+  } else {
+    // The instruction writes only the requested prefix, regardless of the
+    // physical capacity reserved by the memory planner.
+    const auto scale = MakeIndexConst(kSortBlock * pair_cols, args[2]->span_);
+    view.valid_shape[1] = MakeMul(args[2], scale, args[2]->span_);
+  }
+  return std::make_shared<TileType>(result->shape_, src->dtype_, std::nullopt, view);
+}
+
+TypePtr DeduceVmrgsort4Type(const std::vector<ExprPtr>& args,
+                            const std::vector<std::pair<std::string, std::any>>& kwargs) {
+  CHECK(args.size() == 8) << "tile.vmrgsort4 requires four sources, count, config, valid_cols and offsets";
+  auto src = As<TileType>(args[0]->GetType());
+  CheckNativeSortRow(src, args[0]->span_);
+  CHECK_SPAN(src->dtype_ == DataType::FP16 || src->dtype_ == DataType::FP32, args[0]->span_)
+      << "tile.vmrgsort4 requires FP16 or FP32 source tiles";
+  for (size_t i = 1; i < 4; ++i) {
+    auto other = As<TileType>(args[i]->GetType());
+    CheckNativeSortRow(other, args[i]->span_);
+    CHECK_SPAN(other->dtype_ == src->dtype_, args[i]->span_)
+        << "tile.vmrgsort4 requires matching source dtypes";
+  }
+  CheckNativeSortScalar(args[4], "count", /*packed=*/true);
+  CheckNativeSortScalar(args[5], "config", /*packed=*/true);
+  CheckNativeSortScalar(args[6], "valid_cols");
+  const auto offsets = As<MakeTuple>(args[7]);
+  CHECK_SPAN(offsets && offsets->elements_.size() == 4, args[7]->span_)
+      << "tile.vmrgsort4 offsets must be a tuple of four integer scalars";
+  const auto out_cols = GetKwarg<int>(kwargs, "out_cols");
+  const auto pair_cols = kPairBytes / static_cast<int64_t>(src->dtype_.GetByte());
+  for (const auto& offset : offsets->elements_) {
+    CheckNativeSortScalar(offset, "source offset");
+    const auto constant = As<ConstInt>(offset);
+    CHECK_SPAN(!constant || (constant->value_ >= 0 && constant->value_ % pair_cols == 0), offset->span_)
+        << "tile.vmrgsort4 source offsets must be nonnegative and pair-aligned";
+  }
+  CHECK_SPAN(out_cols > 0 && out_cols % pair_cols == 0, args[0]->span_)
+      << "tile.vmrgsort4 out_cols must have capacity for a whole number of 8-byte pairs";
+  const auto valid_cols = As<ConstInt>(args[6]);
+  CHECK_SPAN(!valid_cols || (valid_cols->value_ >= 0 && valid_cols->value_ <= out_cols &&
+                             valid_cols->value_ % pair_cols == 0),
+             args[6]->span_)
+      << "tile.vmrgsort4 valid_cols must be pair-aligned and within out_cols";
+  if (const auto config = As<ConstInt>(args[5])) {
+    const auto bits = static_cast<uint64_t>(config->value_);
+    const auto repeats = bits & kMergeRepeatMask;
+    const auto channels = (bits >> 8) & kMergeChannelMask;
+    CHECK_SPAN((bits & ~kMergeConfigMask) == 0 && repeats != 0 &&
+                   (channels == 0x3 || channels == 0x7 || channels == 0xf),
+               config->span_)
+        << "tile.vmrgsort4 config requires repeat_times in [1, 255], channel mask 0x3, 0x7 or 0xf "
+           "and zero reserved bits";
+    if (const auto count = As<ConstInt>(args[4])) {
+      std::array<int64_t, 4> run_cols{};
+      int64_t group_cols = 0;
+      for (size_t i = 0; i < run_cols.size(); ++i) {
+        if (!(channels & (1U << i))) continue;
+        const auto length = static_cast<int64_t>((static_cast<uint64_t>(count->value_) >> (16 * i)) & 0xffff);
+        CHECK_SPAN(length > 0, count->span_) << "tile.vmrgsort4 active run length must be positive";
+        run_cols[i] = length * pair_cols;
+        group_cols += run_cols[i];
+      }
+      const auto written_cols = group_cols * static_cast<int64_t>(repeats);
+      CHECK_SPAN(written_cols <= out_cols && (!valid_cols || valid_cols->value_ <= written_cols),
+                 count->span_)
+          << "tile.vmrgsort4 merge footprint must fit out_cols and cover valid_cols";
+      // Each active pointer starts at its run in the first group. The
+      // instruction advances it by one packed group for each later repeat.
+      for (size_t i = 0; i < run_cols.size(); ++i) {
+        if (run_cols[i] == 0) continue;
+        const auto cols = As<ConstInt>(GetValidShape(As<TileType>(args[i]->GetType())).back());
+        const auto offset = As<ConstInt>(offsets->elements_[i]);
+        const auto footprint = run_cols[i] + written_cols - group_cols;
+        CHECK_SPAN(
+            !cols || (footprint <= cols->value_ && (!offset || offset->value_ <= cols->value_ - footprint)),
+            count->span_)
+            << "tile.vmrgsort4 repeated runs must fit their source tile views";
+      }
+    }
+  }
+  std::vector<ExprPtr> shape{src->shape_[0], MakeIndexConst(out_cols, args[0]->span_)};
+  TileView view;
+  // Exhaustion can shorten the written prefix. The caller provides a safe
+  // logical extent, separately from the full worst-case storage capacity.
+  view.valid_shape = {shape[0], args[6]};
+  InheritTileViewLayout(view, src);
+  return std::make_shared<TileType>(shape, src->dtype_, std::nullopt, view);
+}
+
+}  // namespace
+
+REGISTER_OP("tile.vbitsort")
+    .set_op_category("TileOp")
+    .set_description("A5 native 32-element block sort with an explicit repeat count")
+    .add_argument("src", "Single-row FP16 or FP32 value tile")
+    .add_argument("idx", "Single-row UINT32 index tile")
+    .add_argument("repeat_times", "Number of complete 32-element groups")
+    .set_input_memory(0, MemorySpace::Vec)
+    .set_input_memory(1, MemorySpace::Vec)
+    .set_output_memory(MemorySpace::Vec)
+    .not_inplace_safe()
+    .functional_execution_memory_access()
+    .f_deduce_type(DeduceVbitsortType);
+
+REGISTER_OP("tile.vmrgsort4")
+    .set_op_category("TileOp")
+    .set_description("A5 native merge of up to four runs with packed scalar controls")
+    .add_argument("src0", "First sorted run tile")
+    .add_argument("src1", "Second sorted run tile")
+    .add_argument("src2", "Third sorted run tile")
+    .add_argument("src3", "Fourth sorted run tile")
+    .add_argument("count", "Four packed 16-bit tuple counts")
+    .add_argument("config", "Packed repeat count, channel mask and exhaustion bit")
+    .add_argument("valid_cols", "Initialized output prefix in storage elements")
+    .add_argument("offsets", "Four scalar source offsets in storage elements")
+    .set_attr<int>("out_cols")
+    .set_input_memory(0, MemorySpace::Vec)
+    .set_input_memory(1, MemorySpace::Vec)
+    .set_input_memory(2, MemorySpace::Vec)
+    .set_input_memory(3, MemorySpace::Vec)
+    .set_output_memory(MemorySpace::Vec)
+    .not_inplace_safe()
+    .functional_execution_memory_access()
+    .f_deduce_type(DeduceVmrgsort4Type);
 
 }  // namespace ir
 }  // namespace pypto
