@@ -105,7 +105,12 @@ jobs:
           checkout-path: daily-a5-checkout
           suite: st-a5-daily
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: daily-a5-checkout
 
   qwen3-perf:
     # Qwen3-14B decode performance monitoring (moved out of per-PR ci.yml).

@@ -179,31 +179,54 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     assert env["PTOAS_ROOT"] == str(empty_ptoas) and empty_ptoas.is_dir()
     assert env["PATH"].split(":") == [str(toolchain_bin), "/usr/bin", "/bin"]
 
-    # Legacy pre-opaque-pointer clang on PATH is masked via a symlink shim when no modern clang exists.
+    # Multiple legacy pre-opaque-pointer clang dirs on PATH are all masked when no modern clang exists.
     legacy_bin = tmp_path / "legacy-bin"
-    legacy_bin.mkdir()
-    bad_clang = legacy_bin / "clang"
-    bad_clang.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    bad_clang.chmod(0o755)
-    helper_tool = legacy_bin / "helper-tool"
-    helper_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    helper_tool.chmod(0o755)
+    legacy_bin_2 = tmp_path / "legacy-bin-2"
+    for idx, d in enumerate((legacy_bin, legacy_bin_2), 1):
+        d.mkdir()
+        bad_clang = d / "clang"
+        bad_clang.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        bad_clang.chmod(0o755)
+        helper_tool = d / f"helper-tool-{idx}"
+        helper_tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        helper_tool.chmod(0o755)
     monkeypatch.setattr(run_suite.glob, "glob", lambda _pat: [])
     probed_path, created = run_suite._probe_opaque_pointer_clang_path(
-        {"PATH": str(legacy_bin)}, temp_root=tmp_path
+        {"PATH": f"{legacy_bin}:{legacy_bin_2}"}, temp_root=tmp_path
     )
-    assert len(created) == 1
-    assert not (Path(probed_path) / "clang").exists()
-    assert (Path(probed_path) / "helper-tool").is_symlink()
+    assert len(created) == 2
+    probed_dirs = [Path(p) for p in probed_path.split(":")]
+    assert all(not (d / "clang").exists() for d in probed_dirs)
+    assert (probed_dirs[0] / "helper-tool-1").is_symlink()
+    assert (probed_dirs[1] / "helper-tool-2").is_symlink()
 
     sim_plan = run_suite.build_suite_plan(SUITES["ut-ptoas-sim"], tmp_path / "sim-out")
     assert [step["stage"] for step in sim_plan["commands"]] == ["prebuild", "execute"]
     assert sim_plan["commands"][0]["name"] == "verify_sim_toolchain"
 
+    # Prebuild vpto_reg_extended writes its full transcript to reg/build.log.
+    reg_cwd = tmp_path / "reg-cwd"
+    _write(
+        reg_cwd / "tests/st/runtime/vpto/test_reg_extended_onboard.py",
+        'print("extended-reg build line 1")\nprint("extended-reg build line 2")\n',
+    )
+    _write(reg_cwd / "test_dummy.py", "def test_ok(): pass\n")
+    reg_spec = SuiteSpec(
+        name="test-reg-log",
+        tier="pr",
+        platform="host",
+        targets=("test_dummy.py",),
+        prebuild_hooks=("vpto_reg_extended",),
+    )
+    reg_out = tmp_path / "reg-out"
+    assert run_suite.execute_suite(reg_spec, reg_out, cwd=reg_cwd) == 0
+    assert "extended-reg build line 2" in (reg_out / "reg" / "build.log").read_text(encoding="utf-8")
+
     dist_plan = run_suite.build_suite_plan(SUITES["st-a5-dist-optin"], tmp_path / "dist-out")
     assert dist_plan["env"]["ASCEND_PROCESS_LOG_PATH"] == str((tmp_path / "dist-out").resolve() / "ascend")
 
-    # Verify run-ci-suite/action.yml rejects path traversal and enforces DEVICE_ID on 'runner'.
+    # Verify run-ci-suite/action.yml rejects path traversal, enforces DEVICE_ID on 'runner',
+    # and purges stale report files without marking report_ready when failing pre-execution.
     action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
     meta_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "meta")
     exec_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "execute")
@@ -226,11 +249,17 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     assert bad_meta.returncode != 0 and "checkout-relative" in bad_meta.stdout
 
     (tmp_path / "activate.sh").touch()
+    stale_out = tmp_path / "build/ci/st-a2a3-shard-a"
+    _write(stale_out / "junit.xml", "<testsuite/>\n")
+    _write(stale_out / "timings.json", "{}\n")
+    exec_gh_out = tmp_path / "exec_gh_output"
+    exec_gh_out.touch()
     missing_dev = subprocess.run(
         ["bash", "-c", exec_script],
         cwd=tmp_path,
         env={
             **os.environ,
+            "GITHUB_OUTPUT": str(exec_gh_out),
             "SUITE_NAME": "st-a2a3-shard-a",
             "OUTPUT_DIR": "build/ci/st-a2a3-shard-a",
             "TASK_SUBMIT_DEVICE_IN": "runner",
@@ -242,6 +271,9 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
         check=False,
     )
     assert missing_dev.returncode != 0 and "DEVICE_ID is empty" in missing_dev.stdout
+    assert not (stale_out / "junit.xml").exists()
+    assert not (stale_out / "timings.json").exists()
+    assert "report_ready=true" not in exec_gh_out.read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":

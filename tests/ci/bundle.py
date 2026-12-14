@@ -44,19 +44,39 @@ def clear_report_bundle(out_dir: Path) -> None:
 
 
 def run_streaming_command(
-    cmd: Sequence[str], *, env: dict[str, str], cwd: Path | None = None, tail_lines: int = 400
+    cmd: Sequence[str],
+    *,
+    env: dict[str, str],
+    cwd: Path | None = None,
+    tail_lines: int = 400,
+    transcript_path: Path | None = None,
 ) -> tuple[int, str, float]:
     """Stream subprocess stdout/stderr to ``sys.stdout`` and return ``(code, tail, elapsed_sec)``."""
     start, tail = time.monotonic(), deque[str](maxlen=tail_lines)
-    with subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace"
-    ) as proc:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                tail.append(line)
-        code = proc.wait()
+    if transcript_path is not None:
+        transcript_path.parent.mkdir(parents=True, exist_ok=True)
+    log_fh = transcript_path.open("w", encoding="utf-8") if transcript_path is not None else None
+    try:
+        with subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+        ) as proc:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    sys.stdout.flush()
+                    if log_fh is not None:
+                        log_fh.write(line)
+                    tail.append(line)
+            code = proc.wait()
+    finally:
+        if log_fh is not None:
+            log_fh.close()
     return code, "".join(tail), round(max(0.0, time.monotonic() - start), 3)
 
 

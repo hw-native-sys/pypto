@@ -1314,9 +1314,19 @@ runs:
           torch_npu_inputs="$(python -c 'import importlib.metadata as m; print(" ".join(f"{n}=={m.version(n)}" for n in ("torch", "torch-npu", "nanobind", "cmake", "ninja")))')"
           torch_npu_inputs_id="$(printf '%s' "$torch_npu_inputs" | sha256sum | cut -c1-12)"
           _tn_cann="$(basename "$(readlink -f "${CANN_ROOT:-}")" 2>/dev/null || echo unknown)"
-          _tn_cann_info="$(ls "${CANN_ROOT:-}"/*-linux/ascend_toolkit_install.info 2>/dev/null | head -1)"
+          _tn_cann_info=""
+          for _cand in "${CANN_ROOT:-}"/*-linux/ascend_toolkit_install.info; do
+            if [ -f "$_cand" ]; then
+              _tn_cann_info="$_cand"
+              break
+            fi
+          done
+          _tn_cache_ready="$cache_ready"
           if [ -n "$_tn_cann_info" ]; then
             _tn_cann="$_tn_cann-$(sha256sum "$_tn_cann_info" | cut -c1-12)"
+          else
+            echo "::warning::CANN install metadata not found under ${CANN_ROOT:-} — _torch_npu wheel cache disabled"
+            _tn_cache_ready=false
           fi
           torch_npu_key="torch-npu-${pypto_tree}-${simpler_tree}-${abi_tag}-${toolchain_id}-${_tn_cann}-g${debug_level}-t${torch_npu_inputs_id}-e${cache_epoch}"
           torch_npu_slot="$wheel_cache/$torch_npu_key"
@@ -1346,12 +1356,14 @@ runs:
           }
 
           ensure_torch_npu_slot() {  # <slot-dir>
-            [ "$cache_ready" = true ] || return 1
+            [ "$_tn_cache_ready" = true ] || return 1
             [ -f "$1/.ok" ] && return 0
             _lock="$wheel_cache/.lock-$(basename "$1")"
-            touch "$_lock" 2>/dev/null || return 1
-            exec 9>"$_lock"
-            if ! flock -w 1800 9; then
+            exec 8>&- 2>/dev/null || true
+            ( : >"$_lock" ) 2>/dev/null || return 1
+            exec 8>"$_lock" || return 1
+            if ! flock -w 1800 8; then
+              exec 8>&- 2>/dev/null || true
               echo "::warning::wheel cache: lock wait timed out for $(basename "$1")"
               return 1
             fi
@@ -1359,11 +1371,12 @@ runs:
               _old_umask="$(umask)"
               umask 000
               _stage="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pypto-tnpu-stage-XXXXXX")" ||
-                { umask "$_old_umask"; flock -u 9; return 1; }
+                { umask "$_old_umask"; flock -u 8; exec 8>&- 2>/dev/null || true; return 1; }
               if ! build_torch_npu_so "$_stage" "${WHEEL_BUILD_PARALLEL_LEVEL:-${CMAKE_BUILD_PARALLEL_LEVEL:-16}}"; then
                 rm -rf "$_stage"
                 umask "$_old_umask"
-                flock -u 9
+                flock -u 8
+                exec 8>&- 2>/dev/null || true
                 echo "::error::building pypto._torch_npu failed"
                 return 2
               fi
@@ -1378,7 +1391,8 @@ runs:
               rm -rf "$_stage"
               umask "$_old_umask"
             fi
-            flock -u 9
+            flock -u 8
+            exec 8>&- 2>/dev/null || true
             [ -f "$1/.ok" ]
           }
 

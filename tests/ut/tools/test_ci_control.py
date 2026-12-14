@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import yaml
 
+from tests.ci.suites import SUITES
+
 ROOT = Path(__file__).resolve().parents[3]
 REPO = "owner/repo"
 HEAD, BASE, MERGE = "a" * 40, "b" * 40, "c" * 40
@@ -3769,8 +3771,6 @@ printf '%s\\n' "$CMAKE_BUILD_PARALLEL_LEVEL" > "{tmp_path / "after_parallel"}"
 
 
 def test_self_hosted_cpu_migrations_and_parallelism():
-    from tests.ci.suites import SUITES  # noqa: PLC0415
-
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
 
     ut = jobs["unit-tests"]
@@ -3817,8 +3817,6 @@ def test_self_hosted_cpu_migrations_and_parallelism():
 
 
 def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
-    from tests.ci.suites import SUITES  # noqa: PLC0415
-
     full_jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
     daily_jobs = yaml.safe_load((ROOT / ".github/workflows/daily_ci.yml").read_text())["jobs"]
     a5_dist_jobs = yaml.safe_load((ROOT / ".github/workflows/ci-a5-distributed.yml").read_text())["jobs"]
@@ -3826,7 +3824,10 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
     suite_action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
 
     assert setup_action["inputs"]["with-torch-npu"]["default"] == "false"
-    assert suite_action["inputs"]["kill-orphaned-tasks"]["default"] == "false"
+    assert "kill-orphaned-tasks" not in suite_action["inputs"]
+    assert not any(
+        step.get("uses") == "./.github/actions/kill-orphaned-tasks" for step in suite_action["runs"]["steps"]
+    )
     for step in suite_action["runs"]["steps"]:
         if "run" in step:
             assert "${{" not in step["run"], f"Untrusted expression interpolation in {step.get('name')}"
@@ -3865,10 +3866,19 @@ def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
     for label, (job, suites, expected_dev, expect_kill) in expected_job_suites.items():
         suite_steps = [s["with"] for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
         assert [s["suite"] for s in suite_steps] == suites, label
+        checkout_paths = {cfg["checkout-path"] for cfg in suite_steps}
+        assert len(checkout_paths) == 1, label
         for cfg in suite_steps:
             assert cfg["suite"] in SUITES
             assert cfg.get("task-submit-device") == expected_dev, label
-            assert (cfg.get("kill-orphaned-tasks") == "true") is expect_kill, label
+            assert "kill-orphaned-tasks" not in cfg, label
+        kill_steps = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+        if expect_kill:
+            assert len(kill_steps) == 1, label
+            assert kill_steps[0].get("if") == "always()", label
+            assert kill_steps[0]["with"] == {"checkout-path": next(iter(checkout_paths))}, label
+        else:
+            assert not kill_steps, label
 
     st_direct_setup = next(
         s

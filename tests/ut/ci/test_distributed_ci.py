@@ -33,7 +33,11 @@ def test_distributed_job_routes_and_propagates_failure(
     assert inputs["suite"] == "st-a5-dist-optin"
     assert inputs["task-submit-device"] == "auto"
     assert inputs["placeholder-if-missing"] == "tests/st/distributed/test_l3_urma_async.py"
-    assert inputs["kill-orphaned-tasks"] == "true"
+    assert "kill-orphaned-tasks" not in inputs
+    kill_steps = [s for s in steps if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+    assert len(kill_steps) == 1
+    assert kill_steps[0].get("if") == "always()"
+    assert kill_steps[0]["with"] == {"checkout-path": "a5-dist-checkout"}
 
     action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
     execute_script = next(s["run"] for s in action["runs"]["steps"] if s.get("id") == "execute")
@@ -49,6 +53,7 @@ def test_distributed_job_routes_and_propagates_failure(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     log = tmp_path / "commands.log"
+    pytest_args_file = tmp_path / "pytest_args.txt"
     python_wrapper = bin_dir / "python"
     python_wrapper.write_text(
         "#!/bin/bash\n"
@@ -62,11 +67,18 @@ def test_distributed_job_routes_and_propagates_failure(
     pytest_stub = tmp_path / "site" / "pytest.py"
     pytest_stub.parent.mkdir()
     pytest_stub.write_text(
-        "import os, subprocess, sys\n"
-        "if any(a.startswith('--device-workers=') for a in sys.argv[1:]):\n"
+        "import os, pathlib, subprocess, sys\n"
+        "args = sys.argv[1:]\n"
+        "pathlib.Path(os.environ['PYTEST_ARGS_FILE']).write_text('\\n'.join(args) + '\\n')\n"
+        "opts = {k: v for a in args if '=' in a and a.startswith('--') for k, v in [a.split('=', 1)]}\n"
+        "if '--device-workers' in opts:\n"
+        "    cards = int(opts['--device-workers']) * int(opts.get('--cards-per-worker', '1'))\n"
+        "    dev = opts.get('--task-submit-device', 'auto')\n"
+        "    q_to = opts.get('--task-queue-timeout', '3600')\n"
+        "    m_to = opts.get('--task-max-time', '1800')\n"
         "    res = subprocess.run(\n"
-        "        ['task-submit', '--device', 'auto', '--device-num', '2', "
-        "'--timeout', '3600', '--max-time', '1800', '--run', ' '.join(sys.argv[1:])],\n"
+        "        ['task-submit', '--device', dev, '--device-num', str(cards), "
+        "'--timeout', q_to, '--max-time', m_to, '--run', ' '.join(args)],\n"
         "        check=False,\n"
         "    )\n"
         "    raise SystemExit(res.returncode)\n"
@@ -87,6 +99,7 @@ def test_distributed_job_routes_and_propagates_failure(
             "PYTHONPATH": f"{pytest_stub.parent}:{ROOT}",
             "GITHUB_WORKSPACE": str(tmp_path),
             "COMMAND_LOG": str(log),
+            "PYTEST_ARGS_FILE": str(pytest_args_file),
             "SUITE_NAME": inputs["suite"],
             "OUTPUT_DIR": f"build/ci/{inputs['suite']}",
             "TASK_SUBMIT_DEVICE_IN": inputs["task-submit-device"],
@@ -99,6 +112,10 @@ def test_distributed_job_routes_and_propagates_failure(
     assert result.returncode == exit_code, result.stdout + result.stderr
     executed = log.read_text()
     if has_suite:
+        pytest_argv = pytest_args_file.read_text().splitlines()
+        assert "--device-workers=1" in pytest_argv
+        assert "--cards-per-worker=2" in pytest_argv
+        assert "--task-submit-device=auto" in pytest_argv
         assert "python -m tests.ci.run_suite --suite st-a5-dist-optin" in executed
         assert "task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800" in executed
         assert "tests/st/distributed/test_l3_urma_async.py" in executed

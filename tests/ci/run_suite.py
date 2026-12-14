@@ -68,13 +68,14 @@ def _prebuild_hook_command(hook: str, out_dir: Path, python_exe: str) -> list[st
             str(out_dir / "reg"),
         ]
     if hook == "verify_sim_toolchain":
-        return [
-            python_exe,
-            "-c",
-            "import shutil, simpler_setup, subprocess; "
-            "assert shutil.which('g++-15'), 'g++-15 not found on PATH'; "
-            "subprocess.run(['g++-15', '--version'], check=True)",
-        ]
+        script = "; ".join(
+            (
+                "import shutil, simpler_setup, subprocess",
+                "assert shutil.which('g++-15'), 'g++-15 not found on PATH'",
+                "subprocess.run(['g++-15', '--version'], check=True)",
+            )
+        )
+        return [python_exe, "-c", script]
     raise ValueError(f"Unknown prebuild hook {hook!r}")
 
 
@@ -302,15 +303,31 @@ def _probe_opaque_pointer_clang_path(
                 return f"{wrap_dir}:{raw_path}" if raw_path else str(wrap_dir), [wrap_dir]
             shutil.rmtree(wrap_dir, ignore_errors=True)
 
-    if not cur:
-        return raw_path, []
-    bad_real = os.path.realpath(os.path.dirname(cur))
-    shim_dir = Path(tempfile.mkdtemp(prefix="pypto-no-legacy-clang-", dir=base_tmp))
-    for entry in os.listdir(bad_real):
-        if entry != "clang":
-            os.symlink(os.path.join(bad_real, entry), shim_dir / entry)
-    parts = [str(shim_dir) if p and os.path.realpath(p) == bad_real else p for p in raw_path.split(":")]
-    return ":".join(dict.fromkeys(p for p in parts if p)), [shim_dir]
+    working_path = raw_path
+    shim_dirs: list[Path] = []
+    seen_bad: set[str] = set()
+    while True:
+        found_clang = shutil.which("clang", path=working_path)
+        if not found_clang:
+            return working_path, shim_dirs
+        probe_env = {**env, "PATH": working_path}
+        if _clang_supports_opaque_ptr(found_clang, probe_env):
+            return working_path, shim_dirs
+        bad_real = os.path.realpath(os.path.dirname(found_clang))
+        if bad_real in seen_bad:
+            parts = [p for p in working_path.split(":") if p and os.path.realpath(p) != bad_real]
+            working_path = ":".join(dict.fromkeys(parts))
+            continue
+        seen_bad.add(bad_real)
+        shim_dir = Path(tempfile.mkdtemp(prefix="pypto-no-legacy-clang-", dir=base_tmp))
+        shim_dirs.append(shim_dir)
+        for entry in os.listdir(bad_real):
+            if entry != "clang":
+                os.symlink(os.path.join(bad_real, entry), shim_dir / entry)
+        parts = [
+            str(shim_dir) if p and os.path.realpath(p) == bad_real else p for p in working_path.split(":")
+        ]
+        working_path = ":".join(dict.fromkeys(p for p in parts if p))
 
 
 def execute_suite(
@@ -338,7 +355,7 @@ def execute_suite(
     base_env = _build_subprocess_env(plan["env"])
     cleanup_dirs: list[Path] = []
     if suite.platform in ("host", "codegen") and not suite.require_ptoas:
-        empty_ptoas = resolved_out / ".empty_ptoas"
+        empty_ptoas = Path(tempfile.mkdtemp(prefix="pypto-empty-ptoas-"))
         _isolate_no_ptoas_env(base_env, empty_ptoas)
         cleanup_dirs.append(empty_ptoas)
     elif suite.name == "ut-ptoas":
@@ -358,10 +375,20 @@ def execute_suite(
                 stage_env["PYPTO_CI_DIAGNOSTICS_JSON"] = str(resolved_out / "diagnostics.json")
             print(f"[ci:{suite.name}] Stage '{stage}': {step['shell']}", flush=True)
             stage_t0 = time.monotonic()
+            transcript = (
+                resolved_out / "reg" / "build.log"
+                if stage == "prebuild" and step.get("name") == "vpto_reg_extended"
+                else None
+            )
             try:
-                code, output, elapsed = run_streaming_command(cmd, env=stage_env, cwd=cwd or _REPO_ROOT)
+                code, output, elapsed = run_streaming_command(
+                    cmd, env=stage_env, cwd=cwd or _REPO_ROOT, transcript_path=transcript
+                )
             except OSError as exc:
                 code, output = 127, f"{type(exc).__name__}: {exc}"
+                if transcript is not None:
+                    transcript.parent.mkdir(parents=True, exist_ok=True)
+                    transcript.write_text(output + "\n", encoding="utf-8")
                 elapsed = round(max(0.0, time.monotonic() - stage_t0), 3)
             bucket = stage if stage in stage_sec else "execute"
             stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)

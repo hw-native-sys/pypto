@@ -157,7 +157,12 @@ jobs:
           task-submit-device: auto
           placeholder-if-missing: tests/st/distributed/test_l3_urma_async.py
           artifact-name: a5-distributed-${{ github.run_id }}-${{ github.run_attempt }}
-          kill-orphaned-tasks: 'true'
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: a5-dist-checkout
 
   result:
     concurrency:

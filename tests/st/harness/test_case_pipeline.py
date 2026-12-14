@@ -195,8 +195,11 @@ def test_shared_case_default_compile(case_run, test_config, request):
         or request.config.getoption("--prepared-cases") is not None
     ):
         assert case_run.work_dir is not None
-        assert case_run.work_dir.name.endswith("@buffer_ir")
-        assert (case_run.work_dir / "buffer_ir.msgpack").exists()
+        compiled_dir = (
+            case_run.work_dir.parent.parent if case_run.work_dir.parent.name == "runs" else case_run.work_dir
+        )
+        assert compiled_dir.name.endswith("@buffer_ir")
+        assert (compiled_dir / "buffer_ir.msgpack").exists()
 
 
 @pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS, enable_buffer_ir=False)
@@ -216,8 +219,11 @@ def test_shared_case_compile_override(case_run, test_config, test_runner, reques
         or request.config.getoption("--prepared-cases") is not None
     ):
         assert case_run.work_dir is not None
-        assert case_run.work_dir.name.endswith("@ptoas")
-        assert not (case_run.work_dir / "buffer_ir.msgpack").exists()
+        compiled_dir = (
+            case_run.work_dir.parent.parent if case_run.work_dir.parent.name == "runs" else case_run.work_dir
+        )
+        assert compiled_dir.name.endswith("@ptoas")
+        assert not (compiled_dir / "buffer_ir.msgpack").exists()
 
 
 @pytest.mark.compile(memory_planner="dsa-rp")

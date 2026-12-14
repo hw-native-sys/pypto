@@ -841,7 +841,6 @@ jobs:
           checkout-path: st-checkout
           suite: st-a2a3-shard-a
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
 
       - name: Run A2/A3 isolated-process system tests
         timeout-minutes: 30
@@ -850,7 +849,12 @@ jobs:
           checkout-path: st-checkout
           suite: st-a2a3-isolated
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: st-checkout
 
   system-tests-direct:
     # Balanced complement of `system-tests` (with cached `pypto._torch_npu`):
@@ -941,7 +945,6 @@ jobs:
           checkout-path: st-direct-checkout
           suite: st-a2a3-shard-b
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
 
       - name: Run A2/A3 Torch-NPU kernel suite
         timeout-minutes: 30
@@ -950,7 +953,6 @@ jobs:
           checkout-path: st-direct-checkout
           suite: st-a2a3-torch-npu
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
 
       - name: Checkout CANN SHMEM for the Torch symmetric-memory backend
         uses: actions/checkout@v4
@@ -1101,7 +1103,6 @@ jobs:
           checkout-path: dist-checkout
           suite: st-a2a3-dist
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
 
       - name: Run A2/A3 multi-card system tests
         timeout-minutes: 30
@@ -1110,7 +1111,12 @@ jobs:
           checkout-path: dist-checkout
           suite: st-a2a3-multicard
           task-submit-device: runner
-          kill-orphaned-tasks: 'true'
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: dist-checkout
 
   pypto-lib-compile:
     # Compile selected DeepSeek and Qwen operator cases without device execution.
@@ -1521,7 +1527,12 @@ jobs:
           suite: st-a5-onboard
           task-submit-device: auto
           retention-days: '14'
-          kill-orphaned-tasks: 'true'
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: a5-checkout
 
   system-tests-a5sim:
     # Host-native simulator coverage on the shared self-hosted CPU pool.

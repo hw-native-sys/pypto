@@ -1,9 +1,11 @@
 name: Run CI suite
 description: >-
-  Execute a declarative CI pytest suite via `python -m tests.ci.run_suite`,
+  Execute a declarative CI pytest suite via `python -m tests.ci.run_suite` and
   upload its standardized report bundle (`junit.xml`, `timings.json`, and any
-  diagnostic/runtime logs) on `always()`, and optionally clean up orphaned
-  `task-submit` device tasks for this job's checkout path.
+  diagnostic/runtime logs) on `always()`. Device jobs that allocate cards via
+  `task-submit` must keep `./.github/actions/kill-orphaned-tasks` as a separate
+  job-level `if: always()` step so an expired `timeout-minutes` on this suite
+  step cannot cancel orphan cleanup.
 
 inputs:
   checkout-path:
@@ -35,12 +37,6 @@ inputs:
     description: Artifact retention period in days.
     required: false
     default: '7'
-  kill-orphaned-tasks:
-    description: >-
-      When `'true'`, invoke `./.github/actions/kill-orphaned-tasks` on
-      `always()` after the suite finishes.
-    required: false
-    default: 'false'
   placeholder-if-missing:
     description: >-
       Optional checkout-relative file path; when non-empty and absent in the
@@ -89,9 +85,21 @@ runs:
         PLACEHOLDER_IF_MISSING: ${{ inputs.placeholder-if-missing }}
       run: |
         set -euo pipefail
+        rm -rf \
+          "$OUTPUT_DIR/junit.xml" \
+          "$OUTPUT_DIR/timings.json" \
+          "$OUTPUT_DIR/diagnostics.json" \
+          "$OUTPUT_DIR/collected.json" \
+          "$OUTPUT_DIR/ledger.json" \
+          "$OUTPUT_DIR/vf" \
+          "$OUTPUT_DIR/reg" \
+          "$OUTPUT_DIR/ascend"
         source activate.sh
         if [ -n "$PLACEHOLDER_IF_MISSING" ] && [ ! -f "$PLACEHOLDER_IF_MISSING" ]; then
           mkdir -p "$OUTPUT_DIR"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "report_ready=true" >> "$GITHUB_OUTPUT"
+          fi
           python -m pytest tests/lint/test_ci_placeholder.py -v \
             --junitxml="$OUTPUT_DIR/junit.xml"
           exit 0
@@ -107,13 +115,16 @@ runs:
         elif [ -n "$TASK_SUBMIT_DEVICE_IN" ]; then
           extra_args+=(--task-submit-device "$TASK_SUBMIT_DEVICE_IN")
         fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "report_ready=true" >> "$GITHUB_OUTPUT"
+        fi
         python -m tests.ci.run_suite \
           --suite "$SUITE_NAME" \
           --output-dir "$OUTPUT_DIR" \
           "${extra_args[@]}"
 
     - name: Upload suite report bundle
-      if: always() && (steps.execute.outcome == 'success' || steps.execute.outcome == 'failure')
+      if: always() && steps.execute.outputs.report_ready == 'true'
       uses: actions/upload-artifact@v4
       with:
         name: ${{ steps.meta.outputs.artifact_name }}
@@ -130,9 +141,3 @@ runs:
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.json
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.log
           ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/ascend/**
-
-    - name: Kill orphaned task-submit tasks
-      if: ${{ always() && inputs.kill-orphaned-tasks == 'true' }}
-      uses: ./.github/actions/kill-orphaned-tasks
-      with:
-        checkout-path: ${{ inputs.checkout-path }}

@@ -18,6 +18,7 @@ The harness package (``harness.core.test_runner``) lives under ``tests/st``; add
 that dir to ``sys.path`` so this device-free unit test can import it directly.
 """
 
+import dataclasses
 import importlib
 import json
 import os
@@ -34,6 +35,9 @@ import yaml
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
+
+from tests.ci import run_suite
+from tests.ci.suites import SUITES
 
 _ST_DIR = Path(__file__).resolve().parents[2] / "st"
 if str(_ST_DIR) not in sys.path:
@@ -584,23 +588,24 @@ def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkey
 def test_a5_workflow_runs_both_suites_in_one_allocation(
     tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
 ):
-    import dataclasses  # noqa: PLC0415
-
-    from tests.ci import run_suite  # noqa: PLC0415
-    from tests.ci.suites import SUITES  # noqa: PLC0415
-
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
     job = workflow["jobs"]["onboard-tests-a5"]
     (suite_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
     assert suite_step["with"]["suite"] == "st-a5-onboard"
     assert suite_step["with"]["task-submit-device"] == "auto"
-    assert suite_step["with"]["kill-orphaned-tasks"] == "true"
+    assert "kill-orphaned-tasks" not in suite_step["with"]
+    (kill_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+    assert kill_step.get("if") == "always()"
+    assert kill_step["with"] == {"checkout-path": "a5-checkout"}
 
     base_spec = SUITES["st-a5-onboard"]
     plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
     assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
 
-    # Run the registered st-a5-onboard execution contract through real pytest/xdist/forked.
+    # Exercise Stage 2 xdist/--forked task-submit dispatch end to end with a lightweight
+    # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
+    # are disabled here (covered by build_suite_plan above) and device_workers is scaled
+    # from 4 to 2 so local unit runs stay device- and build-free.
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
     (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
     (tmp_path / "vpto").mkdir()
