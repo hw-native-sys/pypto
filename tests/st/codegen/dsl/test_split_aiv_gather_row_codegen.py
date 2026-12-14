@@ -32,7 +32,6 @@ Unit coverage of (1) lives in
 guard that the admitted region survives all the way through PTO codegen.
 """
 
-import shutil
 from pathlib import Path
 
 import pytest
@@ -44,7 +43,6 @@ from pypto.runtime import RunConfig  # noqa: E402
 
 POOL_ROWS, HEAD_DIM = 16384, 512
 ROWS, HALF, Q_ROWS = 128, 64, 16
-DUMP_DIR = Path(__file__).resolve().parents[4] / "build_output" / "split_aiv_gather_row_codegen"
 
 
 @pl.jit
@@ -95,16 +93,15 @@ def test_per_lane_gather_row_lowers_to_split_aiv_kernels():
     assert "size=262144" in aic
 
 
-def test_per_lane_gather_row_compiles_to_pto():
+def test_per_lane_gather_row_compiles_to_pto(tmp_path: Path):
     """The lowered kernel survives PTO codegen and emits a .pto."""
-    if DUMP_DIR.exists():
-        shutil.rmtree(DUMP_DIR)
+    dump_dir = tmp_path / "split_aiv_gather_row_codegen"
 
     cfg = RunConfig(
         platform="a2a3",
         codegen_only=True,
         save_kernels=True,
-        save_kernels_dir=str(DUMP_DIR),
+        save_kernels_dir=str(dump_dir),
     )
     # PTO codegen writes the .pto before the downstream kernel-compilation step
     # (simpler_setup), which is absent in the codegen-only CI env. Capture any
@@ -122,9 +119,9 @@ def test_per_lane_gather_row_compiles_to_pto():
     except Exception as e:  # noqa: BLE001 - see comment above
         compile_error = e
 
-    ptos = sorted(DUMP_DIR.rglob("*.pto"))
+    ptos = sorted(dump_dir.rglob("*.pto"))
     assert ptos, (
-        f"codegen emitted no .pto under {DUMP_DIR} for a per-lane gather_row split_aiv region; "
+        f"codegen emitted no .pto under {dump_dir} for a per-lane gather_row split_aiv region; "
         f"compile raised before .pto materialized: {compile_error!r}"
     )
 
