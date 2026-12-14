@@ -585,7 +585,9 @@ class Checker : public IRVisitor {
     auto counted = As<ForStmt>(loop);
     auto trips = counted ? transform_utils::EvalConstTripCount(counted) : std::nullopt;
     if (trips && *trips == 0) return;
-    if (auto cond = As<WhileStmt>(loop); cond && facts_.ExitsAfterOneIteration(cond)) trips = 1;
+    if (auto cond = As<WhileStmt>(loop); cond && facts_.ExitsAfterOneIteration(cond)) {
+      trips = 1;
+    }
     // Scalar loads in loop conditions are already flattened into explicit
     // statements before the loop and on its back edge.
     loops_.emplace_back();
