@@ -416,10 +416,16 @@ On scalar GM accesses, `cache=pl.CachePolicy.DCACHE_BYPASS` selects `pto.ld_dev`
 and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` selects
 `pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
 
-A cached read can retain the old value after a bypass write to the same element. The compiler reports a
-subsequent cached read when it detects this sequence. A fence orders GM accesses but leaves the cached
-copy valid. For core-private data, use ordinary scalar accesses throughout. For a shared flag, use bypass
-for all accesses and order dependent operations with a GM fence.
+An ordinary read can leave a copy in DCache. A bypass write to the same element updates GM
+while the copy can still hold the old value. The compiler rejects a subsequent ordinary read
+when it identifies this sequence in one functional InCore kernel. A fence alone leaves the
+cached copy valid.
+
+Use ordinary accesses throughout for private data. For a shared flag, use bypass for all
+accesses and order dependent operations with a GM fence. If you mix policies, the check
+recognizes `pl.system.cacheinvalid(a, [1], [i])` followed by `pl.system.fence()` for `a[i]`,
+or whole-cache invalidation followed by a fence. Target the exact address. A region only
+invalidates the line containing its start, and the tensor base may be unaligned.
 
 Inside AIC and AIV kernels, `pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` reads one GM element
 and returns a scalar of the element type. `pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)`
