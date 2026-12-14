@@ -1039,13 +1039,7 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
   }
   if (collective_kw_core_num) {
     stream_ << ", core_num=";
-    // A bare AllReduce integer re-parses as a static kwarg. Keep an explicit
-    // INDEX constant in the operand representation even after folding.
-    if (IsOp(op, "pld.tensor.allreduce") && IsA<ConstInt>(op->args_.back())) {
-      stream_ << PrintSubExpr(op->args_.back(), /*typed_index=*/true);
-    } else {
-      VisitExpr(op->args_.back());
-    }
+    VisitExpr(op->args_.back());
     need_comma = true;
   }
   if (mgather_kw_scratch) {

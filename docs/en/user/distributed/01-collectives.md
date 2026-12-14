@@ -38,8 +38,8 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 ### Ring Mode
 
 - 2(P-1) steps: reduce-scatter + allgather
-- O(N/P) remote traffic per step — each rank reads one neighbour
-- InCore signal `[2 × (NR − 1), NR]`, HOST signal `[2 × (NR − 1) + 1, NR]`
+- O(N/P) remote traffic per step. The HOST and CHIP kernels push to the right neighbour.
+- InCore signal `[2 × (NR − 1), NR]`, HOST signal `[2 × (NR − 1) + 1, NR*S]`
 - For a static InCore rank count, use a factory function. An outer
   Python function takes `nr`/`size`, derives `total_rounds = 2 * (nr - 1)`,
   and defines the program inside its own body, so `[total_rounds, nr]`
@@ -54,7 +54,7 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 | Aspect | Mesh | Ring |
 | ------ | ---- | ---- |
-| Remote traffic per step | O(N) — every rank reads every peer | O(N/P) — each rank reads one neighbour |
+| Remote traffic per step | O(N) — every rank reads every peer | O(N/P) — each rank exchanges one chunk per step |
 | Barrier rounds | Ready, then read-complete per chunk | 2(P-1) — reduce-scatter + allgather phases |
 | Best for | Small messages, low latency | Large messages, high bandwidth |
 
@@ -62,14 +62,14 @@ Try `mode="ring"` when the payload exceeds ~16 KiB and mesh bandwidth plateaus.
 
 ### Multi-core (`core_num`)
 
-`core_num` sets the number of AIV blocks **per rank** for HOST mesh and
-CHIP mesh or ring (up to 16 ranks). The blocks start together and process
+`core_num` sets the number of AIV blocks **per rank** for both mesh and ring
+in HOST or CHIP orchestration (up to 16 ranks). The blocks start together and process
 256-element tiles in a block-cyclic pattern. In CHIP orchestration (`@pl.jit`),
 the collective runs as one task between the producer and consumer. Both
 windows must be contiguous and fully valid.
 
 ```python
-# CHIP orchestration with separate data and INT32 signal windows.
+# HOST or CHIP orchestration with separate data and INT32 signal windows.
 # With NR ranks, allocate signal as [NR, 4] or wider.
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
@@ -78,18 +78,21 @@ data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 ```
 
 - Use a Python `int` (default `1`). Both CHIP modes also accept a runtime
-  width, e.g. `core_num=width` for a `width: pl.Scalar[pl.INDEX]` parameter.
-  Use the same width on every rank. A nonpositive runtime width skips
-  the operation and leaves each rank's input unchanged, as in `pl.spmd`.
+  width, e.g. `core_num=width` for a `width: pl.Scalar[pl.INT16]` parameter.
+  Ensure any cast to INT16 fits and use the same width on every rank.
+  The compiler rejects nonpositive constants, including folded expressions.
+  A nonpositive value known only at runtime leaves each input unchanged.
   Keep positive widths within the target's AIV capacity and reserve enough
   signal lanes for the largest planned width.
 - For mesh, pass a zero-initialized INT32 signal of shape `[NR, S]` with constant
   `S >= core_num`. A single block can also use `[NR]`. Ordered calls may
   reuse the signal. Only HOST mesh can omit it, including in loops.
-- For CHIP ring, use a zero-initialized INT32 signal with static shape
+- For HOST and CHIP ring, use a zero-initialized INT32 signal with shape
   `[2*(NR-1)+1, NR*S]`, where `2 <= NR <= 16` and `S >= core_num`. Each
   block uses its own `NR` columns in each row.
-- HOST ring and InCore require `core_num=1`. Calling an
+  CHIP requires a static ring signal shape. A signal with too few rows causes
+  the dispatch to fail. HOST requires a compile-time width in both modes.
+- InCore requires `core_num=1`. Calling an
   InCore collective in a multi-block `pl.spmd` launch would repeat the entire
   collective in each block, so the compiler rejects it.
 
@@ -205,7 +208,7 @@ data = pld.tensor.all_to_all(stage, data, sig)
 | ----- | -------- | ----------- | ----------- | ----------- |
 | InCore (`@pl.jit.incore`) | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | Fuse communication with computation inside one block |
 | CHIP (`@pl.jit`) | `LowerL2TensorCollectives` | Explicit, one lane per block | `[2*(NR-1)+1, NR*S]` | Schedule a multi-core task inside a device pipeline |
-| HOST (`@pl.jit.host`) | `LowerHostTensorCollectives` | Explicit or synthesized | `[2*(NR-1)+1, NR]` | Dispatch the collective across devices from the host |
+| HOST (`@pl.jit.host`) | `LowerHostTensorCollectives` | Explicit or synthesized | `[2*(NR-1)+1, NR*S]` | Dispatch the collective across devices from the host |
 
 For a custom protocol, write InCore loops using `notify`, `wait` and
 `remote_load`. The tutorials below compare these loops with the builtins.

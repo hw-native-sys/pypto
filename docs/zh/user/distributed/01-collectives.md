@@ -35,8 +35,8 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 ### Ring 模式
 
 - 2(P-1) 步：reduce-scatter + allgather
-- 每步 O(N/P) 远程流量——每个 rank 读取一个邻居
-- InCore 信号形状为 `[2 × (NR − 1), NR]`，HOST 信号形状为 `[2 × (NR − 1) + 1, NR]`
+- 每步 O(N/P) 远程流量。HOST 和 CHIP 内核向右邻居推送数据。
+- InCore 信号形状为 `[2 × (NR − 1), NR]`，HOST 信号形状为 `[2 × (NR − 1) + 1, NR*S]`
 - InCore 使用静态 rank 数时可以用工厂函数。外层 Python 函数接收 `nr`/`size`，
   推导出 `total_rounds = 2 * (nr - 1)`，并在自己的函数体内定义程序，使
   `[total_rounds, nr]` 成为编译期常量。
@@ -57,13 +57,13 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 
 ### 多核（`core_num`）
 
-对于 HOST mesh 和 CHIP 的 mesh、ring 模式，`core_num` 指定**每个 rank**
+对于 HOST 和 CHIP 的 mesh、ring 模式，`core_num` 指定**每个 rank**
 使用多少个 AIV block，最多支持 16 个 rank。所有 block 同步启动，按轮转方式处理每块 256 个元素的 tile。
 在 CHIP 编排（`@pl.jit`）中，集合通信作为一个任务插入已有流水线的生产者和消费者之间。
 数据和信号窗口都必须完整且连续。
 
 ```python
-# CHIP orchestration with separate data and INT32 signal windows.
+# HOST or CHIP orchestration with separate data and INT32 signal windows.
 # With NR ranks, allocate signal as [NR, 4] or wider.
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
@@ -72,14 +72,16 @@ data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 ```
 
 - 核数可用 Python `int`（默认 `1`）。CHIP 的两种模式也可将运行时参数
-  `width: pl.Scalar[pl.INDEX]` 传给 `core_num=width`。所有 rank 取值必须一致。
-  与 `pl.spmd` 一样，运行时核数非正时跳过操作，各 rank 的输入保持不变。
+  `width: pl.Scalar[pl.INT16]` 传给 `core_num=width`。所有 rank 取值必须一致。
+  显式转换时须确保数值在 INT16 范围内。编译器拒绝非正常量，包括常量折叠的结果。
+  仅在运行时得到非正核数时跳过操作，各 rank 的输入保持不变。
   核数不能超过设备的 AIV 核数。请按计划使用的最大核数静态预留信号槽。
 - mesh 传入初始化为零、形状为 `[NR, S]` 的 INT32 信号，常量 `S >= core_num`。
   单 block 也可以用 `[NR]`。按序调用时可复用信号。只有 HOST mesh 可以省略信号，包括循环内的调用。
-- CHIP ring 传入初始化为零、静态形状为 `[2*(NR-1)+1, NR*S]` 的 INT32 信号，
+- HOST 和 CHIP ring 传入初始化为零、形状为 `[2*(NR-1)+1, NR*S]` 的 INT32 信号，
   其中 `2 <= NR <= 16` 且 `S >= core_num`。每个 block 在每行使用独立的 `NR` 列。
-- HOST ring 和 InCore 均要求 `core_num=1`。在多 block 的 `pl.spmd` 中调用
+  CHIP 要求 ring 信号形状静态已知。信号行数不足会使本次执行失败。HOST 两种模式都要求静态核数。
+- InCore 要求 `core_num=1`。在多 block 的 `pl.spmd` 中调用
   InCore 集合通信会让每个 block 重复执行整个通信操作，因此编译器会拒绝这种写法。
 
 完整 CHIP 示例见 `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`。
@@ -191,7 +193,7 @@ data = pld.tensor.all_to_all(stage, data, sig)
 | -------- | --------- | --------- | --------- | -------- |
 | InCore（`@pl.jit.incore`） | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | 在单个 block 内融合通信和计算 |
 | CHIP（`@pl.jit`） | `LowerL2TensorCollectives` | 显式传入，每个 block 一个信号槽 | `[2*(NR-1)+1, NR*S]` | 在设备端流水线内调度多核任务 |
-| HOST（`@pl.jit.host`） | `LowerHostTensorCollectives` | 显式传入或编译器合成 | `[2*(NR-1)+1, NR]` | 在主机端跨设备下发集合通信 |
+| HOST（`@pl.jit.host`） | `LowerHostTensorCollectives` | 显式传入或编译器合成 | `[2*(NR-1)+1, NR*S]` | 在主机端跨设备下发集合通信 |
 
 自定义协议可以在 InCore 中用 `notify`、`wait` 和 `remote_load` 编写循环。
 下文的教程对比了手写循环和内置算子。

@@ -30,6 +30,7 @@ def _build_l2_allreduce(
     *,
     mode: str = "mesh",
     runtime_width: bool = False,
+    signal_ranks: int | None = None,
 ):
     # Keep the staging tiles aligned while preserving the ragged window shape.
     alignment = 32 // dtype.get_byte()
@@ -37,8 +38,9 @@ def _build_l2_allreduce(
 
     # A ring row covers one round and reserves a lane per peer and block,
     # including any spare lanes from the caller's stride.
-    signal_rows = 2 * (nr - 1) + 1 if mode == "ring" else nr
-    signal_cols = nr * stride if mode == "ring" else stride
+    peers = nr if signal_ranks is None else signal_ranks
+    signal_rows = 2 * (peers - 1) + 1 if mode == "ring" else peers
+    signal_cols = peers * stride if mode == "ring" else stride
 
     @pl.jit.incore
     def stage(
@@ -61,7 +63,7 @@ def _build_l2_allreduce(
         inp: pl.Tensor[[1, size], dtype],
         data: pl.InOut[pld.DistributedTensor[[1, size], dtype]],
         signal: pl.InOut[pld.DistributedTensor[[signal_rows, signal_cols], pl.INT32]],
-        width: pl.Scalar[pl.INT32],
+        width: pl.Scalar[pl.INT16],
         out: pl.Out[pl.Tensor[[1, size], dtype]],
     ) -> None:
         data = stage(inp, data)
@@ -78,7 +80,7 @@ def _build_l2_allreduce(
     @pl.jit.host
     def host(
         inputs: pl.Tensor[[nr, 1, size], dtype],
-        requested: pl.Tensor[[1], pl.INT32],
+        requested: pl.Tensor[[1], pl.INT16],
         outputs: pl.Out[pl.Tensor[[nr, 1, size], dtype]],
     ) -> pl.Tensor[[nr, 1, size], dtype]:
         width = pl.read(requested, [0])
@@ -132,6 +134,31 @@ def test_l2_allreduce_runtime_core_num(test_config, device_ids, mode):
     )
 
 
+@pytest.mark.parametrize(("mode", "nr", "signal_ranks"), [("mesh", 2, 1), ("ring", 4, 2)])
+def test_chip_allreduce_rejects_wrong_signal_domain(test_config, device_ids, mode, nr, signal_ranks):
+    # The shape is valid for a smaller domain. The bound CommContext is the
+    # first source of the actual rank count on the CHIP path. Exercise fatal
+    # completion only in simulation to avoid poisoning a hardware worker.
+    if not test_config.platform.endswith("sim") or len(device_ids) < nr:
+        pytest.skip(f"requires {nr} simulated devices")
+    program = _build_l2_allreduce(
+        nr, 1024, 2, 4, pl.FP32, pld.ReduceOp.Sum, mode=mode, signal_ranks=signal_ranks
+    )
+    inputs = torch.ones((nr, 1, 1024))
+    args = (inputs, torch.tensor([2], dtype=torch.int16), torch.empty_like(inputs))
+    compiled = program.compile(
+        *args,
+        config=replace(
+            test_config,
+            distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0),
+        ),
+    )
+    # TensorMap surfaces INVALID_ARGS (-5). HostBuildGraph maps a failed
+    # device completion to ASYNC_REGISTRATION_FAILED (-103).
+    with pytest.raises(RuntimeError, match=r"failed with code -(?:5|103)\b"):
+        compiled(*args, config=test_config)
+
+
 def _check_signal_reuse(
     test_config, device_ids, nr, size, cores, stride, dtype, reduce_op, *, mode, runtime_width=False
 ):
@@ -144,7 +171,7 @@ def _check_signal_reuse(
     # Exercise both sides of the SPMD guard and a request with more blocks
     # than signal lanes. The participating blocks must still cover all tiles.
     widths = (1, 0, 3, -1, 4, stride + 1) if runtime_width else (cores,)
-    requested = torch.tensor([widths[0]], dtype=torch.int32)
+    requested = torch.tensor([widths[0]], dtype=torch.int16)
     outputs = torch.empty_like(inputs)
     program = _build_l2_allreduce(
         nr, size, cores, stride, dtype, reduce_op, mode=mode, runtime_width=runtime_width

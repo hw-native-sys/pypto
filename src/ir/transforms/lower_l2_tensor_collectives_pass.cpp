@@ -104,6 +104,7 @@
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/comm_op_utils.h"
 #include "src/ir/transforms/lower_l2/ccu_collectives.h"
 #include "src/ir/transforms/utils/collective_launch.h"
 
@@ -217,27 +218,6 @@ struct BuiltinKernelSpec {
       // parity with the HOST rail is five operands plus the ctx, nothing more.
       {false, true, true, true, false},
   };
-}
-
-/// One round per hop of reduce-scatter and allgather plus the return
-/// barrier. Each block has P consecutive columns for its neighbours. The
-/// single-block layout therefore matches the HOST ring signal exactly.
-[[nodiscard]] int64_t RingSignalLanes(const CallPtr& call) {
-  const auto& span = call->span_;
-  const auto signal = As<DistributedTensorType>(call->args_[1]->GetType());
-  INTERNAL_CHECK_SPAN(signal, span) << "Ring AllReduce requires a distributed signal";
-  CHECK_SPAN(signal->shape_.size() == 2, span) << "CHIP ring allreduce requires a rank-2 signal [2*P-1, P*S]";
-  const auto rows = As<ConstInt>(signal->shape_[0]);
-  const auto cols = As<ConstInt>(signal->shape_[1]);
-  CHECK_SPAN(rows && cols, span) << "CHIP ring allreduce requires a static signal shape";
-  constexpr int64_t kMaxRingRanks = 16;  // Same upper bound as the shared ring kernel.
-  CHECK_SPAN(rows->value_ >= 3 && rows->value_ <= 2 * kMaxRingRanks - 1 && rows->value_ % 2 == 1, span)
-      << "CHIP ring allreduce requires 2*P-1 signal rows for 2..16 ranks, got " << rows->value_;
-  const int64_t ranks = (rows->value_ + 1) / 2;
-  CHECK_SPAN(cols->value_ > 0 && cols->value_ % ranks == 0, span)
-      << "CHIP ring allreduce signal columns must be a positive multiple of " << ranks << ", got "
-      << cols->value_;
-  return cols->value_ / ranks;
 }
 
 /// The parameter type the synthesized signature declares, which is deliberately
@@ -478,11 +458,12 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     if (ring) {
       CHECK_SPAN(element == DataType::FP32 && reduce_op == static_cast<int>(ReduceOp::kSum), call->span_)
           << "CHIP ring allreduce supports only FP32 ReduceOp.Sum";
-      const auto lanes = RingSignalLanes(call);
-      CHECK_SPAN(lanes >= required, call->span_)
-          << "CHIP ring allreduce requires at least core_num=" << required << " signal lanes, got " << lanes;
+      auto signal = As<DistributedTensorType>(call->args_[1]->GetType());
+      comm_op::CheckRingAllReduceSignal(signal, required, call->span_);
+      CHECK_SPAN(IsA<ConstInt>(signal->shape_[0]) && IsA<ConstInt>(signal->shape_[1]), call->span_)
+          << "CHIP ring allreduce requires a static signal shape";
     } else {
-      // HOST binds the domain later. Its actual size must fit the signal.
+      // The AIV kernel checks the row count against the bound data context.
       CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, required,
                                 /*allow_wider_lanes=*/true);
     }

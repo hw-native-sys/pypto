@@ -14,7 +14,7 @@
 
 /**
  * @file comm_op_utils.h
- * @brief Shared deducer helpers for the mirror-image cross-rank transfer ops
+ * @brief Shared checks for managed Ring AllReduce signals and the mirror-image cross-rank transfer ops
  *        ``pld.tensor.put`` / ``pld.tile.put`` (put.cpp) and ``pld.tensor.get``
  *        / ``pld.tile.get`` (get.cpp), plus the whole-tile push bounds check
  *        shared by ``pld.tensor.remote_store`` / ``pld.tile.remote_store``
@@ -51,6 +51,41 @@ namespace ir {
 namespace comm_op {
 
 using Kwargs = std::vector<std::pair<std::string, std::any>>;
+
+// The shared AIV kernel indexes communication contexts with up to 16 ranks.
+inline constexpr int64_t kMaxAllReduceRanks = 16;
+
+// Each pair of reduce-scatter/allgather rounds adds two rows. Only the
+// row count identifies P, since columns include spare lanes for wider calls.
+// A known domain takes precedence. For dynamic HOST extents, defer the
+// remaining checks to the entry and kernel with the bound rank count.
+inline void CheckRingAllReduceSignal(const DistributedTensorTypePtr& signal, int64_t core_num,
+                                     const Span& span, int64_t ranks = 0) {
+  CHECK_SPAN(signal && signal->shape_.size() == 2, span)
+      << "Ring allreduce requires a rank-2 signal [2*P-1, P*S]";
+  const auto rows = As<ConstInt>(signal->shape_[0]);
+  const auto cols = As<ConstInt>(signal->shape_[1]);
+  if (ranks != 0) {
+    CHECK_SPAN(ranks >= 2, span) << "Ring allreduce requires at least 2 ranks, got " << ranks;
+    CHECK_SPAN(ranks <= kMaxAllReduceRanks, span)
+        << "Ring allreduce requires " << kMaxAllReduceRanks << " or fewer ranks, got " << ranks;
+    CHECK_SPAN(!rows || rows->value_ == 2 * ranks - 1, span)
+        << "Ring allreduce signal shape[0] (" << rows->value_
+        << ") must equal 2*(NR-1) + 1 = " << 2 * ranks - 1 << " for NR = " << ranks;
+  } else if (rows) {
+    CHECK_SPAN(rows->value_ >= 3 && rows->value_ <= 2 * kMaxAllReduceRanks - 1 && rows->value_ % 2 == 1, span)
+        << "Ring allreduce requires 2*P-1 signal rows for 2..16 ranks, got " << rows->value_;
+    ranks = (rows->value_ + 1) / 2;
+  }
+  if (!cols) return;
+  CHECK_SPAN(cols->value_ > 0 && (ranks == 0 || cols->value_ % ranks == 0), span)
+      << "Ring allreduce signal columns must be a positive multiple of the rank count, got " << cols->value_;
+  if (ranks != 0) {
+    CHECK_SPAN(cols->value_ / ranks >= core_num, span)
+        << "Ring allreduce requires at least core_num=" << core_num << " signal lanes, got "
+        << cols->value_ / ranks;
+  }
+}
 
 // Reject negative chunk sizes regardless of pipeline / dynamic state. The DSL
 // `_validate_chunk` enforces this at the user surface, but a direct IR-op call

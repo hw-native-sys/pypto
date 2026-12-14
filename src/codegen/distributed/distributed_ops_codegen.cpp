@@ -249,26 +249,16 @@ REGISTER_DISTRIBUTED_OP(pld_tensor_window, "pld.tensor.window") {
 
 /// Emit the chip dispatch shared by the mesh and ring host AllReduce builtins.
 ///
-/// ``multicore`` is set only for the mesh builtin, which launches a synchronized
-/// SPMD AIV grid of ``core_num`` blocks. The ring builtin stays single-block, so
-/// it neither carries a ``core_num`` attr nor renders a launch-spec method.
-/// ``core_num`` itself is validated by ``LowerHostTensorCollectives`` — including
-/// the backend capacity bound — so codegen only forwards it.
+/// Both algorithms take a static block count in the last HOST scalar slot.
 std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const CallPtr& op,
-                                      bool include_reduce_inst, bool multicore) {
+                                      bool include_reduce_inst) {
   const int reduce_op = op->GetAttr<int>("op");
   const auto dtype = op->GetAttr<DataType>("dtype");
   const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
   const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype.ToString();
 
-  std::optional<int> core_num;
-  if (multicore) {
-    const int requested = op->GetAttr<int>("core_num");
-    INTERNAL_CHECK_SPAN(requested > 0, op->span_)
-        << "Internal error: builtin.tensor.allreduce core_num must be positive, got " << requested
-        << "; LowerHostTensorCollectives should have rejected it";
-    core_num = requested;
-  }
+  const int core_num = op->GetAttr<int>("core_num");
+  INTERNAL_CHECK_SPAN(core_num > 0, op->span_) << "Internal error: invalid HOST allreduce block count";
 
   if (dist_codegen.MarkBuiltinEmitted(variant)) {
     std::map<std::string, std::string> template_vars{{"op_cpp", reduce_variant.cpp},
@@ -276,11 +266,9 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
     if (include_reduce_inst) {
       template_vars["reduce_inst"] = reduce_variant.instruction;
     }
-    if (multicore) {
-      template_vars["launch_core_count_method"] = backend::GetBackend()
-                                                      ->RequireExtension<backend::AscendTargetSpec>()
-                                                      .toolchain.launch_spec_core_count_method;
-    }
+    template_vars["launch_core_count_method"] = backend::GetBackend()
+                                                    ->RequireExtension<backend::AscendTargetSpec>()
+                                                    .toolchain.launch_spec_core_count_method;
     dist_codegen.RecordBuiltinNextLevel(op, variant, std::move(template_vars));
   }
   EmitBuiltinWindowCollectiveDispatch(dist_codegen, op, variant, core_num);
@@ -290,8 +278,7 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/true,
-                                   /*multicore=*/true);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/true);
 }
 
 // ============================================================================
@@ -300,8 +287,7 @@ REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce, "builtin.tensor.allreduce") {
 REGISTER_DISTRIBUTED_OP(builtin_tensor_allreduce_ring, "builtin.tensor.allreduce_ring") {
   auto* dist_codegen = dynamic_cast<DistributedCodegen*>(&codegen);
   INTERNAL_CHECK(dist_codegen) << "builtin.tensor.allreduce_ring codegen requires DistributedCodegen";
-  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/false,
-                                   /*multicore=*/false);
+  return EmitAllReduceLikeDispatch(*dist_codegen, op, /*include_reduce_inst=*/false);
 }
 
 // ============================================================================

@@ -271,7 +271,6 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     width = 3
     data_bytes = SIZE * dtype.get_byte()
     rows, cols = (2 * NR - 1, NR * width) if mode == "ring" else (NR, width)
-    host_cols = NR if mode == "ring" else width
 
     @pl.program
     class AllReduce:
@@ -288,12 +287,12 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
             data_buf = pld.alloc_window_buffer(data_bytes)
             signal_buf = pld.alloc_window_buffer(rows * cols * pl.INT32.get_byte())
             data = pld.window(data_buf, [SIZE], dtype=dtype)
-            signal = pld.window(signal_buf, [rows, host_cols], dtype=pl.INT32)
+            signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
             for r in pl.range(pld.world_size()):
                 rank_data = pld.window(data_buf, [SIZE], dtype=dtype)
                 rank_signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
                 self.chip_pipeline(rank_data, rank_signal, worker=r)
-            pld.tensor.allreduce(data, signal, op=op, mode=mode)
+            pld.tensor.allreduce(data, signal, op=op, mode=mode, core_num=width)
 
     result = _compile(AllReduce, tmp_path, mode)
     name = "allreduce_ring" if mode == "ring" else "allreduce"
@@ -308,6 +307,11 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     assert "signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3])" in source
     assert "static_cast<int>(comm_ctx->rankNum)" in source
     entry = _sole_file(host / "orchestration", "*.cpp").read_text()
+    assert "orch_args.scalar<int16_t>(3)" in entry
+    assert ".launch_spec.set_block_num(core_num)" in entry
+    assert ".launch_spec.set_require_sync_start(true)" in entry
+    assert ".expected_arg_count = 6" in entry
+    assert ".add_scalar(3)" in (result.output_dir / "orchestration" / "host_orch.py").read_text()
     assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["1", "2"]
     orch = _chip_orchestration_sources(result.output_dir)
     assert orch.count("rt_submit_aiv_task(") == 1
@@ -328,7 +332,7 @@ def test_dynamic_allreduce_uses_spmd_guard(tmp_path, mode, rows, cols):
             signal: pl.InOut[pld.DistributedTensor[[rows, cols], pl.INT32]],
             width: pl.Scalar[pl.INT64],
         ):
-            data = pld.tensor.allreduce(data, signal, mode=mode, core_num=width + 1)
+            data = pld.tensor.allreduce(data, signal, mode=mode, core_num=pl.cast(width + 1, pl.INT16))
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self, requested: pl.Tensor[[1], pl.INT64]):
@@ -345,11 +349,30 @@ def test_dynamic_allreduce_uses_spmd_guard(tmp_path, mode, rows, cols):
     # LegalizeSpmdLaunches evaluates a compound width once, then guards
     # and submits the same SSA value as for an ordinary dynamic SPMD call.
     assert orch.count("(width + 1)") == 1
+    assert "int16_t spmd_core_num" in orch
     guard = orch.index("if ((0 < spmd_core_num))")
     launch = orch.index(".launch_spec.set_block_num(spmd_core_num)")
     sync = orch.index(".launch_spec.set_require_sync_start(true)")
     assert guard < launch < sync < orch.index("rt_submit_aiv_task(")
     assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
+
+
+def test_allreduce_rejects_width_folded_to_zero(tmp_path):
+    # Simplify proves that the requested width is a static zero before the
+    # launch guard is built. Only an unknown runtime width can skip a task.
+    @pl.program
+    class Folded:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+            w: pl.Scalar[pl.INT16],
+        ):
+            data = pld.tensor.allreduce(data, signal, core_num=w - w)
+
+    with pytest.raises(ValueError, match="CHIP allreduce core_num must be positive, got 0"):
+        ir.compile(Folded, platform="a5sim", output_dir=str(tmp_path), skip_ptoas=True)
 
 
 def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):

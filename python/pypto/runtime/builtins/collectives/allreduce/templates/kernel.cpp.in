@@ -29,7 +29,7 @@
 
 // Keep this after the qualifier fallbacks so hardware builds retain the
 // [aicore] entry annotation while using simpler's logical SPMD context.
-#include "intrinsic.h"
+#include "async_kernel_api.h"
 
 namespace {
 
@@ -65,8 +65,16 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   __gm__ int32_t *signal_base =
       reinterpret_cast<__gm__ int32_t *>(signal_tensor->buffer.addr) + signal_tensor->start_offset;
 
-  if (nranks <= 0 || nranks > kMaxSupportedRanks || signal_tensor->shapes[0] < comm_ctx->rankNum ||
-      numel <= 0 || block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
+  // Only the bound context knows the actual domain size on the CHIP path.
+  // Fail before any peer notification so no consumer sees an unreduced result.
+  if (nranks <= 0 || nranks > kMaxSupportedRanks || signal_ctx->rankNum != comm_ctx->rankNum ||
+      signal_tensor->shapes[0] < comm_ctx->rankNum) {
+    AsyncCtx ctx = get_async_ctx(args);
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_INVALID_ARGS);
+    pto2::detail::defer_flush(ctx);
+    return;
+  }
+  if (numel <= 0 || block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
     pipe_barrier(PIPE_ALL);
     return;
   }

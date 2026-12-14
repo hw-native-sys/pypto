@@ -85,13 +85,21 @@ cover reduce-scatter and allgather, and the final row is the return barrier.
 `S >= core_num` reserves one group of `P` columns per block. Block `b` uses
 columns `[b*P, (b+1)*P)` in every row and handles 256-element tiles
 `b, b+core_num, ...` within each rank chunk. This keeps the same block
-responsible for each tile across rounds. HOST ring remains single-block
-with `S=1`.
+responsible for each tile across rounds. A block with no tiles still joins
+the barriers. HOST uses the same layout with a static launch width.
+
+Both mesh and ring checks in this pass run at compile time. The shared AIV
+kernel reads the bound data context's `rankNum` before the first barrier.
+It reports `SIMPLER_ERROR_INVALID_ARGS` if the signal context has a different
+rank count, mesh has fewer than `P` rows, or ring has a row count other than
+`2*P-1` or a column count other than a positive multiple of `P`. The scheduler
+fails that dispatch.
 
 ## AllReduce launch width
 
 Both CHIP modes accept a Python `int` (default `1`) or a runtime
-`pl.Scalar[pl.INDEX]`. All ranks must use the same width. The IR keeps
+`pl.Scalar[pl.INT16]`. The caller must ensure any explicit cast fits INT16.
+All ranks must use the same width. The IR keeps
 Python integer widths in the `core_num` keyword and represents a runtime width
 as the third operand after `target` and `signal`. Lowering moves the width
 to the launch specification, keeping the AIV kernel ABI unchanged.
@@ -99,7 +107,9 @@ to the launch specification, keeping the AIV kernel ABI unchanged.
 A single constant block needs no launch attributes. Other widths use the same
 `core_num` and `sync_start=True` attributes as indexed AllToAllV.
 [LegalizeSpmdLaunches](45-legalize_spmd_launches.md) guards a runtime width
-unless it can prove the value positive. A nonpositive runtime width skips
+unless it can prove the value positive. A width already folded to a
+nonpositive constant (such as `w - w`) is rejected by LowerL2TensorCollectives.
+A nonpositive value only known at runtime skips
 the task and preserves the data on every rank. All ranks must agree on the
 width to avoid leaving peers waiting at a barrier.
 

@@ -837,8 +837,9 @@ def allreduce(
     data buffer.
 
     InCore ring uses ``[2 * (NR - 1), NR]`` with a static rank count. HOST
-    ring uses ``[2 * (NR - 1) + 1, NR]`` for an extra return barrier and
-    supports only FP32 ``ReduceOp.Sum``. Give each layout its own signal.
+    ring uses the same ``[2 * NR - 1, NR * S]`` layout as CHIP. Give each
+    layout its own signal. The shared kernel checks the bound domain size
+    before the first barrier and reports invalid signal layouts as errors.
 
     InCore processes fully valid packed mesh targets as a linear stream in
     chunks of at most 16 KiB. For statically known smaller targets,
@@ -883,14 +884,14 @@ def allreduce(
         mode: Algorithm selector (keyword-only). ``"mesh"`` (default) uses
             direct exchange. ``"ring"`` runs reduce-scatter followed by
             allgather. HOST and CHIP ring support only FP32 Sum.
-        core_num: AIV blocks per rank for HOST mesh and both CHIP modes.
-            CHIP accepts a Python integer or an integer scalar evaluated
-            at launch. Every rank must use the same count. A nonpositive
-            runtime count skips the task and preserves the input, as in
-            ``pl.spmd``. Positive counts should fit both the signal capacity
-            and the backend AIV count. HOST requires
-            a compile-time integer. Defaults to 1. HOST ring and InCore calls
-            require 1. InCore collectives inside a multi-block
+        core_num: AIV blocks per rank for HOST and CHIP mesh or ring.
+            A static count must be a positive Python integer (default 1).
+            CHIP also accepts a runtime ``pl.Scalar[pl.INT16]``. Ensure any
+            explicit conversion fits INT16. All ranks must use the same count.
+            A width that folds to a nonpositive constant is rejected. A
+            nonpositive value at runtime skips the task and preserves the input.
+            Reserve enough signal lanes for the widest planned launch and stay
+            within the AIV capacity. InCore requires 1. InCore collectives in a multi-block
             :func:`pl.spmd` launch are rejected at compile time.
 
     Returns:

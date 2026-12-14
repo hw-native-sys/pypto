@@ -39,14 +39,13 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/window_alias_utils.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/comm_op_utils.h"
 #include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
 namespace ir {
 
 namespace {
-
-static constexpr size_t kMaxSupportedRanks = 16;
 
 [[nodiscard]] bool IsHostOrch(const FunctionPtr& func) {
   if (!func || !func->level_.has_value() || *func->level_ != Level::HOST) return false;
@@ -91,65 +90,21 @@ void CheckBroadcastRootInRange(const CallPtr& call, size_t participating_devices
       << participating_devices << ") for this explicit device subset";
 }
 
-void CheckRingSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size) {
-  auto signal_type = As<DistributedTensorType>(signal_expr->GetType());
-  INTERNAL_CHECK_SPAN(signal_type, call->span_)
-      << "LowerHostTensorCollectives: ring allreduce signal must be DistributedTensorType";
-  CHECK_SPAN(signal_type->dtype_ == DataType::INT32, call->span_)
-      << "LowerHostTensorCollectives: ring allreduce signal dtype must be INT32, got "
-      << signal_type->dtype_.ToString();
-  CHECK_SPAN(signal_type->shape_.size() == 2, call->span_)
-      << "LowerHostTensorCollectives: ring allreduce signal must be rank-2 [2*(NR-1) + 1, NR], got rank "
-      << signal_type->shape_.size();
-
-  const auto required_rounds = static_cast<int64_t>(2 * (world_size - 1) + 1);
-  auto sig_rounds = As<ConstInt>(signal_type->shape_[0]);
-  if (sig_rounds) {
-    CHECK_SPAN(sig_rounds->value_ >= required_rounds, call->span_)
-        << "LowerHostTensorCollectives: ring allreduce signal shape[0] (" << sig_rounds->value_
-        << ") must be at least 2*(NR-1) + 1 = " << required_rounds << " for NR = " << world_size;
-  }
-  auto sig_nr = As<ConstInt>(signal_type->shape_[1]);
-  if (sig_nr) {
-    CHECK_SPAN(sig_nr->value_ == static_cast<int64_t>(world_size), call->span_)
-        << "LowerHostTensorCollectives: ring allreduce signal shape[1] (" << sig_nr->value_
-        << ") must equal the participating device count (" << world_size << ")";
-  }
-  if (sig_rounds && sig_nr && sig_nr->value_ > 0) {
-    // Exact match mirrors builtin.tensor.allreduce_ring's type deducer so an
-    // internally-inconsistent signal is rejected here with a clear message
-    // instead of failing later at builtin construction.
-    const auto expected_rounds = 2 * (sig_nr->value_ - 1) + 1;
-    CHECK_SPAN(sig_rounds->value_ == expected_rounds, call->span_)
-        << "LowerHostTensorCollectives: ring allreduce signal shape[0] (" << sig_rounds->value_
-        << ") must equal 2*(NR-1) + 1 = " << expected_rounds << " for NR = " << sig_nr->value_;
-  }
-}
-
-/// Validate a HOST AllReduce call.
-///
-/// ``world_size_known`` is false when the collective lowers to a loop over a
-/// dynamic ``pld.system.world_size``. The schedule/``core_num`` compatibility and
-/// signal-lane checks are world-size independent and always run; only the ring
-/// layout and rank-count checks are skipped when the device set is dynamic.
+// HOST knows the participant count for explicit subsets. For a world-size
+// loop the entry checks the actual domain before submitting the AIV task.
 void CheckAllReduceSignalCapacity(const CallPtr& call, const ExprPtr& signal_expr, size_t world_size,
                                   bool world_size_known) {
   const auto core_num = static_cast<int64_t>(call->GetKwarg<int>("core_num"));
+  CheckCollectiveCoreCapacity(call, core_num, "pld.tensor.allreduce");
   if (ShouldLowerAllReduceAsRing(call)) {
-    // The ring builtin runs a single block per rank; multicore is mesh-only.
-    CHECK_SPAN(core_num == 1, call->span_)
-        << R"(HOST pld.tensor.allreduce mode="ring" does not support core_num > 1, got core_num=)" << core_num
-        << R"(; use mode="mesh" for a multi-core AllReduce)";
-    if (!world_size_known) return;
-    CheckRingSignalCapacity(call, signal_expr, world_size);
-    CHECK_SPAN(world_size <= kMaxSupportedRanks, call->span_)
-        << "LowerHostTensorCollectives: ring allreduce requires " << static_cast<int>(kMaxSupportedRanks)
-        << " or fewer participating devices, got " << world_size;
+    if (world_size_known) {
+      comm_op::CheckRingAllReduceSignal(As<DistributedTensorType>(signal_expr->GetType()), core_num,
+                                        call->span_, static_cast<int64_t>(world_size));
+    }
     return;
   }
-  CheckCollectiveCoreCapacity(call, core_num, "pld.tensor.allreduce");
-  // A ``world_size`` of 0 makes the shape[0] bound vacuous, which is exactly the
-  // right behaviour when the participating device count is only known at runtime.
+  CHECK_SPAN(world_size <= comm_op::kMaxAllReduceRanks, call->span_)
+      << "Mesh allreduce requires 16 or fewer participating devices, got " << world_size;
   CheckStaticSignalCapacity(call, signal_expr, world_size, core_num, /*allow_wider_lanes=*/true);
 }
 
@@ -209,13 +164,7 @@ void AppendCoreNum(std::vector<std::pair<std::string, std::any>>& kwargs,
       {"op", op_value},
       {"dtype", src_type->dtype_},
   };
-  // Only the mesh builtin launches an SPMD grid, so only it declares `core_num`.
-  // The ring builtin runs a single block per rank.
-  if (!as_ring) {
-    const auto core_num = call->GetKwarg<int>("core_num");
-    kwargs.emplace_back("core_num", core_num);
-    attrs.emplace_back("core_num", core_num);
-  }
+  AppendCoreNum(kwargs, attrs, call->GetKwarg<int>("core_num"));
   INTERNAL_CHECK_SPAN(call->args_.size() >= 2, call->span_)
       << "LowerHostTensorCollectives: expected pld.tensor.allreduce to have an explicit signal by the time "
          "this pass runs";

@@ -29,7 +29,7 @@ builtin chip dispatch。它在 [`MaterializeCommDomainScopes`](50-materialize_co
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
-data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
+data = pld.tensor.allreduce(data, ring_signal, op=pld.ReduceOp.Sum, mode="ring", core_num=4)
 signal = pld.tensor.barrier(signal)
 data = pld.tensor.broadcast(data, signal, root=0)
 data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
@@ -121,7 +121,8 @@ mesh allreduce 为每个启动的 AIV block 分配一条 signal lane：rank-1 si
 lane）。`core_num` 还必须不超过所配置 backend 的 AIV 核数——该 builtin 以
 standalone AIV kernel 提交并设置了 `require_sync_start`，超额的 launch 永远无法
 被准入，表现为挂死而非报错。未配置 backend 时（纯 IR 测试）跳过该检查。
-多核仅支持 mesh：`mode="ring"` 要求 `core_num == 1`。
+HOST mesh 和 ring 的核数均为编译期正整数。两个入口均设置 block 数并请求同步启动，
+在提交前按实际 rank 数检查信号。
 
 `pld.tensor.broadcast` 与 `pld.tensor.reduce_scatter` 的 HOST builtin 使用相同的
 block-indexed 多核 launch。它们的 `core_num` 同样被转发：rank-1 signal 仅在
@@ -132,11 +133,12 @@ block-indexed 多核 launch。它们的 `core_num` 同样被转发：rank-1 sign
 launch 中的 InCore collective 会被 `LowerCompositeOps` 在编译期拒绝。多核请使用
 HOST `core_num` 路径或 managed CHIP/L2 rail。
 
-Ring allreduce（`mode="ring"`）
-的 signal 为 rank-2，形状为 `[2 * (NR - 1) + 1, NR]`，其
-`shape[0]` 在 signal 两个维度均为编译期常量时必须恰好等于 `2 * (NR - 1) + 1`；仅
-`shape[0]` 静态可知时则至少为 `2 * (NR - 1) + 1`（两个维度均为动态时无静态检查）。
-当参与设备数静态可知时，signal 的静态容量必须足够。ring allreduce 会在运行时把每个 rank 的 `src` 划分为 `NR` 个均衡、可能不齐（ragged）的 chunk——chunk `r` 覆盖 `[floor(numel*r/NR), floor(numel*(r+1)/NR))`——因此 `numel(src)` 不必能被 `NR` 整除，host-ring 的 `src` 形状也不必静态已知。每次 TPUT 传输都通过 staging tile 的 valid shape 精确收窄到对应 chunk 的范围，因此不齐（ragged）与动态输入均得到完整支持。
+Ring allreduce 使用形状为 `[2*NR-1, NR*S]` 的二维 INT32 信号。每个 block 独占
+`NR` 列，因此 `S >= core_num`。原有单核形状 `[2*NR-1, NR]` 仍有效。
+即使 HOST 循环边界动态变化，静态行数也能确定信号布局所对应的 rank 数。
+Pass 在通信域大小已知时进行检查，入口在运行时验证实际形状。
+两个阶段中，每个 block 在各个分块中轮转处理互不重叠的 256 元素 tile。
+ring allreduce 会在运行时把每个 rank 的 `src` 划分为 `NR` 个均衡、可能不齐（ragged）的 chunk——chunk `r` 覆盖 `[floor(numel*r/NR), floor(numel*(r+1)/NR))`——因此 `numel(src)` 不必能被 `NR` 整除，host-ring 的 `src` 形状也不必静态已知。每次 TPUT 传输都通过 staging tile 的 valid shape 精确收窄到对应 chunk 的范围，因此不齐（ragged）与动态输入均得到完整支持。
 
 Ring allreduce 目前仅支持 `ReduceOp.Sum` 和 `dtype=FP32`。
 `ReduceOp.Max`、`ReduceOp.Min`、`ReduceOp.Prod` 以及 `FP16` 在

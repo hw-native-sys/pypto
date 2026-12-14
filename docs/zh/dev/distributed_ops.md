@@ -553,7 +553,7 @@ variant 混入。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用�
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INDEX] = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
 
 InCore 路径将完全有效的 packed mesh 目标视为一个逻辑 `[1, N]` 线性流，并按最大
@@ -604,7 +604,7 @@ InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32�
 归约运算可选 `ReduceOp.Sum`、`Max`、`Min` 和 `Prod`。InCore 按 UB 容量分块，
 将 FP16 远端尾块的读取范围向上对齐到 32 字节。mesh 内置内核对 FP16 和 FP32
 尾块读取均做 32 字节对齐。两者均保留逻辑大小。HOST ring 只支持 FP32 `Sum`，
-要求显式传入形状为 `[2 * (NR - 1) + 1, NR]` 的 INT32 信号，额外一行用于返回屏障。
+要求显式传入形状为 `[2 * (NR - 1) + 1, NR*S]` 的 INT32 信号，额外一行用于返回屏障。
 
 #### HOST 和 CHIP 多核 AllReduce（`core_num`）
 
@@ -619,14 +619,15 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | 约束 | 规则 |
 | ---- | ---- |
-| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INDEX]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
-| 调度 | HOST mesh 和 CHIP 的两种模式均支持多核。HOST ring 要求 `core_num == 1` |
+| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| 调度 | HOST 和 CHIP 的两种模式均支持多核。HOST 要求静态核数 |
 | 容量 | 不超过 backend 的 AIV 核数（经 `rt_submit_aiv_task` 提交，一个 block 对应一个 AIV 核） |
 | InCore | 必须保持 `1`。InCore collective 是单 block 的；位于多 block `pl.spmd` launch 中的会被 `LowerCompositeOps` 拒绝。位于 launch wrapper 函数体（被 launch 的 kernel 之外）的集合通信无论宽度为何（包括 `1`）都会被拒绝，因为 codegen 只发出 wrapper 的内层调用 |
 
-**CHIP ring。** 仅支持 FP32 `Sum`。INT32 信号的静态形状为 `[2*(P-1)+1, P*S]`，
+**HOST 和 CHIP ring。** 仅支持 FP32 `Sum`。INT32 信号的形状为 `[2*(P-1)+1, P*S]`，
 其中 rank 数 `2 <= P <= 16`，`S >= core_num`。block `b` 使用每行的
-`[b*P, (b+1)*P)` 列，在每个 rank 分块内轮转处理 256 元素的 tile。
+`[b*P, (b+1)*P)` 列，在每个 rank 分块内轮转处理 256 元素的 tile。CHIP 要求静态信号形状。
+AIV 内核在传输前根据实际通信域检查信号布局，布局不匹配会使本次执行失败。
 
 **Mesh 信号布局。** signal 是 peer-major、lane 连续的
 `[world_size, signal_stride]` 矩阵，且 `signal_stride >= core_num`。block `b` 在

@@ -1157,9 +1157,7 @@ def test_collective_logical_result_is_explicit_before_lowering(op_name, result_i
     elif kind in ("allreduce", "allreduce_ring"):
         shape = [3, 2] if kind == "allreduce_ring" else [2]
         args = [tensor("data", [2, 16]), tensor("signal", shape, pl.INT32)]
-        kwargs = {"op": int(ir.ReduceOp.Sum)}
-        if kind != "allreduce_ring":
-            kwargs["core_num"] = 1
+        kwargs = {"op": int(ir.ReduceOp.Sum), "core_num": 1}
         if op_name == "pld.tensor.allreduce":
             kwargs["mode"] = "mesh"
     elif kind in ("broadcast", "reduce_scatter"):

@@ -717,7 +717,7 @@ def test_dynamic_allreduce_uses_spmd_launch_attributes(mode, signal_shape):
             self,
             data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[signal_shape, pl.INT32]],
-            width: pl.Scalar[pl.INDEX],
+            width: pl.Scalar[pl.INT16],
         ):
             data = pld.tensor.allreduce(data, signal, mode=mode, core_num=width)
 
@@ -744,7 +744,7 @@ def test_runtime_allreduce_width_is_chip_only():
             self,
             data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
-            width: pl.Scalar[pl.INDEX],
+            width: pl.Scalar[pl.INT16],
         ):
             data = pld.tensor.allreduce(data, signal, core_num=width)
 
@@ -755,7 +755,7 @@ def test_runtime_allreduce_width_is_chip_only():
             self,
             data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
-            width: pl.Scalar[pl.INDEX],
+            width: pl.Scalar[pl.INT16],
         ):
             data = pld.tensor.allreduce(data, signal, core_num=width)
 
@@ -1394,7 +1394,7 @@ def test_allreduce_typed_launch_count_roundtrip():
             data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
         ):
-            pld.tensor.allreduce(data, signal, core_num=pl.const(3, pl.INDEX))
+            pld.tensor.allreduce(data, signal, core_num=pl.const(3, pl.INT16))
 
     ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
     pipeline = _get_func(passes.lower_l2_tensor_collectives()(Before), "chip_pipeline")

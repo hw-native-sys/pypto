@@ -75,18 +75,25 @@ reduce-scatter 和 allgather，最后一行用于返回屏障。
 `S >= core_num` 为每个 block 预留一组连续的 `P` 列。block `b` 使用每行的
 `[b*P, (b+1)*P)` 列，在每个 rank 分块内负责编号为 `b, b+core_num, ...`
 的 256 元素 tile。这样各轮中同一 tile 始终由同一个 block 处理。
-HOST ring 仍为单 block，要求 `S=1`。
+没有 tile 的 block 也参与屏障。HOST 复用相同布局，启动核数为编译期常量。
+
+本 Pass 对 mesh 和 ring 的检查都在编译期进行。共用的 AIV 内核在第一次屏障前从数据上下文
+读取实际通信域的 `rankNum`。若信号上下文的 rank 数不同、mesh 信号行数不足 `P`、
+ring 信号行数不等于 `2*P-1` 或列数不是 `P` 的正整数倍，内核上报
+`SIMPLER_ERROR_INVALID_ARGS`，调度器终止本次执行。
 
 ## AllReduce 启动宽度 {#allreduce-launch-width}
 
-CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Scalar[pl.INDEX]`。
+CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Scalar[pl.INT16]`。
+显式转换为 INT16 时，调用方须保证数值不溢出。
 所有 rank 必须使用相同宽度。IR 将常量宽度保留在 `core_num` 关键字参数中，
 运行时宽度则作为 `target` 和 `signal` 后的第三个操作数。降级时宽度进入启动规格，
 AIV 内核的 ABI 保持不变。
 
 静态单核调用省略启动属性。其他调用与 indexed AllToAllV 一样，仅设置
 `core_num` 和 `sync_start=True`。[LegalizeSpmdLaunches](45-legalize_spmd_launches.md)
-在无法证明运行时核数为正时生成条件判断。运行时核数非正时，各 rank 跳过任务，
+在无法证明运行时核数为正时生成条件判断。若核数表达式（例如 `w - w`）已折叠为
+非正常量，LowerL2TensorCollectives 会报错。若仅在运行时得到非正值，各 rank 跳过任务，
 保留原数据。所有 rank 须使用相同核数，否则部分 rank 可能一直等待屏障。
 
 信号槽数 `S` 是编译期正整数，应按计划使用的最大核数预留。一维 mesh 信号只有一个槽位。

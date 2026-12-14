@@ -650,7 +650,7 @@ reusable across sequential calls, and InCore calls support rank-uniform loops.
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INDEX] = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INT16] = 1) -> DistributedTensorType(src)
 ```
 
 Reduces every participating rank's window-bound `src` slice in place and returns
@@ -715,7 +715,7 @@ All mesh paths and InCore ring support FP16 and FP32 with `ReduceOp.Sum`,
 tail reads to 32 bytes. The mesh builtin
 rounds FP16 and FP32 tail reads to 32 bytes. Both preserve the logical size.
 HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
-`[2 * (NR - 1) + 1, NR]` with an extra row for the return barrier.
+`[2 * (NR - 1) + 1, NR*S]` with an extra row for the return barrier.
 
 #### HOST and CHIP multi-core AllReduce (`core_num`)
 
@@ -732,15 +732,17 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | Constraint | Rule |
 | ---------- | ---- |
-| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INDEX]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
-| Schedule | HOST mesh and both CHIP modes support multiple blocks. HOST ring requires `core_num == 1` |
+| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INT16]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
+| Schedule | HOST and CHIP support multiple blocks in both modes. HOST requires a static width |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |
 
-**CHIP ring.** Use FP32 `Sum` and a static INT32 signal of shape
+**HOST and CHIP ring.** Use FP32 `Sum` and an INT32 signal of shape
 `[2*(P-1)+1, P*S]` for `2 <= P <= 16` ranks and `S >= core_num`.
 Block `b` owns columns `[b*P, (b+1)*P)` in each row and processes
-256-element tiles cyclically within each rank chunk.
+256-element tiles cyclically within each rank chunk. CHIP requires a static
+signal shape. The AIV kernel checks it against the actual communication
+domain before any data transfer. An invalid layout fails the dispatch.
 
 **Mesh signal layout.** The signal is a peer-major, lane-contiguous
 `[world_size, signal_stride]` matrix with `signal_stride >= core_num`. Block `b`

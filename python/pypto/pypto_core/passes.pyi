@@ -870,7 +870,7 @@ def materialize_async_sessions() -> Pass:
     """
 
 def lower_host_tensor_collectives() -> Pass:
-    """Lower host-level ``pld.tensor.allreduce`` calls to builtin collective dispatches."""
+    """Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths."""
 
 def legalize_spmd_launches() -> Pass:
     """Guard potentially empty SPMD launches, requiring preallocated outputs."""
@@ -887,8 +887,8 @@ def lower_l2_tensor_collectives() -> Pass:
     ordered by ordinary TensorMap dependencies.
 
     Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
-    launch exactly ``core_num`` AIV blocks per rank. The width can be a constant
-    or a runtime ``Scalar[INDEX]`` and must fit the signal lanes and AIV capacity.
+    take a positive constant or runtime ``Scalar[INT16]`` width per rank. The
+    kernel checks the signal layout against the bound communication domain.
     Ring supports FP32 Sum with one group of P signal columns per block in
     each of ``2*(P-1)+1`` rows for P ranks.
 

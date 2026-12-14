@@ -26,9 +26,9 @@
  *
  *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
  *
- * A dynamic CHIP core_num is a third operand instead of an integer kwarg.
+ * A dynamic CHIP core_num is an INT16 third operand. Python integers use the core_num kwarg.
  * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
- * HOST and CHIP ring support FP32 Sum only. CHIP ring reserves one group of
+ * HOST and CHIP ring support FP32 Sum only. Both reserve one group of
  * P signal columns per block in each of 2*(P-1)+1 rows for P ranks.
  *
  * Result type: same as ``target`` (the call is in-place — semantically the
@@ -110,7 +110,10 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
       CHECK(kwarg.first != "core_num") << "pld.tensor.allreduce received core_num twice";
     }
     const auto width = As<ScalarType>(args[2]->GetType());
-    CHECK(width && width->dtype_.IsInt()) << "pld.tensor.allreduce core_num must be an integer Scalar";
+    // The launch ABI consumes int16_t. Make any narrowing an explicit
+    // caller decision before the empty-launch predicate is evaluated.
+    CHECK(width && width->dtype_ == DataType::INT16)
+        << "pld.tensor.allreduce runtime core_num must be Scalar[INT16]";
     if (auto count = As<ConstInt>(args[2])) {
       CHECK(count->value_ > 0) << "pld.tensor.allreduce core_num must be positive, got " << count->value_;
     }
@@ -136,13 +139,13 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_description(
         "In-place all-reduce of a window-bound DistributedTensor across every rank of its comm "
         "group. After the call, every rank's slice of `target` holds the reduced value. "
-        "HOST mesh and CHIP mesh or ring launch exactly `core_num` AIV blocks per rank. "
-        "Only HOST mesh may omit the INT32 signal. InCore and HOST ring require `core_num=1`. "
+        "HOST and CHIP mesh or ring launch `core_num` AIV blocks per rank. "
+        "Only HOST mesh may omit the INT32 signal. InCore requires `core_num=1`. "
         "HOST and CHIP ring support FP32 Sum only.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
     .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")
-    .add_argument("runtime_core_num", "Optional integer scalar launch width for CHIP orchestration")
+    .add_argument("runtime_core_num", "Optional INT16 scalar launch width for CHIP orchestration")
     .set_attr<int>("op")
     .set_attr<std::string>("mode")
     .set_attr<int>("core_num")

@@ -30,7 +30,7 @@ For a host-orchestrator call:
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum)
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
-data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
+data = pld.tensor.allreduce(data, ring_signal, op=pld.ReduceOp.Sum, mode="ring", core_num=4)
 signal = pld.tensor.barrier(signal)
 data = pld.tensor.broadcast(data, signal, root=0)
 data = pld.tensor.reduce_scatter(data, signal, op=pld.ReduceOp.Sum)
@@ -135,8 +135,9 @@ may carry spare lanes). `core_num` must also fit the configured backend's AIV
 core count — the builtin is submitted as a standalone AIV kernel with
 `require_sync_start`, so an over-subscribed launch could never be admitted and
 would hang instead of failing. The bound is skipped when no backend is
-configured (pure-IR tests). Multicore is mesh-only: `mode="ring"` requires
-`core_num == 1`.
+configured (pure-IR tests). HOST mesh and ring accept positive compile-time
+widths. Both entries set the block count and request synchronized startup.
+The entry checks the bound rank count against the signal before submission.
 
 `pld.tensor.broadcast` and `pld.tensor.reduce_scatter` use the same block-indexed
 multicore launch for their HOST builtins. Their `core_num` is forwarded, a
@@ -148,12 +149,13 @@ hang. InCore calls must keep `core_num == 1`; an InCore collective inside a
 multi-block `pl.spmd` launch is rejected by `LowerCompositeOps` at compile time.
 Use the HOST `core_num` path or the managed CHIP/L2 rail for multi-core.
 
-Ring allreduce (`mode="ring"`) uses a rank-2 signal shaped
-`[2 * (NR - 1) + 1, NR]`, whose `shape[0]` must equal `2 * (NR - 1) + 1` when both
-signal dimensions are compile-time constants, and must be at least
-`2 * (NR - 1) + 1` when only `shape[0]` is statically known (no static check when
-both dims are dynamic). When the participating device count is statically known, the signal
-must have enough static capacity. Ring allreduce partitions each rank's `src` into `NR` balanced,
+Ring allreduce uses a rank-2 INT32 signal shaped `[2*NR-1, NR*S]`.
+Each block owns `NR` columns, so `S >= core_num`. The one-block shape
+`[2*NR-1, NR]` remains valid. A static row count fixes the intended rank count
+even if the HOST loop bound is dynamic. The pass checks a known domain size
+and the entry verifies the actual dimensions at runtime. Each block processes
+a disjoint sequence of 256-element tiles in every chunk in both phases.
+Ring allreduce partitions each rank's `src` into `NR` balanced,
 potentially ragged chunks at runtime — chunk `r` spans `[floor(numel*r/NR), floor(numel*(r+1)/NR))` — so
 `numel(src)` need not be divisible by `NR` and the host-ring `src` shape need not be statically
 known. Every TPUT transfer is narrowed to its chunk's exact extent via the staging tile's valid

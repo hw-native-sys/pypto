@@ -58,7 +58,7 @@
 #endif
 
 // Read the runtime's logical launch width and block index, as in mesh.
-#include "intrinsic.h"
+#include "async_kernel_api.h"
 
 namespace {
 
@@ -203,12 +203,16 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   const int64_t signal_rows = signal_tensor->shapes[0];
   const int64_t signal_cols = signal_tensor->shapes[1];
 
-  // Soft guards: on any unsupported shape the kernel drains its pipes and
-  // returns without touching data. The host lowering pass and the builtin
-  // type deducer no longer enforce divisibility — ragged numel is handled by
-  // the balanced RingChunkStart geometry below — so these early returns exist
-  // only to keep the device kernel memory-safe if invoked directly.
-  if (nranks <= 1 || nranks > kMaxSupportedRanks || numel <= 0) {
+  // A valid static layout can still belong to a different domain. Report the
+  // mismatch before the first barrier, including on blocks with no data tiles.
+  if (nranks <= 1 || nranks > kMaxSupportedRanks || signal_ctx->rankNum != comm_ctx->rankNum ||
+      signal_rows != 2 * nranks - 1 || signal_cols <= 0 || signal_cols % nranks != 0) {
+    AsyncCtx ctx = get_async_ctx(args);
+    pto2::detail::defer_error(ctx, SIMPLER_ERROR_INVALID_ARGS);
+    pto2::detail::defer_flush(ctx);
+    return;
+  }
+  if (numel <= 0) {
     pipe_barrier(PIPE_ALL);
     return;
   }
@@ -223,7 +227,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   // Every rank must use that same count to stride through the payload.
   const int64_t signal_lanes = signal_cols / nranks;
   const int active_blocks = signal_lanes < block_num ? static_cast<int>(signal_lanes) : block_num;
-  if (signal_rows < expected_rounds || block_idx < 0 || block_idx >= active_blocks) {
+  if (block_idx < 0 || block_idx >= active_blocks) {
     pipe_barrier(PIPE_ALL);
     return;
   }

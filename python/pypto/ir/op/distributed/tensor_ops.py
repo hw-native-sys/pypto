@@ -461,9 +461,9 @@ def allreduce(
     a monotonic AtomicAdd/wait before store (mesh), or the 2(P−1)-step
     reduce-scatter + allgather ring schedule (ring). LowerL2TensorCollectives
     turns CHIP mesh and ring calls into one AIV task per call with
-    ``core_num`` blocks per rank. CHIP ring requires FP32 Sum and a static
+    ``core_num`` blocks per rank. HOST and CHIP ring require FP32 Sum and an INT32
     ``[2*(P-1)+1, P*S]`` signal for ``2 <= P <= 16`` ranks and ``S >= core_num``.
-    With an explicit signal, CHIP accepts a runtime integer scalar for
+    CHIP requires a static ring signal shape and accepts an INT16 scalar for
     ``core_num``. This is a third SSA operand so passes can track its uses.
     Python integers retain the static ``core_num`` keyword representation.
     Host-level allreduce is lowered by LowerHostTensorCollectives after signal
@@ -492,7 +492,7 @@ def allreduce(
         )
     if not isinstance(core_num, int) or isinstance(core_num, bool):
         raise TypeError(
-            "pld.tensor.allreduce core_num must be a positive compile-time int or a CHIP integer scalar, "
+            "pld.tensor.allreduce core_num must be a positive compile-time int or a CHIP INT16 scalar, "
             f"got {type(core_num).__name__}"
         )
     if core_num <= 0:

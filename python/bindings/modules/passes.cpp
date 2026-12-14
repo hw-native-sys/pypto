@@ -770,7 +770,7 @@ void BindPass(nb::module_& m) {
              "event-only wait_event the session its transfer was issued on. Runs after\n"
              "MaterializeCommDomainScopes and before LowerHostTensorCollectives.");
   passes.def("lower_host_tensor_collectives", &pass::LowerHostTensorCollectives,
-             "Lower host-level pld.tensor.allreduce calls to builtin tensor collective dispatches.");
+             "Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths.");
   passes.def("legalize_spmd_launches", &pass::LegalizeSpmdLaunches,
              "Guard SPMD launches unless arith proves core_num positive.\n"
              "Potentially empty launches require caller-provided output tensors.");
@@ -778,9 +778,9 @@ void BindPass(nb::module_& m) {
   passes.def("lower_l2_tensor_collectives", &pass::LowerL2TensorCollectives,
              "Lower managed pld.tensor.* collectives written in a CHIP/L2 orchestration body\n"
              "into one local builtin AIV task (no per-device fan-out, no nested L2 dispatch).\n"
-             "Mesh and ring allreduce require an explicit INT32 signal and launch core_num\n"
-             "AIV blocks per rank. A constant or runtime Scalar[INDEX] width must fit both\n"
-             "signal lanes and AIV capacity. Ring supports FP32 Sum only.\n"
+             "Mesh and ring allreduce require an explicit INT32 signal and take a positive\n"
+             "constant or runtime Scalar[INT16] width. The kernel checks the bound domain.\n"
+             "Ring supports FP32 Sum only.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,
