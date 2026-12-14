@@ -677,6 +677,12 @@ preload/main/drain transformation and its whole-loop fallback rules.
 using the offsets and sizes from the IR. `pto.tload` reads that window into the result
 tile buffer identified by its MemRef and typed by its TileType.
 
+For a static `[1, 1]` load into a dense Vec vector, both block layouts address
+the same first element. If the GM and Vec layouts disagree, `pto.treshape`
+gives `pto.tload` a matching view of the same storage. For example, a DN load
+into a padded `[1, 64]` row uses a `[64, 1]` column view with one valid element.
+`pto.tfillpad` still consumes the original row.
+
 ### Store Operation Transformation
 
 `tile.store` selects the destination window with `pto.partition_view`.
