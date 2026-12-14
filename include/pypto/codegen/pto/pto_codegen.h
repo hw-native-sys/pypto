@@ -271,6 +271,10 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] std::string TryGetTensorView(const ir::VarPtr& tensor) const;
 
+  /// Parameter views can override the IR layout. Explicit tensor.view results keep their own layout.
+  [[nodiscard]] ir::TensorLayout GetTensorViewLayout(const std::string& view,
+                                                     const ir::TensorType& tensor) const;
+
   /**
    * @brief Get or emit a numeric constant of any dtype (int, index, or float).
    *

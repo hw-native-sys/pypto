@@ -623,6 +623,12 @@ codegen 校验静态等大几何信息、region 固定基地址、
 `tile.load` 使用 IR 中的偏移量和大小，通过 `pto.partition_view` 从张量参数的 GM 视图中选取窗口。
 `pto.tload` 将该窗口读入结果 tile buffer，其存储由 MemRef 指定，类型由 TileType 确定。
 
+当加载到连续 Vec 向量的窗口静态为 `[1, 1]` 时，行主序和列主序访问的是同一个首元素。
+若 GM 与 Vec 的布局不匹配，`pto.treshape` 为 `pto.tload` 创建共享原存储的匹配视图。
+例如，从 DN 张量加载一个元素到带填充的 `[1, 64]` 行向量时，搬运使用只有一个有效元素的
+`[64, 1]` 列视图，后续 `pto.tfillpad` 仍使用原始行向量。
+搬运遵循所选 GM 视图的布局。即使 `[1, 1]` 参数的默认视图为 DN，基于该参数显式创建的 ND 视图仍按 ND 搬运。
+
 ### 存储操作转换
 
 `tile.store` 使用 `pto.partition_view` 选取目标窗口。

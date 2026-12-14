@@ -4249,6 +4249,76 @@ def test_pto_codegen_slice_static_subwindow_binds_subview_result():
 class TestColumnVectorCodegen:
     """[M, 1] column-vector tensors auto-emit DN layout in make_tensor_view."""
 
+    @pytest.mark.parametrize(
+        "rows, cols, offset, valid_cols",
+        [(1, 1, 0, 1), (16, 1, 7, 1), (1, 2, 0, 1), (1, 2, 0, 2), (1, 8, 0, 8)],
+    )
+    def test_padded_row_load_transfer_layout(self, rows, cols, offset, valid_cols):
+        """A5 TLOAD must match GM layout while fillpad still sees the original row (#3829)."""
+        backend.reset_for_testing()
+        backend.set_backend_type(BackendType.Ascend950)
+
+        @pl.program
+        class PaddedRow:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[rows, cols], pl.INT32],
+                out: pl.Out[pl.Tensor[[1, 64], pl.INT32]],
+            ) -> pl.Tensor[[1, 64], pl.INT32]:
+                row = pl.load(src, [offset, 0], [1, 64], [1, valid_cols], target_memory=pl.Mem.Vec)
+                padded = pl.tile.fillpad(row, 0)
+                return pl.store(pl.set_validshape(padded, 1, 64), [0, 0], out)
+
+        lines = _get_mlir_lines(_generate_default_mlir(PaddedRow))
+        source = _single_line(lines, "pto.make_tensor_view %arg0")
+        load = _single_line(lines, "pto.tload ins(")
+        fill = _single_line(lines, "pto.tfillpad ins(")
+        assert f"!pto.partition_tensor_view<1x{valid_cols}xi32>" in load
+        row = fill.split("ins(")[1].split(" :")[0]
+        assert "rows=1, cols=64" in fill.split(") outs(")[0]
+        assert "blayout=row_major" in fill.split(") outs(")[0]
+        if cols == 1:
+            # Even an interior element of a real column keeps the original DN descriptor.
+            assert "#pto.layout<dn>" in source
+            alias = _single_line(lines, f" = pto.treshape {row} :").split(" = ")[0]
+            assert f"outs({alias} :" in load
+            assert "rows=64, cols=1, v_row=1, v_col=1, blayout=col_major" in load
+        else:
+            # An ND source needs no alias, even for a single valid element.
+            assert "#pto.layout<nd>" in source
+            assert f"outs({row} :" in load
+            assert "blayout=row_major" in load
+
+    @pytest.mark.parametrize("mode, signal_cols", [("mesh", 1), ("ring", 2)])
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+    def test_singleton_allreduce_uses_explicit_nd_view(self, mode, signal_cols, dtype):
+        """AllReduce creates an ND target view of the same pointer as a DN parameter."""
+
+        @pl.program
+        class SingletonAllReduce:
+            @pl.function(type=pl.FunctionType.InCore)
+            def reduce_step(
+                self,
+                data: pl.InOut[pld.DistributedTensor[[1, 1], dtype]],
+                signal: pl.InOut[pld.DistributedTensor[[2, signal_cols], pl.INT32]],
+            ):
+                data = pld.tensor.allreduce(data, signal, mode=mode)
+
+        lines = _get_mlir_lines(_generate_default_mlir(SingletonAllReduce))
+        views = _find_lines(lines, "pto.make_tensor_view %arg0")
+        assert any("#pto.layout<dn>" in view for view in views)
+        target = _single_line(views, "#pto.layout<nd>").split(" = ")[0]
+        partitions = _find_lines(lines, f"pto.partition_view {target},")
+        loads = [
+            load
+            for partition in partitions
+            if "partition_tensor_view<1x1x" in partition
+            for load in _find_lines(lines, f"pto.tload ins({partition.split(' = ')[0]} :")
+        ]
+        assert loads
+        assert all("blayout=row_major" in load for load in loads)
+
     def test_column_vector_auto_dn_layout(self):
         """[M, 1] tensor without DN annotation emits shape=[M,1] strides=[1,M] layout=dn."""
 
@@ -4269,6 +4339,10 @@ class TestColumnVectorCodegen:
         assert "shape = [%c16_index, %c1_index]" in col_vec_view
         assert "strides = [%c1_index, %c16_index]" in col_vec_view
         assert "layout = #pto.layout<dn>" in col_vec_view
+        load = _single_line(lines, "pto.tload ins(")
+        assert "!pto.partition_tensor_view<16x1xf32>" in load
+        assert "rows=16, cols=1," in load and "blayout=col_major" in load
+        assert "pto.treshape" not in mlir_code
 
     def test_column_vector_with_explicit_dn(self):
         """[M, 1] tensor with explicit DN also emits shape=[M,1] strides=[1,M] layout=dn."""

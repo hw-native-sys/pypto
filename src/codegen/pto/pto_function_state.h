@@ -105,6 +105,7 @@ struct PTOCodegen::FunctionState {
     /// path to name the parameter the unbindable symbol came from.
     std::map<const ir::Var*, std::string> valid_shape_symbol_origin;
     std::map<const ir::Var*, std::string> tensor_to_view;
+    std::map<std::string, ir::TensorLayout> parameter_view_layouts;  ///< Emitted layout by view SSA
     std::set<std::string> window_origins;  ///< Adjusted GM pointer SSAs for sampled tensor views
     std::map<const ir::Var*, std::string> tensor_to_base_ptr;  ///< tensor var → base ptr SSA
     std::map<std::string, std::string>
@@ -113,6 +114,7 @@ struct PTOCodegen::FunctionState {
     void Reset() {
       valid_shape_symbol_origin.clear();
       tensor_to_view.clear();
+      parameter_view_layouts.clear();
       window_origins.clear();
       tensor_to_base_ptr.clear();
       view_ssa_to_base_ptr.clear();
