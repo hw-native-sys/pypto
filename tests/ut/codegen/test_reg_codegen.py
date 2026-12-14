@@ -1832,6 +1832,70 @@ def squeeze_carried_value(rows: pl.Scalar[pl.INDEX]):
     assert "pto.vstar" in after
 
 
+@pytest.mark.parametrize("source_row", [0, 1])
+def test_squeeze_store_gather_checks_outlined_destination_window(source_row):
+    # Outlining gives the view and destination distinct formal parameters.
+    # Binding the caller's captures reveals which 512-byte windows overlap.
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def pending_view():
+    pool = pl.tile.full([2, 128], pl.UINT32, 7)
+    dst = pl.tile.slice(pool, [1, 128], [0, 0])
+    row = pl.tile.slice(pool, [1, 128], [{source_row}, 0])
+    view = pl.tile.reshape(row, [128])
+    with pl.reg_scope():
+        indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        one = pl.reg.active_mask(1, lanes=64)
+        state = pl.reg.squeeze_store_init(dst)
+        state = pl.reg.squeeze_store_step(state, dst, indices, one)
+        pending = pl.reg.gather(view, indices, one)
+        state = pl.reg.squeeze_store_step(state, dst, pending, one)
+        written = pl.reg.squeeze_store_flush(state, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "PendingView", SPAN))
+        program = passes.outline_reg_scopes()(program)
+        if source_row == 0:
+            with pytest.raises(ValueError, match="Flush the squeeze stream before accessing its destination"):
+                passes.init_mem_ref()(program)
+            return
+        program = passes.init_mem_ref()(program)
+    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    assert source.index("pto.vstur ") < source.index("pto.vgather2 ") < source.index("pto.vstar ")
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("dtype,offset_dtype,lanes", [("FP32", "UINT32", 64), ("UINT8", "UINT16", 128)])
+def test_squeeze_gather_adds_view_and_dynamic_base_once(dtype, offset_dtype, lanes, tmp_path):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def gather_stream(src: pl.Tile[[256], pl.{dtype}, pl.Mem.Vec, pl.TileView(start_offset=32)],
+                  dst: pl.Tile[[{lanes}], pl.{offset_dtype}, pl.Mem.Vec],
+                  base: pl.Scalar[pl.INDEX]):
+    with pl.reg_scope():
+        lane = pl.reg.index_gen(0, lanes={lanes}, dtype=pl.{offset_dtype})
+        keep = pl.reg.active_mask(17, lanes={lanes})
+        state = pl.reg.squeeze_store_init(dst)
+        values = pl.reg.gather(src, lane, keep, base_offset=base)
+        bits = pl.reg.interpret_cast(values, dtype=pl.{offset_dtype})
+        state = pl.reg.squeeze_store_step(state, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(state, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.convert_to_ssa()(ir.Program([function], "GatherStream", SPAN))
+        program = passes.init_mem_ref()(program)
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    assert source.count("arith.addi") == 1 and "arith.constant 32 : index" in source
+    origin = next(line.split(" = ")[0].strip() for line in source.splitlines() if "arith.addi" in line)
+    pointer = next(line.split(" = ")[0].strip() for line in source.splitlines() if f", {origin} :" in line)
+    assert f"pto.vgather2 {pointer}," in source
+    assert "pto.vadds" not in source
+    compile_review_pto(source, tmp_path, level="level3")
+
+
 @pytest.mark.ptoas_compile
 @pytest.mark.parametrize("dtype,lanes", [("UINT16", 128), ("UINT32", 64)])
 def test_squeeze_store_offset_adds_view_origin_once(dtype, lanes, tmp_path):

@@ -43,6 +43,7 @@
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "pypto/ir/verifier/reg_scope.h"
 
 namespace pypto::ir {
 namespace {
@@ -347,7 +348,12 @@ class RegisterRoots : public RegMemoryVisitor {
     ++nodes_;
     if (auto helper = ResolveVFCall(call, program)) {
       auto& region = bound_regions[call.get()];
-      if (!region) region = BindVFRegion(helper, call);
+      if (!region) {
+        region = BindVFRegion(helper, call);
+        // Distinct VF parameters can be views of the same caller allocation.
+        // Check before traversing memory effects, even for initialized Tiles.
+        CheckBoundSqueezeStreams(region);
+      }
       return VisitStmt(region);
     }
     if (IsRegMemoryAccess(call)) {

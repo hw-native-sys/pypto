@@ -345,18 +345,25 @@ and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/C
 
 Squeeze-store uses physical micro instructions for its alignment state. A
 register scope containing a stream uses physical register codegen throughout.
-It currently supports contiguous full 256-byte loads/stores,
-scalar broadcast, index generation, reinterpretation, comparisons, selection,
-squeeze, and mask generation, logic and prefix counts. Other operations or
-partial register shapes are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
-stream. Scopes without streams retain ordinary VMI lowering, including
-pure `squeeze`. Future PTOAS stream-aware VMI can preserve this public API.
+Supported operations include contiguous loads/stores, scalar broadcast, index
+generation, reinterpretation, comparisons, selection, squeeze, and mask
+generation, logic and prefix counts. The same scope also supports `add`,
+`adds`, `bitwise_xor`, `duplicate_highest` and `gather`, including while a
+stream is active. Each vector occupies 256 bytes and its mask has 64, 128
+or 256 lanes. The stream itself still appends only UINT16 or UINT32 values.
+For indexed reads, the scalar base and view origin shift the UB pointer once.
+Flush the stream before gathering from its destination or an alias.
+
+In this path, `duplicate_highest` emits `pto.vdup` with `position = "HIGHEST"`.
+Scopes without streams use VMI, where `vbrc` repeats the last lane index and
+`vselr` reads that lane. An optional mask selects which results to keep.
 
 ## Vector and mask generators
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
 | `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
+| `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i`. `order` accepts only `"ascending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |

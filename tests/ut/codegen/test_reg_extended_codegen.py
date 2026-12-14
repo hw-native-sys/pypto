@@ -408,38 +408,105 @@ def test_extended_ops_survive_default_pipeline(name, dtype, statement, tmp_path)
 )
 def test_extended_vf_helpers_compile_to_llvm(name, dtype, statement, tmp_path):
     # Widening variants above are covered through the direct VMI/VPTO path.
-    compiler = find_ptoas_binary()
-    if compiler is None:
-        pytest.skip("PTOAS is unavailable")
     bundle = codegen.PTOCodegen().generate_bundle(
         lower(frontend(name, dtype, statement)), emit_source_loc=False
     )
+    llvm = _compile_reg_helper(bundle.helpers[0].source, tmp_path)
+    if name == "mask_prefix_sum":
+        assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+
+
+def _compile_reg_helper(source, tmp_path):
+    compiler = find_ptoas_binary()
+    if compiler is None:
+        pytest.skip("PTOAS is unavailable")
     path = tmp_path / "helper.pto"
-    path.write_text(bundle.helpers[0].source)
+    path.write_text(source)
+    output = tmp_path / "helper.ll"
     result = subprocess.run(
-        [
-            compiler,
-            str(path),
-            *ptoas_flags_for_source(bundle.helpers[0].source, emit_llvm=True),
-            "-o",
-            str(tmp_path / "helper.ll"),
-        ],
+        [compiler, str(path), *ptoas_flags_for_source(source, emit_llvm=True), "-o", str(output)],
         capture_output=True,
         text=True,
         timeout=120,
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    if name == "mask_prefix_sum":
-        llvm = (tmp_path / "helper.ll").read_text()
-        assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
+    return output.read_text()
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "dtype,lanes,masked",
+    [("UINT8", 256, True), ("INT16", 128, False), ("BF16", 128, True), ("FP32", 64, True)],
+)
+def test_duplicate_highest_vmi(dtype, lanes, masked, tmp_path):
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    src = pl.tile.full([{lanes}], pl.{dtype}, 1)
+    dst = pl.tile.full([{lanes}], pl.{dtype}, 0)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes={lanes})
+        m = pl.reg.active_mask(7, lanes={lanes})
+        last = pl.reg.duplicate_highest(x{", m" if masked else ""})
+        written = pl.reg.store(dst, 0, last)
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    assert f"arith.constant {lanes - 1} : i{2048 // lanes}" in source
+    assert "pto.vmi.vselr " in source
+    assert ("pto.vmi.vsel " in source) == masked
+    assert "@llvm.hivm.vselr" in _compile_reg_helper(source, tmp_path)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("bits", [8, 16, 32])
+@pytest.mark.parametrize("masked", [False, True])
+def test_squeeze_compute_stream(bits, masked, tmp_path):
+    lanes = 2048 // bits
+    predicate = ", m" if masked else ""
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel():
+    src = pl.tile.full([{lanes}], pl.INT{bits}, 1)
+    dst = pl.tile.full([64], pl.UINT32, 0)
+    status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes={lanes})
+        m = pl.reg.active_mask(17, lanes={lanes})
+        state = pl.reg.squeeze_store_init(dst)
+        last = pl.reg.duplicate_highest(x{predicate})
+        added = pl.reg.add(x, last{predicate})
+        shifted = pl.reg.adds(added, 7, m)
+        mixed = pl.reg.bitwise_xor(shifted, x{predicate})
+        words = pl.reg.interpret_cast(mixed, dtype=pl.UINT32)
+        keep = pl.reg.active_mask(13, lanes=64)
+        state = pl.reg.squeeze_store_step(state, dst, words, keep)
+        written = pl.reg.squeeze_store_flush(state, dst)
+        stored = pl.reg.squeeze_store_status(written, status)
+        indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        selected = pl.reg.gather(written, indices, keep)
+        out = pl.reg.store(dst, 0, selected)
+""")
+    source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
+    assert "pto.vmi." not in source
+    assert 'position = "HIGHEST"' in source
+    assert source.index("pto.init_align") < source.index("pto.vdup ") < source.index("pto.vsqz ")
+    assert source.index("pto.vstar ") < source.index('pto.sprsts "AR"') < source.index("pto.vgather2 ")
+    active = next(line.split(",")[0].strip() for line in source.splitlines() if f"pto.plt_b{bits} " in line)
+    for opcode in ("vdup", "vadd", "vadds", "vxor"):
+        line = next(line for line in source.splitlines() if f"pto.{opcode} " in line)
+        predicate = line.split(", ")[1 if opcode == "vdup" else 2].split()[0]
+        if masked or opcode == "vadds":
+            assert predicate == active
+        else:
+            assert f'{predicate} = pto.pset_b{bits} "PAT_ALL"' in source
+    llvm = _compile_reg_helper(source, tmp_path)
+    for opcode in ("vdupm", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
+        assert f"@llvm.hivm.{opcode}." in llvm or f"@llvm.hivm.{opcode}(" in llvm
 
 
 @pytest.mark.ptoas_compile
 def test_mask_prefix_sum_compiles_in_squeeze_store_scope(tmp_path):
-    compiler = find_ptoas_binary()
-    if compiler is None:
-        pytest.skip("PTOAS is unavailable")
     function = pl.parse("""
 @pl.function(type=pl.FunctionType.AIV)
 def kernel():
@@ -454,19 +521,7 @@ def kernel():
     consumer = pl.tile.add(written, written)
 """)
     artifact = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False)
-    path = tmp_path / "squeeze_prefix.pto"
-    source = artifact.helpers[0].source
-    path.write_text(source)
-    output = tmp_path / "squeeze_prefix.ll"
-    result = subprocess.run(
-        [compiler, str(path), *ptoas_flags_for_source(source, emit_llvm=True), "-o", str(output)],
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
-    llvm = output.read_text()
+    llvm = _compile_reg_helper(artifact.helpers[0].source, tmp_path)
     assert "call <64 x i32> @llvm.hivm.vusqz" in llvm
     assert "@llvm.hivm.vstur" in llvm
 

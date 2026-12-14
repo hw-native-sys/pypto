@@ -639,6 +639,7 @@ def kernel(dst: pl.Tile[{shape}, pl.UINT32, pl.MemorySpace.Vec, {view}]):
     [
         ("other = pl.reg.squeeze_store_init(dst)", "cannot nest"),
         ("observed = pl.reg.load(dst, lanes=64)", "Flush"),
+        ("observed = pl.reg.gather(dst, value, keep)", "Flush"),
         ("pass", "must be flushed"),
         ("return", "ReturnStmt is not supported"),
         ("if True:\n            written = pl.reg.squeeze_store_flush(ureg, dst)", "conditionals"),
@@ -709,11 +710,8 @@ def kernel(dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
     assert python_print(function, format=False).count("pl.reg.squeeze_store_init(") == 5
 
 
-def test_squeeze_store_rejects_add_before_opening_stream():
-    with pytest.raises(
-        (ParserError, ValueError), match=r"reg\.add is not supported in a RegScope with squeeze-store"
-    ):
-        pl.parse("""
+def test_squeeze_store_accepts_arithmetic_before_and_during_stream():
+    function = pl.parse("""
 @pl.function(type=pl.FunctionType.AIV)
 def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
            dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
@@ -722,8 +720,30 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
         added = pl.reg.add(value, value)
         keep = pl.reg.full_mask(lanes=64)
         initial = pl.reg.squeeze_store_init(dst)
-        updated = pl.reg.squeeze_store_step(initial, dst, added, keep)
+        last = pl.reg.duplicate_highest(added, keep)
+        updated = pl.reg.squeeze_store_step(initial, dst, last, keep)
         written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    printed = python_print(function, format=False)
+    assert "pl.reg.duplicate_highest(added, keep)" in printed
+    ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
+
+
+@pytest.mark.parametrize(
+    "operation", ["add(x, x)", "adds(x, 7, m)", "bitwise_xor(x, x, m)", "gather(src, x, m)"]
+)
+def test_squeeze_store_rejects_partial_arithmetic_before_stream(operation):
+    with pytest.raises((ParserError, ValueError), match="requires one full 256-byte register"):
+        pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
+           dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes=32)
+        m = pl.reg.full_mask(lanes=32)
+        partial = pl.reg.{operation}
+        initial = pl.reg.squeeze_store_init(dst)
+        written = pl.reg.squeeze_store_flush(initial, dst)
 """)
 
 

@@ -126,6 +126,63 @@ def _append_golden(tensors):
     return {"out": expected}
 
 
+def _compute_stream_entry(bits):
+    dtype = pl.UINT16 if bits == 16 else pl.UINT32
+    carrier = pl.INT16 if bits == 16 else pl.INT32
+    lanes = 2048 // bits
+    capacity = 5 * lanes + 64
+
+    @pl.jit(auto_scope=False)
+    def entry(src: pl.Tensor[[2, lanes], carrier], out: pl.Out[pl.Tensor[[1, capacity], carrier]]):
+        with pl.spmd(1):
+            worker = pl.tile.get_block_idx()
+            raw = pl.load(src, [worker * 2, 0], [2, lanes], target_memory=pl.Mem.Vec)
+            source = pl.reinterpret_view(pl.reshape(raw, [2 * lanes]), dtype)
+            guarded = pl.tile.full([capacity], dtype=carrier, value=123)
+            destination = pl.reinterpret_view(guarded, dtype)
+            status = pl.tile.create([8], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                x = pl.reg.load(source, lanes=lanes)
+                lane = pl.reg.index_gen(0, lanes=lanes, dtype=dtype)
+                flip = pl.reg.broadcast(lanes - 1, lanes=lanes, dtype=dtype)
+                reverse = pl.reg.bitwise_xor(lane, flip)
+                # Include eight inactive result lanes in each append. The
+                # source of duplicate_highest lies outside the output mask.
+                active = pl.reg.active_mask(lanes - 11, lanes=lanes)
+                keep = pl.reg.active_mask(lanes - 3, lanes=lanes)
+                state = pl.reg.squeeze_store_init(destination, offset=7)
+                gathered = pl.reg.gather(source, reverse, active, base_offset=lanes)
+                state = pl.reg.squeeze_store_step(state, destination, gathered, keep)
+                last = pl.reg.duplicate_highest(x, active)
+                state = pl.reg.squeeze_store_step(state, destination, last, keep)
+                added = pl.reg.add(x, gathered, active)
+                state = pl.reg.squeeze_store_step(state, destination, added, keep)
+                incremented = pl.reg.adds(x, 7, active)
+                state = pl.reg.squeeze_store_step(state, destination, incremented, keep)
+                flipped = pl.reg.bitwise_xor(x, flip, active)
+                state = pl.reg.squeeze_store_step(state, destination, flipped, keep)
+                destination = pl.reg.squeeze_store_flush(state, destination)
+                status = pl.reg.squeeze_store_status(destination, status)
+            pl.tile.write(guarded, [0], pl.cast(pl.tile.read(status, [0]), carrier))
+            _out = pl.store(pl.reshape(guarded, [1, capacity]), [0, 0], out)
+        return out
+
+    return entry
+
+
+def _compute_stream_golden(tensors):
+    x, row = tensors["src"]
+    lanes = x.numel()
+    gathered = row.flip(0)
+    values = torch.stack((gathered, x[-1].expand_as(x), x + gathered, x + 7, x ^ (lanes - 1)))
+    values[:, lanes - 11 :] = 0
+    selected = values[:, : lanes - 3].reshape(-1)
+    expected = torch.full_like(tensors["out"], 123)
+    expected[0, 0] = selected.numel() * selected.element_size()
+    expected[0, 7 : 7 + selected.numel()] = selected
+    return {"out": expected}
+
+
 def _runtime_rows_entry(bits):
     dtype = pl.UINT16 if bits == 16 else pl.UINT32
     carrier = pl.INT16 if bits == 16 else pl.INT32
@@ -250,6 +307,17 @@ def _cases():
     for bits in (16, 32):
         lanes = 2048 // bits
         carrier = torch.int16 if bits == 16 else torch.int32
+        yield st.case(
+            _compute_stream_entry(bits),
+            inputs=lambda b=bits, ln=lanes, cr=carrier: {
+                "src": _inputs(b, "mixed")[0][:2].contiguous(),
+                "out": torch.empty((1, 5 * ln + 64), dtype=cr),
+            },
+            name=f"squeeze_store_u{bits}_compute_stream",
+            golden=_compute_stream_golden,
+            rtol=0,
+            atol=0,
+        )
         yield st.case(
             _append_entry(bits),
             inputs=lambda b=bits, ln=lanes, cr=carrier: {

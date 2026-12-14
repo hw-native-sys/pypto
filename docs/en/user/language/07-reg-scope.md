@@ -315,6 +315,7 @@ The caller maintains bounds and initialization for the active addresses.
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
 | `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
+| `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i`. `order` accepts only `"ascending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |
@@ -618,6 +619,13 @@ Read only initialized elements. Consume each AlignReg state once. One stream
 can be active per RegScope because streams share the hardware byte counter.
 Give that stream exclusive access to its destination and all aliases until
 `flush`.
+
+While appending, you can use `add`, `adds`, `bitwise_xor`, `duplicate_highest`
+and `gather` on full 256-byte vectors in the same RegScope.
+For a 64-lane vector of inclusive prefix counts, `pl.reg.duplicate_highest(counts)`
+broadcasts the chunk total from lane 63. If you start with `pl.reg.mask_prefix_sum`,
+add each lane’s 0/1 contribution first. Its exclusive counts end at 63 when
+all 64 lanes are active.
 
 ```python
 with pl.reg_scope():

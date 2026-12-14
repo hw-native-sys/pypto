@@ -65,6 +65,26 @@ def reg_type(expr: ir.Expr) -> ir.RegType:
     return expr.type
 
 
+@pytest.mark.parametrize("dtype,lanes", [(DataType.UINT8, 256), (DataType.UINT16, 128), (DataType.INT32, 64)])
+def test_duplicate_highest_preserves_vector(dtype, lanes):
+    value = vec(lanes, dtype)
+    for args in ([value], [value, mask(lanes)]):
+        result = reg_type(call("duplicate_highest", args))
+        assert result.dtype == dtype and result.lanes == lanes and result.kind == ir.RegKind.VecReg
+
+
+def test_duplicate_highest_rejects_invalid_operands():
+    with pytest.raises(ValueError, match="Expected VecReg"):
+        call("duplicate_highest", [mask()])
+    with pytest.raises(ValueError, match="Expected MaskReg"):
+        call("duplicate_highest", [vec(), vec()])
+    with pytest.raises(ValueError, match="Mask lane mismatch"):
+        call("duplicate_highest", [vec(), mask(128)])
+    for lanes in (1, 32, 128):
+        with pytest.raises(ValueError, match="one full 256-byte register"):
+            call("duplicate_highest", [vec(lanes)])
+
+
 def test_mask_prefix_sum_returns_int32_vector():
     result = reg_type(call("mask_prefix_sum", [mask()]))
     assert result.dtype == DataType.INT32

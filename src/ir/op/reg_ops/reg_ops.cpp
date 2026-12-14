@@ -844,6 +844,23 @@ static bool RegisterGenerators() {
 }
 static const bool generators_registered = RegisterGenerators();
 
+REGISTER_OP("reg.duplicate_highest")
+    .set_op_category("RegOp")
+    .set_description("Broadcast the highest lane of one physical vector to active destination lanes")
+    .set_reg_op("pto.vmi.vselr")
+    .add_argument("value", "Full 256-byte VecReg")
+    .add_argument("mask", "Optional destination MaskReg")
+    .no_arg_writes()
+    .f_deduce_type([](const Args& args, const Kwargs&) -> TypePtr {
+      CHECK(args.size() == 1 || args.size() == 2)
+          << "reg.duplicate_highest expects a value and optional mask";
+      auto value = Register(args[0], RegKind::VecReg);
+      CHECK_SPAN(value->GetShape() == static_cast<int64_t>(256 / value->GetDType().GetByte()), args[0]->span_)
+          << "reg.duplicate_highest requires one full 256-byte register";
+      if (args.size() == 2) Mask(args[1], value);
+      return value;
+    });
+
 REGISTER_OP("reg.mask_prefix_sum")
     .set_op_category("RegOp")
     .set_description("Exclusive prefix count of a 64-lane predicate mask")
