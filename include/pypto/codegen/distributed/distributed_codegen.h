@@ -327,8 +327,13 @@ class DistributedCodegen : public CodegenBase {
 
   // Per-function state
   ir::FunctionPtr current_func_;
+  // With potential peer effects, only a sole, non-repeating dispatch site can group.
+  bool rank_groups_require_isolation_{false};
+  const ir::ForStmt* isolated_rank_loop_{nullptr};
   // Packed alternatives for the single chip dispatch in a whole-rank slice loop.
   std::unordered_map<std::string, std::string> rank_wire_args_;
+  // Nonempty only while emitting the terminal CHIP call of a groupable loop.
+  std::string chip_group_args_;
   std::unordered_set<std::string> local_names_;
   std::string current_target_var_;
   std::string current_expr_value_;

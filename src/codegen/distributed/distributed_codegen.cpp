@@ -43,6 +43,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/ccu_collective_utils.h"
 #include "pypto/ir/transforms/utils/external_window.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -77,6 +78,100 @@ std::string BuiltinEntrySymbol(const std::string& variant) {
   }
   return result;
 }
+
+bool IsCommunicationType(const ir::TypePtr& type) {
+  return ir::IsA<ir::DistributedTensorType>(type) || ir::IsA<ir::CommCtxType>(type) ||
+         ir::IsA<ir::AsyncSessionType>(type) || ir::IsA<ir::AsyncEventType>(type);
+}
+
+// Count all dispatch sites in the HOST callback, and inspect each reachable
+// device body at most once for peer effects. Group completion merges outgoing
+// edges as well as incoming ones. In addition, a ready group reserves every
+// target lane, so even a compute group can strand a notifier in a mixed run.
+// In a callback with potential peer effects, allow only the sole dispatch
+// site in a rank loop that cannot be revisited by an enclosing loop.
+class RankDispatchAnalysis final : public ir::IRVisitor {
+ public:
+  explicit RankDispatchAnalysis(const ir::ProgramPtr& program) : program_(program) {}
+
+  [[nodiscard]] bool RequiresIsolation() const { return has_peer_work_; }
+  [[nodiscard]] const ir::ForStmt* IsolatedRankLoop() const { return isolated_rank_loop_; }
+
+ protected:
+  void VisitLoopStmt_(const ir::LoopStmtPtr& op) override {
+    if (!in_host_) {
+      IRVisitor::VisitLoopStmt_(op);
+      return;
+    }
+    if (++loop_depth_ == 1) rank_loop_ = ir::As<ir::ForStmt>(op).get();
+    IRVisitor::VisitLoopStmt_(op);
+    if (--loop_depth_ == 0) rank_loop_ = nullptr;
+  }
+
+  void VisitExpr_(const ir::CallPtr& op) override {
+    AnalyzeCall(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const ir::SubmitPtr& op) override {
+    AnalyzeCall(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const ir::InlineStmtPtr&) override {
+    // Opaque code gives no proof that it can complete independently.
+    if (in_host_) RecordDispatch();
+    has_peer_work_ = true;
+  }
+
+ private:
+  void RecordDispatch() {
+    isolated_rank_loop_ = ++dispatch_count_ == 1 && loop_depth_ == 1 ? rank_loop_ : nullptr;
+  }
+
+  template <typename CallLike>
+  void AnalyzeCall(const std::shared_ptr<const CallLike>& call) {
+    const auto global = std::dynamic_pointer_cast<const ir::GlobalVar>(call->op_);
+    const auto& name = call->op_->name_;
+    const bool builtin_dispatch = name.rfind("builtin.tensor.", 0) == 0 || name.rfind("dist.", 0) == 0;
+    if (in_host_) {
+      if (!global && !builtin_dispatch) return;
+      RecordDispatch();
+    }
+    if (has_peer_work_) return;
+    if (builtin_dispatch || name.rfind("pld.", 0) == 0 || call->HasAttr(ir::kAttrCcuBindings) ||
+        call->HasAttr(ir::kAttrCcuBindingsByWorker) ||
+        std::any_of(call->args_.begin(), call->args_.end(),
+                    [](const auto& arg) { return IsCommunicationType(arg->GetType()); })) {
+      has_peer_work_ = true;
+    } else if (global) {
+      VisitCallee(program_->GetFunction(global->name_));
+    }
+  }
+
+  void VisitCallee(const ir::FunctionPtr& callee) {
+    if (!callee || !callee->body_ || (in_host_ && callee->level_ != ir::Level::CHIP) ||
+        callee->func_type_ == ir::FunctionType::CCU || callee->HasAttr(ir::kAttrExternalSource) ||
+        callee->HasAttr(ir::kAttrBuiltinTemplateDir) ||
+        std::any_of(callee->params_.begin(), callee->params_.end(),
+                    [](const auto& param) { return IsCommunicationType(param->GetType()); })) {
+      has_peer_work_ = true;
+    } else if (visited_callees_.insert(callee.get()).second) {
+      const bool was_host = std::exchange(in_host_, false);
+      VisitStmt(callee->body_);
+      in_host_ = was_host;
+    }
+  }
+
+  const ir::ProgramPtr& program_;
+  std::unordered_set<const ir::Function*> visited_callees_;
+  const ir::ForStmt* rank_loop_{nullptr};
+  const ir::ForStmt* isolated_rank_loop_{nullptr};
+  size_t loop_depth_{0};
+  size_t dispatch_count_{0};
+  bool in_host_{true};
+  bool has_peer_work_{false};
+};
 
 void ValidateWindowParam(const ir::DistributedTensorType& type, const ir::VarPtr& param) {
   auto offset = type.memref_ ? ir::As<ir::ConstInt>(type.memref_.value()->byte_offset_) : nullptr;
@@ -143,6 +238,7 @@ std::string DistributedCodegen::Generate(const ir::ProgramPtr& program,
   tuple_element_tensors_.clear();
   returned_param_indices_.clear();
   rank_wire_args_.clear();
+  chip_group_args_.clear();
   tuple_element_task_handles_.clear();
   emitted_builtin_variants_.clear();
   builtin_next_level_specs_.clear();
@@ -334,6 +430,8 @@ void DistributedCodegen::EmitImports() {
   // per-dispatch DFX ``output_prefix`` (``<base>/rank{worker}/d{k}``); the
   // namespacing half is a no-op when DFX is off.
   emitter_.EmitLine("from pypto.runtime.distributed_runner import add_chip_tensor_arg, _submit_chip");
+  emitter_.EmitLine(
+      "from pypto.runtime.distributed_runner import _can_group_chip_dispatch, _submit_chip_group");
   emitter_.EmitLine("from pypto.runtime.distributed_runner import prepare_rank_column");
 }
 
@@ -394,6 +492,12 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   has_internal_domains_ = false;
   task_args_counter_ = 0;
   current_func_ = func;
+  if (func->level_ == ir::Level::HOST && func->body_) {
+    RankDispatchAnalysis analysis(program_);
+    analysis.VisitStmt(func->body_);
+    rank_groups_require_isolation_ = analysis.RequiresIsolation();
+    isolated_rank_loop_ = analysis.IsolatedRankLoop();
+  }
 
   bool is_sub_worker = func->role_.has_value() && *func->role_ == ir::Role::SubWorker;
   is_worker_context_ = is_sub_worker;
@@ -1160,6 +1264,12 @@ void DistributedCodegen::VisitStmt_(const ir::ReturnStmtPtr& /* op */) {
 }
 
 namespace {
+ir::ExprPtr RankLoopTailExpr(const ir::StmtPtr& stmt) {
+  if (auto eval = ir::As<ir::EvalStmt>(stmt)) return eval->expr_;
+  if (auto assign = ir::As<ir::AssignStmt>(stmt)) return assign->value_;
+  return nullptr;
+}
+
 // A column is safe to prepare once when the only operation after the slices
 // is a chip dispatch, and each slice reads an invariant function parameter.
 ir::CallPtr RankLoopDispatch(const ir::SeqStmtsPtr& seq) {
@@ -1168,12 +1278,111 @@ ir::CallPtr RankLoopDispatch(const ir::SeqStmtsPtr& seq) {
     auto assign = ir::As<ir::AssignStmt>(seq->stmts_[i]);
     if (!assign || !ir::IsOp(ir::As<ir::Call>(assign->value_), "tensor.slice")) return nullptr;
   }
-  const auto& last = seq->stmts_.back();
-  if (auto eval = ir::As<ir::EvalStmt>(last)) return ir::transform_utils::AsCallOrSubmitView(eval->expr_);
-  if (auto assign = ir::As<ir::AssignStmt>(last)) {
-    return ir::transform_utils::AsCallOrSubmitView(assign->value_);
+  return ir::transform_utils::AsCallOrSubmitView(RankLoopTailExpr(seq->stmts_.back()));
+}
+
+bool IsRankLoopScalar(const ir::ExprPtr& expr, const std::unordered_set<const ir::Var*>& excluded_vars = {}) {
+  if (auto var = ir::AsVarLike(expr)) return !excluded_vars.count(var.get());
+  if (ir::As<ir::ConstInt>(expr) || ir::As<ir::ConstFloat>(expr) || ir::As<ir::ConstBool>(expr)) {
+    return true;
   }
-  return nullptr;
+  if (auto binary = std::dynamic_pointer_cast<const ir::BinaryExpr>(expr)) {
+    return IsRankLoopScalar(binary->left_, excluded_vars) && IsRankLoopScalar(binary->right_, excluded_vars);
+  }
+  if (auto unary = std::dynamic_pointer_cast<const ir::UnaryExpr>(expr)) {
+    return IsRankLoopScalar(unary->operand_, excluded_vars);
+  }
+  return false;
+}
+
+bool IsRankSlice(const ir::CallPtr& slice, const ir::VarPtr& rank,
+                 const std::unordered_set<const ir::Var*>& loop_locals) {
+  if (slice->args_.size() != 5) return false;
+  const auto dims = ir::As<ir::MakeTuple>(slice->args_[1]);
+  const auto offsets = ir::As<ir::MakeTuple>(slice->args_[2]);
+  const auto drop = ir::As<ir::MakeTuple>(slice->args_[4]);
+  if (!dims || !offsets || !drop || dims->elements_.empty() ||
+      dims->elements_.size() != offsets->elements_.size() || offsets->elements_.front() != rank) {
+    return false;
+  }
+  // Slice operands retain the full window shape. Type inference permits dropping
+  // only a unit axis. Check it explicitly, because the runtime alias guard
+  // assumes each iteration stays within exactly one row in the source.
+  const auto rows = ir::As<ir::ConstInt>(dims->elements_.front());
+  const auto axis = drop->elements_.size() == 1 ? ir::As<ir::ConstInt>(drop->elements_[0]) : nullptr;
+  const auto invariant = [&loop_locals](const ir::ExprPtr& expr) {
+    return IsRankLoopScalar(expr, loop_locals);
+  };
+  return rows && rows->value_ == 1 && axis && axis->value_ == 0 &&
+         std::all_of(dims->elements_.begin() + 1, dims->elements_.end(), invariant) &&
+         std::all_of(offsets->elements_.begin() + 1, offsets->elements_.end(), invariant);
+}
+
+// Analyze only the flat, carry-free form. A plain eval discards the call result,
+// and an exact device=loop_var proves distinct worker IDs. Limit the remaining
+// statements to view/metadata construction. Any other HOST operation might
+// observe a previous dispatch or have effects that must stay between submits.
+// A group is one DAG node, so even implicit buffer dependencies between its
+// members must be ruled out. The runtime checks actual HOST storage aliasing
+// using the sources described here. Communication windows and ordering tokens
+// are already resolved per worker by the existing argument packer.
+struct RankTensorSource {
+  ir::VarPtr var;
+  bool sliced;
+  bool writes;
+};
+
+std::optional<std::vector<RankTensorSource>> RankGroupSources(const ir::ForStmtPtr& loop,
+                                                              const ir::CallPtr& call,
+                                                              const ir::FunctionPtr& callee,
+                                                              const ir::FunctionPtr& host) {
+  if (call->GetAttr<ir::ExprPtr>(ir::kAttrDevice, nullptr) != loop->loop_var_ ||
+      !loop->return_vars_.empty() || call->args_.size() != callee->params_.size()) {
+    return std::nullopt;
+  }
+  const auto& stmts = loop->body_->stmts_->stmts_;
+  std::unordered_set<ir::VarPtr> params(host->params_.begin(), host->params_.end());
+  // Flattening can hide a rank-dependent offset or extent in a scalar binding.
+  // In this flat body all such definitions precede their uses.
+  std::unordered_set<const ir::Var*> loop_locals{loop->loop_var_.get()};
+  std::unordered_map<ir::VarPtr, ir::VarPtr> slices;
+  for (size_t i = 0; i + 1 < stmts.size(); ++i) {
+    const auto assign = ir::As<ir::AssignStmt>(stmts[i]);
+    if (!assign || params.count(assign->var_)) return std::nullopt;
+    const auto op = ir::As<ir::Call>(assign->value_);
+    if (ir::IsOp(op, "tensor.slice") && IsRankSlice(op, loop->loop_var_, loop_locals)) {
+      const auto source = ir::AsVarLike(op->args_[0]);
+      if (!params.count(source)) return std::nullopt;
+      slices.emplace(assign->var_, source);
+    } else if (!ir::IsOp(op, "pld.tensor.window") && !ir::IsOp(op, "pld.system.get_comm_ctx") &&
+               !(ir::As<ir::ScalarType>(assign->value_->GetType()) && IsRankLoopScalar(assign->value_))) {
+      return std::nullopt;
+    }
+    loop_locals.insert(assign->var_.get());
+  }
+  std::vector<RankTensorSource> sources;
+  for (size_t i = 0; i < call->args_.size(); ++i) {
+    const auto& arg = call->args_[i];
+    const auto type = arg->GetType();
+    if (ir::As<ir::TensorType>(type)) {
+      const auto var = ir::AsVarLike(arg);
+      const auto slice = slices.find(var);
+      const bool writes = callee->param_directions_[i] != ir::ParamDirection::In;
+      if (slice != slices.end()) {
+        sources.push_back({slice->second, true, writes});
+      } else if (!writes && params.count(var)) {
+        sources.push_back({var, false, false});
+      } else {
+        return std::nullopt;
+      }
+    } else if (ir::As<ir::ScalarType>(type)) {
+      if (!IsRankLoopScalar(arg)) return std::nullopt;
+    } else if (!ir::AsVarLike(arg) ||
+               (!ir::As<ir::DistributedTensorType>(type) && !ir::IsA<ir::CommCtxType>(type))) {
+      return std::nullopt;
+    }
+  }
+  return sources;
 }
 
 std::optional<std::string> RankColumnShape(const ir::CallPtr& slice, const ir::VarPtr& rank,
@@ -1217,12 +1426,23 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
   current_expr_value_ = "";
 
   const auto seq = op->body_->stmts_;
+  const bool simple_range =
+      seq && !seq->stmts_.empty() && op->iter_args_.empty() && start == "0" && step == "1";
+  const auto tail_eval = simple_range ? ir::As<ir::EvalStmt>(seq->stmts_.back()) : nullptr;
+  const auto tail_call = tail_eval ? ir::As<ir::Call>(tail_eval->expr_) : nullptr;
   const auto dispatch =
       op->iter_args_.empty() && start == "0" && step == "1" ? RankLoopDispatch(seq) : nullptr;
-  auto gv = dispatch ? std::dynamic_pointer_cast<const ir::GlobalVar>(dispatch->op_) : nullptr;
+  const auto candidate = tail_call ? tail_call : dispatch;
+  auto gv = candidate ? std::dynamic_pointer_cast<const ir::GlobalVar>(candidate->op_) : nullptr;
   auto callee = gv ? program_->GetFunction(gv->name_) : nullptr;
+  const bool chip_call =
+      callee && callee->level_ == ir::Level::CHIP && callee->role_ == ir::Role::Orchestrator;
+  const bool can_group = !rank_groups_require_isolation_ || op.get() == isolated_rank_loop_;
+  const auto sources = chip_call && tail_call && current_func_->level_ == ir::Level::HOST && can_group
+                           ? RankGroupSources(op, tail_call, callee, current_func_)
+                           : std::nullopt;
   std::map<size_t, std::string> columns;
-  if (callee && callee->level_ == ir::Level::CHIP && callee->role_ == ir::Role::Orchestrator) {
+  if (chip_call && dispatch) {
     std::unordered_set<ir::ExprPtr> inputs(current_func_->params_.begin(), current_func_->params_.end());
     std::unordered_set<ir::ExprPtr> args(dispatch->args_.begin(), dispatch->args_.end());
     for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
@@ -1240,12 +1460,28 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
       columns.emplace(i, column);
     }
   }
-  if (columns.empty()) {
-    EmitLoop("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):", op->iter_args_,
-             op->body_, op->return_vars_);
+  const std::string header = "for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):";
+  if (columns.empty() && !sources) {
+    EmitLoop(header, op->iter_args_, op->body_, op->return_vars_);
     return;
   }
-  emitter_.EmitLine("for " + loop_var + " in range(" + start + ", " + stop + ", " + step + "):");
+  std::string group_args, workers;
+  if (sources) {
+    group_args = "__group_args_" + loop_var;
+    while (!local_names_.insert(group_args).second) group_args += "_";
+    workers = "__group_workers_" + loop_var;
+    while (!local_names_.insert(workers).second) workers += "_";
+    emitter_.EmitLine(workers + " = range(" + stop + ")");
+    emitter_.EmitLine(group_args + " = [] if _can_group_chip_dispatch(orch, " + workers + ", tensors, (");
+    emitter_.IncreaseIndent();
+    for (const auto& [var, sliced, writes] : *sources) {
+      emitter_.EmitLine("(\"" + SanitizeName(var->name_hint_) + "\", " + (sliced ? "True" : "False") + ", " +
+                        (writes ? "True" : "False") + "),");
+    }
+    emitter_.DecreaseIndent();
+    emitter_.EmitLine(")) else None");
+  }
+  emitter_.EmitLine(sources ? "for " + loop_var + " in " + workers + ":" : header);
   emitter_.IncreaseIndent();
 
   for (size_t i = 0; i + 1 < seq->stmts_.size(); ++i) {
@@ -1265,9 +1501,16 @@ void DistributedCodegen::VisitStmt_(const ir::ForStmtPtr& op) {
     emitter_.EmitLine("    " + target + " = " + col + "[0][" + loop_var + "]");
     rank_wire_args_[name] = col + "[1][" + loop_var + "] if " + col + " is not None else " + target;
   }
+  chip_group_args_ = group_args;
   VisitStmt(seq->stmts_.back());
+  chip_group_args_.clear();
   rank_wire_args_.clear();
   emitter_.DecreaseIndent();
+  if (sources) {
+    emitter_.EmitLine("if " + group_args + " is not None:");
+    emitter_.EmitLine("    _submit_chip_group(orch, callables[\"" + callee->name_ + "\"], " + group_args +
+                      ", config, workers=list(" + workers + "))");
+  }
 }
 
 void DistributedCodegen::VisitStmt_(const ir::WhileStmtPtr& op) {
@@ -1793,7 +2036,6 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
   }
 
   if (is_sub) {
-    // HOST Worker = SubWorker: orch.submit_sub(callable_id, task_args)
     emitter_.EmitLine("orch.submit_sub(sub_ids[\"" + callee->name_ + "\"], " + ta_var + ")");
   } else {
     // CHIP Worker: dispatch via ``_submit_chip`` (wraps orch.submit_next_level).
@@ -1822,16 +2064,17 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
     }
     emitter_.EmitLine("_keep.append(" + ta_var + ")");
     const std::string worker_arg = rank_expr.empty() ? "None" : rank_expr;
-    std::string ccu_config;
+    std::string ccu_bindings;
     // SubmitToCallView carries both binding attrs through to this common dispatch path.
     if (call->HasAttr(ir::kAttrCcuBindingsByWorker)) {
       const auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindingsByWorker);
-      ccu_config = ", ccu_bindings=" + ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
+      ccu_bindings = ccu_binding_tables_.at(regs) + "[" + worker_arg + "]";
     } else if (auto regs = call->GetAttr<std::vector<ir::VarPtr>>(ir::kAttrCcuBindings); !regs.empty()) {
-      ccu_config = ", ccu_bindings=" + FormatCcuBindings(regs);
+      ccu_bindings = FormatCcuBindings(regs);
     }
     const std::string submit_expr = "_submit_chip(orch, callables[\"" + callee->name_ + "\"], " + ta_var +
-                                    ", config, " + worker_arg + ccu_config + ")";
+                                    ", config, " + worker_arg +
+                                    (ccu_bindings.empty() ? "" : ", ccu_bindings=" + ccu_bindings) + ")";
     if (submit) {
       // The producer TaskId is the LAST element of the Submit's own return
       // tuple (the parser builds ``TupleType([*callee returns, Scalar[TASK_ID]])``).
@@ -1848,8 +2091,14 @@ void DistributedCodegen::EmitCallToWorker(const ir::CallPtr& call, const ir::Fun
       const std::string task_handle = ta_var + "_handle";
       emitter_.EmitLine(task_handle + " = " + submit_expr);
       tuple_element_task_handles_[std::make_pair(target, task_id_index)] = task_handle;
-    } else {
+    } else if (chip_group_args_.empty()) {
       emitter_.EmitLine(submit_expr);
+    } else {
+      emitter_.EmitLine("if " + chip_group_args_ + " is None:");
+      emitter_.EmitLine("    " + submit_expr);
+      emitter_.EmitLine("else:");
+      emitter_.EmitLine("    " + chip_group_args_ + ".append((" + ta_var + ", " +
+                        (ccu_bindings.empty() ? "None" : ccu_bindings) + "))");
     }
   }
 

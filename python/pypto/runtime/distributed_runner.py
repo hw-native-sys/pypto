@@ -1150,6 +1150,22 @@ def _record_dispatch_program(orch: Any, callable_id: Any, disp_dir: Path) -> Non
         )
 
 
+def _prepare_chip_dfx(orch: Any, callable_id: Any, base: str, workers: Sequence[int]) -> dict[str, int]:
+    """Write rank markers and return the counter updates for an accepted submit."""
+    idx_map: dict[str, int] | None = getattr(orch, "_dfx_dispatch_idx", None)
+    if idx_map is None:
+        # A caller that bypassed orch_fn still needs per-card isolation.
+        idx_map = {}
+        orch._dfx_dispatch_idx = idx_map
+    updates: dict[str, int] = {}
+    for worker in workers:
+        rank_label = _dfx_rank_label(worker)
+        k = idx_map.get(rank_label, 0)
+        _record_dispatch_program(orch, callable_id, Path(base) / rank_label / f"d{k}")
+        updates[rank_label] = k + 1
+    return updates
+
+
 # Called from generated host_orch.py code (pyright cannot see those references).
 def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     orch: Any,
@@ -1195,21 +1211,100 @@ def _submit_chip(  # pyright: ignore[reportUnusedFunction]
     base = config.output_prefix
     if not base:
         return orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
-    idx_map = getattr(orch, "_dfx_dispatch_idx", None)
-    if idx_map is None:
-        # Defensive: a caller that bypassed ``orch_fn`` (no reset) still gets
-        # per-card isolation, just without a guaranteed two-pass match.
-        idx_map = orch._dfx_dispatch_idx = cast("dict[str, int]", {})
-    rank_label = _dfx_rank_label(worker)
-    k = idx_map.get(rank_label, 0)
-    _record_dispatch_program(orch, callable_id, Path(f"{base}/{rank_label}/d{k}"))
+    updates = _prepare_chip_dfx(orch, callable_id, base, (worker,))
     handle = orch.submit_next_level(callable_id, task_args, config, worker=worker, **bindings)
     # Advance only once the submit is accepted. A synchronous rejection creates
     # no capture, so counting it would leave every later marker one directory
     # ahead of the child's own numbering -- self-correcting when the counter was
     # reset per run, permanent now that a prepared worker carries it across
     # runs. The marker already at ``d{k}`` is overwritten by the next submit.
-    idx_map[rank_label] = k + 1
+    orch._dfx_dispatch_idx.update(updates)
+    return handle
+
+
+def _can_group_chip_dispatch(  # pyright: ignore[reportUnusedFunction]
+    orch: Any, workers: range, tensors: dict[str, Any], sources: tuple[tuple[str, bool, bool], ...]
+) -> bool:
+    """Check the runtime requirements for a leading-axis rank loop.
+
+    Each source names a HOST argument and records whether the chip uses a
+    leading-axis rank slice and whether it writes. A group loses tensor
+    dependencies between its members, so reject overlapping host ranges
+    involving a write unless all overlapping views partition bytes identically.
+    """
+    if len(workers) < 2 or not callable(getattr(orch, "submit_next_level_group", None)):
+        return False
+    is_remote_chip = getattr(orch._worker, "_is_remote_chip", None)
+    if is_remote_chip is not None and any(is_remote_chip(rank) for rank in workers):
+        # The MPI group transport has additional participation constraints.
+        return False
+
+    ranks = tuple(workers)
+    host_ranges: dict[tuple[int, int, int], bool] = {}
+    for name, sliced, writes in sources:
+        tensor = tensors[name]
+        if sliced and type(tensor) is StackedDeviceTensor:
+            # The submit-time provenance check enforces residency. Shards on
+            # different workers use distinct device dependency namespaces, and
+            # a shorter rank loop may use just the leading shards of the stack.
+            if tensor.worker_ids[: len(ranks)] != ranks:
+                return False
+            continue
+        # A single DeviceTensor names one child's allocation. Simpler requires
+        # that child to be the target worker even for an INPUT arg. A shared
+        # read-only tensor across ranks must therefore use host storage here.
+        if type(tensor) is not torch.Tensor or tensor.device.type != "cpu" or not tensor.is_contiguous():
+            return False
+        size = tensor.numel() * tensor.element_size()
+        row_bytes = 0
+        if sliced:
+            if tensor.ndim == 0 or tensor.shape[0] < len(ranks):
+                return False
+            row_bytes = size // tensor.shape[0]
+            size = len(ranks) * row_bytes
+        if size:
+            start = tensor.data_ptr()
+            interval = (start, start + size, row_bytes)
+            host_ranges[interval] = writes or host_ranges.get(interval, False)
+
+    # Equal partitions were merged above. Every slice stays within its rank's
+    # row, so two views of that row can overlap only inside the same dispatch.
+    # Keep the furthest ends to catch aliases across distinct partitions.
+    end_of_access = end_of_write = 0
+    for (start, end, _), writes in sorted(host_ranges.items()):
+        if start < end_of_write or (writes and start < end_of_access):
+            return False
+        end_of_access = max(end_of_access, end)
+        if writes:
+            end_of_write = max(end_of_write, end)
+    return True
+
+
+def _submit_chip_group(  # pyright: ignore[reportUnusedFunction]
+    orch: Any,
+    callable_id: Any,
+    members: list[tuple[TaskArgs, Sequence[Any] | None]],
+    config: Any,
+    *,
+    workers: list[int],
+) -> Any:
+    """Stamp all DFX markers before submitting one group in rank-loop order."""
+    args_list = [args for args, _ in members]
+    bindings = (
+        {
+            worker: bindings if bindings is not None else ()
+            for worker, (_, bindings) in zip(workers, members, strict=True)
+        }
+        if any(bindings is not None for _, bindings in members)
+        else {}
+    )
+    kwargs = {"ccu_bindings": bindings} if bindings else {}
+    base = config.output_prefix
+    updates = _prepare_chip_dfx(orch, callable_id, base, workers) if base else None
+    handle = orch.submit_next_level_group(callable_id, args_list, config, workers=workers, **kwargs)
+    if updates is not None:
+        # A synchronous rejection must leave the next capture indices intact.
+        orch._dfx_dispatch_idx.update(updates)
     return handle
 
 
