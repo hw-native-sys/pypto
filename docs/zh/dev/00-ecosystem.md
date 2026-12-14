@@ -247,6 +247,11 @@ ISA 头文件；但它永远不会被*读取* —— 环境里的值不等于 pi
 
 **与 pypto 的接口：** pypto 生成的 orchestration C++ 代码使用 simpler runtime API（`rt_submit_task`、`make_tensor_external` 等），simpler 实现该 API。运行时 API 是 pypto orchestration codegen 和 simpler 之间的契约。
 
+为 A2/A3 真机构建 Simpler 时，即使只用 SDMA，也需要 HCCP 和 libibverbs 开发头文件。
+构建 `runtime/` 前，将 `PTO_HCCP_INCLUDE_DIR` 设为 `hccp.h` 和 `hccp_common.h` 所在的目录。
+如果默认搜索路径中找不到 `infiniband/verbs.h`，将包含 `infiniband/` 的目录加入
+`CMAKE_INCLUDE_PATH`。仅构建模拟器时无需这些头文件。
+
 #### runtime pin {#the-runtime-pin}
 
 `runtime/` 本身就是 simpler 的 submodule，所以 PyPTO 对它的 pin 就是 gitlink ——

@@ -23,14 +23,22 @@ from unittest.mock import Mock
 
 import pytest
 from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
-from pypto.runtime._device_image import validate_device_image
+from pypto.runtime._device_image import extract_device_text, validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
 from pypto.runtime._vpto import device_callable_llvm
 from pypto.runtime.elf_parser import extract_text_section
 
 
+def test_native_callable_preserves_device_alignment(device_elf):
+    """Only Simpler's exact ExtractedText type carries alignment across the native boundary."""
+    native = pytest.importorskip("_task_interface")
+    for alignment in (64, 256):
+        code = extract_device_text(device_elf(alignment=alignment))
+        assert native.CoreCallable.build(signature=[], binary=code).binary_align == alignment
+
+
 @pytest.fixture
-def compiler_module(monkeypatch, tmp_path):
+def compiler_module(monkeypatch, tmp_path, simpler_elf):
     """Exercise PyPTO commands without requiring an installed device SDK."""
     monkeypatch.delenv("PYPTO_COMPILER_TIMEOUT", raising=False)
     tool = SimpleNamespace(
@@ -48,14 +56,21 @@ def compiler_module(monkeypatch, tmp_path):
         gxx15=host,
         host_gxx=host,
         ccu=SimpleNamespace(host_toolchain=host),
+        get_ascend_incore_include_dirs=lambda: [str(tmp_path / "ascend include")],
         get_incore_include_dirs=lambda: [str(tmp_path / "sdk include")],
         get_orchestration_cache_inputs=lambda runtime: ([], []),
         _orchestration_toolchain=lambda runtime: host if runtime == "host_build_graph" else tool,
-        incore_compile_cache_token=lambda core_type: {
-            "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
-        },
     )
-    monkeypatch.setitem(sys.modules, "simpler_setup", SimpleNamespace(KernelCompiler=lambda platform: sdk))
+
+    def make_sdk(platform):
+        sdk.incore_compile_cache_token = lambda core_type: {
+            "flags": ["-shared", "-fPIC", "-DSDK_SIM_TARGET", "-include", "sdk_target.h"]
+            if platform.endswith("sim")
+            else [*tool.get_compile_flags(core_type=core_type), "-DPTO_RDMA_SUPPORTED"]
+        }
+        return sdk
+
+    simpler_elf.KernelCompiler = make_sdk
     monkeypatch.setitem(
         sys.modules,
         "simpler_setup.compile_paths",
@@ -104,10 +119,21 @@ def test_incore_build_and_link_are_owned_by_pypto(
 
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
     compiler = compiler_module.KernelCompiler(platform)
-    result = compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path), build_dir=str(tmp_path))
+    (tmp_path / "pkg_inc").mkdir()
+    result = compiler.compile_incore(
+        _source(tmp_path),
+        pto_isa_root=str(tmp_path),
+        build_dir=str(tmp_path),
+        extra_include_dirs=[str(tmp_path / "include")],
+    )
     assert result == (b"object" if platform.endswith("sim") else device_elf())
     assert len(commands) == (1 if platform.endswith("sim") else 2)
     assert f"-I{tmp_path / 'sdk include'}" in commands[0]
+    assert commands[0].count(f"-I{tmp_path / 'include'}") == 1
+    assert (f"-I{tmp_path / 'pkg_inc'}" in commands[0]) == (not platform.endswith("sim"))
+    assert (f"-I{tmp_path / 'pkg_inc/pto'}" in commands[0]) == (not platform.endswith("sim"))
+    assert ("-DPTO_RDMA_SUPPORTED" in commands[0]) == (not platform.endswith("sim"))
+    assert (f"-I{tmp_path / 'ascend include'}" in commands[0]) == (not platform.endswith("sim"))
     assert ("-DSDK_SIM_TARGET" in commands[0]) == platform.endswith("sim")
     if platform.endswith("sim"):
         assert commands[0][commands[0].index("-include") + 1] == "sdk_target.h"

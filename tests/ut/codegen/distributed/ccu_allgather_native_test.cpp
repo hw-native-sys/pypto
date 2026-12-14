@@ -23,7 +23,7 @@
 #include <vector>
 
 #include TEST_CCU_SCHEDULE
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 
 static_assert(pypto_ccu::kChunkBytes == (pypto_ccu::kDirectHbm ? 32U * 1024 : 4U * 1024));
 static_assert(pypto_ccu::kMsBankStride == 8);
