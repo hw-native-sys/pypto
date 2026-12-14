@@ -14,6 +14,78 @@ import pytest
 from pypto import ir, passes
 
 
+@pytest.mark.parametrize("graph", [True, False], ids=["graph", "hierarchy"])
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_outline_orchestration_writebacks(graph, submit):
+    """Capture scratch first, then export out before state. All three have the same type."""
+    scope = 'pl.graph("layer")' if graph else 'pl.at(level=pl.Level.HOST, name_hint="layer")'
+    wrapper = "type=pl.FunctionType.Graph" if graph else "level=pl.Level.HOST"
+    kernels = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, dst: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+        return dst
+
+    @pl.function(type=pl.FunctionType.InCore)
+    def update(
+        self, x: pl.Tensor[[8], pl.FP32], state: pl.InOut[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return state
+"""
+    main = """
+    @pl.function
+    def main(
+        self,
+        x: pl.Tensor[[8], pl.FP32],
+        state: pl.InOut[pl.Tensor[[8], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        scratch = pl.create_tensor([8], dtype=pl.FP32)
+"""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+{kernels}
+{main}
+        with {scope}{" as done" if submit else ""}:
+            scratch = self.write(scratch)
+            out = self.write(out)
+            state = self.update(x, state)
+        return state, out
+""")
+    launch = (
+        "pl.submit(self.layer, x, state, scratch, out)" if submit else "self.layer(x, state, scratch, out)"
+    )
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+{kernels}
+    @pl.function({wrapper})
+    def layer(
+        self,
+        x: pl.Tensor[[8], pl.FP32],
+        state: pl.InOut[pl.Tensor[[8], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        written = self.write(scratch)
+        result = self.write(out)
+        updated = self.update(x, state)
+        return state, scratch, out
+{main}
+        results = {launch}
+        state = results[0]
+        out = results[2]
+        {"done = results[3]" if submit else ""}
+        return state, out
+""")
+    outline = passes.outline_graph_scopes() if graph else passes.outline_hierarchy_scopes()
+    after = outline(passes.convert_to_ssa()(before))
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, after, "OutlineGraphScopes" if graph else "OutlineHierarchyScopes")
+
+
 def test_nested_scope_propagates_external_use():
     """A wrapper must pass the outer return's requirement to its direct child."""
 

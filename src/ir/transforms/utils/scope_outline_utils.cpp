@@ -1816,10 +1816,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Create fresh parameters for the outlined function.
   // Infer param directions from the inner callee when possible (requires program_).
   auto input_param_directions = InferParamDirections(input_vars, scope_body, store_output_set);
-  const bool device_scope = outlined_func_type_ == FunctionType::InCore ||
-                            outlined_func_type_ == FunctionType::Group ||
-                            outlined_func_type_ == FunctionType::Spmd;
-  if (device_scope) OrderTensorCaptures(input_vars, input_param_directions);
+  OrderTensorCaptures(input_vars, input_param_directions);
   std::vector<VarPtr> input_params;
   std::unordered_map<const Var*, VarPtr> var_substitution_map;
   for (const auto& input_var : input_vars) {
@@ -1972,8 +1969,12 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   } else {
     // Trace every result in one indexed walk. ConvertToSSA may order If phis
     // by SSA name, so use branch consensus to identify their backing buffers.
+    // Nested hierarchy callees are created during recursion and are not in
+    // program_ yet. Trace their original SSA definitions in the enclosing scope.
+    const bool hierarchy = op->GetScopeKind() == ScopeKind::Hierarchy;
     auto return_param_indices = return_lineage::TraceToParamIndicesForOutlining(
-        outlined_output_vars, transformed_body, input_params, program_,
+        hierarchy ? result_bindings : outlined_output_vars, hierarchy ? scope_body : transformed_body,
+        hierarchy ? input_vars : input_params, program_,
         /*trace_if_merges=*/outlined_func_type_ == FunctionType::InCore);
     std::vector<ExprPtr> return_exprs(outlined_output_vars.begin(), outlined_output_vars.end());
     for (size_t i = 0; i < result_bindings.size(); ++i) {
@@ -1994,10 +1995,8 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
       ret = input_params[*param_idx];
     }
 
-    if (device_scope) {
-      CompleteWritebacks(input_params, input_param_directions, return_param_indices, return_exprs,
-                         result_bindings);
-    }
+    CompleteWritebacks(input_params, input_param_directions, return_param_indices, return_exprs,
+                       result_bindings);
     return_types.reserve(return_exprs.size());
     for (const auto& ret : return_exprs) return_types.push_back(ret->GetType());
     auto return_stmt = std::make_shared<ReturnStmt>(return_exprs, op->span_);

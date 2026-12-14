@@ -188,6 +188,58 @@ class TestOutlineHierarchyScopes:
         After = passes.outline_hierarchy_scopes()(Before)
         ir.assert_structural_equal(After, Expected)
 
+    def test_nested_scope_keeps_unobserved_writeback(self):
+        """Both levels return scratch, even though only the second result escapes."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> pl.Tensor[[8], pl.FP32]:
+                scratch = pl.create_tensor([8], dtype=pl.FP32)
+                with pl.at(level=pl.Level.GLOBAL, name_hint="outer"):
+                    with pl.at(level=pl.Level.HOST, name_hint="inner"):
+                        scratch = pl.assemble(scratch, x, [0])
+                        out = pl.assemble(out, x, [0])
+                return out
+
+        @pl.program
+        class Expected:
+            @pl.function(level=pl.Level.HOST)
+            def inner(
+                self,
+                x: pl.Tensor[[8], pl.FP32],
+                scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+                _written = pl.assemble(scratch, x, [0])
+                _updated = pl.assemble(out, x, [0])
+                return scratch, out
+
+            @pl.function(level=pl.Level.GLOBAL)
+            def outer(
+                self,
+                x: pl.Tensor[[8], pl.FP32],
+                scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+                out: pl.Out[pl.Tensor[[8], pl.FP32]],
+            ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+                results = self.inner(x, scratch, out)
+                _updated = results[1]
+                return scratch, out
+
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+            ) -> pl.Tensor[[8], pl.FP32]:
+                scratch = pl.create_tensor([8], dtype=pl.FP32)
+                results = self.outer(x, scratch, out)
+                out = results[1]
+                return out
+
+        after = passes.outline_hierarchy_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+
     def test_outline_multiple_inputs(self):
         """A scope that reads two outer variables produces a 2-param outlined
         function; the captured Vars are the call args in first-use order

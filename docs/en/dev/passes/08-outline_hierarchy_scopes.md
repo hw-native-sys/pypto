@@ -67,11 +67,15 @@ program_outlined = outline_pass(program)
    - Determine outputs (variables defined inside the scope but used after).
    - Recurse into nested Hierarchy scopes (inner scopes are outlined first and
      replaced with calls before the outer scope is lifted).
-4. **Create outlined function**: Build a new `Function(FunctionType::Opaque)`
-   carrying the scope's `level` and `role`, with parameters = inputs and
-   returns = outputs.
-5. **Replace scope with Call**: Substitute the original `ScopeStmt(Hierarchy)`
-   with a Call to the outlined function plus `AssignStmt`s for each output.
+4. **Create outlined function**: Keep the scope's `level` and `role` on the new
+   `Opaque` function. Infer capture directions from the body and the signatures
+   of called or submitted functions. Trace nested results through the original
+   scope body because the new inner functions are still being built.
+5. **Bind results**: Apply the shared [capture and writeback rules](10-outline_incore_scopes.md).
+   Group tensor captures by direction when type dependencies allow. If each
+   exported value maps to a distinct writable tensor, return all writable
+   tensors in parameter order. A Call or Submit binds only the requested slots.
+   The Submit completion ID follows the full result tuple. Void scopes stay void.
 6. **Assemble program**: Prepend all outlined functions before the originals
    and return a new `Program`. Parent function types are unchanged.
 

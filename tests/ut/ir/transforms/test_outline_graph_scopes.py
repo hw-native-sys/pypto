@@ -203,10 +203,9 @@ class TestOutlineGraphScopes:
         distant codegen assertion.
 
         Full structural equality holds here because the region captures its one
-        value in the same position the decorator form declares it. In general the
-        outliner appends parameters in *capture* order, so a region capturing
-        several values can produce a permutation of the declared signature; the
-        ST asserts boundary arity rather than order for that reason.
+        value in the same position the decorator form declares it. Captures
+        within a direction group can still differ in order from an explicit
+        signature, so the system test compares boundary arity.
         """
 
         @pl.program
