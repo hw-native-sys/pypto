@@ -168,7 +168,9 @@ A2/A3 的 ISA 还支持 `NDC1HWC0`，PTOAS v0.79 对隐式 C0 的降低和校验
 | Acc，无缩放 | FP32 → FP32、FP16 或 BF16。INT32 → INT32 | 同 A2/A3 |
 | Acc，标量或逐列缩放 | FP32 → INT8、UINT8。INT32 → INT8、UINT8、FP16 | FP32 → INT8、UINT8、FP16、BF16、FP32、FP8E4M3FN、HF8。INT32 → INT8、UINT8、FP16、BF16 |
 | `Mem.Scaling` 中的逐列控制字 | 2 KiB（256 个字） | 4 KiB（512 个字） |
-| 写回缓存提示 | 默认 | `NORMAL_FIRST_VICTIM`、`NORMAL_LAST_VICTIM`、`NORMAL_PERSISTENT`、`NOT_ALLOC_CLEAN` |
+| 写回缓存提示 | 默认 | 见 [A5 缓存模式][cache-modes]。 |
+
+[cache-modes]: ../language/05-cache-policy.md
 
 所有列共用系数时，传入 Python 数值或 FP32 标量。传入有明确 INT64/UINT64 类型的标量时，
 其位模式作为打包的硬件控制字。使用不同列系数时，将一行打包的 INT64/UINT64 加载到 Mat，

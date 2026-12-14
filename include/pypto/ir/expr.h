@@ -829,7 +829,8 @@ enum class CachePolicy : uint8_t {
   kNotAllocKeep = 5,
   kNotAllocClean = 6,
   kNotAllocDrop = 7,
-  kDCacheBypass = 8,  ///< A5 scalar GM read/write bypassing the issuing core's DCache
+  kDCacheBypass = 8,        ///< A5 scalar GM read/write bypassing the issuing core's DCache
+  kWtShareFirstVictim = 9,  ///< A5 tile store with write-through first-victim mode
 };
 
 bool IsTileCachePolicy(int policy);

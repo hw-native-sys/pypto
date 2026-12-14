@@ -168,8 +168,9 @@ bool IsValidCachePolicy(int policy) {
 }
 
 bool IsTileCachePolicy(int policy) {
-  return policy >= static_cast<int>(CachePolicy::kDefault) &&
-         policy <= static_cast<int>(CachePolicy::kNotAllocDrop);
+  return (policy >= static_cast<int>(CachePolicy::kDefault) &&
+          policy <= static_cast<int>(CachePolicy::kNotAllocDrop)) ||
+         policy == static_cast<int>(CachePolicy::kWtShareFirstVictim);
 }
 
 bool IsNonAllocatingCachePolicy(CachePolicy policy) {
@@ -197,6 +198,8 @@ std::string CachePolicyToString(CachePolicy policy) {
       return "not_alloc_clean";
     case CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
+    case CachePolicy::kWtShareFirstVictim:
+      return "wt_share_first_victim";
   }
   throw TypeError("Unknown CachePolicy value: " + std::to_string(static_cast<int>(policy)));
 }
@@ -220,6 +223,8 @@ CachePolicy StringToCachePolicy(const std::string& str) {
     return CachePolicy::kNotAllocClean;
   } else if (str == "not_alloc_drop") {
     return CachePolicy::kNotAllocDrop;
+  } else if (str == "wt_share_first_victim") {
+    return CachePolicy::kWtShareFirstVictim;
   }
   throw TypeError("Unknown CachePolicy string: " + str);
 }

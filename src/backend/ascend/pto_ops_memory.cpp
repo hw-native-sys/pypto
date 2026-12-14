@@ -121,6 +121,8 @@ static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend&
       return "not_alloc_clean";
     case ir::CachePolicy::kNotAllocDrop:
       return "not_alloc_drop";
+    case ir::CachePolicy::kWtShareFirstVictim:
+      return "wt_share_first_victim";
     case ir::CachePolicy::kDefault:
     case ir::CachePolicy::kDCacheBypass:
       break;

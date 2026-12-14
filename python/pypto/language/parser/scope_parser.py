@@ -311,6 +311,11 @@ class ScopeParser:
                 "CachePolicy.DCACHE_BYPASS applies only to scalar tensor.read/write",
                 span=self.services.span_tracker.get_span(policy_node),
             )
+        if policy == ir.CachePolicy.WT_SHARE_FIRST_VICTIM:
+            raise ParserSyntaxError(
+                "CachePolicy.WT_SHARE_FIRST_VICTIM is store-only",
+                span=self.services.span_tracker.get_span(policy_node),
+            )
 
         # Resolved against the bindings live *at the scope*, not inside it: the
         # declaration names a tensor the scope body captures from outside, which

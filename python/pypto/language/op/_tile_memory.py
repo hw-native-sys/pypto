@@ -288,7 +288,7 @@ def store(
             ``maximum(tile, 0) * pre_quant`` and not
             ``maximum(tile * pre_quant, 0)``. The two agree for every positive
             scale and differ at every element for a negative one.
-        cache: CachePolicy.NORMAL_* or NOT_ALLOC_CLEAN for Vec/Acc-to-GM
+        cache: CachePolicy.NORMAL_*, NOT_ALLOC_CLEAN or WT_SHARE_FIRST_VICTIM for Vec/Acc-to-GM
             stores, including ReLU and quantized writeback. NOT_ALLOC_KEEP
             and NOT_ALLOC_DROP are load-only. On A2/A3 only DEFAULT is supported.
 

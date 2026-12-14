@@ -44,7 +44,7 @@ _STORE_POLICIES = [
     policy
     for policy in _LOAD_POLICIES
     if policy not in (pl.CachePolicy.NOT_ALLOC_KEEP, pl.CachePolicy.NOT_ALLOC_DROP)
-]
+] + [pl.CachePolicy.WT_SHARE_FIRST_VICTIM]
 
 BYPASS = int(ir.CachePolicy.BYPASS)
 DEFAULT = int(ir.CachePolicy.DEFAULT)
@@ -267,6 +267,8 @@ class Alt:
 """
     with pytest.raises(ParserSyntaxError, match="DCACHE_BYPASS applies only to scalar"):
         pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.DCACHE_BYPASS"))
+    with pytest.raises(ParserSyntaxError, match="WT_SHARE_FIRST_VICTIM is store-only"):
+        pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.WT_SHARE_FIRST_VICTIM"))
     prog = pl.parse_program(source)
     assert _program_decls(prog) == [("InCoreScopeStmt", [("b", BYPASS)])]
 

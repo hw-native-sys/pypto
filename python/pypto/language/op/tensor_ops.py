@@ -391,7 +391,8 @@ def set_cache_policy(tensor: Tensor, policy: CachePolicy) -> None:
       Rebinding the name to different GM storage loses the declaration; handles
       returned by ``pl.store`` or ``pl.assemble`` retain the scope read policy
       when they preserve the declared destination's storage. The declaration
-      does not configure stores.
+      rejects ``CachePolicy.WT_SHARE_FIRST_VICTIM``, which applies to A5
+      tile stores.
     * **Consumed at parse time.** It emits no IR statement of its own: the
       parser records it on the enclosing scope, the scope outliner resolves it
       to the outlined kernel's parameters, and ``ConvertTensorToTileOps`` turns

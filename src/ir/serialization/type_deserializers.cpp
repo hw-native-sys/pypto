@@ -59,13 +59,15 @@ using DeserializerContext = serialization::detail::DeserializerContext;
 // A missing field silently defaults to empty (backward compat with older .pto blobs).
 // A present field with an unexpected type raises — silently treating malformed data
 // as "no comments" would hide serializer/deserializer mismatches.
-/// Reject a cache-policy int that names no declared policy.
+/// Validate a serialized scope or function cache policy for reads.
 ///
 /// A `.pto` file is external input, so an out-of-range value is a user-facing
 /// error, not an internal invariant: fail at the boundary with the value in
 /// hand rather than letting an unknown policy reach a pass or codegen.
 static void CheckCachePolicyValue(int policy, const std::string& context) {
   CHECK(IsTileCachePolicy(policy)) << context << " has unknown CachePolicy value " << policy;
+  CHECK(policy != static_cast<int>(CachePolicy::kWtShareFirstVictim))
+      << context << ": CachePolicy.WT_SHARE_FIRST_VICTIM is store-only";
 }
 
 static std::vector<std::string> DeserializeLeadingComments(const msgpack::object& fields_obj) {

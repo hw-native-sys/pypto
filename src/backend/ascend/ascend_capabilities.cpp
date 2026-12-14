@@ -214,6 +214,9 @@ OpSupportResult CheckAscendCachePolicySupport(const Backend& backend, ir::CacheP
   if (!ir::IsValidCachePolicy(static_cast<int>(policy))) {
     return Unsupported(backend, "unknown cache policy " + std::to_string(static_cast<unsigned>(policy)));
   }
+  if (!store && policy == Policy::kWtShareFirstVictim) {
+    return Unsupported(backend, "CachePolicy.WT_SHARE_FIRST_VICTIM is store-only");
+  }
   if (policy == Policy::kDefault || (!store && policy == Policy::kBypass)) return Supported();
   if (!backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
     return {OpSupportStatus::Unsupported,

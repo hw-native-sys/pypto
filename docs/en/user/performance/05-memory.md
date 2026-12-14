@@ -279,12 +279,15 @@ nothing is unaffected on every target, byte for byte.
 
 ### A5 cache modes
 
-Use `CachePolicy` with `cache=` on A5 loads and stores. Its six load modes
-are NORMAL_FIRST_VICTIM, NORMAL_LAST_VICTIM, NORMAL_PERSISTENT,
-NOT_ALLOC_KEEP, NOT_ALLOC_CLEAN and NOT_ALLOC_DROP. Vec-to-GM stores support
-the three NORMAL modes and NOT_ALLOC_CLEAN; KEEP/DROP are load-only.
-The pinned PTO-ISA supports the same four modes for ACC-to-GM stores,
-including ReLU and quantized writeback. NOT_ALLOC_CLEAN maps to load encoding 5 and store encoding 4.
+Use `CachePolicy` with `cache=` on A5 loads and stores. Loads support the
+three `NORMAL_*` and three `NOT_ALLOC_*` modes. Vec-to-GM and ACC-to-GM stores
+support the three `NORMAL_*` modes, `NOT_ALLOC_CLEAN`, and
+`WT_SHARE_FIRST_VICTIM`, including ReLU and quantized ACC writeback.
+`NOT_ALLOC_CLEAN` maps to load encoding 5 and store encoding 4.
+
+`WT_SHARE_FIRST_VICTIM` selects store encoding 12 and requires a PTOAS build
+with support for this hint. Use it as `cache=` on a store. Both explicit loads
+and `pl.set_cache_policy` reject it.
 
 The same `CachePolicy` enum provides `DEFAULT` and `BYPASS` on A2/A3.
 BYPASS adds the runtime-provided nocache offset to the load address and does

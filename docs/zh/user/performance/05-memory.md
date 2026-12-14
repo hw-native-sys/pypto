@@ -229,12 +229,14 @@ load 上显式的 `cache=` 永远优先于作用域声明，两个方向都成�
 
 ### A5 缓存模式
 
-A5 的 load/store 使用 `cache=pl.CachePolicy...`。六种 load 模式为
-NORMAL_FIRST_VICTIM、NORMAL_LAST_VICTIM、NORMAL_PERSISTENT、NOT_ALLOC_KEEP、
-NOT_ALLOC_CLEAN、NOT_ALLOC_DROP。Vec → GM store 支持三个 NORMAL 模式和
-NOT_ALLOC_CLEAN；KEEP/DROP 仅支持 load。当前固定版本的 PTO-ISA 在 ACC → GM store
-上也支持这四种模式，包括 ReLU 和量化写回。
-NOT_ALLOC_CLEAN 对应 load 编码 5、store 编码 4，前端语义 ID 不能作为 ISA 编码。
+A5 的读写操作通过 `cache=pl.CachePolicy...` 选择缓存策略。读取支持三种
+`NORMAL_*` 模式和三种 `NOT_ALLOC_*` 模式。Vec 和 ACC 写回 GM 时均支持三种
+`NORMAL_*` 模式、`NOT_ALLOC_CLEAN` 和 `WT_SHARE_FIRST_VICTIM`，涵盖带
+ReLU 或量化的 ACC 写回。`NOT_ALLOC_CLEAN` 的读取编码为 5，写回编码为 4。
+
+`WT_SHARE_FIRST_VICTIM` 的写回编码为 12，需要使用支持该提示的 PTOAS
+构建。请通过写回操作的 `cache=` 参数指定此模式。显式读取和
+`pl.set_cache_policy` 均会拒绝该模式。
 
 同一枚举在 A2/A3 上使用 `CachePolicy.DEFAULT` 或 `CachePolicy.BYPASS`。
 BYPASS 将运行时取得的 nocache offset 加到 load 地址上，不选择 A5 ISA 模式。

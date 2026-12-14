@@ -184,7 +184,9 @@ The A2/A3 ISA also supports
 | Acc, unscaled | FP32 → FP32, FP16 or BF16. INT32 → INT32 | Same |
 | Acc, scalar or per-column scale | FP32 → INT8 or UINT8. INT32 → INT8, UINT8 or FP16 | FP32 → INT8, UINT8, FP16, BF16, FP32, FP8E4M3FN or HF8. INT32 → INT8, UINT8, FP16 or BF16 |
 | Packed per-column controls in `Mem.Scaling` | 2 KiB (256 words) | 4 KiB (512 words) |
-| Store cache hints | Default | `NORMAL_FIRST_VICTIM`, `NORMAL_LAST_VICTIM`, `NORMAL_PERSISTENT`, `NOT_ALLOC_CLEAN` |
+| Store cache hints | Default | See [A5 cache modes][cache-modes]. |
+
+[cache-modes]: ../language/05-cache-policy.md
 
 Use a Python number or an FP32 scalar for a common multiplier, or a typed INT64/UINT64 scalar
 for a packed hardware word. For independent columns, load one packed INT64/UINT64 row into

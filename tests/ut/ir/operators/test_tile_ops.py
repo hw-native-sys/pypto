@@ -9957,14 +9957,14 @@ def test_matmul_tf32_mode_rejects_unsupported_inputs(namespace, accumulate, mode
             ops.matmul(lhs, rhs, tf32_mode=mode)
 
 
-@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.DCACHE_BYPASS, 9, 255, 256])
+@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.DCACHE_BYPASS, 10, 255, 256])
 def test_load_rejects_invalid_cache_policy(policy):
     src = ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
     with pytest.raises(ValueError, match="invalid CachePolicy value"):
         tile.load(src, [0, 0], [32, 32], cache=policy)
 
 
-@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.DCACHE_BYPASS, 9, 255, 256])
+@pytest.mark.parametrize("policy", [-1, pl.CachePolicy.DCACHE_BYPASS, 10, 255, 256])
 def test_store_rejects_invalid_cache_policy(policy):
     src = _partial_tile([32, 32], [32, 32])
     dst = ir.Var("dst", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown())
@@ -9980,7 +9980,20 @@ def test_store_rejects_load_only_cache_policy(policy):
         pl.store(src, [0, 0], dst, cache=policy)
 
 
-@pytest.mark.parametrize("policy", [p for p in pl.CachePolicy if p != pl.CachePolicy.DCACHE_BYPASS])
+def test_load_rejects_store_only_cache_policy():
+    src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
+    with pytest.raises(ValueError, match="WT_SHARE_FIRST_VICTIM is store-only"):
+        pl.load(src, [0, 0], [32, 32], cache=pl.CachePolicy.WT_SHARE_FIRST_VICTIM)
+
+
+@pytest.mark.parametrize(
+    "policy",
+    [
+        p
+        for p in pl.CachePolicy
+        if p not in (pl.CachePolicy.DCACHE_BYPASS, pl.CachePolicy.WT_SHARE_FIRST_VICTIM)
+    ],
+)
 def test_dsl_load_preserves_semantic_cache_policy(policy):
     src = pl.Tensor(expr=ir.Var("src", ir.TensorType([32, 32], DataType.FP32), ir.Span.unknown()))
     call = pl.load(src, [0, 0], [32, 32], cache=policy).unwrap()
@@ -10028,6 +10041,7 @@ def test_cache_policy_unifies_all_modes_and_keeps_legacy_values():
         "NOT_ALLOC_CLEAN": 6,
         "NOT_ALLOC_DROP": 7,
         "DCACHE_BYPASS": 8,
+        "WT_SHARE_FIRST_VICTIM": 9,
     }
     assert not hasattr(pl, "A2A3CachePolicy")
     assert not hasattr(pl, "A5CachePolicy")

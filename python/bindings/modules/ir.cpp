@@ -627,6 +627,8 @@ void BindIR(nb::module_& m) {
       .value("NOT_ALLOC_CLEAN", CachePolicy::kNotAllocClean)
       .value("NOT_ALLOC_DROP", CachePolicy::kNotAllocDrop)
       .value("DCACHE_BYPASS", CachePolicy::kDCacheBypass, "A5 scalar read/write bypassing the core DCache")
+      .value("WT_SHARE_FIRST_VICTIM", CachePolicy::kWtShareFirstVictim,
+             "A5 tile store with write-through first-victim mode")
       .export_values();
 
   // TensorView - struct for tensor view information - must be before TensorType

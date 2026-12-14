@@ -42,6 +42,8 @@ under both memory planners and inside structured control flow.
 """
 
 import re
+import subprocess
+from functools import cache
 
 import pypto.language as pl
 import pytest
@@ -80,6 +82,7 @@ _STORE_HINTS = {
     pl.CachePolicy.NORMAL_LAST_VICTIM: "NormalLastVictim",
     pl.CachePolicy.NORMAL_PERSISTENT: "NormalPersistent",
     pl.CachePolicy.NOT_ALLOC_CLEAN: "NotAllocClean",
+    pl.CachePolicy.WT_SHARE_FIRST_VICTIM: "WtShareFirstVictim",
 }
 _LOAD_POLICIES = list(_LOAD_HINTS)
 _STORE_POLICIES = list(_STORE_HINTS)
@@ -89,6 +92,38 @@ def _hint_attr(direction: str, hint: str | None) -> str:
     assert hint is not None
     spelling = re.sub(r"(?<!^)(?=[A-Z])", "_", hint).lower()
     return f"l2_hint = #pto.{direction}_l2_hint<{spelling}>"
+
+
+def _store_hint_template_arg(policy: pl.CachePolicy) -> str:
+    if policy == pl.CachePolicy.WT_SHARE_FIRST_VICTIM:
+        return "static_cast<pto::TStoreL2Hint>(12)"
+    return f"pto::TStoreL2Hint::{_STORE_HINTS[policy]}"
+
+
+@cache
+def _ptoas_supports_wt12(binary: str) -> bool:
+    # The pinned v0.80 release predates the WT12 spelling. Dev builds can
+    # have the same version label, so probe the parser directly.
+    probe = subprocess.run(
+        [binary, "--pto-arch=a5", "--emit-pto-ir", "-"],
+        input="module attributes {test.hint = #pto.store_l2_hint<wt_share_first_victim>} {}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if probe.returncode and "expected ::mlir::pto::StoreL2Hint" in probe.stderr:
+        return False
+    assert probe.returncode == 0, probe.stderr
+    return True
+
+
+def _require_ptoas_for_store(policy: pl.CachePolicy) -> None:
+    binary = find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is not available")
+    if policy == pl.CachePolicy.WT_SHARE_FIRST_VICTIM and not _ptoas_supports_wt12(binary):
+        pytest.skip("PTOAS has no WT_SHARE_FIRST_VICTIM store hint")
 
 
 @pytest.fixture(autouse=True)
@@ -667,8 +702,7 @@ def test_a2a3_rejects_all_explicit_store_hints(hint):
 @pytest.mark.parametrize("store_hint", _STORE_POLICIES)
 @pytest.mark.parametrize("debug_rebuild", [False, True])
 def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, store_hint, debug_rebuild):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    _require_ptoas_for_store(store_hint)
 
     @pl.program
     class HintedTransfers:
@@ -700,7 +734,7 @@ def test_l2_hints_reach_isa_with_native_ptoas(tmp_path, planner, load_hint, stor
     if _STORE_HINTS[store_hint] is None:
         assert "TSTORE(" in cpp
     else:
-        assert f"TSTORE<pto::TStoreL2Hint::{_STORE_HINTS[store_hint]}>" in cpp
+        assert f"TSTORE<{_store_hint_template_arg(store_hint)}>" in cpp
     assert "get_l2_cache_offset" not in cpp
     assert OFFSET_PARAM not in mlir
     assert BYPASS_ATTR not in mlir
@@ -750,8 +784,7 @@ def test_l2_hints_stay_with_transfers_in_control_flow(tmp_path, planner, load_hi
 @pytest.mark.parametrize("with_relu", [False, True])
 @pytest.mark.parametrize("policy", _STORE_POLICIES)
 def test_store_l2_hint_preserves_epilogue_with_native_ptoas(tmp_path, planner, with_relu, policy):
-    if find_ptoas_binary() is None:
-        pytest.skip("PTOAS is not available")
+    _require_ptoas_for_store(policy)
 
     @pl.program
     class HintedWriteback:
@@ -786,7 +819,7 @@ def test_store_l2_hint_preserves_epilogue_with_native_ptoas(tmp_path, planner, w
     cpp = pto_backend._compile_pto_module(mlir, "hinted_writeback", str(tmp_path), planner)
     store = next(line for line in cpp.splitlines() if "TSTORE<" in line)
     if int(policy) >= 2:
-        assert f"TSTORE<pto::TStoreL2Hint::{_STORE_HINTS[policy]}," in store
+        assert f"TSTORE<{_store_hint_template_arg(policy)}," in store
     else:
         assert "TStoreL2Hint" not in store
     assert "AtomicType::AtomicAdd" in store

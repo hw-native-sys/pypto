@@ -14,13 +14,13 @@ A5 标量读写用 `cache=pl.CachePolicy.DCACHE_BYPASS` 绕过本核 DCache。�
 
 ## 按架构区分缓存策略
 
-两种架构统一使用 `pl.CachePolicy`。枚举包含九个成员，其值为语义 ID，不能直接用作 ISA 编码。
+两种架构统一使用 `pl.CachePolicy`。枚举包含十个成员，语义 ID 与 ISA 编码独立。
 
 A2/A3 只支持 `DEFAULT=0` 和 `BYPASS=1`。BYPASS 将运行时取得的 nocache offset
 加到 load 地址上，不选择 A5 指令模式；store 只支持 DEFAULT。
 
-A5 支持以下六种模式，由后端按 load/store 方向转换成 PTO-ISA 编码。
-A2/A3 拒绝这六种模式。为兼容已有调用，`CachePolicy.BYPASS` 读取在 A5 上仍映射到
+A5 支持下表中的模式，后端按读写方向转换为 PTO-ISA 编码。
+A2/A3 会拒绝这些模式。为兼容已有调用，`CachePolicy.BYPASS` 读取在 A5 上仍映射到
 NotAllocKeep；新 A5 代码应使用 `CachePolicy.NOT_ALLOC_KEEP`。
 不指定 `cache` 时，两种架构都使用普通搬运；显式 DEFAULT 也可覆盖继承的作用域策略。
 
@@ -32,6 +32,7 @@ NotAllocKeep；新 A5 代码应使用 `CachePolicy.NOT_ALLOC_KEEP`。
 | NOT_ALLOC_KEEP | NotAllocKeep (4) | 拒绝：仅支持 load |
 | NOT_ALLOC_CLEAN | NotAllocClean (5) | NotAllocClean (4) |
 | NOT_ALLOC_DROP | NotAllocDrop (6) | 拒绝：仅支持 load |
+| WT_SHARE_FIRST_VICTIM | 仅用于写回 | WtShareFirstVictim (12) |
 
 FirstVictim 倾向更早替换，LastVictim 倾向更晚替换；Persistent 使用驻留缓存行，
 仍可以被其他驻留缓存行替换。非分配读取从 GM 获取数据：Keep 保持已有缓存行状态，
@@ -39,12 +40,14 @@ Clean 保留已有缓存行但标记为干净，后续淘汰无需回写，Drop 
 store 仅提供 Clean 这一种非分配模式。
 
 当前固定版本的 PTO-ISA 在 A5 Vec → GM 和 ACC → GM store 中都会传递
-`l2Control`，包括 ReLU 和标量/向量量化 ACC 写回。两种路径均支持上表的四种
-store 模式；KEEP/DROP 仍仅支持 load。
+`l2Control`，包括 ReLU 和标量或向量量化的 ACC 写回。两种路径都支持上表的
+写回模式。`WT_SHARE_FIRST_VICTIM` 采用直写，并优先淘汰相应的缓存行。
+使用此模式需要支持 `wt_share_first_victim` 的 PTOAS 构建。原版 v0.80 早于
+该提示的引入。
 
 A2/A3 的 load DEFAULT/BYPASS 保留原实现：BYPASS 将运行时 nocache offset
-传给 PTOAS，再调整对应 load 的源地址。A2/A3 的 store 只支持 DEFAULT；
-新增六种策略在 A2/A3 上报错，不会静默近似成其他模式。
+传给 PTOAS，再调整对应 load 的源地址。A2/A3 写回只支持 DEFAULT，并会拒绝
+A5 的 tile 缓存策略。
 
 ```python
 # A2/A3 uses the runtime nocache address offset.
@@ -57,8 +60,9 @@ out = pl.store(retained, [0, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
 
 `cache=None` 不指定逐次 load 策略，因此仍可继承作用域策略；
 显式 load 策略优先于 `pl.set_cache_policy`。
-作用域接口接受同一枚举，仅控制读取，非分配策略要求张量在该作用域内只读。
-store 由 `pl.store` 的参数控制，不继承作用域声明。
+作用域声明只控制读取，禁止使用 `WT_SHARE_FIRST_VICTIM`。
+使用非分配策略时，张量在该作用域内必须只读。请通过 `pl.store` 或
+`pl.tile.store` 的 `cache=` 参数设置写回策略。
 作用域读取策略会跟随 `pl.assemble` 和 `pl.store` 返回的 GM 目标句柄；
 后续 load 显式指定的策略仍然优先。
 
@@ -125,8 +129,7 @@ tile = pl.load(x, [0, 0], [32, 32], cache=pl.CachePolicy.BYPASS)
 | kernel 运行期间没有任何一方写这些字节 | 作者 | 部分检查 —— 见下文 |
 
 BYPASS 仅用于 load：A2/A3 使用运行时 offset，A5 保留旧接口的 NotAllocKeep
-映射。A5 store 应从支持的四种
-CachePolicy store 模式中显式选择。
+映射。A5 写回可显式选择上表中的写回模式。
 
 对同一批字节混用带缓存的写与 bypass 的读，是一个**一致性（coherency）缺陷**：两条通路
 可能看到不同的数据。编译器无法跨任务、跨 rank 或跨 host 证明"不存在并发写者"，因此

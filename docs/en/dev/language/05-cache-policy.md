@@ -19,14 +19,14 @@ unchanged from the DSL to codegen.
 
 ## Architecture-specific cache policies
 
-`pl.CachePolicy` is the shared enum for both targets. Its nine members use
-semantic IDs rather than raw ISA encodings.
+`pl.CachePolicy` is the shared enum for both targets. Its ten members use
+semantic IDs independent of the ISA encodings.
 
 On A2/A3, only `DEFAULT=0` and `BYPASS=1` are supported. BYPASS adds the
 runtime-provided nocache offset to the load address; no A5 instruction mode is
 selected. Stores support DEFAULT only.
 
-On A5, the six modes below are translated to direction-specific PTO-ISA
+On A5, the modes below are translated to direction-specific PTO-ISA
 encodings. A2/A3 rejects these modes. Legacy `CachePolicy.BYPASS` reads still
 select A5 NotAllocKeep for compatibility; new A5 code should use
 `CachePolicy.NOT_ALLOC_KEEP`. Omitting `cache` uses the ordinary transfer on
@@ -40,6 +40,7 @@ either architecture. An explicit DEFAULT can reset an inherited scope policy.
 | NOT_ALLOC_KEEP | NotAllocKeep (4) | Rejected: load-only |
 | NOT_ALLOC_CLEAN | NotAllocClean (5) | NotAllocClean (4) |
 | NOT_ALLOC_DROP | NotAllocDrop (6) | Rejected: load-only |
+| WT_SHARE_FIRST_VICTIM | Rejected (store-only) | WtShareFirstVictim (12) |
 
 FirstVictim favors earlier replacement, LastVictim favors later replacement,
 and Persistent uses resident cache lines, which other resident lines can still
@@ -50,12 +51,14 @@ The store interface exposes only the Clean non-allocate mode.
 
 The pinned PTO-ISA forwards `l2Control` through A5 Vec-to-GM and ACC-to-GM
 stores, including ReLU and scalar/vector-quantized ACC writeback. Both paths
-support the four store modes in the table; KEEP/DROP remain load-only.
+support the store modes in the table. Use `WT_SHARE_FIRST_VICTIM` for
+write-through stores with first-victim priority. It requires a PTOAS build
+that supports the `wt_share_first_victim` hint. The original v0.80 release
+predates this hint.
 
 On A2/A3, load DEFAULT/BYPASS keeps the existing implementation: BYPASS carries
 the runtime nocache offset to PTOAS, which adjusts that load's source address.
-Only DEFAULT is supported for stores. The six additional policies are rejected
-on A2/A3 instead of silently approximating A5 semantics.
+Only DEFAULT is supported for stores. A2/A3 rejects the A5 tile policies.
 
 ```python
 # A2/A3 uses the runtime nocache address offset.
@@ -68,9 +71,9 @@ out = pl.store(retained, [0, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
 
 `cache=None` leaves the per-load policy unspecified, so an inherited scope
 policy may apply. An explicit per-load policy overrides
-`pl.set_cache_policy`; the scope interface accepts the same enum and governs
-reads only. Non-allocating scope declarations require read-only tensors.
-Stores are controlled explicitly on `pl.store`, not by scope declarations.
+`pl.set_cache_policy`. The scope declaration controls reads and rejects
+`WT_SHARE_FIRST_VICTIM`. Non-allocating scope declarations require read-only
+tensors. Use `cache=` on `pl.store` or `pl.tile.store` for a store policy.
 Scope read policies follow GM destination handles returned by `pl.assemble`
 and `pl.store`; an explicit policy on a later load still takes precedence.
 
@@ -141,8 +144,8 @@ On a read, `CachePolicy.BYPASS` asserts **two** things about the tensor:
 | Nothing writes these bytes while the kernel runs | Author | Partially — see below |
 
 BYPASS is load-only: it uses a runtime offset on A2/A3 and preserves the
-legacy NotAllocKeep lowering on A5. A5 stores
-select one of the four supported CachePolicy store modes.
+legacy NotAllocKeep lowering on A5. For A5 stores, select a mode from the table
+above.
 
 Mixing a cached write and a bypassing read of the same bytes is a **coherency
 bug**: the two paths can see different data. The compiler cannot prove absence

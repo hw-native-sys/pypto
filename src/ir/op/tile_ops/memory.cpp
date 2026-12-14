@@ -386,6 +386,8 @@ TypePtr DeduceTileLoadType(const std::vector<ExprPtr>& args,
   CHECK(IsTileCachePolicy(cache))
       << "The operator " << op_name << " has invalid CachePolicy value " << cache
       << " for a tile transfer. DCACHE_BYPASS applies only to scalar tensor.read/write";
+  CHECK_SPAN(cache != static_cast<int>(CachePolicy::kWtShareFirstVictim), args[0]->span_)
+      << "CachePolicy.WT_SHARE_FIRST_VICTIM is store-only";
 
   RetargetPackedFp4Geometry(tensor_type->dtype_, source_is_dn ? TileLayout::col_major : TileLayout::row_major,
                             tile_view.blayout, tile_shape, tile_view, args[0]->span_, op_name);
