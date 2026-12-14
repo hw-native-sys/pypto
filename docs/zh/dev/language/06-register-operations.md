@@ -220,7 +220,8 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 二元操作签名为 `(lhs, rhs, mask=None, *, pmode="zero")`。
 `bitwise_not` 的签名为 `(value, mask=None, *, pmode="zero")`。
-这些操作均返回 VecReg，仅接受 `I`，支持可选的同 lane 掩码。
+这些操作均返回 VecReg，支持可选的同 lane 掩码。二元操作接受 `I`。
+`bitwise_not` 还接受 FP16 和 FP32，并对其原始位取反。
 向量移位的 `rhs` 为每个 lane 提供独立整数移位量，其 dtype 和 lane 数必须与 `lhs` 相同。
 
 | API | 激活 lane 的计算 | Dtype |

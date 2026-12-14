@@ -267,6 +267,13 @@ def test_reg_parity_roundtrip_and_compile(dtype, statement, opcode, tmp_path):
     )
     source = codegen.PTOCodegen().generate(lower(function), emit_source_loc=False)
     assert f"pto.vmi.{opcode}" in source
+    if opcode == "vsel" and dtype == "FP32":
+        definitions = {
+            op: ssa for ssa, op in re.findall(r"(%[\w]+) = (pto\.vmi\.(?:vload|vbrc|create_mask))\b", source)
+        }
+        select = next(line for line in source.splitlines() if "pto.vmi.vsel " in line)
+        expected = [definitions[f"pto.vmi.{op}"] for op in ("create_mask", "vbrc", "vload")]
+        assert select.split("pto.vmi.vsel ", 1)[1].split(" : ", 1)[0].split(", ") == expected
     if opcode == "vci":
         assert 'order = "DESC"' in source
     elif opcode == "vnot":

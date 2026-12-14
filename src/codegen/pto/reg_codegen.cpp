@@ -716,6 +716,7 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   };
   const bool copy = ir::IsOp(call, "reg.copy");
   auto result_reg = ir::As<ir::RegType>(validated->GetType());
+  // Keep BF16 copy bit-preserving by selecting through the 16-bit integer VMI form.
   ir::RegTypePtr bitwise_reg;
   if (result_reg && ((copy && result_reg->GetDType() == DataType::BF16) ||
                      (ir::IsOp(call, "reg.bitwise_not") && result_reg->GetDType().IsFloat()))) {

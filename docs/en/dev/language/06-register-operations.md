@@ -401,7 +401,8 @@ a VecReg. `value` is the input vector and `mask` is optional.
 
 The binary signature is `(lhs, rhs, mask=None, *, pmode="zero")`.
 `bitwise_not` has signature `(value, mask=None, *, pmode="zero")`.
-All return VecRegs, accept `I` only, and use optional same-lane masks.
+All return VecRegs and use optional same-lane masks. The binary operations accept `I`.
+`bitwise_not` also accepts FP16 and FP32 and complements their storage bits.
 For vector shifts, `rhs` supplies a separate integer shift amount for each lane
 and must match `lhs` in dtype and lanes.
 

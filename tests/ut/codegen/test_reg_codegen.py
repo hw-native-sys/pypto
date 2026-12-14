@@ -1971,6 +1971,28 @@ def kernel(src: pl.Tile[[64], pl.FP32, pl.Mem.Vec], dst: pl.Tile[[128], pl.UINT3
     compile_review_pto(source, tmp_path, level="level3")
 
 
+@pytest.mark.ptoas_compile
+def test_descending_byte_indices_in_squeeze_store_scope(tmp_path):
+    function = pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(dst: pl.Tile[[128], pl.UINT32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        initial = pl.reg.squeeze_store_init(dst)
+        ramp = pl.reg.index_gen(255, lanes=256, dtype=pl.UINT8, order="descending")
+        bits = pl.reg.interpret_cast(ramp, dtype=pl.UINT32)
+        keep = pl.reg.full_mask(lanes=64)
+        updated = pl.reg.squeeze_store_step(initial, dst, bits, keep)
+        written = pl.reg.squeeze_store_flush(updated, dst)
+""")
+    assert isinstance(function, ir.Function)
+    with passes.PassContext([]):
+        program = passes.init_mem_ref()(ir.Program([function], "SqueezeStoreByteIndices", SPAN))
+        program = passes.allocate_memory_addr()(program)
+    source = codegen.PTOCodegen().generate(program, emit_source_loc=False)
+    assert 'pto.pset_b8 "PAT_ALL" : !pto.mask<b8>' in source
+    compile_review_pto(source, tmp_path, level="level3")
+
+
 @pytest.mark.parametrize("trips", [0, 1, 4])
 def test_squeeze_stream_state_serialization_and_simplify_preserve_effects(trips):
     program = squeeze_store_program(trips=trips)
