@@ -138,11 +138,11 @@ std::string PTOCodegen::GetRegTypeString(const ir::RegTypePtr& type) const {
   }
   if (micro_reg_scope_) {
     if (type->GetRegKind() == ir::RegKind::MaskReg) {
-      CHECK(type->GetShape() == 64 || type->GetShape() == 128)
-          << "Squeeze-store micro lowering requires 64- or 128-lane masks";
+      CHECK(type->GetShape() == 64 || type->GetShape() == 128 || type->GetShape() == 256)
+          << "Squeeze-store micro lowering requires 64-, 128- or 256-lane masks";
       return "!pto.mask<b" + std::to_string(2048 / type->GetShape()) + ">";
     }
-    CHECK(type->GetShape() * type->GetDType().GetByte() == 256)
+    CHECK(type->GetShape() == static_cast<int64_t>(256 / type->GetDType().GetByte()))
         << "Squeeze-store micro lowering requires full 256-byte registers";
     return "!pto.vreg<" + std::to_string(type->GetShape()) + "x" + RegisterElement(type->GetDType()) + ">";
   }
@@ -261,12 +261,13 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   auto value = [this](const ExprPtr& expr) { return GetExprAsCode(expr); };
   const auto name = NewNamedTemp(result->name_hint_);
   auto bind = [&] { BindVarToMlir(result, name); };
-  auto full_mask = [&](int64_t lanes) {
+  auto governing_mask = [&](int64_t lanes, size_t position) {
+    if (position < args.size()) return std::pair{value(args[position]), type(args[position])};
     const auto mask_type =
         GetRegTypeString(std::make_shared<RegType>(lanes, DataType::BOOL, RegKind::MaskReg));
     auto mask = NewNamedTemp("squeeze_all");
     Emit(mask + " = pto.pset_b" + std::to_string(2048 / lanes) + " \"PAT_ALL\" : " + mask_type);
-    return mask;
+    return std::pair{mask, mask_type};
   };
   auto pointer = [&](const ExprPtr& target, std::string index) {
     auto var = AsVarLike(target);
@@ -341,8 +342,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
       bind();
     } else {
       auto lanes = As<RegType>(args[2]->GetType())->GetShape();
-      auto mask = args.size() == 4 ? value(args[3]) : full_mask(lanes);
-      auto mask_type = GetRegTypeString(std::make_shared<RegType>(lanes, DataType::BOOL, RegKind::MaskReg));
+      auto [mask, mask_type] = governing_mask(lanes, 3);
       Emit("pto.vsts " + value(args[2]) + ", " + base + "[" + zero + "], " + mask + " : " + type(args[2]) +
            ", " + ptr_type + ", index, " + mask_type);
       BindVarToMlir(result, value(args[0]));
@@ -366,6 +366,25 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + value(args[2]) +
          ", \"" + GetStringKwarg(call->kwargs_, "predicate", "") + "\" : " + type(args[0]) + ", " +
          type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
+  } else if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor")) {
+    const auto opcode = IsOp(call, "reg.add")    ? "pto.vadd"
+                        : IsOp(call, "reg.adds") ? "pto.vadds"
+                                                 : "pto.vxor";
+    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 2);
+    Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + mask + " : " +
+         type(args[0]) + ", " + type(args[1]) + ", " + mask_type + " -> " + result_type);
+  } else if (IsOp(call, "reg.duplicate_highest")) {
+    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 1);
+    Emit(name + " = pto.vdup " + value(args[0]) + ", " + mask + " {position = \"HIGHEST\"} : " + result_type +
+         ", " + mask_type + " -> " + result_type);
+  } else if (IsOp(call, "reg.gather")) {
+    // Element offsets stay unsigned. Shift the view base once, keeping even
+    // large scalar offsets out of the narrow lane indices.
+    const auto offset = args.size() == 4 ? value(args[3]) : GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+    const auto base = pointer(args[0], offset);
+    const auto element = RegisterElement(As<TileType>(args[0]->GetType())->dtype_);
+    Emit(name + " = pto.vgather2 " + base + ", " + value(args[1]) + ", " + value(args[2]) + " : !pto.ptr<" +
+         element + ", ub>, " + type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
   } else if (IsOp(call, "reg.mask_prefix_sum")) {
     // Physical VUSQZ has a tied vector operand. Match VMI lowering's zero seed.
     auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
@@ -406,7 +425,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     }
   } else if (IsOp(call, "reg.mask_and") || IsOp(call, "reg.mask_or") || IsOp(call, "reg.mask_xor") ||
              IsOp(call, "reg.mask_not")) {
-    auto all = full_mask(result_reg->GetShape());
+    auto [all, all_type] = governing_mask(result_reg->GetShape(), args.size());
     auto opcode = "pto.p" + call->op_->name_.substr(std::string("reg.mask_").size());
     std::string operands = value(args[0]);
     std::string types = type(args[0]);
@@ -414,7 +433,7 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
       operands += ", " + value(args[1]);
       types += ", " + type(args[1]);
     }
-    Emit(name + " = " + opcode + " " + operands + ", " + all + " : " + types + ", " + result_type + " -> " +
+    Emit(name + " = " + opcode + " " + operands + ", " + all + " : " + types + ", " + all_type + " -> " +
          result_type);
   } else {
     CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in squeeze-store micro lowering";
@@ -442,6 +461,42 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
     return GetTypeString(ir::As<ir::ScalarType>(expr->GetType())->dtype_);
   };
+  if (ir::IsOp(call, "reg.duplicate_highest")) {
+    // VMI has no position selector. Repeat the last index in a register
+    // matching the data width, then predicate the output of the permutation.
+    auto reg = ir::As<ir::RegType>(validated->GetType());
+    const auto lanes = reg->GetShape();
+    const auto index_dtype = lanes == 64    ? DataType::UINT32
+                             : lanes == 128 ? DataType::UINT16
+                                            : DataType::UINT8;
+    const auto index_type =
+        GetRegTypeString(std::make_shared<ir::RegType>(lanes, index_dtype, ir::RegKind::VecReg));
+    auto broadcast_index = [&](int64_t lane) {
+      auto index = NewNamedTemp("dup_index");
+      Emit(index + " = pto.vmi.vbrc " + GetOrEmitConstant(lane, index_dtype) + " : " +
+           RegisterElement(index_dtype) + " -> " + index_type);
+      return index;
+    };
+    const auto indices = broadcast_index(lanes - 1);
+    const auto type = GetRegTypeString(reg);
+    auto last = NewNamedTemp(result->name_hint_);
+    Emit(last + " = " + spec->emitter + " " + GetExprAsCode(args[0]) + ", " + indices + " : " + type + ", " +
+         index_type + " -> " + type);
+    if (args.size() == 2) {
+      auto zero = broadcast_index(0);
+      if (index_dtype != reg->GetDType()) {
+        auto typed = NewNamedTemp("dup_zero");
+        Emit(typed + " = pto.vmi.vinterpret_cast " + zero + " : " + index_type + " -> " + type);
+        zero = typed;
+      }
+      auto masked = NewNamedTemp("dup_masked");
+      Emit(masked + " = pto.vmi.vsel " + GetExprAsCode(args[1]) + ", " + last + ", " + zero + " : " +
+           operand_type(args[1]) + ", " + type + ", " + type + " -> " + type);
+      last = masked;
+    }
+    BindVarToMlir(result, last);
+    return true;
+  }
   const bool convert = ir::IsOp(call, "reg.convert");
   bool packed_encode = false;
   std::string masked_convert_input;

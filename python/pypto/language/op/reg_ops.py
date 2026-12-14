@@ -111,6 +111,18 @@ def broadcast(scalar: Reg | Scalar | ir.Expr | int | float, *, lanes: int, dtype
     return Reg(_call("broadcast", [_expr(scalar, dtype)], lanes=_lanes(lanes), dtype=dtype))
 
 
+def duplicate_highest(value: Reg | ir.Expr, mask: Reg | ir.Expr | None = None) -> Reg:
+    """Broadcast the last lane of a full 256-byte VecReg to active output lanes.
+
+    The optional mask controls the destination only. Inactive lanes become
+    zero even when the highest source lane is outside the mask.
+    """
+    args = [_expr(value)]
+    if mask is not None:
+        args.append(_expr(mask))
+    return Reg(_call("duplicate_highest", args))
+
+
 def index_gen(
     base: Scalar | ir.Expr | int | float, *, lanes: int, dtype: DataType, order: str = "ascending"
 ) -> Reg:

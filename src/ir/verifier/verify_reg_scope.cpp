@@ -409,21 +409,14 @@ class SqueezeStreamChecker : public IRVisitor {
     class StreamFinder : public IRVisitor {
      public:
       bool found = false;
-      std::vector<Span> add_spans;
       void VisitExpr_(const CallPtr& call) override {
         found |= IsOp(call, "reg.squeeze_store_init") || IsOp(call, "reg.squeeze_store_step") ||
                  IsOp(call, "reg.squeeze_store_flush") || IsOp(call, "reg.squeeze_store_status");
-        if (IsOp(call, "reg.add")) add_spans.push_back(call->span_);
         IRVisitor::VisitExpr_(call);
       }
     } finder;
     finder.VisitStmt(scope->body_);
     if (!finder.found) return;
-    // A stream switches the entire RegScope to physical micro lowering.
-    // reg.add currently has only VMI lowering, even outside the active chain.
-    for (const auto& span : finder.add_spans) {
-      Error("reg.add is not supported in a RegScope with squeeze-store", span);
-    }
     inside_region_ = true;
     auto outer_loops = std::move(loops_);
     const auto outer_depth = depth_;
@@ -641,6 +634,18 @@ class SqueezeStreamChecker : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (!inside_region_) return;
+    // A stream selects physical instructions throughout the scope, including
+    // operations before init and after flush. The schemas already match operand
+    // shapes and masks to the result (including byte gathers widened to B16).
+    if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor") ||
+        IsOp(call, "reg.gather")) {
+      auto result = As<RegType>(call->GetType());
+      const auto bytes = result ? result->GetDType().GetByte() : 0;
+      if (!bytes || result->GetShape() != static_cast<int64_t>(256 / bytes)) {
+        Error(call->op_->name_ + " requires one full 256-byte register in a RegScope with squeeze-store",
+              call->span_);
+      }
+    }
     if (IsOp(call, "reg.squeeze_store_status")) {
       Error("Assign squeeze_store_status to a Tile variable before using it", call->span_);
     }

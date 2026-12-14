@@ -256,6 +256,7 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
 | `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
+| `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值。第 `i` 个 lane 为 `base + i`。`order` 仅支持 `"ascending"`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`。类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`。运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
@@ -523,6 +524,11 @@ scale 能直接除回它来源的激活值。组数取自源 lane 数，不单�
 连续行优先二维 Tile。目标容量需覆盖 `offset + sum(selected_lanes)`，后续读取限于已初始化区域。
 每个 AlignReg 状态只消费一次。由于写出流共用硬件字节计数器，一个 RegScope 同时只允许
 一条活动流。在 `flush` 前，目标及其别名由该流独占。
+
+追加写入期间，在同一个 RegScope 中可对完整的 256 字节向量使用 `add`、
+`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。例如，对于 64 个 lane
+的 UINT32 前缀计数向量，`pl.reg.duplicate_highest(counts)` 广播第 63 号 lane
+的值，下一块即可在每个 lane 上加上这个累计值。
 
 ```python
 with pl.reg_scope():

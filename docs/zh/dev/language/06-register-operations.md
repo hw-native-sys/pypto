@@ -183,6 +183,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
 | `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
+| `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 为 `base + i`。`order` 仅支持 `"ascending"`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`；运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
@@ -673,8 +674,13 @@ squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze �
 和 [squeeze-store 的 AR 语义](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html)。
 
 squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
-使用物理寄存器 codegen。当前支持连续的完整 256 字节 load/store、
-标量广播、索引生成、位重解释、比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数；
-其他操作和非完整寄存器形状会明确报错。验证器会拒绝含流的 scope 内的 `reg.add`。
-不含流的 scope 继续使用 VMI lowering，
-纯 `squeeze` 也走此路径。后续 PTOAS 提供流式 VMI 后，可以保持用户接口不变。
+使用物理寄存器 codegen。支持连续 load/store、标量广播、索引生成、位重解释、
+比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数。流处于活动状态时，
+同一作用域内也可使用 `add`、`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。
+每个向量占用完整的 256 字节寄存器，掩码含 64、128 或 256 个 lane。
+流本身仍仅支持追加 UINT16 或 UINT32。索引读取时，标量基址偏移与视图起点
+只对 UB 指针生效一次。对流的目标或其别名做 gather 前，必须先 flush。
+
+在此路径中，`duplicate_highest` 生成带 `position = "HIGHEST"` 的 `pto.vdup`。
+不含流的 scope 使用 VMI，先用 `vbrc` 广播最后一个 lane 的索引，
+再用 `vselr` 读取该 lane。可选掩码决定保留哪些结果。
