@@ -83,6 +83,14 @@ def test_fillpad_inplace(case_run):
     case_run.assert_passed()
 
 
+@pytest.mark.platforms("a2a3sim", "a5sim", reason="Exercise PTOAS shared-view planning on simulators")
+@pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS)
+@st.cases(*_fillpad_cases())
+def test_fillpad_inplace_ptoas_planner(case_run):
+    """Verify preserved input rows and padding under the PTOAS memory planner."""
+    case_run.assert_passed()
+
+
 @pl.jit
 def fillpad_then_narrow_static(x: pl.Tensor, out: pl.Out[pl.Tensor]):
     """A post-padding validity update must mutate the original padded handle."""
