@@ -151,6 +151,19 @@ def test_storage_offset_and_aliases_share_one_source(eager_env, prepared):
     env.state.close()
 
 
+def test_rebinding_after_frame_creation_refuses_enqueue(eager_env, prepared):
+    env = eager_env
+    artifact, config, signature = prepared
+    x = env.tensor()
+    frame = signature.describe_call((x, -2, env.tensor()))
+    x.set_(env.tensor())
+    with pytest.raises(ValueError, match="storage owner changed"):
+        launch.invoke(artifact, frame, config)
+    assert "recordStream" not in env.events and not env.queue
+    assert env.buffers and all(buffer.closed for buffer in env.buffers)
+    env.state.close()
+
+
 def test_repeated_retirement_releases_worker_imports(eager_env, prepared):
     env = eager_env
     worker = env.workers[0]
