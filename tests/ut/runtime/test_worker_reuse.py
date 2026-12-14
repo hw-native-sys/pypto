@@ -792,7 +792,7 @@ class TestSessionWorkerLease:
                 pass
 
         lease_mod.install_worker_lease(max_dispatches=2)
-        errors: list[BaseException] = []
+        errors: list[Exception] = []
 
         with (
             patch("pypto.runtime.worker._SimplerWorker", _FakeSimplerWorker),
@@ -812,7 +812,7 @@ class TestSessionWorkerLease:
                             runtime_name="tensormap_and_ringbuffer",
                             device_id=1,
                         )
-                except BaseException as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
                     errors.append(exc)
 
             bg = threading.Thread(target=background_one_shot)
