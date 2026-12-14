@@ -364,7 +364,7 @@ Scopes without streams use VMI, where `vbrc` repeats the last lane index and
 | ------------- | ----------------------- | ------ | ------ |
 | `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
-| `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i`. `order` accepts only `"ascending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
+| `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |
 
@@ -401,7 +401,8 @@ a VecReg. `value` is the input vector and `mask` is optional.
 
 The binary signature is `(lhs, rhs, mask=None, *, pmode="zero")`.
 `bitwise_not` has signature `(value, mask=None, *, pmode="zero")`.
-All return VecRegs, accept `I` only, and use optional same-lane masks.
+All return VecRegs and use optional same-lane masks. The binary operations accept `I`.
+`bitwise_not` also accepts FP16 and FP32 and complements their storage bits.
 For vector shifts, `rhs` supplies a separate integer shift amount for each lane
 and must match `lhs` in dtype and lanes.
 
@@ -410,7 +411,7 @@ and must match `lhs` in dtype and lanes.
 | `bitwise_and` | Integer bitwise AND | `I` |
 | `bitwise_or` | Integer bitwise OR | `I` |
 | `bitwise_xor` | Integer bitwise XOR | `I` |
-| `bitwise_not` | Integer bitwise complement | `I` |
+| `bitwise_not` | Bitwise complement of integer or FP16/FP32 storage bits | `I + FP16/FP32` |
 | `shift_left` | Left shift | `I` |
 | `shift_right` | Arithmetic right shift for signed input, logical right shift for unsigned input | `I` |
 
@@ -443,6 +444,8 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `compares(value, scalar, seed, *, predicate)` | Compare each lane to `scalar`, whose dtype matches `value`, under required `seed`. | BOOL MaskReg with input lanes | `C` |
 | `select(mask, true_value, false_value)` | Lane `i` is `true_value[i]` when `mask[i]` is true, else `false_value[i]`. At least one branch is a VecReg. A scalar branch broadcasts to its dtype and lane count. | VecReg | `F + I` and BF16 |
 | `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
+| `copy(dst, src, mask)` | Select `src` on active lanes and `dst` on inactive lanes. Vectors have the same dtype and lane count, and the mask matches that count. | VecReg | `T` |
+| `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |

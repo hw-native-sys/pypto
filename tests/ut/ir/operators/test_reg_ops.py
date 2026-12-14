@@ -629,7 +629,7 @@ _COMPUTE_DTYPES = {
     "exp": _FLOAT_DTYPES,
     "log": _FLOAT_DTYPES,
     "sqrt": _FLOAT_DTYPES,
-    "bitwise_not": _INTEGER_DTYPES,
+    "bitwise_not": _ORDINARY_DTYPES,
     "bitwise_and": _INTEGER_DTYPES,
     "bitwise_or": _INTEGER_DTYPES,
     "bitwise_xor": _INTEGER_DTYPES,
@@ -870,6 +870,26 @@ def test_squeeze_store_initial_offset_bounds(offset):
     dst = ir.Var("dst", ir.TileType([128], DataType.UINT32, memory_space=ir.MemorySpace.Vec), SPAN)
     with pytest.raises(ValueError, match="capacity"):
         call("squeeze_store_init", [dst, integer(offset)])
+
+
+def test_reg_copy_validation():
+    assert reg_type(call("copy", [vec(), vec(), mask()])).dtype == DataType.FP32
+    assert reg_type(call("copy_mask", [mask(), mask()])).kind == ir.RegKind.MaskReg
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        call("copy", [vec(), vec(dtype=DataType.INT32), mask()])
+    with pytest.raises(ValueError, match="lane shape mismatch"):
+        call("copy_mask", [mask(), mask(32)])
+
+
+def test_index_gen_rejects_unknown_order():
+    with pytest.raises(ValueError, match="ascending or descending"):
+        call(
+            "index_gen",
+            [typed_integer(10, DataType.INT32)],
+            lanes=64,
+            dtype=DataType.INT32,
+            order="DESC",
+        )
 
 
 if __name__ == "__main__":

@@ -184,7 +184,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 | -------- | ---------- | ------ | ----- |
 | `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
-| `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 为 `base + i`。`order` 仅支持 `"ascending"`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
+| `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`；运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
 
@@ -220,7 +220,8 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 
 二元操作签名为 `(lhs, rhs, mask=None, *, pmode="zero")`。
 `bitwise_not` 的签名为 `(value, mask=None, *, pmode="zero")`。
-这些操作均返回 VecReg，仅接受 `I`，支持可选的同 lane 掩码。
+这些操作均返回 VecReg，支持可选的同 lane 掩码。二元操作接受 `I`。
+`bitwise_not` 还接受 FP16 和 FP32，并对其原始位取反。
 向量移位的 `rhs` 为每个 lane 提供独立整数移位量，其 dtype 和 lane 数必须与 `lhs` 相同。
 
 | API | 激活 lane 的计算 | Dtype |
@@ -228,7 +229,7 @@ NZ 面板的同一行；静态 offset 必须按 32 字节对齐，且不得指�
 | `bitwise_and` | 整数按位 AND | `I` |
 | `bitwise_or` | 整数按位 OR | `I` |
 | `bitwise_xor` | 整数按位 XOR | `I` |
-| `bitwise_not` | 整数按位取反 | `I` |
+| `bitwise_not` | 对整数或 FP16/FP32 的原始位取反 | `I + FP16/FP32` |
 | `shift_left` | 左移 | `I` |
 | `shift_right` | 有符号输入算术右移，无符号输入逻辑右移 | `I` |
 
@@ -260,6 +261,8 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `compares(value, scalar, seed, *, predicate)` | 在必需的 `seed` 控制下，将每个 lane 与同 dtype 的 `scalar` 比较。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。至少一个分支为 VecReg。标量分支按向量的 dtype 和 lane 数广播。 | VecReg | `F + I` 及 BF16 |
 | `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量；运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
+| `copy(dst, src, mask)` | 活动 lane 取 `src`，其余取 `dst`。两个向量的 dtype 和 lane 数相同，mask 与向量 lane 数匹配。 | VecReg | `T` |
+| `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |

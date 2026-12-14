@@ -395,9 +395,30 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   } else if (IsOp(call, "reg.squeeze")) {
     Emit(name + " = pto.vsqz " + value(args[0]) + ", " + value(args[1]) + " : " + type(args[0]) + ", " +
          type(args[1]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.select")) {
-    Emit(name + " = pto.vsel " + value(args[1]) + ", " + value(args[2]) + ", " + value(args[0]) + " : " +
-         type(args[1]) + ", " + type(args[2]) + ", " + type(args[0]) + " -> " + result_type);
+  } else if (IsOp(call, "reg.select") || IsOp(call, "reg.copy")) {
+    const bool copy = IsOp(call, "reg.copy");
+    const auto& inactive = args[copy ? 0 : 2];
+    const auto& mask = args[copy ? 2 : 0];
+    Emit(name + " = pto.vsel " + value(args[1]) + ", " + value(inactive) + ", " + value(mask) + " : " +
+         type(args[1]) + ", " + type(inactive) + ", " + type(mask) + " -> " + result_type);
+  } else if (IsOp(call, "reg.bitwise_not")) {
+    const auto lanes = result_reg->GetShape();
+    auto [mask, mask_type] = governing_mask(lanes, 1);
+    auto input = value(args[0]);
+    auto output = name;
+    auto bits_type = result_type;
+    if (result_reg->GetDType().IsFloat()) {
+      auto bits = result_reg->GetDType() == DataType::FP32 ? DataType::UINT32 : DataType::UINT16;
+      bits_type = GetRegTypeString(std::make_shared<RegType>(lanes, bits, RegKind::VecReg));
+      input = NewNamedTemp("squeeze_input_bits");
+      output = NewNamedTemp("squeeze_result_bits");
+      Emit(input + " = pto.vbitcast " + value(args[0]) + " : " + result_type + " -> " + bits_type);
+    }
+    Emit(output + " = pto.vnot " + input + ", " + mask + " : " + bits_type + ", " + mask_type + " -> " +
+         bits_type);
+    if (output != name) {
+      Emit(name + " = pto.vbitcast " + output + " : " + bits_type + " -> " + result_type);
+    }
   } else if (IsOp(call, "reg.interpret_cast")) {
     Emit(name + " = pto.vbitcast " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
   } else if (IsOp(call, "reg.broadcast")) {
@@ -419,14 +440,38 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
       generated_type = "!pto.vreg<" + std::to_string(result_reg->GetShape()) + "x" + scalar_type + ">";
     }
     auto generated = generated_type == result_type ? name : NewNamedTemp("squeeze_indices");
-    Emit(generated + " = pto.vci " + input + " {order = \"ASC\"} : " + scalar_type + " -> " + generated_type);
+    if (GetStringKwarg(call->kwargs_, "order", "ascending") == "descending") {
+      // A bare physical DESC ramp ends at base. Subtract an ascending
+      // zero-based ramp to match the logical VMI contract.
+      const auto dtype = result_reg->GetDType();
+      auto zero = dtype.IsFloat() ? GetOrEmitConstant(0.0, dtype) : GetOrEmitConstant(int64_t{0}, dtype);
+      if (dtype.IsUnsignedInt()) {
+        auto cast = NewNamedTemp("squeeze_index_zero");
+        Emit(cast + " = builtin.unrealized_conversion_cast " + zero + " : " + type(args[0]) + " to " +
+             scalar_type);
+        zero = cast;
+      }
+      auto ramp = NewNamedTemp("squeeze_ascending");
+      auto bases = NewNamedTemp("squeeze_index_base");
+      auto lanes = result_reg->GetShape();
+      auto [mask, mask_type] = governing_mask(lanes, args.size());
+      Emit(ramp + " = pto.vci " + zero + " {order = \"ASC\"} : " + scalar_type + " -> " + generated_type);
+      Emit(bases + " = pto.vbr " + input + " : " + scalar_type + " -> " + generated_type);
+      Emit(generated + " = pto.vsub " + bases + ", " + ramp + ", " + mask + " : " + generated_type + ", " +
+           generated_type + ", " + mask_type + " -> " + generated_type);
+    } else {
+      Emit(generated + " = pto.vci " + input + " {order = \"ASC\"} : " + scalar_type + " -> " +
+           generated_type);
+    }
     if (generated != name) {
       Emit(name + " = pto.vbitcast " + generated + " : " + generated_type + " -> " + result_type);
     }
   } else if (IsOp(call, "reg.mask_and") || IsOp(call, "reg.mask_or") || IsOp(call, "reg.mask_xor") ||
-             IsOp(call, "reg.mask_not")) {
+             IsOp(call, "reg.mask_not") || IsOp(call, "reg.copy_mask")) {
     auto [all, all_type] = governing_mask(result_reg->GetShape(), args.size());
-    auto opcode = "pto.p" + call->op_->name_.substr(std::string("reg.mask_").size());
+    auto opcode = IsOp(call, "reg.copy_mask")
+                      ? "pto.pand"
+                      : "pto.p" + call->op_->name_.substr(std::string("reg.mask_").size());
     std::string operands = value(args[0]);
     std::string types = type(args[0]);
     if (args.size() == 2) {
@@ -669,6 +714,15 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   auto mull_type = [](const ir::RegTypePtr& type) {
     return "!pto.vmi.vreg<" + std::to_string(type->GetShape()) + "xi32>";
   };
+  const bool copy = ir::IsOp(call, "reg.copy");
+  auto result_reg = ir::As<ir::RegType>(validated->GetType());
+  // Keep BF16 copy bit-preserving by selecting through the 16-bit integer VMI form.
+  ir::RegTypePtr bitwise_reg;
+  if (result_reg && ((copy && result_reg->GetDType() == DataType::BF16) ||
+                     (ir::IsOp(call, "reg.bitwise_not") && result_reg->GetDType().IsFloat()))) {
+    auto bits = result_reg->GetDType() == DataType::FP32 ? DataType::UINT32 : DataType::UINT16;
+    bitwise_reg = std::make_shared<ir::RegType>(result_reg->GetShape(), bits, ir::RegKind::VecReg);
+  }
   const bool unmasked_interleave =
       (ir::IsOp(call, "reg.intlv") || ir::IsOp(call, "reg.dintlv")) && args.size() == 2;
   std::string operands, types, attrs;
@@ -681,13 +735,22 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   }
   const size_t operand_count = masked_convert_input.empty() ? args.size() : 1;
   for (size_t i = 0; !packed_encode && i < operand_count; ++i) {
-    const auto& arg = args[i];
+    const auto& arg = args[copy ? 2 - i : i];
     if (!operands.empty()) {
       operands += ", ";
       types += ", ";
     }
     auto value = masked_convert_input.empty() ? GetExprAsCode(arg) : masked_convert_input;
     auto type = operand_type(arg);
+    if (bitwise_reg) {
+      if (auto reg = ir::As<ir::RegType>(arg->GetType()); reg && reg->GetRegKind() == ir::RegKind::VecReg) {
+        auto bits = NewNamedTemp("reg_input_bits");
+        auto bits_type = GetRegTypeString(bitwise_reg);
+        Emit(bits + " = pto.vmi.vinterpret_cast " + value + " : " + type + " -> " + bits_type);
+        value = bits;
+        type = bits_type;
+      }
+    }
     if (signed_mull) {
       if (auto reg = ir::As<ir::RegType>(arg->GetType()); reg && reg->GetRegKind() == ir::RegKind::VecReg) {
         auto typed = NewNamedTemp("mull_signed_input");
@@ -728,7 +791,8 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
             "}";
   }
   if (ir::IsOp(call, "reg.index_gen")) {
-    attrs = " {order = \"ASC\"}";
+    auto order = ir::GetStringKwarg(call->kwargs_, "order", "ascending");
+    attrs = order == "descending" ? " {order = \"DESC\"}" : " {order = \"ASC\"}";
   }
   if (ir::IsOp(call, "reg.compare") || ir::IsOp(call, "reg.compares")) {
     attrs = " {cmp = \"" + ir::GetStringKwarg(call->kwargs_, "predicate", "") + "\"}";
@@ -818,7 +882,7 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     return true;
   }
   auto name = NewNamedTemp(result->name_hint_);
-  auto type = GetRegTypeString(ir::As<ir::RegType>(validated->GetType()));
+  auto type = GetRegTypeString(bitwise_reg ? bitwise_reg : result_reg);
   if (ir::IsOp(call, "reg.mask_prefix_sum")) {
     // PTOAS requires a signless result for active_prefix_index. Reinterpret
     // it so PyPTO INT32 consumers receive their usual signed register type.
@@ -832,6 +896,12 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   } else {
     Emit(name + " = " + spec->emitter + " " + operands + attrs + " : " +
          (types.empty() ? type : types + " -> " + type));
+  }
+  if (bitwise_reg) {
+    auto restored = NewNamedTemp("reg_result_bits");
+    Emit(restored + " = pto.vmi.vinterpret_cast " + name + " : " + type + " -> " +
+         GetRegTypeString(result_reg));
+    name = restored;
   }
   BindVarToMlir(result, name);
   return true;
