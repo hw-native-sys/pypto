@@ -34,7 +34,12 @@ DEFAULT_LEASE_MAX_DISPATCHES = 64
 
 
 class WorkerLeaseManager:
-    """Process-local L2 ``ChipWorker`` lease resolved by ``ChipWorker.current()``."""
+    """Process-local L2 ``ChipWorker`` lease resolved by ``ChipWorker.current()``.
+
+    ``self._lock`` is strictly a leaf lock guarding in-memory pointer/counter
+    transitions; it is never held across ``ChipWorker(...)``, ``init()``, or
+    ``close()`` so it cannot invert lock order with ``_device_init_lock``.
+    """
 
     def __init__(self, *, max_dispatches: int = DEFAULT_LEASE_MAX_DISPATCHES) -> None:
         if max_dispatches < 1:
@@ -42,11 +47,12 @@ class WorkerLeaseManager:
         self._max_dispatches = max_dispatches
         self._owner_pid = os.getpid()
         self._owner_tid = threading.get_ident()
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._worker: ChipWorker | None = None
         self._dispatch_count = 0
         self._rotation_count = 0
         self._opening = False
+        self._evict_after_open = False
         self._suppressed_for_item = False
         self._patched_simpler_cls: Any = None
         self._original_simpler_init: Any = None
@@ -75,38 +81,41 @@ class WorkerLeaseManager:
 
     def _ensure_simpler_init_hook(self) -> None:
         """Evict the leased worker before any raw ``simpler.worker.Worker.init`` call."""
-        if self._patched_simpler_cls is not None:
-            return
         simpler_cls = _get_simpler_worker_cls()
         if not isinstance(simpler_cls, type):
             return
-        original_init = simpler_cls.init
-        manager = self
+        with self._lock:
+            if self._patched_simpler_cls is not None:
+                return
+            original_init = simpler_cls.init
+            manager = self
 
-        def _cooperative_init(worker_self: Any, *args: Any, **kwargs: Any) -> Any:
-            if os.getpid() == manager._owner_pid:
-                with manager._lock:
-                    should_evict = (
-                        not manager._opening
-                        and manager._worker is not None
-                        and worker_self is not manager._worker._impl
-                    )
-                if should_evict:
-                    manager.evict(suppress_close_error=True)
-            return original_init(worker_self, *args, **kwargs)
+            def _cooperative_init(worker_self: Any, *args: Any, **kwargs: Any) -> Any:
+                if os.getpid() == manager._owner_pid:
+                    should_evict = False
+                    with manager._lock:
+                        if not manager._opening or threading.get_ident() != manager._owner_tid:
+                            should_evict = (
+                                manager._worker is not None and worker_self is not manager._worker._impl
+                            )
+                            if manager._opening and threading.get_ident() != manager._owner_tid:
+                                manager._evict_after_open = True
+                    if should_evict:
+                        manager.evict(suppress_close_error=True)
+                return original_init(worker_self, *args, **kwargs)
 
-        simpler_cls.init = _cooperative_init  # type: ignore[attr-defined]
-        self._patched_simpler_cls = simpler_cls
-        self._original_simpler_init = original_init
+            simpler_cls.init = _cooperative_init  # type: ignore[attr-defined]
+            self._patched_simpler_cls = simpler_cls
+            self._original_simpler_init = original_init
 
     def _restore_simpler_init_hook(self) -> None:
-        if self._patched_simpler_cls is None or os.getpid() != self._owner_pid:
+        with self._lock:
+            patched_cls = self._patched_simpler_cls
+            original_init = self._original_simpler_init
             self._patched_simpler_cls = None
             self._original_simpler_init = None
-            return
-        self._patched_simpler_cls.init = self._original_simpler_init
-        self._patched_simpler_cls = None
-        self._original_simpler_init = None
+        if patched_cls is not None and os.getpid() == self._owner_pid:
+            patched_cls.init = original_init
 
     def resolve_current(
         self,
@@ -123,10 +132,11 @@ class WorkerLeaseManager:
         if level != 2 or platform.endswith("sim"):
             return None
 
+        target = (level, platform, device_id, runtime)
+        stale_worker: ChipWorker | None = None
         with self._lock:
             if self._suppressed_for_item:
                 return None
-            target = (level, platform, device_id, runtime)
             worker = self._worker
             if worker is not None:
                 needs_new_registration = callable_id is not None and callable_id not in worker._cid_cache
@@ -141,28 +151,51 @@ class WorkerLeaseManager:
                 if capability_ok and not over_budget:
                     return worker
                 self._rotation_count += 1
-                self.evict(suppress_close_error=True)
-
-            self._ensure_simpler_init_hook()
-            backend_type, execution_mode = _parse_platform(platform)
-            cfg = RunConfig(
-                backend_type=backend_type,
-                execution_mode=execution_mode,
-                device_id=device_id,
-            )
+                stale_worker = worker
+                self._worker = None
+                self._dispatch_count = 0
             self._opening = True
-            try:
-                fresh = ChipWorker(
-                    config=cfg,
-                    level=level,
-                    runtime=runtime,
-                    enable_sdma=require_sdma,
-                )
-            finally:
+            self._evict_after_open = False
+
+        # Close any rotated worker and open the new worker OUTSIDE self._lock.
+        if stale_worker is not None and os.getpid() == self._owner_pid:
+            with suppress(BaseException):
+                stale_worker.close()
+
+        self._ensure_simpler_init_hook()
+        backend_type, execution_mode = _parse_platform(platform)
+        cfg = RunConfig(
+            backend_type=backend_type,
+            execution_mode=execution_mode,
+            device_id=device_id,
+        )
+        try:
+            fresh = ChipWorker(
+                config=cfg,
+                level=level,
+                runtime=runtime,
+                enable_sdma=require_sdma,
+            )
+        except BaseException:
+            with self._lock:
                 self._opening = False
-            self._worker = fresh
-            self._dispatch_count = 0
-            return fresh
+                self._evict_after_open = False
+            raise
+
+        discard = False
+        with self._lock:
+            self._opening = False
+            if self._evict_after_open or self._suppressed_for_item:
+                self._evict_after_open = False
+                discard = True
+            else:
+                self._worker = fresh
+                self._dispatch_count = 0
+        if discard:
+            with suppress(BaseException):
+                fresh.close()
+            return None
+        return fresh
 
     def on_dispatch_succeeded(self, worker: ChipWorker) -> None:
         with self._lock:
@@ -170,21 +203,35 @@ class WorkerLeaseManager:
                 self._dispatch_count += 1
 
     def on_dispatch_failed(self, worker: ChipWorker) -> None:
+        to_close: ChipWorker | None = None
         with self._lock:
             if worker is self._worker:
-                self.evict(suppress_close_error=True)
+                to_close = worker
+                self._worker = None
+                self._dispatch_count = 0
+        if to_close is not None and os.getpid() == self._owner_pid:
+            with suppress(BaseException):
+                to_close.close()
 
     def prepare_for_item(self, *, suppress_lease: bool) -> None:
         """Yield before incompatible items or rotate cleanly at item boundaries."""
         if not self._in_owner_context():
             return
+        to_close: ChipWorker | None = None
         with self._lock:
             self._suppressed_for_item = suppress_lease
-            if suppress_lease:
-                self.evict(suppress_close_error=True)
+            if suppress_lease and self._worker is not None:
+                to_close = self._worker
+                self._worker = None
+                self._dispatch_count = 0
             elif self._worker is not None and self._dispatch_count >= self._max_dispatches:
                 self._rotation_count += 1
-                self.evict(suppress_close_error=True)
+                to_close = self._worker
+                self._worker = None
+                self._dispatch_count = 0
+        if to_close is not None and os.getpid() == self._owner_pid:
+            with suppress(BaseException):
+                to_close.close()
 
     def finish_item(self) -> None:
         if self._in_owner_context():
@@ -197,35 +244,41 @@ class WorkerLeaseManager:
         excluding: ChipWorker | None = None,
         suppress_close_error: bool = False,
     ) -> None:
+        to_close: ChipWorker | None = None
         with self._lock:
-            if self._opening:
+            if self._opening and threading.get_ident() == self._owner_tid:
                 return
+            if self._opening:
+                self._evict_after_open = True
             worker = self._worker
             if worker is None or (excluding is not None and worker is excluding):
                 return
+            to_close = worker
             self._worker = None
             self._dispatch_count = 0
-        if os.getpid() != self._owner_pid:
+        if to_close is None or os.getpid() != self._owner_pid:
             return
         if suppress_close_error:
             with suppress(BaseException):
-                worker.close()
+                to_close.close()
         else:
-            worker.close()
+            to_close.close()
 
     def reset_in_forked_child(self) -> None:
         """Drop inherited parent worker state in a forked child without closing parent FDs."""
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._worker = None
         self._dispatch_count = 0
+        self._opening = False
+        self._evict_after_open = False
         self._patched_simpler_cls = None
         self._original_simpler_init = None
 
     def shutdown(self) -> None:
         with self._lock:
             self._suppressed_for_item = False
-            self.evict(suppress_close_error=True)
-            self._restore_simpler_init_hook()
+        self.evict(suppress_close_error=True)
+        self._restore_simpler_init_hook()
 
 
 _active_manager: WorkerLeaseManager | None = None

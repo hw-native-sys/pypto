@@ -766,6 +766,65 @@ class TestSessionWorkerLease:
             )
             assert len(impls) == 8 and mgr.active_worker is not None and mgr.active_worker.initialized
 
+    def test_no_lock_order_inversion_between_lease_lock_and_device_init_lock(self, device_runner, lease_mod):
+        _execute_on_device = device_runner._execute_on_device
+
+        class _FakeSimplerWorker:
+            def __init__(self, **_kwargs):
+                pass
+
+            def init(self, **_kwargs):
+                time.sleep(0.002)
+
+            def register(self, _cc):
+                return object()
+
+            def run(self, *_args):
+                pass
+
+            def unregister(self, _cid):
+                pass
+
+            def close(self):
+                pass
+
+            def check_exports_retired(self):
+                pass
+
+        lease_mod.install_worker_lease(max_dispatches=2)
+        errors: list[BaseException] = []
+
+        with (
+            patch("pypto.runtime.worker._SimplerWorker", _FakeSimplerWorker),
+            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
+            patch("pypto.runtime.device_runner.CallConfig", MagicMock),
+            patch("pypto.runtime.device_runner.Worker", _FakeSimplerWorker),
+            patch("pypto.runtime.runner._coerced_to_orch_args", return_value=MagicMock()),
+        ):
+
+            def background_one_shot() -> None:
+                try:
+                    for _ in range(15):
+                        _execute_on_device(
+                            MagicMock(),
+                            [],
+                            platform="a2a3",
+                            runtime_name="tensormap_and_ringbuffer",
+                            device_id=1,
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+
+            bg = threading.Thread(target=background_one_shot)
+            bg.start()
+            for _ in range(15):
+                _execute_on_device(
+                    MagicMock(), [], platform="a2a3", runtime_name="tensormap_and_ringbuffer", device_id=0
+                )
+            bg.join(timeout=10.0)
+            assert not bg.is_alive(), "concurrent owner lease rotation and background one-shot deadlocked"
+            assert not errors
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
