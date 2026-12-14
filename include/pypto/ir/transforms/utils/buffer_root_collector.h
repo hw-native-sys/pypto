@@ -51,9 +51,10 @@ enum class AmbiguousRootPolicy {
  * calls (Call and Submit alike). Pure structural analysis — no optimization
  * logic.
  *
- * With reshape tracking, returned-parameter lineage identifies the backing
- * buffer. Unproven returns retain the known writable candidates for dependency
- * analysis. Other consumers match the shape and dtype of a single return
+ * Tensor projections of a call tuple follow the callee's returned parameters.
+ * With reshape tracking, single returns also use lineage and unproven returns
+ * retain the known writable candidates for dependency analysis.
+ * Other consumers match the shape and dtype of a single return
  * against the callee's Out/InOut arguments (issues #1564 / #1580), with
  * @p ambiguous_policy controlling the fallback.
  */
@@ -116,6 +117,7 @@ class BufferRootCollector : public IRVisitor {
 
   struct TupleOutputRoots {
     CallPtr call;
+    // Only VF helpers provide pre-resolved aliases in result order.
     std::vector<OutputRoot> outputs;
     RootCandidates writable_roots;
   };

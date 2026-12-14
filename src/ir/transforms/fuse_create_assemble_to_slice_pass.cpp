@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/buffer_root_collector.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
@@ -316,6 +317,9 @@ class FuseCreateAssembleMutator : public IRMutator {
 // ---------------------------------------------------------------------------
 
 ProgramPtr TransformFuseCreateAssembleToSlice(const ProgramPtr& program) {
+  // All collectors query the same immutable input. Share the return map when
+  // multiple orchestration functions project results of the same kernel.
+  return_lineage::ScopedTraceCache return_cache;
   bool any_changed = false;
   std::vector<FunctionPtr> new_functions;
   new_functions.reserve(program->functions_.size());

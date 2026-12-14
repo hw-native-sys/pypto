@@ -47,6 +47,7 @@
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
+#include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -1119,6 +1120,8 @@ FunctionPtr RewriteFunction(const FunctionPtr& func, const ProgramPtr& program,
 
 ProgramPtr Apply(const ProgramPtr& program) {
   if (!program) return program;
+  // Both the safety analysis and the hoisters trace callees in the same input program.
+  return_lineage::ScopedTraceCache return_cache;
   const auto proven_safe_read_params = CollectProvenSafeReadParams(program);
   std::map<GlobalVarPtr, FunctionPtr, GlobalVarPtrLess> new_functions;
   for (const auto& [gvar, func] : program->functions_) {
