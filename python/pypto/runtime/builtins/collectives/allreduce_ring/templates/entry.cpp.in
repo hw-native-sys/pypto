@@ -29,7 +29,7 @@ void submit_allreduce_ring_kernel(const ChipTaskArgs &orch_args) {
   CoreTaskArgs params;
   params.add_inout(data);
   params.add_inout(signal);
-  params.add_scalar(orch_args.scalar(0));  // nranks
+  // Keep HOST scalar positions stable. The AIV kernel reads rankNum from the data context.
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
   rt_submit_aiv_task(0, params);

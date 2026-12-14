@@ -27,7 +27,8 @@
  *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
  *
  * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
- * HOST ring supports FP32 Sum only. CHIP supports mesh only.
+ * HOST and CHIP ring support FP32 Sum only. CHIP ring reserves one group of
+ * P signal columns per block in each of 2*(P-1)+1 rows for P ranks.
  *
  * Result type: same as ``target`` (the call is in-place — semantically the
  * returned :class:`DistributedTensor` *is* ``target``, post-reduce). User code
@@ -121,9 +122,9 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_description(
         "In-place all-reduce of a window-bound DistributedTensor across every rank of its comm "
         "group. After the call, every rank's slice of `target` holds the reduced value. "
-        "HOST and CHIP mesh launch exactly `core_num` AIV blocks per rank and use one INT32 "
-        "signal lane per block. Only HOST mesh may omit the signal. CHIP requires mesh mode. "
-        "InCore and ring calls require `core_num=1`.")
+        "HOST mesh and CHIP mesh or ring launch exactly `core_num` AIV blocks per rank. "
+        "Only HOST mesh may omit the INT32 signal. InCore and HOST ring require `core_num=1`. "
+        "HOST and CHIP ring support FP32 Sum only.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
     .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")

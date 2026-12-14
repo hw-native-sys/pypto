@@ -11,15 +11,14 @@
 
 // Generated from {{template_package}}.
 //
-// Host builtin ring allreduce — in-place chunked reduce-scatter + allgather,
+// Shared HOST and CHIP ring allreduce — in-place chunked reduce-scatter + allgather,
 // TPUT push model.
 //
-// ABI (matches mesh host builtins):
+// AIV ABI (matches mesh AllReduce):
 //   tensor(0) = data   window-bound FP32 buffer (InOut)
-//   tensor(1) = signal window-bound INT32 matrix [2*(NR-1) + 1, NR] (InOut)
-//   scalar(0) = nranks
-//   scalar(1) = data CommContext device pointer
-//   scalar(2) = signal CommContext device pointer
+//   tensor(1) = signal window-bound INT32 matrix [2*(NR-1) + 1, NR*S] (InOut)
+//   scalar(0) = data CommContext device pointer
+//   scalar(1) = signal CommContext device pointer
 //
 // Each rank's data buffer holds numel elements (product of tensor shapes). The
 // ring partitions data into NR balanced, potentially ragged chunks — chunk r
@@ -57,6 +56,9 @@
 #ifndef __aicore__
 #define __aicore__ [aicore]
 #endif
+
+// Read the runtime's logical launch width and block index, as in mesh.
+#include "intrinsic.h"
 
 namespace {
 
@@ -182,9 +184,11 @@ AICORE inline void StepBarrier(__gm__ CommContext *ctx, __gm__ int32_t *signal_r
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
   __gm__ Tensor *data_tensor = reinterpret_cast<__gm__ Tensor *>(args[0]);
   __gm__ Tensor *signal_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
-  int nranks = static_cast<int>(args[2]);
-  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[3]);
-  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[4]);
+  __gm__ CommContext *comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[2]);
+  __gm__ CommContext *signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3]);
+  const int nranks = static_cast<int>(comm_ctx->rankNum);
+  const int block_idx = get_block_idx(args);
+  const int block_num = get_block_num(args);
 
   int64_t numel = 1;
   for (uint32_t dim = 0; dim < data_tensor->ndims; ++dim) {
@@ -196,14 +200,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   __gm__ int32_t *signal_base =
       reinterpret_cast<__gm__ int32_t *>(signal_tensor->buffer.addr) + signal_tensor->start_offset;
 
-  int signal_rows = 1;
-  int signal_cols = nranks;
-  if (signal_tensor->ndims >= 2) {
-    signal_rows = static_cast<int>(signal_tensor->shapes[0]);
-    signal_cols = static_cast<int>(signal_tensor->shapes[1]);
-  } else if (signal_tensor->ndims == 1) {
-    signal_cols = static_cast<int>(signal_tensor->shapes[0]);
-  }
+  const int64_t signal_rows = signal_tensor->shapes[0];
+  const int64_t signal_cols = signal_tensor->shapes[1];
 
   // Soft guards: on any unsupported shape the kernel drains its pipes and
   // returns without touching data. The host lowering pass and the builtin
@@ -221,12 +219,16 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   const int64_t max_chunk_elems = (numel + nranks - 1) / nranks;
 
   const int expected_rounds = 2 * (nranks - 1) + 1;
-  if (signal_rows < expected_rounds || signal_cols < nranks) {
+  if (signal_rows < expected_rounds || signal_cols < static_cast<int64_t>(nranks) * block_num ||
+      block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
     pipe_barrier(PIPE_ALL);
     return;
   }
 
-  int my_rank = static_cast<int>(comm_ctx->rankId);
+  // Each block owns the same tiles in both phases and on every peer. Offset
+  // its signal lane once, keeping the full row pitch for all rounds and resets.
+  signal_base += block_idx * nranks;
+  const int my_rank = static_cast<int>(comm_ctx->rankId);
   __gm__ {{dtype_cpp}} *chunks = data;
 
   using ShapeDyn = pto::Shape<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC>;
@@ -247,6 +249,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   TileData send_tile(1, tile_cols);
   TASSIGN(send_tile, 0x10000);
 
+  // An idle block still participates in every barrier. Its neighbour can
+  // have a longer chunk than its own in a given round.
+  const int64_t first_tile = static_cast<int64_t>(block_idx) * tile_cols;
+  const int64_t tile_step = static_cast<int64_t>(block_num) * tile_cols;
   int round = 0;
 
   // Phase 1: reduce-scatter — (NR-1) ring steps, TPUT<AtomicAdd> push right.
@@ -268,7 +274,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const int64_t send_end = RingChunkStart(numel, nranks, send_idx + 1);
     const int64_t send_len = send_end - send_base;
 
-    for (int64_t tile_off = 0; tile_off < send_len; tile_off += tile_cols) {
+    for (int64_t tile_off = first_tile; tile_off < send_len; tile_off += tile_step) {
       int64_t remain64 = send_len - tile_off;
       int tile_elems = static_cast<int>(remain64 < tile_cols ? remain64 : tile_cols);
       send_tile.ColMaskInternal = tile_elems;
@@ -303,7 +309,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const int64_t send_end = RingChunkStart(numel, nranks, send_idx + 1);
     const int64_t send_len = send_end - send_base;
 
-    for (int64_t tile_off = 0; tile_off < send_len; tile_off += tile_cols) {
+    for (int64_t tile_off = first_tile; tile_off < send_len; tile_off += tile_step) {
       int64_t remain64 = send_len - tile_off;
       int tile_elems = static_cast<int>(remain64 < tile_cols ? remain64 : tile_cols);
       send_tile.ColMaskInternal = tile_elems;

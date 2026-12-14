@@ -28,7 +28,7 @@ buffer 的 signal credit。同一个 buffer 内共享缓存行的多个 view 仍
 | `pld.tensor.put` | push（写本地 → peer） | `Unknown`（副作用） | TPUT |
 | `pld.tensor.get_async` | 异步拉取（peer → 本地 GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
 | `pld.tensor.put_async` | 异步推送（本地 → peer GM） | 与 `dst` 别名 | URMA（A5）；外部 helper + adapter |
-| `pld.tensor.allreduce` | 对各 rank 的窗口分片做归约 | `DistributedTensorType`（同 src） | 组合算子 / HOST 内置算子 / CHIP mesh 内置算子 |
+| `pld.tensor.allreduce` | 对各 rank 的窗口分片做归约 | `DistributedTensorType`（同 src） | 组合算子 / HOST 内置算子 / CHIP 内置算子 |
 | `pld.tensor.barrier` | 跨 rank 同步窗口数据可见性 | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.broadcast` | 将 root rank 的数据复制到所有 rank | `DistributedTensorType`（同 src） | builtin collective |
 | `pld.tensor.reduce_scatter` | 跨 rank 规约并分散 | `DistributedTensorType`（同 src） | builtin collective |
@@ -611,7 +611,7 @@ InCore 的 mesh 和 ring、HOST 和 CHIP 的 mesh 内核均支持 FP16 和 FP32�
 `core_num` 指定**每个 rank** 实际启动的 AIV block 数。HOST 为每个 rank 下发一个
 内置编排任务。在 CHIP 编排中，
 [`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
-将同一个 mesh 内核作为一个任务插入当前流水线。CHIP 仅支持 mesh，要求数据和信号使用独立、完整且连续的窗口。
+将 mesh 或 [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce) 内核作为一个任务插入当前流水线。CHIP 要求数据和信号使用独立、完整且连续的窗口。
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -620,18 +620,22 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 | 约束 | 规则 |
 | ---- | ---- |
 | 取值 | 编译期正整数，默认 `1`（与既有行为一致） |
-| 调度 | 仅 mesh —— `mode="ring"` 要求 `core_num == 1` |
+| 调度 | HOST mesh 和 CHIP 的两种模式均支持多核。HOST ring 要求 `core_num == 1` |
 | 容量 | 不超过 backend 的 AIV 核数（经 `rt_submit_aiv_task` 提交，一个 block 对应一个 AIV 核） |
 | InCore | 必须保持 `1`。InCore collective 是单 block 的；位于多 block `pl.spmd` launch 中的会被 `LowerCompositeOps` 拒绝。位于 launch wrapper 函数体（被 launch 的 kernel 之外）的集合通信无论宽度为何（包括 `1`）都会被拒绝，因为 codegen 只发出 wrapper 的内层调用 |
 
-**Signal 布局。** signal 是 peer-major、lane 连续的
+**CHIP ring。** 仅支持 FP32 `Sum`。INT32 信号的静态形状为 `[2*(P-1)+1, P*S]`，
+其中 rank 数 `2 <= P <= 16`，`S >= core_num`。block `b` 使用每行的
+`[b*P, (b+1)*P)` 列，在每个 rank 分块内轮转处理 256 元素的 tile。
+
+**Mesh 信号布局。** signal 是 peer-major、lane 连续的
 `[world_size, signal_stride]` 矩阵，且 `signal_stride >= core_num`。block `b` 在
 `signal_base + peer * signal_stride + b` 上等待，并在
 `signal_base + my_rank * signal_stride + b` 上通知 peer `p`，因此每个
 `(peer, block)` 组合拥有一个独立计数器。rank-1 `[world_size]` signal（stride 为
 1）仅在 `core_num == 1` 时有效。显式信号可以包含额外的空闲槽位。
 
-**Kernel 切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
+**Mesh 内核切分。** block 以 block-cyclic 方式拥有 256 元素 tile：block `b` 处理
 tile `b, b + C, b + 2C, ...`（`C` 为启动的 block 数），因此任意两个 block 不会
 触碰同一个 chunk。每个 block 执行一次 ready barrier，然后每个 chunk 执行一次
 read-done barrier。该 per-chunk barrier 必须保持在 store **之前**：否则某个 rank

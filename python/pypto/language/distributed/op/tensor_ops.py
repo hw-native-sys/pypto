@@ -811,10 +811,13 @@ def allreduce(
     ordered calls, including loop iterations. All ranks must agree on the call
     sequence, shapes, reduction and block count.
 
-    **CHIP orchestration.** Use mesh mode with up to 16 ranks and full,
-    contiguous data and signal windows. Each call launches one AIV task in
-    the surrounding pipeline. The task uses the same kernel as HOST mesh
-    and assigns 256-element tiles cyclically to its blocks.
+    **CHIP orchestration.** Use full, contiguous data and signal windows.
+    Mesh supports up to 16 ranks. Ring supports FP32 Sum for 2 to 16 ranks.
+    For ``P`` ranks, CHIP ring requires a static INT32 signal of shape
+    ``[2*(P-1)+1, P*S]`` with ``S >= core_num``. Each block owns a separate
+    group of ``P`` columns in every row. Each call launches one AIV task
+    that distributes 256-element tiles cyclically across its blocks,
+    restarting the distribution within each rank chunk for ring.
 
     .. seealso::
 
@@ -879,10 +882,10 @@ def allreduce(
             :attr:`pld.ReduceOp.Sum`.
         mode: Algorithm selector (keyword-only). ``"mesh"`` (default) uses
             direct exchange. ``"ring"`` runs reduce-scatter followed by
-            allgather and is available in HOST and InCore only.
-        core_num: AIV blocks per rank for HOST and CHIP mesh (keyword-only).
+            allgather. HOST and CHIP ring support only FP32 Sum.
+        core_num: AIV blocks per rank for HOST mesh and both CHIP modes.
             Must be a positive compile-time Python integer within the
-            backend's AIV core count. Defaults to 1. Ring and InCore calls
+            backend's AIV core count. Defaults to 1. HOST ring and InCore calls
             require 1. InCore collectives inside a multi-block
             :func:`pl.spmd` launch are rejected at compile time.
 

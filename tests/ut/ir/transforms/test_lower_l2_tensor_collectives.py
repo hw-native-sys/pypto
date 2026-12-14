@@ -616,16 +616,16 @@ def test_collective_in_a_graph_body_is_lowered():
     assert _get_func(result, _KERNEL_NAME) is not None
 
 
-def _build_chip_allreduce(signal_shape, cores=1, mode="mesh"):
+def _build_chip_allreduce(signal_shape, cores=1, mode="mesh", dtype=pl.FP32, op=pld.ReduceOp.Sum):
     @pl.program
     class ChipAllReduce:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
-            data: pl.InOut[pld.DistributedTensor[[1, SIZE], pl.FP32]],
+            data: pl.InOut[pld.DistributedTensor[[1, SIZE], dtype]],
             signal: pl.InOut[pld.DistributedTensor[signal_shape, pl.INT32]],
         ):
-            pld.tensor.allreduce(data, signal, core_num=cores, mode=mode)
+            pld.tensor.allreduce(data, signal, op=op, core_num=cores, mode=mode)
 
     return ChipAllReduce
 
@@ -663,13 +663,39 @@ def test_chip_allreduce_launch_and_alias(signal_shape, cores):
         ([NR, 2], 3, "mesh", "required lane count"),
         ([NR], 2, "mesh", "rank-1 signal"),
         ([NR, 1, 1], 1, "mesh", "signal must be rank-1"),
-        ([NR, 2], 1, "ring", "only mesh mode"),
+        ([NR, 2], 1, "ring", "signal rows"),
+        ([3], 1, "ring", "rank-2 signal"),
+        ([3, 3], 1, "ring", "positive multiple"),
+        ([3, 4], 3, "ring", "at least core_num"),
+        ([33, 17], 1, "ring", "2..16 ranks"),
         ([NR, 2], 1, "unknown", "mode must be"),
     ],
 )
 def test_chip_allreduce_rejects_invalid_launch(signal_shape, cores, mode, error):
     with pytest.raises(ValueError, match=error):
         passes.lower_l2_tensor_collectives()(_build_chip_allreduce(signal_shape, cores, mode))
+
+
+@pytest.mark.parametrize(("ranks", "width", "lanes"), [(2, 1, 1), (4, 3, 4), (16, 4, 4)])
+def test_chip_ring_allreduce_launch(ranks, width, lanes):
+    program = _build_chip_allreduce([2 * ranks - 1, ranks * lanes], width, "ring")
+    result = passes.lower_l2_tensor_collectives()(program)
+    pipeline = _get_func(result, "chip_pipeline")
+    assert pipeline is not None
+    (call,) = _collect_calls(pipeline.body)
+    assert call.op.name == "__builtin_allreduce_ring__sum__fp32"
+    assert len(call.args) == 2
+    if width == 1:
+        assert "core_num" not in call.attrs
+    else:
+        assert call.attrs["core_num"].value == width
+        assert call.attrs["sync_start"] is True
+
+
+@pytest.mark.parametrize(("dtype", "op"), [(pl.FP16, pld.ReduceOp.Sum), (pl.FP32, pld.ReduceOp.Max)])
+def test_chip_ring_allreduce_rejects_unsupported_variants(dtype, op):
+    with pytest.raises(ValueError, match="supports only FP32 ReduceOp.Sum"):
+        passes.lower_l2_tensor_collectives()(_build_chip_allreduce([3, 4], 2, "ring", dtype, op))
 
 
 def test_chip_allreduce_respects_vector_capacity(ascend_backend):

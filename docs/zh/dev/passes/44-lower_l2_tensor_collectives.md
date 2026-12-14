@@ -6,7 +6,7 @@
 它把写在 **CHIP orchestration 函数体**里的 `pld.tensor.*` 集合通信改写成对编译器
 合成的 AIV kernel 的调用，使该集合通信成为调用方自身 pipeline 里的一个普通 task。
 
-目前支持 mesh AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
+目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
 在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
@@ -62,9 +62,21 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 该 Pass 在 HOST 绑定窗口之前检查信号槽数。调用方须为每个 rank 至少分配一行信号，
 并确保数据和信号来自不同的底层分配。若两者位于不同通信域，两个域的成员和 rank 顺序必须相同。
 所有 rank 的张量形状、归约运算和启动宽度必须一致。
-CHIP 要求显式传入信号，不支持 `mode="ring"`。详见
+CHIP 要求显式传入信号。详见
 [AllReduce 实现](../distributed_ops.md#pldtensorallreduce)
 和 `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`。
+
+## Ring AllReduce
+
+CHIP ring 的启动规则和窗口要求与 mesh 相同，仅支持 FP32 `Sum`。
+须显式传入静态形状为 `[2*(P-1)+1, P*S]` 的 INT32 信号。该 Pass 从行数推导出
+rank 数 `P`（2 至 16），它必须与运行时通信域大小一致。前 `2*(P-1)` 行用于
+reduce-scatter 和 allgather，最后一行用于返回屏障。
+
+`S >= core_num` 为每个 block 预留一组连续的 `P` 列。block `b` 使用每行的
+`[b*P, (b+1)*P)` 列，在每个 rank 分块内负责编号为 `b, b+core_num, ...`
+的 256 元素 tile。这样各轮中同一 tile 始终由同一个 block 处理。
+HOST ring 仍为单 block，要求 `S=1`。
 
 ## AllToAllV
 

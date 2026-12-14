@@ -20,7 +20,7 @@
  * the collective sits between two compute steps, the sequence costs three
  * separate L3 -> L2 round trips.
  *
- * Mesh AllReduce launches exactly core_num blocks. Its in-place target and
+ * AllReduce launches exactly core_num blocks. Its in-place target and
  * signal occupy args[0..1], followed by their CommContext pointers. The
  * operation and element type select the same kernel variant as on HOST.
  *
@@ -84,6 +84,7 @@
 
 #include "pypto/core/dtype.h"
 #include "pypto/core/logging.h"
+#include "pypto/ir/comm.h"
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
@@ -217,6 +218,27 @@ struct BuiltinKernelSpec {
       // parity with the HOST rail is five operands plus the ctx, nothing more.
       {false, true, true, true, false},
   };
+}
+
+/// One round per hop of reduce-scatter and allgather plus the return
+/// barrier. Each block has P consecutive columns for its neighbours. The
+/// single-block layout therefore matches the HOST ring signal exactly.
+[[nodiscard]] int64_t RingSignalLanes(const CallPtr& call) {
+  const auto& span = call->span_;
+  const auto signal = As<DistributedTensorType>(call->args_[1]->GetType());
+  INTERNAL_CHECK_SPAN(signal, span) << "Ring AllReduce requires a distributed signal";
+  CHECK_SPAN(signal->shape_.size() == 2, span) << "CHIP ring allreduce requires a rank-2 signal [2*P-1, P*S]";
+  const auto rows = As<ConstInt>(signal->shape_[0]);
+  const auto cols = As<ConstInt>(signal->shape_[1]);
+  CHECK_SPAN(rows && cols, span) << "CHIP ring allreduce requires a static signal shape";
+  constexpr int64_t kMaxRingRanks = 16;  // Same upper bound as the shared ring kernel.
+  CHECK_SPAN(rows->value_ >= 3 && rows->value_ <= 2 * kMaxRingRanks - 1 && rows->value_ % 2 == 1, span)
+      << "CHIP ring allreduce requires 2*P-1 signal rows for 2..16 ranks, got " << rows->value_;
+  const int64_t ranks = (rows->value_ + 1) / 2;
+  CHECK_SPAN(cols->value_ > 0 && cols->value_ % ranks == 0, span)
+      << "CHIP ring allreduce signal columns must be a positive multiple of " << ranks << ", got "
+      << cols->value_;
+  return cols->value_ / ranks;
 }
 
 /// The parameter type the synthesized signature declares, which is deliberately
@@ -432,14 +454,11 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
   }
 
   [[nodiscard]] CallPtr LowerAllReduce(const CallPtr& call, const CallPtr& original) {
-    CHECK_SPAN(!ShouldLowerAllReduceAsRing(call), call->span_)
-        << "CHIP pld.tensor.allreduce supports only mesh mode. Use HOST or InCore for ring mode";
+    const bool ring = ShouldLowerAllReduceAsRing(call);
     CHECK_SPAN(call->args_.size() == 2, call->span_)
         << "CHIP pld.tensor.allreduce requires an explicit signal window";
     const int width = call->GetKwarg<int>("core_num");
     CheckCollectiveCoreCapacity(call, width, kAllReduce);
-    // The domain is bound by HOST later. Its actual size must fit the signal.
-    CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, width, /*allow_wider_lanes=*/true);
     for (const auto& arg : call->args_) {
       auto type = As<DistributedTensorType>(arg->GetType());
       INTERNAL_CHECK_SPAN(type, call->span_) << "AllReduce requires distributed operands";
@@ -447,15 +466,31 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
           << "CHIP pld.tensor.allreduce requires full views. A partial valid_shape is unsupported";
     }
 
-    const auto op = GetAllReduceOpVariant(call->GetKwarg<int>("op"));
-    const auto dtype = GetAllReduceDTypeVariant(As<DistributedTensorType>(call->args_[0]->GetType())->dtype_);
-    const auto& package = OpRegistry::GetInstance().GetEntry("builtin.tensor.allreduce").GetTemplateDir();
-    INTERNAL_CHECK_SPAN(package.has_value(), call->span_)
-        << "builtin.tensor.allreduce declares no template_dir";
+    const auto reduce_op = call->GetKwarg<int>("op");
+    const auto element = As<DistributedTensorType>(call->args_[0]->GetType())->dtype_;
+    if (ring) {
+      CHECK_SPAN(element == DataType::FP32 && reduce_op == static_cast<int>(ReduceOp::kSum), call->span_)
+          << "CHIP ring allreduce supports only FP32 ReduceOp.Sum";
+      const auto lanes = RingSignalLanes(call);
+      CHECK_SPAN(lanes >= width, call->span_)
+          << "CHIP ring allreduce requires at least core_num=" << width << " signal lanes, got " << lanes;
+    } else {
+      // HOST binds the domain later. Its actual size must fit the signal.
+      CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, width,
+                                /*allow_wider_lanes=*/true);
+    }
+    const auto op = GetAllReduceOpVariant(reduce_op);
+    const auto dtype = GetAllReduceDTypeVariant(element);
+    const auto builtin = ring ? "builtin.tensor.allreduce_ring" : "builtin.tensor.allreduce";
+    const auto& package = OpRegistry::GetInstance().GetEntry(builtin).GetTemplateDir();
+    INTERNAL_CHECK_SPAN(package.has_value(), call->span_) << builtin << " declares no template_dir";
+    std::vector<std::pair<std::string, std::string>> vars{{"dtype_cpp", dtype.cpp}};
+    if (!ring) vars.emplace_back("reduce_inst", op.instruction);
     BuiltinKernelSpec spec{
-        std::string("__builtin_allreduce__") + op.suffix + "__" + dtype.suffix,
+        std::string(ring ? "__builtin_allreduce_ring__" : "__builtin_allreduce__") + op.suffix + "__" +
+            dtype.suffix,
         *package,
-        EncodeTemplateVars({{"dtype_cpp", dtype.cpp}, {"reduce_inst", op.instruction}}),
+        EncodeTemplateVars(vars),
         {ParamDirection::InOut, ParamDirection::InOut},
         {"target", "signal"},
         {true, true},
@@ -763,7 +798,7 @@ class ResidualCollectiveChecker : public IRVisitor {
     if (op && IsManagedTensorCollective(op->op_)) {
       CHECK_SPAN(false, op->span_)
           << op->op_->name_ << " in function '" << func_name_
-          << "' was not lowered. CHIP/L2 supports mesh allreduce, all_to_all_v, indexed_all_to_all_v "
+          << "' was not lowered. CHIP/L2 supports allreduce, all_to_all_v, indexed_all_to_all_v "
              "and CCU allgather. Write other collectives in a HOST orchestrator or InCore function";
     }
     IRVisitor::VisitExpr_(op);

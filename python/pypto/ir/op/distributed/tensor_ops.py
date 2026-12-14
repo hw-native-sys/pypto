@@ -460,9 +460,10 @@ def allreduce(
     ready barrier followed by UB-sized remote-load/accumulate chunks, each with
     a monotonic AtomicAdd/wait before store (mesh), or the 2(P−1)-step
     reduce-scatter + allgather ring schedule (ring). LowerL2TensorCollectives
-    turns CHIP mesh calls into one AIV task per call, with ``core_num`` blocks
-    per rank and one signal lane per block. Host-level
-    allreduce is lowered later by LowerHostTensorCollectives after signal
+    turns CHIP mesh and ring calls into one AIV task per call with
+    ``core_num`` blocks per rank. CHIP ring requires FP32 Sum and a static
+    ``[2*(P-1)+1, P*S]`` signal for ``2 <= P <= 16`` ranks and ``S >= core_num``.
+    Host-level allreduce is lowered by LowerHostTensorCollectives after signal
     synthesis and comm-domain materialization. Any symbolic target or
     partial-valid extent that survives lowering must be runtime-bound by a
     kernel scalar, loop variable, or physical tensor-shape parameter; a

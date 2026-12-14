@@ -33,7 +33,7 @@ There are **seventeen ops** and **five ABI enums**:
 | `pld.tensor.put` | push (write local → peer) | `Unknown` (side effect) | TPUT |
 | `pld.tensor.get_async` | asynchronous pull (peer → local GM) | aliases `dst` | URMA (A5); external helper + adapter |
 | `pld.tensor.put_async` | asynchronous push (local → peer GM) | aliases `dst` | URMA (A5); external helper + adapter |
-| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP mesh builtin |
+| `pld.tensor.allreduce` | collective reduce over window slices | `DistributedTensorType` (same as src) | composite / HOST builtin / CHIP builtin |
 | `pld.tensor.barrier` | synchronise visibility of window data across ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.broadcast` | replicate root rank's data to all ranks | `DistributedTensorType` (same as src) | builtin collective |
 | `pld.tensor.reduce_scatter` | reduce and scatter chunks across ranks | `DistributedTensorType` (same as src) | builtin collective |
@@ -722,9 +722,9 @@ HOST ring supports only FP32 `Sum` and requires an explicit INT32 signal
 `core_num` sets the exact number of AIV blocks **on each rank**. HOST dispatches
 a builtin orchestration task per rank. In CHIP orchestration,
 [`LowerL2TensorCollectives`](passes/44-lower_l2_tensor_collectives.md#mesh-allreduce)
-submits the same mesh kernel as one task inside the existing pipeline. CHIP
-requires separate, fully valid, contiguous data and signal windows and
-supports mesh only.
+submits a mesh or [ring](passes/44-lower_l2_tensor_collectives.md#ring-allreduce)
+kernel as one task inside the existing pipeline. CHIP requires separate,
+fully valid, contiguous data and signal windows.
 
 ```python
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
@@ -733,18 +733,23 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 | Constraint | Rule |
 | ---------- | ---- |
 | Range | Positive compile-time integer, default `1` (pre-existing behavior) |
-| Schedule | Mesh only — `mode="ring"` requires `core_num == 1` |
+| Schedule | HOST mesh and both CHIP modes support multiple blocks. HOST ring requires `core_num == 1` |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |
 
-**Signal layout.** The signal is a peer-major, lane-contiguous
+**CHIP ring.** Use FP32 `Sum` and a static INT32 signal of shape
+`[2*(P-1)+1, P*S]` for `2 <= P <= 16` ranks and `S >= core_num`.
+Block `b` owns columns `[b*P, (b+1)*P)` in each row and processes
+256-element tiles cyclically within each rank chunk.
+
+**Mesh signal layout.** The signal is a peer-major, lane-contiguous
 `[world_size, signal_stride]` matrix with `signal_stride >= core_num`. Block `b`
 waits on `signal_base + peer * signal_stride + b` and notifies peer `p` at
 `signal_base + my_rank * signal_stride + b`, so every `(peer, block)` pair owns
 an independent counter. A rank-1 `[world_size]` signal (stride 1) is valid only
 for `core_num == 1`. An explicit signal may have spare lanes.
 
-**Kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
+**Mesh kernel partitioning.** Blocks own 256-element tiles block-cyclically — block
 `b` processes tiles `b, b + C, b + 2C, ...` for `C` launched blocks — so no two
 blocks touch the same chunk. Each block runs the ready barrier once, then a
 read-done barrier per chunk. That per-chunk barrier must stay **before** the

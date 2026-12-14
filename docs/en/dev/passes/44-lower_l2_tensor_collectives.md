@@ -7,7 +7,7 @@ rewrites a `pld.tensor.*` collective written in a **CHIP orchestration body**
 into a call to a compiler-synthesized AIV kernel, so the collective becomes one
 ordinary task inside the caller's own pipeline.
 
-It handles mesh AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
+It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
 
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
@@ -70,10 +70,23 @@ lane and clears its own credits. The pass checks the lane count before HOST
 binds the windows. The caller must provide at least one signal row per rank
 and distinct allocations for the two windows. If data and signal use different
 domains, these must agree on rank membership and ordering. All ranks must agree on
-shapes, reduction and launch width. CHIP requires an explicit signal and
-rejects `mode="ring"`. See the
+shapes, reduction and launch width. CHIP requires an explicit signal. See the
 [AllReduce implementation](../distributed_ops.md#pldtensorallreduce)
 and `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`.
+
+## Ring AllReduce
+
+CHIP ring uses the same launch rules and window requirements as mesh, with
+FP32 `Sum` only. The explicit INT32 signal has static shape
+`[2*(P-1)+1, P*S]`. The pass derives the rank count `P` (2 to 16) from
+the row count. It must match the runtime domain. The first `2*(P-1)` rows
+cover reduce-scatter and allgather, and the final row is the return barrier.
+
+`S >= core_num` reserves one group of `P` columns per block. Block `b` uses
+columns `[b*P, (b+1)*P)` in every row and handles 256-element tiles
+`b, b+core_num, ...` within each rank chunk. This keeps the same block
+responsible for each tile across rounds. HOST ring remains single-block
+with `S=1`.
 
 ## AllToAllV
 

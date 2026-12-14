@@ -58,13 +58,12 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 | Barrier rounds | Ready, then read-complete per chunk | 2(P-1) — reduce-scatter + allgather phases |
 | Best for | Small messages, low latency | Large messages, high bandwidth |
 
-For HOST or InCore, try `mode="ring"` when the payload exceeds ~16 KiB
-and mesh bandwidth plateaus. CHIP supports only the default `mode="mesh"`.
+Try `mode="ring"` when the payload exceeds ~16 KiB and mesh bandwidth plateaus.
 
 ### Multi-core (`core_num`)
 
-On HOST or CHIP, `core_num` sets the number of AIV blocks **per rank** for
-mesh AllReduce (up to 16 ranks). The blocks start together and process
+`core_num` sets the number of AIV blocks **per rank** for HOST mesh and
+CHIP mesh or ring (up to 16 ranks). The blocks start together and process
 256-element tiles in a block-cyclic pattern. In CHIP orchestration (`@pl.jit`),
 the collective runs as one task between the producer and consumer. Both
 windows must be contiguous and fully valid.
@@ -73,14 +72,20 @@ windows must be contiguous and fully valid.
 # CHIP orchestration with separate data and INT32 signal windows.
 # With NR ranks, allocate signal as [NR, 4] or wider.
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
+
+# Alternatively, FP32 ring with 4 ranks and a [7, 16] INT32 ring_signal.
+data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 ```
 
 - Use a positive compile-time integer up to the target's AIV core count.
   All ranks must use the same value. The default is `1`.
-- Pass a zero-initialized INT32 signal of shape `[NR, S]` with constant
+- For mesh, pass a zero-initialized INT32 signal of shape `[NR, S]` with constant
   `S >= core_num`. A single block can also use `[NR]`. Ordered calls may
   reuse the signal. Only HOST mesh can omit it, including in loops.
-- Ring and InCore require `core_num=1`. Calling an
+- For CHIP ring, use a zero-initialized INT32 signal with static shape
+  `[2*(NR-1)+1, NR*S]`, where `2 <= NR <= 16` and `S >= core_num`. Each
+  block uses its own `NR` columns in each row.
+- HOST ring and InCore require `core_num=1`. Calling an
   InCore collective in a multi-block `pl.spmd` launch would repeat the entire
   collective in each block, so the compiler rejects it.
 
@@ -95,7 +100,7 @@ the reduced result). All ranks must pass identically shaped `target` tensors.
 ### Supported ReduceOp
 
 Mesh on all three paths and InCore ring support `Sum`, `Max`, `Min` and
-`Prod` on FP16 or FP32. HOST ring supports only FP32 `Sum`. Every rank
+`Prod` on FP16 or FP32. HOST and CHIP ring support only FP32 `Sum`. Every rank
 must agree on the reduction and mode.
 
 ## Barrier
@@ -195,7 +200,7 @@ data = pld.tensor.all_to_all(stage, data, sig)
 | Where | Lowering | Mesh signal | Ring signal | When to use |
 | ----- | -------- | ----------- | ----------- | ----------- |
 | InCore (`@pl.jit.incore`) | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | Fuse communication with computation inside one block |
-| CHIP (`@pl.jit`) | `LowerL2TensorCollectives` | Explicit, one lane per block | Unsupported | Schedule a multi-core task inside a device pipeline |
+| CHIP (`@pl.jit`) | `LowerL2TensorCollectives` | Explicit, one lane per block | `[2*(NR-1)+1, NR*S]` | Schedule a multi-core task inside a device pipeline |
 | HOST (`@pl.jit.host`) | `LowerHostTensorCollectives` | Explicit or synthesized | `[2*(NR-1)+1, NR]` | Dispatch the collective across devices from the host |
 
 For a custom protocol, write InCore loops using `notify`, `wait` and

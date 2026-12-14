@@ -53,12 +53,11 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 | 屏障轮次 | 就绪后每个分块做读完成同步 | 2(P-1) |
 | 最适合 | 小消息，低延迟 | 大消息，高带宽 |
 
-在 HOST 或 InCore 中，当负载超过约 16 KiB 且 mesh 带宽达到平台期时，可尝试
-`mode="ring"`。CHIP 仅支持默认的 `mode="mesh"`。
+当负载超过约 16 KiB 且 mesh 带宽达到平台期时，可尝试 `mode="ring"`。
 
 ### 多核（`core_num`）
 
-在 HOST 或 CHIP 编排中，`core_num` 指定 mesh AllReduce 的**每个 rank**
+对于 HOST mesh 和 CHIP 的 mesh、ring 模式，`core_num` 指定**每个 rank**
 使用多少个 AIV block，最多支持 16 个 rank。所有 block 同步启动，按轮转方式处理每块 256 个元素的 tile。
 在 CHIP 编排（`@pl.jit`）中，集合通信作为一个任务插入已有流水线的生产者和消费者之间。
 数据和信号窗口都必须完整且连续。
@@ -67,12 +66,17 @@ data = pld.tensor.allreduce(data, op=pld.ReduceOp.Sum, core_num=4)
 # CHIP orchestration with separate data and INT32 signal windows.
 # With NR ranks, allocate signal as [NR, 4] or wider.
 data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
+
+# Alternatively, FP32 ring with 4 ranks and a [7, 16] INT32 ring_signal.
+data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 ```
 
 - 核数必须为编译期正整数，不超过目标后端的 AIV 核数。所有 rank 取值须一致，默认值为 `1`。
-- 传入初始化为零、形状为 `[NR, S]` 的 INT32 信号，常量 `S >= core_num`。
+- mesh 传入初始化为零、形状为 `[NR, S]` 的 INT32 信号，常量 `S >= core_num`。
   单 block 也可以用 `[NR]`。按序调用时可复用信号。只有 HOST mesh 可以省略信号，包括循环内的调用。
-- ring 和 InCore 均要求 `core_num=1`。在多 block 的 `pl.spmd` 中调用
+- CHIP ring 传入初始化为零、静态形状为 `[2*(NR-1)+1, NR*S]` 的 INT32 信号，
+  其中 `2 <= NR <= 16` 且 `S >= core_num`。每个 block 在每行使用独立的 `NR` 列。
+- HOST ring 和 InCore 均要求 `core_num=1`。在多 block 的 `pl.spmd` 中调用
   InCore 集合通信会让每个 block 重复执行整个通信操作，因此编译器会拒绝这种写法。
 
 完整 CHIP 示例见 `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`。
@@ -85,7 +89,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 ### 支持的 ReduceOp
 
 三条路径的 mesh 和 InCore ring 均支持 FP16 和 FP32 的 `Sum`、`Max`、`Min` 和
-`Prod`。HOST ring 仅支持 FP32 `Sum`。所有 rank 必须使用相同的归约运算和模式。
+`Prod`。HOST 和 CHIP ring 仅支持 FP32 `Sum`。所有 rank 必须使用相同的归约运算和模式。
 
 ## Barrier
 
@@ -183,7 +187,7 @@ data = pld.tensor.all_to_all(stage, data, sig)
 | 调用位置 | 降级 Pass | mesh 信号 | ring 信号 | 使用场景 |
 | -------- | --------- | --------- | --------- | -------- |
 | InCore（`@pl.jit.incore`） | `LowerCompositeOps` | `[NR, 1]` | `[2*(NR-1), NR]` | 在单个 block 内融合通信和计算 |
-| CHIP（`@pl.jit`） | `LowerL2TensorCollectives` | 显式传入，每个 block 一个信号槽 | 不支持 | 在设备端流水线内调度多核任务 |
+| CHIP（`@pl.jit`） | `LowerL2TensorCollectives` | 显式传入，每个 block 一个信号槽 | `[2*(NR-1)+1, NR*S]` | 在设备端流水线内调度多核任务 |
 | HOST（`@pl.jit.host`） | `LowerHostTensorCollectives` | 显式传入或编译器合成 | `[2*(NR-1)+1, NR]` | 在主机端跨设备下发集合通信 |
 
 自定义协议可以在 InCore 中用 `notify`、`wait` 和 `remote_load` 编写循环。
