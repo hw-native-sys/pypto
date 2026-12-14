@@ -12,6 +12,7 @@
 import pypto.language as pl
 import pytest
 from pypto import DataType, Error, ir, passes
+from pypto.language.diagnostics import ParserTypeError
 from pypto.pypto_core.ir import python_print_type
 
 CONTRACT = passes.IRProperty.SignatureContractValid
@@ -218,42 +219,24 @@ def test_matching_types_do_not_require_body_lineage():
     assert _diagnostics(_program(func)) == []
 
 
-def test_plain_and_spmd_submit_report_only_incomplete_launches():
-    @pl.program
-    class Launches:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            x: pl.Tensor[[16], pl.FP32],
-            left: pl.Out[pl.Tensor[[16], pl.FP32]],
-            right: pl.Out[pl.Tensor[[16], pl.FP32]],
-        ) -> tuple[pl.Tensor[[16], pl.FP32], pl.Tensor[[16], pl.FP32]]:
-            return left, right
+@pytest.mark.parametrize(
+    "launch", ["pl.submit(self.kernel, x)", "pl.spmd_submit(self.kernel, x, core_num=2)"]
+)
+def test_parser_requires_trailing_out(launch):
+    with pytest.raises(ParserTypeError, match="expects 2 argument.*got 1.*trailing Out"):
+        pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, x: pl.Tensor[[16], pl.FP32],
+               out: pl.Out[pl.Tensor[[16], pl.FP32]]) -> pl.Tensor[[16], pl.FP32]:
+        return out
 
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, x: pl.Tensor[[16], pl.FP32]):
-            with pl.manual_scope():
-                a = pl.create_tensor([16], dtype=pl.FP32)
-                b = pl.create_tensor([16], dtype=pl.FP32)
-                (_left, _right), _tid = pl.submit(self.kernel, x, a, b)
-                (_left, _right), _tid = pl.spmd_submit(self.kernel, x, a, b, core_num=2)
-                (_left, _right), _tid = pl.submit(self.kernel, x, a)
-                (_left, _right), _tid = pl.submit(self.kernel, x)
-                (_left, _right), _tid = pl.spmd_submit(self.kernel, x, a, core_num=2)
-
-    one, two, spmd = _diagnostics(Launches)
-    remedy = (
-        "Allocate temporary outputs with pl.create_tensor(...) and pass all parameters to "
-        "pl.submit or pl.spmd_submit."
-    )
-    assert (
-        one.message == f"Function 'main' submits 'kernel' with 2 of 3 arguments, omitting 'right'. {remedy}"
-    )
-    assert two.message == (
-        f"Function 'main' submits 'kernel' with 1 of 3 arguments, omitting 'left', 'right'. {remedy}"
-    )
-    assert spmd.message == one.message
-    assert one.span.begin_line + 1 == two.span.begin_line == spmd.span.begin_line - 1
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(self, x: pl.Tensor[[16], pl.FP32]):
+        with pl.manual_scope():
+            out, tid = {launch}
+""")
 
 
 @pytest.mark.parametrize(
@@ -294,27 +277,17 @@ def test_submit_missing_output_and_trailing_context():
 
 
 def _legacy_program():
-    @pl.program
-    class LegacyKernel:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(
-            self,
-            state: pl.InOut[pl.Tensor[[16, 32], pl.FP32]],
-            x: pl.Tensor[[16, 32], pl.FP32],
-            out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
-        ) -> pl.Tensor[[16, 32], pl.FP32]:
-            t = pl.load(x, [0, 0], [16, 32])
-            return pl.store(t, [0, 0], out)
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self, x: pl.Tensor[[16, 32], pl.FP32], state: pl.InOut[pl.Tensor[[16, 32], pl.FP32]]
-        ) -> pl.Tensor[[16, 32], pl.FP32]:
-            with pl.manual_scope():
-                result, _ = pl.submit(self.kernel, state, x)
-            return result
-
-    return LegacyKernel
+    state, x, out = _param("state", D.InOut), _param("x", D.In), _param("out", D.Out)
+    kernel = _function([state, x, out], [TENSOR], type=F.InCore)
+    submit = ir.Submit(
+        ir.GlobalVar("kernel"),
+        [state[0], x[0]],
+        [],
+        ir.TupleType([TENSOR, ir.ScalarType(DataType.TASK_ID)]),
+        SPAN,
+    )
+    caller = ir.Function("main", [x, state], [], ir.EvalStmt(submit, SPAN), SPAN, F.Orchestration)
+    return _program(kernel, caller)
 
 
 def test_explicit_property_verification_throws():

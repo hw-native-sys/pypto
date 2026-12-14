@@ -253,9 +253,7 @@ not reference a param directly is an internal error, never a guess.
 Excluded from remap: a phi/loop-carry reassignment (it rebinds an lvalue the
 enclosing `if`/loop owns) keeps its `<name> = <src>;` form; and a tensor whose
 source is not valid in the reader's C++ scope (a manual-scope-local source —
-see *Cross-scope tensors and `manual_scope`* below) keeps the decl path. A
-runtime-allocated output bound to `task_<n>_outs.get_ref(k)` likewise keeps its
-`const ChipTensor&` binding.
+see *Cross-scope tensors and `manual_scope`* below) keeps the decl path.
 
 Copies of hoisted tensor carries inside a nested runtime scope remain distinct
 snapshots. When the source is valid outside that scope, codegen hoists the copy's

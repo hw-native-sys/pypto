@@ -14,17 +14,25 @@
     ]
   },
   {
-    "name": "models-deepseek_v4_1_flash-expert_routed",
-    "entry": "models/deepseek_v4_1_flash/expert_routed.py",
+    "name": "models-deepseek_v4_1_flash-mega_moe-bounds",
+    "entry": "models/deepseek_v4_1_flash/mega_moe.py",
     "platforms": [
       "a5"
+    ],
+    "args": [
+      "--case",
+      "bounds"
     ]
   },
   {
-    "name": "models-deepseek_v4_1_flash-expert_shared",
-    "entry": "models/deepseek_v4_1_flash/expert_shared.py",
+    "name": "models-deepseek_v4_1_flash-mega_moe-shared",
+    "entry": "models/deepseek_v4_1_flash/mega_moe.py",
     "platforms": [
       "a5"
+    ],
+    "args": [
+      "--case",
+      "shared"
     ]
   },
   {

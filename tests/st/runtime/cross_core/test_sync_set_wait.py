@@ -185,10 +185,11 @@ def sync_set_wait_odd_last_axis(
             valid_shape=[LR_ROWS, LR_COLS],
             target_memory=pl.Mem.Mat,
         )
-        weight_mat: pl.Tile[[LR_CUBE_COLS, LR_OUTPUT_COLS], pl.FP16, pl.Mem.Mat] = pl.load(
+        weight_mat = pl.load(
             weight,
             [0, 0],
             [LR_CUBE_COLS, LR_OUTPUT_COLS],
+            valid_shape=[LR_COLS, LR_OUTPUT_COLS],
             target_memory=pl.Mem.Mat,
         )
         transfer_left = pl.move(transfer_mat, target_memory=pl.Mem.Left)
@@ -206,32 +207,25 @@ def _odd_shape_case():
     """Synchronize one 2/3-row two-AIV GM write with one AIC wait.
 
     ``output`` is ``InOut``, so the whole 16-row tensor is compared: the kernel
-    fills the first ``ROWS`` and the rest must still hold the zeros the caller
-    staged. ``transfer`` is the GM staging buffer — an output of the kernel that
-    nothing checks — so its golden is all-NaN, which ``validate_golden`` treats
-    as don't-care.
+    fills the first ``ROWS`` and the rest must keep its staged zeros. ``transfer``
+    is an unchecked GM staging output marked NaN (don't-care) in the golden.
     """
-    torch.manual_seed(0)
-    a = torch.randn(ROWS, K, dtype=torch.float32)
-    b = torch.randn(ROWS, K, dtype=torch.float32)
-    weight = torch.randn(K, N, dtype=torch.float32)
-    transfer = torch.zeros(CUBE_PHYSICAL_ROWS, K, dtype=torch.float32)
-    ffts_workspace = torch.zeros(FFTS_WORKSPACE_ELEMENTS, dtype=torch.int64)
-    output = torch.zeros(CUBE_PHYSICAL_ROWS, N, dtype=torch.float32)
 
-    def golden(_):
-        expected = torch.zeros_like(output)
-        expected[:ROWS] = torch.matmul(a + b, weight)
-        return {"output": expected, "transfer": torch.full_like(transfer, float("nan"))}
+    def golden(tensors):
+        expected = torch.zeros_like(tensors["output"])
+        expected[:ROWS] = torch.matmul(tensors["a"] + tensors["b"], tensors["weight"])
+        return {"output": expected, "transfer": torch.full_like(tensors["transfer"], float("nan"))}
 
     return st.case(
         sync_set_wait_odd_shape,
-        a,
-        b,
-        weight,
-        ffts_workspace,
-        transfer,
-        output,
+        inputs={
+            "a": st.randn((ROWS, K), torch.float32, seed=0),
+            "b": st.randn((ROWS, K), torch.float32, seed=1),
+            "weight": st.randn((K, N), torch.float32, seed=2),
+            "ffts_workspace": st.zeros((FFTS_WORKSPACE_ELEMENTS,), torch.int64),
+            "transfer": st.zeros((CUBE_PHYSICAL_ROWS, K), torch.float32),
+            "output": st.zeros((CUBE_PHYSICAL_ROWS, N), torch.float32),
+        },
         name="sync_set_wait_odd_shape",
         golden=golden,
         rtol=1e-3,
@@ -240,33 +234,26 @@ def _odd_shape_case():
 
 
 def _odd_last_axis_case():
-    """Synchronize explicit 127/128-column AIV shards before AIC consumes them.
+    """Synchronize explicit 127/128-column AIV shards before AIC consumes them."""
 
-    ``output`` is a pure ``Out`` here and only ``output[:LR_ROWS]`` is defined,
-    so the padded tail — and the ``transfer`` staging buffer — are NaN
-    don't-care rather than silently compared against zeros.
-    """
-    torch.manual_seed(1)
-    input_tensor = torch.randn(LR_ROWS, LR_COLS, dtype=torch.float16)
-    weight = torch.randn(LR_CUBE_COLS, LR_OUTPUT_COLS, dtype=torch.float16)
-    # Keep padding non-zero so the golden catches accidental inclusion of
-    # transfer column 255 in the logical K=255 contraction.
-    transfer = torch.ones(LR_CUBE_ROWS, LR_CUBE_COLS, dtype=torch.float16)
-    ffts_workspace = torch.zeros(FFTS_WORKSPACE_ELEMENTS, dtype=torch.int64)
-    output = torch.zeros(LR_CUBE_ROWS, LR_OUTPUT_COLS, dtype=torch.float32)
-
-    def golden(_):
-        expected = torch.full_like(output, float("nan"))
-        expected[:LR_ROWS] = torch.matmul(input_tensor.float(), weight[:LR_COLS].float())
-        return {"output": expected, "transfer": torch.full_like(transfer, float("nan"))}
+    def golden(tensors):
+        expected = torch.full_like(tensors["output"], float("nan"))
+        expected[:LR_ROWS] = torch.matmul(
+            tensors["input_tensor"].float(), tensors["weight"][:LR_COLS].float()
+        )
+        return {"output": expected, "transfer": torch.full_like(tensors["transfer"], float("nan"))}
 
     return st.case(
         sync_set_wait_odd_last_axis,
-        input_tensor,
-        weight,
-        ffts_workspace,
-        transfer,
-        output,
+        inputs={
+            "input_tensor": st.randn((LR_ROWS, LR_COLS), torch.float16, seed=1),
+            "weight": st.randn((LR_CUBE_COLS, LR_OUTPUT_COLS), torch.float16, seed=2),
+            "ffts_workspace": st.zeros((FFTS_WORKSPACE_ELEMENTS,), torch.int64),
+            # Keep transfer padding non-zero (ones) to expose accidental inclusion of
+            # transfer column 255 in the logical K=255 contraction.
+            "transfer": st.ones((LR_CUBE_ROWS, LR_CUBE_COLS), torch.float16),
+            "output": st.zeros((LR_CUBE_ROWS, LR_OUTPUT_COLS), torch.float32),
+        },
         name="sync_set_wait_odd_last_axis",
         golden=golden,
         rtol=1e-3,

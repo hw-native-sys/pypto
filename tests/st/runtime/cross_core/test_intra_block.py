@@ -60,9 +60,6 @@ def _handshake_kernel(lane: int):
 def _lane_case(lane: int):
     # Integer-valued FP32 tags are exactly representable, distinct by lane and
     # iteration; the unselected lane must remain zero throughout the handshake.
-    data = torch.arange(ITERATIONS * 2 * LANE_WIDTH, dtype=torch.float32).reshape(ITERATIONS, -1)
-    output = torch.zeros_like(data)
-
     def golden(tensors):
         expected = torch.zeros_like(tensors["output"])
         start = lane * LANE_WIDTH
@@ -71,8 +68,12 @@ def _lane_case(lane: int):
 
     return st.case(
         _handshake_kernel(lane),
-        data,
-        output,
+        inputs={
+            "data": st.arange(
+                ITERATIONS * 2 * LANE_WIDTH, dtype=torch.float32, shape=(ITERATIONS, 2 * LANE_WIDTH)
+            ),
+            "output": st.zeros((ITERATIONS, 2 * LANE_WIDTH), torch.float32),
+        },
         name=f"intra_block_aiv{lane}",
         golden=golden,
         rtol=0,
@@ -154,13 +155,16 @@ def _payload_kernel(lane: int):
 def _payload_case(lane: int):
     # Integers 1..2048 and their negatives are exact in FP16. Multiplication
     # by identity is exact in FP32, so every output row has a strict golden.
-    data = torch.arange(1, ITERATIONS * LANE_WIDTH * LANE_WIDTH + 1, dtype=torch.float16)
-    data = data.reshape(ITERATIONS * LANE_WIDTH, LANE_WIDTH)
-    if lane:
-        data = -data
-    identity = torch.eye(LANE_WIDTH, dtype=torch.float16)
-    slot = torch.zeros((LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
-    output = torch.zeros((ITERATIONS * LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
+    def build_inputs():
+        data = torch.arange(1, ITERATIONS * LANE_WIDTH * LANE_WIDTH + 1, dtype=torch.float16).reshape(
+            ITERATIONS * LANE_WIDTH, LANE_WIDTH
+        )
+        if lane:
+            data = -data
+        identity = torch.eye(LANE_WIDTH, dtype=torch.float16)
+        slot = torch.zeros((LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
+        output = torch.zeros((ITERATIONS * LANE_WIDTH, LANE_WIDTH), dtype=torch.float32)
+        return {"data": data, "identity": identity, "slot": slot, "output": output}
 
     def golden(tensors):
         expected = tensors["data"].to(torch.float32)
@@ -168,10 +172,7 @@ def _payload_case(lane: int):
 
     return st.case(
         _payload_kernel(lane),
-        data,
-        identity,
-        slot,
-        output,
+        inputs=build_inputs,
         name=f"intra_block_payload_aiv{lane}",
         golden=golden,
         rtol=0,

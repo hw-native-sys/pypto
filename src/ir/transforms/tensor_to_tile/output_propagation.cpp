@@ -186,15 +186,10 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     const Span& span = value->span_;
     const size_t ctx = transform_utils::TrailingCommCtxParamCount(callee);
     const size_t old_param_count = callee->params_.size() - bindings.size();
-    CHECK_SPAN(old_args.size() >= ctx && old_args.size() <= old_param_count, span)
+    CHECK_SPAN(old_args.size() == old_param_count, span)
         << "Call to '" << global->name_ << "' has incompatible arguments before output materialization";
-    const size_t supplied = old_args.size() - ctx;
-    const size_t original_nonctx = old_param_count - ctx;
-    CHECK_SPAN(!call || old_args.size() == old_param_count, span)
-        << "Call to '" << global->name_ << "' must supply every original parameter";
-    // A Group's shared payload must also name outputs omitted by an inner
-    // Submit, even when this pass added no new outputs to that callee.
-    if (bindings.empty() && (!wrapper_ || supplied == original_nonctx)) return value;
+    const size_t original_nonctx_count = old_args.size() - ctx;
+    if (bindings.empty()) return value;
 
     // Bind the original signature. Added Out parameters must not alter the
     // admission contract or provide the size of their own allocation.
@@ -208,24 +203,15 @@ class OutputParameterRewriter : public TypePropagatingMutator {
     // Richer legacy signatures keep their existing lowering path; dedup retains
     // their symbol-identity guard and never relies on this fallback.
 
-    std::vector<ExprPtr> args(old_args.begin(), old_args.begin() + static_cast<std::ptrdiff_t>(supplied));
+    std::vector<ExprPtr> args(old_args.begin(),
+                              old_args.begin() + static_cast<std::ptrdiff_t>(original_nonctx_count));
     CallTypeSubstituter arguments;
-    for (size_t i = 0; i < supplied; ++i) arguments.Bind(callee->params_[i], old_args[i]);
+    for (size_t i = 0; i < original_nonctx_count; ++i) arguments.Bind(callee->params_[i], old_args[i]);
     const size_t new_nonctx = callee->params_.size() - ctx;
     for (size_t i = 0; i < ctx; ++i) {
-      arguments.Bind(callee->params_[new_nonctx + i], old_args[supplied + i]);
+      arguments.Bind(callee->params_[new_nonctx + i], old_args[original_nonctx_count + i]);
     }
     size_t local_index = 0;
-    // Fill the old omitted-Out gap BEFORE the newly inserted output params.
-    // Otherwise the first new output would incorrectly bind an old Out param.
-    for (size_t i = supplied; i < original_nonctx; ++i) {
-      CHECK_SPAN(callee->param_directions_[i] == ParamDirection::Out, span)
-          << "Cannot materialize omitted non-Out parameter " << i << " of '" << global->name_ << "'";
-      auto storage = MakeStorage(callee->params_[i], arguments, shapes.get(), span, local_index++, prefix);
-      args.push_back(storage);
-      arguments.Bind(callee->params_[i], storage);
-      if (shapes) shapes->BindOutput(callee->params_[i], storage);
-    }
     for (const auto& binding : bindings) {
       INTERNAL_CHECK_SPAN(binding.param_index == args.size() && binding.param_index < new_nonctx, span)
           << "Internal error: added output parameter positions do not precede the CommCtx suffix";
@@ -235,9 +221,10 @@ class OutputParameterRewriter : public TypePropagatingMutator {
       arguments.Bind(callee->params_[binding.param_index], storage);
       if (shapes) shapes->BindOutput(callee->params_[binding.param_index], storage);
     }
-    args.insert(args.end(), old_args.begin() + static_cast<std::ptrdiff_t>(supplied), old_args.end());
+    args.insert(args.end(), old_args.begin() + static_cast<std::ptrdiff_t>(original_nonctx_count),
+                old_args.end());
     const auto& attrs = call ? call->attrs_ : submit->attrs_;
-    auto new_attrs = RewriteAttrs(attrs, supplied, old_args.size(), args.size(), span);
+    auto new_attrs = RewriteAttrs(attrs, original_nonctx_count, old_args.size(), args.size(), span);
     // Return types, like newly allocated outputs, belong to this caller's
     // shape variables rather than the callee's scalar parameter identities.
     std::vector<TypePtr> types;

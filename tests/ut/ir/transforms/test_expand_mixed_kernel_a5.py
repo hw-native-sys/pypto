@@ -56,6 +56,59 @@ def _expand_raw(program):
     return passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(program)))
 
 
+def test_unused_scalar_store_alias_survives_mixed_kernel_split():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.InCore)
+        def main(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            pl.func_attr({"split_aiv": True})
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            vec = pl.move(acc, target_memory=pl.Mem.Vec)
+            for _ in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                value = pl.tile.read(vec, [0, 0])
+                _published = pl.tensor.write(
+                    flag, 0, pl.cast(value, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS
+                )
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIC, attrs={"split_aiv": True})
+        def main_aic(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            pipe = pl.system.import_peer_buffer(name="main_c2v_slot_buffer", peer_func="main_aiv")
+            pl.system.aic_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+            mat = pl.load(x, [0, 0], [16, 16], target_memory=pl.Mem.Mat)
+            lhs = pl.move(mat, target_memory=pl.Mem.Left)
+            rhs = pl.move(mat, target_memory=pl.Mem.Right)
+            acc = pl.matmul(lhs, rhs)
+            pl.tile.tpush_to_aiv(acc, split=0)
+
+        @pl.function(type=pl.FunctionType.AIV, attrs={"split_aiv": True})
+        def main_aiv(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            pipe = pl.system.reserve_buffer(name="main_c2v_slot_buffer", size=2048, base=-1)
+            pl.system.aiv_initialize_pipe(pipe, pl.const(0, pl.INT32), dir_mask=1, slot_size=1024, slot_num=2)
+            vec: pl.Tile[
+                [16, 16],
+                pl.FP32,
+                pl.Mem.Vec,
+                pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major),
+            ] = pl.tile.tpop_from_aic(split=0)
+            value = pl.tile.read(vec, [0, 0])
+            pl.system.tfree_to_aic(vec)
+            _published = pl.tensor.write(
+                flag, 0, pl.cast(value, pl.INT32), cache=pl.CachePolicy.DCACHE_BYPASS
+            )
+
+        @pl.function(type=pl.FunctionType.Group, attrs={"split_aiv": True})
+        def main(self, x: pl.Tensor[[16, 16], pl.FP16], flag: pl.Out[pl.Tensor[[1], pl.INT32]]):
+            self.main_aic(x, flag)
+            self.main_aiv(x, flag)
+
+    ir.assert_structural_equal(_expand_raw(Before), Expected)
+
+
 @pytest.mark.parametrize("column", [32, 16])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("distributed", [False, True])
@@ -980,9 +1033,9 @@ def _make_cube_bias_before(cube_op: str):
                 bias: pl.Tensor[[1, 128], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 bias_tile = pl.load(bias, [0, 0], [1, 128])
                 bias_mat = pl.move(
@@ -1014,9 +1067,9 @@ def _make_cube_bias_before(cube_op: str):
                 bias: pl.Tensor[[1, 128], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 bias_tile = pl.load(bias, [0, 0], [1, 128])
                 bias_mat = pl.move(
@@ -1060,9 +1113,9 @@ def _make_cube_bias_expected(cube_op: str):
                 bias: pl.Tensor[[1, 128], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ):
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 bias_mat: pl.Tile[[1, 128], pl.FP32, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
                 bias_mat_bias = pl.move(bias_mat, target_memory=pl.MemorySpace.Bias)
@@ -1117,9 +1170,9 @@ def _make_cube_bias_expected(cube_op: str):
                 bias: pl.Tensor[[1, 128], pl.FP32],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ):
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 bias_mat: pl.Tile[[1, 128], pl.FP32, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
                 bias_mat_bias = pl.move(bias_mat, target_memory=pl.MemorySpace.Bias)
@@ -1212,9 +1265,9 @@ def _make_cube_acc_before(cube_op: str):
                 b: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 c_tile = pl.gemv(a_left, b_right)
                 a_left2 = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
@@ -1297,9 +1350,9 @@ def _make_cube_acc_expected(cube_op: str):
                 b: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ):
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 c_tile = pl.gemv(a_left, b_right)
                 a_left2 = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
@@ -1355,9 +1408,9 @@ def _make_gemv_expected():
             b: pl.Tensor[[128, 128], pl.BF16],
             out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
         ):
-            a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+            a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
             a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-            b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+            b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
             b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
             c_tile = pl.gemv(a_left, b_right)
             pl.tpush_to_aiv(c_tile, split=0)
@@ -2639,9 +2692,9 @@ class TestCubeOpVariants:
                 b: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 c_tile = pl.gemv(a_left, b_right)
                 c_vec = pl.move(
@@ -2804,9 +2857,9 @@ class TestMultipleInCore:
                 b: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ) -> pl.Tensor[[1, 128], pl.FP32]:
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 c_tile = pl.gemv(a_left, b_right)
                 c_vec = pl.move(
@@ -2867,9 +2920,9 @@ class TestMultipleInCore:
                 b: pl.Tensor[[128, 128], pl.BF16],
                 out_0: pl.Out[pl.Tensor[[1, 128], pl.FP32]],
             ):
-                a_mat = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                a_mat = pl.load(a, [0, 0], [1, 256], valid_shape=[1, 128], target_memory=pl.Mem.Mat)
                 a_left = pl.move(a_mat, target_memory=pl.MemorySpace.Left)
-                b_mat = pl.load(b, [0, 0], [128, 128], target_memory=pl.MemorySpace.Mat)
+                b_mat = pl.load(b, [0, 0], [256, 128], valid_shape=[128, 128], target_memory=pl.Mem.Mat)
                 b_right = pl.move(b_mat, target_memory=pl.MemorySpace.Right)
                 c_tile = pl.gemv(a_left, b_right)
                 pl.tpush_to_aiv(c_tile, split=0)

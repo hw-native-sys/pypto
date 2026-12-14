@@ -35,7 +35,11 @@ import pytest
 from pypto import ir
 from pypto.language.parser.diagnostics import ParserSyntaxError
 
-_LOAD_POLICIES = [policy for policy in pl.CachePolicy if int(policy) >= 2]
+_LOAD_POLICIES = [
+    policy
+    for policy in pl.CachePolicy
+    if pl.CachePolicy.NORMAL_FIRST_VICTIM <= policy <= pl.CachePolicy.NOT_ALLOC_DROP
+]
 _STORE_POLICIES = [
     policy
     for policy in _LOAD_POLICIES
@@ -261,6 +265,8 @@ class Alt:
             out: pl.Tensor[[256, 256], pl.FP32] = pl.tensor.assemble(out, c, [0, 0])
         return out
 """
+    with pytest.raises(ParserSyntaxError, match="DCACHE_BYPASS applies only to scalar"):
+        pl.parse_program(source.replace("CachePolicy.BYPASS", "CachePolicy.DCACHE_BYPASS"))
     prog = pl.parse_program(source)
     assert _program_decls(prog) == [("InCoreScopeStmt", [("b", BYPASS)])]
 

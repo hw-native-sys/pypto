@@ -252,7 +252,7 @@ points. Native FP4 matrix multiplication is available through Tensor and Tile AP
 `tensor.matmul_mx` consumes static oriented 2D ND/DN data: ND carriers are
 `[M,K/2]` / `[K,N/2]`, DN carriers are `[M/2,K]` / `[K/2,N]`. Scales use
 logical `[M,K/32]` / `[K/32,N]`, and the result is FP32 `[M,N]`. Logical
-M/K/N must be multiples of 32/64/64 (M fills the existing boxed carrier rows). Accumulation and bias remain Tile-only. The generic mixed-core FP4 Vec-to-Mat
+M/K/N must be multiples of 16/64/16. Accumulation and bias remain Tile-only. The generic mixed-core FP4 Vec-to-Mat
 restriction still applies to quantization results.
 
 ## See also

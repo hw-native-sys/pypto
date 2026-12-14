@@ -57,17 +57,15 @@ def _acc_coalesce_case():
     element — accumulation order moves individual elements much further than it
     moves the whole tensor.
     """
-    torch.manual_seed(0)
-    a = torch.randn(M, K, dtype=torch.bfloat16)
-    b = torch.randn(K, N, dtype=torch.bfloat16)
-    out = torch.zeros((M, N), dtype=torch.float32)
     return st.case(
         matmul_512x512x192_bf16,
-        a,
-        b,
-        out,
+        inputs={
+            "a": st.randn((M, K), torch.bfloat16, seed=0),
+            "b": st.randn((K, N), torch.bfloat16, seed=1),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name="matmul_512x512x192_bf16_acc_coalesce",
-        golden=lambda _: a.float() @ b.float(),
+        golden=lambda tensors: tensors["a"].float() @ tensors["b"].float(),
         compare=st.rel_err_under(2e-2),
     )
 

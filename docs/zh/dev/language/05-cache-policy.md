@@ -1,8 +1,7 @@
 # GM 缓存访问策略与 L2 Hint
 
-一种**声明式**策略，用于描述 kernel 如何从全局内存（GM，global memory）读取某个
-张量。`CachePolicy.BYPASS` 表示"流式读取该张量 —— 不要为它花费缓存"；
-`CachePolicy.DEFAULT` 则是当前所有读取默认采用的普通缓存访问。
+用 `cache=pl.CachePolicy.BYPASS` 从全局内存（GM）流式读取一个 tile。
+A5 标量读写用 `cache=pl.CachePolicy.DCACHE_BYPASS` 绕过本核 DCache。省略 `cache` 使用普通访存。
 
 该策略是*作者声明的契约（contract）*，绝不是编译器推断出来的提示（hint）。因此它必须
 显式书写，粒度二选一，并且从 DSL 一路原样传递到代码生成（codegen）。
@@ -15,7 +14,7 @@
 
 ## 按架构区分缓存策略
 
-两种架构统一使用 `pl.CachePolicy`。枚举包含八个成员，其值为语义 ID，不能直接用作 ISA 编码。
+两种架构统一使用 `pl.CachePolicy`。枚举包含九个成员，其值为语义 ID，不能直接用作 ISA 编码。
 
 A2/A3 只支持 `DEFAULT=0` 和 `BYPASS=1`。BYPASS 将运行时取得的 nocache offset
 加到 load 地址上，不选择 A5 指令模式；store 只支持 DEFAULT。
@@ -87,9 +86,10 @@ store 的 phase、atomic、ReLU 和量化参数保持不变。单独调用 PTOAS
 
 | 书写面 | 粒度 | 写法 | 适用场景 |
 | ------ | ---- | ---- | -------- |
-| `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内对 `t` 的每一次读取 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
+| `pl.set_cache_policy(t, policy)` | 所在作用域（scope）内从 `t` 读取 tile 的操作 | `pl.at(...)` / `pl.spmd(...)` body 顶层的一条独立语句 | 张量编程 —— GM 读取是隐式的（`pl.matmul`、`pl.assemble`、切片），没有 load 调用可供标注 |
 | `pl.load(..., cache=policy)` | 单次读取 | load 上的一个 kwarg | Tile 编程 —— 该次访问本来就由你显式写出 |
 | `pl.store(..., cache=policy)` | 单次写入 | store 上的一个 kwarg | 显式配置 A5 store 缓存策略 |
+| `pl.tensor.read/write(..., cache=policy)` | 单个 GM 元素 | 标量访问上的关键字参数 | 在 A5 上用 `DEFAULT` 经过标量 DCache，用 `DCACHE_BYPASS` 绕过它 |
 
 `pl.slice` / `tensor.slice` 刻意**不**提供 `cache=` kwarg：slice 计算的是地址描述符
 （address descriptor），并不搬运数据。策略属于真正发起 GM 读取的那个 op。
@@ -366,6 +366,45 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 | 合成参数 | `src/codegen/pto/pto_codegen.cpp`（`MemRefCollectorVisitor::UsesL2BypassLoad`、签名发射） |
 | Kernel wrapper | `python/pypto/backend/pto_backend.py`（`_uses_l2_cache_offset`、`_generate_kernel_wrapper`） |
 | 运行时读取入口 | `runtime/src/a2a3/runtime/*/common/intrinsic.h`（`get_l2_cache_offset`）、`runtime/docs/l2-cache-bypass.md` |
+
+## 在 A5 上绕过标量 DCache
+
+标量 GM 访问指定 `cache=pl.CachePolicy.DCACHE_BYPASS` 时，读操作生成 `pto.ld_dev`，写操作生成 `pto.st_dev`。
+省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。这两条设备指令不指定 L2 策略。跨核轮询仍需显式保证访存顺序。
+
+在 AIC 和 AIV kernel 中，`pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` 从 GM 读取一个元素，
+返回与元素同类型的标量。`pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)` 写入一个元素，
+返回与目标张量共享存储的张量。两者都支持 8、16、32、64 位有符号和无符号整数。
+一维张量可直接传单个下标，多维张量按维度传入坐标。
+
+混合 kernel 中，请在显式 `pl.split_aiv` 区域发布标志，或将写操作放入 AIC 或 AIV 函数。
+若把标志写入复制到两种核上，数据可能会提前发布。
+
+每次访问都会绕过发起核的标量数据缓存（DCache）。生产者应保证数据写入先于就绪标志的发布，
+消费者应保证观察到就绪标志后再读取数据。下例对数据和标志均使用标量设备访存。
+启动前将标志置零，并将生产者和消费者调度到不同的核。
+
+```python
+@pl.jit.incore(level=pl.Level.AIC)
+def publish(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32]):
+    pl.tensor.write(payload, 0, 42, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.system.fence()
+    pl.tensor.write(flag, 0, 1, cache=pl.CachePolicy.DCACHE_BYPASS)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def consume(payload: pl.Tensor[[1], pl.INT32], flag: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+    ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    while ready == 0:
+        ready = pl.tensor.read(flag, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.system.fence()
+    value = pl.tensor.read(payload, 0, cache=pl.CachePolicy.DCACHE_BYPASS)
+    pl.tensor.write(out, 0, value, cache=pl.CachePolicy.DCACHE_BYPASS)
+```
+
+EmitC 生成 kernel 入口、循环和 fence。每次指定旁路策略的读写都调用一个带类型的设备函数，传入 GM 指针和元素偏移。
+写操作还传入要写的值，读操作则将标量返回给调用方。
+PTOAS 将设备函数中的 `pto.ld_dev` 或 `pto.st_dev` 降到 LLVM，Bisheng 编译后与 EmitC 调用方链接。
 
 ## 另请参阅
 

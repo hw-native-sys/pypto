@@ -909,11 +909,9 @@ jobs:
           # `not device_batch` (direct @pl.jit / config=test_config) tests for
           # ALL dirs run in the `system-tests-direct` job.
           #
-          # `not swimlane` because those assert on a chip-swimlane record and
-          # skip without `--enable-chip-swimlane`, which this step does not pass.
-          # They ran here only to skip, and 35 silent skips buried the real ones;
-          # the flagged steps in `system-tests-direct` run them for real.
-          python -m pytest tests/st -v -m "device_batch and not swimlane and not multi_card" \
+          # `not dfx` because DFX-marked tests collect runtime diagnostic
+          # artifacts and run in the dedicated DFX steps of `system-tests-direct`.
+          python -m pytest tests/st -v -m "device_batch and not dfx and not multi_card" \
             --ignore=tests/st/distributed \
             --ignore=tests/st/codegen \
             --ignore=tests/st/runtime/ops \
@@ -1130,7 +1128,7 @@ jobs:
         # The 35 swimlane assertions under runtime/scheduling had never run: they
         # gate on `--enable-chip-swimlane`, which CI passed only to
         # test_perf_swimlane.py, so every one of them skipped in the batched
-        # shard. Selected by the `swimlane` marker rather than by path, so the
+        # shard. Selected by the `dfx` marker rather than by path, so the
         # correctness cases sharing these files are not re-run here.
         #
         # --precompile-workers, and no --forked, for the reasons on the two steps
@@ -1148,7 +1146,7 @@ jobs:
           source activate.sh
           task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1200 \
             --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest \
-              tests/st/runtime/scheduling -v -m swimlane \
+              tests/st/runtime/scheduling -v -m dfx \
               --device=\$TASK_DEVICE --platform=a2a3 --enable-chip-swimlane \
               --precompile-workers=8 --strict-case-discovery"
 

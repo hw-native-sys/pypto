@@ -36,9 +36,6 @@ SPLIT_AIV_ATTR = "split_aiv"
 # (see pto_backend).
 EXTERNAL_SOURCE_ATTR = "external_source"
 
-# Ordered parameter references returned by a declaration-only external kernel.
-EXTERNAL_RETURN_PARAMS_ATTR = "external_return_params"
-
 # Required binary admission and completion policy for native callbacks.
 EXTERNAL_BINARY_POLICY_ATTR = "external_binary_policy"
 
@@ -78,7 +75,6 @@ __all__ = [
     "EXTERNAL_BINARY_POLICY_ATTR",
     "EXTERNAL_PREFLIGHT_SOURCE_ATTR",
     "EXTERNAL_PREFLIGHT_SYMBOL_ATTR",
-    "EXTERNAL_RETURN_PARAMS_ATTR",
     "EXTERNAL_RUNTIME_ATTR",
     "EXTERNAL_SOURCE_ATTR",
     "REQUIRE_CONTIGUOUS_OPERANDS_ATTR",

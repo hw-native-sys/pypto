@@ -207,7 +207,11 @@ def random(
 
 
 def read(
-    tensor: Expr, indices: Expr | list[int | Expr] | _ir_core.MakeTuple, span: Span | None = None
+    tensor: Expr,
+    indices: Expr | list[int | Expr] | _ir_core.MakeTuple,
+    span: Span | None = None,
+    *,
+    cache: int | None = None,
 ) -> Call:
     """Read a scalar value from a tensor at given indices.
 
@@ -215,6 +219,7 @@ def read(
         tensor: Input tensor expression
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
+        cache: Scalar DCache policy (DEFAULT or DCACHE_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -229,7 +234,9 @@ def read(
     indices_tuple = _to_make_tuple(indices, actual_span)
 
     args = [tensor, indices_tuple]
-    return _ir_core.create_op_call("tensor.read", args, {}, actual_span)
+    return _ir_core.create_op_call(
+        "tensor.read", args, {} if cache is None else {"cache": cache}, actual_span
+    )
 
 
 def write(
@@ -237,6 +244,8 @@ def write(
     indices: Expr | list[int | Expr] | _ir_core.MakeTuple,
     value: Expr,
     span: Span | None = None,
+    *,
+    cache: int | None = None,
 ) -> Call:
     """Write a scalar value into a tensor at given indices.
 
@@ -245,6 +254,7 @@ def write(
         indices: A single index expression (for 1-D flat access), a list of index
             expressions (one per tensor dimension), or a MakeTuple
         value: Scalar value to write (ScalarType, must match tensor dtype)
+        cache: Scalar DCache policy (DEFAULT or DCACHE_BYPASS).
         span: Optional source span for debugging (auto-captured if not provided)
 
     Returns:
@@ -259,7 +269,9 @@ def write(
     indices_tuple = _to_make_tuple(indices, actual_span)
 
     args = [tensor, indices_tuple, value]
-    return _ir_core.create_op_call("tensor.write", args, {}, actual_span)
+    return _ir_core.create_op_call(
+        "tensor.write", args, {} if cache is None else {"cache": cache}, actual_span
+    )
 
 
 def dim(tensor: Expr, axis: int | Expr, span: Span | None = None) -> Call:
@@ -551,8 +563,8 @@ def matmul_mx(
 
     Raises:
         ValueError: If data tensors are not static 2D MX data tensors, the inner
-            dimensions do not agree, M is not divisible by 16 (32 for FP4), N is not
-            divisible by 16 (64 for FP4), K is not divisible by 64, or either scale tensor
+            dimensions do not agree, M is not divisible by 16, N is not
+            divisible by 16, K is not divisible by 64, or either scale tensor
             has the wrong dtype, shape, or MX layout.
     """
     actual_span = _get_span_or_capture(span)

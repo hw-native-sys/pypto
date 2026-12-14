@@ -33,6 +33,7 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
+#include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -681,9 +682,23 @@ class CtrlFlowTransformMutator : public IRMutator {
     auto bool_type = std::make_shared<ScalarType>(DataType::BOOL);
     auto break_var = std::make_shared<Var>(FreshInternalName("break", "tmp"), bool_type, span);
 
-    ExprPtr new_condition = MakeAndExpr(op->condition_, MakeNot(break_var, span), span);
+    auto active_body = body;
+    ExprPtr new_condition = MakeNot(break_var, span);
+    if (transform_utils::ExprContainsCallLike(op->condition_)) {
+      // A break must leave before the next condition call (e.g. a GM read at
+      // an index which has just reached its upper bound). An eager And cannot
+      // express this. Test the original condition only after entering.
+      auto exit = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{std::make_shared<BreakStmt>(span)},
+                                                    std::vector<ExprPtr>{}, span);
+      active_body = body->PrependStmt(std::make_shared<IfStmt>(MakeNot(op->condition_, span), exit,
+                                                               std::make_shared<ControlFlowBody>(span),
+                                                               std::vector<VarPtr>{}, span));
+    } else {
+      new_condition = MakeAndExpr(op->condition_, new_condition, span);
+    }
 
-    auto processed = ProcessBodyForBreakAndContinue(body, op->iter_args_, break_var, also_has_continue, span);
+    auto processed =
+        ProcessBodyForBreakAndContinue(active_body, op->iter_args_, break_var, also_has_continue, span);
     auto final_body = std::move(processed).ToBody(span);
 
     std::vector<StmtPtr> init_stmts;

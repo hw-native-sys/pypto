@@ -34,11 +34,22 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
+#include "pypto/ir/span.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 
 namespace pypto {
 namespace ir {
+
+static void ValidateScalarCachePolicy(const std::vector<std::pair<std::string, std::any>>& kwargs,
+                                      DataType dtype, const Span& span) {
+  const int policy = GetIntKwarg(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  if (policy == static_cast<int>(CachePolicy::kDefault)) return;
+  CHECK_SPAN(policy == static_cast<int>(CachePolicy::kDCacheBypass), span)
+      << "Scalar tensor access supports CachePolicy.DEFAULT or CachePolicy.DCACHE_BYPASS";
+  CHECK_SPAN(dtype.IsInt() && dtype != DataType::INDEX && dtype.GetBit() >= 8, span)
+      << "Scalar DCache bypass requires integer GM elements of 8, 16, 32 or 64 bits";
+}
 
 TypePtr DeduceTensorReadType(const std::vector<ExprPtr>& args,
                              const std::vector<std::pair<std::string, std::any>>& kwargs) {
@@ -58,6 +69,7 @@ TypePtr DeduceTensorReadType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(!tensor_type->tensor_view_ || !IsMxTensorLayout(tensor_type->tensor_view_->layout),
              args[0]->span_)
       << "tensor.read does not support MX-layout tensors";
+  ValidateScalarCachePolicy(kwargs, tensor_type->dtype_, args[0]->span_);
 
   // Second argument must be TupleType (indices)
   auto indices_type = As<TupleType>(args[1]->GetType());
@@ -564,6 +576,7 @@ REGISTER_OP("tensor.read")
     .set_description("Read a scalar value from a tensor at given indices")
     .add_argument("tensor", "Input tensor (TensorType)")
     .add_argument("indices", "Index dimensions (TupleType of ScalarType)")
+    .set_attr<int>("cache")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorReadType(args, kwargs);
@@ -884,6 +897,7 @@ TypePtr DeduceTensorWriteType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(!tensor_type->tensor_view_ || !IsMxTensorLayout(tensor_type->tensor_view_->layout),
              args[0]->span_)
       << "tensor.write does not support MX-layout tensors";
+  ValidateScalarCachePolicy(kwargs, tensor_type->dtype_, args[0]->span_);
 
   auto indices_type = As<TupleType>(args[1]->GetType());
   CHECK(indices_type) << "tensor.write requires indices to be TupleType, but got "
@@ -925,6 +939,7 @@ REGISTER_OP("tensor.write")
     // store to the same GM tensor, and rejects a function that mixes them.
     .set_arg_effect(0, ArgEffect::Write)
     .set_write_channel(WriteChannel::Scalar)
+    .set_attr<int>("cache")
     .f_deduce_type([](const std::vector<ExprPtr>& args,
                       const std::vector<std::pair<std::string, std::any>>& kwargs) {
       return DeduceTensorWriteType(args, kwargs);

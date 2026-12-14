@@ -154,7 +154,7 @@ def _kernel_cache_file(
         ]
     helpers = _vpto.source_paths(kernel.get("vpto_sources"))
     if helpers:
-        _vpto.validate_target(platform, kernel["core_type"])
+        _vpto.validate_target(platform, kernel["core_type"], helpers, helper_snapshot)
     path = kernel_binary_cache_path(
         cache_dir,
         source=kernel["source"],
@@ -346,8 +346,6 @@ def _compile_single_kernel(
             raise ValueError(f"a5-text-only requires C API headers at {cann_include}")
         includes.extend((str(cann_include), str(cann_include.parent), str(Path(sdk_root) / "include")))
     helpers = _vpto.source_paths(kernel.get("vpto_sources"))
-    if helpers:
-        _vpto.validate_target(platform, core_type)
 
     ext = ".so" if platform.endswith("sim") else ".o"
     # Templates and external sources keep per-registration compilation contracts.
@@ -365,6 +363,8 @@ def _compile_single_kernel(
     # freezes the source snapshots consumed by KernelCompiler; re-reading paths
     # after compilation could publish old code under a newly edited policy.
     helper_snapshot = _vpto.snapshot_sources(helpers) if helpers else None
+    if helpers:
+        _vpto.validate_target(platform, core_type, helpers, helper_snapshot)
     cache_file = (
         _kernel_cache_file(
             cache_dir, kernel, platform, pto_isa_root, runtime_name, compiler, helper_snapshot=helper_snapshot

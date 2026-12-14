@@ -490,7 +490,7 @@ def test_exact_byte_alias_with_different_dtype_and_shape(npu):
         ).describe_call((x, out[:8]))
 
 
-@pytest.mark.parametrize("layout,platform", [(None, "a2a3"), ("NZ", None), ("NZ", "a5")])
+@pytest.mark.parametrize("layout,platform", [(None, "a2a3"), (None, "a5"), ("NZ", None), ("NZ", "a5sim")])
 def test_native_nz_requires_declared_layout_and_target(npu, monkeypatch, layout, platform):
     npu.get_npu_format.return_value = 29
     query = Mock()
@@ -502,24 +502,29 @@ def test_native_nz_requires_declared_layout_and_target(npu, monkeypatch, layout,
     query.assert_not_called()
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize("tensor_format", [0, 2])
-def test_nz_signature_rejects_unconverted_base_storage(npu, tensor_format):
+def test_nz_signature_rejects_unconverted_base_storage(npu, platform, tensor_format):
     npu.get_npu_format.return_value = tensor_format
     param = replace(_param(shape=(32, 64), dtype=DataType.BF16), layout="NZ")
     with pytest.raises(ValueError, match="native NZ storage"):
-        interop.CallSignature([param], platform="a2a3").describe_call((_tensor((32, 64), torch.bfloat16),))
+        interop.CallSignature([param], platform=platform).describe_call((_tensor((32, 64), torch.bfloat16),))
 
 
-def test_native_nz_preserves_layout_and_validates_physical_storage(npu, monkeypatch):
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_native_nz_preserves_layout_and_validates_physical_storage(npu, monkeypatch, platform):
     npu.get_npu_format.return_value = 29
     query = Mock(return_value=(4, 2, 16, 16))
     monkeypatch.setattr(interop, "_native_storage_shape", query)
     param = _param(shape=(32, 64), dtype=DataType.BF16)
     param = replace(param, layout="NZ")
-    signature = interop.CallSignature([param], platform="a2a3")
+    signature = interop.CallSignature([param], platform=platform)
     param = replace(param, layout=None)
     tensor = _tensor((32, 64), torch.bfloat16)
-    assert signature.describe_call((tensor,)).tensors[0].tensor is tensor
+    borrowed = signature.describe_call((tensor,)).tensors[0]
+    assert borrowed.tensor is tensor
+    assert borrowed.metadata.format == 29
+    assert borrowed.metadata.data_ptr == tensor.data_ptr()
     for invalid in ((2, 4, 16, 16), (4, 2, 16), (4, 3, 16, 16)):
         query.return_value = invalid
         with pytest.raises(ValueError, match="complete unpadded"):
@@ -530,33 +535,40 @@ def test_native_nz_preserves_layout_and_validates_physical_storage(npu, monkeypa
 
 
 @pytest.mark.parametrize(
-    "direction,dtype,torch_dtype",
+    "platform,direction,dtype,torch_dtype",
     [
-        (ParamDirection.Out, DataType.BF16, torch.bfloat16),
-        (ParamDirection.InOut, DataType.BF16, torch.bfloat16),
-        (ParamDirection.In, DataType.FP32, torch.float32),
+        ("a2a3", ParamDirection.Out, DataType.BF16, torch.bfloat16),
+        ("a2a3", ParamDirection.InOut, DataType.BF16, torch.bfloat16),
+        ("a2a3", ParamDirection.In, DataType.FP32, torch.float32),
+        ("a5", ParamDirection.Out, DataType.BF16, torch.bfloat16),
+        ("a5", ParamDirection.InOut, DataType.BF16, torch.bfloat16),
+        ("a5", ParamDirection.In, DataType.FP16, torch.float16),
+        ("a5", ParamDirection.In, DataType.INT8, torch.int8),
     ],
 )
-def test_native_nz_rejects_writes_and_unsupported_dtype(npu, monkeypatch, direction, dtype, torch_dtype):
+def test_native_nz_rejects_writes_and_unsupported_dtype(
+    npu, monkeypatch, platform, direction, dtype, torch_dtype
+):
     npu.get_npu_format.return_value = 29
     query = Mock()
     monkeypatch.setattr(interop, "_native_storage_shape", query)
     param = _param(shape=(32, 64), dtype=dtype, direction=direction)
     param = replace(param, layout="NZ")
     with pytest.raises(ValueError, match="read-only"):
-        interop.CallSignature([param], platform="a2a3").describe_call((_tensor((32, 64), torch_dtype),))
+        interop.CallSignature([param], platform=platform).describe_call((_tensor((32, 64), torch_dtype),))
     query.assert_not_called()
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize("offset", [0, 32])
-def test_native_nz_rejects_subviews_of_larger_storage(npu, monkeypatch, offset):
+def test_native_nz_rejects_subviews_of_larger_storage(npu, monkeypatch, platform, offset):
     npu.get_npu_format.return_value = 29
     monkeypatch.setattr(interop, "_native_storage_shape", lambda tensor: (4, 2, 16, 16))
     param = _param(shape=(32, 64), dtype=DataType.BF16)
     param = replace(param, layout="NZ")
     view = _tensor((64, 64), torch.bfloat16)[offset : offset + 32]
     with pytest.raises(ValueError, match="complete unpadded"):
-        interop.CallSignature([param], platform="a2a3").describe_call((view,))
+        interop.CallSignature([param], platform=platform).describe_call((view,))
     npu.npu.current_stream.assert_not_called()
 
 
@@ -580,15 +592,16 @@ def test_native_nz_compiled_signature_accepts_logical_tensor(npu, monkeypatch, d
     assert frame.tensors[0].metadata.shape == (32, 64)
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize("batch", [1, 3])
-def test_native_nz_dynamic_batch_uses_logical_rank_three(npu, monkeypatch, batch):
+def test_native_nz_dynamic_batch_uses_logical_rank_three(npu, monkeypatch, platform, batch):
     """The signature wildcard refers to the logical batch extent."""
     npu.get_npu_format.return_value = 29
     monkeypatch.setattr(interop, "_native_storage_shape", lambda tensor: (batch, 4, 2, 16, 16))
     param = _param(shape=(-1, 32, 64), dtype=DataType.BF16)
     param = replace(param, layout="NZ")
     tensor = _tensor((batch, 32, 64), torch.bfloat16)
-    frame = interop.CallSignature([param], platform="a2a3").describe_call((tensor,))
+    frame = interop.CallSignature([param], platform=platform).describe_call((tensor,))
     assert frame.tensors[0].metadata.shape == (batch, 32, 64)
 
 

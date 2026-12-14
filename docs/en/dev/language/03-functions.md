@@ -491,14 +491,13 @@ before the first pass, even when `disabled_diagnostics` disables all warnings.
    must match the corresponding parameter's tensor kind, dtype, rank, and provably equal extent on every axis.
    The check compares signature types only.
 3. **Task arguments (`SubmitOmittedOut`).** Pass every callee parameter to `pl.submit` and
-   `pl.spmd_submit`. Allocate a temporary output explicitly when needed. In distributed IR, any omitted
-   outputs precede the materialized trailing `CommCtx` arguments.
+   `pl.spmd_submit`. The parser checks arity. Rule 1007 also checks programmatically constructed IR.
 
 ```python
 # kernel(x: In, state: InOut, out: Out) may return (state, out) or None.
 out = pl.create_tensor([16, 128], dtype=pl.FP32)
 (state, out), tid = pl.submit(self.kernel, x, state, out)
-# Omitting out here raises SubmitOmittedOut (1007).
+# Pass the temporary output explicitly.
 ```
 
 Putting `out` before `x` raises `ParamDirectionOrder` (1005). Declaring only `out` as the return

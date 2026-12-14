@@ -225,11 +225,11 @@ def test_tensor_matmul_does_not_inherit_input_storage_view():
 @pytest.mark.parametrize("a_trans,b_trans", [(False, False), (True, False), (False, True), (True, True)])
 @pytest.mark.parametrize("lhs_k,rhs_k", [(128, 128), (64, 128), (128, 64)])
 def test_tensor_matmul_valid_k_matches_tile_contract(a_trans, b_trans, lhs_k, rhs_k):
-    """RHS must cover LHS valid K; a smaller RHS is rejected instead of taking min."""
+    """The logical contraction extents must agree in either orientation."""
     lhs = _partial_tensor_var([128, 32] if a_trans else [32, 128], [lhs_k, 17] if a_trans else [17, lhs_k])
     rhs = _partial_tensor_var([32, 128] if b_trans else [128, 32], [24, rhs_k] if b_trans else [rhs_k, 24])
-    if lhs_k > rhs_k:
-        with pytest.raises(ValueError, match="rhs valid K to cover lhs valid K"):
+    if lhs_k != rhs_k:
+        with pytest.raises(ValueError, match="matching valid K"):
             tensor.matmul(lhs, rhs, a_trans=a_trans, b_trans=b_trans)
     else:
         result = tensor.matmul(lhs, rhs, a_trans=a_trans, b_trans=b_trans)
@@ -470,7 +470,7 @@ def test_tensor_matmul_rejects_unpaired_operand_dtypes(lhs_dtype, rhs_dtype):
     span = ir.Span.unknown()
     lhs, rhs = _fp8_matmul_operands(lhs_dtype, rhs_dtype, span)
 
-    with pytest.raises(ValueError, match="identical lhs and rhs data types"):
+    with pytest.raises(ValueError, match="supported Cube operand pair"):
         tensor.matmul(lhs, rhs)
 
 

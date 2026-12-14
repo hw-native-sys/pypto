@@ -2006,13 +2006,18 @@ def set_validshape(input: object, valid_rows: IntLike, valid_cols: IntLike) -> T
 
 
 @overload
-def read(src: Tensor, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
+def read(
+    src: Tensor, offset: IntLike | Sequence[IntLike], *, cache: _ir_core.CachePolicy | None = None
+) -> Scalar: ...
 @overload
 def read(src: Tile, offset: IntLike | Sequence[IntLike]) -> Scalar: ...
-def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
+def read(
+    src: object, offset: IntLike | Sequence[IntLike], *, cache: _ir_core.CachePolicy | None = None
+) -> Scalar:
     """Read a scalar value at given indices, dispatched by source type.
 
     Args:
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         src: Source tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the source
@@ -2021,8 +2026,10 @@ def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
         Scalar wrapping the read value
     """
     if isinstance(src, Tensor):
-        return _tensor.read(src, offset)
+        return _tensor.read(src, offset, cache=cache)
     if isinstance(src, Tile):
+        if cache is not None:
+            raise TypeError("pl.read cache applies only to GM tensors")
         return _tile.read(src, offset)
     raise TypeError(f"pl.read: expected Tensor or Tile, got {type(src).__name__}")
 
@@ -2031,7 +2038,9 @@ def read(src: object, offset: IntLike | Sequence[IntLike]) -> Scalar:
 def write(
     dst: Tensor,
     offset: IntLike | Sequence[IntLike],
-    value: Scalar,
+    value: IntLike,
+    *,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> _ir_core.Expr: ...
 @overload
 def write(
@@ -2042,11 +2051,14 @@ def write(
 def write(
     dst: object,
     offset: IntLike | Sequence[IntLike],
-    value: Scalar,
+    value: IntLike,
+    *,
+    cache: _ir_core.CachePolicy | None = None,
 ) -> _ir_core.Expr:
     """Write a scalar value to a tensor or tile at given indices.
 
     Args:
+        cache: DEFAULT or DCACHE_BYPASS for a scalar GM access.
         dst: Destination tensor (global memory) or tile (unified buffer)
         offset: A single index expression (for 1-D flat access) or index list
             (one per dimension) into the destination
@@ -2057,8 +2069,12 @@ def write(
         callers ignore it; the DSL parser surfaces it as an ``EvalStmt``.
     """
     if isinstance(dst, Tensor):
-        return _tensor.write(dst, offset, value)
+        return _tensor.write(dst, offset, value, cache=cache)
     if isinstance(dst, Tile):
+        if cache is not None:
+            raise TypeError("pl.write cache applies only to GM tensors")
+        if isinstance(value, int):
+            raise TypeError("pl.write on a Tile requires a scalar expression")
         return _tile.write(dst, offset, value)
     raise TypeError(f"pl.write: expected Tensor or Tile, got {type(dst).__name__}")
 

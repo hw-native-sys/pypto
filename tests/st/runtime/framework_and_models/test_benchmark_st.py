@@ -58,7 +58,8 @@ class AddProgram:
         return self.tile_add(a, b, c)
 
 
-_EXPECTED = torch.full((_M, _M), 5.0, dtype=torch.float32)
+def _expected() -> torch.Tensor:
+    return torch.full((_M, _M), 5.0, dtype=torch.float32)
 
 
 def _inputs():
@@ -84,7 +85,7 @@ def test_benchmark_register_once_surfaces_timing(test_config, tmp_path):
     stats = benchmark(compiled, [a, b, c], rounds=rounds, warmup=warmup, config=worker_cfg)
 
     # Output is correct after the final measured launch.
-    torch.testing.assert_close(c, _EXPECTED, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(c, _expected(), rtol=1e-5, atol=1e-5)
 
     assert len(stats.device_wall_us) == rounds, (
         f"expected {rounds} measured samples (warmup excluded), got {len(stats.device_wall_us)}"
@@ -118,7 +119,7 @@ def test_benchmark_from_dir_replay_surfaces_timing(test_config, tmp_path):
     stats = benchmark(compiled, [a, b, c], rounds=rounds, warmup=warmup, config=worker_cfg)
 
     # Output is correct after the final measured launch.
-    torch.testing.assert_close(c, _EXPECTED, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(c, _expected(), rtol=1e-5, atol=1e-5)
 
     assert len(stats.device_wall_us) == rounds, (
         f"expected {rounds} measured samples (warmup excluded), got {len(stats.device_wall_us)}"

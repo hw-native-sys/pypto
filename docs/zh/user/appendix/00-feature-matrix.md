@@ -50,6 +50,7 @@ diagnostics = ir.check_backend_support(program, target)
 | `ascend.manual_buffer_token` | 不支持 | 支持 |
 | `ascend.direct_peer_push` | 不支持 | 支持 |
 | `ascend.extended_cache_policy` | 不支持 | 支持 |
+| `ascend.scalar_dcache_bypass` | 不支持 | 支持 |
 | `ascend.atomic_add_bf16` | 支持 | 不支持 |
 | `ascend.high_precision_algorithm` | 不支持 | 支持 |
 | `ascend.intra_block_pipe_s` | 不支持 | 支持 |

@@ -84,7 +84,8 @@ void BindCodegen(nb::module_& m) {
            "Supply caller and launch facts for separately emitted kernel units.")
       .def("generate_bundle", &PTOCodegen::GenerateBundle, nb::arg("program"),
            nb::arg("emit_tile_addr") = true, nb::arg("emit_source_loc") = true,
-           "Generate an EmitC caller and separate typed-VMI helpers for A5/AIV execution.")
+           nb::arg("diagnostic_only") = false,
+           "Generate all PTO modules. Diagnostic output keeps VF/SIMT regions in the combined listing.")
       .def("generate", &PTOCodegen::Generate, nb::arg("program"), nb::arg("emit_tile_addr") = true,
            nb::arg("emit_source_loc") = true,
            "Generate PTO assembly from PyPTO IR Program. Returns PTO assembly code string (.pto format) with "

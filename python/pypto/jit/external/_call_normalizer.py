@@ -21,8 +21,6 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import cast
 
-from pypto.pypto_core.ir import ParamDirection
-
 from .._call_syntax import SUBMIT_DISPATCH_KEYWORDS, submit_target
 from ._alias_analysis import AliasTracker, _AliasRoots, _AliasValue
 from .normalization import CallPlan
@@ -105,22 +103,16 @@ def _lower_call(  # noqa: PLR0912
     plan = binding.plan
     submitted = value is not operands
     supplied = len(operands.args)
-    directions = plan.parameter_directions
-    omitted = directions[supplied:]
-    if (
-        operands.keywords
-        or supplied > len(directions)
-        or (omitted and (not submitted or any(d != ParamDirection.Out for d in omitted)))
-    ):
-        raise ValueError(f"External call {ast.unparse(operands.func)!r} has unbound arguments")
-    writebacks = [(parameter, slot) for parameter, slot in plan.writeback_slots if parameter < supplied]
+    if operands.keywords or supplied != len(plan.parameter_directions):
+        raise ValueError(
+            f"External call {ast.unparse(operands.func)!r} requires all "
+            f"{len(plan.parameter_directions)} positional arguments, got {supplied}"
+        )
+    writebacks = plan.writeback_slots
     for operand in [*operands.args, *(kw.value for kw in value.keywords)]:
         reject_nested(operand)
     aliases.check_aliases(operands, binding)
-    roots = [
-        aliases.alias_of(operands.args[parameter]) if parameter < supplied else None
-        for parameter in plan.result_parameters
-    ]
+    roots = [aliases.alias_of(operands.args[parameter]) for parameter in plan.result_parameters]
     public_roots = [roots[slot] for slot in plan.public_slots]
     if not submitted and not plan.writeback_slots and plan.public_slots == (0,) and not binding.public_tuple:
         aliases.record_assignment(statement, public_roots)

@@ -144,7 +144,8 @@ class TestBackendCheckMessageSanitized:
         assert ".cpp" not in message
         assert "src/ir/op" not in message
         # Positive half: a future over-eager strip that eats the whole message fails here.
-        assert "identical lhs and rhs data types" in message
+        assert "requires a supported Cube operand pair" in message
+        assert "fp16 x fp32" in message
         assert "pl.tile operation 'matmul'" in message
 
     def test_cpp_check_detail_survives_on_the_cause(self):

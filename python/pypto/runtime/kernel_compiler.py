@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from pypto._environment import toolchain_probe_env
+from pypto.backend._ptoas_buffer_sync import resolve_buffer_id_flags
 from pypto.backend._ptoas_locate import check_ptoas_version, find_ptoas_binary
 
 from . import _device_image, _stack_usage, _vpto
@@ -191,7 +192,7 @@ class KernelCompiler:
         SDK toolchains supply fixed target flags. PyPTO owns the invocation,
         output validation and cleanup, including failed compiles and links.
         ``build_dir`` optionally selects the parent for temporary build files.
-        ``vpto_sources`` supplies A5 AIV device functions. The device linker
+        ``vpto_sources`` supplies A5 VF/SIMT or scalar GM access helpers. The device linker
         resolves references across the caller and helper objects before the
         persistent loader extracts .text.
         ``text_only=True`` admits only A5 compiler-produced, static zero-stack
@@ -204,9 +205,9 @@ class KernelCompiler:
         if text_only and (self.platform != "a5" or helpers):
             raise ValueError("text_only requires platform='a5' without separately compiled VPTO helpers")
         if helpers:
-            _vpto.validate_target(self.platform, core_type)
             if _vpto_snapshot is None:
                 _vpto_snapshot = _vpto.snapshot_sources(helpers)
+            _vpto.validate_target(self.platform, core_type, helpers, _vpto_snapshot)
         if core_type not in ("aic", "aiv"):
             raise ValueError(f"Unknown core_type: {core_type!r}; expected 'aic' or 'aiv'")
         simulation = self.platform.endswith("sim")
@@ -253,7 +254,9 @@ class KernelCompiler:
             assert self.sdk.ccec is not None, "Device linking requires the CCEC toolchain"
             linked = output.with_suffix(".elf")
             helper_objects = (
-                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot) if helpers else []
+                self._compile_vpto_helpers(helpers, Path(directory), _vpto_snapshot, core_type)
+                if helpers
+                else []
             )
             link_flags: list[str] = []
             if helpers or text_only:
@@ -333,8 +336,8 @@ class KernelCompiler:
         assumed immutable. Rebuilding a tool under an unchanged version is
         outside this version-based identity contract.
         """
-        _vpto.validate_target(self.platform, core_type)
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
+        _vpto.validate_target(self.platform, core_type, sources, snapshots)
         effective_flags = tuple(_vpto.ptoas_flags_for_source(text) for text in snapshots)
         ptoas, bisheng = self._vpto_toolchain()
         result = subprocess.run(
@@ -353,6 +356,8 @@ class KernelCompiler:
             "reg-auto-sync-v1",
             repr(effective_flags),
             "native-vf-and-simt-object-abi-v2",
+            core_type,
+            "scalar-device-function-abi-v1",
             _vpto.DEVICE_OBJECT_FLAG,
             repr(_vpto.SIMT_OBJECT_FLAGS),
             "reg-spill-policy-v1",
@@ -379,13 +384,17 @@ class KernelCompiler:
         return digest.hexdigest()
 
     def _compile_vpto_helpers(
-        self, sources: tuple[str, ...], directory: Path, snapshot: tuple[str, ...] | None = None
+        self,
+        sources: tuple[str, ...],
+        directory: Path,
+        snapshot: tuple[str, ...] | None = None,
+        core_type: str = "aiv",
     ) -> list[Path]:
         """Keep all helper outputs in the caller's bounded, temporary build."""
         ptoas, bisheng = self._vpto_toolchain()
         objects: list[Path] = []
         snapshots = snapshot if snapshot is not None else _vpto.snapshot_sources(sources)
-        for index, (_, source_text) in enumerate(zip(sources, snapshots, strict=True)):
+        for index, (path, source_text) in enumerate(zip(sources, snapshots, strict=True)):
             flags = _vpto.ptoas_flags_for_source(source_text)
             snapshot_path = directory / f"vpto_{index}.pto"
             snapshot_path.write_text(source_text)
@@ -393,11 +402,26 @@ class KernelCompiler:
             objects.append(obj)
             if _vpto.LLVM_IR_FLAG in flags:
                 llvm = directory / f"vpto_{index}.ll"
+                header = _vpto.device_callable_header(source_text)
+                if header:
+                    flags = tuple(resolve_buffer_id_flags(ptoas, snapshot_path, list(flags)))
+                    if header.dump:
+                        source = Path(path).resolve()
+                        root = source.parents[2] if source.parent.parent.name == "vpto" else source.parent
+                        dump_dir = root / "ptoas_passes" / source.parent.name / source.stem
+                        dump_dir.mkdir(parents=True, exist_ok=True)
+                        flags += ("--mlir-print-ir-after-all", f"--mlir-print-ir-tree-dir={dump_dir}")
                 self._run([ptoas, str(snapshot_path), *flags, "-o", str(llvm)], llvm, "VPTO lowering")
                 llvm_text = llvm.read_text()
-                if not re.search(r"\basm\s", llvm_text):
-                    llvm.write_text(_vpto.prepare_llvm_for_bisheng(llvm_text))
-                    command = [bisheng, *_vpto.DEVICE_FLAGS, "-c", "-x", "ir", str(llvm), "-o", str(obj)]
+                if header or not re.search(r"\basm\s", llvm_text):
+                    device_flags = _vpto.DEVICE_FLAGS
+                    if header:
+                        llvm.write_text(_vpto.device_callable_llvm(llvm_text, header.symbol))
+                        if core_type == "aic":
+                            device_flags = ("--cce-aicore-arch=dav-c310-cube", *_vpto.DEVICE_FLAGS[1:])
+                    else:
+                        llvm.write_text(_vpto.prepare_llvm_for_bisheng(llvm_text))
+                    command = [bisheng, *device_flags, "-c", "-x", "ir", str(llvm), "-o", str(obj)]
                     self._run(command, obj, "VPTO device compilation")
                     continue
                 # PTOAS repairs VF_SIMT launch sizes when compiling inline assembly.

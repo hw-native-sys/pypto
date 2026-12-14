@@ -670,16 +670,20 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
       continue;
     }
 
-    // ForStmt: recurse into body, substitute return_vars
-    if (auto for_stmt = As<ForStmt>(stmt)) {
-      auto new_start = Substitute(for_stmt->start_, ctx.var_map);
-      auto new_stop = Substitute(for_stmt->stop_, ctx.var_map);
-      auto new_step = Substitute(for_stmt->step_, ctx.var_map);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      auto for_stmt = As<ForStmt>(loop);
+      auto while_stmt = As<WhileStmt>(loop);
+      ExprPtr new_start, new_stop, new_step, new_cond;
+      if (for_stmt) {
+        new_start = Substitute(for_stmt->start_, ctx.var_map);
+        new_stop = Substitute(for_stmt->stop_, ctx.var_map);
+        new_step = Substitute(for_stmt->step_, ctx.var_map);
+      }
 
       auto body_ctx = ctx;
       std::vector<IterArgPtr> new_iter_args;
-      new_iter_args.reserve(for_stmt->iter_args_.size());
-      for (const auto& ia : for_stmt->iter_args_) {
+      new_iter_args.reserve(loop->iter_args_.size());
+      for (const auto& ia : loop->iter_args_) {
         auto new_init = Substitute(ia->initValue_, ctx.var_map);
         auto new_ia = ia;
         if (new_init != ia->initValue_) {
@@ -691,15 +695,19 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         new_iter_args.push_back(new_ia);
       }
 
-      auto body_stmts = for_stmt->body_->stmts_->stmts_;
+      // The while condition can reference the rewritten carries.
+      if (while_stmt) {
+        new_cond = Substitute(while_stmt->condition_, body_ctx.var_map);
+      }
+      auto body_stmts = loop->body_->stmts_->stmts_;
       auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = FinishBody(for_stmt->body_, std::move(new_body_stmts), body_ctx);
+      auto new_body = FinishBody(loop->body_, std::move(new_body_stmts), body_ctx);
 
       // Update return_vars types to match iter_arg types (positional matching)
       std::vector<VarPtr> new_return_vars;
-      new_return_vars.reserve(for_stmt->return_vars_.size());
-      for (size_t i = 0; i < for_stmt->return_vars_.size(); ++i) {
-        const auto& rv = for_stmt->return_vars_[i];
+      new_return_vars.reserve(loop->return_vars_.size());
+      for (size_t i = 0; i < loop->return_vars_.size(); ++i) {
+        const auto& rv = loop->return_vars_[i];
         if (i < new_iter_args.size() && new_iter_args[i]->GetType() != rv->GetType()) {
           auto new_rv = std::make_shared<Var>(rv->name_hint_, new_iter_args[i]->GetType(), rv->span_);
           new_return_vars.push_back(new_rv);
@@ -709,59 +717,22 @@ std::vector<StmtPtr> TransformBody(const std::vector<StmtPtr>& stmts, FlattenCon
         }
       }
 
-      auto new_for = MutableCopy(for_stmt);
-      new_for->start_ = new_start;
-      new_for->stop_ = new_stop;
-      new_for->step_ = new_step;
-      new_for->iter_args_ = new_iter_args;
-      new_for->body_ = new_body;
-      new_for->return_vars_ = new_return_vars;
-      result.push_back(new_for);
-      continue;
-    }
-
-    // WhileStmt: recurse into body, substitute return_vars
-    if (auto while_stmt = As<WhileStmt>(stmt)) {
-      auto body_ctx = ctx;
-      std::vector<IterArgPtr> new_iter_args;
-      new_iter_args.reserve(while_stmt->iter_args_.size());
-      for (const auto& ia : while_stmt->iter_args_) {
-        auto new_init = Substitute(ia->initValue_, ctx.var_map);
-        auto new_ia = ia;
-        if (new_init != ia->initValue_) {
-          new_ia = std::make_shared<IterArg>(ia->name_hint_, new_init->GetType(), new_init, ia->span_);
-          body_ctx.Insert(ia, new_ia);
-        } else {
-          body_ctx.Erase(ia);
-        }
-        new_iter_args.push_back(new_ia);
+      std::shared_ptr<LoopStmt> new_loop;
+      if (for_stmt) {
+        auto copy = MutableCopy(for_stmt);
+        copy->start_ = std::move(new_start);
+        copy->stop_ = std::move(new_stop);
+        copy->step_ = std::move(new_step);
+        new_loop = std::move(copy);
+      } else {
+        auto copy = MutableCopy(while_stmt);
+        copy->condition_ = std::move(new_cond);
+        new_loop = std::move(copy);
       }
-
-      auto new_cond = Substitute(while_stmt->condition_, body_ctx.var_map);
-      auto body_stmts = while_stmt->body_->stmts_->stmts_;
-      auto new_body_stmts = TransformBody(body_stmts, body_ctx, op_registry);
-      auto new_body = FinishBody(while_stmt->body_, std::move(new_body_stmts), body_ctx);
-
-      // Update return_vars types to match iter_arg types (positional matching)
-      std::vector<VarPtr> new_return_vars;
-      new_return_vars.reserve(while_stmt->return_vars_.size());
-      for (size_t i = 0; i < while_stmt->return_vars_.size(); ++i) {
-        const auto& rv = while_stmt->return_vars_[i];
-        if (i < new_iter_args.size() && new_iter_args[i]->GetType() != rv->GetType()) {
-          auto new_rv = std::make_shared<Var>(rv->name_hint_, new_iter_args[i]->GetType(), rv->span_);
-          new_return_vars.push_back(new_rv);
-          ctx.Insert(rv, new_rv);
-        } else {
-          new_return_vars.push_back(rv);
-        }
-      }
-
-      auto new_while = MutableCopy(while_stmt);
-      new_while->condition_ = new_cond;
-      new_while->iter_args_ = new_iter_args;
-      new_while->body_ = new_body;
-      new_while->return_vars_ = new_return_vars;
-      result.push_back(new_while);
+      new_loop->iter_args_ = std::move(new_iter_args);
+      new_loop->body_ = std::move(new_body);
+      new_loop->return_vars_ = std::move(new_return_vars);
+      result.push_back(std::move(new_loop));
       continue;
     }
 

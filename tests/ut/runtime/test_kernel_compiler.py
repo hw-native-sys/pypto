@@ -25,6 +25,7 @@ import pytest
 from pypto.backend._ptoas_locate import PTOAS_MIN_VERSION
 from pypto.runtime._device_image import validate_device_image
 from pypto.runtime._stack_usage import validate_stack_usage
+from pypto.runtime._vpto import device_callable_llvm
 from pypto.runtime.elf_parser import extract_text_section
 
 
@@ -747,8 +748,10 @@ def test_real_cannbotdsl_runtime_bridge_compile(compiler_module, tmp_path, dynam
 @pytest.mark.parametrize("platform,core", [("a5sim", "aiv"), ("a2a3", "aiv"), ("a5", "aic")])
 def test_vpto_rejects_unsupported_targets(compiler_module, tmp_path, platform, core):
     compiler = compiler_module.KernelCompiler(platform)
+    helper = tmp_path / "helper.pto"
+    helper.write_text("module {}")
     with pytest.raises(ValueError, match="VPTO helpers require"):
-        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=["helper.pto"])
+        compiler.compile_incore(_source(tmp_path), core_type=core, vpto_sources=[str(helper)])
 
 
 @pytest.mark.parametrize("helper_kind", ["vf", "simt_intrinsics", "simt_asm"])
@@ -1164,6 +1167,20 @@ def test_actual_compilation_inherits_runtime_injection(compiler_module, monkeypa
     monkeypatch.setattr(compiler_module.subprocess, "run", run)
     compiler = compiler_module.KernelCompiler("a2a3")
     assert compiler.compile_incore(_source(tmp_path), pto_isa_root=str(tmp_path)) == device_elf()
+
+
+def test_scalar_helper_preserves_caller_control_and_other_function_annotations():
+    ctrl = "  call void @llvm.hivm.SET.CTRL(i64 %1)\n"
+    text = (
+        "!hivm.annotations = !{!1, !2, !3, !4}\n"
+        '!1 = !{ptr @body_mix_aiv, !"kernel", i32 1}\n'
+        '!2 = !{ptr @body_mix_aiv, !"kernel_with_simd", i32 1}\n'
+        '!3 = !{ptr @vf, !"vector", i32 1}\n'
+        '!4 = !{ptr @another_entry, !"kernel", i32 1}\n'
+    )
+    assert device_callable_llvm(ctrl + text, "body_mix_aiv") == text.replace("!{!1, !2, !3, !4}", "!{!3, !4}")
+    with pytest.raises(ValueError, match="launch annotation"):
+        device_callable_llvm(text, "body_mix_aic")
 
 
 @pytest.mark.parametrize("effect", ["none", "read", "write", "argmem: read, inaccessiblemem: write"])

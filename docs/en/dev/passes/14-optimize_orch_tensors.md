@@ -78,7 +78,7 @@ The pass tracks physical strides from the slice through direct calls and outline
 For a packed `[2, R, 64]` input, each call can bind a different `R`: the batch stride is `R * 64` and the row stride stays 64.
 Selecting `x[1]` drops the batch stride, so both callers can share a kernel with strides `[64, 1]`. A transpose moves the stride with its axis. Tensor arguments must have the same rank as their parameters. To pass a `[1, R, 64]` window to a `[R, 64]` parameter, use `drop_dims=[0]` on the slice. The kernel reads `R` from axis 0 of the resulting descriptor.
 For a `[1, 8, 64]` window starting at column 1 of a 64-column tensor, `clamp=True` binds the runtime width to 63. The kernel still uses the parent row stride of 64 to reach the next row.
-A graph helper can slice whole rows at its own bound width. A one-row call contributes no row-pitch constraint, including when the formal row count is dynamic and the actual slice has one row. If another call supplies multiple rows, its row pitch applies. An explicit InCore stride such as `W + 32` uses the width bound by each call.
+Orchestration and graph helpers use their own bound dimensions for packed inputs. Taking whole rows with `cols = pl.tensor.dim(x, 1)` and `pl.slice(x, [rows, cols], [start, 0])` preserves packed storage when `x` is packed, including for nested slices with fixed and dynamic inner axes. If the helper receives both a packed 64-column window and a 32-column crop from the same table, the kernel uses their common row stride of 64 in either call order. A one-row call contributes no row-pitch constraint, including when the formal row count is dynamic and the actual slice has one row. If another call supplies multiple rows, its row pitch applies. An explicit InCore stride such as `W + 32` uses the width bound by each call.
 
 Refined input view types also propagate through local aliases, tuple construction, and tuple projections, so subsequent uses retain the parent strides and assignments remain type-symmetric.
 
@@ -122,14 +122,10 @@ one rank from a packed `[ranks, batch, width]` table preserves a dense
 `[batch, width]` block with row pitch `width`. A cropped or shifted inner axis,
 or a derived window whose inherited pitch changes at another caller or loop
 backedge, still requires static stride specialization.
-A layout-only declaration is still a storage contract: runtime-allocated ND outputs
-cannot satisfy a DN formal, even when it declares no stride.
 Loop-carried and branch-merged tensors must agree on physical strides at every
 yield, including when the AIV call is inside the loop. Returning an `Out` or
-`InOut` argument forwards its caller-side strides to subsequent consumers;
-`Submit` retains its allocated-output gap, context suffix, and task ID. Runtime-allocated
-outputs contribute packed strides to consensus, retaining known strides even when a
-leading extent is dynamic; mixing them with incompatible pitched outputs is rejected. Conditional arms use independent incoming bindings, including
+`InOut` argument forwards its caller-side strides to subsequent consumers.
+Conditional arms use independent incoming bindings, including
 before SSA conversion, and merge updates to incoming bindings for subsequent uses.
 Branch-local definitions escape only through explicit yields, keeping nested joins linear.
 Pass the full parent and use parent-relative indices when different calls need

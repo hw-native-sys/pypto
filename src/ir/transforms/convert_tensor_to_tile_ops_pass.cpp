@@ -198,9 +198,7 @@ Pass ConvertTensorToTileOps() {
           /// parameter handed to an `Out` callee through `pl.submit` never
           /// reached the propagation below, so an orchestration function that
           /// only ever submits kept declaring `In` for a buffer its tasks write.
-          /// The view is transient — the loop reads only `op_` and `args_` — and
-          /// `args_` is a positional prefix of the callee's params, which the
-          /// loop's dual bound already respects.
+          /// The transient view exposes the same positional arguments as a Call.
           void VisitExpr_(const SubmitPtr& submit) override {
             Record(SubmitToCallView(submit));
             IRVisitor::VisitExpr_(submit);

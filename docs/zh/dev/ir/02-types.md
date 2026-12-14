@@ -233,8 +233,8 @@ buffer.extract(src, row, col, dst) : Void             # 静态形状窗口拷贝
 ```
 
 操作数为二维物理描述符 `[M, K] x [K, N] -> [M, N]`，两个输入元素类型相同，
-为 FP16、BF16、FP32 或 INT8，累加器对应 FP32/INT32。静态的 rhs valid K
-必须覆盖 lhs valid K。两种形式都恰好写入乘积矩形（lhs valid 行数 × rhs valid 列数），
+为 FP16、BF16、FP32 或 INT8，累加器对应 FP32/INT32。左右操作数的有效 K
+必须相等。两种形式都恰好写入乘积矩形（lhs valid 行数 × rhs valid 列数），
 按 PTOAS 的要求，静态目标的 valid extent 必须与之相等。`buffer.matmul` 覆盖写入该矩形；
 `buffer.matmul_acc` 原地累加，没有单独的累加器输入。更宽的累加器通过同一存储上
 与乘积同形的视图写入。Cube 按完整分形块（Acc 中为 16x16）写入：乘积之外的完整块保持原数据，

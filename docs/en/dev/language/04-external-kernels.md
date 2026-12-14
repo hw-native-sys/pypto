@@ -130,19 +130,11 @@ def entry(a: pl.Tensor, y: pl.Out[pl.Tensor], z: pl.Out[pl.Tensor]):
     return y, z
 ```
 
-The unpacked outputs can also feed later JIT kernels. A bare
-`tuple[pl.Tensor, pl.Tensor]` does not supply complete return types for a
-signature-only declaration. Existing single-output stubs can still infer their
-return type from the first `pl.Out` parameter when no complete return annotation
-is supplied. An explicit `-> None` declares zero public results. The compiler
-still tracks writes to `pl.Out` and `pl.InOut` buffers internally.
-
-For a signature-only stub, complete explicit return annotations must match **all**
-`pl.Out` and `pl.InOut` parameters in declaration order, including each output's
-specialized shape and dtype. Types alone cannot identify a reordered or partial
-output list. A stub with a single return of parameter names instead validates
-the annotation against those parameters in return order, including readonly
-aliases (see below). Incompatible declarations fail during specialization.
+Each returned tensor acquires its descriptor from the corresponding writable
+argument. Complete annotations must match that argument's shape and dtype.
+A bare `pl.Tensor` declares one result. A bare element in a Python tuple
+obtains its type from its corresponding argument. An explicit `-> None`
+declares zero public results while the compiler tracks writes internally.
 Use Python `tuple[...]` (or `typing.Tuple[...]`) for multiple results.
 A singleton declaration such as `tuple[pl.Tensor[[16, 32], pl.FP32]]` returns
 one flat Tensor value, which can be passed directly to another kernel.
@@ -153,8 +145,7 @@ valid in a signature-only stub only without `pl.Out`/`pl.InOut` parameters.
 An explicit `return ()` can declare zero aliases even with output parameters.
 `pl.Tuple[()]` and legacy
 `pl.Tuple([...])` still denote a single tuple-valued result and are rejected.
-This validation does not apply to legacy inference from missing or bare return
-annotations. Kernels that write several buffers and are called only for their
+Kernels that write several buffers and are called only for their
 side effects can continue to omit the return annotation.
 
 Use `include_dirs=[...]` for headers that are not reachable through quoted
@@ -188,39 +179,19 @@ though the Python stub is unchanged.
 
 ## Returned tensor identities
 
-An extern result aliases a tensor parameter supplied to the native kernel.
-Declare a subset or reordered results with a single return of parameter names:
+A non-void extern returns all writable tensor parameters. List the InOut tensors
+first, then the Out tensors, preserving declaration order within each group.
+Each result must match its parameter's dtype and logical shape.
 
 ```python
 @pl.jit.extern(core_type="aiv", source="kernels/producer.cpp")
-def producer(
-    first: pl.Out[pl.Tensor],
-    second: pl.Out[pl.Tensor],
-    third: pl.Out[pl.Tensor],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    return second, third
+def producer(state: pl.InOut[pl.Tensor], out: pl.Out[pl.Tensor]) -> tuple[pl.Tensor, pl.Tensor]:
+    return state, out
 ```
 
-This return declares aliases; Python does not execute it as kernel computation.
-The JIT preserves the names in the `external_return_params` function attribute,
-so dropping an unused result or outlining a SPMD wrapper cannot shift later
-consumers onto a different output buffer. Repeated parameter returns are also
-preserved. Caller-side shape, dtype, and layout propagation follows the same
-aliases when specializing downstream kernels, including readonly returns from
-externs with writable scratch parameters. Return expressions that compute a
-value, return a local variable, or select a result through control flow are rejected.
-
-In raw `@pl.function` IR, declare the same mapping with a prologue such as
-`pl.func_attr({"external_return_params": [second, third]})`, followed by `...`.
-Each reference must name a parameter of that function and match the corresponding
-return's tensor dtype and logical shape. References survive SSA renaming,
-memory initialization, printing and serialization.
-
-Without this attribute, a raw extern declaration returns **all** `Out`/`InOut`
-parameters in declaration order, with matching result count and tensor types.
-An ambiguous signature is rejected instead of binding results by a heuristic.
-The JIT's existing first-`Out` default for a signature-only single-result stub
-is recorded explicitly; use an explicit return to declare another result.
+The return statement names the buffers updated by the native kernel. In raw
+`@pl.function` IR, the parameter directions and return types encode the same
+aliases in a declaration with an empty body.
 
 ## What the compiler does
 

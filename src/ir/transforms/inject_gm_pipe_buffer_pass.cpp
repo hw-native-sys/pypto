@@ -79,8 +79,7 @@ struct ScratchSpec {
   int64_t elements;
   DataType dtype;
   bool (*matches)(const CallPtr&);
-  // New scratch arguments precede the user prefix so a Submit can still omit
-  // its trailing Out parameters. Pipe callers keep their existing trailing ABI.
+  // Scatter scratch precedes the payload; pipe workspaces use the trailing ABI slot.
   bool prepend = false;
 };
 const ScratchSpec kPipeScratch{kGMPipeBufferName, "gm_pipe_buffer_", 1, DataType::FP32,

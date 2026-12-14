@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 from pypto.pypto_core.passes import MemoryPlanner
 
 
@@ -52,22 +51,15 @@ def _compare(actual, expected):
 
 
 def _carrier_input():
-    return TensorSpec(
-        "src",
-        [32, 64],
-        DataType.UINT8,
-        init_value=lambda: (torch.arange(2048, dtype=torch.int32) * 29 + 7).to(torch.uint8).reshape(32, 64),
+    return st.tensor(
+        (32, 64),
+        torch.uint8,
+        init=lambda: (torch.arange(2048, dtype=torch.int32) * 29 + 7).to(torch.uint8).reshape(32, 64),
     )
 
 
 def _sentinel_output():
-    return TensorSpec(
-        "out",
-        [32, 64],
-        DataType.UINT8,
-        is_output=True,
-        init_value=lambda: torch.full((32, 64), 0xA7, dtype=torch.uint8),
-    )
+    return st.full((32, 64), 0xA7, torch.uint8)
 
 
 # The pinned simulator corrupts partial DN transfers. Partial ND byte
@@ -77,7 +69,7 @@ def _sentinel_output():
     *[
         st.case(
             _transfer_entry(dtype, dn),
-            tensors=[_carrier_input(), _sentinel_output()],
+            inputs={"src": _carrier_input(), "out": _sentinel_output()},
             name=f"{dtype}_carrier_{'dn' if dn else 'nd'}_offset_copy",
             golden=_golden,
             compare=_compare,
@@ -129,7 +121,7 @@ def _fillpad_golden(pad_byte):
     *[
         st.case(
             _fillpad_entry(dtype, operation, pad_value),
-            tensors=[_carrier_input(), _sentinel_output()],
+            inputs={"src": _carrier_input(), "out": _sentinel_output()},
             name=f"{dtype}_fillpad_{operation}_{mode}",
             golden=_fillpad_golden(pad_byte),
             compare=_compare,
@@ -188,9 +180,7 @@ def _window_source(rows, cols):
 
 
 def _window_input(rows, columns):
-    return TensorSpec(
-        "src", [rows, columns], DataType.UINT8, init_value=lambda: _window_source(rows, columns)
-    )
+    return st.tensor((rows, columns), torch.uint8, init=lambda r=rows, c=columns: _window_source(r, c))
 
 
 def _byte_extract_golden(tensors):
@@ -206,34 +196,32 @@ def _byte_assemble_golden(tensors):
 @pytest.mark.platforms("a5")
 @st.cases(
     *[
-        st.case(
-            _int8_extract_entry(dtype),
-            tensors=[
-                _window_input(32, 64),
-                TensorSpec(
-                    "out",
-                    [16, 32],
-                    DataType.UINT8,
-                    is_output=True,
-                    init_value=lambda: torch.empty((16, 32), dtype=torch.uint8),
-                ),
-            ],
-            name=f"{dtype}_int8_alias_extract_{planner.name}",
-            golden=_byte_extract_golden,
-            compare=_compare,
-            memory_planner=planner,
+        pytest.param(
+            st.case(
+                _int8_extract_entry(dtype),
+                inputs={
+                    "src": _window_input(32, 64),
+                    "out": st.empty((16, 32), torch.uint8),
+                },
+                name=f"{dtype}_int8_alias_extract_{planner.name}",
+                golden=_byte_extract_golden,
+                compare=_compare,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (pl.fp4e2m1x2, pl.fp4e1m2x2)
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)
     ],
     *[
-        st.case(
-            _byte_assemble_entry(dtype),
-            tensors=[_window_input(16, 32), _sentinel_output()],
-            name=f"{dtype}_byte_alias_assemble_{planner.name}",
-            golden=_byte_assemble_golden,
-            compare=_compare,
-            memory_planner=planner,
+        pytest.param(
+            st.case(
+                _byte_assemble_entry(dtype),
+                inputs={"src": _window_input(16, 32), "out": _sentinel_output()},
+                name=f"{dtype}_byte_alias_assemble_{planner.name}",
+                golden=_byte_assemble_golden,
+                compare=_compare,
+            ),
+            marks=pytest.mark.compile(memory_planner=planner),
         )
         for dtype in (pl.fp4e2m1x2, pl.fp4e1m2x2)
         for planner in (MemoryPlanner.PYPTO, MemoryPlanner.DSA_RP)

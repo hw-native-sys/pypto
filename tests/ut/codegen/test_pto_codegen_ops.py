@@ -4449,8 +4449,8 @@ class Program:
     @pl.function(type=pl.FunctionType.AIC)
     def kernel(self, a: pl.Tensor[[1, 32], pl.INT8], b: pl.Tensor[[32, 32], pl.INT8],
                col: pl.Scalar[pl.INDEX]):
-        lhs = pl.tile.load(a, [0, 0], [1, 32], target_memory=pl.Mem.Mat)
-        rhs = pl.tile.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+        lhs = pl.tile.load(a, [0, 0], [1, 512], valid_shape=[1, 32], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [512, 32], valid_shape=[32, 32], target_memory=pl.Mem.Mat)
         acc = pl.tile.matmul(pl.tile.move(lhs, pl.Mem.Left), pl.tile.move(rhs, pl.Mem.Right))
         target: pl.Tile[[1, {width}], pl.INT8, pl.Mem.Mat,
                         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major)
@@ -6586,32 +6586,23 @@ class Program:
         pl.store(result, [0, 0], out, st_phase=pl.STPhase.{phase})
 """)
         with passes.PassContext([], enable_buffer_ir=buffer_ir):
+            if cols == 0:
+                with pytest.raises(ValueError, match="instruction valid M, K and N between 1 and 4095"):
+                    self._generate_mlir(program)
+                return
             mlir = self._generate_mlir(program)
         producer = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
-        stores = [line for line in mlir.splitlines() if "pto.tstore" in line]
-        if not final and cols == 0:
-            assert not stores, mlir
-        else:
-            assert len(stores) == 1, mlir
-            store = stores[0]
-            producer_indent = len(producer) - len(producer.lstrip())
-            store_indent = len(store) - len(store.lstrip())
-            if final:
-                assert "accPhase = #pto<acc_phase final>" in producer, mlir
-                assert "stPhase = #pto<st_phase final>" in store, mlir
-                # The store must remain in the producer's straight-line region;
-                # load guards may exist earlier in the same function.
-                assert store_indent == producer_indent, mlir
-            elif cols == "cols":
-                assert store_indent > producer_indent, mlir
-        # A statically zero final store retains the existing backend rejection:
-        # do not silently erase its synchronization effect to make it compile.
+        (store,) = [line for line in mlir.splitlines() if "pto.tstore" in line]
+        producer_indent = len(producer) - len(producer.lstrip())
+        store_indent = len(store) - len(store.lstrip())
+        if final:
+            assert "accPhase = #pto<acc_phase final>" in producer, mlir
+            assert "stPhase = #pto<st_phase final>" in store, mlir
+            assert store_indent == producer_indent, mlir
+        elif cols == "cols":
+            assert store_indent > producer_indent, mlir
         if find_ptoas_binary() is not None:
-            if final and cols == 0:
-                with pytest.raises(RuntimeError, match="must be positive"):
-                    pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
-            else:
-                pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
 
     def test_store_phase_and_atomic_share_one_attr_dict(self):
         """PTOAS receives stPhase and atomicType in the same attribute dictionary."""
@@ -8225,6 +8216,8 @@ class TestA5GemvCodegen:
         The form is selected here, outside the kernel bodies: a `str` closure
         variable is not a type the DSL parser can capture.
         """
+        # The single-row Mat-to-Left transfer copies a complete 512-byte block.
+        k = 512 // lhs_dtype.get_byte()
         odt = out_dtype or pl.FP32
         if form == "base":
 
@@ -8233,12 +8226,12 @@ class TestA5GemvCodegen:
                 @pl.function(type=pl.FunctionType.InCore)
                 def kernel(
                     self,
-                    a: pl.Tensor[[1, 128], lhs_dtype],
-                    b: pl.Tensor[[128, 64], rhs_dtype],
+                    a: pl.Tensor[[1, k], lhs_dtype],
+                    b: pl.Tensor[[k, 64], rhs_dtype],
                     out: pl.Out[pl.Tensor[[1, 64], odt]],
                 ) -> pl.Tensor[[1, 64], odt]:
-                    lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
-                    rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                    lhs = pl.load(a, [0, 0], [1, k], target_memory=pl.MemorySpace.Mat)
+                    rhs = pl.load(b, [0, 0], [k, 64], target_memory=pl.MemorySpace.Mat)
                     product = pl.tile.gemv(lhs, rhs)
                     return pl.store(product, [0, 0], out)
 
@@ -8251,12 +8244,12 @@ class TestA5GemvCodegen:
                 @pl.function(type=pl.FunctionType.InCore)
                 def kernel(
                     self,
-                    a: pl.Tensor[[1, 128], lhs_dtype],
-                    b: pl.Tensor[[128, 64], rhs_dtype],
+                    a: pl.Tensor[[1, k], lhs_dtype],
+                    b: pl.Tensor[[k, 64], rhs_dtype],
                     out: pl.Out[pl.Tensor[[1, 64], odt]],
                 ) -> pl.Tensor[[1, 64], odt]:
-                    lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
-                    rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                    lhs = pl.load(a, [0, 0], [1, k], target_memory=pl.MemorySpace.Mat)
+                    rhs = pl.load(b, [0, 0], [k, 64], target_memory=pl.MemorySpace.Mat)
                     seed = pl.tile.gemv(lhs, rhs)
                     product = pl.tile.gemv_acc(seed, lhs, rhs)
                     return pl.store(product, [0, 0], out)
@@ -8268,13 +8261,13 @@ class TestA5GemvCodegen:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                a: pl.Tensor[[1, 128], lhs_dtype],
-                b: pl.Tensor[[128, 64], rhs_dtype],
+                a: pl.Tensor[[1, k], lhs_dtype],
+                b: pl.Tensor[[k, 64], rhs_dtype],
                 bias: pl.Tensor[[1, 64], odt],
                 out: pl.Out[pl.Tensor[[1, 64], odt]],
             ) -> pl.Tensor[[1, 64], odt]:
-                lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
-                rhs = pl.load(b, [0, 0], [128, 64], target_memory=pl.MemorySpace.Mat)
+                lhs = pl.load(a, [0, 0], [1, k], target_memory=pl.MemorySpace.Mat)
+                rhs = pl.load(b, [0, 0], [k, 64], target_memory=pl.MemorySpace.Mat)
                 bias_tile = pl.load(bias, [0, 0], [1, 64], target_memory=pl.MemorySpace.Mat)
                 product = pl.tile.gemv_bias(lhs, rhs, bias_tile)
                 return pl.store(product, [0, 0], out)
@@ -8390,43 +8383,108 @@ class TestA5GemvCodegen:
         gemv = next(line for line in mlir.splitlines() if pto_op in line)
         assert "loc=acc, dtype=f32, rows=16, cols=64, v_row=?" in gemv.split("outs(")[1]
 
-    def test_a5_gemv_skips_the_bridge_for_a_narrowed_n(self):
-        """A partially-valid N must NOT take the bridge -- it would introduce a mismatch.
-
-        The matmul shape rule the bridge satisfies has three clauses, and making the
-        dst's logical shape static turns on a second one:
-        `rhs logical N == dst logical N`. The rhs type's valid stays dynamic (PyPTO's
-        generic `alloc_tile` carries it in a `valid_col` operand), so
-        `getMatmulLogicalShapeVec` reads the rhs's *physical* N -- 64 here -- against
-        a static dst N of 40. So the bridge declines, leaving a narrowed-N GEMV
-        exactly as unassemblable for a5 as it was before, rather than trading one
-        rejection for another. Unblocking it needs every GEMV operand re-typed.
-        """
+    def test_a5_gemv_static_n_tail(self, tmp_path):
+        """The Right and Acc descriptors agree on the 40 active columns."""
 
         @pl.program
         class NarrowN:
             @pl.function(type=pl.FunctionType.InCore)
             def kernel(
                 self,
-                a: pl.Tensor[[1, 128], pl.FP8E4M3FN],
-                b: pl.Tensor[[128, 64], pl.FP8E5M2],
+                a: pl.Tensor[[1, 512], pl.FP8E4M3FN],
+                b: pl.Tensor[[512, 64], pl.FP8E5M2],
                 out: pl.Out[pl.Tensor[[1, 40], pl.FP32]],
             ) -> pl.Tensor[[1, 40], pl.FP32]:
-                lhs = pl.load(a, [0, 0], [1, 128], target_memory=pl.MemorySpace.Mat)
+                lhs = pl.load(a, [0, 0], [1, 512], target_memory=pl.MemorySpace.Mat)
                 rhs = pl.load(
                     b,
                     [0, 0],
-                    [128, 64],
-                    valid_shape=[128, 40],
+                    [512, 64],
+                    valid_shape=[512, 40],
                     target_memory=pl.MemorySpace.Mat,
                     clamp=True,
                 )
                 return pl.store(pl.tile.gemv(lhs, rhs), [0, 0], out)
 
         mlir = self._generate_mlir(NarrowN)
-        assert not [ln for ln in mlir.splitlines() if "pto.treshape" in ln and "loc=acc" in ln]
         gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
-        assert "v_row=?" in gemv.split("outs(")[1], "the accumulator keeps its dynamic-valid type"
+        assert "v_row=512, v_col=40" in gemv.split("outs(")[0]
+        assert "v_row=1, v_col=40" in gemv.split("outs(")[1]
+        if find_ptoas_binary() is not None:
+            assert "TGEMV(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+    @pytest.mark.parametrize("active_k", [64, 128])
+    def test_a5_gemv_preserves_updated_operand_validity(self, tmp_path, active_k):
+        # Both old aliases still have typed K=128. The same live descriptors
+        # were subsequently narrowed, so the instruction must see the update.
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]):
+                left = pl.tile.create([1, 256], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([256, 64], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 1, 128)
+                b = pl.tile.set_validshape(right, 128, 64)
+                pl.tile.set_validshape(a, 1, active_k)
+                pl.tile.set_validshape(b, active_k, 64)
+                pl.store(pl.tile.gemv(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        assert f"v_row=1, v_col={active_k}" in gemv.split("outs(")[0]
+        assert f"v_row={active_k}, v_col=64" in gemv.split("outs(")[0]
+        if find_ptoas_binary() is not None:
+            assert "TGEMV(" in pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+
+    def test_a5_gemv_uses_live_validity_at_control_flow_join(self):
+        # Different updates reach the same handle through the two branches.
+        # A static re-view would replace one of those runtime extents with the
+        # original K=128. Keep its live descriptor even if PTOAS cannot yet
+        # verify every genuinely dynamic GEMV configuration.
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, take_tail: pl.Scalar[pl.BOOL], out: pl.Out[pl.Tensor[[1, 64], pl.FP32]]):
+                left = pl.tile.create([1, 256], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([256, 64], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 1, 128)
+                b = pl.tile.set_validshape(right, 128, 64)
+                if take_tail:
+                    pl.tile.set_validshape(a, 1, 64)
+                    pl.tile.set_validshape(b, 64, 64)
+                pl.store(pl.tile.gemv(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        gemv = next(line for line in mlir.splitlines() if "pto.tgemv " in line)
+        inputs = gemv.split("outs(")[0]
+        assert "gemv_operand_view" not in inputs
+        assert inputs.count("v_row=?, v_col=?") >= 2
+        assert "pto.get_validshape" in mlir
+        assert "MAD operands require matching valid K" in mlir
+
+    @pytest.mark.parametrize("active_k", [64, 128])
+    def test_cube_instruction_reads_current_descriptor_k(self, tmp_path, active_k):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(self, k: pl.Scalar[pl.INDEX], out: pl.Out[pl.Tensor[[16, 32], pl.FP32]]):
+                left = pl.tile.create([16, 128], pl.FP16, target_memory=pl.Mem.Left)
+                right = pl.tile.create([128, 32], pl.FP16, target_memory=pl.Mem.Right)
+                a = pl.tile.set_validshape(left, 16, 64)
+                b = pl.tile.set_validshape(right, k, 32)
+                pl.tile.set_validshape(a, 16, active_k)
+                pl.store(pl.tile.matmul(a, b), [0, 0], out)
+
+        mlir = self._generate_mlir(Program)
+        assert "MAD operands require matching valid K" in mlir
+        # The K-equality guard uses the precise reaching update, even when
+        # the argument remains the earlier alias.
+        assert re.search(rf"arith.cmpi eq, .*%c{active_k}_index", mlir)
+        if find_ptoas_binary() is not None:
+            cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+            assert "TMATMUL(" in cpp
+            assert "__builtin_trap();" in cpp and "trap();" in cpp.split("#else", 1)[1]
+            assert "DEBUG_CHECK(" not in cpp
 
     @pytest.mark.parametrize("form", ["base", "acc", "bias"])
     def test_fp8_gemv_is_rejected_on_a2a3(self, form):

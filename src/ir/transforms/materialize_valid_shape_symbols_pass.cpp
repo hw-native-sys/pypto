@@ -171,23 +171,9 @@ class MaterializeValidShapeSymbolsMutator : public IRMutator {
     for (const auto& symbol : plan.symbols) {
       ExprPtr value = nullptr;
       for (const auto& [param_idx, dim_idx] : symbol.slots) {
-        // A *missing* argument is legal DSL, so this stays user-facing.
-        // ``Submit::args_`` need not cover every callee param (see
-        // include/pypto/ir/expr.h), and omitting a trailing ``pl.Out`` is
-        // ordinary source — but a runtime-allocated output does not exist yet
-        // at the call site, so it carries no valid_shape to read the extent
-        // from. That is a real limitation of this lowering, not a compiler
-        // bug, and the user can act on it.
-        CHECK_SPAN(param_idx < old_args.size(), span)
-            << "MaterializeValidShapeSymbols: kernel '" << callee_name << "' declares valid_shape symbol '"
-            << symbol.symbol->name_hint_ << "' on parameter " << param_idx
-            << ", but this call does not supply that argument, so there is no actual to "
-               "read the extent from. Pass the argument explicitly (a runtime-allocated pl.Out "
-               "parameter has no caller-side valid_shape), or bind the symbol from a physical "
-               "dimension or a Scalar[INDEX] parameter.";
-        // The next two are different in kind: a *wrong-typed* or *wrong-rank*
-        // actual bound to a tensor param is rejected when the call is parsed,
-        // so reaching them means a compiler bug rather than bad user input.
+        INTERNAL_CHECK_SPAN(param_idx < old_args.size(), span)
+            << "Missing argument for valid_shape symbol '" << symbol.symbol->name_hint_ << "' on parameter "
+            << param_idx << " of '" << callee_name << "'";
         auto tensor_type = AsTensorTypeLike(old_args[param_idx]->GetType());
         INTERNAL_CHECK_SPAN(tensor_type, span)
             << "Internal error: MaterializeValidShapeSymbols: argument " << param_idx

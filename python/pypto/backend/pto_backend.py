@@ -2329,6 +2329,12 @@ class _CodegenUnit:
     entry_uses_bf16_to_fp16_cast: frozenset[str] = frozenset()
     allow_reg_spill: bool = True
 
+    def runtime_sources(self) -> dict[str, list[str]]:
+        return {
+            entry: [f"vpto/{self.name}/{symbol}.pto" for symbol in symbols]
+            for entry, symbols in self.entry_helpers.items()
+        }
+
 
 @dataclass
 class _EmitResult:
@@ -2356,14 +2362,19 @@ def _emit_unit(
     local_files: dict[str, str] = {}
     # Each helper is self-contained. ABI data is retained beside the sources for
     # review, while source contents participate in the runtime binary cache key.
+    helpers = [h for h in unit.helpers if h.kind in ("vf", "simt")]
     for helper in unit.helpers:
-        policy = (
-            f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
-            if helper.kind == "vf"
-            else ""
-        )
+        policy = ""
+        if helper.kind == "vf":
+            policy = f"// pypto.reg_spill: {'allow' if unit.allow_reg_spill else 'deny'}\n"
+        elif helper.kind == "scalar":
+            level = "level2" if memory_planner == _passes.MemoryPlanner.PTOAS else "level3"
+            dump = "dump" if dump_ptoas_passes else "quiet"
+            sync = sync_flag(sync_strategy)
+            policy = f"// pypto.device_callable: scalar {helper.adapter_symbol} {level} {sync} {dump}\n"
         local_files[f"vpto/{unit.name}/{helper.symbol}.pto"] = policy + helper.source
-    if unit.helpers:
+    if helpers:
+        helper_symbols = {h.symbol for h in helpers}
         uses_bufids = sync_strategy == _passes.AutoSyncStrategy.BUFID or (
             unit.is_group and all(f.attrs.get("ptoas_buffer_id_sync") is True for f in unit.funcs)
         )
@@ -2371,13 +2382,16 @@ def _emit_unit(
             json.dumps(
                 {
                     "schema_version": 5,
-                    "entry_helpers": unit.entry_helpers,
+                    "entry_helpers": {
+                        name: [symbol for symbol in deps if symbol in helper_symbols]
+                        for name, deps in unit.entry_helpers.items()
+                    },
                     "target": "a5",
                     "core_type": "aiv",
                     "bridge": False,
                     "synchronization": "ptoas-bufid-sync" if uses_bufids else "ptoas-insert-sync",
                     "effect_scope": "whole-storage"
-                    if any(h.kind == "simt" for h in unit.helpers)
+                    if any(h.kind == "simt" for h in helpers)
                     else "whole-tile",
                     "helpers": [
                         {
@@ -2395,7 +2409,7 @@ def _emit_unit(
                                 local_files[f"vpto/{unit.name}/{h.symbol}.pto"].encode()
                             ).hexdigest(),
                         }
-                        for h in unit.helpers
+                        for h in helpers
                     ],
                 },
                 indent=2,
@@ -2418,7 +2432,7 @@ def _emit_unit(
                         f"{entry}: mixed reg.convert and BF16 -> FP16 cast require a VF adapter"
                     )
                 entry_adapters[entry] = adapters
-        if unit.helpers and not skip_ptoas:
+        if helpers and not skip_ptoas:
             ptoas_bin = _find_ptoas_binary()
             if ptoas_bin is None:
                 raise RuntimeError("VF/SIMT adapter compilation requires PTOAS; set PTOAS_ROOT.")
@@ -2967,28 +2981,27 @@ def _generate_pto_bundle(
         generator = _codegen_core.PTOCodegen()
         generator.set_scalar_offset_program(program)
     emit_tile_addr = memory_planner != _passes.MemoryPlanner.PTOAS
-    if skip_ptoas:
-        return (
-            generator.generate(program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc),
-            (),
-            {},
-        )
-    if uses_native_fp4_mx(program):
+    if not skip_ptoas and uses_native_fp4_mx(program):
         check_native_fp4_mx_support()
     bundle = generator.generate_bundle(
-        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc
+        program, emit_tile_addr=emit_tile_addr, emit_source_loc=emit_source_loc, diagnostic_only=skip_ptoas
     )
+    if skip_ptoas:
+        return bundle.caller_source, tuple(bundle.helpers), bundle.entry_helpers
     if bundle.helpers:
         entries = [f for f in program.functions.values() if _ir_core.is_incore_type(f.func_type)]
-        if is_group:
-            if any(h.kind == "simt" for h in bundle.helpers):
-                raise ValueError("SIMT execution does not yet support grouped functions")
-            if len(entries) != 2 or {f.func_type for f in entries} != {
-                _ir_core.FunctionType.AIC,
-                _ir_core.FunctionType.AIV,
-            }:
-                raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
+        if is_group and any(h.kind == "simt" for h in bundle.helpers):
+            raise ValueError("SIMT execution does not yet support grouped functions")
         if any(h.kind == "vf" for h in bundle.helpers):
+            if is_group and (
+                len(entries) != 2
+                or {f.func_type for f in entries}
+                != {
+                    _ir_core.FunctionType.AIC,
+                    _ir_core.FunctionType.AIV,
+                }
+            ):
+                raise ValueError("Grouped VF execution requires exactly one AIC and one AIV function")
             if not is_group and len(entries) != 1:
                 raise ValueError("VF execution does not yet support ungrouped peer functions")
             if memory_planner != _passes.MemoryPlanner.PYPTO:
@@ -3281,12 +3294,10 @@ def _generate_single_chip(
                             # Registration lookup uses each member's code_name. A
                             # group name is not a callable entry and would silently
                             # drop AIV dependencies (or attach them to the AIC).
-                            func.name: [
-                                f"vpto/{unit.name}/{symbol}.pto" for symbol in unit.entry_helpers[func.name]
-                            ]
+                            name: paths
                             for unit in units
                             if unit.helpers
-                            for func in unit.funcs
+                            for name, paths in unit.runtime_sources().items()
                         },
                     ),
                 )

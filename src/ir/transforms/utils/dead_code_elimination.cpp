@@ -112,6 +112,8 @@ bool IsSideEffectOp(const StmtPtr& stmt) {
   const auto call = As<Call>(value);
   // A phased TMOV checks or clears the accumulator unit flag even if its Mat result is discarded.
   if (IsOp(call, "tile.move") && call->GetKwarg<int>("st_phase", 0) != 0) return true;
+  // A peer can observe a flag store even when its result alias is unused.
+  if (op_predicates::IsDCacheBypassWrite(call)) return true;
   // Destination-passing MX loads update the underlying tile even if the alias is unused.
   if (op_predicates::IsMxScaleGather(call)) return true;
   const auto name = GetStmtOpName(stmt);
@@ -129,15 +131,9 @@ void CollectAllAssignStmts(const std::vector<StmtPtr>& stmts,
     if (auto assign = std::dynamic_pointer_cast<const AssignStmt>(stmt)) {
       assigns.push_back(assign);
     }
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      CollectAllAssignStmts(for_stmt->body_->stmts_->stmts_, assigns);
-    } else if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {
-      CollectAllAssignStmts(if_stmt->then_body_->stmts_->stmts_, assigns);
-      if (if_stmt->HasElse()) {
-        CollectAllAssignStmts(if_stmt->else_body_->stmts_->stmts_, assigns);
-      }
-    } else if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      CollectAllAssignStmts(while_stmt->body_->stmts_->stmts_, assigns);
+    if (auto control = As<ControlFlowStmt>(stmt)) {
+      control->ForEachBody(
+          [&](const ControlFlowBodyPtr& body) { CollectAllAssignStmts(body->stmts_->stmts_, assigns); });
     } else if (auto scope_stmt = std::dynamic_pointer_cast<const ScopeStmt>(stmt)) {
       CollectAllAssignStmts(FlattenBody(scope_stmt->body_), assigns);
     }
@@ -411,16 +407,10 @@ void MarkBinderTypeRefsLive(const std::vector<StmtPtr>& stmts, std::unordered_se
     }
   };
   for (const auto& stmt : stmts) {
-    if (auto for_stmt = std::dynamic_pointer_cast<const ForStmt>(stmt)) {
-      mark_all(for_stmt->iter_args_);
-      mark_all(for_stmt->return_vars_);
-      MarkBinderTypeRefsLive(for_stmt->body_->stmts_->stmts_, live);
-      continue;
-    }
-    if (auto while_stmt = std::dynamic_pointer_cast<const WhileStmt>(stmt)) {
-      mark_all(while_stmt->iter_args_);
-      mark_all(while_stmt->return_vars_);
-      MarkBinderTypeRefsLive(while_stmt->body_->stmts_->stmts_, live);
+    if (auto loop = As<LoopStmt>(stmt)) {
+      mark_all(loop->iter_args_);
+      mark_all(loop->return_vars_);
+      MarkBinderTypeRefsLive(loop->body_->stmts_->stmts_, live);
       continue;
     }
     if (auto if_stmt = std::dynamic_pointer_cast<const IfStmt>(stmt)) {

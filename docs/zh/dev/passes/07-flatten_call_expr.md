@@ -21,8 +21,12 @@
 SIMT 函数保留完整的 `while` 条件表达式，包括其中的嵌套调用。PTO 代码生成在
 `scf.while` 的前置区域（before region）中逐次求值，此时循环携带变量位于作用域内。
 将 vote 或 shuffle 提到循环之前会改变求值频率，并可能产生超出作用域的 IterArg。
-`NoNestedCalls` 仅豁免这一条件表达式；循环体仍按原规则展平并验证，其他函数类型
-保持既有处理方式。
+`NoNestedCalls` 仅豁免这一条件表达式；循环体仍按原规则展平并验证。
+
+非 SIMT 函数的 `while` 条件包含 `pl.tensor.read(..., cache=pl.CachePolicy.DCACHE_BYPASS)` 时，首次检查在进入循环前执行，
+之后每轮在循环体末尾用本轮产出的值重新检查。循环携带检查结果。
+两处检查都使用普通赋值，计算标志地址的嵌套调用也按相同方式展平。
+带有 break 的循环由控制流变换保护条件检查，退出时不会再次读取标志。
 
 **需要**：TypeChecked、SSAForm 属性 (Property)（通常由前序 Pass 产生；如需在执行前校验 required/produced，请在 `PassContext` 中启用 `VerificationInstrument`）。
 

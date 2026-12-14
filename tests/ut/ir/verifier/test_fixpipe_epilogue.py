@@ -152,7 +152,7 @@ def _scaled_extract(src="FP32", dst="FP16", control="0.0"):
     )
 
 
-def _verify_extract(prog, target):
+def _verify_fixpipe(prog, target):
     backend.set_backend_type(target)
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.FixpipeEpilogueValid)
@@ -171,7 +171,7 @@ def _verify_extract(prog, target):
 )
 def test_extract_rejects_unsupported_scale(target, src, dst, control, message):
     with pytest.raises(pypto.Error, match=message):
-        _verify_extract(_scaled_extract(src, dst, control), target)
+        _verify_fixpipe(_scaled_extract(src, dst, control), target)
 
 
 @pytest.mark.parametrize(
@@ -185,7 +185,7 @@ def test_extract_rejects_unsupported_scale(target, src, dst, control, message):
     ],
 )
 def test_extract_accepts_supported_scale(target, src, dst, control):
-    _verify_extract(_scaled_extract(src, dst, control), target)
+    _verify_fixpipe(_scaled_extract(src, dst, control), target)
 
 
 @pytest.mark.parametrize(
@@ -193,7 +193,7 @@ def test_extract_accepts_supported_scale(target, src, dst, control):
     [("FP32", "INT8"), ("INT32", "INT8"), ("INT32", "UINT8"), ("INT32", "FP16"), ("INT32", "INT16")],
 )
 def test_910_extract_accepts_packed_channel_words(source, target):
-    _verify_extract(_scaled_extract(source, target, "channels"), BackendType.Ascend910)
+    _verify_fixpipe(_scaled_extract(source, target, "channels"), BackendType.Ascend910)
 
 
 @pytest.mark.parametrize(
@@ -217,7 +217,7 @@ class Program:
                       kwargs={kwargs})
 """)
     with pytest.raises(pypto.Error, match=message):
-        _verify_extract(program, BackendType.Ascend950)
+        _verify_fixpipe(program, BackendType.Ascend950)
 
 
 def test_extract_rejects_unsupported_scale_in_default_pipeline_and_torch():
@@ -263,8 +263,18 @@ class TestAccToMatPreQuant:
 
     @pytest.mark.parametrize("backend_type", [BackendType.Ascend910, BackendType.Ascend950])
     def test_int16_target_requires_a_shift_count(self, backend_type):
+        @pl.program
+        class Program:
+            @pl.function(type=pl.FunctionType.InCore)
+            def assemble(
+                self,
+                target: pl.Tile[[32, 32], pl.INT16, pl.Mem.Mat],
+                acc: pl.Tile[[32, 32], pl.INT32, pl.Mem.Acc],
+            ):
+                return pl.tile.assemble(target, acc, [0, 0], pre_quant=SCALE)
+
         with pytest.raises(pypto.Error, match="FixpipeEpilogueValid") as excinfo:
-            _run(_int_matmul_to_mat(pl.INT16), backend_type)
+            _verify_fixpipe(Program, backend_type)
         assert "cannot be assembled" in str(excinfo.value)
 
     @pytest.mark.parametrize("control", ["0.5", "scale", "word"])
@@ -517,10 +527,10 @@ def test_mat_raw_control_modes(op, arch, source, target, operand, accepted):
         f"        return pl.tile.{op}({arguments}, pre_quant={operand})"
     )
     if accepted:
-        _verify_extract(program, arch)
+        _verify_fixpipe(program, arch)
     else:
         with pytest.raises(pypto.Error, match="no scale-bearing"):
-            _verify_extract(program, arch)
+            _verify_fixpipe(program, arch)
 
 
 @pytest.mark.parametrize("layout", ["row_major", "col_major"])
@@ -533,10 +543,10 @@ def test_unboxed_mat_writeback_is_target_specific(layout):
         f"        return pl.tile.move(acc, pl.Mem.Mat, blayout=pl.TileLayout.{layout}, "
         "slayout=pl.TileLayout.none_box, dtype=pl.FP16, pre_quant=0.5)"
     )
-    _verify_extract(program, BackendType.Ascend950)
+    _verify_fixpipe(program, BackendType.Ascend950)
     backend.reset_for_testing()
     with pytest.raises(pypto.Error, match="unboxed Acc-to-Mat"):
-        _verify_extract(program, BackendType.Ascend910)
+        _verify_fixpipe(program, BackendType.Ascend910)
 
 
 if __name__ == "__main__":

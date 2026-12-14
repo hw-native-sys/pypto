@@ -1110,15 +1110,7 @@ class InlineCallsMutator : public IRMutator {
         for (const auto& value : ret->value_) returns.push_back(value->GetType());
       }
     }
-    auto params = callee->params_;
-    if (submit && args.size() < params.size()) {
-      // Submit may omit trailing Out buffers before its CommCtx suffix.
-      const size_t contexts = transform_utils::TrailingCommCtxParamCount(callee);
-      INTERNAL_CHECK_SPAN(args.size() >= contexts, callee->span_) << "Invalid Submit context arguments";
-      params.erase(params.begin() + static_cast<std::ptrdiff_t>(args.size() - contexts),
-                   params.end() - static_cast<std::ptrdiff_t>(contexts));
-    }
-    returns = DeduceCallReturnType(params, args, returns);
+    returns = DeduceCallReturnType(callee->params_, args, returns);
     if (submit) returns.push_back(std::make_shared<ScalarType>(DataType::TASK_ID));
     if (returns.empty()) return nullptr;
     if (!submit && returns.size() == 1) return returns.front();

@@ -50,15 +50,20 @@ def framework(kernel_env, monkeypatch):
     return fake
 
 
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framework, runtime):
+@pytest.mark.parametrize(
+    "platform,runtime",
+    [("a2a3", "tensormap_and_ringbuffer"), ("a2a3", "host_build_graph"), ("a5", "host_build_graph")],
+)
+def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framework, platform, runtime):
     framework.device = 3
-    init(runtime=runtime, ring_heap=4096)
-    init(device=3, runtime=runtime, ring_heap=(4096,) * 4)
+    init(platform=platform, runtime=runtime, ring_heap=4096)
+    init(device=3, platform=platform, runtime=runtime, ring_heap=(4096,) * 4)
     assert len(kernel_env.calls.inits) == 1
     assert kernel_env.state.require_config().device_id == 3
+    assert kernel_env.calls.inits[0].platform == platform
+    assert kernel_env.calls.inits[0].runtime == runtime
     with pytest.raises(ValueError, match="configuration conflict"):
-        init(runtime=runtime, aicpu_thread_num=4)
+        init(platform=platform, runtime=runtime, aicpu_thread_num=4)
     kernel_env.state.close()
 
 
@@ -70,6 +75,8 @@ def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framewor
         ({"device": -1}, ValueError),
         ({"device": 1}, ValueError),
         ({"platform": "a2a3sim"}, ValueError),
+        ({"platform": "a5", "runtime": "tensormap_and_ringbuffer"}, ValueError),
+        ({"platform": "a5sim", "runtime": "host_build_graph"}, ValueError),
         ({"runtime": "missing"}, ValueError),
         ({"aicpu_thread_num": 1}, ValueError),
         ({"enable_dep_gen": 1}, TypeError),

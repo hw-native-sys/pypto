@@ -229,13 +229,9 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::set<const ir::Var*> CollectDumpVarSet(const ir::CallPtr& call);
 
-  size_t CountTrailingCommCtxParams(const ir::FunctionPtr& callee_func) const;
-
   std::vector<std::string> CollectSelectiveDumpValues(const std::vector<ParamEntry>& params);
 
   void EmitSelectiveDumpCall(const std::string& task_var, const std::vector<ParamEntry>& params);
-
-  ParamEntry EmitSubmitSynthOutputEntry(const ir::FunctionPtr& callee_func, size_t param_idx);
 
   static const char* ArgDirectionToRuntimeName(ir::ArgDirection dir);
 

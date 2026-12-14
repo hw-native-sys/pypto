@@ -211,19 +211,12 @@ def test_external_source_not_found(tmp_path):
                 return out
 
 
-def _external_contract_program(
-    cpp: Path, indices: list[int] | None, *, result_count: int = 2, invalid: str | None = None
-) -> ir.Program:
+def _external_contract_program(cpp: Path, *, result_count: int = 3, invalid: str | None = None) -> ir.Program:
     """Construct raw IR to test the external declaration boundary independently of JIT."""
     span = ir.Span.unknown()
     tensor = ir.TensorType([1, 32], DataType.FP32)
     params = [ir.Var(name, tensor, span) for name in ("first", "second", "third")]
     attrs: dict[str, object] = {"external_source": str(cpp)}
-    if indices is not None:
-        returned = [params[i] for i in indices]
-        if invalid == "foreign":
-            returned[0] = ir.Var("foreign", tensor, span)
-        attrs["external_return_params"] = returned
     types = [tensor] * result_count
     if invalid == "dtype":
         types[0] = ir.TensorType([1, 32], DataType.FP16)
@@ -241,10 +234,10 @@ def _external_contract_program(
     return ir.Program([function], "ExternalContract", span)
 
 
-@pytest.mark.parametrize("indices", [[1, 2], [2, 0], [1, 1], []])
+@pytest.mark.parametrize("indices", [[0, 1, 2], []])
 def test_external_contract_survives_ssa_and_round_trip(tmp_path, indices):
     """Parameter references must follow SSA renaming and survive persisted pass dumps."""
-    before = _external_contract_program(_write_kernel(tmp_path), indices, result_count=len(indices))
+    before = _external_contract_program(_write_kernel(tmp_path), result_count=len(indices))
     after = passes.convert_to_ssa()(before)
     restored = ir.deserialize(ir.serialize(after))
     reparsed = pl.parse(str(after))
@@ -253,27 +246,22 @@ def test_external_contract_survives_ssa_and_round_trip(tmp_path, indices):
         ir.assert_structural_equal(after, program)
         func = program.get_function("producer")
         assert func is not None
-        returned = func.attrs["external_return_params"]
-        assert len(returned) == len(indices)
-        assert all(value is func.params[index] for value, index in zip(returned, indices))
+        assert ir.returned_param_indices(func, program) == indices
         passes.normalize_return_order()(program)
 
 
 @pytest.mark.parametrize(
-    ("indices", "invalid", "message"),
+    ("count", "invalid", "message"),
     [
-        (None, None, "returned parameter contract has 3 entries"),
-        ([1], None, "returned parameter contract has 1 entries"),
-        ([1, 2], "foreign", "must reference its own parameter"),
-        ([1, 2], "dtype", "same tensor dtype and shape"),
-        ([1, 2], "shape", "different shape"),
+        (2, None, "3 writable tensor parameters"),
+        (3, "dtype", "same tensor dtype and shape"),
+        (3, "shape", "different shape"),
     ],
 )
-def test_external_contract_rejects_ambiguous_or_invalid_returns(tmp_path, indices, invalid, message):
-    program = _external_contract_program(_write_kernel(tmp_path), indices, invalid=invalid)
-    if invalid != "foreign":
-        with pytest.raises(ValueError, match=message):
-            passes.normalize_return_order()(program)
+def test_external_contract_rejects_invalid_returns(tmp_path, count, invalid, message):
+    program = _external_contract_program(_write_kernel(tmp_path), result_count=count, invalid=invalid)
+    with pytest.raises(ValueError, match=message):
+        passes.normalize_return_order()(program)
     # The property verifier must validate declarations instead of exempting all
     # external functions just because they have no executable ReturnStmt.
     properties = passes.IRPropertySet()
@@ -283,30 +271,37 @@ def test_external_contract_rejects_ambiguous_or_invalid_returns(tmp_path, indice
     assert any(message in diagnostic.message for diagnostic in diagnostics)
 
 
+def test_external_return_order_groups_inout_before_out(tmp_path):
+    # Check the lineage utility independently of signature direction ordering.
+    # A standalone consumer may see parameters before direction normalization.
+    span = ir.Span.unknown()
+    m = ir.Var("m", ir.ScalarType(DataType.INDEX), span)
+    state_type = ir.TensorType([m], DataType.FP32)
+    equivalent = ir.TensorType(
+        [ir.Add(m, ir.ConstInt(0, DataType.INDEX, span), DataType.INDEX, span)], DataType.FP32
+    )
+    out = ir.Var("out", ir.TensorType([16], DataType.INT32), span)
+    state = ir.Var("state", state_type, span)
+    kernel = ir.Function(
+        "kernel",
+        [(out, ir.ParamDirection.Out), m, (state, ir.ParamDirection.InOut)],
+        [equivalent, out.type],
+        ir.SeqStmts([], span),
+        span,
+        type=ir.FunctionType.AIV,
+        attrs={"external_source": str(_write_kernel(tmp_path))},
+    )
+    program = ir.Program([kernel], "ExternalOrder", span)
+    assert ir.returned_param_indices(kernel, program) == [2, 0]
+
+
 def test_external_signature_only_full_output_contract(tmp_path):
     """Raw signature-only IR retains the ordered-all-outputs convention."""
-    program = _external_contract_program(_write_kernel(tmp_path), None, result_count=3)
+    program = _external_contract_program(_write_kernel(tmp_path))
     passes.normalize_return_order()(program)
     properties = passes.IRPropertySet()
     properties.insert(passes.IRProperty.ReturnParamsExplicit)
     assert not passes.PropertyVerifierRegistry.verify(properties, program)
-
-
-@pytest.mark.parametrize("contract", [0, "output", [0], [True]])
-def test_external_contract_requires_parameter_references(tmp_path, contract):
-    span = ir.Span.unknown()
-    tensor = ir.TensorType([1, 32], DataType.FP32)
-    output = ir.Var("output", tensor, span)
-    with pytest.raises(TypeError, match="parameter Vars|expected Var"):
-        ir.Function(
-            "producer",
-            [(output, ir.ParamDirection.Out)],
-            [tensor],
-            ir.SeqStmts([], span),
-            span,
-            type=ir.FunctionType.AIV,
-            attrs={"external_source": str(_write_kernel(tmp_path)), "external_return_params": contract},
-        )
 
 
 if __name__ == "__main__":

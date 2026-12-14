@@ -844,9 +844,8 @@ def test_device_call_without_materialized_context_rejects_synthesized_prefix():
         passes.materialize_dist_tensor_ctx()(program)
 
 
-def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
-    """The materialized ctx param lands *after* the runtime-allocated ``Out``
-    param, and the Submit forwards it right after the caller-supplied args."""
+def test_submit_explicit_out_keeps_ctx_after_passed_args():
+    """Materialization appends the context after the explicit Out tensor."""
 
     @pl.program
     class Before:
@@ -859,9 +858,9 @@ def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
             return scratch
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, data: pld.DistributedTensor[[4], pl.FP32]):
+        def main(self, data: pld.DistributedTensor[[4], pl.FP32], scratch: pl.Out[pl.Tensor[[4], pl.FP32]]):
             with pl.manual_scope():
-                out, _tid = pl.submit(self.stage, data)
+                out, _tid = pl.submit(self.stage, data, scratch)
             return out
 
     @pl.program
@@ -876,13 +875,19 @@ def test_submit_prefix_runtime_out_keeps_ctx_after_passed_args():
             return scratch
 
         @pl.function(type=pl.FunctionType.Orchestration)
-        def main(self, data: pld.DistributedTensor[[4], pl.FP32], data_ctx: pld.CommCtx):
+        def main(
+            self,
+            data: pld.DistributedTensor[[4], pl.FP32],
+            scratch: pl.Out[pl.Tensor[[4], pl.FP32]],
+            data_ctx: pld.CommCtx,
+        ):
             with pl.manual_scope():
                 out, _tid = pl.submit(
                     self.stage,
                     data,
+                    scratch,
                     data_ctx,
-                    attrs={"arg_directions": [pl.adir.input, pl.adir.scalar]},
+                    attrs={"arg_directions": [pl.adir.input, pl.adir.output_existing, pl.adir.scalar]},
                 )
             return out
 

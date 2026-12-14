@@ -514,24 +514,6 @@ inline constexpr const char* kAttrSplitAiv = "split_aiv";
  */
 inline constexpr const char* kAttrExternalSource = "external_source";
 
-/**
- * @brief Ordered parameter references returned by an external kernel declaration.
- *
- * Value type: ``std::vector<VarPtr>``. The JIT records explicit parameter returns
- * here before replacing the extern body with an empty declaration. Each entry
- * corresponds to one flat return type; subsets, permutations, and repetitions
- * are preserved. References (rather than parameter offsets) follow SSA renaming
- * and signature changes through the existing attribute remapping machinery.
- *
- * Read and validated by return_lineage for both tracing and structural lookups,
- * including ReturnParamsExplicit verification. Never stripped. Printed as a
- * ``pl.func_attr`` prologue and serialized with the ordinary Var-list payload.
- * Without this attr, a declaration returns all Out/InOut parameters in order
- * only when their count and tensor types match its declared results; an
- * ambiguous signature must supply the explicit contract.
- */
-inline constexpr const char* kAttrExternalReturnParams = "external_return_params";
-
 // Native callback binary admission and completion policy (string).
 inline constexpr const char* kAttrExternalBinaryPolicy = "external_binary_policy";
 
