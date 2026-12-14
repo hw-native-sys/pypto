@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Root-cause error clustering, 5-category classification, and warning deduplication (pure stdlib)."""
 
+from __future__ import annotations
+
 import hashlib
 import json
 import os
@@ -30,13 +32,26 @@ _PYPTO_EPHEMERAL_RE = re.compile(
 _BUILD_OUTPUT_RE = re.compile(r"(?:^|(?<=[\s:'\"(\[]))[^\s:'\"(\[]*build_output/[^\s:'\"),\]]+")
 _PID_TID_RE = re.compile(r"\b(?P<key>pid|tid|PID|TID|process)\s*(?P<sep>[=:]|\s)\s*\d+\b")
 _TEST_PARAM_RE = re.compile(r"\b(test_[A-Za-z0-9_]+)\[[^\]]*\]")
-_FILE_COLON_LINE_RE = re.compile(r"(?P<file>[A-Za-z0-9_./-]+\.(?:py|cpp|cc|h|hpp)):(?P<line>\d+)\b")
+# Left token boundary prevents O(N^2) backtracking across long unmatched alphanumeric tokens.
+_FILE_COLON_LINE_RE = re.compile(
+    r"(?<![A-Za-z0-9_./-])(?P<file>[A-Za-z0-9_./-]+\.(?:py|cpp|cc|c|h|hpp|pto)):(?P<line>\d+)\b"
+)
 _PY_TRACE_FILE_RE = re.compile(r'File "(?P<file>[^"]+)", line (?P<line>\d+)')
 _HEADLINE_RE = re.compile(
     r"Error:|Exception:|FAILED|error:|SIG(?:SEGV|ABRT|KILL|TERM)|Timed out|507018|halMemCtl"
 )
+_DIAG_DETAIL_RE = re.compile(
+    r"(?:\bfatal error|\berror|CMake Error)\s*[:\[]|undefined reference to\s", re.IGNORECASE
+)
+_GENERIC_WRAPPER_RE = re.compile(
+    r"(?:compilation|command|build|process)\s+failed\b"
+    r"|exited with (?:status|code)\b|^Command (?:failed|timed out)",
+    re.IGNORECASE,
+)
+_SNIPPET_LINE_RE = re.compile(r"^\d*\s*\|")
+_EPHEMERAL_LOC_RE = re.compile(r"(?:<TMP(?:_PYTEST)?>|<EPHEMERAL_DIR>|build_output/<RUN>|<stdin>)(?::\d+)+")
 _INFRA_RE = re.compile(
-    r"\btask-submit\b.*(?:timeout|timed out|failed|cannot start)"
+    r"\btask-submit\b[^\n]*(?:timed out|(?<![-\w])timeout\b|failed|cannot start)"
     r"|timed out waiting for device|timed out after \d+s|\bqueue timeout\b"
     r"|\bSIG(?:KILL|TERM)\b|\bexit (?:code|status) (?:137|143)\b"
     r"|\b(?:507018|507033|halMemCtl|EACCES)\b|\b(?:ACL|DRV)_ERROR\w*"
@@ -47,14 +62,14 @@ _RUNTIME_CRASH_RE = re.compile(
     r"\bSIG(?:SEGV|ABRT|BUS|FPE|ILL)\b|segmentation fault|aborted \(core dumped\)"
     r"|\bexit (?:code|status) (?:134|136|139|-\d+)\b"
     r"|WorkerController|node down: Not properly terminated|(?:crashed|process exited) with signal"
-    r"|isolated_process.*(?:crash|killed|signal)|chip run lane is poisoned|AICore exception"
+    r"|isolated_process[^\n]*(?:crash|killed|signal)|chip run lane is poisoned|AICore exception"
     r"|Device execution failed",
     re.IGNORECASE,
 )
 _COMPILE_RE = re.compile(
     r"\b(?:ParserSyntax|ParserType|InvalidOperation|Syntax|Indentation|Specialization)Error\b"
     r"|\b(?:PassManager|InternalError|VerificationError|INTERNAL_CHECK|KernelCompiler)\b"
-    r"|\bptoas\b(?!_)|\b(?:g\+\+|clang\+\+|bisheng|ccec)\b.*error"
+    r"|\bptoas\b(?!_)|(?:^|[\s/'\x22(\[])(?:g\+\+|clang\+\+|bisheng|ccec)(?:-[0-9.]+)?(?!\w)[^\n]*error"
     r"|\bCompilation failed\b|undefined reference to|CMake Error|ninja: build stopped",
     re.IGNORECASE,
 )
@@ -94,14 +109,35 @@ def _strip_repo_prefix(raw_path: str, repo_root: Path | None) -> str:
 
 def extract_source_location(traceback_text: str, repo_root: Path | None = None) -> str:
     """Extract the most relevant ``file:line`` location from a traceback."""
-    cands = [(m.group("file"), int(m.group("line"))) for m in _PY_TRACE_FILE_RE.finditer(traceback_text)]
-    cands += [(m.group("file"), int(m.group("line"))) for m in _FILE_COLON_LINE_RE.finditer(traceback_text)]
+    clean_tb = _ANSI_RE.sub("", traceback_text)
+    cands = [(m.group("file"), int(m.group("line"))) for m in _PY_TRACE_FILE_RE.finditer(clean_tb)]
+    cands += [(m.group("file"), int(m.group("line"))) for m in _FILE_COLON_LINE_RE.finditer(clean_tb)]
     if not cands:
         return ""
     skip = ("/tmp/", "pytest-of-", "pypto_test_", "pypto_precompile_", "/site-packages/")
     kept = [(_strip_repo_prefix(p, repo_root), ln) for p, ln in cands if not any(t in p for t in skip)]
     path, line = kept[-1] if kept else (_strip_repo_prefix(cands[-1][0], repo_root), cands[-1][1])
     return f"{path}:{line}"
+
+
+def _normalize_diag_line(line: str) -> str:
+    return _EPHEMERAL_LOC_RE.sub("<GEN_LOC>", normalize_text(line)).strip()
+
+
+def _extract_diagnostic_detail(traceback_text: str, *, category: str | None = None) -> str:
+    """Extract normalized compiler/stderr detail lines beyond generic wrapper headlines."""
+    raw_lines = [ln.strip() for ln in _ANSI_RE.sub("", traceback_text).splitlines() if ln.strip()]
+    if not raw_lines:
+        return ""
+    e_lines = [ln[4:].strip() for ln in raw_lines if ln.startswith("E   ") and len(ln) > 4]
+    pool = e_lines[1:] if len(e_lines) > 1 else [ln for ln in raw_lines if not _GENERIC_WRAPPER_RE.search(ln)]
+    candidates = [ln for ln in pool if not _SNIPPET_LINE_RE.match(ln) and not _GENERIC_WRAPPER_RE.search(ln)]
+    diag_hits = [_normalize_diag_line(ln)[:240] for ln in candidates if _DIAG_DETAIL_RE.search(ln)]
+    if diag_hits:
+        return " | ".join(diag_hits[:3])
+    if category == "compile" and e_lines and _GENERIC_WRAPPER_RE.search(e_lines[0]) and candidates:
+        return " | ".join(_normalize_diag_line(ln)[:240] for ln in candidates[:3])
+    return ""
 
 
 def extract_headline(traceback_text: str) -> str:
@@ -111,27 +147,47 @@ def extract_headline(traceback_text: str) -> str:
         return "Unknown failure"
     for line in lines:
         if line.startswith("E   ") and len(line) > 4:
-            return normalize_text(line[4:].strip())[:180]
+            first = normalize_text(line[4:].strip())
+            if _GENERIC_WRAPPER_RE.search(first):
+                if detail := _extract_diagnostic_detail(traceback_text, category="compile"):
+                    return f"{first} [{detail.split(' | ', 1)[0]}]"[:180]
+            return first[:180]
     hit = next((ln for ln in reversed(lines) if _HEADLINE_RE.search(ln)), lines[-1])
     return normalize_text(hit)[:180]
 
 
+def _extract_exception_evidence(text: str) -> str:
+    """Return pytest ``E   `` exception lines when present so source excerpts cannot skew classification."""
+    clean = _ANSI_RE.sub("", text)
+    e_lines = [ln[4:] for ln in clean.splitlines() if ln.startswith("E   ")]
+    return "\n".join(e_lines) if e_lines else clean
+
+
 def classify_error_category(text: str, *, exit_code: int | None = None) -> str:
     """Classify failure output into ``infra``, ``compile``, ``runtime_crash``, or ``assertion``."""
-    if exit_code in (137, 143, -9, -15) or _INFRA_RE.search(text):
+    evidence = _extract_exception_evidence(text)
+    if exit_code in (137, 143, -9, -15) or _INFRA_RE.search(evidence):
         return "infra"
     is_crash_code = exit_code in (134, 136, 139) or (exit_code is not None and exit_code < 0)
-    if is_crash_code or _RUNTIME_CRASH_RE.search(text):
+    if is_crash_code or _RUNTIME_CRASH_RE.search(evidence):
         return "runtime_crash"
-    return "compile" if _COMPILE_RE.search(text) else "assertion"
+    return "compile" if _COMPILE_RE.search(evidence) else "assertion"
 
 
 def normalize_error_signature(
-    traceback_text: str, *, category: str | None = None, repo_root: Path | None = None
+    traceback_text: str,
+    *,
+    category: str | None = None,
+    repo_root: Path | None = None,
+    source_location: str | None = None,
+    headline: str | None = None,
 ) -> str:
     """Compute a stable root-cause fingerprint across parametrized runs and temp dirs."""
     cat = category or classify_error_category(traceback_text)
-    raw = f"{cat}|{extract_source_location(traceback_text, repo_root)}|{extract_headline(traceback_text)}"
+    loc = extract_source_location(traceback_text, repo_root) if source_location is None else source_location
+    head = extract_headline(traceback_text) if headline is None else headline
+    detail = _extract_diagnostic_detail(traceback_text, category=cat)
+    raw = f"{cat}|{loc}|{head}|{detail}" if detail else f"{cat}|{loc}|{head}"
     return f"{cat}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
 
 
@@ -160,7 +216,7 @@ class ErrorCluster:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> "ErrorCluster":
+    def from_dict(cls, d: Mapping[str, Any]) -> ErrorCluster:
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
 
 
@@ -178,7 +234,7 @@ class WarningCluster:
         return {"category": "warning", **asdict(self)}
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> "WarningCluster":
+    def from_dict(cls, d: Mapping[str, Any]) -> WarningCluster:
         return cls(**{k: d[k] for k in cls.__dataclass_fields__ if k in d})
 
 
@@ -219,13 +275,16 @@ class DiagnosticsReport:
         cat = category or classify_error_category(traceback_text, exit_code=exit_code)
         if cat not in DIAGNOSTIC_CATEGORIES or cat == "warning":
             raise ValueError(f"Invalid failure diagnostic category: {cat!r}")
-        sig = normalize_error_signature(traceback_text, category=cat, repo_root=repo_root)
+        loc = extract_source_location(traceback_text, repo_root)
+        head = extract_headline(traceback_text)
+        sig = normalize_error_signature(
+            traceback_text, category=cat, repo_root=repo_root, source_location=loc, headline=head
+        )
         if (existing := self._cluster_index.get(sig)) is not None:
             existing.count += 1
             if len(existing.affected_nodeids) < 50 and nodeid not in existing.affected_nodeids:
                 existing.affected_nodeids.append(nodeid)
             return existing
-        head, loc = extract_headline(traceback_text), extract_source_location(traceback_text, repo_root)
         cluster = ErrorCluster(cat, sig, head, loc, 1, nodeid, _trim_traceback(traceback_text), [nodeid])
         self.clusters.append(cluster)
         self._cluster_index[sig] = cluster
@@ -263,7 +322,7 @@ class DiagnosticsReport:
         }
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> "DiagnosticsReport":
+    def from_dict(cls, d: Mapping[str, Any]) -> DiagnosticsReport:
         clusters = [ErrorCluster.from_dict(x) for x in d.get("clusters", [])]
         warnings = [WarningCluster.from_dict(x) for x in d.get("warnings", [])]
         return cls(
@@ -285,7 +344,7 @@ def classify_command_failure(
     cmd_str = command if isinstance(command, str) else shlex.join(command)
     report = DiagnosticsReport(suite=suite)
     tb = f"Command {'timed out' if timed_out else 'failed'} (exit={exit_code}): {cmd_str}\n{output}".strip()
-    cat = "infra" if timed_out else None
+    cat = "infra" if timed_out else classify_error_category(output, exit_code=exit_code)
     report.record_failure(
         nodeid or f"{suite}::<command>", tb, exit_code=exit_code, category=cat, repo_root=repo_root
     )

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import sys
 import warnings
@@ -18,20 +19,31 @@ from collections.abc import Generator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from time import monotonic as _monotonic
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
-    format_github_annotations,
-    format_job_digest,
-    write_json_file,
-)
+if TYPE_CHECKING:
+    from tests.ci.diagnostics import (
+        DiagnosticsReport,
+        format_github_annotations,
+        format_job_digest,
+        write_json_file,
+    )
+else:
+    _DIAG_PATH = _REPO_ROOT / "tests" / "ci" / "diagnostics.py"
+    _DIAG_SPEC = importlib.util.spec_from_file_location("_pypto_ci_diagnostics", _DIAG_PATH)
+    if _DIAG_SPEC is None or _DIAG_SPEC.loader is None:
+        raise ImportError(f"Cannot load CI diagnostics helper from {_DIAG_PATH}")
+    _DIAG_MOD = importlib.util.module_from_spec(_DIAG_SPEC)
+    sys.modules[_DIAG_SPEC.name] = _DIAG_MOD
+    _DIAG_SPEC.loader.exec_module(_DIAG_MOD)
+    DiagnosticsReport = _DIAG_MOD.DiagnosticsReport
+    format_github_annotations = _DIAG_MOD.format_github_annotations
+    format_job_digest = _DIAG_MOD.format_job_digest
+    write_json_file = _DIAG_MOD.write_json_file
 
 _BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
 

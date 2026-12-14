@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -23,9 +25,9 @@ from tests.ci.diagnostics import (  # noqa: E402
     DiagnosticsReport,
     classify_command_failure,
     classify_error_category,
+    extract_source_location,
     format_github_annotations,
     format_job_digest,
-    normalize_text,
 )
 
 
@@ -55,10 +57,43 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     assert classify_error_category("aclrtSynchronizeStream failed: 507018") == "infra"
     assert classify_error_category("killed by watchdog", exit_code=137) == "infra"
     assert classify_error_category("ptoas exited with status 1: invalid operand") == "compile"
+    assert classify_error_category("g++: error: unrecognized command-line option") == "compile"
+    assert classify_error_category("clang++-18: fatal error: missing.h: No such file") == "compile"
     assert classify_error_category("Child crashed with SIGSEGV", exit_code=139) == "runtime_crash"
     assert classify_error_category("AssertionError: Max abs diff 0.25 exceeds rtol=1e-3") == "assertion"
+    source_excerpt_tb = (
+        "def test_marker():\n    marker = 'aclrtSetDevice'\n>   assert False, 'different result'\n"
+        "E   AssertionError: different result\ntests/ut/test_m.py:4: AssertionError"
+    )
+    assert classify_error_category(source_excerpt_tb) == "assertion"
+    genuine_infra_tb = (
+        "def test_dev():\n>   init_dev()\nE   RuntimeError: aclrtSetDevice(0) failed: 507033\n"
+        "tests/st/test_d.py:4: RuntimeError"
+    )
+    assert classify_error_category(genuine_infra_tb) == "infra"
     timeout_rep = classify_command_failure("st-a2a3", ["pytest"], 124, "timed out", timed_out=True)
     assert timeout_rep.clusters[0].category == "infra"
+    non_timeout_rep = classify_command_failure(
+        "st-a2a3", ["task-submit", "--timeout", "3600", "--run", "pytest"], 1, "AssertionError: mismatch"
+    )
+    assert non_timeout_rep.clusters[0].category == "assertion"
+    assert extract_source_location("\x1b[1;31mtests/ut/test_a.py:42:\x1b[0m error") == "tests/ut/test_a.py:42"
+    assert extract_source_location("\x1b[01m\x1b[Ksrc/foo.cpp:17:5: error: bad") == "src/foo.cpp:17"
+
+    compile_rep = DiagnosticsReport(suite="st-compile")
+    wrapper_prefix = "python/pypto/runtime/kernel_compiler.py:142: in _run\nE   RuntimeError: " + (
+        "g++ compilation failed with exit code 1 " + ("-" * 160) + ":"
+    )
+    compile_rep.record_failure(
+        "tests/st/test_k.py::test_a",
+        f"{wrapper_prefix}\nE   /tmp/pypto_test_1/k.cpp:17:5: error: 'foo' was not declared in this scope",
+    )
+    compile_rep.record_failure(
+        "tests/st/test_k.py::test_b",
+        f"{wrapper_prefix}\n"
+        "E   /tmp/pypto_test_2/k.cpp:24:9: error: invalid conversion from 'int*' to 'float*'",
+    )
+    assert len(compile_rep.clusters) == 2 and all(c.category == "compile" for c in compile_rep.clusters)
 
     report = DiagnosticsReport(suite="ut-host")
     for idx in range(3):
@@ -67,7 +102,7 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
     assert report.filtered_warning_count == 1 and len(report.warnings) == 1 and report.warnings[0].count == 3
 
     start = time.monotonic()
-    assert normalize_text("x" * 30000) == "x" * 30000
+    report.record_failure("tests/ut/test_long.py::test_long", "RuntimeError: " + ("x" * 40000))
     assert (time.monotonic() - start) < 0.2
 
 
@@ -85,8 +120,11 @@ def test_pytest_progress_plugin_exports_clustered_diagnostics_and_teardown_error
         encoding="utf-8",
     )
     diag_path = tmp_path / "diagnostics.json"
+    shadow_pkg = tmp_path / "shadow_pkg"
+    (shadow_pkg / "tests").mkdir(parents=True)
+    (shadow_pkg / "tests" / "__init__.py").write_text("", encoding="utf-8")
     env = os.environ.copy()
-    scripts_path = f"{ROOT / '.github' / 'scripts'}:{ROOT}"
+    scripts_path = f"{shadow_pkg}:{ROOT / '.github' / 'scripts'}"
     env["PYTHONPATH"] = f"{scripts_path}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else scripts_path
 
     res = subprocess.run(
@@ -113,3 +151,7 @@ def test_pytest_progress_plugin_exports_clustered_diagnostics_and_teardown_error
     diag = json.loads(diag_path.read_text(encoding="utf-8"))
     assert diag["total_failures"] == 2 and diag["root_cause_count"] == 2
     assert diag["unique_warning_count"] == 1
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])
