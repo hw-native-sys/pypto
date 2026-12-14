@@ -363,14 +363,15 @@ nav:
           - en/dev/passes/48-expand_manual_phase_fence.md
           - en/dev/passes/49-synthesize_allreduce_signals.md
           - en/dev/passes/50-materialize_comm_domain_scopes.md
-          - en/dev/passes/51-lower_host_tensor_collectives.md
-          - en/dev/passes/52-materialize_dist_tensor_ctx.md
-          - en/dev/passes/53-legalize_graph_boundary.md
-          - en/dev/passes/54-materialize_runtime_scopes.md
-          - en/dev/passes/55-classify_iter_arg_carry.md
-          - en/dev/passes/56-insert_comm_fence.md
-          - en/dev/passes/57-materialize_valid_shape_symbols.md
-          - en/dev/passes/58-lower_tile_to_buffer.md
+          - en/dev/passes/51-materialize_async_sessions.md
+          - en/dev/passes/52-lower_host_tensor_collectives.md
+          - en/dev/passes/53-materialize_dist_tensor_ctx.md
+          - en/dev/passes/54-legalize_graph_boundary.md
+          - en/dev/passes/55-materialize_runtime_scopes.md
+          - en/dev/passes/56-classify_iter_arg_carry.md
+          - en/dev/passes/57-insert_comm_fence.md
+          - en/dev/passes/58-materialize_valid_shape_symbols.md
+          - en/dev/passes/59-lower_tile_to_buffer.md
           - en/dev/passes/91-utility_passes.md
           - en/dev/passes/92-diagnostics.md
           - en/dev/passes/99-verifier.md

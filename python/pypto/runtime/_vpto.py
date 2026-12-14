@@ -20,6 +20,7 @@ PTOAS_FLAGS = (
     "--pto-arch=a5",
     "--pto-backend=vpto",
     "--vmi-fastmath=false",
+    "--vmi-layout-max-frontier-entries=512",
 )
 # Tile operations can leave out-of-line functions before kernel_entry in the
 # caller object. Separate their sections so the linker can put the entry first;

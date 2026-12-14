@@ -115,6 +115,10 @@ void PopulateAscendLoweringPasses(const Backend&, ir::PassPipeline& pipeline,
   // still discoverable.
   pipeline.AddPass(ir::pass::SynthesizeAllReduceSignals());
   pipeline.AddPass(ir::pass::MaterializeCommDomainScopes());
+  // Collapse redundant pld.system.make_session calls now that comm
+  // domains are materialized, while the host dispatch chain built
+  // above is still the layer about to be lowered away.
+  pipeline.AddPass(ir::pass::MaterializeAsyncSessions());
   pipeline.AddPass(ir::pass::LowerHostTensorCollectives());
   pipeline.AddPass(ir::pass::MaterializeDistTensorCtx());
   pipeline.AddPass(ir::pass::Simplify());

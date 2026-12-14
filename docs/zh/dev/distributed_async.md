@@ -93,3 +93,7 @@ workspace。所有失败都是显式的；不存在静默的 SDMA/RDMA 回退。
 **兼容性。** 返回类型（`dst`）与完成保证保持稳定。容量校验不改变生成 kernel 的
 ABI；符号化的视图/槽位大小在 host orchestration 中检查。静态窗口声明现在会在编译期
 校验，因此窗口视图超出其后备分配的现有程序会被拒绝，而不是继续编译。显式 session GET 的支持范围见上文。tensor 层的显式完成和多 SGE 传输属于后续工作。
+
+## Session 复用
+
+编译器可以在同一函数中，为 engine 和来源 window 相同的后续调用复用 `pld.system.make_session` 结果——来源 window 即 session 的 context 查询自哪个 distributed tensor，因此在同一个 window 上分别发起的两次 `pld.system.get_comm_ctx(w)` 查询会共用一个 session。Session 与 peer 无关，因此一个 session 可服务发往多个 peer 的提交。此优化只删除重复构造，不移动构造位置：在分支或循环内创建的 session 仍限制在该区域中，且不会跨 lane 变化的 scope 或函数复用。每次异步提交仍会产生一个完成 event；用户须按显式 session API 契约完成每个 event。

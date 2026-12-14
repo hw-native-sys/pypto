@@ -65,12 +65,18 @@ round trips preserve the field.
 ## Position in the pipeline
 
 ```text
-... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify (final)
+... -> ExpandManualPhaseFence -> SynthesizeAllReduceSignals -> MaterializeCommDomainScopes -> MaterializeAsyncSessions -> LowerHostTensorCollectives -> MaterializeDistTensorCtx -> Simplify (final)
 ```
 
-The pass runs near the end of the default pipeline, immediately before
-[`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) and the final
-`Simplify`. None of the intervening passes between `InlineFunctions` and here
+The pass runs near the end of the default pipeline, before
+[`MaterializeAsyncSessions`](51-materialize_async_sessions.md),
+[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) and the final
+`Simplify`. `MaterializeAsyncSessions` follows immediately because it needs the
+comm domains this pass materializes to be in place; it keys on the engine and the
+originating window — the distributed tensor the session's context was queried
+from, not the context value itself — so two distinct context `Var`s denoting one
+domain are merged.
+None of the intervening passes between `InlineFunctions` and here
 touches the host_orch alloc/window/dispatch chain: host_orch is never
 tile-lowered, and L2 (chip-level) orchestrations are never inlined into L3, so
 the alloc / view / dispatch sites this pass needs are still discoverable. Running

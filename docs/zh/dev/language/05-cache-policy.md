@@ -229,8 +229,8 @@ pl.set_cache_policy(b, BYPASS)                 statement, consumed at parse
 - **参数索引只在 pass 9..11 之间有效。** 二者之间只夹着 `OutlineClusterScopes`，它不会
   改动已外提 InCore 函数的参数列表。而下游的 pass *会*改：
   [`InjectGMPipeBuffer`](../passes/27-inject_gm_pipe_buffer.md) 与
-  [`MaterializeDistTensorCtx`](../passes/52-materialize_dist_tensor_ctx.md) 追加参数，
-  [`MaterializeValidShapeSymbols`](../passes/57-materialize_valid_shape_symbols.md)
+  [`MaterializeDistTensorCtx`](../passes/53-materialize_dist_tensor_ctx.md) 追加参数，
+  [`MaterializeValidShapeSymbols`](../passes/58-materialize_valid_shape_symbols.md)
   则在*前面插入*。这正是 pass 11 转换完成后必须擦除该 attr 的原因。
 - **kwarg 是 `int` 而不是枚举。** 它沿用 `tile.store` 的 `atomic` kwarg 做法，因此
   序列化器、反序列化器、`structural_hash` 与 `structural_equal` 都无需新增枚举分支。
@@ -373,7 +373,7 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。这两条设备指令不指定 L2 策略。跨核轮询仍需显式保证访存顺序。
 
 普通读可能在 DCache 中留下副本。旁路写同一元素会更新 GM，但缓存副本可能仍是旧值。
-[InsertCommFence](../passes/56-insert_comm_fence.md) 在降级后的单个 kernel 内检查这一序列。
+[InsertCommFence](../passes/57-insert_comm_fence.md) 在降级后的单个 kernel 内检查这一序列。
 若同一核随后通过缓存再次读取该元素，编译器会报错。仅加 fence 无法使缓存副本失效。
 
 核内私有数据可统一使用普通读写。共享标志可统一使用旁路读写，并用 GM fence 保证有依赖的访存顺序。

@@ -808,6 +808,7 @@ def test_vpto_compilation_links_helpers(compiler_module, monkeypatch, tmp_path, 
         commands.append(command)
         output = Path(command[command.index("-o") + 1])
         if command[0] == "ptoas":
+            assert "--vmi-layout-max-frontier-entries=512" in command
             if "--emit-vpto-device-object" in command:
                 assert "--emit-vpto-llvm-ir" not in command
                 assert ("--vpto-fix-vfsimt-size=auto" in command) == (helper_kind == "simt_asm")

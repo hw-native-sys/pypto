@@ -258,9 +258,9 @@ Design notes that keep the chain honest:
   `OutlineClusterScopes` sits between them, and it does not mutate an outlined
   InCore param list. Downstream passes *do*:
   [`InjectGMPipeBuffer`](../passes/27-inject_gm_pipe_buffer.md) and
-  [`MaterializeDistTensorCtx`](../passes/52-materialize_dist_tensor_ctx.md)
+  [`MaterializeDistTensorCtx`](../passes/53-materialize_dist_tensor_ctx.md)
   append, and
-  [`MaterializeValidShapeSymbols`](../passes/57-materialize_valid_shape_symbols.md)
+  [`MaterializeValidShapeSymbols`](../passes/58-materialize_valid_shape_symbols.md)
   *prepends*. That is why pass 11 erases the attr after converting it.
 - **The kwarg is an `int`, not the enum.** It follows `tile.store`'s `atomic`
   kwarg, so the serializer, deserializer, `structural_hash` and
@@ -417,7 +417,7 @@ and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` se
 `pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
 
 An ordinary read can leave a copy in DCache. A bypass write to the same element updates GM
-while the copy can still hold the old value. [InsertCommFence](../passes/56-insert_comm_fence.md)
+while the copy can still hold the old value. [InsertCommFence](../passes/57-insert_comm_fence.md)
 rejects a subsequent ordinary read when it detects this sequence on the same core in one
 lowered kernel. A fence alone leaves the cached copy valid.
 

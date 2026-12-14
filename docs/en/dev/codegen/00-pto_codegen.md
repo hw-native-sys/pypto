@@ -172,7 +172,7 @@ destination as the first input, as PTOAS requires. `buffer.extract` renders as
 
 ### Shared native emission
 
-Tile and Buffer share [native metadata and formatting](../passes/58-lower_tile_to_buffer.md#shared-native-emission).
+Tile and Buffer share [native metadata and formatting](../passes/59-lower_tile_to_buffer.md#shared-native-emission).
 
 ### Class Structure
 
