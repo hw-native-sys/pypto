@@ -24,10 +24,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
+from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
-    emit_console_diagnostics,
     run_streaming_command,
     write_json_file,
     write_junit_testsuite,
@@ -133,9 +131,8 @@ def _write_model_bundle(
     out_dir: Path,
     models: Sequence[ModelSpec],
     results: Sequence[dict[str, Any]],
-    report: DiagnosticsReport,
     total_sec: float,
-) -> None:
+) -> int:
     items = [
         dict(nodeid=f"{m.script}::{m.name}", declared_skip=False, declared_skip_reason=None, markers=[])
         for m in models
@@ -143,8 +140,7 @@ def _write_model_bundle(
     write_json_file(
         out_dir / "collected.json", {"suite": suite_name, "total_collected": len(items), "items": items}
     )
-    junit_cases: list[dict[str, Any]] = []
-    slowest: list[dict[str, Any]] = []
+    junit_cases, slowest = list[dict[str, Any]](), list[dict[str, Any]]()
     for r in results:
         cls_name = r["script"][:-3].replace("/", ".")
         case: dict[str, Any] = dict(classname=cls_name, name=r["name"], time_sec=r["time_sec"])
@@ -165,14 +161,14 @@ def _write_model_bundle(
     write_timings_json(
         out_dir / "timings.json", suite_name, platform, "pr", code, slowest, total_sec=total_sec
     )
-    write_json_file(out_dir / "diagnostics.json", report.to_dict())
+    return code
 
 
 def _finalize_setup_failure(
     suite_name: str, platform: str, out_dir: Path, exc: BaseException, elapsed: float
 ) -> int:
-    msg, report = f"{type(exc).__name__}: {exc}", DiagnosticsReport(suite=suite_name)
-    report.record_failure(f"{suite_name}::setup", msg, category="infra", repo_root=_REPO_ROOT)
+    msg = f"{type(exc).__name__}: {exc}"
+    print(f"[ci:{suite_name}] Setup failed: {msg}", file=sys.stderr, flush=True)
     write_json_file(
         out_dir / "collected.json",
         {"suite": suite_name, "total_collected": 0, "items": [], "stage_error": "setup"},
@@ -181,8 +177,6 @@ def _finalize_setup_failure(
     write_timings_json(
         out_dir / "timings.json", suite_name, platform, "pr", 1, [], total_sec=elapsed, failed_stage="setup"
     )
-    write_json_file(out_dir / "diagnostics.json", report.to_dict())
-    emit_console_diagnostics(report)
     return 1
 
 
@@ -196,15 +190,10 @@ def _plan_models(args: argparse.Namespace) -> tuple[list[ModelSpec], list[tuple[
     planned = []
     for m in models:
         rel = resolve_and_verify_script(args.pypto_lib_dir, m, require_exists=not args.dry_run)
-        planned.append(
-            (
-                m,
-                rel,
-                build_task_submit_command(
-                    m, args.pypto_lib_dir, rel, task_submit_device=dev, activate_script=act
-                ),
-            )
+        cmd = build_task_submit_command(
+            m, args.pypto_lib_dir, rel, task_submit_device=dev, activate_script=act
         )
+        planned.append((m, rel, cmd))
     return models, planned
 
 
@@ -227,13 +216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         if args.dry_run:
             raise
-        return _finalize_setup_failure(
-            args.suite_name,
-            args.platform,
-            args.output_dir,
-            exc,
-            round(max(0.0, time.monotonic() - start_all), 3),
-        )
+        elapsed = round(max(0.0, time.monotonic() - start_all), 3)
+        return _finalize_setup_failure(args.suite_name, args.platform, args.output_dir, exc, elapsed)
 
     if args.dry_run:
         entries = [
@@ -254,42 +238,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 0
 
-    report, results, env = DiagnosticsReport(suite=args.suite_name), list[dict[str, Any]](), os.environ.copy()
+    results, env = list[dict[str, Any]](), os.environ.copy()
     lib_res = str(args.pypto_lib_dir.resolve())
     env["PYTHONPATH"] = f"{lib_res}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else lib_res
     try:
         for m, rel, cmd in planned:
             print(f"[ci:{args.suite_name}] Running {m.name} ({rel}, devices={m.devices})", flush=True)
             code, output, elapsed = run_streaming_command(cmd, env=env)
-            if code != 0:
-                report.record_failure(
-                    f"{rel}::{m.name}", output or f"Exited with {code}", exit_code=code, repo_root=_REPO_ROOT
-                )
             results.append(
                 dict(
                     name=m.name, script=rel, passed=code == 0, exit_code=code, time_sec=elapsed, output=output
                 )
             )
     except OSError as exc:
-        return _finalize_setup_failure(
-            args.suite_name,
-            args.platform,
-            args.output_dir,
-            exc,
-            round(max(0.0, time.monotonic() - start_all), 3),
-        )
+        elapsed = round(max(0.0, time.monotonic() - start_all), 3)
+        return _finalize_setup_failure(args.suite_name, args.platform, args.output_dir, exc, elapsed)
 
-    _write_model_bundle(
-        args.suite_name,
-        args.platform,
-        args.output_dir,
-        models,
-        results,
-        report,
-        round(max(0.0, time.monotonic() - start_all), 3),
-    )
-    emit_console_diagnostics(report)
-    return 1 if report.total_failures > 0 else 0
+    elapsed = round(max(0.0, time.monotonic() - start_all), 3)
+    return _write_model_bundle(args.suite_name, args.platform, args.output_dir, models, results, elapsed)
 
 
 if __name__ == "__main__":

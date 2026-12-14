@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Reconcile suite report bundles and render the CI Markdown coverage & root-cause dashboard."""
+"""Closed-loop CI suite coverage reconciler and Markdown dashboard renderer."""
 
 import argparse
 import json
@@ -22,18 +22,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
-    ErrorCluster,
-    WarningCluster,
-    write_json_file,
-)
+from tests.ci.bundle import write_json_file  # noqa: E402
 from tests.ci.suites import SUITES  # noqa: E402
 
 
 @dataclass
 class UndeclaredSkipRecord:
-    """One test item that skipped at runtime without a declared skip marker."""
+    """One test item or module that skipped at runtime/collection without a declared skip marker."""
 
     suite: str
     nodeid: str
@@ -45,7 +40,7 @@ class UndeclaredSkipRecord:
 
 @dataclass
 class SuiteLedger:
-    """Reconciled execution, integrity, and diagnostic metrics for a single suite."""
+    """Reconciled execution and integrity metrics for a single suite."""
 
     suite: str
     platform: str
@@ -58,8 +53,6 @@ class SuiteLedger:
     duplicate_results: int = 0
     unknown_results: int = 0
     integrity_errors: list[str] = field(default_factory=list)
-    clusters: list[ErrorCluster] = field(default_factory=list)
-    warnings: list[WarningCluster] = field(default_factory=list)
     undeclared_skips: list[UndeclaredSkipRecord] = field(default_factory=list)
 
     @property
@@ -67,10 +60,7 @@ class SuiteLedger:
         return round((self.executed_pass_xfail * 100.0) / self.collected, 1) if self.collected > 0 else 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        res = asdict(self)
-        res["coverage_pct"] = self.coverage_pct
-        res["warnings"] = [w.to_dict() for w in self.warnings]
-        return res
+        return {**asdict(self), "coverage_pct": self.coverage_pct}
 
 
 def _nodeid_to_junit_key(nodeid: str) -> tuple[str, str]:
@@ -85,7 +75,7 @@ def _nodeid_to_junit_key(nodeid: str) -> tuple[str, str]:
 
 def _has_report_files(directory: Path) -> bool:
     return directory.is_dir() and any(
-        (directory / f).is_file() for f in ("collected.json", "junit.xml", "diagnostics.json")
+        (directory / f).is_file() for f in ("collected.json", "junit.xml", "timings.json")
     )
 
 
@@ -99,7 +89,7 @@ def discover_suite_dirs(reports_dir: Path) -> dict[str, Path]:
     found: dict[str, Path] = {}
     for directory in cands:
         suite_name = directory.name
-        for meta_file in ("diagnostics.json", "timings.json", "collected.json"):
+        for meta_file in ("timings.json", "collected.json"):
             meta_path = directory / meta_file
             if meta_path.is_file():
                 try:
@@ -162,7 +152,9 @@ def _classify_junit_case(tc: ET.Element) -> tuple[str, str, bool]:
     if tc.find("failure") is not None:
         return "failure", "", prop_decl
     if (skip_el := tc.find("skipped")) is not None:
-        msg = (skip_el.attrib.get("message") or (skip_el.text or "")).strip()
+        attr_msg = (skip_el.attrib.get("message") or "").strip()
+        body_msg = (skip_el.text or "").strip()
+        msg = body_msg if (attr_msg == "collection skipped" and body_msg) else (attr_msg or body_msg)
         return ("xfail" if skip_el.attrib.get("type", "") == "pytest.xfail" else "skip"), msg, prop_decl
     return "pass", "", prop_decl
 
@@ -208,17 +200,12 @@ def _reconcile_one_suite(suite_name: str, suite_dir: Path) -> SuiteLedger:
     declared_by_nid, junit_to_nid, stage_err, col_errs = _load_collected_index(
         suite_name, suite_dir / "collected.json"
     )
-    diag = DiagnosticsReport.from_dict(
-        json.loads((suite_dir / "diagnostics.json").read_text(encoding="utf-8"))
-    )
     testcases = list(ET.parse(suite_dir / "junit.xml").getroot().iter("testcase"))
     ledger = SuiteLedger(
         suite_name,
         _resolve_platform(suite_name, suite_dir),
         collected=len(declared_by_nid),
         integrity_errors=list(col_errs),
-        clusters=list(diag.clusters),
-        warnings=list(diag.warnings),
     )
     per_nid: dict[str, list[tuple[str, str, bool]]] = {}
     for tc in testcases:
@@ -228,7 +215,7 @@ def _reconcile_one_suite(suite_name: str, suite_dir: Path) -> SuiteLedger:
             per_nid.setdefault(nid, []).append((kind, skip_msg, prop_decl))
             continue
         is_stage_err = cls_name == f"ci.{suite_name}" or (
-            (not name or bool(stage_err)) and kind in ("error", "failure")
+            (not cls_name or not name or bool(stage_err)) and kind in ("error", "failure")
         )
         if is_stage_err:
             ledger.failed += 1
@@ -242,60 +229,11 @@ def _reconcile_one_suite(suite_name: str, suite_dir: Path) -> SuiteLedger:
             ledger.integrity_errors.append(f"{suite_name}: uncollected testcase in JUnit {raw_id!r}")
 
     _reconcile_collected_items(suite_name, ledger, declared_by_nid, per_nid)
-    if diag.total_failures > 0 and ledger.failed == 0:
-        ledger.integrity_errors.append(
-            f"{suite_name}: diagnostics recorded {diag.total_failures} failure(s) with 0 failed JUnit items"
-        )
     return ledger
 
 
 def _md(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ").strip()
-
-
-def _render_errors_and_warnings(ledgers: Sequence[SuiteLedger]) -> list[str]:
-    lines = ["### 1. Clustered Error Root-Cause Table", ""]
-    all_c = sorted(
-        [(lg.suite, c) for lg in ledgers for c in lg.clusters],
-        key=lambda p: (-p[1].count, p[0], p[1].category),
-    )
-    if not all_c:
-        lines += ["No error clusters recorded across reported suites.", ""]
-    else:
-        lines.append("| Suite | Category | Root Cause Headline | Affected | Representative Item & Location |")
-        lines.append("| :--- | :--- | :--- | ---: | :--- |")
-        for s_name, c in all_c[:30]:
-            loc = f" (`{c.source_location}`)" if c.source_location else ""
-            rep = f"`{_md(c.representative_nodeid)}`{loc}"
-            lines.append(f"| `{_md(s_name)}` | `{c.category}` | {_md(c.headline)} | {c.count} | {rep} |")
-        lines.append("")
-        for s_name, c in all_c[:10]:
-            if c.sample_traceback:
-                summary = f"[{s_name}] {c.category} (x{c.count}): {_md(c.headline)}"
-                lines += [
-                    f"<details>\n<summary>{summary}</summary>\n\n```text\n{c.sample_traceback}\n```\n</details>",
-                    "",
-                ]
-
-    lines += ["### 2. Deduplicated Warning Top Table", ""]
-    merged_w: dict[tuple[str, str, int], WarningCluster] = {}
-    for lg in ledgers:
-        for w in lg.warnings:
-            key = (w.warning_type, w.file, w.line)
-            if key in merged_w:
-                merged_w[key].count += w.count
-            else:
-                merged_w[key] = WarningCluster(w.warning_type, w.file, w.line, w.count, w.sample_message)
-    ordered_w = sorted(merged_w.values(), key=lambda w: (-w.count, w.warning_type, w.file, w.line))
-    if not ordered_w:
-        return [*lines, "No actionable warnings recorded.", ""]
-    lines += ["| Warning Type | Location | Total Hits | Sample Message |", "| :--- | :--- | ---: | :--- |"]
-    for w in ordered_w[:20]:
-        lines.append(
-            f"| `{_md(w.warning_type)}` | `{_md(w.file)}:{w.line}` | {w.count} | {_md(w.sample_message)} |"
-        )
-    lines.append("")
-    return lines
 
 
 def _render_coverage_and_skips(
@@ -306,7 +244,7 @@ def _render_coverage_and_skips(
         "Declared Skip | Undeclared Runtime Skip | Failed | Missing | Coverage % |"
     )
     sep = "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    lines = ["### 3. CI Test Coverage & Omission Matrix", "", hdr, sep]
+    lines = ["### 1. CI Test Coverage & Omission Matrix", "", hdr, sep]
     for lg in ledgers:
         lines.append(
             f"| `{_md(lg.suite)}` | `{_md(lg.platform)}` | {lg.collected} | {lg.executed_pass_xfail} | "
@@ -336,7 +274,7 @@ def _render_coverage_and_skips(
         f"> [!WARNING]\n> **{len(undeclared)} test item(s) skipped at runtime "
         f"without a declared skip marker.** {note}"
     )
-    lines += ["### 4. Undeclared Runtime Skip Warning List", "", alert, ""]
+    lines += ["### 2. Undeclared Runtime Skip Warning List", "", alert, ""]
     lines += [f"- `{rec.suite}`: `{rec.nodeid}` — {_md(rec.message)}" for rec in undeclared[:50]]
     if len(undeclared) > 50:
         lines.append(f"- ... and {len(undeclared) - 50} more undeclared runtime skips in the JSON ledger.")
@@ -350,7 +288,7 @@ def _collect_suite_ledgers(
     discovered = discover_suite_dirs(reports_dir)
     expected = [s.strip() for s in expected_suites if s.strip()]
     missing_suites, ledgers = list[str](), list[SuiteLedger]()
-    req_files = ("collected.json", "junit.xml", "diagnostics.json")
+    req_files = ("collected.json", "junit.xml")
     for name in sorted(set(discovered) | set(expected)):
         if (suite_dir := discovered.get(name)) is None:
             missing_suites.append(f"{name} (report directory missing)")
@@ -376,16 +314,16 @@ def aggregate_reports(
     ledgers, missing_suites = _collect_suite_ledgers(reports_dir, expected_suites)
     undeclared = [rec for lg in ledgers for rec in lg.undeclared_skips]
     integrity_errors = [err for lg in ledgers for err in lg.integrity_errors]
-    md_lines = ["## PyPTO CI Diagnostics & Test Coverage Summary", ""]
+    md_lines = ["## PyPTO CI Test Coverage & Integrity Summary", ""]
     if missing_suites or integrity_errors:
         problems = ", ".join(f"`{_md(m)}`" for m in [*missing_suites, *integrity_errors][:25])
         md_lines += [f"> [!CAUTION]\n> **Suite report integrity violation(s):** {problems}", ""]
-    md_lines += _render_errors_and_warnings(ledgers)
     md_lines += _render_coverage_and_skips(ledgers, undeclared, strict_mode=strict_runtime_skips)
     markdown = "\n".join(md_lines).rstrip() + "\n"
     exit_code = 1 if (missing_suites or integrity_errors or (strict_runtime_skips and undeclared)) else 0
-    totals = dict(suites=len(ledgers), collected=sum(lg.collected for lg in ledgers))
-    totals.update(
+    totals = dict(
+        suites=len(ledgers),
+        collected=sum(lg.collected for lg in ledgers),
         executed_pass_xfail=sum(lg.executed_pass_xfail for lg in ledgers),
         declared_skip=sum(lg.declared_skip for lg in ledgers),
         undeclared_runtime_skip=len(undeclared),

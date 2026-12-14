@@ -24,11 +24,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
-    classify_command_failure,
+from tests.ci.bundle import (  # noqa: E402
     clear_report_bundle,
-    emit_console_diagnostics,
     run_streaming_command,
     write_json_file,
     write_single_error_junit,
@@ -113,14 +110,10 @@ def build_suite_plan(
     exec_cmd = [
         *pytest_base,
         *"-p pytest_ci_progress --tb=short -rfE".split(),
+        f"--junitxml={resolved_out / 'junit.xml'}",
+        f"--ci-collected-json={resolved_out / 'collected.json'}",
         f"--ci-suite-name={suite.name}",
     ]
-    for flag, fname in (
-        ("junitxml", "junit.xml"),
-        ("ci-collected-json", "collected.json"),
-        ("ci-diagnostics-json", "diagnostics.json"),
-    ):
-        exec_cmd.append(f"--{flag}={resolved_out / fname}")
     if has_two_phase:
         exec_cmd += [f"--prepared-cases={prepared_dir}", "--strict-case-discovery"]
     elif suite.precompile_workers > 0:
@@ -131,8 +124,6 @@ def build_suite_plan(
         exec_cmd += [
             f"--device-workers={suite.device_workers}",
             f"--cards-per-worker={suite.cards_per_worker}",
-        ]
-        exec_cmd += [
             f"--task-queue-timeout={suite.queue_timeout_sec}",
             f"--task-max-time={suite.max_time_sec}",
         ]
@@ -143,11 +134,15 @@ def build_suite_plan(
     exec_cmd.extend(merged_extra)
     stages.append(dict(stage="execute", name=suite.name, cmd=exec_cmd, shell=shlex.join(exec_cmd)))
 
-    plan: dict[str, Any] = dict(
-        suite=suite.name, tier=suite.tier, platform=suite.platform, output_dir=str(resolved_out)
+    return dict(
+        suite=suite.name,
+        tier=suite.tier,
+        platform=suite.platform,
+        output_dir=str(resolved_out),
+        requires_torch_npu=suite.requires_torch_npu,
+        env=env_overrides,
+        commands=stages,
     )
-    plan.update(requires_torch_npu=suite.requires_torch_npu, env=env_overrides, commands=stages)
-    return plan
 
 
 def _build_subprocess_env(plan_env: dict[str, str]) -> dict[str, str]:
@@ -190,51 +185,19 @@ def _ensure_artifacts_after_run(
     suite: SuiteSpec,
     out_dir: Path,
     failed_stage: str | None,
-    failed_cmd: Sequence[str] | None,
     exit_code: int,
     tail_output: str,
     stage_elapsed: float,
-) -> tuple[DiagnosticsReport, bool]:
-    """Guarantee ``collected.json``, ``junit.xml``, and ``diagnostics.json`` exist on disk."""
-    collected_path, junit_path, diag_path = (
-        out_dir / "collected.json",
-        out_dir / "junit.xml",
-        out_dir / "diagnostics.json",
-    )
+) -> None:
+    """Guarantee ``collected.json`` and ``junit.xml`` exist on disk after execution."""
+    collected_path, junit_path = out_dir / "collected.json", out_dir / "junit.xml"
     if not collected_path.is_file():
         col_payload: dict[str, Any] = {"suite": suite.name, "total_collected": 0, "items": []}
         if exit_code != 0:
             col_payload["stage_error"] = failed_stage or "execute"
         write_json_file(collected_path, col_payload)
-
-    report: DiagnosticsReport | None = None
-    if diag_path.is_file():
-        try:
-            report = DiagnosticsReport.from_dict(json.loads(diag_path.read_text(encoding="utf-8")))
-        except (OSError, ValueError, KeyError):
-            report = None
-
-    wrote_fallback = report is None or (
-        exit_code != 0 and report.total_failures == 0 and failed_cmd is not None
-    )
-    if wrote_fallback:
-        if exit_code != 0 and failed_cmd is not None:
-            nid = f"{suite.name}::{failed_stage or 'execute'}"
-            fallback = classify_command_failure(
-                suite.name, failed_cmd, exit_code, tail_output, nodeid=nid, repo_root=_REPO_ROOT
-            )
-            if report is None:
-                report = fallback
-            else:
-                report.clusters.extend(fallback.clusters)
-        else:
-            report = DiagnosticsReport(suite=suite.name)
-        write_json_file(diag_path, report.to_dict())
-
     if not junit_path.is_file() and exit_code != 0:
         _write_fallback_junit(junit_path, suite.name, failed_stage or "execute", tail_output, stage_elapsed)
-    assert report is not None
-    return report, wrote_fallback
 
 
 def format_suites_table() -> str:
@@ -276,7 +239,7 @@ def execute_suite(
     )
     env, stage_sec = _build_subprocess_env(plan["env"]), {"prebuild": 0.0, "prepare": 0.0, "execute": 0.0}
     total_start = time.monotonic()
-    exit_code, failed_stage, failed_cmd, last_out, last_elapsed = 0, None, None, "", 0.0
+    exit_code, failed_stage, last_out, last_elapsed = 0, None, "", 0.0
 
     for step in plan["commands"]:
         stage, cmd = str(step["stage"]), list(step["cmd"])
@@ -285,13 +248,11 @@ def execute_suite(
         bucket = stage if stage in stage_sec else "execute"
         stage_sec[bucket] = round(stage_sec[bucket] + elapsed, 3)
         if code != 0:
-            exit_code, failed_stage, failed_cmd, last_out, last_elapsed = code, stage, cmd, output, elapsed
+            exit_code, failed_stage, last_out, last_elapsed = code, stage, output, elapsed
             break
 
     total_sec = round(max(0.0, time.monotonic() - total_start), 3)
-    report, wrote_fallback = _ensure_artifacts_after_run(
-        suite, resolved_out, failed_stage, failed_cmd, exit_code, last_out, last_elapsed
-    )
+    _ensure_artifacts_after_run(suite, resolved_out, failed_stage, exit_code, last_out, last_elapsed)
     slowest = parse_slowest_junit_items(resolved_out / "junit.xml", limit=20)
     write_timings_json(
         resolved_out / "timings.json",
@@ -304,8 +265,6 @@ def execute_suite(
         total_sec=total_sec,
         failed_stage=failed_stage,
     )
-    if wrote_fallback:
-        emit_console_diagnostics(report)
     return exit_code
 
 

@@ -6,13 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""CI-only pytest plugin emitting grouped progress, collected inventory, and clustered diagnostics."""
+"""CI-only pytest plugin emitting grouped progress and collected inventory for coverage reconciliation."""
 
 from __future__ import annotations
 
 import os
 import sys
-import warnings
 from collections import Counter
 from collections.abc import Generator, Sequence
 from dataclasses import asdict, dataclass, field
@@ -27,12 +26,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from tests.ci.diagnostics import (  # noqa: E402
-    DiagnosticsReport,
-    format_github_annotations,
-    format_job_digest,
-    write_json_file,
-)
+from tests.ci.bundle import write_json_file  # noqa: E402
 
 _BAR_WIDTH, _HEARTBEAT_SEC = 20, 15.0
 _TRACKED_MARKERS = tuple("platforms ci_unscheduled skip skipif platform_xfail xfail dfx multi_card".split())
@@ -137,14 +131,6 @@ def _extract_item_skip_meta(item: pytest.Item) -> tuple[bool, str | None, list[s
     return False, None, found
 
 
-def _report_traceback_text(report: pytest.TestReport | pytest.CollectReport) -> str:
-    longrepr_text = getattr(report, "longreprtext", "")
-    if isinstance(longrepr_text, str) and longrepr_text.strip():
-        return longrepr_text
-    raw = getattr(report, "longrepr", None)
-    return str(raw) if raw is not None else "Test failed without traceback"
-
-
 @dataclass
 class _CollectedEntry:
     nodeid: str
@@ -188,22 +174,14 @@ class _CIWorkerMarkerPlugin:
 
 
 class _CIProgressPlugin:
-    def __init__(
-        self,
-        config: pytest.Config,
-        *,
-        collect_only: bool,
-        diagnostics_path: Path | None,
-        collected_path: Path | None,
-    ) -> None:
+    def __init__(self, config: pytest.Config, *, collect_only: bool, collected_path: Path | None) -> None:
         raw_suite = cast(Any, config).getoption("ci_suite_name", default=None) or os.environ.get(
             "PYPTO_CI_SUITE_NAME"
         )
         self._config, self._groups, self._collect_only = config, dict[str, _Group](), collect_only
-        self._diagnostics_path, self._collected_path = diagnostics_path, collected_path
+        self._collected_path = collected_path
         self._suite_name = (str(raw_suite).strip() if raw_suite else "") or "pytest"
-        self._diagnostics = DiagnosticsReport(suite=self._suite_name)
-        self._collected, self._failed_recorded = dict[str, _CollectedEntry](), set[str]()
+        self._collected = dict[str, _CollectedEntry]()
         self._recorded = self._in_summary = False
         self._total = self._done_groups = 0
         self._start = self._last_emit = _monotonic()
@@ -250,11 +228,8 @@ class _CIProgressPlugin:
         self._record_ids(ids)
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
-        if report.failed:
-            nid = report.nodeid or "<collection>"
-            if nid not in self._failed_recorded:
-                self._failed_recorded.add(nid)
-                self._diagnostics.record_failure(nid, _report_traceback_text(report), repo_root=_REPO_ROOT)
+        if report.skipped and report.nodeid:
+            self._collected.setdefault(report.nodeid, _CollectedEntry(nodeid=report.nodeid))
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_report_teststatus(
@@ -280,13 +255,6 @@ class _CIProgressPlugin:
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
         self._sync_report_meta(report)
-        if report.failed:
-            key = report.nodeid if report.when in ("setup", "call") else f"{report.nodeid}::teardown"
-            if key not in self._failed_recorded:
-                self._failed_recorded.add(key)
-                self._diagnostics.record_failure(
-                    report.nodeid, _report_traceback_text(report), repo_root=_REPO_ROOT
-                )
         if self._collect_only:
             return
         now, nid, gname = _monotonic(), report.nodeid, _group_name(report.nodeid)
@@ -296,10 +264,8 @@ class _CIProgressPlugin:
             if report.failed:
                 is_setup = report.when == "setup"
                 grp.outcomes[nid] = "err" if is_setup else "fail"
-                self._emit(
-                    f"{'ERROR ' if is_setup else 'FAILED'} [{gname}] {nid}{' (setup)' if is_setup else ''}",
-                    red=True,
-                )
+                label, suffix = ("ERROR ", " (setup)") if is_setup else ("FAILED", "")
+                self._emit(f"{label} [{gname}] {nid}{suffix}", red=True)
             elif report.skipped:
                 grp.outcomes[nid] = "xfail" if hasattr(report, "wasxfail") else "skip"
             elif report.when == "call" and report.passed:
@@ -334,22 +300,6 @@ class _CIProgressPlugin:
             prefix = f"[{'.' * gw}/{num_g:>{gw}}] {bar} {pct:3d}%  {'running...':<{nw}}"
             self._emit(f"{prefix}  {_counts_str(agg)}  ({now - self._start:.1f}s)")
 
-    def pytest_warning_recorded(
-        self,
-        warning_message: warnings.WarningMessage,
-        when: str,
-        nodeid: str,
-        location: tuple[str, int, str] | None,
-    ) -> None:
-        del when, nodeid
-        cat = getattr(warning_message, "category", None)
-        w_type = cat.__name__ if isinstance(cat, type) else "Warning"
-        w_file = str(warning_message.filename or (location[0] if location else "<unknown>"))
-        w_line = int(warning_message.lineno or (location[1] if location else 0))
-        self._diagnostics.record_warning(
-            w_type, w_file, w_line, str(warning_message.message), repo_root=_REPO_ROOT
-        )
-
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         del session, exitstatus
         if self._collected_path is not None:
@@ -358,17 +308,6 @@ class _CIProgressPlugin:
                 self._collected_path,
                 {"suite": self._suite_name, "total_collected": len(ordered), "items": ordered},
             )
-        if self._diagnostics_path is not None:
-            write_json_file(self._diagnostics_path, self._diagnostics.to_dict())
-        if self._diagnostics.total_failures > 0 or (
-            self._diagnostics_path is not None and not self._collect_only
-        ):
-            for line in format_job_digest(self._diagnostics).splitlines():
-                self._emit(line)
-            if os.environ.get("GITHUB_ACTIONS") == "true" and self._diagnostics.total_failures > 0:
-                if annotations := format_github_annotations(self._diagnostics):
-                    sys.stdout.write(annotations + "\n")
-                    sys.stdout.flush()
 
     @pytest.hookimpl(tryfirst=True, wrapper=True)
     def pytest_terminal_summary(
@@ -390,24 +329,17 @@ class _CIProgressPlugin:
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    group = parser.getgroup("ci-progress", "CI progress and structured diagnostics")
-    group.addoption("--ci-diagnostics-json", action="store", default=None, dest="ci_diagnostics_json")
+    group = parser.getgroup("ci-progress", "CI progress and collected inventory")
     group.addoption("--ci-collected-json", action="store", default=None, dest="ci_collected_json")
     group.addoption("--ci-suite-name", action="store", default=None, dest="ci_suite_name")
 
 
 def pytest_configure(config: pytest.Config) -> None:
     collect_only = bool(cast(Any, config).getoption("collectonly", default=False))
-    diagnostics_path = _resolve_opt_path(config, "ci_diagnostics_json", "PYPTO_CI_DIAGNOSTICS_JSON")
     collected_path = _resolve_opt_path(config, "ci_collected_json", "PYPTO_CI_COLLECTED_JSON")
     if hasattr(config, "workerinput"):
-        if (diagnostics_path is not None or collected_path is not None) and not collect_only:
+        if collected_path is not None and not collect_only:
             config.pluginmanager.register(_CIWorkerMarkerPlugin(), "_ci_progress_worker")
-    elif not collect_only or diagnostics_path is not None or collected_path is not None:
-        plugin = _CIProgressPlugin(
-            config,
-            collect_only=collect_only,
-            diagnostics_path=diagnostics_path,
-            collected_path=collected_path,
-        )
+    elif not collect_only or collected_path is not None:
+        plugin = _CIProgressPlugin(config, collect_only=collect_only, collected_path=collected_path)
         config.pluginmanager.register(plugin, "_ci_progress")

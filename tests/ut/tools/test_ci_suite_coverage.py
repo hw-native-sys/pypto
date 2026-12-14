@@ -6,10 +6,13 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Unit tests for declarative CI suites, suite drivers, and static CI coverage gate."""
+"""Unit tests for declarative CI suites, suite drivers, static coverage gate, and closed-loop reconciler."""
 
 import json
+import os
+import subprocess
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
@@ -18,7 +21,8 @@ ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tests.ci import run_pypto_lib_models, run_suite  # noqa: E402
+from tests.ci import aggregate_test_coverage, run_pypto_lib_models, run_suite  # noqa: E402
+from tests.ci.bundle import sanitize_xml_text  # noqa: E402
 from tests.ci.suites import SUITES, SuiteSpec  # noqa: E402
 from tests.lint import check_ci_suite_coverage as coverage_gate  # noqa: E402
 
@@ -57,11 +61,9 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
         "@st.cases(pytest.param(1, marks=pytest.mark.platforms('a5')))\n"
         "def test_intersected_dims(mode):\n    pass\n",
     )
-    # Multi-dimension intersection: unmarked `mode` x A5-only `cases` yields only A5 obligation.
     st_a5_only_suites = {k: v for k, v in suites.items() if k != "st-a2a3"}
     assert coverage_gate.check_suite_coverage(tmp_path, suites=st_a5_only_suites, baseline=frozenset()) == []
 
-    # Named platform parameter list (`_A5_PLATFORMS`) and param-mark typo detection.
     param_file = tmp_path / "tests/st/runtime/test_param_plats.py"
     _write(
         param_file,
@@ -87,7 +89,6 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
     assert any("unresolvable platform expression 'dynamic_platforms()'" in e for e in errs)
     param_file.unlink()
 
-    # Duplicate scheduling and stale baseline checks.
     dup_suites = {
         **st_a5_only_suites,
         "st-a5-dup": SuiteSpec(name="st-a5-dup", tier="pr", platform="a5", targets=("tests/st",)),
@@ -102,9 +103,14 @@ def test_coverage_gate_validates_orphans_platform_params_dimensions_and_row_exem
     assert any("LEGACY_UNSCHEDULED_BASELINE grew to 1 entries (max: 0)" in e for e in errs)
 
 
-def test_suite_and_model_drivers_list_dry_run_and_device_validation(
+def test_suite_and_model_drivers_list_dry_run_xml_sanitization_and_setup_invalidation(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
+    assert sanitize_xml_text("\x1b[31mboom\x00\x0c\x1b[0m") == "boom"
+    junit_path = tmp_path / "fallback.xml"
+    run_suite._write_fallback_junit(junit_path, "ut-host", "prepare", "\x1b[31mfatal\x00\x1b[0m", 1.2)
+    assert ET.parse(junit_path).getroot().tag == "testsuite"
+
     assert run_suite.main(["--list"]) == 0
     listed = capsys.readouterr().out
     assert "st-a2a3-isolated" in listed and "st-a2a3-torch-npu" in listed
@@ -131,3 +137,94 @@ def test_suite_and_model_drivers_list_dry_run_and_device_validation(
     _write(fake_lib / "models/qwen3_14b/decode_fwd.py", "# ci: devices=4\nprint('hi')\n")
     with pytest.raises(ValueError, match="declares '# ci: devices=4'"):
         run_pypto_lib_models.main(["--pypto-lib-dir", str(fake_lib), "--dry-run"])
+
+    model_out = tmp_path / "model-reports"
+    _write(model_out / "junit.xml", '<testsuite tests="1" failures="0" errors="0"/>\n')
+    _write(model_out / "collected.json", '{"suite": "pypto-lib-models", "total_collected": 1, "items": []}\n')
+    rc = run_pypto_lib_models.main(
+        ["--pypto-lib-dir", str(tmp_path / "missing-lib"), "--output-dir", str(model_out)]
+    )
+    assert rc == 1
+    _, model_ledger, model_rc = aggregate_test_coverage.aggregate_reports(model_out)
+    assert model_rc == 1 and model_ledger["totals"]["failed"] == 1
+    assert model_ledger["suites"][0]["coverage_pct"] == 0.0
+
+
+def test_pytest_plugin_and_closed_loop_reconciler_handle_collection_skips_and_integrity(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path / "pkg/test_sample.py",
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('tag', ['a::b'])\n"
+        "@pytest.mark.skip(reason='declared limitation')\n"
+        "def test_declared_skip(tag):\n    pass\n\n"
+        "@pytest.mark.skipif(False, reason='inactive skipif')\n"
+        "def test_inactive_skipif_with_body_skip():\n"
+        "    pytest.skip('xfail pending backend support')\n\n"
+        "def test_pass():\n    assert True\n",
+    )
+    _write(
+        tmp_path / "pkg/test_mod_skip.py",
+        "import pytest\npytest.importorskip('nonexistent_optional_dep_xyz')\ndef test_never():\n    pass\n",
+    )
+    suite_dir = tmp_path / "reports" / "sample-suite"
+    env = os.environ.copy()
+    scripts_path = f"{ROOT / '.github' / 'scripts'}:{ROOT}"
+    env["PYTHONPATH"] = f"{scripts_path}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else scripts_path
+
+    res = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(tmp_path / "pkg"),
+            f"--confcutdir={tmp_path}",
+            "-o",
+            "addopts=",
+            "-p",
+            "pytest_ci_progress",
+            f"--junitxml={suite_dir / 'junit.xml'}",
+            f"--ci-collected-json={suite_dir / 'collected.json'}",
+            "--ci-suite-name=sample-suite",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0
+    _, ledger, code_warn = aggregate_test_coverage.aggregate_reports(
+        tmp_path / "reports", expected_suites=("sample-suite",), strict_runtime_skips=False
+    )
+    assert code_warn == 0
+    assert ledger["totals"]["executed_pass_xfail"] == 1
+    assert ledger["totals"]["declared_skip"] == 1
+    assert ledger["totals"]["undeclared_runtime_skip"] == 2
+    _, _, code_strict = aggregate_test_coverage.aggregate_reports(
+        tmp_path / "reports", expected_suites=("sample-suite",), strict_runtime_skips=True
+    )
+    assert code_strict == 1
+
+    # Integrity checks: empty directory, missing execution results, and duplicate masking.
+    empty_md, _, empty_rc = aggregate_test_coverage.aggregate_reports(tmp_path / "empty")
+    assert empty_rc == 1 and "0.0%" in empty_md
+
+    sdir = tmp_path / "partial" / "s1"
+    items = [
+        {"nodeid": f"tests/ut/test_x.py::test_{i}", "declared_skip": False, "markers": []} for i in range(6)
+    ]
+    _write(sdir / "collected.json", json.dumps({"suite": "s1", "total_collected": 6, "items": items}))
+    _write(sdir / "junit.xml", '<testsuite name="s1" tests="0"/>')
+    _, led0, rc0 = aggregate_test_coverage.aggregate_reports(tmp_path / "partial")
+    assert rc0 == 1 and led0["totals"]["missing_results"] == 6 and led0["suites"][0]["coverage_pct"] == 0.0
+
+    cases_xml = "".join(
+        f'<testcase classname="tests.ut.test_x" name="test_{i}"/>' for i in (0, 0, 1, 2, 3, 4)
+    )
+    _write(sdir / "junit.xml", f'<testsuite name="s1" tests="6">{cases_xml}</testsuite>')
+    _, led_dup, rc_dup = aggregate_test_coverage.aggregate_reports(tmp_path / "partial")
+    assert rc_dup == 1 and led_dup["totals"]["executed_pass_xfail"] == 5
+    assert led_dup["totals"]["duplicate_results"] == 1 and led_dup["totals"]["missing_results"] == 1
+    assert led_dup["suites"][0]["coverage_pct"] == 83.3
