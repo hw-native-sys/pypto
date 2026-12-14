@@ -48,9 +48,11 @@ _GENERIC_WRAPPER_RE = re.compile(
 )
 _SNIPPET_LINE_RE = re.compile(r"^\d*\s*\|")
 _EPHEMERAL_LOC_RE = re.compile(r"(?:<TMP(?:_PYTEST)?>|<EPHEMERAL_DIR>|build_output/<RUN>|<stdin>)(?::\d+)+")
+_CASE_PREFIX_RE = re.compile(r"^(AssertionError:\s+)\S+(\s+failed:\s+)")
 _INFRA_RE = re.compile(
     r"\btask-submit\b[^\n]*(?:timed out|(?<![-\w])timeout\b|failed|cannot start)"
-    r"|timed out waiting for device|timed out after \d+s|\bqueue timeout\b"
+    r"|timed out waiting for device|timed out after \d+s|\bqueue (?:wait timed out|timeout)\b"
+    r"|killed by task-submit watchdog"
     r"|\bSIG(?:KILL|TERM)\b|\bexit (?:code|status) (?:137|143)\b"
     r"|\b(?:507018|507033|halMemCtl|EACCES)\b|\b(?:ACL|DRV)_ERROR\w*"
     r"|DEVICE_ID is empty|simpler_init failed|force_reset_device|aclrtSetDevice|Cannot probe VF device",
@@ -210,6 +212,15 @@ def classify_error_category(text: str, *, exit_code: int | None = None) -> str:
     return "compile" if _COMPILE_RE.search(evidence) else "assertion"
 
 
+def _scrub_case_identity(text: str, nodeid: str | None) -> str:
+    out = _CASE_PREFIX_RE.sub(r"\1<CASE>\2", text)
+    if nodeid and nodeid.endswith("]") and "[" in nodeid:
+        param_id = nodeid[nodeid.find("[") + 1 : -1]
+        if param_id:
+            out = out.replace(param_id, "<CASE>")
+    return out
+
+
 def normalize_error_signature(
     traceback_text: str,
     *,
@@ -217,12 +228,13 @@ def normalize_error_signature(
     repo_root: Path | None = None,
     source_location: str | None = None,
     headline: str | None = None,
+    nodeid: str | None = None,
 ) -> str:
     """Compute a stable root-cause fingerprint across parametrized runs and temp dirs."""
     cat = category or classify_error_category(traceback_text)
     loc = extract_source_location(traceback_text, repo_root) if source_location is None else source_location
-    head = extract_headline(traceback_text) if headline is None else headline
-    detail = _extract_diagnostic_detail(traceback_text, category=cat)
+    head = _scrub_case_identity(extract_headline(traceback_text) if headline is None else headline, nodeid)
+    detail = _scrub_case_identity(_extract_diagnostic_detail(traceback_text, category=cat), nodeid)
     raw = f"{cat}|{loc}|{head}|{detail}" if detail else f"{cat}|{loc}|{head}"
     return f"{cat}:{hashlib.sha1(raw.encode('utf-8')).hexdigest()[:12]}"
 
@@ -314,7 +326,12 @@ class DiagnosticsReport:
         loc = extract_source_location(traceback_text, repo_root)
         head = extract_headline(traceback_text)
         sig = normalize_error_signature(
-            traceback_text, category=cat, repo_root=repo_root, source_location=loc, headline=head
+            traceback_text,
+            category=cat,
+            repo_root=repo_root,
+            source_location=loc,
+            headline=head,
+            nodeid=nodeid,
         )
         if (existing := self._cluster_index.get(sig)) is not None:
             existing.count += 1

@@ -33,6 +33,10 @@ if TYPE_CHECKING:
         write_json_file,
     )
 else:
+    # Load by file path to avoid PEP 420 shadowing by installed `tests` packages;
+    # register in `sys.modules` before `exec` so `@dataclass` resolves `__module__`;
+    # compile with `annotations.compiler_flag` so `.github/scripts/` stays importable
+    # on Python 3.8/3.9 CI hosts without `from __future__` inside `tests/ci/`.
     _DIAG_PATH = _REPO_ROOT / "tests" / "ci" / "diagnostics.py"
     _DIAG_MOD = types.ModuleType("_pypto_ci_diagnostics")
     _DIAG_MOD.__file__ = str(_DIAG_PATH)

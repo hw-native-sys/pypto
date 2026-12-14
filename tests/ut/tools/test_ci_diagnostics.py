@@ -55,6 +55,10 @@ def test_eighty_parametrized_failures_collapse_into_one_root_cause_cluster() -> 
 
 def test_five_category_classification_warnings_and_linear_normalization() -> None:
     assert classify_error_category("aclrtSynchronizeStream failed: 507018") == "infra"
+    assert classify_error_category("Borrowed-card queue wait timed out (task-submit --timeout)") == "infra"
+    assert (
+        classify_error_category("Execution killed by task-submit watchdog (--max-time exceeded)") == "infra"
+    )
     assert classify_error_category("killed by watchdog", exit_code=137) == "infra"
     assert classify_error_category("ptoas exited with status 1: invalid operand") == "compile"
     assert classify_error_category("g++: error: unrecognized command-line option") == "compile"
@@ -108,6 +112,15 @@ def test_five_category_classification_warnings_and_linear_normalization() -> Non
             "E   RuntimeError: Compilation failed",
         )
     assert len(shared_compile.clusters) == 1 and shared_compile.clusters[0].count == 2
+
+    case_rep = DiagnosticsReport(suite="st-cases")
+    for idx in range(3):
+        case_rep.record_failure(
+            f"tests/st/test_op.py::test_op[case_{idx}]",
+            f"tests/st/harness/st.py:276: in assert_passed\n"
+            f"E   AssertionError: case_{idx} failed: aclrtSetDevice(0) failed: 507018",
+        )
+    assert len(case_rep.clusters) == 1 and case_rep.clusters[0].category == "infra"
 
     report = DiagnosticsReport(suite="ut-host")
     for idx in range(3):
