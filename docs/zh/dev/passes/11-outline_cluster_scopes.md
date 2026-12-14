@@ -50,6 +50,11 @@ tensor 输出经由参数回写，外提的 Group/Spmd 函数就返回自身参�
 部分配的输出保留其 SSA 值。这维持 `ReturnParamsExplicit` 不变量，使编排代
 码生成按指针同一性建立返回值到实参的映射。
 
+Group 和 Spmd 包装函数也遵循[捕获与回写规则](10-outline_incore_scopes.md)。
+例如，包装函数写入 `(scratch, a, b)`，作用域外只使用 `a` 和 `b` 时，函数仍返回
+三个参数。调用方提取位置 1 和 2 的结果。`Submit` 的任务 ID 位于位置 3。
+调用方无需为未使用的 scratch 赋值。
+
 ## 示例
 
 **之前**：

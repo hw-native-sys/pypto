@@ -47,8 +47,8 @@ program_outlined = outline_pass(program)
    defined inside, used outside) — after the scalar-output hoist below has removed
    the Scalars the caller can compute for itself
 4. **Create Function**: Extract scope body into new `Function(scope_type=InCore)` with:
-   - Parameters = input variables
-   - Returns = output variables
+   - Parameters = captures in the direction order described below
+   - Returns = all writable tensors for proven writebacks, otherwise the original results
    - Body = scope body
 5. **Replace Scope**: Replace `InCoreScopeStmt` with:
    - Call to outlined function with input arguments
@@ -265,13 +265,20 @@ are traced via the shared `return_lineage` utility. Kernel-allocated outputs
 keep their SSA value. This makes the return→param mapping a pointer-identity
 lookup for orchestration codegen (`ReturnParamsExplicit` invariant).
 
-For a generated InCore function, when every returned value is a tensor that
-uniquely resolves to a distinct captured `Out`/`InOut` parameter, the outliner
-orders returns, return types, and caller projections together by parameter
-order. An `IfStmt` result resolves only when all branches agree. Otherwise —
-including fresh, scalar, ambiguous, untraceable, or duplicate outputs — the
-original contract is preserved, so SSA order never becomes a guessed
-Out-writeback ABI.
+Generated InCore, Group and Spmd functions group tensor captures in
+`In`, `InOut`, `Out` order. First use determines the order within each group.
+Scalars keep their positions. If grouping would place a tensor before a
+parameter named in its shape, such as `view` before `state` in
+`view: pl.Tensor[[pl.tensor.dim(state, 0)], pl.FP32]`, the outliner keeps
+the original capture order so the signature can be parsed. The final order
+determines call arguments and indices for cache policies and direction overrides.
+
+When every exported value resolves to a distinct writable tensor parameter,
+the function returns **all** writable tensor parameters in declaration order.
+An InCore `IfStmt` result requires agreement across branches. The caller
+projects only the slots it uses, even when a single live value occupies a
+later tuple slot. A scope with no exports stays void. Fresh, scalar, ambiguous,
+untraceable or duplicate results preserve the original result count and order.
 
 **Caller result types**: return types on the generated Call or Submit substitute the outlined function's fresh parameters with the actual caller arguments. Dynamic shape/view expressions must refer to caller variables, including inside tuple results; callee signatures keep their own parameter identities.
 

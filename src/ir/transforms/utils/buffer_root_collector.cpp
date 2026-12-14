@@ -189,8 +189,8 @@ void BufferRootCollector::VisitStmt_(const AssignStmtPtr& assign) {
     } else if (!IsBuiltinOp(op_name)) {
       if (As<TupleType>(call->GetType())) {
         TupleOutputRoots tuple;
-        // An outlined wrapper may omit scratch outputs (#3824). Keep the call
-        // so each projection uses its returned parameter, even for fusion.
+        // Lowering can add writable scratch without a return slot (#3824).
+        // Keep the call so each projection uses its actual returned parameter.
         tuple.call = call;
         if (follow_reshape_) {
           // Collect a single fallback for all projections. The return type's
