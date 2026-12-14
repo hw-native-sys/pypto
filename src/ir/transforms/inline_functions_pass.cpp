@@ -1199,7 +1199,9 @@ class InlineCallsMutator : public IRMutator {
     //          it at every use, inside the callee's `pl.spmd` / `pl.pipeline` /
     //          `pl.at` bodies, moving the view from the call site into the
     //          outlined kernel.
-    //      Read-only scalar and constant args stay substituted, so shape
+    //        * A computed TaskId. Scope dependency lists hold Vars, so bind
+    //          the producer once even when multiple scopes depend on it.
+    //      Other read-only scalar and constant args stay substituted, so shape
     //      expressions that read a param keep folding to the caller's value.
     //    - Dynamic dimensions in parameter types → actual argument dimensions,
     //      using the same binding rules as cross-function return-type deduction.
@@ -1218,6 +1220,9 @@ class InlineCallsMutator : public IRMutator {
       const bool rebound = bindings.rebound.count(param.get()) > 0;
       const bool computed_shaped =
           As<Call>(actual) && actual_type && (AsTensorTypeLike(actual_type) || As<TileType>(actual_type));
+      const auto scalar_type = As<ScalarType>(actual_type);
+      const bool computed_task_id =
+          scalar_type && scalar_type->dtype_ == DataType::TASK_ID && !AsVarLike(actual);
       // Scalar value rebinding and shaped-handle rebinding stay callee-local.
       // Direction alone cannot classify the latter: @pl.jit.inline strips
       // Out/InOut, and even an explicitly annotated output can be rebound to
@@ -1230,7 +1235,7 @@ class InlineCallsMutator : public IRMutator {
       const bool shaped_value_rebind = (AsTensorTypeLike(param_type) || As<TileType>(param_type)) &&
                                        bindings.local_bindings.count(param.get()) > 0;
       const bool pass_by_value_rebind = scalar_value_rebind || shaped_value_rebind;
-      if ((rebound && (!assignable || pass_by_value_rebind)) || computed_shaped) {
+      if ((rebound && (!assignable || pass_by_value_rebind)) || computed_shaped || computed_task_id) {
         INTERNAL_CHECK_SPAN(actual_type, actual->span_)
             << "Internal error: argument bound at the call site for inline parameter '" << param->name_hint_
             << "' of '" << callee->name_ << "' has no type";
