@@ -428,7 +428,7 @@ def allreduce(
     op: ReduceOp = ReduceOp.Sum,
     *,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: int | Expr = 1,
     span: Span | None = None,
 ) -> Call: ...
 
@@ -463,6 +463,9 @@ def allreduce(
     turns CHIP mesh and ring calls into one AIV task per call with
     ``core_num`` blocks per rank. CHIP ring requires FP32 Sum and a static
     ``[2*(P-1)+1, P*S]`` signal for ``2 <= P <= 16`` ranks and ``S >= core_num``.
+    With an explicit signal, CHIP accepts a runtime integer scalar for
+    ``core_num``. This is a third SSA operand so passes can track its uses.
+    Python integers retain the static ``core_num`` keyword representation.
     Host-level allreduce is lowered by LowerHostTensorCollectives after signal
     synthesis and comm-domain materialization. Any symbolic target or
     partial-valid extent that survives lowering must be runtime-bound by a
@@ -470,14 +473,6 @@ def allreduce(
     type-metadata-only symbol is rejected during PTO codegen. A fully dynamic
     physical target dimension is bound from that tensor parameter.
     """
-    if not isinstance(core_num, int) or isinstance(core_num, bool):
-        raise TypeError(
-            "pld.tensor.allreduce core_num must be a positive compile-time int, "
-            f"got {type(core_num).__name__}"
-        )
-    if core_num <= 0:
-        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
-
     actual_span = _get_span_or_capture(span, frame_offset=1)
     if signal is _ALLREDUCE_SIGNAL_MISSING:
         args = [target]
@@ -489,6 +484,19 @@ def allreduce(
         args = [target, signal]
     else:
         raise TypeError(f"pld.tensor.allreduce signal must be an Expr, got {type(signal).__name__}")
+    if isinstance(core_num, Expr):
+        if len(args) != 2:
+            raise ValueError("pld.tensor.allreduce with a runtime core_num requires an explicit CHIP signal")
+        return _ir_core.create_op_call(
+            "pld.tensor.allreduce", [*args, core_num], {"op": int(op), "mode": mode}, actual_span
+        )
+    if not isinstance(core_num, int) or isinstance(core_num, bool):
+        raise TypeError(
+            "pld.tensor.allreduce core_num must be a positive compile-time int or a CHIP integer scalar, "
+            f"got {type(core_num).__name__}"
+        )
+    if core_num <= 0:
+        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
     return _ir_core.create_op_call(
         "pld.tensor.allreduce",
         args,

@@ -26,6 +26,7 @@
  *
  *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
  *
+ * A dynamic CHIP core_num is a third operand instead of an integer kwarg.
  * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
  * HOST and CHIP ring support FP32 Sum only. CHIP ring reserves one group of
  * P signal columns per block in each of 2*(P-1)+1 rows for P ranks.
@@ -63,6 +64,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -72,9 +74,8 @@ namespace {
 
 TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  CHECK(args.size() == 1 || args.size() == 2)
-      << "pld.tensor.allreduce requires 1 or 2 positional arguments (target[, signal]), but got "
-      << args.size();
+  CHECK(!args.empty() && args.size() <= 3)
+      << "pld.tensor.allreduce expects target[, signal[, runtime core_num]], got " << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
     CHECK(args[i]) << "pld.tensor.allreduce positional argument #" << i << " must not be null";
   }
@@ -86,7 +87,7 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
   CHECK(target_type->dtype_ == DataType::FP16 || target_type->dtype_ == DataType::FP32)
       << "pld.tensor.allreduce target dtype must be FP16 or FP32, got " << target_type->dtype_.ToString();
 
-  if (args.size() == 2) {
+  if (args.size() >= 2) {
     auto signal_type = As<DistributedTensorType>(args[1]->GetType());
     CHECK(signal_type) << "pld.tensor.allreduce signal must be a DistributedTensor (window-bound), "
                           "got "
@@ -102,8 +103,21 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
   CHECK(op_value >= static_cast<int>(ReduceOp::kSum) && op_value <= static_cast<int>(ReduceOp::kProd))
       << "pld.tensor.allreduce op must be ReduceOp.Sum, Max, Min, or Prod (got int " << op_value << ")";
 
-  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.allreduce");
-  CHECK(core_num > 0) << "pld.tensor.allreduce core_num must be positive, got " << core_num;
+  if (args.size() == 3) {
+    // A scalar used by CHIP orchestration must participate in SSA rewriting.
+    // Do not allow two competing sources of the same launch width.
+    for (const auto& kwarg : kwargs) {
+      CHECK(kwarg.first != "core_num") << "pld.tensor.allreduce received core_num twice";
+    }
+    const auto width = As<ScalarType>(args[2]->GetType());
+    CHECK(width && width->dtype_.IsInt()) << "pld.tensor.allreduce core_num must be an integer Scalar";
+    if (auto count = As<ConstInt>(args[2])) {
+      CHECK(count->value_ > 0) << "pld.tensor.allreduce core_num must be positive, got " << count->value_;
+    }
+  } else {
+    const auto width = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.allreduce");
+    CHECK(width > 0) << "pld.tensor.allreduce core_num must be positive, got " << width;
+  }
 
   // Result type: same DistributedTensorType as the input target (in-place
   // reduce — the same view holds the reduced value on every rank). Preserve
@@ -128,6 +142,7 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
     .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")
+    .add_argument("runtime_core_num", "Optional integer scalar launch width for CHIP orchestration")
     .set_attr<int>("op")
     .set_attr<std::string>("mode")
     .set_attr<int>("core_num")

@@ -317,6 +317,41 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
     assert ".launch_spec.set_require_sync_start(true)" in orch
 
 
+@pytest.mark.parametrize(("mode", "rows", "cols"), [("mesh", 2, 4), ("ring", 3, 8)])
+def test_dynamic_allreduce_checks_width_before_launch(tmp_path, mode, rows, cols):
+    @pl.program
+    class DynamicLaunch:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[rows, cols], pl.INT32]],
+            width: pl.Scalar[pl.INT64],
+        ):
+            data = pld.tensor.allreduce(data, signal, mode=mode, core_num=width + 1)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, requested: pl.Tensor[[1], pl.INT64]):
+            width = pl.read(requested, [0])
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            signal_buf = pld.alloc_window_buffer(rows * cols * pl.INT32.get_byte())
+            for r in pl.range(pld.world_size()):
+                data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
+                self.chip_pipeline(data, signal, width, worker=r)
+
+    result = _compile(DynamicLaunch, tmp_path, mode)
+    orch = _chip_orchestration_sources(result.output_dir)
+    # An invalid width must report an error before any narrow launch-spec
+    # conversion. It cannot become a generic SPMD no-op on this rank.
+    assert "params_t0_allreduce_cores < 1 || params_t0_allreduce_cores > 4" in orch
+    guard = orch.index('rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "pld.tensor.allreduce')
+    launch = orch.index(".launch_spec.set_block_num(params_t0_allreduce_cores)")
+    sync = orch.index(".launch_spec.set_require_sync_start(true)")
+    assert guard < launch < sync < orch.index("rt_submit_aiv_task(")
+    assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
+
+
 def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):
     """``core_num=2`` over two ranks launches a two-block, sync-start gang.
 

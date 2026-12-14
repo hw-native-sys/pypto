@@ -83,6 +83,8 @@ ExprPtr LowerTensorRingAllReduceRule(const CallPtr& call, const std::vector<Expr
 
 ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>& args, LoweringBuilder& b) {
   const Span& span = call->span_;
+  CHECK_SPAN(args.size() != 3, span)
+      << "InCore pld.tensor.allreduce requires core_num=1. Use CHIP orchestration for runtime widths";
   // Host-orchestrator calls may omit the signal and get one synthesized before
   // host collective lowering. InCore/composite lowering keeps the old explicit
   // signal contract so users get a direct error instead of an internal assert.

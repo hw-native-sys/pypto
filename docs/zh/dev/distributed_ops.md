@@ -553,7 +553,7 @@ variant 混入。暂不支持在 `host_orch` 的 `for`/`while` 循环内调用�
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INDEX] = 1) -> DistributedTensorType(src)
 ```
 
 InCore 路径将完全有效的 packed mesh 目标视为一个逻辑 `[1, N]` 线性流，并按最大
@@ -619,7 +619,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | 约束 | 规则 |
 | ---- | ---- |
-| 取值 | 编译期正整数，默认 `1`（与既有行为一致） |
+| 取值 | Python 正整数（默认 `1`）。CHIP 也支持[运行时 `Scalar[INDEX]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
 | 调度 | HOST mesh 和 CHIP 的两种模式均支持多核。HOST ring 要求 `core_num == 1` |
 | 容量 | 不超过 backend 的 AIV 核数（经 `rt_submit_aiv_task` 提交，一个 block 对应一个 AIV 核） |
 | InCore | 必须保持 `1`。InCore collective 是单 block 的；位于多 block `pl.spmd` launch 中的会被 `LowerCompositeOps` 拒绝。位于 launch wrapper 函数体（被 launch 的 kernel 之外）的集合通信无论宽度为何（包括 `1`）都会被拒绝，因为 codegen 只发出 wrapper 的内层调用 |

@@ -14,6 +14,10 @@ NormalizeStmtStructure 后，它是默认流水线的第 **42** 个执行项；
 因此 `remaining > 0` 对 `((remaining + 15) // 16) * 4` 的正数证明
 在 Simplify 删除冗余保护后仍可用于 codegen 检查。
 
+带有 `allreduce_core_limit` 的 [CHIP AllReduce](44-lower_l2_tensor_collectives.md#allreduce-launch-width)
+调用保留运行时宽度，不生成空分支。跳过任意 rank 都可能导致集合通信死锁，
+因此编排代码会在提交前检查宽度，并对超出范围的值报告 `SIMPLER_ERROR_INVALID_ARGS`。
+
 ## 输出契约
 
 每个 Tensor Out/InOut 参数都必须具有调用方提供的实参，即使它没有返回或

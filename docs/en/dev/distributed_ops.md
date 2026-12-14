@@ -650,7 +650,7 @@ reusable across sequential calls, and InCore calls support rank-uniform loops.
 
 ```text
 pld.tensor.allreduce(src, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
-pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int = 1) -> DistributedTensorType(src)
+pld.tensor.allreduce(src, signal, *, op: ReduceOp = ReduceOp.Sum, mode: str = "mesh", core_num: int | Scalar[INDEX] = 1) -> DistributedTensorType(src)
 ```
 
 Reduces every participating rank's window-bound `src` slice in place and returns
@@ -732,7 +732,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 | Constraint | Rule |
 | ---------- | ---- |
-| Range | Positive compile-time integer, default `1` (pre-existing behavior) |
+| Range | Positive Python `int` (default `1`). CHIP also accepts a [runtime `Scalar[INDEX]`](passes/44-lower_l2_tensor_collectives.md#allreduce-launch-width) |
 | Schedule | HOST mesh and both CHIP modes support multiple blocks. HOST ring requires `core_num == 1` |
 | Capacity | At most the backend's AIV core count (submitted via `rt_submit_aiv_task`, so one block = one AIV core) |
 | InCore | Must stay `1`. An InCore collective is single-block; one inside a multi-block `pl.spmd` launch is rejected by `LowerCompositeOps`. A collective in the launch wrapper body (outside the launched kernel) is rejected at any width, including `1`, because codegen emits only the wrapper's inner call |

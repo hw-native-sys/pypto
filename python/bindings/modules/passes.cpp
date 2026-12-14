@@ -779,7 +779,8 @@ void BindPass(nb::module_& m) {
              "Lower managed pld.tensor.* collectives written in a CHIP/L2 orchestration body\n"
              "into one local builtin AIV task (no per-device fan-out, no nested L2 dispatch).\n"
              "Mesh and ring allreduce require an explicit INT32 signal and launch core_num\n"
-             "AIV blocks per rank at a static width. Ring supports FP32 Sum only.\n"
+             "AIV blocks per rank. A constant or runtime Scalar[INDEX] width must fit both\n"
+             "signal lanes and AIV capacity. Ring supports FP32 Sum only.\n"
              "Runs before DeriveCallDirections so the emitted call gets its\n"
              "argument directions and TensorMap task edges derived like any kernel call.");
   passes.def("materialize_dist_tensor_ctx", &pass::MaterializeDistTensorCtx,

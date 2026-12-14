@@ -15,6 +15,12 @@ bindings retain range facts without replacing their names, matching the later
 Simplify pass: a proof from `remaining > 0` remains available for a count such as
 `((remaining + 15) // 16) * 4`, even when Simplify removes a redundant guard.
 
+[CHIP AllReduce](44-lower_l2_tensor_collectives.md#allreduce-launch-width)
+calls with `allreduce_core_limit` keep their runtime width without an empty
+branch. Skipping a rank could deadlock the collective, so orchestration
+checks the width before submission and reports `SIMPLER_ERROR_INVALID_ARGS`
+for any value outside the permitted range.
+
 ## Output contract
 
 Every Tensor Out/InOut parameter must have a caller-provided argument, even

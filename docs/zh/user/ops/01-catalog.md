@@ -222,7 +222,7 @@ push 与 pop 必须**配对**，且每次 pop 都必须有对应的 `tfree`。�
 
 | 操作 | API | 模式 | ReduceOp | Atomic | 支持的 dtype | 说明 |
 | ---- | --- | ---- | -------- | ------ | ------------ | ---- |
-| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` 和 `ring`（InCore、CHIP、HOST） | `Sum`、`Max`、`Min`、`Prod`（HOST 和 CHIP ring 仅支持 `Sum`） | — | FP16、FP32（HOST 和 CHIP ring 仅支持 FP32） | HOST mesh 和 CHIP 的两种模式均支持 `core_num`。CHIP 要求显式传入信号。 |
+| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` 和 `ring`（InCore、CHIP、HOST） | `Sum`、`Max`、`Min`、`Prod`（HOST 和 CHIP ring 仅支持 `Sum`） | — | FP16、FP32（HOST 和 CHIP ring 仅支持 FP32） | HOST mesh 使用静态 `core_num`。CHIP 两种模式均支持运行时核数，要求显式传入信号。 |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 推式。输入和 target 必须是不同的 buffer。 |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`、`Max`、`Min`、`Prod`（InCore）；仅 `Sum`（HOST builtin） | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | 每个 rank 在调用前将全部 NR 个数据块写入。 |
 | Broadcast | [`pld.tensor.broadcast`][pypto.language.distributed.op.tensor_ops.broadcast] | — | — | — | 仅 FP32（HOST builtin）；任意 GM dtype（InCore） | Root 在调用前将数据写入。 |

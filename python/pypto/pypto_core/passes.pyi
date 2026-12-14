@@ -887,9 +887,10 @@ def lower_l2_tensor_collectives() -> Pass:
     ordered by ordinary TensorMap dependencies.
 
     Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
-    launch exactly ``core_num`` AIV blocks per rank at a positive compile-time
-    width. Ring supports FP32 Sum with one group of P signal columns per
-    block in each of ``2*(P-1)+1`` rows for P ranks.
+    launch exactly ``core_num`` AIV blocks per rank. The width can be a constant
+    or a runtime ``Scalar[INDEX]`` and must fit the signal lanes and AIV capacity.
+    Ring supports FP32 Sum with one group of P signal columns per block in
+    each of ``2*(P-1)+1`` rows for P ranks.
 
     Allgather with ``pld.CommEngine.CCU_SCHED`` or ``pld.CommEngine.CCU_MS`` lowers to a BF16 AIV wrapper
     and native CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local

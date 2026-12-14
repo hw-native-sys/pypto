@@ -69,6 +69,7 @@
  * argument directions and task dependencies derived like any other kernel call.
  */
 
+#include <algorithm>
 #include <any>
 #include <cstddef>
 #include <cstdint>
@@ -455,12 +456,22 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
 
   [[nodiscard]] CallPtr LowerAllReduce(const CallPtr& call, const CallPtr& original) {
     const bool ring = ShouldLowerAllReduceAsRing(call);
-    CHECK_SPAN(call->args_.size() == 2, call->span_)
+    CHECK_SPAN(call->args_.size() >= 2, call->span_)
         << "CHIP pld.tensor.allreduce requires an explicit signal window";
-    const int width = call->GetKwarg<int>("core_num");
-    CheckCollectiveCoreCapacity(call, width, kAllReduce);
-    for (const auto& arg : call->args_) {
-      auto type = As<DistributedTensorType>(arg->GetType());
+    // A runtime width participates in SSA until this point. Preserve it as
+    // the launch expression, never as a scalar ahead of the two contexts.
+    const ExprPtr width =
+        call->args_.size() == 3
+            ? call->args_[2]
+            : std::make_shared<ConstInt>(call->GetKwarg<int>("core_num"), DataType::INDEX, call->span_);
+    const auto constant = As<ConstInt>(width);
+    const int64_t required = constant ? constant->value_ : 1;
+    // A runtime expression can fold to a non-positive constant after type
+    // deduction. Never turn that invalid collective into an empty launch.
+    CHECK_SPAN(required > 0, call->span_) << "CHIP allreduce core_num must be positive, got " << required;
+    CheckCollectiveCoreCapacity(call, required, kAllReduce);
+    for (size_t i = 0; i < 2; ++i) {
+      auto type = As<DistributedTensorType>(call->args_[i]->GetType());
       INTERNAL_CHECK_SPAN(type, call->span_) << "AllReduce requires distributed operands";
       CHECK_SPAN(!type->tensor_view_ || type->tensor_view_->valid_shape.empty(), call->span_)
           << "CHIP pld.tensor.allreduce requires full views. A partial valid_shape is unsupported";
@@ -468,16 +479,17 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
 
     const auto reduce_op = call->GetKwarg<int>("op");
     const auto element = As<DistributedTensorType>(call->args_[0]->GetType())->dtype_;
+    int64_t lanes;
     if (ring) {
       CHECK_SPAN(element == DataType::FP32 && reduce_op == static_cast<int>(ReduceOp::kSum), call->span_)
           << "CHIP ring allreduce supports only FP32 ReduceOp.Sum";
-      const auto lanes = RingSignalLanes(call);
-      CHECK_SPAN(lanes >= width, call->span_)
-          << "CHIP ring allreduce requires at least core_num=" << width << " signal lanes, got " << lanes;
+      lanes = RingSignalLanes(call);
+      CHECK_SPAN(lanes >= required, call->span_)
+          << "CHIP ring allreduce requires at least core_num=" << required << " signal lanes, got " << lanes;
     } else {
       // HOST binds the domain later. Its actual size must fit the signal.
-      CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, width,
-                                /*allow_wider_lanes=*/true);
+      lanes = CheckStaticSignalCapacity(call, call->args_[1], /*required_slots=*/1, required,
+                                        /*allow_wider_lanes=*/true);
     }
     const auto op = GetAllReduceOpVariant(reduce_op);
     const auto dtype = GetAllReduceDTypeVariant(element);
@@ -495,7 +507,8 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
         {"target", "signal"},
         {true, true},
     };
-    return EmitKernelCall(call, original, spec, width, DataType::INDEX);
+    const auto limit = static_cast<int>(std::min(lanes, CollectiveCoreCapacity()));
+    return EmitKernelCall(call, original, spec, width, limit);
   }
 
   [[nodiscard]] CallPtr LowerExchange(const CallPtr& call, const CallPtr& original) {
@@ -592,13 +605,14 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(call->args_.size() == spec.param_names.size() + 1, call->span_)
         << "LowerL2TensorCollectives: kernel signature must cover every call argument except the "
            "trailing core_num scalar";
-    return EmitKernelCall(call, original, spec, launched_blocks,
-                          As<ScalarType>(core_num_const->GetType())->dtype_);
+    const auto dtype = As<ScalarType>(core_num_const->GetType())->dtype_;
+    return EmitKernelCall(call, original, spec,
+                          std::make_shared<ConstInt>(launched_blocks, dtype, call->span_));
   }
 
   [[nodiscard]] CallPtr EmitKernelCall(const CallPtr& call, const CallPtr& original,
-                                       const BuiltinKernelSpec& spec, int64_t launched_blocks,
-                                       DataType core_num_dtype) {
+                                       const BuiltinKernelSpec& spec, const ExprPtr& width,
+                                       int dynamic_limit = 0) {
     // Every kernel operand, named as the kernel names it, so a variant's extra
     // operand (the indexed op's `index`) is covered without a second list.
     for (size_t i = 0; i < spec.param_names.size(); ++i) {
@@ -614,7 +628,8 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     std::vector<ExprPtr> kernel_args(
         call->args_.begin(), call->args_.begin() + static_cast<std::ptrdiff_t>(spec.param_names.size()));
     auto kernel_callee = std::make_shared<GlobalVar>(spec.function_name);
-    if (launched_blocks == 1) {
+    auto count = As<ConstInt>(width);
+    if (count && count->value_ == 1) {
       // One block needs no gang launch; leave the call exactly as it was.
       return std::make_shared<Call>(kernel_callee, std::move(kernel_args), call->GetType(), call->span_);
     }
@@ -624,8 +639,11 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     // together, and the runtime rejects an over-capacity sync-start launch
     // rather than part-starting it.
     std::vector<std::pair<std::string, std::any>> launch_attrs;
-    launch_attrs.emplace_back(
-        kAttrCoreNum, ExprPtr(std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_)));
+    if (!count) {
+      INTERNAL_CHECK_SPAN(dynamic_limit > 0, call->span_) << "Missing dynamic collective launch limit";
+      launch_attrs.emplace_back(kAttrAllReduceCoreLimit, dynamic_limit);
+    }
+    launch_attrs.emplace_back(kAttrCoreNum, width);
     launch_attrs.emplace_back(kAttrSyncStart, true);
     return std::make_shared<Call>(kernel_callee, std::move(kernel_args),
                                   std::vector<std::pair<std::string, std::any>>{}, std::move(launch_attrs),

@@ -705,6 +705,67 @@ def test_chip_allreduce_respects_vector_capacity(ascend_backend):
         passes.lower_l2_tensor_collectives()(_build_chip_allreduce([NR, cores + 1], cores + 1))
 
 
+@pytest.mark.parametrize(
+    ("mode", "signal_shape", "lanes"),
+    [("mesh", [2], 1), ("mesh", [2, 4], 4), ("ring", [3, 12], 6), ("ring", [7, 1024], 256)],
+)
+def test_dynamic_allreduce_width_is_a_checked_launch_attribute(ascend_backend, mode, signal_shape, lanes):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[signal_shape, pl.INT32]],
+            width: pl.Scalar[pl.INDEX],
+        ):
+            data = pld.tensor.allreduce(data, signal, mode=mode, core_num=width)
+
+    # The DSL spelling stays keyword-only, even though width is now an operand.
+    ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
+    after = passes.lower_l2_tensor_collectives()(Before)
+    after = passes.legalize_spmd_launches()(after)
+    pipeline = _get_func(after, "chip_pipeline")
+    assert pipeline is not None
+    (call,) = _collect_calls(pipeline.body)
+    assert call.attrs["core_num"] is pipeline.params[2]
+    assert call.attrs["sync_start"] is True
+    capacity = backend.get_backend_instance(ascend_backend).get_core_count(ir.CoreType.VECTOR)
+    assert call.attrs["allreduce_core_limit"] == min(lanes, capacity)
+    assert list(call.args) == list(pipeline.params[:2])
+    ir.assert_structural_equal(after, ir.deserialize(ir.serialize(after)))
+    ir.assert_structural_equal(after, pl.parse_program(ir.python_print(after)))
+
+
+def test_runtime_allreduce_width_is_chip_only():
+    @pl.program
+    class InCore:
+        @pl.function(type=pl.FunctionType.InCore)
+        def reduce_step(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+            width: pl.Scalar[pl.INDEX],
+        ):
+            data = pld.tensor.allreduce(data, signal, core_num=width)
+
+    @pl.program
+    class Host:
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+            width: pl.Scalar[pl.INDEX],
+        ):
+            data = pld.tensor.allreduce(data, signal, core_num=width)
+
+    with pytest.raises(ValueError, match="InCore .*requires core_num=1"):
+        passes.lower_composite_ops()(InCore)
+    with pytest.raises(ValueError, match="HOST .*requires a static core_num"):
+        passes.synthesize_allreduce_signals()(Host)
+
+
 def test_chip_allreduce_requires_explicit_signal():
     @pl.program
     class ImplicitSignal:
@@ -1323,6 +1384,25 @@ def test_ccu_allgather_rejects_other_rails(location):
         transform = passes.lower_host_tensor_collectives()
     with pytest.raises(ValueError, match="supported only in CHIP"):
         transform(pl.parse_program(source))
+
+
+def test_allreduce_typed_launch_count_roundtrip():
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+        ):
+            pld.tensor.allreduce(data, signal, core_num=pl.const(3, pl.INDEX))
+
+    ir.assert_structural_equal(Before, pl.parse_program(ir.python_print(Before)))
+    pipeline = _get_func(passes.lower_l2_tensor_collectives()(Before), "chip_pipeline")
+    assert pipeline is not None
+    (call,) = _collect_calls(pipeline.body)
+    assert call.attrs["core_num"].value == 3
+    assert "allreduce_core_limit" not in call.attrs
 
 
 if __name__ == "__main__":

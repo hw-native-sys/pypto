@@ -20,6 +20,10 @@
 
 namespace pypto::ir {
 
+/// A dynamic CHIP AllReduce launch must use 1..limit blocks. The int limit
+/// combines the signal capacity at this call site with the backend AIV bound.
+inline constexpr const char* kAttrAllReduceCoreLimit = "allreduce_core_limit";
+
 // HOST dispatch and CHIP task synthesis must specialize the same kernel
 // template with identical element types and reduction instructions.
 struct AllReduceOpVariant {

@@ -71,7 +71,10 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 ```
 
-- 核数必须为编译期正整数，不超过目标后端的 AIV 核数。所有 rank 取值须一致，默认值为 `1`。
+- 核数可用 Python `int`（默认 `1`）。CHIP 的两种模式也可将运行时参数
+  `width: pl.Scalar[pl.INDEX]` 传给 `core_num=width`。所有 rank 取值必须一致。
+  运行时核数超出 `1..min(S, AIV 核数)` 时，启动前会报告 `SIMPLER_ERROR_INVALID_ARGS`。
+  请按计划使用的最大核数静态预留信号槽。
 - mesh 传入初始化为零、形状为 `[NR, S]` 的 INT32 信号，常量 `S >= core_num`。
   单 block 也可以用 `[NR]`。按序调用时可复用信号。只有 HOST mesh 可以省略信号，包括循环内的调用。
 - CHIP ring 传入初始化为零、静态形状为 `[2*(NR-1)+1, NR*S]` 的 INT32 信号，

@@ -50,8 +50,7 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 该 Pass 与 HOST 共用 mesh 内核模板，按数据类型（FP16 或 FP32）和归约运算
 （`Sum`、`Max`、`Min` 或 `Prod`）特化。每个调用点独立指定启动宽度。
-`core_num` 表示每个 rank 实际启动的 AIV block 数，必须为编译期正整数，
-且不超过后端的 AIV 核数。多核启动设置 `sync_start=True`，让所有 block 都能进入屏障。
+`core_num` 表示每个 rank 实际启动的 AIV block 数。多核启动设置 `sync_start=True`，让所有 block 都能进入屏障。
 
 共用 AIV 内核的 `args[0..3]` 依次为 `data`、`signal`、数据上下文和信号上下文。
 内核从数据上下文读取 `rankNum`，最多支持 16 个 rank。HOST 入口保留原有标量
@@ -77,6 +76,18 @@ reduce-scatter 和 allgather，最后一行用于返回屏障。
 `[b*P, (b+1)*P)` 列，在每个 rank 分块内负责编号为 `b, b+core_num, ...`
 的 256 元素 tile。这样各轮中同一 tile 始终由同一个 block 处理。
 HOST ring 仍为单 block，要求 `S=1`。
+
+## AllReduce 启动宽度 {#allreduce-launch-width}
+
+CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Scalar[pl.INDEX]`。
+所有 rank 必须使用相同宽度。IR 将常量宽度保留在 `core_num` 关键字参数中，
+运行时宽度则作为 `target` 和 `signal` 后的第三个操作数。降级时宽度进入启动规格，
+AIV 内核的 ABI 保持不变。
+
+信号槽数 `S` 必须为编译期正整数。一维 mesh 信号只有一个槽位。若宽度在运行时确定，
+该 Pass 在调用上记录 `allreduce_core_limit = min(S, AIV 核数)`。生成的编排代码在提交前
+检查 `1 <= core_num <= allreduce_core_limit`，越界时报告 `SIMPLER_ERROR_INVALID_ARGS`。
+若直接跳过零宽度启动，其他 rank 可能一直等待屏障。
 
 ## AllToAllV
 
@@ -180,7 +191,7 @@ block 数 `B = CalAllToAllVBlocks(P, L)`：当 `L < P` 时取 `L`，否则取不
 
 | 条件 | 诊断 |
 | ---- | ---- |
-| `core_num` 不是编译期常量 | 拒绝 —— 本通路暂不支持运行期 `core_num` |
+| `core_num` 不是编译期常量 | CHIP AllToAllV 要求编译期宽度 |
 | `core_num` 不在 `[1, INT32_MAX]` 内 | 拒绝 —— 与 HOST 通路 entry 在运行期强制的上界相同 |
 | `signal` 步长 `S < B` | 拒绝 —— `B` 是折叠后的 block 数（见 *启动宽度*），不是原始 `core_num` |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
@@ -202,8 +213,8 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 ## 当前限制
 
-- **运行期 `core_num`**。仅接受编译期 `core_num`。运行期值需要在生成的 orchestration 中计算 `B`，并做
-  运行期 `S >= B` 检查，而 orchestration 目前没有抛出该致命错误的途径。HOST AllToAllV 可在 host 入口计算启动宽度。
+- **AllToAllV 启动宽度**。CHIP AllToAllV 仍要求编译期 `core_num`，
+  以便计算实际 block 数并检查信号容量。HOST AllToAllV 可在 host 入口计算启动宽度。
 - **除连续性外，操作数校验是静态的，且别名只覆盖了一部分**。`pld.tensor.all_to_all_v` 的类型
   推导只拒绝仅凭操作数类型即可证明的违规：非 ND 布局、与紧凑步长不符的 stride
   向量、比 shape 更窄的 `valid_shape`，以及 `input` 与 `target` 是**同一个表达式**。
@@ -243,7 +254,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` —— 改写后的形态、
   合成签名与方向、模板 attrs、variant 共享、InCore 透传、启动规格附加与 block 数折叠、
-  容量检查、运行期 `core_num` 拒绝、INT8 variant。
+  容量检查、AllReduce 支持运行期 `core_num` 而 AllToAllV 拒绝该形式、INT8 variant。
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` ——
   HOST 与 CHIP 通路对 FP32 / INT8 渲染逐字节相同的 kernel。
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` —— composite 通路把

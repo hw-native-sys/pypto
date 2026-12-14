@@ -55,9 +55,9 @@ data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
 
 The pass uses the HOST mesh kernel template and specializes it by dtype
 (FP16 or FP32) and reduction (`Sum`, `Max`, `Min` or `Prod`). Each call sets
-its own launch width. `core_num` is the exact number of AIV blocks per rank,
-a positive compile-time integer up to the backend's AIV capacity. A multi-block
-launch sets `sync_start=True` so all blocks can enter the barrier together.
+its own launch width. `core_num` is the exact number of AIV blocks per rank.
+A multi-block launch sets `sync_start=True` so all blocks can enter the
+barrier together.
 
 The shared AIV kernel receives `data`, `signal`, the data context and the
 signal context at `args[0..3]`. It reads `rankNum` from the data context
@@ -87,6 +87,21 @@ columns `[b*P, (b+1)*P)` in every row and handles 256-element tiles
 `b, b+core_num, ...` within each rank chunk. This keeps the same block
 responsible for each tile across rounds. HOST ring remains single-block
 with `S=1`.
+
+## AllReduce launch width
+
+Both CHIP modes accept a Python `int` (default `1`) or a runtime
+`pl.Scalar[pl.INDEX]`. All ranks must use the same width. The IR keeps
+Python integer widths in the `core_num` keyword and represents a runtime width
+as the third operand after `target` and `signal`. Lowering moves the width
+to the launch specification, keeping the AIV kernel ABI unchanged.
+
+The number of signal lanes `S` is a positive compile-time constant. A
+rank-1 mesh signal has one lane. For runtime widths the pass records
+`allreduce_core_limit = min(S, AIV capacity)` on the call. Generated
+orchestration checks `1 <= core_num <= allreduce_core_limit` before
+submission and reports `SIMPLER_ERROR_INVALID_ARGS` on violation. Skipping
+a zero-width launch could leave other ranks waiting at the barrier.
 
 ## AllToAllV
 
@@ -200,7 +215,7 @@ reads the rank count from the `CommContext`.
 
 | Condition | Diagnostic |
 | --------- | ---------- |
-| `core_num` not a compile-time constant | rejected — a runtime `core_num` is not supported on this rail yet |
+| `core_num` not a compile-time constant | CHIP AllToAllV requires a compile-time width |
 | `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
 | `signal` stride `S < B` | rejected — `B` is the folded block count (see *Launch width*), not the raw `core_num` |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
@@ -225,9 +240,9 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 ## Current limitations
 
-- **A runtime `core_num`.** Only a compile-time `core_num` is accepted. A runtime value would need `B`
-  computed in the emitted orchestration and a runtime `S >= B` check, and orchestration has no surface for
-  raising that fatal today. HOST AllToAllV can compute the launch width in its host entry.
+- **AllToAllV launch width.** CHIP AllToAllV still requires a compile-time
+  `core_num` to fold the admitted block count and check signal capacity.
+  HOST AllToAllV can compute the launch width in its host entry.
 - **Operand validation is static apart from contiguity, and aliasing is only partly covered.** The
   `pld.tensor.all_to_all_v` type deducer rejects what the operand types alone
   prove: a non-ND layout, a stride vector that is not the packed one, a
@@ -282,8 +297,8 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` — lowered shape,
   synthesized signature and directions, template attrs, variant sharing,
-  InCore pass-through, launch-spec attachment and block-count fold, capacity check, runtime `core_num`
-  rejection, INT8 variant.
+  InCore pass-through, launch-spec attachment and block-count fold, capacity check,
+  runtime `core_num` support for AllReduce and rejection for AllToAllV, INT8 variant.
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` —
   HOST and CHIP rails render a byte-identical kernel for FP32 and INT8.
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` — the composite rail

@@ -775,7 +775,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: IntLike = 1,
 ) -> DistributedTensor: ...
 
 
@@ -785,7 +785,7 @@ def allreduce(
     *,
     op: ReduceOp = ReduceOp.Sum,
     mode: str = "mesh",
-    core_num: int = 1,
+    core_num: IntLike = 1,
 ) -> DistributedTensor:
     """In-place cross-rank allreduce of a window-bound DistributedTensor.
 
@@ -884,8 +884,10 @@ def allreduce(
             direct exchange. ``"ring"`` runs reduce-scatter followed by
             allgather. HOST and CHIP ring support only FP32 Sum.
         core_num: AIV blocks per rank for HOST mesh and both CHIP modes.
-            Must be a positive compile-time Python integer within the
-            backend's AIV core count. Defaults to 1. HOST ring and InCore calls
+            CHIP accepts a Python integer or an integer scalar evaluated
+            at launch. All ranks must choose the same positive count within
+            both the signal capacity and the backend AIV count. HOST requires
+            a compile-time integer. Defaults to 1. HOST ring and InCore calls
             require 1. InCore collectives inside a multi-block
             :func:`pl.spmd` launch are rejected at compile time.
 
@@ -893,20 +895,9 @@ def allreduce(
         The rebound :class:`pld.DistributedTensor` view of ``target`` —
         identical shape / dtype / window-buffer binding, post-reduce content.
     """
-    # bool is an int subclass and must not pose as a core count; the isinstance
-    # pair is a mistyped-input guard (the annotation is the contract).
-    if (
-        not isinstance(core_num, int)  # pyright: ignore[reportUnnecessaryIsInstance]
-        or isinstance(core_num, bool)
-    ):
-        raise TypeError(
-            "pld.tensor.allreduce core_num must be a positive compile-time int, "
-            f"got {type(core_num).__name__}"
-        )
-    if core_num <= 0:
-        raise ValueError(f"pld.tensor.allreduce core_num must be positive, got {core_num}")
-
     if signal is _ALLREDUCE_SIGNAL_MISSING:
+        if not isinstance(core_num, int):
+            raise TypeError("pld.tensor.allreduce with a runtime core_num requires an explicit CHIP signal")
         # Host signal synthesis produces a mesh-shaped [world_size, core_num]
         # signal. Ring mode needs a different layout, so it must be
         # passed explicitly — reject the synthesized-signal path for it.
@@ -927,7 +918,7 @@ def allreduce(
     target_expr, signal_expr = _unwrap_distributed_tensors(
         "pld.tensor.allreduce", target=target, signal=signal
     )
-    call = _ir_tensor.allreduce(target_expr, signal_expr, op, mode=mode, core_num=core_num)
+    call = _ir_tensor.allreduce(target_expr, signal_expr, op, mode=mode, core_num=_unwrap(core_num))
     return DistributedTensor(expr=call)
 
 

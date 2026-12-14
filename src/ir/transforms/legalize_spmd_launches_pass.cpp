@@ -36,6 +36,7 @@
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/allreduce_variant.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/transforms/utils/normalize_stmt_structure.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
@@ -287,6 +288,16 @@ class LaunchLegalizer : public arith::IRMutatorWithAnalyzer {
         call ? call->GetAttr<ExprPtr>(kAttrCoreNum, nullptr) : submit->core_num_.value_or(nullptr);
     if (!count) count = info.function->GetAttr<ExprPtr>(kAttrCoreNum, nullptr);
     if (!count) return nullptr;
+    // A collective cannot silently skip a rank. Keep the raw width for the
+    // orchestration check that reports invalid counts before setting the
+    // launch spec. This exception also applies when verifying the guards.
+    if (call ? call->HasAttr(kAttrAllReduceCoreLimit) : submit->HasAttr(kAttrAllReduceCoreLimit)) {
+      CHECK_SPAN(
+          info.function->HasAttr(kAttrBuiltinTemplateDir) && info.function->func_type_ == FunctionType::AIV,
+          expr->span_)
+          << "allreduce_core_limit is reserved for managed AllReduce tasks";
+      return nullptr;
+    }
     auto zero = std::make_shared<ConstInt>(0, As<ScalarType>(count->GetType())->dtype_, expr->span_);
     // Range analysis can lose a constraint on a Var when simplifying its
     // binding to composite arithmetic. CanProve also consults known predicates.

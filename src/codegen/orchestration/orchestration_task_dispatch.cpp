@@ -41,6 +41,7 @@
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/alloc_batching.h"
+#include "pypto/ir/transforms/utils/allreduce_variant.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/return_lineage_utils.h"
 #include "pypto/ir/transforms/utils/wrapper_call_utils.h"
@@ -113,13 +114,13 @@ void OrchestrationStmtCodegen::TaskDispatchPlan::Emit(OrchestrationStmtCodegen& 
   if (deps_before_launch) {
     // Direct-call order: deps -> launch_spec -> task metadata.
     cg.EmitManualDeps(call, task_var);
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start, launch_may_defer);
+    cg.EmitLaunchSpec(*this);
     cg.EmitEarlyResolveHint(task_var, call);
     cg.EmitTaskTimingSlot(task_var, call);
     cg.EmitPredicateHint(task_var, call);
   } else {
     // Wrapper (Spmd/Group/Mixed) order: launch_spec -> task metadata -> deps.
-    cg.EmitLaunchSpec(task_var, launch_core_num, launch_sync_start, launch_may_defer);
+    cg.EmitLaunchSpec(*this);
     cg.EmitEarlyResolveHint(task_var, call);
     cg.EmitTaskTimingSlot(task_var, call);
     cg.EmitPredicateHint(task_var, call);
@@ -638,19 +639,36 @@ std::pair<ExprPtr, bool> OrchestrationStmtCodegen::EffectiveLaunchSpec(const Cal
   return {core_num, sync_start};
 }
 
-void OrchestrationStmtCodegen::EmitLaunchSpec(const std::string& task_var, const ExprPtr& core_num_expr,
-                                              bool sync_start, bool may_defer) {
-  if (core_num_expr) {
-    const std::string method = backend::GetBackend()
-                                   ->RequireExtension<backend::AscendTargetSpec>()
-                                   .toolchain.launch_spec_core_count_method;
-    EmitIndentedLine(task_var + ".launch_spec." + method + "(" + RenderLaunchCoreNum(core_num_expr) + ");");
+void OrchestrationStmtCodegen::EmitLaunchSpec(const TaskDispatchPlan& plan) {
+  const std::string spec = plan.task_var + ".launch_spec.";
+  if (plan.launch_core_num) {
+    const auto& method = backend::GetBackend()
+                             ->RequireExtension<backend::AscendTargetSpec>()
+                             .toolchain.launch_spec_core_count_method;
+    const auto width = RenderLaunchCoreNum(plan.launch_core_num);
+    if (plan.call->HasAttr(kAttrAllReduceCoreLimit)) {
+      const int limit = plan.call->GetAttr<int>(kAttrAllReduceCoreLimit);
+      INTERNAL_CHECK_SPAN(limit > 0 && plan.launch_sync_start, plan.call->span_)
+          << "Dynamic AllReduce requires a positive core limit and synchronized launch";
+      // Evaluate once before any narrowing by the launch setter. The fatal
+      // status suppresses submission without returning from a nested scope.
+      const std::string count = plan.task_var + "_allreduce_cores";
+      EmitIndentedLine("const auto " + count + " = " + width + ";");
+      EmitIndentedLine("if (" + count + " < 1 || " + count + " > " + std::to_string(limit) + ") {");
+      EmitIndentedLine(
+          "    rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, \"pld.tensor.allreduce core_num must "
+          "be in [1, " +
+          std::to_string(limit) + "], got %lld\", static_cast<long long>(" + count + "));");
+      EmitIndentedLine("} else {");
+      EmitIndentedLine("    " + spec + method + "(" + count + ");");
+      EmitIndentedLine("}");
+    } else {
+      EmitIndentedLine(spec + method + "(" + width + ");");
+    }
   }
-  if (sync_start) {
-    EmitIndentedLine(task_var + ".launch_spec.set_require_sync_start(true);");
-  }
-  if (may_defer && ir::IsHostBuildGraph(runtime_)) {
-    EmitIndentedLine(task_var + ".launch_spec.set_may_defer(true);");
+  if (plan.launch_sync_start) EmitIndentedLine(spec + "set_require_sync_start(true);");
+  if (plan.launch_may_defer && ir::IsHostBuildGraph(runtime_)) {
+    EmitIndentedLine(spec + "set_may_defer(true);");
   }
 }
 

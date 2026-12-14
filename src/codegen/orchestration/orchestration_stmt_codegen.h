@@ -295,9 +295,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   [[nodiscard]] std::pair<ir::ExprPtr, bool> EffectiveLaunchSpec(const ir::CallPtr& call,
                                                                  const ir::FunctionPtr& launch_func) const;
 
-  void EmitLaunchSpec(const std::string& task_var, const ir::ExprPtr& core_num_expr, bool sync_start,
-                      bool may_defer = false);
-
   void EmitEarlyResolveHint(const std::string& task_var, const ir::CallPtr& call);
 
   // Selective device timing (pl.submit(..., timing_slot=N)). The runtime folds
@@ -362,6 +359,8 @@ class OrchestrationStmtCodegen : public CodegenBase {
     /// Consumes ``*this`` (rvalue-reference) — the plan is moved-from after emission.
     void Emit(OrchestrationStmtCodegen& cg) &&;
   };
+
+  void EmitLaunchSpec(const TaskDispatchPlan& plan);
 
   std::string CurrentTaskVarName() const;
 
