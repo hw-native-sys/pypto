@@ -98,7 +98,7 @@ and per-run resources never enter the common product.
 
 Program submission builds address-free `TaskArgs`; Simpler materializes those
 into `ChipStorageTaskArgs`. The Torch adapter submits `TaskArgs`
-through the public Worker interface, using `Buffer.wrap` and Simpler Tensor views
+through the public Worker interface, using source buffers and Simpler Tensor views
 for borrowed device storage. Scalar values and types use the public
 `TaskArgs` typed scalar interface, leaving ABI encoding to Simpler.
 `ScalarArgument` retains the validated value and dtype without encoding it.
@@ -247,15 +247,16 @@ Kernel calls use `runtime.kernel.arguments.BorrowedArguments` to build TaskArgs
 from validated NPU call frames and own the per-call storage leases. They do not
 enter the program `runtime.tensor_arg.make_tensor_arg` helper. The pending ticket
 retains BorrowedArguments until retirement, then calls its `release()` method.
-Storage is registered by its base address and full capacity with
-`Buffer.wrap(..., location=worker.device_location)`. Tensor views preserve byte
+On A2/A3, `Worker.register_device_storage` takes the storage base, full capacity
+and a native owner tied to the borrowed context generation. The Worker retains
+its own storage reference. Registration errors propagate without falling back
+to an address. A5 uses `Buffer.wrap` at the worker device location. Tensor views preserve byte
 offsets and strides; native NZ uses validated physical blocked dimensions.
 Same-storage views and overlapping pending calls share a session source. A source
 keeps a native `c10::Storage` reference, not just an address. Distinct owners of
 the same range cannot share a source. Before enqueue, the adapter checks the
 storage identity, base, capacity and view pointer against the call frame. Callers
-must not resize or rebind live arguments. The lease stays off the queue callback;
-it does not register the allocation with Simpler's native caller allocator. Each
+must not resize or rebind live arguments. The lease stays off the queue callback. Each
 call holds a lease until retirement; the final lease calls `Worker.release_buffer()`
 to close the source and evict its cached imports. Failed release retains the lease for retry. Tensor
 arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed

@@ -611,7 +611,18 @@ def eager_env(monkeypatch):
             env.workers.append(self)
 
         def init(self, prewarm_config=None, *, borrowed_context_generation=None):
+            self.generation = borrowed_context_generation
+            self.storage_owners = {}
             env.events.append("init")
+
+        def register_device_storage(self, owner, *, address, nbytes):
+            assert self.options["platform"] == "a2a3"
+            storage, generation = owner
+            assert generation == self.generation
+            assert (storage.data_ptr(), storage.nbytes()) == (address, nbytes)
+            buffer = Buffer.wrap(address=address, nbytes=nbytes, location=self.location)
+            self.storage_owners[id(buffer)] = storage
+            return buffer
 
         def register(self, callable_):
             env.events.append("register")
@@ -641,6 +652,7 @@ def eager_env(monkeypatch):
 
         def release_buffer(self, buffer):
             buffer.close()
+            self.storage_owners.pop(id(buffer), None)
             self.imports.pop(id(buffer), None)
 
         def close(self):
@@ -723,6 +735,9 @@ def eager_env(monkeypatch):
             assert device == env.device
             self.storage = storage
             self.span = (base, size)
+
+        def native_owner(self, generation):
+            return self.storage, generation
 
         def validate(self, tensor, pointer):
             if tensor.untyped_storage() is not self.storage:

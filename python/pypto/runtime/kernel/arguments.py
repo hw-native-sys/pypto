@@ -52,14 +52,20 @@ class _Source:
 class SourcePool:
     """One session's source registrations, shared by all pending calls.
 
-    Buffer.wrap rejects overlapping registrations. Views of the same owner reuse a
+    Simpler rejects overlapping registrations. Views of the same owner reuse a
     source even when Tensor views differ; each call takes one lease per storage.
     A failed close keeps both the registration and allocation owner for retry.
     """
 
-    def __init__(self, release_buffer: Callable[[Any], None], retain: Callable[[Any, int, int], Any]) -> None:
+    def __init__(
+        self,
+        release_buffer: Callable[[Any], None],
+        retain: Callable[[Any, int, int], Any],
+        register: Callable[[Any, int, int], Any] | None,
+    ) -> None:
         self._release_buffer = release_buffer
         self._retain = retain
+        self._register = register
         self._location: Any = None
         self._sources: dict[tuple[int, int], _Source] = {}
         self._lock = threading.Lock()
@@ -75,7 +81,10 @@ class SourcePool:
             source = self._sources.get(key)
             if source is None:
                 lease = self._retain(argument.storage, *key)
-                buffer = api.Buffer.wrap(address=key[0], nbytes=key[1], location=location)
+                if self._register is None:
+                    buffer = api.Buffer.wrap(address=key[0], nbytes=key[1], location=location)
+                else:
+                    buffer = self._register(lease, *key)
                 source = self._sources[key] = _Source(buffer, argument.storage, lease)
             else:
                 if source.storage is not argument.storage:
