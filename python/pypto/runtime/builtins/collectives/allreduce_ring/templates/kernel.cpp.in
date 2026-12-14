@@ -219,8 +219,11 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   const int64_t max_chunk_elems = (numel + nranks - 1) / nranks;
 
   const int expected_rounds = 2 * (nranks - 1) + 1;
-  if (signal_rows < expected_rounds || signal_cols < static_cast<int64_t>(nranks) * block_num ||
-      block_num <= 0 || block_idx < 0 || block_idx >= block_num) {
+  // As in mesh, only blocks with a complete signal lane can participate.
+  // Every rank must use that same count to stride through the payload.
+  const int64_t signal_lanes = signal_cols / nranks;
+  const int active_blocks = signal_lanes < block_num ? static_cast<int>(signal_lanes) : block_num;
+  if (signal_rows < expected_rounds || block_idx < 0 || block_idx >= active_blocks) {
     pipe_barrier(PIPE_ALL);
     return;
   }
@@ -252,7 +255,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
   // An idle block still participates in every barrier. Its neighbour can
   // have a longer chunk than its own in a given round.
   const int64_t first_tile = static_cast<int64_t>(block_idx) * tile_cols;
-  const int64_t tile_step = static_cast<int64_t>(block_num) * tile_cols;
+  const int64_t tile_step = static_cast<int64_t>(active_blocks) * tile_cols;
   int round = 0;
 
   // Phase 1: reduce-scatter — (NR-1) ring steps, TPUT<AtomicAdd> push right.

@@ -79,9 +79,10 @@ data = pld.tensor.allreduce(data, ring_signal, mode="ring", core_num=4)
 
 - Use a Python `int` (default `1`). Both CHIP modes also accept a runtime
   width, e.g. `core_num=width` for a `width: pl.Scalar[pl.INDEX]` parameter.
-  All ranks must select the same value. A runtime width outside
-  `1..min(S, AIV capacity)` raises `SIMPLER_ERROR_INVALID_ARGS` before launch.
-  Reserve the maximum planned width in the static signal layout.
+  Use the same width on every rank. A nonpositive runtime width skips
+  the operation and leaves each rank's input unchanged, as in `pl.spmd`.
+  Keep positive widths within the target's AIV capacity and reserve enough
+  signal lanes for the largest planned width.
 - For mesh, pass a zero-initialized INT32 signal of shape `[NR, S]` with constant
   `S >= core_num`. A single block can also use `[NR]`. Ordered calls may
   reuse the signal. Only HOST mesh can omit it, including in loops.

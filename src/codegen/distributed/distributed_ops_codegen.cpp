@@ -32,10 +32,10 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
-#include "pypto/ir/transforms/utils/allreduce_variant.h"
 #include "pypto/ir/transforms/utils/collective_operand_utils.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/transforms/utils/collective_launch.h"
 
 namespace pypto {
 namespace codegen {
@@ -259,8 +259,7 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
   const int reduce_op = op->GetAttr<int>("op");
   const auto dtype = op->GetAttr<DataType>("dtype");
   const auto reduce_variant = ir::GetAllReduceOpVariant(reduce_op);
-  const auto dtype_variant = ir::GetAllReduceDTypeVariant(dtype);
-  const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype_variant.suffix;
+  const std::string variant = op->op_->name_ + "__" + reduce_variant.suffix + "__" + dtype.ToString();
 
   std::optional<int> core_num;
   if (multicore) {
@@ -273,7 +272,7 @@ std::string EmitAllReduceLikeDispatch(DistributedCodegen& dist_codegen, const Ca
 
   if (dist_codegen.MarkBuiltinEmitted(variant)) {
     std::map<std::string, std::string> template_vars{{"op_cpp", reduce_variant.cpp},
-                                                     {"dtype_cpp", dtype_variant.cpp}};
+                                                     {"dtype_cpp", dtype.ToCTypeString()}};
     if (include_reduce_inst) {
       template_vars["reduce_inst"] = reduce_variant.instruction;
     }

@@ -318,7 +318,7 @@ def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, su
 
 
 @pytest.mark.parametrize(("mode", "rows", "cols"), [("mesh", 2, 4), ("ring", 3, 8)])
-def test_dynamic_allreduce_checks_width_before_launch(tmp_path, mode, rows, cols):
+def test_dynamic_allreduce_uses_spmd_guard(tmp_path, mode, rows, cols):
     @pl.program
     class DynamicLaunch:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -342,11 +342,11 @@ def test_dynamic_allreduce_checks_width_before_launch(tmp_path, mode, rows, cols
 
     result = _compile(DynamicLaunch, tmp_path, mode)
     orch = _chip_orchestration_sources(result.output_dir)
-    # An invalid width must report an error before any narrow launch-spec
-    # conversion. It cannot become a generic SPMD no-op on this rank.
-    assert "params_t0_allreduce_cores < 1 || params_t0_allreduce_cores > 4" in orch
-    guard = orch.index('rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "pld.tensor.allreduce')
-    launch = orch.index(".launch_spec.set_block_num(params_t0_allreduce_cores)")
+    # LegalizeSpmdLaunches evaluates a compound width once, then guards
+    # and submits the same SSA value as for an ordinary dynamic SPMD call.
+    assert orch.count("(width + 1)") == 1
+    guard = orch.index("if ((0 < spmd_core_num))")
+    launch = orch.index(".launch_spec.set_block_num(spmd_core_num)")
     sync = orch.index(".launch_spec.set_require_sync_start(true)")
     assert guard < launch < sync < orch.index("rt_submit_aiv_task(")
     assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
@@ -1133,6 +1133,54 @@ def test_collective_signal_conflicts_with_urma(tmp_path, kind):
             skip_ptoas=True,
             distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
         )
+
+
+@pytest.mark.parametrize("mode", [None, "mesh", "ring"])
+def test_chip_allreduce_domain_uses_template_identity(tmp_path, mode):
+    # A similar name alone must not turn an ordinary URMA read into an MTE
+    # collective. Only a real CHIP AllReduce conflicts on the signal window.
+    collective = f'data = pld.tensor.allreduce(data, signal, mode="{mode}")' if mode else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Chip:
+    @pl.function(type=pl.FunctionType.InCore)
+    def __builtin_allreduce__read(
+        self, signal: pld.DistributedTensor[[3, 2], pl.INT32], local: pl.InOut[pl.Tensor[[3, 2], pl.INT32]]
+    ) -> pl.Tensor[[3, 2], pl.INT32]:
+        return pld.tensor.get_async(local, 0, signal)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip_pipeline(self, data: pl.InOut[pld.DistributedTensor[[64], pl.FP32]],
+                      signal: pl.InOut[pld.DistributedTensor[[3, 2], pl.INT32]],
+                      local: pl.InOut[pl.Tensor[[3, 2], pl.INT32]]):
+        local = self.__builtin_allreduce__read(signal, local)
+        {collective}
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, local: pl.InOut[pl.Tensor[[2, 3, 2], pl.INT32]]):
+        data_buf = pld.alloc_window_buffer(256)
+        signal_buf = pld.alloc_window_buffer(24)
+        for r in pl.range(2):
+            data = pld.window(data_buf, [64], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [3, 2], dtype=pl.INT32)
+            self.chip_pipeline(data, signal, local[r], worker=r)
+""")
+
+    def compile_chip():
+        return ir.compile(
+            program,
+            output_dir=str(tmp_path / "chip"),
+            platform="a5",
+            skip_ptoas=True,
+            distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
+        )
+
+    if mode is None:
+        source = (compile_chip().output_dir / "orchestration" / "host_orch.py").read_text()
+        assert _buffer_domains(source)["signal_buf"][1]
+    else:
+        with pytest.raises(ValueError, match="cannot combine URMA"):
+            compile_chip()
 
 
 def test_indexed_remote_operands_get_distinct_engine_contexts(tmp_path):

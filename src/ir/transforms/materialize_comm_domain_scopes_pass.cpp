@@ -352,12 +352,28 @@ class BufferEngineCollector : public IRVisitor {
     return aliases_->ResolveCtx(expr).get();
   }
 
+  // LowerL2TensorCollectives replaces the registered op with a GlobalVar.
+  // Recover the op from the callee's template so specialization names never
+  // determine which windows require MTE or URMA.
+  static OpPtr CollectiveBuiltin(const FunctionPtr& callee) {
+    if (!callee || !callee->HasAttr(kAttrBuiltinTemplateDir)) return nullptr;
+    const auto dir = callee->GetAttr<std::string>(kAttrBuiltinTemplateDir);
+    for (const char* name : {"builtin.tensor.allreduce", "builtin.tensor.allreduce_ring",
+                             "builtin.tensor.all_to_all_v", "pld.tensor.indexed_all_to_all_v"}) {
+      const auto& entry = OpRegistry::GetInstance().GetEntry(name);
+      if (entry.GetTemplateDir() == dir) return entry.GetOp();
+    }
+    return nullptr;
+  }
+
   void Analyze(const OpPtr& op, const std::vector<ExprPtr>& args, const Span& span) {
     if (IsOp(op, "pld.system.make_session")) {
       session_contexts_.push_back(args[0]);
       return;
     }
-    if (auto roles = GetCollectiveOperandRoles(op)) {
+    auto global = As<GlobalVar>(op);
+    auto callee = global ? program_->GetFunction(global->name_) : nullptr;
+    if (auto roles = GetCollectiveOperandRoles(global ? CollectiveBuiltin(callee) : op)) {
       for (size_t index : roles->context_args) {
         INTERNAL_CHECK_SPAN(index < args.size(), span) << "Collective is missing a remote operand";
         if (const auto* buffer = Resolve(args[index])) {
@@ -365,8 +381,7 @@ class BufferEngineCollector : public IRVisitor {
         }
       }
     }
-    if (auto global = As<GlobalVar>(op)) {
-      auto callee = program_->GetFunction(global->name_);
+    if (global) {
       auto plan = plans_.find(global->name_);
       if (!callee || plan == plans_.end()) return;
       INTERNAL_CHECK_SPAN(args.size() == callee->params_.size(), span) << "Invalid call argument count";

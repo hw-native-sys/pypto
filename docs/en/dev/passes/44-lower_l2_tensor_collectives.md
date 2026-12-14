@@ -96,12 +96,18 @@ Python integer widths in the `core_num` keyword and represents a runtime width
 as the third operand after `target` and `signal`. Lowering moves the width
 to the launch specification, keeping the AIV kernel ABI unchanged.
 
-The number of signal lanes `S` is a positive compile-time constant. A
-rank-1 mesh signal has one lane. For runtime widths the pass records
-`allreduce_core_limit = min(S, AIV capacity)` on the call. Generated
-orchestration checks `1 <= core_num <= allreduce_core_limit` before
-submission and reports `SIMPLER_ERROR_INVALID_ARGS` on violation. Skipping
-a zero-width launch could leave other ranks waiting at the barrier.
+A single constant block needs no launch attributes. Other widths use the same
+`core_num` and `sync_start=True` attributes as indexed AllToAllV.
+[LegalizeSpmdLaunches](45-legalize_spmd_launches.md) guards a runtime width
+unless it can prove the value positive. A nonpositive runtime width skips
+the task and preserves the data on every rank. All ranks must agree on the
+width to avoid leaving peers waiting at a barrier.
+
+Reserve a positive, static number of signal lanes `S` for the maximum planned
+width. A rank-1 mesh signal has one lane. The pass rejects a constant width
+that exceeds `S` or the configured AIV capacity. Runtime launches use the
+normal synchronized SPMD admission checks. If an admitted launch exceeds
+`S`, only the first `S` blocks participate and they stride over all tiles.
 
 ## AllToAllV
 

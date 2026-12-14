@@ -885,8 +885,10 @@ def allreduce(
             allgather. HOST and CHIP ring support only FP32 Sum.
         core_num: AIV blocks per rank for HOST mesh and both CHIP modes.
             CHIP accepts a Python integer or an integer scalar evaluated
-            at launch. All ranks must choose the same positive count within
-            both the signal capacity and the backend AIV count. HOST requires
+            at launch. Every rank must use the same count. A nonpositive
+            runtime count skips the task and preserves the input, as in
+            ``pl.spmd``. Positive counts should fit both the signal capacity
+            and the backend AIV count. HOST requires
             a compile-time integer. Defaults to 1. HOST ring and InCore calls
             require 1. InCore collectives inside a multi-block
             :func:`pl.spmd` launch are rejected at compile time.

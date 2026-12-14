@@ -84,10 +84,15 @@ CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Sc
 运行时宽度则作为 `target` 和 `signal` 后的第三个操作数。降级时宽度进入启动规格，
 AIV 内核的 ABI 保持不变。
 
-信号槽数 `S` 必须为编译期正整数。一维 mesh 信号只有一个槽位。若宽度在运行时确定，
-该 Pass 在调用上记录 `allreduce_core_limit = min(S, AIV 核数)`。生成的编排代码在提交前
-检查 `1 <= core_num <= allreduce_core_limit`，越界时报告 `SIMPLER_ERROR_INVALID_ARGS`。
-若直接跳过零宽度启动，其他 rank 可能一直等待屏障。
+静态单核调用省略启动属性。其他调用与 indexed AllToAllV 一样，仅设置
+`core_num` 和 `sync_start=True`。[LegalizeSpmdLaunches](45-legalize_spmd_launches.md)
+在无法证明运行时核数为正时生成条件判断。运行时核数非正时，各 rank 跳过任务，
+保留原数据。所有 rank 须使用相同核数，否则部分 rank 可能一直等待屏障。
+
+信号槽数 `S` 是编译期正整数，应按计划使用的最大核数预留。一维 mesh 信号只有一个槽位。
+静态核数超出 `S` 或已配置的 AIV 核数时，编译器会拒绝该调用。
+动态启动沿用 SPMD 同步启动的准入检查。若准入的 block 数超出 `S`，
+只有前 `S` 个 block 参与通信，并以 `S` 为步长覆盖所有 tile。
 
 ## AllToAllV
 

@@ -132,29 +132,6 @@ def test_l2_allreduce_runtime_core_num(test_config, device_ids, mode):
     )
 
 
-@pytest.mark.platforms("a2a3sim", "a5sim")
-@pytest.mark.parametrize(("mode", "width"), [("mesh", 0), ("ring", 5), ("mesh", -1)])
-def test_l2_allreduce_rejects_runtime_width(test_config, device_ids, mode, width, capfd):
-    # Generic SPMD drops an empty launch. A collective must instead report an
-    # invalid request, including when an oversized launch would lack signal lanes.
-    if len(device_ids) < 2:
-        pytest.skip("runtime AllReduce requires two devices")
-    program = _build_l2_allreduce(2, 64, 4, 4, pl.FP32, pld.ReduceOp.Sum, mode=mode, runtime_width=True)
-    inputs = torch.ones((2, 1, 64), dtype=torch.float32)
-    requested = torch.tensor([width], dtype=torch.int32)
-    outputs = torch.empty_like(inputs)
-    compiled = program.compile(
-        inputs,
-        requested,
-        outputs,
-        config=replace(test_config, distributed_config=DistributedConfig(device_ids=device_ids[:2])),
-    )
-    with pytest.raises(RuntimeError, match=r"INVALID_ARGS|core_num|code -5\b"):
-        compiled(inputs, requested, outputs, config=test_config)
-    captured = capfd.readouterr()
-    assert f"pld.tensor.allreduce core_num must be in [1, 4], got {width}" in captured.err + captured.out
-
-
 def _check_signal_reuse(
     test_config, device_ids, nr, size, cores, stride, dtype, reduce_op, *, mode, runtime_width=False
 ):
@@ -164,7 +141,9 @@ def _check_signal_reuse(
     # Use small exact integers for both precisions and vary the winning rank by column.
     torch_dtype = torch.float16 if dtype == pl.FP16 else torch.float32
     inputs = (torch.arange(nr * size).remainder(31) - 15).reshape(nr, 1, size).to(torch_dtype)
-    widths = (1, 3, 4) if runtime_width else (cores,)
+    # Exercise both sides of the SPMD guard and a request with more blocks
+    # than signal lanes. The participating blocks must still cover all tiles.
+    widths = (1, 0, 3, -1, 4, stride + 1) if runtime_width else (cores,)
     requested = torch.tensor([widths[0]], dtype=torch.int32)
     outputs = torch.empty_like(inputs)
     program = _build_l2_allreduce(
@@ -197,9 +176,10 @@ def _check_signal_reuse(
         if runtime_width:
             inputs.add_(1)
         outputs.fill_(torch.nan)
-        reduced = reduce_fn(inputs, dim=0)
         compiled(inputs, requested, outputs, config=test_config)
-        torch.testing.assert_close(outputs, (reduced * nr).expand_as(outputs), rtol=0, atol=0)
+        # An empty launch preserves each rank's own staged data on both calls.
+        expected = (reduce_fn(inputs, dim=0) * nr).expand_as(outputs) if width > 0 else inputs
+        torch.testing.assert_close(outputs, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

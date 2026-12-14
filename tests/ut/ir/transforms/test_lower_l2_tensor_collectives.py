@@ -706,10 +706,10 @@ def test_chip_allreduce_respects_vector_capacity(ascend_backend):
 
 
 @pytest.mark.parametrize(
-    ("mode", "signal_shape", "lanes"),
-    [("mesh", [2], 1), ("mesh", [2, 4], 4), ("ring", [3, 12], 6), ("ring", [7, 1024], 256)],
+    ("mode", "signal_shape"),
+    [("mesh", [2]), ("mesh", [2, 4]), ("ring", [3, 12]), ("ring", [7, 1024])],
 )
-def test_dynamic_allreduce_width_is_a_checked_launch_attribute(ascend_backend, mode, signal_shape, lanes):
+def test_dynamic_allreduce_uses_spmd_launch_attributes(mode, signal_shape):
     @pl.program
     class Before:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -730,8 +730,7 @@ def test_dynamic_allreduce_width_is_a_checked_launch_attribute(ascend_backend, m
     (call,) = _collect_calls(pipeline.body)
     assert call.attrs["core_num"] is pipeline.params[2]
     assert call.attrs["sync_start"] is True
-    capacity = backend.get_backend_instance(ascend_backend).get_core_count(ir.CoreType.VECTOR)
-    assert call.attrs["allreduce_core_limit"] == min(lanes, capacity)
+    assert set(call.attrs) == {"core_num", "sync_start"}
     assert list(call.args) == list(pipeline.params[:2])
     ir.assert_structural_equal(after, ir.deserialize(ir.serialize(after)))
     ir.assert_structural_equal(after, pl.parse_program(ir.python_print(after)))
@@ -1402,7 +1401,7 @@ def test_allreduce_typed_launch_count_roundtrip():
     assert pipeline is not None
     (call,) = _collect_calls(pipeline.body)
     assert call.attrs["core_num"].value == 3
-    assert "allreduce_core_limit" not in call.attrs
+    assert set(call.attrs) == {"core_num", "sync_start"}
 
 
 if __name__ == "__main__":
