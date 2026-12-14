@@ -1081,9 +1081,8 @@ def _execute_dfx_passes(
       * Timing pass — swimlane (plus any other timing DFX), dep_gen off,
         producing the clean ``chip_swimlane_records.json``. Runs in-process.
 
-    Both passes write into the same ``output_prefix`` (the subprocess is pointed
-    at the same ``dfx_outputs/``), so the converter finds ``deps.json`` and the
-    records side by side.
+    Both passes share an output prefix but may write separate recordings.
+    Collection passes the matching dependency graph to the converter explicitly.
 
     Simulator platforms (``*sim``) stay single-pass: swimlane conversion is
     skipped there anyway (the simulator does not ship the task metadata the
@@ -1492,12 +1491,13 @@ def _execute_golden_case(  # pyright: ignore[reportUnusedFunction]
 
     # When swimlane is on (onboard), capture deps.json in a subprocess first,
     # then run the clean-timing swimlane pass in-process. Collection uses the
-    # original ``dfx`` so the converter joins the sibling ``deps.json`` and the
+    # original ``dfx`` so the converter joins the captured ``deps.json`` and the
     # deps-render hint fires only when the user explicitly asked for dep_gen.
+    previous = _dfx_executions(dfx_dir)
     _execute_dfx_passes(_run_pass, _capture_deps, dfx, platform)
 
     if dfx_dir is not None:
-        _collect_dfx_artifacts(dfx_dir, platform, dfx)
+        _collect_dfx_artifacts(dfx_dir, platform, dfx, previous)
 
     # Persist actual device outputs (tolerance-independent) for callers that
     # validate separately with the test's real tolerance — the "split
@@ -1547,26 +1547,48 @@ def validate_persisted_outputs(work_dir: Path, rtol: float, atol: float) -> None
 # ---------------------------------------------------------------------------
 
 
+def _dfx_executions(prefix: Path | None) -> frozenset[Path]:
+    if prefix is None or not any(prefix.glob("recording_*")):
+        return frozenset()
+    # Simpler is optional for compiler-only users and legacy flat captures.
+    from simpler_setup.tools.dfx_output import execution_directories  # noqa: PLC0415
+
+    return frozenset(execution_directories(prefix))
+
+
+def _dfx_file(prefix: Path, name: str, previous: frozenset[Path] = frozenset()) -> Path | None:
+    """Resolve a unique artifact within one Program call or rank dispatch."""
+    executions = _dfx_executions(prefix)
+    matches = [path / name for path in executions - previous if (path / name).is_file()]
+    # HBG writes a Host graph at the prefix, TMR writes a Device graph.
+    flat = prefix / name
+    if not matches and (not executions or name == "deps.json") and flat.is_file():
+        return flat
+    if len(matches) > 1:
+        print(f"Ambiguous DFX artifact {name} under {prefix}; not selecting between executions")
+    return matches[0] if len(matches) == 1 else None
+
+
 def _collect_dfx_artifacts(
     dfx_dir: Path,
     platform: str,
     dfx: "DfxOptions",
+    previous: frozenset[Path] = frozenset(),
     *,
     prebuilt_directory: Path | None = None,
 ) -> None:
     """Dispatch post-run DFX converters per enabled flag.
 
-    The runtime writes each artefact directly into *dfx_dir* (the
-    ``CallConfig.output_prefix`` passed at submit). Each branch below is
+    Device files live under recording_N/execution_M; Host metadata remains
+    at the call prefix. Each branch below is
     independent and skips silently when its artefact is missing — a
     partial DFX run (e.g. only ``enable_dump_args``) must not crash on
     the swimlane converter looking for ``chip_swimlane_records.json``.
     """
     # Synthesise the func_id→name map the profiling tools need for readable
     # labels. simpler's SceneTest harness writes this itself; pypto does not
-    # use SceneTest, so we derive it from ``kernel_config.py`` and drop it next
-    # to the records. ``deps_viewer`` auto-discovers ``name_map_*.json`` in
-    # the same directory, and ``swimlane_converter`` is pointed at it below via
+    # use SceneTest, so we derive it from ``kernel_config.py`` at the call
+    # prefix. ``swimlane_converter`` is pointed at it below via
     # ``--func-names``. Written whenever swimlane or dep_gen is enabled (the two
     # consumers); harmless no-op when no kernel names are available.
     name_map_path: Path | None = None
@@ -1576,8 +1598,9 @@ def _collect_dfx_artifacts(
         else:
             name_map_path = _write_name_map(prebuilt_directory, dfx_dir, prebuilt=True)
 
-    chip_swimlane_records = dfx_dir / _CHIP_SWIMLANE_RECORDS_NAME
-    if dfx.enable_chip_swimlane and chip_swimlane_records.exists():
+    chip_swimlane_records = _dfx_file(dfx_dir, _CHIP_SWIMLANE_RECORDS_NAME, previous)
+    deps = _dfx_file(dfx_dir, "deps.json", previous)
+    if dfx.enable_chip_swimlane and chip_swimlane_records is not None:
         # Swimlane conversion is onboard-only — the simulator produces
         # ``chip_swimlane_records.json`` but does not yet ship the matching
         # task metadata the converter expects.
@@ -1587,6 +1610,7 @@ def _collect_dfx_artifacts(
                 dfx_dir,
                 chip_swimlane_records,
                 func_names=name_map_path,
+                deps_json=deps,
             )
         else:
             print(
@@ -1594,14 +1618,14 @@ def _collect_dfx_artifacts(
                 "merged_swimlane_*.json is only generated for onboard runs."
             )
 
-    if dfx.enable_dep_gen and (dfx_dir / "deps.json").exists():
+    if dfx.enable_dep_gen and deps is not None:
         # ``deps_viewer`` is an offline post-processing tool; leave the
         # artefact in place and point the user at the rendering command.
         # Doing it inline on hot path risks hanging the run on large graphs
         # (Graphviz ``dot`` is O(N²~N³) and has SIGKILL'd taskqueue jobs).
         # ``shlex.quote`` keeps the printed command copy-pasteable even when
         # the path contains spaces or other shell metacharacters.
-        deps_path = shlex.quote(str(dfx_dir / "deps.json"))
+        deps_path = shlex.quote(str(deps))
         print(
             f"deps.json written to {deps_path} — render with:\n"
             f"  python -m simpler_setup.tools.deps_viewer {deps_path}\n"
@@ -1610,17 +1634,19 @@ def _collect_dfx_artifacts(
             f"  # --engine choices: dot | sfdp | fdp | neato | circo | twopi"
         )
 
-    if dfx.enable_dump_args and (dfx_dir / "args_dump" / "args_dump.json").exists():
+    manifest = _dfx_file(dfx_dir, "args_dump/args_dump.json", previous)
+    if dfx.enable_dump_args and manifest is not None:
         # ``dump_viewer`` is interactive; leave the artefact in place and
         # point the user at the inspection command.
         print(
-            f"args_dump written to {dfx_dir / 'args_dump'} — inspect with: "
+            f"args_dump written to {manifest.parent} — inspect with: "
             f"python -m simpler_setup.tools.dump_viewer "
-            f"{dfx_dir / 'args_dump'}"
+            f"{manifest.parent}"
         )
 
-    if dfx.enable_pmu > 0 and (dfx_dir / "pmu.csv").exists():
-        print(f"PMU CSV written to: {dfx_dir / 'pmu.csv'}")
+    pmu = _dfx_file(dfx_dir, "pmu.csv", previous)
+    if dfx.enable_pmu > 0 and pmu is not None:
+        print(f"PMU CSV written to: {pmu}")
 
     # scope_stats writes a ``scope_stats/`` subdir (sibling of the flat
     # artefacts above), not a top-level file — the collector groups the
@@ -1628,8 +1654,8 @@ def _collect_dfx_artifacts(
     # is an offline renderer; leave the JSONL in place and point the user
     # at the HTML-report command rather than running Graphviz-style layout
     # on the hot path.
-    scope_stats_jsonl = dfx_dir / "scope_stats" / "scope_stats.jsonl"
-    if dfx.enable_scope_stats and scope_stats_jsonl.exists():
+    scope_stats_jsonl = _dfx_file(dfx_dir, "scope_stats/scope_stats.jsonl", previous)
+    if dfx.enable_scope_stats and scope_stats_jsonl is not None:
         jsonl_path = shlex.quote(str(scope_stats_jsonl))
         print(
             f"scope_stats written to {jsonl_path} — render an HTML report with:\n"
@@ -1921,6 +1947,7 @@ def _execute_compiled(  # noqa: PLR0913
 
     # When swimlane is on (onboard), capture deps.json in a subprocess first,
     # then run the clean-timing swimlane pass in-process (see _execute_dfx_passes).
+    previous = _dfx_executions(dfx_dir)
     _execute_dfx_passes(_run_pass, _capture_deps, dfx, platform)
 
     # Collect DFX artefacts after execution (no-op when dfx_dir is None).
@@ -1928,9 +1955,11 @@ def _execute_compiled(  # noqa: PLR0913
     # ``deps.json`` and the deps-render hint fires only on explicit dep_gen.
     if dfx_dir is not None:
         if artifact_runtime is None:
-            _collect_dfx_artifacts(dfx_dir, platform, dfx)
+            _collect_dfx_artifacts(dfx_dir, platform, dfx, previous)
         else:
-            _collect_dfx_artifacts(dfx_dir, platform, dfx, prebuilt_directory=artifact_runtime.directory)
+            _collect_dfx_artifacts(
+                dfx_dir, platform, dfx, previous, prebuilt_directory=artifact_runtime.directory
+            )
 
 
 _EXECUTE_COMPILED_DEPRECATION = (

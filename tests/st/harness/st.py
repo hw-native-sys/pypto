@@ -257,9 +257,12 @@ class CaseRun:
             f"{self.case.name}: no artifact directory -- the case was not pre-compiled, "
             "so its DFX output cannot be located. Declare it with @st.cases(...)."
         )
-        path = self.work_dir / "dfx_outputs" / relpath
-        assert path.exists(), (
-            f"{self.case.name}: expected DFX output at {path}. "
+        from pypto.runtime.runner import _dfx_file  # noqa: PLC0415
+
+        prefix = self.work_dir / "dfx_outputs"
+        path = _dfx_file(prefix, relpath)
+        assert path is not None, (
+            f"{self.case.name}: expected DFX output at {prefix / relpath}. "
             "Mark the test with @pytest.mark.dfx(...) (or pass --enable-chip-swimlane / --dump-args) "
             "to collect it."
         )

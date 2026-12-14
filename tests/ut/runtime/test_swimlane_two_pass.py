@@ -223,6 +223,33 @@ def _converter_argv(monkeypatch, work_dir: Path, swimlane_dir: Path) -> list[str
     return argv[0]
 
 
+@pytest.mark.parametrize("host_graph", [True, False])
+def test_collect_current_recordings_only(tmp_path, monkeypatch, host_graph):
+    prefix = tmp_path / "dfx_outputs"
+    old = prefix / "recording_0/execution_1"
+    old.mkdir(parents=True)
+    (old / "deps.json").touch()
+    (old / "chip_swimlane_records.json").touch()
+    previous = _runner._dfx_executions(prefix)
+    graph = prefix if host_graph else prefix / "recording_3/execution_5"
+    graph.mkdir(parents=True, exist_ok=True)
+    deps = graph / "deps.json"
+    deps.touch()
+    timing = prefix / "recording_4/execution_9"
+    timing.mkdir(parents=True)
+    records = timing / "chip_swimlane_records.json"
+    records.touch()
+    convert = MagicMock()
+    monkeypatch.setattr(_runner, "_generate_swimlane", convert)
+    options = DfxOptions(enable_chip_swimlane=True)
+    _runner._collect_dfx_artifacts(prefix, "a2a3", options, previous)
+    convert.assert_called_once_with(tmp_path, prefix, records, func_names=None, deps_json=deps)
+
+    # Without the call boundary neither recording can be selected safely.
+    _runner._collect_dfx_artifacts(prefix, "a2a3", options)
+    assert convert.call_count == 1
+
+
 def test_generate_swimlane_passes_kernel_config_when_present(tmp_path, monkeypatch):
     # The usual case: ``work_dir`` owns the kernels being converted, so its
     # config is the converter's ``-k`` label fallback.

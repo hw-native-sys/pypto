@@ -18,17 +18,17 @@ is the card's k-th dispatch, so even multiple dispatches to one card stay
 separate. Each rank here runs exactly one dispatch, so the dir is ``d0``:
 
     dfx_outputs/
-      rank0/d0/deps.json
-      rank0/d0/scope_stats/scope_stats.jsonl
-      rank1/d0/deps.json
-      rank1/d0/scope_stats/scope_stats.jsonl
+      rank0/d0/recording_N/execution_M/deps.json
+      rank0/d0/recording_N/execution_M/scope_stats/scope_stats.jsonl
+      rank1/d0/recording_N/execution_M/deps.json
+      rank1/d0/recording_N/execution_M/scope_stats/scope_stats.jsonl
 
 This exercises the driver wiring (``_make_call_config`` setting the DFX flags +
 base ``output_prefix``) and the runtime wiring that splits it into
 ``/rank{worker}/d{k}`` per dispatch.
 
 ``enable_chip_swimlane`` is also covered: on L3 it co-enables dep_gen and emits
-``rank{r}/d{k}/chip_swimlane_records.json`` + ``rank{r}/d{k}/deps.json`` per
+``chip_swimlane_records.json`` and ``deps.json`` in separate recordings per
 dispatch; onboard it is additionally converted to
 ``rank{r}/d{k}/merged_swimlane_*.json`` (conversion is skipped on the simulator,
 which does not ship the converter's task metadata).
@@ -43,6 +43,7 @@ import torch
 from pypto import ir
 from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
+from pypto.runtime.runner import _dfx_file
 
 ROWS = 16
 COLS = 32
@@ -129,11 +130,11 @@ class TestL3DfxPerRank:
             disp_dir = dfx_base / f"rank{r}" / "d0"
             assert disp_dir.is_dir(), f"missing per-dispatch DFX dir: {disp_dir}"
 
-            deps = disp_dir / "deps.json"
-            assert deps.is_file() and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}: {deps}"
+            deps = _dfx_file(disp_dir, "deps.json")
+            assert deps is not None and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}"
 
-            scope_stats = disp_dir / "scope_stats" / "scope_stats.jsonl"
-            assert scope_stats.is_file() and scope_stats.stat().st_size > 0, (
+            scope_stats = _dfx_file(disp_dir, "scope_stats/scope_stats.jsonl")
+            assert scope_stats is not None and scope_stats.stat().st_size > 0, (
                 f"empty/missing scope_stats.jsonl for rank {r}: {scope_stats}"
             )
 
@@ -171,13 +172,13 @@ class TestL3DfxPerRank:
         dfx_base = compiled.output_dir / "dfx_outputs"
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
-            records = disp_dir / "chip_swimlane_records.json"
-            assert records.is_file() and records.stat().st_size > 0, (
+            records = _dfx_file(disp_dir, "chip_swimlane_records.json")
+            assert records is not None and records.stat().st_size > 0, (
                 f"empty/missing chip_swimlane_records.json for rank {r}: {records}"
             )
             # dep_gen is co-enabled so the converter has a task graph.
-            deps = disp_dir / "deps.json"
-            assert deps.is_file() and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}: {deps}"
+            deps = _dfx_file(disp_dir, "deps.json")
+            assert deps is not None and deps.stat().st_size > 0, f"empty/missing deps.json for rank {r}"
 
             if not is_sim:
                 merged = list(disp_dir.glob("merged_swimlane_*.json"))
