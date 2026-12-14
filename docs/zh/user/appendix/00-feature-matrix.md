@@ -15,6 +15,7 @@ PyPTO 面向两代 Ascend。`backend_type` 在编译期选择其一，它同时�
 | 多跳 `tile.cast` 展开 | 不需要 | `INT32 -> FP16` 经 FP32 展开（[精度](../precision/00-workflow.md)） |
 | MX matmul 系列 | 无 | 支持 |
 | `pl.hardware_loop` | 不支持 | 支持，在 `pl.reg_scope()` 内使用 |
+| `pl.hf32` | 不支持 | 支持，用于 FP32 矩阵乘法的词法默认 `tf32_mode` 作用域 |
 
 逐算子的支持情况见 [PTOAS 算子状态](../../dev/ptoas-op-status.md)，那张表是生成的而非手工维护；上表覆盖的是用户会撞上的特性级差异。
 

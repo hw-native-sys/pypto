@@ -16,6 +16,7 @@ changes both the passes that run and the ISA that is emitted.
 | Multi-hop `tile.cast` expansion | Not needed | `INT32 -> FP16` expands via FP32 ([Precision](../precision/00-workflow.md)) |
 | MX matmul family | No | Yes |
 | `pl.hardware_loop` | No | Yes, inside `pl.reg_scope()` |
+| `pl.hf32` | No | Yes, lexical default `tf32_mode` scope for FP32 matmul |
 
 Per-operator support is tracked in [PTOAS Operator Status](../../dev/ptoas-op-status.md),
 which is generated rather than hand-maintained; the table above covers the feature-level
