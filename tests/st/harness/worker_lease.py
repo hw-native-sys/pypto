@@ -23,12 +23,13 @@ from typing import Any
 
 from pypto._target import _parse_platform
 from pypto.runtime import ChipWorker, RunConfig, execute_artifact
-from pypto.runtime.runner import DfxOptions
+from pypto.runtime.runner import DfxOptions, _execute_golden_case
 from pypto.runtime.worker import _ACTIVE_WORKERS
 
 DEFAULT_LEASE_MAX_DISPATCHES = 64
 
 _ORIG_EXECUTE_ARTIFACT_DIR = execute_artifact.execute_artifact_dir
+_ORIG_EXECUTE_GOLDEN_CASE = _execute_golden_case
 
 
 class WorkerLeaseManager:
@@ -175,6 +176,71 @@ class WorkerLeaseManager:
             raise
         self._dispatch_count += 1
 
+    def execute_golden_case(  # noqa: PLR0913
+        self,
+        work_dir: Path,
+        golden_path: Path,
+        chip_callable: Any,
+        runtime_name: str,
+        platform: str,
+        device_id: int,
+        *,
+        dfx: DfxOptions = DfxOptions(),
+        enable_sdma: bool = False,
+        validate: bool = True,
+        actual_out_dir: Path | None = None,
+    ) -> None:
+        """Execute an inline golden case reusing the leased ``ChipWorker`` when eligible."""
+        ineligible = (
+            not self._in_owner_context()
+            or self._suppressed_for_item
+            or platform.endswith("sim")
+            or dfx.any()
+            or any(w is not self._worker for w in _ACTIVE_WORKERS.get())
+        )
+        if ineligible:
+            if self._in_owner_context():
+                self.evict()
+            _execute_golden_case(
+                work_dir,
+                golden_path,
+                chip_callable,
+                runtime_name,
+                platform,
+                device_id,
+                dfx=dfx,
+                enable_sdma=enable_sdma,
+                validate=validate,
+                actual_out_dir=actual_out_dir,
+            )
+            return
+
+        self._ensure_worker(
+            platform=platform,
+            device_id=device_id,
+            runtime=runtime_name,
+            enable_sdma=enable_sdma,
+            chip_callable=chip_callable,
+        )
+        self._live_callables.append(chip_callable)
+        try:
+            _execute_golden_case(
+                work_dir,
+                golden_path,
+                chip_callable,
+                runtime_name,
+                platform,
+                device_id,
+                dfx=dfx,
+                enable_sdma=enable_sdma,
+                validate=validate,
+                actual_out_dir=actual_out_dir,
+            )
+        except BaseException:
+            self.evict()
+            raise
+        self._dispatch_count += 1
+
     def prepare_for_item(self, *, suppress_lease: bool) -> None:
         """Yield before incompatible items or rotate cleanly at item boundaries."""
         if not self._in_owner_context():
@@ -286,6 +352,50 @@ def execute_artifact_with_lease(
         device_id,
         dfx=dfx,
         validate=validate,
+    )
+
+
+def execute_golden_case_with_lease(  # noqa: PLR0913
+    run_fn: Any,
+    work_dir: Path,
+    golden_path: Path,
+    chip_callable: Any,
+    runtime_name: str,
+    platform: str,
+    device_id: int,
+    *,
+    dfx: DfxOptions = DfxOptions(),
+    enable_sdma: bool = False,
+    validate: bool = True,
+    actual_out_dir: Path | None = None,
+) -> None:
+    """Run an inline golden case through the session worker lease when installed and unpatched."""
+    mgr = _active_manager
+    if mgr is None or run_fn is not _ORIG_EXECUTE_GOLDEN_CASE:
+        run_fn(
+            work_dir,
+            golden_path,
+            chip_callable,
+            runtime_name,
+            platform,
+            device_id,
+            dfx=dfx,
+            enable_sdma=enable_sdma,
+            validate=validate,
+            actual_out_dir=actual_out_dir,
+        )
+        return
+    mgr.execute_golden_case(
+        work_dir,
+        golden_path,
+        chip_callable,
+        runtime_name,
+        platform,
+        device_id,
+        dfx=dfx,
+        enable_sdma=enable_sdma,
+        validate=validate,
+        actual_out_dir=actual_out_dir,
     )
 
 

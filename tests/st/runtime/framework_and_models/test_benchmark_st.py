@@ -69,6 +69,9 @@ def _inputs():
     return a, b, c
 
 
+@pytest.mark.isolated_process(
+    reason="Simpler HostLogger locks its log tier on first Worker init; benchmark() needs a fresh process"
+)
 def test_benchmark_register_once_surfaces_timing(test_config, tmp_path):
     """``benchmark`` registers once and surfaces per-launch device time (#1858).
 
@@ -97,6 +100,9 @@ def test_benchmark_register_once_surfaces_timing(test_config, tmp_path):
     assert stats.device_us_min <= stats.device_us_median <= stats.device_us_max
 
 
+@pytest.mark.isolated_process(
+    reason="Simpler HostLogger locks its log tier on first Worker init; benchmark() needs a fresh process"
+)
 def test_benchmark_from_dir_replay_surfaces_timing(test_config, tmp_path):
     """``benchmark`` runs against a build-directory replay (#2344).
 

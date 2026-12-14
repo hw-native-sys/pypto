@@ -18,6 +18,7 @@ import argparse
 import ast
 import dataclasses
 import inspect
+import json
 import os
 import queue
 import shutil
@@ -2136,6 +2137,22 @@ def _maybe_install_worker_lease(config: pytest.Config) -> None:
     worker_lease.install_worker_lease()
 
 
+def _write_prepared_collection_meta(cache_dir: Path, items: list[pytest.Item]) -> None:
+    """Persist Stage 1 item counts so ``run_suite.py`` splits ``--forked`` passes only when needed."""
+    forked_items = sum(
+        1
+        for item in items
+        if item.get_closest_marker("isolated_process") is not None
+        or item.get_closest_marker("dfx") is not None
+    )
+    meta = {
+        "total_items": len(items),
+        "forked_pass_items": forked_items,
+        "unforked_pass_items": len(items) - forked_items,
+    }
+    (cache_dir / "collection_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+
+
 def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[str, PTOTestCase]) -> bool:
     """Return True for consumers, which never start compiler or device pools at collection."""
     if config.getoption("--execute-via-task-submit") or config.getoption("--codegen-only"):
@@ -2291,6 +2308,8 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             fork_mode=bool(_get_opt(session.config, "--forked", False)),
             xfail_only_keys=xfail_only_keys,
         )
+        if execute_mode == "prepare-only":
+            _write_prepared_collection_meta(cache_dir, session.items)
     finally:
         _clear_thread_log_level()
     print("[PyPTO] Pipeline scheduled — pytest item loop starting\n")

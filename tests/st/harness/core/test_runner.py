@@ -2338,8 +2338,11 @@ class TestRunner:
             # A case carrying its own comparator runs validation-free and
             # persists its actual outputs, so the comparator sees the same
             # (actual, expected) pair the batched path gives it.
+            from harness.worker_lease import execute_golden_case_with_lease  # noqa: PLC0415
+
             comparator = _case_comparator(test_case)
-            _execute_golden_case(
+            execute_golden_case_with_lease(
+                _execute_golden_case,
                 work_dir,
                 golden_path,
                 chip_callable,

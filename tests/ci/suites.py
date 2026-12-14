@@ -122,7 +122,6 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         ),
         deselect_targets=(_JIT_CACHE_XPROC,),
         marker_expr="not multi_card",
-        forked=True,
         precompile_workers=16,
         device_workers=1,
     ),
@@ -195,7 +194,6 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
             "tests/st/runtime/vpto",
         ),
         keyword_expr="not vpto or persistent or test_reg_extended_onboard",
-        forked=True,
         precompile_workers=16,
         device_workers=4,
         prebuild_hooks=("vpto_reg_extended",),
@@ -253,7 +251,6 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         keyword_expr=(
             "not (test_tile_row_expand or test_fillpad_zero or test_fillpad_max or test_fillpad_min)"
         ),
-        forked=True,
         device_workers=1,
         max_time_sec=3600,
     ),

@@ -39,7 +39,9 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
         for selector in (*spec.targets, *spec.exclude_targets, *spec.deselect_targets):
             rel_path = selector.split("::", 1)[0]
             assert (ROOT / rel_path).exists(), f"Suite {spec.name!r} references missing path {rel_path!r}"
-    assert SUITES["st-a2a3-shard-a"].forked is True and SUITES["st-a2a3-shard-b"].forked is False
+    assert SUITES["st-a2a3-shard-a"].forked is False and SUITES["st-a2a3-shard-b"].forked is False
+    assert SUITES["st-a5-onboard"].forked is False and SUITES["st-a5-daily"].forked is False
+    assert SUITES["st-sim"].forked is True and SUITES["st-a5sim"].forked is True
     assert (
         SUITES["st-a2a3-isolated"].forked is True and SUITES["st-a2a3-isolated"].requires_torch_npu is False
     )
@@ -275,6 +277,138 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     assert not (stale_out / "junit.xml").exists()
     assert not (stale_out / "timings.json").exists()
     assert "report_ready=true" not in exec_gh_out.read_text(encoding="utf-8")
+
+
+def test_unforked_device_suite_splits_isolated_and_dfx_pass_only_when_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = SuiteSpec(
+        name="mini-dev",
+        tier="pr",
+        platform="a2a3",
+        targets=("tests/st/mini",),
+        marker_expr="not multi_card",
+        precompile_workers=4,
+        device_workers=1,
+    )
+
+    # 1) When collection_meta.json reports 0 forked_pass_items, execute runs once unforked.
+    out_none = tmp_path / "out-none"
+    recorded_none: list[list[str]] = []
+
+    def fake_run_none(
+        cmd: list[str], *, env: dict[str, str], cwd: Path | None = None, transcript_path: Path | None = None
+    ) -> tuple[int, str, float]:
+        del env, cwd, transcript_path
+        recorded_none.append(cmd)
+        if "--collect-only" in cmd:
+            prep = out_none / "prepared_cases"
+            prep.mkdir(parents=True, exist_ok=True)
+            (prep / "collection_meta.json").write_text(
+                json.dumps({"total_items": 10, "forked_pass_items": 0, "unforked_pass_items": 10}),
+                encoding="utf-8",
+            )
+        else:
+            xml = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("--junitxml=")))
+            _write(
+                xml,
+                '<testsuites><testsuite name="pytest" tests="10" errors="0" '
+                'failures="0" skipped="0" time="1.5">'
+                '<testcase classname="st.mini" name="test_fast" time="1.5"/>'
+                "</testsuite></testsuites>\n",
+            )
+        return 0, "ok\n", 0.5
+
+    monkeypatch.setattr(run_suite, "run_streaming_command", fake_run_none)
+    assert run_suite.execute_suite(spec, out_none, task_submit_device="0", cwd=tmp_path) == 0
+    assert len(recorded_none) == 2
+    assert "--forked" not in recorded_none[1]
+    none_ts = ET.parse(out_none / "junit.xml").getroot().find("testsuite")
+    assert none_ts is not None and none_ts.attrib["tests"] == "10"
+
+    # 2) When collection_meta.json reports both unforked and forked/DFX items, run_suite executes
+    # Pass 1 unforked and Pass 2 with --forked, then merges both JUnit XML files.
+    out_split = tmp_path / "out-split"
+    recorded_split: list[list[str]] = []
+
+    def fake_run_split(
+        cmd: list[str], *, env: dict[str, str], cwd: Path | None = None, transcript_path: Path | None = None
+    ) -> tuple[int, str, float]:
+        del env, cwd, transcript_path
+        recorded_split.append(cmd)
+        if "--collect-only" in cmd:
+            prep = out_split / "prepared_cases"
+            prep.mkdir(parents=True, exist_ok=True)
+            (prep / "collection_meta.json").write_text(
+                json.dumps({"total_items": 5, "forked_pass_items": 2, "unforked_pass_items": 3}),
+                encoding="utf-8",
+            )
+            return 0, "prepared\n", 1.0
+        xml = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("--junitxml=")))
+        if "--forked" not in cmd:
+            _write(
+                xml,
+                '<testsuites><testsuite name="pytest" tests="3" errors="0" '
+                'failures="0" skipped="1" time="2.0">'
+                '<testcase classname="st.mini" name="test_main_1" time="1.2"/>'
+                '<testcase classname="st.mini" name="test_main_2" time="0.8"/>'
+                '<testcase classname="st.mini" name="test_main_skip" time="0.0">'
+                '<skipped message="s"/></testcase>'
+                "</testsuite></testsuites>\n",
+            )
+            return 0, "main ok\n", 2.0
+        _write(
+            xml,
+            '<testsuites><testsuite name="pytest" tests="2" errors="0" failures="0" skipped="0" time="3.5">'
+            '<testcase classname="st.mini" name="test_bench_iso" time="2.1"/>'
+            '<testcase classname="st.mini" name="test_dfx_iso" time="1.4"/>'
+            "</testsuite></testsuites>\n",
+        )
+        return 0, "iso ok\n", 3.5
+
+    monkeypatch.setattr(run_suite, "run_streaming_command", fake_run_split)
+    assert run_suite.execute_suite(spec, out_split, task_submit_device="0", cwd=tmp_path) == 0
+    assert len(recorded_split) == 3
+    main_cmd, iso_cmd = recorded_split[1], recorded_split[2]
+    assert "--forked" not in main_cmd and "--forked" in iso_cmd
+    assert main_cmd[main_cmd.index("-m", 3) + 1] == "(not multi_card) and (not (isolated_process or dfx))"
+    assert iso_cmd[iso_cmd.index("-m", 3) + 1] == "(not multi_card) and (isolated_process or dfx)"
+    assert not (out_split / "junit_main.xml").exists()
+    assert not (out_split / "junit_isolated.xml").exists()
+    merged_ts = ET.parse(out_split / "junit.xml").getroot().find("testsuite")
+    assert merged_ts is not None
+    assert merged_ts.attrib["tests"] == "5" and merged_ts.attrib["skipped"] == "1"
+    assert float(merged_ts.attrib["time"]) == pytest.approx(5.5)
+    split_timings = json.loads((out_split / "timings.json").read_text(encoding="utf-8"))
+    assert split_timings["execute_sec"] == pytest.approx(5.5)
+    assert split_timings["slowest_items"][0]["name"] == "test_bench_iso"
+
+    # 3) When unforked_pass_items == 0 and forked_pass_items > 0, only the --forked pass runs.
+    out_only_iso = tmp_path / "out-only-iso"
+    recorded_only_iso: list[list[str]] = []
+
+    def fake_run_only_iso(
+        cmd: list[str], *, env: dict[str, str], cwd: Path | None = None, transcript_path: Path | None = None
+    ) -> tuple[int, str, float]:
+        del env, cwd, transcript_path
+        recorded_only_iso.append(cmd)
+        if "--collect-only" in cmd:
+            prep = out_only_iso / "prepared_cases"
+            prep.mkdir(parents=True, exist_ok=True)
+            (prep / "collection_meta.json").write_text(
+                json.dumps({"total_items": 2, "forked_pass_items": 2, "unforked_pass_items": 0}),
+                encoding="utf-8",
+            )
+        else:
+            xml = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("--junitxml=")))
+            _write(
+                xml, '<testsuite name="pytest" tests="2" errors="0" failures="0" skipped="0" time="1.0"/>\n'
+            )
+        return 0, "ok\n", 1.0
+
+    monkeypatch.setattr(run_suite, "run_streaming_command", fake_run_only_iso)
+    assert run_suite.execute_suite(spec, out_only_iso, task_submit_device="0", cwd=tmp_path) == 0
+    assert len(recorded_only_iso) == 2 and "--forked" in recorded_only_iso[1]
 
 
 if __name__ == "__main__":

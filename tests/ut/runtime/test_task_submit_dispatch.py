@@ -601,13 +601,15 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     assert kill_step["with"] == {"checkout-path": "a5-checkout"}
 
     base_spec = SUITES["st-a5-onboard"]
+    assert base_spec.forked is False
     plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
     assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
 
-    # Exercise Stage 2 xdist/--forked task-submit dispatch end to end with a lightweight
+    # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
     # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
     # are disabled here (covered by build_suite_plan above) and device_workers is scaled
     # from 4 to 2 so local unit runs stay device- and build-free.
+    controller_pid = os.getpid()
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
     (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
     (tmp_path / "vpto").mkdir()
@@ -619,9 +621,9 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     (tmp_path / "vpto/test_suite.py").write_text(
         "import os\n"
         "worker_pid = os.getpid()\n"
-        "def test_persistent(): assert os.getpid() != worker_pid\n"
+        f"def test_persistent(): assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "def test_reg_extended_onboard():\n"
-        "    assert os.getpid() != worker_pid\n"
+        f"    assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "    assert False, 'injected register failure'\n"
         "def test_build_only(): assert False, 'unexpected selection'\n"
     )
@@ -1091,6 +1093,54 @@ class TestSessionWorkerLease:
                 is None
             )
             lease_mod.finish_item_worker_lease()
+
+            # 7) Inline golden execution (execute_golden_case_with_lease) reuses the leased ChipWorker too.
+            inline_active: list[ChipWorker | None] = []
+
+            def fake_golden_case(_wd, _gp, cc, rt, plat, dev, *, dfx, enable_sdma, validate, actual_out_dir):
+                del _wd, _gp, validate, actual_out_dir
+                if dfx.any():
+                    inline_active.append(None)
+                    return
+                active = ChipWorker.current(
+                    level=2,
+                    platform=plat,
+                    device_id=dev,
+                    runtime=rt,
+                    require_sdma=enable_sdma,
+                )
+                assert active is not None
+                inline_active.append(active)
+                active._run_chip(cc, MagicMock(), MagicMock())
+
+            with (
+                patch.object(lease_mod, "_execute_golden_case", fake_golden_case),
+                patch.object(lease_mod, "_ORIG_EXECUTE_GOLDEN_CASE", fake_golden_case),
+            ):
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
+                assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
 
 
 if __name__ == "__main__":
