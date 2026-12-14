@@ -100,44 +100,6 @@ def _derive_and_materialize(program: ir.Program) -> ir.Program:
     return passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(program))
 
 
-def test_tile_wait_materializes_the_submitting_session():
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            ctx = pld.get_comm_ctx(src)
-            session = pld.system.make_session(ctx)
-            first = pld.tile.get_async(dst, 1, src, session)
-            second = pld.tile.get_async(dst, 1, src, pld.system.make_session(ctx))
-            pair_alias = first
-            event = pair_alias[1]
-            alias = event
-            pld.system.wait_event(second[1])
-            pld.system.wait_event(alias)
-
-    body = _get_func(_apply(P), "kernel").body
-    first, second = _collect_calls(body, "pld.tile.get_async")
-    wait_second, wait_first = _collect_calls(body, "pld.system.wait_event")
-    assert len(_collect_calls(body, "pld.system.make_session")) == 2
-    assert first.args[3] is not second.args[3]
-    assert isinstance(second.args[3], ir.Var)
-    assert wait_second.args[1] is second.args[3]
-    assert wait_first.args[1] is first.args[3]
-
-
-def test_tensor_wait_keeps_its_implicit_session():
-    @pl.program
-    class P:
-        @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, dst: pl.Tensor[[32], pl.FP32], src: pld.DistributedTensor[[32], pl.FP32]):
-            _, event = pld.tensor.get_async_event(dst, 1, src)
-            pld.system.wait_event(event)
-
-    body = _get_func(_apply(P), "kernel").body
-    (wait,) = _collect_calls(body, "pld.system.wait_event")
-    assert len(wait.args) == 1
-
-
 def test_host_dispatch_materializes_comm_ctx_args():
     @pl.program
     class P:

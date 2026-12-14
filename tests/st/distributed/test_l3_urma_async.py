@@ -772,6 +772,174 @@ def _build_tile_self_peer(n_ranks: int, *, use_get: bool):
     return _invalid_host_orch(n_ranks, _invalid_chip_orch(n_ranks, publish))
 
 
+def _build_tile_session_reuse(n_ranks: int):
+    """Gather-PUT one row to two peers with one reusable session and two deferrals."""
+
+    @pl.jit.incore
+    def publish(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]:
+        data_ctx = pld.get_comm_ctx(data)
+        rank = pld.rank(data_ctx)
+        row = pl.load(inp, [rank, 0], [1, SIZE])
+        data = pl.store(row, [rank, 0], data)
+        _session = pld.system.make_session(data_ctx)
+        duplicate = pld.system.make_session(data_ctx)
+        src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        for peer_offset in pl.range(1, 3):
+            peer = (rank + peer_offset) % n_ranks
+            _after, event = pld.tile.put_async(dst, peer, src, duplicate)
+            pld.system.defer_wait_event(event, duplicate)
+        return data
+
+    @pl.jit.incore
+    def rendezvous_readback(
+        data: pld.DistributedTensor[[n_ranks, SIZE], pl.FP32],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        signal_ctx = pld.get_comm_ctx(signal)
+        rank = pld.rank(signal_ctx)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        for row in pl.range(n_ranks):
+            values = pl.load(data, [row, 0], [1, SIZE])
+            out = pl.store(values, [row, 0], out)
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[n_ranks, SIZE], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        published = publish(inp, data)
+        rendezvous_readback(published, signal, out)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
+        outputs: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+        data_buf = pld.alloc_window_buffer(n_ranks * SIZE * pl.FP32.get_byte())
+        signal_buf = pld.alloc_window_buffer(n_ranks * pl.INT32.get_byte())
+        for rank in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [n_ranks, SIZE], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
+            chip_orch(inputs[rank], data, signal, outputs[rank], device=rank)
+        return outputs
+
+    return host_orch
+
+
+def _build_deferred_put_after_controlled_get(n_ranks: int):
+    """A deferred Gather PUT on the very session a native controlled GET has just dirtied.
+
+    PTOAS writes a native submission's controls onto the
+    session and never restores them (``ptoas_urma_prepare``), and the adapter's
+    ``can_submit`` admits a session only while ``cqePolicy``, ``submitMode`` and
+    ``rt.urma.batchWqeCount`` hold their defaults. What makes the combination work is that
+    ``pypto_urma_gather_put`` calls ``pypto_urma_set_deferred_defaults`` first, which resets
+    ``cqePolicy``, ``submitMode`` and ``batchSize`` -- note that is *not* the same three:
+    the pending-batch counter ``rt.urma.batchWqeCount`` is deliberately left alone, since
+    dropping it would lose submissions. That reset is a PyPTO implementation detail, not a
+    contract, so this case fails loudly if it is ever dropped.
+
+    Both submissions therefore share **one** session on purpose. Separate sessions would
+    leave the PUT on a clean one and exercise nothing -- the merge carve-out keeps them
+    apart, so the PUT would never meet the GET's modified state.
+    """
+    window_rows = n_ranks + 1
+    scratch_row = n_ranks
+
+    @pl.jit.incore
+    def publish(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+    ) -> pld.DistributedTensor[[window_rows, SIZE], pl.FP32]:
+        data_ctx = pld.get_comm_ctx(data)
+        rank = pld.rank(data_ctx)
+        peer = (rank + 1) % n_ranks
+        row = pl.load(inp, [rank, 0], [1, SIZE])
+        data = pl.store(row, [rank, 0], data)
+
+        # One session for both submissions, deliberately. Two sessions would leave the PUT
+        # on a clean one and exercise nothing.
+        session = pld.system.make_session(data_ctx)
+
+        # A self-completing controlled GET. `cqe_policy` is the *only* control it carries,
+        # on purpose: that is the one a merge rule keyed on submit_mode/batch_size alone
+        # would miss, and Final alone is enough to leave the session outside the defaults
+        # `can_submit` requires. Immediate submission plus wait_event lets the run finalize.
+        # The payload lands in a scratch row no assertion reads: its arrival is not the
+        # point, and nothing orders it against the peer's own store.
+        get_dst = pl.tensor.view(data, [1, SIZE], offsets=[scratch_row, 0])
+        get_src = pl.tensor.view(data, [1, SIZE], offsets=[peer, 0])
+        _fetched, fetch_event = pld.tile.get_async(
+            get_dst, peer, get_src, session, cqe_policy=pld.UrmaCqePolicy.Final
+        )
+        _fetch_ok = pld.system.wait_event(fetch_event)
+
+        # The payload under test: a deferred Gather PUT that must run on a clean session.
+        src = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        dst = pl.tensor.view(data, [1, SIZE], offsets=[rank, 0])
+        _after, event = pld.tile.put_async(dst, peer, src, session)
+        pld.system.defer_wait_event(event, session)
+        return data
+
+    @pl.jit.incore
+    def rendezvous_readback(
+        data: pld.DistributedTensor[[window_rows, SIZE], pl.FP32],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        signal_ctx = pld.get_comm_ctx(signal)
+        rank = pld.rank(signal_ctx)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.Set)
+        for peer in pl.range(n_ranks):
+            if peer != rank:
+                pld.system.wait(signal, offsets=[peer, 0], expected=1, cmp=pld.WaitCmp.Ge)
+        # The scratch row is excluded because its contents are not deterministic, not
+        # because they are unavailable: the GET above is waited on, but it reads the peer's
+        # row at a point no barrier orders against the peer's own store.
+        for row in pl.range(n_ranks):
+            values = pl.load(data, [row, 0], [1, SIZE])
+            out = pl.store(values, [row, 0], out)
+
+    @pl.jit
+    def chip_orch(
+        inp: pl.Tensor[[n_ranks, SIZE], pl.FP32],
+        data: pl.InOut[pld.DistributedTensor[[window_rows, SIZE], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[n_ranks, 1], pl.INT32]],
+        out: pl.Out[pl.Tensor[[n_ranks, SIZE], pl.FP32]],
+    ) -> None:
+        published = publish(inp, data)
+        rendezvous_readback(published, signal, out)
+
+    @pl.jit.host
+    def host_orch(
+        inputs: pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32],
+        outputs: pl.Out[pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]],
+    ) -> pl.Tensor[[n_ranks, n_ranks, SIZE], pl.FP32]:
+        data_buf = pld.alloc_window_buffer(window_rows * SIZE * pl.FP32.get_byte())
+        signal_buf = pld.alloc_window_buffer(n_ranks * pl.INT32.get_byte())
+        for rank in pl.range(pld.world_size()):
+            data = pld.window(data_buf, [window_rows, SIZE], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [n_ranks, 1], dtype=pl.INT32)
+            chip_orch(inputs[rank], data, signal, outputs[rank], device=rank)
+        return outputs
+
+    return host_orch
+
+
 def _build_zero_length(n_ranks: int):
     """A PUT whose runtime transfer extent is zero."""
 
@@ -1266,6 +1434,46 @@ class TestL3UrmaAsync:
         expected = _expected_exchange(n_ranks)
         assert torch.allclose(outputs, expected), (
             f"PUT-only P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
+        )
+
+    def test_tile_session_reuse_across_two_peers(self, test_config, device_ids):
+        """One materialized session services two Gather PUT peers and both deferrals."""
+        n_ranks = 4
+        if len(device_ids) < n_ranks:
+            pytest.skip(f"A5 TMR session reuse across two peers needs {n_ranks} devices")
+
+        outputs = _run_single_output(test_config, device_ids, n_ranks, _build_tile_session_reuse)
+        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+        values = torch.arange(SIZE, dtype=torch.float32)
+        for receiver in range(n_ranks):
+            for source in (receiver, (receiver - 1) % n_ranks, (receiver - 2) % n_ranks):
+                expected[receiver, source, :] = values + source * 1000
+        assert torch.equal(outputs, expected), (
+            f"two-peer session reuse mismatch: max diff = {(outputs - expected).abs().max().item()}"
+        )
+
+    def test_deferred_put_runs_on_a_session_a_controlled_get_dirtied(self, test_config, device_ids):
+        """The deferred adapter normalises a session a native submission left non-default.
+
+        Coverage the suite lacked: every other case keeps to one route. The payload
+        assertions are on the PUT, which must land correctly even though the session it
+        runs on carries ``cqePolicy = Final`` from the GET immediately before it.
+        """
+        n_ranks = 2
+        if len(device_ids) < n_ranks:
+            pytest.skip(f"deferred-after-controlled needs {n_ranks} devices")
+
+        outputs = _run_single_output(
+            test_config, device_ids, n_ranks, _build_deferred_put_after_controlled_get
+        )
+        expected = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
+        values = torch.arange(SIZE, dtype=torch.float32)
+        for receiver in range(n_ranks):
+            for source in (receiver, (receiver - 1) % n_ranks):
+                expected[receiver, source, :] = values + source * 1000
+        assert torch.equal(outputs, expected), (
+            f"deferred PUT after controlled GET mismatch: "
+            f"max diff = {(outputs - expected).abs().max().item()}"
         )
 
     def test_put_get_no_handshake(self, test_config, device_ids):

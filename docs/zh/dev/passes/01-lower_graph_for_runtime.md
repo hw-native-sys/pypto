@@ -36,4 +36,4 @@ Graph。正常调用 Graph 时，Graph 体内声明的手动作用域会保留�
 
 - [InlineFunctions](02-inline_functions.md)
 - [OutlineGraphScopes](09-outline_graph_scopes.md)
-- [LegalizeGraphBoundary](53-legalize_graph_boundary.md)
+- [LegalizeGraphBoundary](54-legalize_graph_boundary.md)

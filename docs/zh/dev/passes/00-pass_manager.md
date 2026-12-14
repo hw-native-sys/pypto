@@ -64,6 +64,7 @@ VF 辅助函数使用同步调用以及现有参数和返回契约。
 | `TensorViewCanonical` | TensorView 规范性已验证（弱模式：允许空 stride；严格模式：要求已材料化，RFC #1300 §2.2） |
 | `ArrayNotEscaped` | ArrayType 不会出现在函数参数或返回类型中 |
 | `CommDomainScopesMaterialized` | host_orch 函数体已被 CommDomainScopeStmt 包裹，`pld.tensor.window` 结果类型带有 `DistributedTensorType::window_buffer_` 反向引用 |
+| `AsyncSessionsMaterialized` | 显式异步传输与完成操作的 session 参数引用同一函数中更早的 `make_session` 结果；在 `MaterializeAsyncSessions` 之后，提交还要带有与其 event 消费者一致的完成模式，tile 上的 wait 要指明提交它的 session，且传输的远端端点与其 session 的 window 一致 |
 | `DistTensorCtxMaterialized` | host orchestration 之外不再残留 `pld.system.get_comm_ctx`；每个 chip-orchestration / device 通信上下文都是可追溯到参数的显式 CommCtxType SSA 值 |
 | `RuntimeScopesMaterialized` | Orchestration 函数带有显式的 RuntimeScopeStmt 节点，codegen 不再隐式生成 `SIMPLER_SCOPE()` 包裹 |
 | `AssignTypeSymmetry` | 每个只被定义一次的 Var，在其定义所在的 AssignStmt 上满足 `structural_equal(var->GetType(), value->GetType())`（memref 作为分配细节被排除；pre-SSA 的重绑定没有唯一定义值） |
@@ -162,7 +163,8 @@ struct PassProperties {
 | AutoDeriveTaskDependencies | SplitIncoreOrch, CallDirectionsResolved | CallDirectionsResolved | — |
 | ExpandManualPhaseFence | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | — |
 | SynthesizeAllReduceSignals | — | — | — |
-| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized | — |
+| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
+| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | LowerHostTensorCollectives | CommDomainScopesMaterialized | CommDomainScopesMaterialized | — |
 | MaterializeDistTensorCtx | CommDomainScopesMaterialized, ReturnParamsExplicit | CommDomainScopesMaterialized, DistTensorCtxMaterialized | — |
 | MaterializeRuntimeScopes | SplitIncoreOrch, CallDirectionsResolved | RuntimeScopesMaterialized | — |
@@ -532,14 +534,15 @@ TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给�
 34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md)（manual-scope phase-fence TaskId 依赖压缩）
 35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md)（分布式：host allreduce optional signal -> explicit internal signal IR）
 36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md)（分布式：构造 WindowBuffer 并写 CommDomainScopeStmt wrappers in each host_orch body；无通信程序为 no-op）
-37. [`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md)（host-level tensor collectives -> internal builtin chip dispatches）
-38. [`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md)（为 DistributedTensor 参数显式物化 CommCtx 参数/实参）
-39. `Simplify`
-40. [`LegalizeGraphBoundary`](53-legalize_graph_boundary.md)（把 Graph 体从边界标量派生出来的值上提到调用点，并拒绝 host_build_graph runtime 无法录制的边界；无 Graph 函数的程序为 no-op）
-41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md)（插入 AUTO RuntimeScopeStmt，使 orchestration codegen 1:1 emit SIMPLER_SCOPE）
-42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md)（把每个 ForStmt iter_arg 标注为平凡别名 / 重绑定 carry，并为 manual-scope TaskId fence 数组定尺）
-43. [`InsertCommFence`](56-insert_comm_fence.md)（在每个发布性写入与释放它的 pld.system.notify 之间插入整张 tensor 的 system.cacheinvalid + GM system.fence；跑在所有语句重排 pass 之后，使插入的 op 一路到 codegen 都紧邻其 notify）
-44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md)（跑在最后；把设备侧 kernel 无法绑定的 valid_shape 符号转成前置的 Scalar[INDEX] 形参，由调用点传入实际有效范围）
+37. [`MaterializeAsyncSessions`](51-materialize_async_sessions.md)（在不移动构造位置的前提下复用相同 key 的 session）
+38. [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)（host-level tensor collectives -> internal builtin chip dispatches）
+39. [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md)（为 DistributedTensor 参数显式物化 CommCtx 参数/实参）
+40. `Simplify`
+41. [`LegalizeGraphBoundary`](54-legalize_graph_boundary.md)（把 Graph 体从边界标量派生出来的值上提到调用点，并拒绝 host_build_graph runtime 无法录制的边界；无 Graph 函数的程序为 no-op）
+42. [`MaterializeRuntimeScopes`](55-materialize_runtime_scopes.md)（插入 AUTO RuntimeScopeStmt，使 orchestration codegen 1:1 emit SIMPLER_SCOPE）
+43. [`ClassifyIterArgCarry`](56-classify_iter_arg_carry.md)（把每个 ForStmt iter_arg 标注为平凡别名 / 重绑定 carry，并为 manual-scope TaskId fence 数组定尺）
+44. [`InsertCommFence`](57-insert_comm_fence.md)（在每个发布性写入与释放它的 pld.system.notify 之间插入整张 tensor 的 system.cacheinvalid + GM system.fence；跑在所有语句重排 pass 之后，使插入的 op 一路到 codegen 都紧邻其 notify）
+45. [`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md)（跑在最后；把设备侧 kernel 无法绑定的 valid_shape 符号转成前置的 Scalar[INDEX] 形参，由调用点传入实际有效范围）
 
 [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) 会根据
 backend 注册的 layout 元数据修复受约束的逐元素 tile 操作。对于当前 PTO
@@ -599,7 +602,7 @@ print(p.get_produced_properties())   # {SSAForm}
 - `tests/ut/ir/transforms/test_pass_manager.py` — PassManager 向后兼容性测试
 - `tests/ut/conftest.py` — 为所有测试启用 BEFORE_AND_AFTER 验证的 autouse fixture
 
-设置 `enable_buffer_ir=True` 时，最终的 [LowerTileToBuffer](58-lower_tile_to_buffer.md)
+设置 `enable_buffer_ir=True` 时，最终的 [LowerTileToBuffer](59-lower_tile_to_buffer.md)
 位于 `MaterializeValidShapeSymbols` 之后，将完成规划的设备 Tile 存储转换为经过验证的显式 Buffer 操作。
 创建和运行 pass manager 时必须保持该迁移选项一致。
 
@@ -610,4 +613,4 @@ print(p.get_produced_properties())   # {SSAForm}
 属性失效。pass 顺序不变。
 
 默认 Buffer 路径在存储合法化前选择完整支持的 kernel，详见
-[整函数选择](58-lower_tile_to_buffer.md#默认整函数选择)。
+[整函数选择](59-lower_tile_to_buffer.md#默认整函数选择)。

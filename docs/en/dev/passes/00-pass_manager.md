@@ -65,6 +65,7 @@ and the existing parameter/return contracts.
 | `TensorViewCanonical` | TensorView canonicality verified (weak: empty stride ok; strict: requires materialization, RFC #1300 §2.2) |
 | `ArrayNotEscaped` | ArrayType never appears as a function parameter or return type |
 | `CommDomainScopesMaterialized` | Host_orch bodies wrapped in CommDomainScopeStmts, `pld.tensor.window` result types carry `DistributedTensorType::window_buffer_` back-references |
+| `AsyncSessionsMaterialized` | Explicit async transfer and completion session operands refer to an earlier `make_session` result in the same function; after `MaterializeAsyncSessions`, submissions also carry a completion mode matching their event's consumer, tile waits name their submitting session, and a transfer's remote endpoint matches its session's window |
 | `DistTensorCtxMaterialized` | No `pld.system.get_comm_ctx` survives outside host orchestration; every chip-orchestration / device communication context is an explicit CommCtxType SSA value traceable to a parameter |
 | `RuntimeScopesMaterialized` | Orchestration functions carry explicit RuntimeScopeStmt nodes, so codegen emits no implicit `SIMPLER_SCOPE()` wrappers |
 | `AssignTypeSymmetry` | Every singly-defined Var has `structural_equal(var->GetType(), value->GetType())` on its defining AssignStmt (memref excluded as an allocation detail; a pre-SSA rebind has no single defining value) |
@@ -164,7 +165,8 @@ struct PassProperties {
 | AutoDeriveTaskDependencies | SplitIncoreOrch, CallDirectionsResolved | CallDirectionsResolved | — |
 | ExpandManualPhaseFence | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | NoNestedCalls, NormalizedStmtStructure, CallDirectionsResolved | — |
 | SynthesizeAllReduceSignals | — | — | — |
-| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized | — |
+| MaterializeCommDomainScopes | — | CommDomainScopesMaterialized, AsyncHandleProvenance | — |
+| MaterializeAsyncSessions | NoNestedCalls, CommDomainScopesMaterialized, AsyncHandleProvenance | AsyncSessionsMaterialized | — |
 | LowerHostTensorCollectives | CommDomainScopesMaterialized | CommDomainScopesMaterialized | — |
 | MaterializeDistTensorCtx | CommDomainScopesMaterialized, ReturnParamsExplicit | CommDomainScopesMaterialized, DistTensorCtxMaterialized | — |
 | MaterializeRuntimeScopes | SplitIncoreOrch, CallDirectionsResolved | RuntimeScopesMaterialized | — |
@@ -539,14 +541,15 @@ The PTO-oriented tile stage of `Default` is:
 34. [`ExpandManualPhaseFence`](48-expand_manual_phase_fence.md) (manual-scope phase-fence TaskId dep compression)
 35. [`SynthesizeAllReduceSignals`](49-synthesize_allreduce_signals.md) (distributed: host allreduce optional signal -> explicit internal signal IR)
 36. [`MaterializeCommDomainScopes`](50-materialize_comm_domain_scopes.md) (distributed: WindowBuffer + CommDomainScopeStmt wrappers in each host_orch body; no-op for comm-less programs)
-37. [`LowerHostTensorCollectives`](51-lower_host_tensor_collectives.md) (host-level tensor collectives -> internal builtin chip dispatches)
-38. [`MaterializeDistTensorCtx`](52-materialize_dist_tensor_ctx.md) (explicit CommCtx params/args for DistributedTensor params)
-39. `Simplify`
-40. [`LegalizeGraphBoundary`](53-legalize_graph_boundary.md) (hoists values a Graph body derives from its boundary scalars to the call sites, and rejects the boundaries the host_build_graph runtime cannot record; no-op for programs with no Graph function)
-41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md) (inserts AUTO RuntimeScopeStmt so orchestration codegen emits SIMPLER_SCOPE 1:1)
-42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md) (stamps each ForStmt iter_arg as trivial alias / rebind carry, and sizes manual-scope TaskId fence arrays)
-43. [`InsertCommFence`](56-insert_comm_fence.md) (inserts a whole-tensor system.cacheinvalid + GM system.fence between each publishing write and the pld.system.notify that releases it; runs after every statement-reordering pass so the inserted ops stay adjacent to their notify through codegen)
-44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md) (runs dead last; turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
+37. [`MaterializeAsyncSessions`](51-materialize_async_sessions.md) (reuses same-key sessions without moving construction sites)
+38. [`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md) (host-level tensor collectives -> internal builtin chip dispatches)
+39. [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md) (explicit CommCtx params/args for DistributedTensor params)
+40. `Simplify`
+41. [`LegalizeGraphBoundary`](54-legalize_graph_boundary.md) (hoists values a Graph body derives from its boundary scalars to the call sites, and rejects the boundaries the host_build_graph runtime cannot record; no-op for programs with no Graph function)
+42. [`MaterializeRuntimeScopes`](55-materialize_runtime_scopes.md) (inserts AUTO RuntimeScopeStmt so orchestration codegen emits SIMPLER_SCOPE 1:1)
+43. [`ClassifyIterArgCarry`](56-classify_iter_arg_carry.md) (stamps each ForStmt iter_arg as trivial alias / rebind carry, and sizes manual-scope TaskId fence arrays)
+44. [`InsertCommFence`](57-insert_comm_fence.md) (inserts a whole-tensor system.cacheinvalid + GM system.fence between each publishing write and the pld.system.notify that releases it; runs after every statement-reordering pass so the inserted ops stay adjacent to their notify through codegen)
+45. [`MaterializeValidShapeSymbols`](58-materialize_valid_shape_symbols.md) (runs dead last; turns each device-kernel valid_shape symbol the kernel cannot bind into a leading Scalar[INDEX] param fed from the call site's actual valid extent)
 
 [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) repairs
 backend-constrained elementwise tile ops using registered layout metadata.
@@ -576,7 +579,7 @@ so the call might have observable side effects. The DCE step recurses into
 `ForStmt`/`IfStmt`/`WhileStmt`/`ScopeStmt` bodies so nested dead scalars
 are cleaned up as well.
 
-With `enable_buffer_ir=True`, the final [LowerTileToBuffer](58-lower_tile_to_buffer.md)
+With `enable_buffer_ir=True`, the final [LowerTileToBuffer](59-lower_tile_to_buffer.md)
 pass runs after `MaterializeValidShapeSymbols` and replaces planned device Tile
 storage with verified explicit Buffer operations. This migration option must
 remain unchanged between constructing and running the pass manager.
@@ -624,4 +627,4 @@ print(p.get_produced_properties())   # {SSAForm}
 fallback, then invalidates the lowered property. Pass order is unchanged.
 
 The default Buffer rollout selects complete supported kernels before storage
-legalization; see [whole-kernel selection](58-lower_tile_to_buffer.md#default-whole-kernel-selection).
+legalization; see [whole-kernel selection](59-lower_tile_to_buffer.md#default-whole-kernel-selection).
