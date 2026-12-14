@@ -122,12 +122,6 @@ loop iterations. Returning another tensor, or returning nothing, does not
 discard the GM write. `InOut` describes argument effects; it does not request an
 unconditional whole-tensor store at function exit.
 
-Before conversion, the pass checks for a cached scalar read, a bypass write and another
-cached read at the same GM address. It follows returned write aliases, branch and loop
-values with a common origin, and tensor view offsets. It compares byte offsets structurally
-and stops tracking history at opaque calls. See [Cache Policy](../language/05-cache-policy.md)
-for access and invalidation choices.
-
 ### GM Store Coherence Restriction
 
 An InCore function may not combine a bulk store (`tensor.assemble`, lowered to

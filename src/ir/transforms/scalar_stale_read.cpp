@@ -9,75 +9,59 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include "src/ir/transforms/scalar_stale_read.h"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "pypto/core/error.h"
+#include "pypto/ir/core.h"
 #include "pypto/ir/expr.h"
-#include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/visitor.h"
-#include "pypto/ir/transforms/structural_comparison.h"
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/result_alias_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/var_collectors.h"
 #include "pypto/ir/type.h"
-#include "src/ir/transforms/tensor_to_tile/internal.h"
 #include "src/ir/transforms/utils/var_value_collector.h"
 
-namespace pypto::ir::tensor_to_tile {
+namespace pypto::ir::pass {
 namespace {
 
 struct Address {
   const Var* root;
-  ExprPtr offset;  // Bytes from the GM descriptor's origin.
-  bool operator==(const Address& other) const {
-    return root == other.root && structural_equal(offset, other.offset);
-  }
+  ExprPtr offset;  // Interned byte displacement from the root descriptor.
+  bool operator==(const Address& other) const { return root == other.root && offset == other.offset; }
 };
 
 struct AddressHash {
   size_t operator()(const Address& address) const {
-    return std::hash<const Var*>{}(address.root) ^ structural_hash(address.offset);
+    return std::hash<const Var*>{}(address.root) ^ std::hash<const Expr*>{}(address.offset.get());
   }
-};
-
-class AccessSites : public IRVisitor {
- public:
-  std::vector<CallPtr> writes;
-  bool has_cached_read = false;
-  bool has_dcci = false;
-
- private:
-  void VisitExpr_(const CallPtr& call) override {
-    if (op_predicates::IsDCacheBypassWrite(call)) writes.push_back(call);
-    has_dcci |= IsOp(call, "system.cacheinvalid");
-    if (IsOp(call, "tensor.read") && !op_predicates::IsDCacheBypassRead(call)) has_cached_read = true;
-    IRVisitor::VisitExpr_(call);
-  }
-  void VisitExpr_(const IterArgPtr&) override {}
-  void VisitStmt_(const SimtScopeStmtPtr&) override {}
 };
 
 // A write returns the destination descriptor. Propagate this identity through
 // both branch yields and loop back edges, but never guess between different
 // incoming descriptors. Windows retain their displacement from the parent.
-class Addresses : public VarValueCollector {
+class KernelFacts : public VarValueCollector {
  public:
-  explicit Addresses(const FunctionPtr& func) {
-    VisitStmt(func->body_);
+  void Collect(const StmtPtr& body) {
+    VisitStmt(body);
     roots_ = CommonOrigins<const Var*>([](const TypePtr& type) { return AsTensorTypeLike(type); },
                                        [&](const ExprPtr& expr) -> std::pair<const Var*, const Var*> {
                                          auto* var = AsVarLike(expr).get();
@@ -89,15 +73,26 @@ class Addresses : public VarValueCollector {
     for (const auto& [var, source] : aliases_) {
       if (!roots_[var]) roots_[var] = Root(source);
     }
-    for (const auto& [var, view] : windows_) {
-      auto parent = AsVarLike(view->args_[0]);
-      if (parent) {
-        origins_[var] = At(parent.get(), ComputeViewByteOffset(view, parent->GetType()));
+    // Compare the actual origins of independently constructed windows at
+    // joins. Process definitions in order so nested windows see prior joins.
+    for (const auto& [var, view] : descriptors_) {
+      if (view) {
+        if (auto parent = AsVarLike(view->args_[0])) {
+          origins_[var] = At(parent.get(), ComputeViewByteOffset(view, parent->GetType()));
+        }
+      } else if (!roots_[var]) {
+        const auto& incoming = values.at(var);
+        auto left = AsVarLike(incoming[0]);
+        auto right = AsVarLike(incoming[1]);
+        if (!left || !right) continue;
+        auto origin = At(left.get(), MakeZeroByteOffset());
+        if (origin == At(right.get(), MakeZeroByteOffset())) origins_[var] = origin;
       }
     }
   }
 
-  [[nodiscard]] std::optional<Address> Location(const CallPtr& call, size_t index_arg = 1) const {
+  [[nodiscard]] std::optional<Address> Location(const CallPtr& call, size_t index_arg) {
+    if (call->args_.size() <= index_arg) return std::nullopt;
     auto base = AsVarLike(call->args_[0]);
     auto indices = As<MakeTuple>(call->args_[index_arg]);
     auto type = AsTensorTypeLike(call->args_[0]->GetType());
@@ -109,25 +104,116 @@ class Addresses : public VarValueCollector {
               SliceElementOffsetToBytes(TensorElementOffset(type, indices), type->dtype_, call->span_));
   }
 
+  [[nodiscard]] size_t VaryingDepth(const Address& key) const {
+    return std::max(Depth(key.root), Depth(key.offset.get()));
+  }
+
+  std::unordered_set<const Var*> lanes;
+
+  // CtrlFlowTransform carries the break flag as a boolean. If every arm
+  // yields the terminating value, the condition cannot be entered again.
+  [[nodiscard]] bool ExitsAfterOneIteration(const WhileStmtPtr& loop) const {
+    auto negated = As<Not>(loop->condition_);
+    auto flag = As<IterArg>(negated ? negated->operand_ : loop->condition_);
+    if (!flag ||
+        std::find(loop->iter_args_.begin(), loop->iter_args_.end(), flag) == loop->iter_args_.end()) {
+      return false;
+    }
+    auto terminates = [&](const ExprPtr& expr) {
+      auto value = As<ConstBool>(expr);
+      return value && value->value_ == static_cast<bool>(negated);
+    };
+    const auto& next = values.at(flag.get()).back();
+    if (terminates(next)) return true;
+    auto it = values.find(AsVarLike(next).get());
+    return it != values.end() && std::all_of(it->second.begin(), it->second.end(), terminates);
+  }
+
  private:
   const Var* Root(const Var* base) const {
     auto it = roots_.find(base);
     return it != roots_.end() && it->second ? it->second : base;
   }
 
-  Address At(const Var* base, ExprPtr offset) const {
+  size_t Depth(const Expr* expr) const {
+    auto it = depths_.find(expr);
+    return it == depths_.end() ? 0 : it->second;
+  }
+
+  // Each typed arithmetic node is keyed by its canonical children. Caching
+  // by owning pointer also keeps temporary byte offsets alive. Thus adding
+  // a window never rehashes or compares its entire chain of parents.
+  ExprPtr Intern(const ExprPtr& expr) {
+    auto known = canonical_.find(expr);
+    if (known != canonical_.end()) return known->second;
+    ExprPtr lhs;
+    ExprPtr rhs;
+    int64_t value = 0;
+    if (auto binary = As<BinaryExpr>(expr)) {
+      lhs = Intern(binary->left_);
+      rhs = Intern(binary->right_);
+    } else if (auto unary = As<UnaryExpr>(expr)) {
+      lhs = Intern(unary->operand_);
+    } else if (auto integer = As<ConstInt>(expr)) {
+      value = integer->value_;
+    } else {
+      // Variables keep their SSA identity. A load or opaque call may
+      // produce a different index on every iteration.
+      if (!AsVarLike(expr)) depths_[expr.get()] = depth_;
+      canonical_.emplace(expr, expr);
+      return expr;
+    }
+    auto key = std::make_tuple(expr->GetKind(), GetScalarDtype(expr).Code(), value, lhs, rhs);
+    auto [it, inserted] = offsets_.try_emplace(std::move(key), expr);
+    if (inserted) depths_[expr.get()] = std::max(Depth(lhs.get()), Depth(rhs.get()));
+    canonical_.emplace(expr, it->second);
+    return it->second;
+  }
+
+  Address At(const Var* base, const ExprPtr& offset) {
     auto* root = Root(base);
     auto window = origins_.find(root);
-    if (window == origins_.end()) return {root, std::move(offset)};
-    return {window->second.root, AddByteOffsets(window->second.offset, offset)};
+    if (window == origins_.end()) return {root, Intern(offset)};
+    return {window->second.root, Intern(AddByteOffsets(window->second.offset, offset))};
+  }
+
+  void VisitStmt(const StmtPtr& stmt) override {
+    for (auto* var : var_collectors::CollectStmtDefinedVars(stmt)) depths_[var] = depth_;
+    IRVisitor::VisitStmt(stmt);
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& loop) override {
+    ++depth_;
+    if (auto counted = As<ForStmt>(loop)) depths_[counted->loop_var_.get()] = depth_;
+    for (const auto& arg : loop->iter_args_) depths_[arg.get()] = depth_;
+    VarValueCollector::VisitLoopStmt_(loop);
+    --depth_;
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    VarValueCollector::VisitStmt_(op);
+    for (const auto& var : op->return_vars_) {
+      if (var && AsTensorTypeLike(var->GetType())) descriptors_.emplace_back(var.get(), nullptr);
+    }
   }
 
   void VisitStmt_(const AssignStmtPtr& op) override {
+    // Pure arithmetic varies only with its operands, even when the index
+    // expression itself is bound inside the loop.
+    if (As<ScalarType>(op->var_->GetType())) {
+      if (IsOp(As<Call>(op->value_), "tile.get_subblock_idx")) {
+        lanes.insert(op->var_.get());
+        depths_[op->var_.get()] = 0;
+      } else {
+        depths_[op->var_.get()] = Depth(Intern(op->value_).get());
+      }
+      return;
+    }
     if (!AsTensorTypeLike(op->var_->GetType())) return;
     auto source = op->value_;
     if (auto call = As<Call>(source)) {
       if (IsWindowTensorView(call)) {
-        windows_.emplace_back(op->var_.get(), call);
+        descriptors_.emplace_back(op->var_.get(), call);
         return;
       }
       if (IsOp(call, "tensor.reshape") || IsOp(call, "tensor.view")) {
@@ -146,16 +232,21 @@ class Addresses : public VarValueCollector {
   void VisitStmt_(const SimtScopeStmtPtr&) override {}
 
   std::vector<std::pair<const Var*, const Var*>> aliases_;
-  std::vector<std::pair<const Var*, CallPtr>> windows_;
+  // A null view denotes a join of two descriptors.
+  std::vector<std::pair<const Var*, CallPtr>> descriptors_;
   std::unordered_map<const Var*, const Var*> roots_;
   std::unordered_map<const Var*, Address> origins_;
+  size_t depth_ = 0;
+  std::unordered_map<const Expr*, size_t> depths_;
+  std::unordered_map<ExprPtr, ExprPtr> canonical_;
+  std::map<std::tuple<ObjectKind, uint8_t, int64_t, ExprPtr, ExprPtr>, ExprPtr> offsets_;
 };
 
 // Each region summarizes its effect on a single element. A path with a null
 // source inherits that source from the incoming cache state. Keeping one
 // witness per transition bounds the summary independently of the kernel size.
 enum class Stage { Empty, Cached, Stale, InvalidatingCached, InvalidatingStale };
-enum class Exit { Next, Break, Continue, Return, Hazard };
+enum class Exit { Next, Return, Hazard };
 struct Path {
   Stage from;
   Stage to;
@@ -245,14 +336,7 @@ Effect Access(Action op, const Call* site = nullptr) {
   return paths;
 }
 
-void Consume(Effect& effect, Exit exit) {
-  for (auto& p : effect) {
-    if (p.exit == exit) p.exit = Exit::Next;
-  }
-}
-
 Effect Loop(const Effect& body, std::optional<int64_t> trips) {
-  // Break/return/hazard outcomes absorb subsequent compositions automatically.
   auto repeat = body;
   Effect result = body;  // The caller has already excluded zero-trip counted loops.
   if (trips) {
@@ -267,7 +351,6 @@ Effect Loop(const Effect& body, std::optional<int64_t> trips) {
     for (int reach = 1; reach < 5; reach *= 2) repeat = Then(repeat, repeat);
     result = Either(kIdentity, Then(result, repeat));
   }
-  Consume(result, Exit::Break);
   return result;
 }
 
@@ -348,33 +431,20 @@ struct Region {
 
 class Checker : public IRVisitor {
  public:
-  Checker(const Addresses& addresses, bool has_dcci) : addresses_(addresses), has_dcci_(has_dcci) {}
+  Checker(KernelFacts& facts, int lane) : facts_(facts), lane_(lane) {}
 
-  void Run(const FunctionPtr& func, const std::vector<CallPtr>& writes) {
-    for (const auto& write : writes) {
-      if (auto key = addresses_.Location(write)) targets_.try_emplace(*key, targets_.size());
-    }
-    Check(func);
-    // Grouping ignores source spans. Replay one failing address to recover
-    // all three locations from the same path, even after a group split.
-    if (failed_) {
-      Checker focused(addresses_, has_dcci_);
-      focused.targets_.emplace(*keys_[*failed_], 0);
-      focused.Check(func);
-    }
+  void Run(const StmtPtr& body, const Address* focus = nullptr) {
+    focus_ = focus;
+    VisitStmt(body);
+    Report();
+    // Groups share transitions, not source spans. Replay just one failing
+    // address to recover the three sites on a single path.
+    if (failed_) Checker(facts_, lane_).Run(body, keys_[*failed_]);
   }
 
  private:
-  void Check(const FunctionPtr& func) {
-    keys_.resize(targets_.size());
-    seen_.resize(targets_.size());
-    for (const auto& [key, id] : targets_) keys_[id] = &key;
-    VisitStmt(func->body_);
-    Report(region_);
-  }
-
-  void Report(const Region& region) {
-    for (const auto& group : region.groups) {
+  void Report() {
+    for (const auto& group : region_.groups) {
       for (const auto& p : group.effect) {
         if (p.from != Stage::Empty || p.exit != Exit::Hazard) continue;
         if (keys_.size() > 1) {
@@ -403,11 +473,6 @@ class Checker : public IRVisitor {
     return std::exchange(region_, std::move(outer));
   }
 
-  void VisitStmt(const StmtPtr& stmt) override {
-    for (const auto* var : var_collectors::CollectStmtDefinedVars(stmt)) definitions_[var] = loops_.size();
-    IRVisitor::VisitStmt(stmt);
-  }
-
   void VisitExpr_(const CallPtr& call) override {
     IRVisitor::VisitExpr_(call);
     if (As<GlobalVar>(call->op_)) {
@@ -415,10 +480,11 @@ class Checker : public IRVisitor {
       return;
     }
     if (IsOp(call, "system.fence")) {
-      if (has_dcci_) region_.Append(Access(Action::Fence));
+      region_.Append(Access(Action::Fence));
       return;
     }
     const bool invalidate = IsOp(call, "system.cacheinvalid");
+    if (invalidate && call->GetKwarg<bool>("comm_acquire", false)) return;
     if (invalidate && call->args_.empty()) {
       region_.Append(Access(Action::Invalidate));
       return;
@@ -429,21 +495,15 @@ class Checker : public IRVisitor {
     }
     // Region maintenance covers only the line containing its base. GM
     // descriptors need not be line-aligned, so proximity cannot prove coverage.
-    auto key = addresses_.Location(call, invalidate ? 2 : 1);
-    if (!key) return;
-    auto it = targets_.find(*key);
-    if (it == targets_.end()) return;
+    auto key = facts_.Location(call, invalidate ? 2 : 1);
+    if (!key || (focus_ && !(*key == *focus_))) return;
+    auto [it, inserted] = targets_.try_emplace(*key, targets_.size());
     auto id = it->second;
-    if (!seen_[id]) {
-      seen_[id] = true;
-      // The innermost loop defining any address operand can change the
-      // location on its back edge. Reset this id there once, leaving inner
-      // loops free to detect a repeated access to the same element.
-      var_collectors::VarDefUseCollector uses;
-      uses.VisitExpr(key->offset);
-      auto depth = definitions_[key->root];
-      for (auto* var : uses.var_uses) depth = std::max(depth, definitions_[var]);
-      if (depth) loops_[depth - 1].Apply(id, Access(Action::Reset));
+    if (inserted) {
+      keys_.push_back(&it->first);
+      // Only reset at the back edge of the loop that varies the address.
+      auto depth = facts_.VaryingDepth(*key);
+      if (depth) loops_.at(depth - 1).Apply(id, Access(Action::Reset));
     }
     const auto action = invalidate                                 ? Action::Invalidate
                         : IsOp(call, "tensor.read")                ? Action::Read
@@ -454,87 +514,104 @@ class Checker : public IRVisitor {
 
   void VisitExpr_(const IterArgPtr&) override {}
   void VisitStmt_(const SimtScopeStmtPtr&) override {}
-  void VisitStmt_(const SplitAivScopeStmtPtr& op) override {
-    auto outside = std::exchange(region_, Region{});
-    VisitStmt(op->body_);
-    Report(region_);
-    region_ = std::move(outside);
-  }
   void VisitStmt_(const InlineStmtPtr&) override { region_.Append(Access(Action::Reset)); }
-  void Terminate(Exit exit) {
-    auto effect = kIdentity;
-    for (auto& path : effect) path.exit = exit;
-    region_.Append(effect);
-  }
   void VisitStmt_(const ReturnStmtPtr& op) override {
     IRVisitor::VisitStmt_(op);
-    Terminate(Exit::Return);
+    auto effect = kIdentity;
+    for (auto& path : effect) path.exit = Exit::Return;
+    region_.Append(effect);
   }
-  void VisitStmt_(const BreakStmtPtr&) override { Terminate(Exit::Break); }
-  void VisitStmt_(const ContinueStmtPtr&) override { Terminate(Exit::Continue); }
+
+  // Different split_aiv regions bind different SSA names to the same
+  // hardware lane. Resolve their guards consistently within this kernel.
+  std::optional<bool> LaneGuard(const ExprPtr& expr) const {
+    if (!As<Eq>(expr) && !As<Ne>(expr)) return std::nullopt;
+    auto cmp = As<BinaryExpr>(expr);
+    auto lhs = cmp->left_;
+    auto rhs = cmp->right_;
+    if (As<ConstInt>(lhs)) std::swap(lhs, rhs);
+    auto value = As<ConstInt>(rhs);
+    if (!value || !facts_.lanes.count(AsVarLike(lhs).get())) return std::nullopt;
+    return (lane_ == value->value_) == static_cast<bool>(As<Eq>(expr));
+  }
+
   void VisitStmt_(const IfStmtPtr& op) override {
     VisitExpr(op->condition_);
+    if (auto known = LaneGuard(op->condition_)) {
+      VisitControlFlowBody(*known ? op->then_body_ : op->else_body_);
+      return;
+    }
     auto branch = Block(op->then_body_);
-    branch.Merge(op->HasElse() ? Block(op->else_body_) : Region{}, true);
+    branch.Merge(Block(op->else_body_), true);
     region_.Merge(std::move(branch));
+  }
+
+  void VisitStmt_(const SeqStmtsPtr& seq) override {
+    // Keep the two arms separate while the same SSA predicate is tested.
+    // Only straight-line statements can be shared between tests, so nested
+    // control flow is still analyzed once.
+    const Var* guard = nullptr;
+    Region yes, no;
+    auto join = [&] {
+      if (!guard) return;
+      yes.Merge(std::exchange(no, Region{}), true);
+      region_.Merge(std::exchange(yes, Region{}));
+      guard = nullptr;
+    };
+    for (const auto& stmt : seq->stmts_) {
+      if (guard && (As<AssignStmt>(stmt) || As<EvalStmt>(stmt))) {
+        auto outer = std::exchange(region_, Region{});
+        VisitStmt(stmt);
+        yes.Merge(region_);
+        no.Merge(std::exchange(region_, std::move(outer)));
+        continue;
+      }
+      auto branch = As<IfStmt>(stmt);
+      auto negated = branch ? As<Not>(branch->condition_) : nullptr;
+      auto* key = branch ? AsVarLike(negated ? negated->operand_ : branch->condition_).get() : nullptr;
+      if (guard != key) join();
+      if (!key) {
+        VisitStmt(stmt);
+        continue;
+      }
+      guard = key;
+      yes.Merge(Block(negated ? branch->else_body_ : branch->then_body_));
+      no.Merge(Block(negated ? branch->then_body_ : branch->else_body_));
+    }
+    join();
   }
 
   void VisitLoopStmt_(const LoopStmtPtr& loop) override {
     auto counted = As<ForStmt>(loop);
-    auto conditional = As<WhileStmt>(loop);
     auto trips = counted ? transform_utils::EvalConstTripCount(counted) : std::nullopt;
-    if (counted) {
-      VisitExpr(counted->start_);
-      VisitExpr(counted->stop_);
-      VisitExpr(counted->step_);
-    }
-    for (const auto& arg : loop->iter_args_) VisitExpr(arg->initValue_);
     if (trips && *trips == 0) return;
+    if (auto cond = As<WhileStmt>(loop); cond && facts_.ExitsAfterOneIteration(cond)) trips = 1;
+    // Scalar loads in loop conditions are already flattened into explicit
+    // statements before the loop and on its back edge.
     loops_.emplace_back();
-    if (counted) definitions_[counted->loop_var_.get()] = loops_.size();
-    for (const auto& arg : loop->iter_args_) definitions_[arg.get()] = loops_.size();
-    Region condition;
-    if (conditional) {
-      std::swap(region_, condition);
-      VisitExpr(conditional->condition_);
-      std::swap(region_, condition);
-    }
     auto body = Block(loop->body_);
-    auto entry = std::move(loops_.back());
+    auto iteration = std::move(loops_.back());
     loops_.pop_back();
-    body.Map([](Effect effect) {
-      Consume(effect, Exit::Continue);
-      return effect;
-    });
-    if (conditional) {
-      entry.Merge(std::move(condition));
-      region_.Merge(entry);
-      body.Merge(std::move(entry));
-    } else {
-      entry.Merge(std::move(body));
-      body = std::move(entry);
-    }
-    body.Map([&](const Effect& effect) { return Loop(effect, trips); });
-    region_.Merge(std::move(body));
+    iteration.Merge(std::move(body));
+    iteration.Map([&](const Effect& effect) { return Loop(effect, trips); });
+    region_.Merge(std::move(iteration));
   }
 
-  const Addresses& addresses_;
-  bool has_dcci_;
+  KernelFacts& facts_;
+  int lane_;
+  const Address* focus_ = nullptr;
   std::unordered_map<Address, size_t, AddressHash> targets_;
   std::vector<const Address*> keys_;
   std::optional<size_t> failed_;
-  std::vector<bool> seen_;
   std::vector<Region> loops_;
-  std::unordered_map<const Var*, size_t> definitions_;
   Region region_;
 };
 }  // namespace
 
-void VerifyScalarStaleReads(const FunctionPtr& func) {
-  AccessSites sites;
-  sites.VisitStmt(func->body_);
-  if (sites.writes.empty() || !sites.has_cached_read) return;
-  const Addresses addresses(func);
-  Checker(addresses, sites.has_dcci).Run(func, sites.writes);
+void VerifyScalarStaleReads(const StmtPtr& body) {
+  KernelFacts facts;
+  facts.Collect(body);
+  Checker(facts, 0).Run(body);
+  if (!facts.lanes.empty()) Checker(facts, 1).Run(body);
 }
-}  // namespace pypto::ir::tensor_to_tile
+}  // namespace pypto::ir::pass

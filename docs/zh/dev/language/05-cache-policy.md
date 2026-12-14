@@ -373,8 +373,8 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。这两条设备指令不指定 L2 策略。跨核轮询仍需显式保证访存顺序。
 
 普通读可能在 DCache 中留下副本。旁路写同一元素会更新 GM，但缓存副本可能仍是旧值。
-如果编译器在同一个函数式 InCore kernel 中识别出该序列，后续普通读该元素时会报错。
-仅加 fence 无法使缓存副本失效。
+[InsertCommFence](../passes/56-insert_comm_fence.md) 在降级后的单个 kernel 内检查这一序列。
+若同一核随后通过缓存再次读取该元素，编译器会报错。仅加 fence 无法使缓存副本失效。
 
 核内私有数据可统一使用普通读写。共享标志可统一使用旁路读写，并用 GM fence 保证有依赖的访存顺序。
 混用两种策略时，对于 `a[i]`，检查器认可 `pl.system.cacheinvalid(a, [1], [i])` 后接

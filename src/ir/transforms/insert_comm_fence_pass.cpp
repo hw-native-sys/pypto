@@ -31,8 +31,8 @@
  * The pass inserts these communication markers:
  *
  *   - after each **local publishing write** (window-bound `tile.store`, or `get`
- *     into a local destination): a whole-tensor region `system.cacheinvalid` of
- *     the written region followed **immediately** by a GM `system.fence`.
+ *     into a local destination): a region `system.cacheinvalid` at
+ *     the destination base followed **immediately** by a GM `system.fence`.
  *   - after each **remote publishing write** (`remote_store` / `put`): only a GM
  *     `system.fence`. Both transfers bypass the producer scalar data cache.
  *   - after a **signal wait**: a no-arg (whole-GM) `system.cacheinvalid` marked as a
@@ -60,9 +60,8 @@
  *   store(win); notify           -> store(win); cacheinvalid(win); fence; notify
  *   wait; read                   -> wait; cacheinvalid(comm_acquire=True); read
  *
- * The region cacheinvalid covers the whole target tensor (full shape at zero
- * offsets), reusing the tensor type's dim exprs; narrowing to the precise written
- * sub-region is a planned follow-up.
+ * The region cacheinvalid uses the target's full shape and zero offsets.
+ * Only the cache line containing the starting address is invalidated.
  *
  * Idempotent: a write already followed by its region cacheinvalid + fence, and a
  * wait already followed by a whole-GM cacheinvalid, are left alone. Runs last in
@@ -105,6 +104,7 @@
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/transforms/utils/vf_helpers.h"
 #include "pypto/ir/type.h"
+#include "src/ir/transforms/scalar_stale_read.h"
 #include "src/ir/transforms/utils/async_completion.h"
 
 namespace pypto {
@@ -351,6 +351,8 @@ class KernelCacheAccess : public OperandVisitor {
   bool has_event_acquire = false;
   bool has_syncall = false;
   bool cached_payload = false;
+  bool has_cached_read = false;
+  bool has_bypass_write = false;
 
   [[nodiscard]] bool StartsPayloadAcquire() const { return has_event_acquire || has_syncall; }
 
@@ -375,6 +377,10 @@ class KernelCacheAccess : public OperandVisitor {
       has_event_acquire |= EventNeedsLocalAcquire(call, definitions_);
       const auto& category = entry->GetOpCategory();
       const bool scalar = IsOp(call, "tensor.read") || IsOp(call, "tensor.write");
+      if (scalar && !operands_only_) {
+        has_cached_read |= IsOp(call, "tensor.read") && !op_predicates::IsDCacheBypassRead(call);
+        has_bypass_write |= op_predicates::IsDCacheBypassWrite(call);
+      }
       // Async submissions and waits operate on private descriptors, the CQ,
       // and transport metadata. Their payload moves through DMA. Visit their
       // arguments below: an offset or peer may itself be a cached scalar load.
@@ -490,7 +496,7 @@ bool IsCacheInvalidAll(const StmtPtr& stmt) {
   return call && !As<GlobalVar>(call->op_) && IsOp(call, "system.cacheinvalid") && call->args_.empty();
 }
 
-// Whole-tensor cacheinvalid for `target`: region = the target's full shape at
+// Base-address cacheinvalid for `target` using the target's full shape at
 // all-zero offsets. Reuses the tensor type's dim exprs (in scope — the target
 // was just written), so no per-write offset SSA is needed.
 StmtPtr MakeCacheInvalid(const ExprPtr& target, const Span& span) {
@@ -1236,7 +1242,7 @@ class EntryPreamble : public OperandVisitor {
 
 // Insert release markers at publishing writes and acquire markers at waits.
 // Consecutive waits with memory-inert operands can share an acquire.
-class InsertCommMarkers : public IRMutator {
+class InsertCommMarkers : public StmtOnlyMutator {
  public:
   InsertCommMarkers(ProgramPtr program, AsyncHandleDefinitions& definitions, SimtCacheSummary& simt_summary,
                     bool require_invalidate)
@@ -1692,6 +1698,11 @@ Pass InsertCommFence() {
       }
       if (cache.StartsPayloadAcquire()) {
         body = InsertPayloadAcquires(program, definitions, simt_summary).Run(body);
+      }
+      // Kernel splitting, GM vs. local tile selection and cache maintenance
+      // must all be settled before diagnosing a stale scalar load.
+      if (cache.has_cached_read && cache.has_bypass_write && func->ir_stage_ == FunctionIRStage::Functional) {
+        VerifyScalarStaleReads(body);
       }
       if (body == func->body_) continue;
       auto updated = MutableCopy(func);

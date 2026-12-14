@@ -76,7 +76,6 @@ Pass ConvertTensorToTileOps() {
       // metadata effects; functional tensor-to-tile conversion must leave
       // their bodies and signatures intact.
       if (ShouldConvertTensorToTileOps(func)) {
-        tensor_to_tile::VerifyScalarStaleReads(func);
         auto result = TransformIncoreFunction(func);
         result.func = resident_mat::Place(result.func);
         all_added_outputs.emplace(func->name_, std::move(result.added_outputs));

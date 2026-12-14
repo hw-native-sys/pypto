@@ -59,6 +59,19 @@ GM cache maintenance is unnecessary. Explicit and release markers remain untagge
 `system.fence` lowers to `pto.fence.barrier_all #pto.fence_scope<gm>` — a GM
 barrier with DDR observability, stronger than a bare `pto.barrier <PIPE_ALL>`.
 
+## Stale scalar reads
+
+After kernel splitting and cache maintenance insertion, the pass checks the scalar GM
+accesses that remain in each functional InCore kernel. It rejects a cached `tensor.read`
+that may see an old value after an earlier cached read and a `DCACHE_BYPASS` `tensor.write`
+to the same address. Each AIV lane keeps its own cache history across `pl.split_aiv` regions
+in the same kernel.
+
+The check matches the underlying tensor and byte offset through write aliases, loop-carried
+values and views. Views created in separate branches can match when both resolve to the
+same origin. Opaque calls end tracking of earlier accesses. See [Cache Policy](../language/05-cache-policy.md)
+for access and invalidation choices.
+
 ## Cross-core publication at `system.syncall`
 
 Both hard and soft barriers can hand GM data from one core to another.
@@ -93,7 +106,7 @@ The structural part of the pass places the following publication and signal mark
 
 - **after each local publishing write** — a `tile.store` or `tensor.write` into a
   window-bound destination, or a `get` into a window-bound local destination: a
-  whole-tensor **region** `system.cacheinvalid` of the written target,
+  **region** `system.cacheinvalid` at the target's base address,
   **immediately followed by a `system.fence`**;
 - **after each remote publishing write** — `remote_store` / `put`: only a
   `system.fence`;
@@ -166,10 +179,8 @@ failure mode is silent. While the pin was on ptoas 0.50 the publish-side region
 `cacheinvalid` emitted no call at all (`hw-native-sys/PTOAS#995`), so it never
 reached the device, and the distributed suite stayed green throughout.
 
-The region cacheinvalid currently covers the **whole target tensor** (region
-`[0, …]` offsets over the tensor's full shape), reusing the tensor type's dim
-exprs. Narrowing to the precise written sub-region — the write's own
-`(shapes, offsets)` are right there at the write site — is a planned follow-up.
+The inserted region `cacheinvalid` uses the target's full shape and zero offsets.
+Only the line containing the base address is invalidated, regardless of shape.
 
 ### Markers land where the write / wait / notify is (always in scope)
 

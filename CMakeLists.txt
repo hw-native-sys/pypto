@@ -209,6 +209,7 @@ set(PYPTO_SOURCES
     src/ir/transforms/fold_no_op_reshape_pass.cpp
     src/ir/transforms/stamp_tfree_split_pass.cpp
     src/ir/transforms/insert_comm_fence_pass.cpp
+    src/ir/transforms/scalar_stale_read.cpp
     src/ir/transforms/materialize_runtime_scopes_pass.cpp
     src/ir/transforms/classify_iter_arg_carry_pass.cpp
     src/ir/transforms/fuse_create_assemble_to_slice_pass.cpp
@@ -224,7 +225,6 @@ set(PYPTO_SOURCES
     src/ir/transforms/tensor_to_tile/gm_access.cpp
     src/ir/transforms/tensor_to_tile/incore_conversion.cpp
     src/ir/transforms/tensor_to_tile/output_propagation.cpp
-    src/ir/transforms/tensor_to_tile/scalar_stale_read.cpp
     src/ir/transforms/tensor_to_tile/type_propagation.cpp
     src/ir/transforms/synthesize_allreduce_signals_pass.cpp
     src/ir/transforms/materialize_ccu_bindings.cpp

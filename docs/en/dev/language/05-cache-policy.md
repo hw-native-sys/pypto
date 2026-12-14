@@ -417,9 +417,9 @@ and `pto.st_dev` for a write. Omitting `cache` or using `CachePolicy.DEFAULT` se
 `pto.load` and `pto.store`. The device instructions leave L2 policy unspecified. Polling across cores still requires explicit ordering.
 
 An ordinary read can leave a copy in DCache. A bypass write to the same element updates GM
-while the copy can still hold the old value. The compiler rejects a subsequent ordinary read
-when it identifies this sequence in one functional InCore kernel. A fence alone leaves the
-cached copy valid.
+while the copy can still hold the old value. [InsertCommFence](../passes/56-insert_comm_fence.md)
+rejects a subsequent ordinary read when it detects this sequence on the same core in one
+lowered kernel. A fence alone leaves the cached copy valid.
 
 Use ordinary accesses throughout for private data. For a shared flag, use bypass for all
 accesses and order dependent operations with a GM fence. If you mix policies, the check

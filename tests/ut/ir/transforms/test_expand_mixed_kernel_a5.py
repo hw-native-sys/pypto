@@ -56,6 +56,30 @@ def _expand_raw(program):
     return passes.expand_mixed_kernel()(passes.infer_tile_memory_space()(passes.convert_to_ssa()(program)))
 
 
+@pytest.mark.parametrize("reader_lane", [0, 1], ids=["same-lane", "different-lane"])
+def test_scalar_stale_read_across_split_aiv_scopes(reader_lane, default_pass_manager):
+    """Each AIV lane keeps its own DCache across regions of one kernel."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, a: pl.Tensor[[1], pl.INT32], out: pl.Tensor[[1], pl.INT32]):
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="scalar"):
+                for first in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    if first == 0:
+                        old = pl.read(a, 0)
+                        pl.write(a, 0, old + old, cache=pl.CachePolicy.DCACHE_BYPASS)
+                for second in pl.split_aiv(2, mode=pl.SplitMode.NONE):
+                    if second == reader_lane:
+                        pl.write(out, 0, pl.read(a, 0))
+
+    if reader_lane == 0:
+        with pytest.raises(pypto.Error, match="may read a stale value"):
+            default_pass_manager.run_passes(Before)
+    else:
+        assert default_pass_manager.run_passes(Before)["scalar"].func_type == ir.FunctionType.AIV
+
+
 def test_unused_scalar_store_alias_survives_mixed_kernel_split():
     @pl.program
     class Before:

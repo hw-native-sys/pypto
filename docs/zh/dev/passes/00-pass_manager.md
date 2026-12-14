@@ -538,7 +538,7 @@ TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给�
 40. [`LegalizeGraphBoundary`](53-legalize_graph_boundary.md)（把 Graph 体从边界标量派生出来的值上提到调用点，并拒绝 host_build_graph runtime 无法录制的边界；无 Graph 函数的程序为 no-op）
 41. [`MaterializeRuntimeScopes`](54-materialize_runtime_scopes.md)（插入 AUTO RuntimeScopeStmt，使 orchestration codegen 1:1 emit SIMPLER_SCOPE）
 42. [`ClassifyIterArgCarry`](55-classify_iter_arg_carry.md)（把每个 ForStmt iter_arg 标注为平凡别名 / 重绑定 carry，并为 manual-scope TaskId fence 数组定尺）
-43. [`InsertCommFence`](56-insert_comm_fence.md)（在每个发布性写入与释放它的 pld.system.notify 之间插入整张 tensor 的 system.cacheinvalid + GM system.fence；跑在所有语句重排 pass 之后，使插入的 op 一路到 codegen 都紧邻其 notify）
+43. [`InsertCommFence`](56-insert_comm_fence.md)（语句重排完成后插入缓存维护指令和 GM 栅栏，再检查各 kernel 中的标量读取是否可能读到旧值）
 44. [`MaterializeValidShapeSymbols`](57-materialize_valid_shape_symbols.md)（跑在最后；把设备侧 kernel 无法绑定的 valid_shape 符号转成前置的 Scalar[INDEX] 形参，由调用点传入实际有效范围）
 
 [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md) 会根据
