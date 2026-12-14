@@ -241,7 +241,8 @@ class KernelCompiler:
                 # without spills. Still require compiler evidence of zero stack.
                 *(("-fdata-sections", "-fstack-usage", "-fomit-frame-pointer") if text_only else ()),
                 *self._sanitizer_flags(toolchain),
-                *self._include_flags(includes),
+                # External kernels can also request SDK roots. Keep the first occurrence.
+                *dict.fromkeys(self._include_flags(includes)),
                 "-o",
                 str(output),
                 str(compiler_visible_path(source)),

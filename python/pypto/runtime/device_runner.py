@@ -298,16 +298,11 @@ def _compile_single_kernel(
 ) -> tuple[bytes, bytes]:
     """Compile a single incore kernel with binary caching.
 
-    Generated sources use a cached ``.o``/``.so`` alongside the artifact
-    source. External sources never use sidecars: their final binary cache key
-    includes source/include contents, core type, platform, and function id.
-    For hardware platforms, extracts the ``.text`` section to produce the
-    final kernel binary.
-
-    When *cache_dir* is provided, the full object (including ELF alignment) is
-    additionally written under that directory using the function/core identity
-    and, for external kernels, the content fingerprint. This is the pre-build
-    cache that :func:`_compile_and_assemble` checks before calling this function.
+    Generated sources can reuse a ``.o``/``.so`` alongside the source. External
+    kernels use a content fingerprint and never use source-adjacent binaries.
+    Hardware builds retain the linked ELF in *cache_dir* when provided, or
+    alongside generated sources otherwise. Extract ``.text`` with its alignment
+    for registration.
 
     Args:
         kernel: Kernel descriptor dict with keys ``"source"``, ``"core_type"``,
@@ -396,7 +391,8 @@ def _compile_single_kernel(
         else:
             _device_image.validate_device_entry(raw)
     kernel_bin = raw if platform.endswith("sim") else _device_image.extract_device_text(raw)
-    if compiled and output_file is not None:
+    # Avoid writing a second copy of the linked ELF alongside the source.
+    if compiled and output_file is not None and (cache_file is None or platform.endswith("sim")):
         _save_binary(raw, output_file)
 
     if cache_file is not None:

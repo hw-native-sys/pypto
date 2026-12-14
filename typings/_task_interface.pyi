@@ -353,8 +353,10 @@ def arg_direction_name(direction: ArgDirection) -> str:
 class CoreCallable:
     @staticmethod
     def build(signature: Sequence[ArgDirection], binary: bytes) -> CoreCallable:
-        """
-        Build a CoreCallable from a signature list and binary bytes. The dump maps signature entry i to payload slot i positionally.
+        """Build a CoreCallable with signature entry i mapped to payload slot i.
+
+        For hardware, pass the result of simpler_setup.extract_text_section()
+        directly to preserve alignment. Simulator shared libraries use plain bytes.
         """
 
     def sig(self, i: int) -> ArgDirection:
@@ -434,9 +436,7 @@ class ChipCallable:
         """Return the CoreCallable child at index i."""
 
     def child_offset(self, i: int) -> int:
-        """
-        Return the byte offset of child i within storage (must be multiple of 64).
-        """
+        """Return the byte offset of child i's CoreCallable from the start of ChipCallable storage."""
 
     def buffer_ptr(self) -> int:
         """Return the memory address of the underlying buffer."""

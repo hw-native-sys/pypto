@@ -167,6 +167,7 @@ def test_device_entry_checked_before_extraction_and_cache_publication(
         assert code.alignment == 4
         assert code == b"\x10" * 24
         assert len(list(cache.glob("*.bin"))) == 1
+        assert sidecar.exists() == cached
     else:
         with pytest.raises(ValueError, match="kernel_entry.*start of .text"):
             device_runner._compile_single_kernel(*args, cache_dir=cache)
