@@ -13,7 +13,6 @@ import pypto.language as pl
 import pytest
 import torch
 from harness import st
-from harness.core.harness import DataType, TensorSpec
 from pypto.pypto_core.passes import MemoryPlanner
 
 _HAS_TORCH_FP4 = hasattr(torch, "float4_e2m1fn_x2")
@@ -109,17 +108,11 @@ def _compare_packed_bytes(actual, expected):
 
 
 def _copy_input():
-    return TensorSpec("src", [ROWS, PACKED_K], DataType.FP4E2M1X2, init_value=lambda: _xor_row_fp4())
+    return st.tensor((ROWS, PACKED_K), _TORCH_FP4_DTYPE, init=_xor_row_fp4)
 
 
 def _copy_output(columns):
-    return TensorSpec(
-        "out",
-        [ROWS, columns],
-        DataType.FP4E2M1X2,
-        is_output=True,
-        init_value=lambda: torch.empty((ROWS, columns), dtype=_TORCH_FP4_DTYPE),
-    )
+    return st.empty((ROWS, columns), _TORCH_FP4_DTYPE)
 
 
 def _fp4_copy_torch_default_program():
@@ -135,7 +128,7 @@ def _fp4_copy_torch_default_program():
 @st.cases(
     st.case(
         _fp4_copy_entry,
-        tensors=[_copy_input(), _copy_output(PACKED_K)],
+        inputs={"src": _copy_input(), "out": _copy_output(PACKED_K)},
         name="fp4_two_row_copy",
         golden=_copy_golden,
         compare=_compare_packed_bytes,
@@ -144,7 +137,7 @@ def _fp4_copy_torch_default_program():
     ),
     st.case(
         _fp4_view_copy_entry,
-        tensors=[_copy_input(), _copy_output(PACKED_K)],
+        inputs={"src": _copy_input(), "out": _copy_output(PACKED_K)},
         name="fp4_two_row_view_copy",
         golden=_copy_golden,
         compare=_compare_packed_bytes,
@@ -153,7 +146,7 @@ def _fp4_copy_torch_default_program():
     ),
     st.case(
         _fp4_offset_copy_entry,
-        tensors=[_copy_input(), _copy_output(PACKED_K // 2)],
+        inputs={"src": _copy_input(), "out": _copy_output(PACKED_K // 2)},
         name="fp4_two_row_offset_copy",
         golden=_offset_copy_golden,
         compare=_compare_packed_bytes,
@@ -162,7 +155,7 @@ def _fp4_copy_torch_default_program():
     ),
     st.case(
         _fp4_copy_torch_default_program,
-        tensors=[_copy_input(), _copy_output(PACKED_K)],
+        inputs={"src": _copy_input(), "out": _copy_output(PACKED_K)},
         name="fp4_two_row_copy_torch_default",
         golden=_copy_golden,
         compare=_compare_packed_bytes,
@@ -225,21 +218,14 @@ def _cast_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
 @st.cases(
     st.case(
         _fp4_cast_entry,
-        tensors=[
-            TensorSpec(
-                "src",
-                [CAST_ROWS, CAST_LOGICAL_K // 2],
-                DataType.FP4E2M1X2,
-                init_value=lambda: _make_fp4_cast_src((CAST_ROWS, CAST_LOGICAL_K)),
+        inputs={
+            "src": st.tensor(
+                (CAST_ROWS, CAST_LOGICAL_K // 2),
+                _TORCH_FP4_DTYPE,
+                init=lambda: _make_fp4_cast_src((CAST_ROWS, CAST_LOGICAL_K)),
             ),
-            TensorSpec(
-                "out",
-                [CAST_ROWS, CAST_LOGICAL_K],
-                DataType.BF16,
-                is_output=True,
-                init_value=lambda: torch.empty((CAST_ROWS, CAST_LOGICAL_K), dtype=torch.bfloat16),
-            ),
-        ],
+            "out": st.empty((CAST_ROWS, CAST_LOGICAL_K), torch.bfloat16),
+        },
         name="fp4_multi_row_cast_bf16",
         golden=_cast_golden,
         rtol=0.0,
@@ -391,22 +377,15 @@ def _compare_bf16_bits(actual, expected):
 
 def _packed_input(mask=0xFF):
     # Defer tensor operations until execution: collection precedes forked compilation.
-    return TensorSpec("src", [4, 32], DataType.UINT8, init_value=lambda: _all_fp4_carriers() & mask)
+    return st.tensor((4, 32), torch.uint8, init=lambda mask=mask: _all_fp4_carriers() & mask)
 
 
 def _encoding_input(dtype):
-    return TensorSpec("src", [4, 64], DataType.BF16, init_value=lambda: _packed_encode_values(dtype))
+    return st.tensor((4, 64), torch.bfloat16, init=lambda dtype=dtype: _packed_encode_values(dtype))
 
 
-def _output(dtype, columns):
-    torch_dtype = torch.bfloat16 if dtype == DataType.BF16 else torch.uint8
-    return TensorSpec(
-        "out",
-        [4, columns],
-        dtype,
-        is_output=True,
-        init_value=lambda: torch.empty([4, columns], dtype=torch_dtype),
-    )
+def _output(torch_dtype, columns):
+    return st.empty((4, columns), torch_dtype)
 
 
 @pytest.mark.platforms("a5")
@@ -414,7 +393,7 @@ def _output(dtype, columns):
     *[
         st.case(
             _make_packed_fp4_decode(dtype),
-            tensors=[_packed_input(), _output(DataType.BF16, 64)],
+            inputs={"src": _packed_input(), "out": _output(torch.bfloat16, 64)},
             name=f"{dtype}_raw_decode_all_codes",
             golden=_packed_decode_golden(dtype),
             compare=_compare_bf16_bits,
@@ -424,7 +403,7 @@ def _output(dtype, columns):
     *[
         st.case(
             _make_packed_fp4_encode(dtype, mode),
-            tensors=[_encoding_input(dtype), _output(DataType.UINT8, 32)],
+            inputs={"src": _encoding_input(dtype), "out": _output(torch.uint8, 32)},
             name=f"{dtype}_raw_encode_all_codes_{mode}",
             golden=_packed_encode_golden(dtype, mode),
             compare=_compare_packed_bytes,
@@ -435,7 +414,7 @@ def _output(dtype, columns):
     *[
         st.case(
             _make_packed_fp4_roundtrip(dtype),
-            tensors=[_packed_input(), _output(DataType.UINT8, 32)],
+            inputs={"src": _packed_input(), "out": _output(torch.uint8, 32)},
             name=f"{dtype}_raw_roundtrip_all_codes",
             golden=_packed_roundtrip_golden,
             compare=_compare_packed_bytes,
@@ -447,10 +426,10 @@ def _output(dtype, columns):
             _make_packed_fp4_convert(source, target),
             # Keep E2M1 magnitudes <=1.5, within E1M2's finite range. E1M2
             # uses all codes, including ties that exercise nearest-even E2M1.
-            tensors=[
-                _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
-                _output(DataType.UINT8, 32),
-            ],
+            inputs={
+                "src": _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
+                "out": _output(torch.uint8, 32),
+            },
             name=f"{source}_to_{target}_raw_numeric_cast",
             golden=_packed_conversion_golden(source, target),
             compare=_compare_packed_bytes,
@@ -534,7 +513,7 @@ def _make_packed_fp4_dn_tensor_cast(source_dtype, target_dtype):
     *[
         st.case(
             _make_packed_fp4_dn_decode(dtype),
-            tensors=[_packed_input(), _output(DataType.BF16, 64)],
+            inputs={"src": _packed_input(), "out": _output(torch.bfloat16, 64)},
             name=f"{dtype}_dense_dn_decode_all_codes",
             golden=_packed_decode_golden(dtype),
             compare=_compare_bf16_bits,
@@ -544,7 +523,7 @@ def _make_packed_fp4_dn_tensor_cast(source_dtype, target_dtype):
     *[
         st.case(
             _make_packed_fp4_dn_encode(dtype, mode),
-            tensors=[_encoding_input(dtype), _output(DataType.UINT8, 32)],
+            inputs={"src": _encoding_input(dtype), "out": _output(torch.uint8, 32)},
             name=f"{dtype}_dense_dn_encode_{mode}",
             golden=_packed_encode_golden(dtype, mode),
             compare=_compare_packed_bytes,
@@ -555,10 +534,10 @@ def _make_packed_fp4_dn_tensor_cast(source_dtype, target_dtype):
     *[
         st.case(
             _make_packed_fp4_dn_convert(source, target),
-            tensors=[
-                _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
-                _output(DataType.UINT8, 32),
-            ],
+            inputs={
+                "src": _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
+                "out": _output(torch.uint8, 32),
+            },
             name=f"{source}_to_{target}_dense_dn_cast",
             golden=_packed_conversion_golden(source, target),
             compare=_compare_packed_bytes,
@@ -575,7 +554,7 @@ def test_packed_fp4_dense_dn_runtime(case_run):
     *[
         st.case(
             _make_packed_fp4_dn_tensor_cast(dtype, pl.BF16),
-            tensors=[_packed_input(), _output(DataType.BF16, 64)],
+            inputs={"src": _packed_input(), "out": _output(torch.bfloat16, 64)},
             name=f"{dtype}_dense_dn_tensor_decode",
             golden=_packed_decode_golden(dtype),
             compare=_compare_bf16_bits,
@@ -585,7 +564,7 @@ def test_packed_fp4_dense_dn_runtime(case_run):
     *[
         st.case(
             _make_packed_fp4_dn_tensor_cast(pl.BF16, dtype),
-            tensors=[_encoding_input(dtype), _output(DataType.UINT8, 32)],
+            inputs={"src": _encoding_input(dtype), "out": _output(torch.uint8, 32)},
             name=f"{dtype}_dense_dn_tensor_encode",
             golden=_packed_encode_golden(dtype, "rint"),
             compare=_compare_packed_bytes,
@@ -595,10 +574,10 @@ def test_packed_fp4_dense_dn_runtime(case_run):
     *[
         st.case(
             _make_packed_fp4_dn_tensor_cast(source, target),
-            tensors=[
-                _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
-                _output(DataType.UINT8, 32),
-            ],
+            inputs={
+                "src": _packed_input(0xBB if source == pl.fp4e2m1x2 else 0xFF),
+                "out": _output(torch.uint8, 32),
+            },
             name=f"{source}_to_{target}_dense_dn_tensor_cast",
             golden=_packed_conversion_golden(source, target),
             compare=_compare_packed_bytes,
@@ -664,10 +643,10 @@ def _direct_fp4_to_fp8_golden(layout):
     *[
         st.case(
             _make_direct_fp4_to_fp8_decode(layout),
-            tensors=[
-                TensorSpec("src", [32, 128], DataType.UINT8, init_value=_all_packed_byte_patterns),
-                TensorSpec("out", [32, 256], DataType.FP8E4M3FN, is_output=True, init_value=0),
-            ],
+            inputs={
+                "src": st.tensor((32, 128), torch.uint8, init=_all_packed_byte_patterns),
+                "out": st.zeros((32, 256), pl.FP8E4M3FN),
+            },
             name=f"fp4_e2m1_to_fp8_all_256_patterns_{name}",
             golden=_direct_fp4_to_fp8_golden(layout),
             compare=_compare_packed_bytes,
@@ -677,10 +656,10 @@ def _direct_fp4_to_fp8_golden(layout):
     *[
         st.case(
             _make_direct_fp4_to_fp8_decode(pl.NZ, compact),
-            tensors=[
-                TensorSpec("src", [32, 128], DataType.UINT8, init_value=_row_distinct_packed_byte_patterns),
-                TensorSpec("out", [32, 256], DataType.FP8E4M3FN, is_output=True, init_value=0),
-            ],
+            inputs={
+                "src": st.tensor((32, 128), torch.uint8, init=_row_distinct_packed_byte_patterns),
+                "out": st.zeros((32, 256), pl.FP8E4M3FN),
+            },
             name=f"fp4_e2m1_to_fp8_row_distinct_{name}",
             golden=_direct_fp4_to_fp8_golden(pl.NZ),
             compare=_compare_packed_bytes,
@@ -728,10 +707,10 @@ def _unaligned_fp4_golden(tensors):
         pytest.param(
             st.case(
                 _decode_unaligned_fp4_window,
-                tensors=[
-                    TensorSpec("src", [8, 128], DataType.UINT8, init_value=_unaligned_fp4_input),
-                    TensorSpec("out", [6, 64], DataType.FP8E4M3FN, is_output=True, init_value=0),
-                ],
+                inputs={
+                    "src": st.tensor((8, 128), torch.uint8, init=_unaligned_fp4_input),
+                    "out": st.zeros((6, 64), pl.FP8E4M3FN),
+                },
                 name=f"fp4_unaligned_nd_windows_{planner.name}",
                 golden=_unaligned_fp4_golden,
                 compare=_compare_packed_bytes,

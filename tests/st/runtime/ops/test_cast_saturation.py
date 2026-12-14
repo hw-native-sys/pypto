@@ -141,8 +141,10 @@ def _saturation_cases():
         kernel = _cast_on_explicit_tmp_program if mode == "on_explicit_tmp" else _make_program(mode)
         yield st.case(
             kernel,
-            _tile(_IN_RANGE),
-            torch.zeros(1, N, dtype=torch.int8),
+            inputs={
+                "src": st.tensor((1, N), torch.float16, init=lambda: _tile(_IN_RANGE)),
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_{mode or 'default'}_in_range",
             golden=_saturating_golden,
             rtol=0,
@@ -151,8 +153,10 @@ def _saturation_cases():
     for mode in ("on", None):
         yield st.case(
             _make_program(mode),
-            _tile(_OVERFLOW),
-            torch.zeros(1, N, dtype=torch.int8),
+            inputs={
+                "src": st.tensor((1, N), torch.float16, init=lambda: _tile(_OVERFLOW)),
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_{mode or 'default'}_overflow",
             golden=_saturating_golden,
             rtol=0,
@@ -161,13 +165,18 @@ def _saturation_cases():
     for values, tag in ((_IN_RANGE, "in_range"), (_OVERFLOW, "overflow")):
         # Construct FP32 inputs directly: casting the FP16 fixture would hide
         # rounding on the first hop of the FP32 -> FP16 -> INT8 legalization.
-        src = torch.tensor(
-            (values * ((N + len(values) - 1) // len(values)))[:N], dtype=torch.float32
-        ).reshape(1, N)
         yield st.case(
             _cast_multihop_on_program,
-            src,
-            torch.zeros(1, N, dtype=torch.int8),
+            inputs={
+                "src": st.tensor(
+                    (1, N),
+                    torch.float32,
+                    init=lambda values=values: torch.tensor(
+                        (values * ((N + len(values) - 1) // len(values)))[:N], dtype=torch.float32
+                    ).reshape(1, N),
+                ),
+                "out": st.zeros((1, N), torch.int8),
+            },
             name=f"cast_saturation_multihop_on_{tag}",
             golden=_saturating_golden,
             rtol=0,
@@ -198,6 +207,13 @@ def _make_planner_cast(dst_dtype, rows, valid_rows, valid_cols, cols=N, saturati
     return cast_program
 
 
+def _repeated_source(values: list[float], rows: int, cols: int, torch_src: torch.dtype) -> torch.Tensor:
+    count = rows * cols
+    return torch.tensor(
+        (values * ((count + len(values) - 1) // len(values)))[:count], dtype=torch_src
+    ).reshape(rows, cols)
+
+
 def _planner_cases():
     for src_dtype, dst_dtype, torch_src, torch_dst in (
         (pl.FP32, pl.INT16, torch.float32, torch.int16),
@@ -216,24 +232,32 @@ def _planner_cases():
                 values = _IN_RANGE + [-32768.0, -32752.0, -1024.5, 1024.5, 32752.0]
             else:
                 values = _IN_RANGE
-            count = rows * N
-            src = torch.tensor(
-                (values * ((count + len(values) - 1) // len(values)))[:count], dtype=torch_src
-            ).reshape(rows, N)
-            expected = torch.full((rows, N), 77, dtype=torch_dst)
-            expected[:valid_rows, :valid_cols] = torch.trunc(src[:valid_rows, :valid_cols].float()).to(
-                torch_dst
-            )
+
+            def golden(tensors, valid_rows=valid_rows, valid_cols=valid_cols, torch_dst=torch_dst):
+                expected = torch.full_like(tensors["out"], 77)
+                expected[:valid_rows, :valid_cols] = torch.trunc(
+                    tensors["src"][:valid_rows, :valid_cols].float()
+                ).to(torch_dst)
+                return expected
+
             for planner in MemoryPlanner:
                 # Exercise tile.cast's static-view bridge even if Buffer IR
                 # gains support for these conversions in the future.
                 yield pytest.param(
                     st.case(
                         _make_planner_cast(dst_dtype, rows, valid_rows, valid_cols),
-                        src,
-                        torch.full((rows, N), 77, dtype=torch_dst),
+                        inputs={
+                            "src": st.tensor(
+                                (rows, N),
+                                torch_src,
+                                init=lambda values=values, rows=rows, torch_src=torch_src: _repeated_source(
+                                    values, rows, N, torch_src
+                                ),
+                            ),
+                            "out": st.full((rows, N), 77, torch_dst),
+                        },
                         name=f"cast_scratch_{src_dtype}_{dst_dtype}_{valid_rows}x{valid_cols}_{planner.name}",
-                        golden=lambda _tensors, expected=expected: expected,
+                        golden=golden,
                         rtol=0,
                         atol=0,
                     ),
@@ -259,23 +283,31 @@ def _narrowing_tail_cases():
         (pl.FP16, pl.UINT8, torch.float16, torch.uint8, 256, 192, "on"),
     ):
         values = [0.5, 1.5, 2.5, 63.5, 126.5]
-        count = 4 * cols
-        src = torch.tensor(
-            (values * ((count + len(values) - 1) // len(values)))[:count], dtype=torch_src
-        ).reshape(4, cols)
-        expected = torch.full((4, cols), 77, dtype=torch_dst)
-        valid = src[:3, :valid_cols]
-        expected[:3, :valid_cols] = (valid if torch_dst.is_floating_point else torch.trunc(valid)).to(
-            torch_dst
-        )
+
+        def golden(tensors, valid_cols=valid_cols, torch_dst=torch_dst):
+            expected = torch.full_like(tensors["out"], 77)
+            valid = tensors["src"][:3, :valid_cols]
+            expected[:3, :valid_cols] = (valid if torch_dst.is_floating_point else torch.trunc(valid)).to(
+                torch_dst
+            )
+            return expected
+
         for planner in MemoryPlanner:
             yield pytest.param(
                 st.case(
                     _make_planner_cast(dst_dtype, 4, 3, valid_cols, cols, saturation),
-                    src,
-                    torch.full((4, cols), 77, dtype=torch_dst),
+                    inputs={
+                        "src": st.tensor(
+                            (4, cols),
+                            torch_src,
+                            init=lambda values=values, cols=cols, torch_src=torch_src: _repeated_source(
+                                values, 4, cols, torch_src
+                            ),
+                        ),
+                        "out": st.full((4, cols), 77, torch_dst),
+                    },
                     name=f"cast_tail_{src_dtype}_{dst_dtype}_{saturation}_{planner.name}",
-                    golden=lambda _tensors, expected=expected: expected,
+                    golden=golden,
                     rtol=0,
                     atol=0,
                 ),

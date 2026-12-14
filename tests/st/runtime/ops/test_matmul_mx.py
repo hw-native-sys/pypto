@@ -13,7 +13,6 @@ The mixed FP4×FP8 case explicitly casts FP4 to FP8. Native FP4 cases retain
 both packed formats through GM loading, L0 placement, and MX instructions.
 """
 
-from functools import lru_cache
 from typing import Any
 
 import pypto.language as pl
@@ -368,25 +367,15 @@ def _tensor_vs_tile_entry(lhs_dtype: DataType, rhs_dtype: DataType):
     return mx_tensor_matmul
 
 
-def _tensor_case_tensors(lhs_dtype: DataType, rhs_dtype: DataType) -> list[TensorSpec]:
-    @lru_cache(maxsize=1)
-    def inputs():
-        return MatmulMxTestCase(lhs_dtype, rhs_dtype)._make_case_inputs()
-
-    # Defer tensor creation until execution for the CI pytest-forked worker.
-    input_specs = [
-        ("a", [M, K], lhs_dtype),
-        ("a_scale", [M, K // 32], DataType.FP8E8M0),
-        ("b", [K, N], rhs_dtype),
-        ("b_scale", [K // 32, N], DataType.FP8E8M0),
-    ]
-    return [
-        TensorSpec(name, shape, dtype, init_value=lambda idx=idx: inputs()[idx])
-        for idx, (name, shape, dtype) in enumerate(input_specs)
-    ] + [
-        TensorSpec(name, [M, N], DataType.FP32, is_output=True, init_value=float("nan"))
-        for name in ("out_tensor", "out_tile")
-    ]
+def _tensor_case_inputs(lhs_dtype: DataType, rhs_dtype: DataType) -> dict[str, Any]:
+    nan = float("nan")
+    return {
+        ("a", "a_scale", "b", "b_scale"): lambda ldt=lhs_dtype, rdt=rhs_dtype: MatmulMxTestCase(
+            ldt, rdt
+        )._make_case_inputs(),
+        "out_tensor": st.full((M, N), nan, torch.float32),
+        "out_tile": st.full((M, N), nan, torch.float32),
+    }
 
 
 def _tensor_case_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -414,7 +403,7 @@ def _assert_bitwise_equal(actual, expected) -> None:
         st.case(
             _tensor_vs_tile_entry(lhs_dtype, rhs_dtype),
             name=f"tensor_matmul_mx_{lhs_dtype.value}_x_{rhs_dtype.value}_vs_tile",
-            tensors=_tensor_case_tensors(lhs_dtype, rhs_dtype),
+            inputs=_tensor_case_inputs(lhs_dtype, rhs_dtype),
             golden=_tensor_case_golden,
             compare=_assert_bitwise_equal,
         )
@@ -459,9 +448,8 @@ def _narrow_fp8_entry(n):
     return entry
 
 
-def _narrow_fp8_specs(n):
-    @lru_cache(maxsize=1)
-    def inputs():
+def _narrow_fp8_inputs(n: int) -> dict[str, Any]:
+    def _build():
         generator = torch.Generator().manual_seed(29)
         a = MatmulMxTestCase._make_fp8_data((M, K), generator, DataType.FP8E4M3FN)
         b = MatmulMxTestCase._make_fp8_data((K, n), generator, DataType.FP8E5M2)
@@ -469,21 +457,12 @@ def _narrow_fp8_specs(n):
         sb = _pack_b_scale(torch.randint(126, 130, (K // 32, n), generator=generator).to(torch.uint8))
         return a, sa.view(torch.float8_e8m0fnu), b, b.T.contiguous(), sb.view(torch.float8_e8m0fnu)
 
-    return [
-        TensorSpec(name, shape, dtype, init_value=lambda idx=idx: inputs()[idx])
-        for idx, (name, shape, dtype) in enumerate(
-            [
-                ("a", [M, K], DataType.FP8E4M3FN),
-                ("a_scale", [M, K // 32], DataType.FP8E8M0),
-                ("b", [K, n], DataType.FP8E5M2),
-                ("b_t", [n, K], DataType.FP8E5M2),
-                ("b_scale", [K // 32, n], DataType.FP8E8M0),
-            ]
-        )
-    ] + [
-        TensorSpec(name, [M, n], DataType.FP32, is_output=True, init_value=float("nan"))
-        for name in ("out_tensor", "out_tile")
-    ]
+    nan = float("nan")
+    return {
+        ("a", "a_scale", "b", "b_t", "b_scale"): _build,
+        "out_tensor": st.full((M, n), nan, torch.float32),
+        "out_tile": st.full((M, n), nan, torch.float32),
+    }
 
 
 @pytest.mark.platforms("a5")
@@ -492,7 +471,7 @@ def _narrow_fp8_specs(n):
         st.case(
             _narrow_fp8_entry(n),
             name=f"narrow_fp8_matmul_mx_n{n}",
-            tensors=_narrow_fp8_specs(n),
+            inputs=_narrow_fp8_inputs(n),
             golden=_tensor_case_golden,
             compare=_assert_bitwise_equal,
         )
@@ -536,20 +515,18 @@ def _native_fp4_entry(lhs_dtype, rhs_dtype):
     return entry
 
 
-def _native_fp4_specs(m=M, n=N):
+def _native_fp4_inputs(m=M, n=N) -> dict[str, torch.Tensor]:
     gen = torch.Generator().manual_seed(71)
     a = MatmulMxTestCase._make_fp4_data((m, K), gen).view(torch.uint8)
     b = MatmulMxTestCase._make_fp4_data((n, K), gen).view(torch.uint8)
     sa = _pack_a_scale(torch.randint(123, 130, (m, K // 32), generator=gen).to(torch.uint8))
     sb = _pack_b_scale(torch.randint(123, 130, (K // 32, n), generator=gen).to(torch.uint8))
-    return [
-        TensorSpec("a", [m, K // 2], DataType.UINT8, init_value=a),
-        TensorSpec("a_scale", [m, K // 32], DataType.FP8E8M0, init_value=sa.view(torch.float8_e8m0fnu)),
-        TensorSpec("b", [n, K // 2], DataType.UINT8, init_value=b),
-        TensorSpec("b_scale", [K // 32, n], DataType.FP8E8M0, init_value=sb.view(torch.float8_e8m0fnu)),
-        TensorSpec("out", [m, n], DataType.FP32, is_output=True),
-        TensorSpec("out_acc", [m, n], DataType.FP32, is_output=True),
-    ]
+    return {
+        "a": a,
+        "a_scale": sa.view(torch.float8_e8m0fnu),
+        "b": b,
+        "b_scale": sb.view(torch.float8_e8m0fnu),
+    }
 
 
 def _decode_native_fp4(data, dtype):
@@ -579,7 +556,7 @@ def _native_fp4_golden(lhs_dtype, rhs_dtype):
     *[
         st.case(
             _native_fp4_entry(lhs, rhs),
-            tensors=_native_fp4_specs(),
+            inputs=_native_fp4_inputs,
             name=f"native_mx_{lhs}_{rhs}",
             golden=_native_fp4_golden(lhs, rhs),
             rtol=0.0,
@@ -620,16 +597,13 @@ def _tensor_native_fp4_entry(lhs_dtype, rhs_dtype, m=M, n=N):
     return entry
 
 
-def _tensor_native_fp4_specs(m=M, n=N):
-    specs = _native_fp4_specs(m, n)[:-1]
+def _tensor_native_fp4_inputs(m=M, n=N) -> dict[str, torch.Tensor]:
+    data = _native_fp4_inputs(m, n)
     # Transpose logical nibble values, then repack along N for an ND RHS.
-    rhs = specs[2]
-    assert isinstance(rhs.init_value, torch.Tensor)
-    raw = rhs.init_value
+    raw = data["b"]
     codes = torch.stack((raw & 15, raw >> 4), dim=-1).flatten(-2).T.contiguous()
-    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
-    specs[2] = TensorSpec("b", [K, n // 2], DataType.UINT8, init_value=packed)
-    return specs
+    data["b"] = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    return data
 
 
 def _tensor_native_fp4_golden(lhs_dtype, rhs_dtype):
@@ -647,7 +621,7 @@ def _tensor_native_fp4_golden(lhs_dtype, rhs_dtype):
 @st.cases(
     st.case(
         _tensor_native_fp4_entry(pl.fp4e2m1x2, pl.fp4e1m2x2, 16, 16),
-        tensors=_tensor_native_fp4_specs(16, 16),
+        inputs=lambda: _tensor_native_fp4_inputs(16, 16),
         name="tensor_native_mx_fp4_m16_n16",
         golden=_tensor_native_fp4_golden(pl.fp4e2m1x2, pl.fp4e1m2x2),
         rtol=0.0,
@@ -656,7 +630,7 @@ def _tensor_native_fp4_golden(lhs_dtype, rhs_dtype):
     *[
         st.case(
             _tensor_native_fp4_entry(lhs, rhs),
-            tensors=_tensor_native_fp4_specs(),
+            inputs=_tensor_native_fp4_inputs,
             name=f"tensor_native_mx_{lhs}_{rhs}",
             golden=_tensor_native_fp4_golden(lhs, rhs),
             rtol=0.0,

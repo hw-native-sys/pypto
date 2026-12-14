@@ -50,7 +50,6 @@ import torch
 from harness import st
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
 from pypto.runtime.runner import RunConfig
-from pypto.runtime.tensor_spec import ScalarSpec
 
 if not hasattr(torch, "float8_e5m2"):
     pytest.skip("torch.float8_e5m2 required", allow_module_level=True)
@@ -396,35 +395,7 @@ def _mixed_rhs(
 
 
 def _mixed_rhs_cases():
-    tensors = [
-        TensorSpec(
-            "a",
-            [16, 64],
-            DataType.FP8E4M3FN,
-            init_value=lambda: (torch.arange(16 * 64) % 5 - 2).reshape(16, 64).to(torch.float8_e4m3fn),
-        ),
-        TensorSpec(
-            "sa", [16, 2], DataType.FP8E8M0, init_value=lambda: torch.ones(16, 2).to(torch.float8_e8m0fnu)
-        ),
-        TensorSpec(
-            "b_float",
-            [64, 32],
-            DataType.FP16,
-            init_value=lambda: (torch.arange(64 * 32) % 7 - 3).reshape(64, 32).half(),
-        ),
-        TensorSpec(
-            "b_fp8",
-            [64, 64],
-            DataType.FP8E4M3FN,
-            init_value=lambda: (torch.arange(64 * 64) % 11 - 5).reshape(64, 64).to(torch.float8_e4m3fn),
-        ),
-        TensorSpec(
-            "sb", [2, 32], DataType.FP8E8M0, init_value=lambda: torch.ones(2, 32).to(torch.float8_e8m0fnu)
-        ),
-        TensorSpec("first_reference", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
-        TensorSpec("reference", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
-        TensorSpec("out", [16, 32], DataType.FP32, is_output=True, init_value=float("nan")),
-    ]
+    nan = float("nan")
     for flag in (0, 1, 2):
 
         def golden(values, flag=flag):
@@ -441,8 +412,29 @@ def _mixed_rhs_cases():
         yield st.case(
             _mixed_rhs,
             name=f"mixed_mx_rhs_flag_{flag}",
-            tensors=tensors,
-            scalars=[ScalarSpec("flag", flag)],
+            inputs={
+                "a": st.tensor(
+                    (16, 64),
+                    pl.FP8E4M3FN,
+                    init=lambda: (torch.arange(16 * 64) % 5 - 2).reshape(16, 64).to(torch.float8_e4m3fn),
+                ),
+                "sa": st.tensor((16, 2), pl.FP8E8M0, init=lambda: torch.ones(16, 2).to(torch.float8_e8m0fnu)),
+                "b_float": st.tensor(
+                    (64, 32),
+                    torch.float16,
+                    init=lambda: (torch.arange(64 * 32) % 7 - 3).reshape(64, 32).half(),
+                ),
+                "b_fp8": st.tensor(
+                    (64, 64),
+                    pl.FP8E4M3FN,
+                    init=lambda: (torch.arange(64 * 64) % 11 - 5).reshape(64, 64).to(torch.float8_e4m3fn),
+                ),
+                "sb": st.tensor((2, 32), pl.FP8E8M0, init=lambda: torch.ones(2, 32).to(torch.float8_e8m0fnu)),
+                "first_reference": st.full((16, 32), nan, torch.float32),
+                "reference": st.full((16, 32), nan, torch.float32),
+                "out": st.full((16, 32), nan, torch.float32),
+                "flag": flag,
+            },
             golden=golden,
             rtol=0,
             atol=0,

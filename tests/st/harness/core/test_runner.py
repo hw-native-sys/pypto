@@ -54,9 +54,7 @@ from pypto.pypto_core import LogLevel, _set_thread_log_level
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime.golden_writer import (
     _data_dir_has_files,
-    _extract_compute_golden,
     _materialize_tensors,
-    _save_data_files,
     generate_golden_source,
 )
 from pypto.runtime.runner import (
@@ -140,7 +138,10 @@ _prepared_executed: set[str] = set()
 _inline_exec_dirs: dict[str, Path] = {}
 _temp_inline_dirs: list[Path] = []
 _exec_dir_lock = threading.Lock()
-_EXEC_DIR_SKIP_NAMES = frozenset({"runs", "data", "dfx_outputs", "golden.py", "execute.log", ".runs.lock"})
+_golden_write_lock = threading.Lock()
+_EXEC_DIR_SKIP_NAMES = frozenset(
+    {"runs", "data", "dfx_outputs", "golden.py", "execute.log", ".runs.lock", ".golden.lock"}
+)
 
 # Single-slot stash of the device id the most-recently-resolved test ran on.
 # pytest's item loop is single-threaded, so one slot is enough: TestRunner.run
@@ -581,64 +582,80 @@ def _inline_work_dir(config: RunConfig, test_name: str, resolved_platform: str) 
     return Path(tempfile.mkdtemp(prefix=f"pypto_test_{test_name}_", dir=base_dir)), True
 
 
+_DATA_FILE_COMPUTE_GOLDEN_SRC = (
+    "def compute_golden(tensors, params):\n"
+    '    """Load pre-computed expected outputs from data/out/."""\n'
+    "    for name in __outputs__:\n"
+    '        tensors[name][:] = torch.load(_DATA_DIR / "out" / f"{name}.pt", weights_only=True)'
+)
+
+
+def _atomic_save_data_files(tensors: dict[str, Any], directory: Path) -> None:
+    """Persist ``{name}.pt`` files atomically so concurrent readers never observe partial files."""
+    if not tensors:
+        return
+    import torch  # noqa: PLC0415
+
+    directory.mkdir(parents=True, exist_ok=True)
+    suffix = f"{os.getpid()}.{threading.get_ident()}"
+    for name, tensor in tensors.items():
+        tmp_pt = directory / f".{name}.pt.{suffix}.tmp"
+        torch.save(tensor, tmp_pt)
+        tmp_pt.replace(directory / f"{name}.pt")
+
+
 def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> None:
-    """Generate and write golden.py for *test_case*.
-
-    Converts harness TensorSpec (DataType) to runtime TensorSpec (torch.dtype),
-    extracts compute_golden from the compute_expected method, and writes golden.py.
-
-    Args:
-        test_case: The PTOTestCase to generate golden for.
-        output_path: Destination path for the generated golden.py.
-    """
-    runtime_specs = [
-        RuntimeTensorSpec(
-            name=spec.name,
-            shape=spec.shape,
-            dtype=spec.dtype.torch_dtype,
-            init_value=spec.init_value,
-            is_output=spec.is_output,
-        )
-        for spec in test_case.tensor_specs
-    ]
-
-    try:
-        compute_golden_src = _extract_compute_golden(test_case.compute_expected)
-    except RuntimeError:
-        output_specs = [s for s in test_case.tensor_specs if s.is_output]
-        lines = [
-            "def compute_golden(tensors, params):",
-            '    """Compute expected outputs - PLACEHOLDER."""',
-            "    # TODO: Could not extract compute_expected source.",
-            "    # Please implement the expected computation here.",
+    """Materialize input/expected ``.pt`` files and write data-backed ``golden.py`` for *test_case*."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = output_path.parent / ".golden.lock"
+    with _golden_write_lock, lock_path.open("a") as flock_fh:
+        fcntl.flock(flock_fh, fcntl.LOCK_EX)
+        runtime_specs = [
+            RuntimeTensorSpec(
+                name=spec.name,
+                shape=spec.shape,
+                dtype=spec.dtype.torch_dtype,
+                init_value=spec.init_value,
+                is_output=spec.is_output,
+            )
+            for spec in test_case.tensor_specs
         ]
-        for spec in output_specs:
-            lines.append(f'    # tensors["{spec.name}"][:] = ...')
-        lines.append("")
-        lines.append('    raise NotImplementedError("compute_expected source extraction failed")')
-        compute_golden_src = "\n".join(lines)
 
-    data_dir = output_path.parent / "data"
-    if not _data_dir_has_files(data_dir, runtime_specs):
-        data = _materialize_tensors(runtime_specs)
-        in_data = {s.name: data[s.name] for s in runtime_specs if not s.is_output or s.init_value is not None}
-        _save_data_files(in_data, data_dir / "in")
+        data_dir = output_path.parent / "data"
+        if not _data_dir_has_files(data_dir, runtime_specs):
+            data = _materialize_tensors(runtime_specs)
+            in_data = {
+                s.name: data[s.name] for s in runtime_specs if not s.is_output or s.init_value is not None
+            }
+            _atomic_save_data_files(in_data, data_dir / "in")
 
-        # Compute golden outputs and save to data/out/
-        test_case.compute_expected(data)
-        out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
-        _save_data_files(out_data, data_dir / "out")
+            # Compute golden outputs in memory and save to data/out/
+            test_case.compute_expected(data)
+            out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
+            _atomic_save_data_files(out_data, data_dir / "out")
 
-    write_golden_src = generate_golden_source(
-        runtime_specs,
-        None,
-        test_case.config.rtol,
-        test_case.config.atol,
-        compute_golden_src=compute_golden_src,
-        scalar_specs=test_case.scalar_specs or None,
-        use_data_files=True,
-    )
-    output_path.write_text(write_golden_src, encoding="utf-8")
+        write_golden_src = generate_golden_source(
+            runtime_specs,
+            None,
+            test_case.config.rtol,
+            test_case.config.atol,
+            compute_golden_src=_DATA_FILE_COMPUTE_GOLDEN_SRC,
+            scalar_specs=test_case.scalar_specs or None,
+            use_data_files=True,
+        )
+        tmp_golden = output_path.parent / f".{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        tmp_golden.write_text(write_golden_src, encoding="utf-8")
+        tmp_golden.replace(output_path)
+
+
+def _ensure_base_golden(test_case: PTOTestCase, base_work_dir: Path) -> None:
+    """Materialize Stage 1 ``golden.py`` and ``data/`` on demand (e.g. post-fork)."""
+    from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
+
+    if not isinstance(test_case, (PTOTestCase, Case)):
+        return
+    if not (base_work_dir / "golden.py").is_file():
+        _write_golden_for_test_case(test_case, base_work_dir / "golden.py")
 
 
 # ---------------------------------------------------------------------------
@@ -646,13 +663,16 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
-def _compile_for_cache(
+def _compile_for_cache(  # noqa: PLR0913
     test_case: "PTOTestCase",
     work_dir: Path,
     resolved_platform: str,
     dump_passes: bool,
     analyze_auto_scopes_for_deps: bool,
     session_memory_planner: MemoryPlanner | None = None,
+    *,
+    codegen_only: bool = False,
+    skip_golden: bool = False,
 ) -> None:
     """Compile one test case into *work_dir* for *resolved_platform*.
 
@@ -694,7 +714,8 @@ def _compile_for_cache(
             "Ensure your @pl.program includes an orchestration function "
             "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
         )
-    _write_golden_for_test_case(test_case, work_dir / "golden.py")
+    if not codegen_only and not skip_golden:
+        _write_golden_for_test_case(test_case, work_dir / "golden.py")
 
 
 @dataclass
@@ -713,13 +734,14 @@ class CompileArtifact:
     enable_sdma: bool = False
 
 
-def _fused_compile_task(
+def _fused_compile_task(  # noqa: PLR0913
     tc: "PTOTestCase",
     cache_dir: Path,
     session_platform: str,
     dump_passes: bool,
     analyze_auto_scopes_for_deps: bool,
     session_memory_planner: MemoryPlanner | None = None,
+    skip_golden: bool = False,
 ) -> CompileArtifact:
     """Compile IR → kernels/orch C++ → golden.py → .so for one test case.
 
@@ -740,6 +762,8 @@ def _fused_compile_task(
             dump_passes,
             analyze_auto_scopes_for_deps,
             session_memory_planner,
+            codegen_only=bool(_pipeline_ctx.get("codegen_only", False)),
+            skip_golden=skip_golden,
         )
         # Codegen-only runs skip assembly: the .so is never loaded by the
         # execute task (see _fused_execute_task) and assembling here would
@@ -1157,6 +1181,7 @@ def _validate_after_device_run(
     """
     comparator = _case_comparator(tc)
     try:
+        _ensure_base_golden(tc, work_dir)
         if comparator is not None:
             _compare_persisted_outputs(work_dir, comparator)
         else:
@@ -1299,6 +1324,7 @@ def _schedule_exec_after_golden(
             )
             return fut
         if artifact.error is None and not _pipeline_ctx.get("codegen_only"):
+            _ensure_base_golden(tc, artifact.work_dir)
             exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
             _write_golden_for_test_case(tc, exec_dir / "golden.py")
             exec_artifact = replace(artifact, work_dir=exec_dir)
@@ -1475,6 +1501,7 @@ def start_pipeline(  # noqa: PLR0913
     execute_workers: int = _DEFAULT_EXECUTE_WORKERS,
     memory_planner: MemoryPlanner | None = None,
     exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None" = None,
+    fork_mode: bool = False,
 ) -> None:
     """Spin up the compile pipeline and populate :data:`_compile_futures`.
 
@@ -1526,6 +1553,7 @@ def start_pipeline(  # noqa: PLR0913
         "task_max_time": task_max_time,
         "task_queue_timeout": task_queue_timeout,
         "task_submit_device": task_submit_device,
+        "fork_mode": fork_mode,
         # In task-submit mode route the undiscovered-case tail through task-submit
         # too, so EVERY device run goes through task-submit's per-card lock. An
         # in-process device run would bypass that lock and collide with the
@@ -1569,14 +1597,22 @@ def start_pipeline(  # noqa: PLR0913
     # Keyed exactly as the compile cache is, so the device-pool submitter can
     # pair a resolved compile future back to the case that golden.py needs.
     pool_cases: dict[str, PTOTestCase] = {}
-
-    groups: dict[BackendType, list[PTOTestCase]] = {}
+    groups: dict[BackendType, list[tuple[str, PTOTestCase]]] = {}
     for tc in test_cases:
         # Bind before grouping so each case carries the platform whose backend
         # the compile pool will install globally for its group.
         resolved = _resolve_platform(session_platform, tc)
         _bind_item_platform(tc, resolved)
-        groups.setdefault(platform_to_backend(resolved), []).append(tc)
+        key = _cache_key(tc, resolved, memory_planner)
+        pool_cases[key] = tc
+        groups.setdefault(platform_to_backend(resolved), []).append((key, tc))
+
+    runs_by_key: dict[str, list[tuple[PTOTestCase, DfxOptions]]] = {}
+    if execute_mode != "prepare-only":
+        runs_by_key = _build_runs_by_key(
+            pool_cases, exec_runs, session_platform, memory_planner, _pipeline_ctx["dfx"]
+        )
+        _pipeline_ctx["runs_by_key"] = runs_by_key
 
     group_items = list(groups.items())
     for i, (backend_type, group) in enumerate(group_items):
@@ -1590,9 +1626,11 @@ def start_pipeline(  # noqa: PLR0913
         )
         _compile_pools.append(compile_pool)
         group_futs: list[Future] = []
-        for tc in group:
-            key = _cache_key(tc, _resolve_platform(session_platform, tc), memory_planner)
-            pool_cases[key] = tc
+        for key, tc in group:
+            skip_golden = codegen_only or (
+                execute_mode != "prepare-only"
+                and (fork_mode or (exec_runs is not None and key not in runs_by_key))
+            )
             cfut = compile_pool.submit(
                 _fused_compile_task,
                 tc,
@@ -1601,6 +1639,7 @@ def start_pipeline(  # noqa: PLR0913
                 dump_passes,
                 analyze_auto_scopes_for_deps,
                 memory_planner,
+                skip_golden,
             )
             _compile_futures[key] = cfut
             group_futs.append(cfut)
@@ -1628,10 +1667,11 @@ def start_pipeline(  # noqa: PLR0913
         manifest.replace(cache_dir / "prepared.json")
         return
 
-    runs_by_key = _build_runs_by_key(
-        pool_cases, exec_runs, session_platform, memory_planner, _pipeline_ctx["dfx"]
-    )
-    _pipeline_ctx["runs_by_key"] = runs_by_key
+    if fork_mode:
+        # Under --forked every item executes in a forked child via _run_compiled_direct;
+        # keep the parent free of tensor materialization and eager device runs before fork.
+        _batches_ready.set()
+        return
 
     # task-submit mode: a background thread waits for all compiles, groups the
     # artifacts into batches and submits one task-submit task per batch.  Runs in
@@ -2035,6 +2075,7 @@ class TestRunner:
         _last_device["value"] = self.config.device_id
         exec_k = _exec_cache_key(cache_k, eff_dfx)
         try:
+            _ensure_base_golden(test_case, artifact.work_dir)
             exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
             _write_golden_for_test_case(test_case, exec_dir / "golden.py")
             if _pipeline_ctx.get("execute_mode") == "task-submit" and not artifact.resolved_platform.endswith(
@@ -2199,15 +2240,15 @@ class TestRunner:
                     "(decorated with @pl.function(type=pl.FunctionType.Orchestration))."
                 )
 
-            golden_path = work_dir / "golden.py"
-            _write_golden_for_test_case(test_case, golden_path)
-
             if self.config.codegen_only:
                 return RunResult(
                     passed=True,
                     test_name=test_name,
                     execution_time=time.time() - start_time,
                 )
+
+            golden_path = work_dir / "golden.py"
+            _write_golden_for_test_case(test_case, golden_path)
 
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 

@@ -338,36 +338,31 @@ def _without_ptoas(planners, reason_key):
 
 def _bias_case(kernel, name, planner, pid, m, k, n, seed):
     """``a @ b + bias`` with bf16 operands and an fp32 row bias."""
-    torch.manual_seed(seed)
-    a = torch.randn(m, k, dtype=torch.bfloat16)
-    b = torch.randn(k, n, dtype=torch.bfloat16)
-    bias = torch.randn((1, n), dtype=torch.float32)
-    out = torch.zeros((m, n), dtype=torch.float32)
     return st.case(
         kernel,
-        a,
-        b,
-        bias,
-        out,
+        inputs={
+            "a": st.randn((m, k), torch.bfloat16, seed=seed),
+            "b": st.randn((k, n), torch.bfloat16, seed=seed + 1),
+            "bias": st.randn((1, n), torch.float32, seed=seed + 2),
+            "out": st.zeros((m, n), torch.float32),
+        },
         name=f"{name}_{pid}",
-        golden=lambda _: a.float() @ b.float() + bias,
+        golden=lambda t: t["a"].float() @ t["b"].float() + t["bias"],
         compare=st.rel_err_under(2e-2),
     )
 
 
 def _int_acc_case(kernel, name, planner, pid, m, k, n, seed):
     """INT8 x INT8 -> INT32 split-K. Integer accumulation is exact, so rtol=atol=0."""
-    torch.manual_seed(seed)
-    a = torch.randint(-3, 4, (m, k), dtype=torch.int8)
-    b = torch.randint(-3, 4, (k, n), dtype=torch.int8)
-    out = torch.zeros((m, n), dtype=torch.int32)
     return st.case(
         kernel,
-        a,
-        b,
-        out,
+        inputs={
+            "a": st.randint(-3, 4, (m, k), torch.int8, seed=seed),
+            "b": st.randint(-3, 4, (k, n), torch.int8, seed=seed + 1),
+            "c": st.zeros((m, n), torch.int32),
+        },
         name=f"{name}_{pid}",
-        golden=lambda _: a.int() @ b.int(),
+        golden=lambda t: t["a"].int() @ t["b"].int(),
         rtol=0.0,
         atol=0.0,
     )
@@ -375,22 +370,19 @@ def _int_acc_case(kernel, name, planner, pid, m, k, n, seed):
 
 def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
     """``(a @ b) @ e`` with a bf16 on-chip intermediate (FIXPIPE downcast)."""
-    torch.manual_seed(0)
-    a = torch.randn(m, k, dtype=torch.bfloat16)
-    b = torch.randn(k, n, dtype=torch.bfloat16)
-    e = torch.randn(n, out_n, dtype=torch.bfloat16)
-    out = torch.zeros((m, out_n), dtype=torch.float32)
 
-    def golden(_):
-        c_bf16 = (a.float() @ b.float()).to(torch.bfloat16).float()  # FIXPIPE downcast
-        return c_bf16 @ e.float()
+    def golden(t):
+        c_bf16 = (t["a"].float() @ t["b"].float()).to(torch.bfloat16).float()  # FIXPIPE downcast
+        return c_bf16 @ t["e"].float()
 
     return st.case(
         kernel,
-        a,
-        b,
-        e,
-        out,
+        inputs={
+            "a": st.randn((m, k), torch.bfloat16, seed=0),
+            "b": st.randn((k, n), torch.bfloat16, seed=1),
+            "e": st.randn((n, out_n), torch.bfloat16, seed=2),
+            "out": st.zeros((m, out_n), torch.float32),
+        },
         name=f"{name}_{pid}",
         golden=golden,
         compare=st.rel_err_under(limit),
@@ -399,17 +391,15 @@ def _chained_case(kernel, name, planner, pid, m, k, n, out_n, limit):
 
 def _ddr_case(kernel, planner, pid, k):
     """``a @ b`` -> ``[256, 256]`` fp32 stored straight to DDR."""
-    torch.manual_seed(0)
-    a = torch.randn(256, k, dtype=torch.float32)
-    b = torch.randn(k, 256, dtype=torch.float32)
-    out = torch.zeros((256, 256), dtype=torch.float32)
     return st.case(
         kernel,
-        a,
-        b,
-        out,
+        inputs={
+            "a": st.randn((256, k), torch.float32, seed=0),
+            "b": st.randn((k, 256), torch.float32, seed=1),
+            "out": st.zeros((256, 256), torch.float32),
+        },
         name=f"{kernel.__name__}_ddr_{pid}",
-        golden=lambda _: a @ b,
+        golden=lambda t: t["a"] @ t["b"],
         rtol=1e-3,
         atol=1e-3,
     )
@@ -417,19 +407,16 @@ def _ddr_case(kernel, planner, pid, k):
 
 def _int_bias_case(planner, pid):
     """A2/A3 applies INT32 bias once across an INT8 M/N+K tiled GEMM. Exact."""
-    torch.manual_seed(10)
-    a = torch.randint(-3, 4, (_BIAS_INT_M, _BIAS_INT_K), dtype=torch.int8)
-    b = torch.randint(-3, 4, (_BIAS_INT_K, _BIAS_INT_N), dtype=torch.int8)
-    bias = torch.randint(-20, 21, (1, _BIAS_INT_N), dtype=torch.int32)
-    out = torch.zeros((_BIAS_INT_M, _BIAS_INT_N), dtype=torch.int32)
     return st.case(
         matmul_bias_a2a3_int_direct,
-        a,
-        b,
-        bias,
-        out,
+        inputs={
+            "a": st.randint(-3, 4, (_BIAS_INT_M, _BIAS_INT_K), torch.int8, seed=10),
+            "b": st.randint(-3, 4, (_BIAS_INT_K, _BIAS_INT_N), torch.int8, seed=11),
+            "bias": st.randint(-20, 21, (1, _BIAS_INT_N), torch.int32, seed=12),
+            "out": st.zeros((_BIAS_INT_M, _BIAS_INT_N), torch.int32),
+        },
         name=f"matmul_bias_a2a3_int_direct_{pid}",
-        golden=lambda _: a.int() @ b.int() + bias,
+        golden=lambda t: t["a"].int() @ t["b"].int() + t["bias"],
         rtol=0.0,
         atol=0.0,
     )
@@ -437,24 +424,20 @@ def _int_bias_case(planner, pid):
 
 def _bias_scratch_case(planner, pid):
     """A biased producer tiled into Mat scratch for its sole matmul consumer."""
-    torch.manual_seed(12)
-    a = torch.randn(_BIAS_SCRATCH_M, _BIAS_SCRATCH_K, dtype=torch.bfloat16)
-    b = torch.randn(_BIAS_SCRATCH_K, _BIAS_SCRATCH_N, dtype=torch.bfloat16)
-    bias = torch.randn((1, _BIAS_SCRATCH_N), dtype=torch.float32)
-    e = torch.randn(_BIAS_SCRATCH_N, _BIAS_SCRATCH_OUT_N, dtype=torch.bfloat16)
-    out = torch.zeros((_BIAS_SCRATCH_M, _BIAS_SCRATCH_OUT_N), dtype=torch.float32)
 
-    def golden(_):
-        intermediate = (a.float() @ b.float() + bias).to(torch.bfloat16).float()
-        return intermediate @ e.float()
+    def golden(t):
+        intermediate = (t["a"].float() @ t["b"].float() + t["bias"]).to(torch.bfloat16).float()
+        return intermediate @ t["e"].float()
 
     return st.case(
         matmul_bias_mn_k_scratch,
-        a,
-        b,
-        bias,
-        e,
-        out,
+        inputs={
+            "a": st.randn((_BIAS_SCRATCH_M, _BIAS_SCRATCH_K), torch.bfloat16, seed=12),
+            "b": st.randn((_BIAS_SCRATCH_K, _BIAS_SCRATCH_N), torch.bfloat16, seed=13),
+            "bias": st.randn((1, _BIAS_SCRATCH_N), torch.float32, seed=14),
+            "e": st.randn((_BIAS_SCRATCH_N, _BIAS_SCRATCH_OUT_N), torch.bfloat16, seed=15),
+            "out": st.zeros((_BIAS_SCRATCH_M, _BIAS_SCRATCH_OUT_N), torch.float32),
+        },
         name=f"matmul_bias_mn_k_scratch_{pid}",
         golden=golden,
         compare=st.rel_err_under(2e-2),

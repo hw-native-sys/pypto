@@ -23,17 +23,15 @@ def _concat_case():
     expected output (every row holds the same value), so the corruption is
     invisible. Distinct per-row values are what make such a defect fail here.
     """
-    torch.manual_seed(0)
-    a = torch.randn(32, 16, dtype=torch.float32)
-    b = torch.randn(32, 16, dtype=torch.float32)
-    c = torch.zeros((32, 32), dtype=torch.float32)
     return st.case(
         tile_concat_32x32,
-        a,
-        b,
-        c,
+        inputs={
+            "a": st.randn((32, 16), torch.float32, seed=0),
+            "b": st.randn((32, 16), torch.float32, seed=1),
+            "c": st.zeros((32, 32), torch.float32),
+        },
         name="tile_concat_32x32",
-        golden=lambda _: torch.cat([a, b], dim=1),
+        golden=lambda tensors: torch.cat([tensors["a"], tensors["b"]], dim=1),
     )
 
 

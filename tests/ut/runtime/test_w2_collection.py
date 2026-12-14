@@ -60,20 +60,26 @@ def test_w2_collection_defers_inputs_and_preserves_bytes(
     cases = marker.args[1]
     # The RowPlusOne case reuses the first case's inputs with a different layout.
     assert len(cases) == 4
+    assert cases[case_index]._slot_cache.resolved is None
     specs = cases[case_index].tensor_specs
     assert [spec.name for spec in specs] == ["a", "a_scale", "weight", "b_scale", "counts", "out"]
     expected = w2_module._w2_inputs(row_base, valid_rows)
+    materialized: dict[str, torch.Tensor] = {}
     for spec, reference in zip(specs, expected, strict=True):
         assert callable(spec.init_value)
         assert spec.is_output == (spec.name == "out")
         actual = TensorSpec(
             spec.name, spec.shape, spec.dtype.torch_dtype, spec.init_value, spec.is_output
         ).create_tensor()
+        materialized[spec.name] = actual.clone()
         assert list(actual.shape) == spec.shape == list(reference.shape)
         assert actual.dtype == reference.dtype
         # Compare FP8 and scale carriers byte-for-byte, including the sentinel
         # output rows which the partial-row golden must preserve.
         assert torch.equal(actual.view(torch.uint8), reference.view(torch.uint8))
+    ref_out = w2_module._w2_golden(dict(materialized))["out"]
+    cases[case_index].compute_expected(materialized)
+    assert torch.equal(materialized["out"], ref_out)
 
 
 @pytest.mark.parametrize("name", ["routed_w2", "w2_group", "w2_cube"])

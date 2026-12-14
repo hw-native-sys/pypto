@@ -79,7 +79,7 @@ _INTEGRAL = [1.0, -2.0, 3.0, -1.0, 2.0, -3.0, 4.0, -6.0, 6.0, -4.0, 1.0, -3.0, 2
 
 
 def _aligned_k(dtype: torch.dtype) -> int:
-    return _ALIGNED_K[torch.empty(0, dtype=dtype).element_size()]
+    return _ALIGNED_K[dtype.itemsize]
 
 
 def _fill(rows: int, cols: int, dtype: torch.dtype, seed: int) -> torch.Tensor:
@@ -205,20 +205,19 @@ def _forms_case(label: str, lhs_pl, rhs_pl, lhs_torch, rhs_torch, seeds=(3, 11))
     out_torch = _acc_dtype(lhs_torch)
     out_pl = pl.INT32 if out_torch == torch.int32 else pl.FP32
     k = _aligned_k(lhs_torch)
-    a = _fill(1, k, lhs_torch, seeds[0])
-    b = _fill(k, N, rhs_torch, seeds[1])
-    # Small odd integers: exact in both accumulator types, and the products are
-    # even multiples of 2**-6, so no sum can be cancelled to zero by the bias.
-    bias = ((torch.arange(N) % 5) * 2 + 1).reshape(1, N).to(out_torch)
-    zero = torch.zeros(1, N, dtype=out_torch)
     return st.case(
         _make_forms_kernel(lhs_pl, rhs_pl, out_pl, k),
-        a,
-        b,
-        bias,
-        zero.clone(),
-        zero.clone(),
-        zero.clone(),
+        inputs={
+            "a": st.tensor((1, k), lhs_torch, init=lambda k=k, dt=lhs_torch, s=seeds[0]: _fill(1, k, dt, s)),
+            "b": st.tensor((k, N), rhs_torch, init=lambda k=k, dt=rhs_torch, s=seeds[1]: _fill(k, N, dt, s)),
+            # Small odd integers: exact in both accumulator types, and the products are
+            # even multiples of 2**-6, so no sum can be cancelled to zero by the bias.
+            "bias": st.tensor(
+                (1, N),
+                out_torch,
+                init=lambda dt=out_torch: ((torch.arange(N) % 5) * 2 + 1).reshape(1, N).to(dt),
+            ),
+        },
         name=f"gemv_a5_forms_{label}",
         golden=_forms_golden,
         compare=_bytes_equal,
@@ -330,18 +329,28 @@ def _whole_k_golden(tensors: dict) -> torch.Tensor:
 _SPLIT_CASES = [
     st.case(
         gemv_split_k,
-        _fill(1, _KT, torch.float8_e4m3fn, seed=7),
-        _fill(_KT, N, torch.float8_e5m2, seed=17),
-        torch.zeros(1, N, dtype=torch.float32),
+        inputs={
+            "a": st.tensor(
+                (1, _KT), torch.float8_e4m3fn, init=lambda: _fill(1, _KT, torch.float8_e4m3fn, seed=7)
+            ),
+            "b": st.tensor(
+                (_KT, N), torch.float8_e5m2, init=lambda: _fill(_KT, N, torch.float8_e5m2, seed=17)
+            ),
+        },
         name="gemv_a5_split_k_partial_final",
         golden=_whole_k_golden,
         compare=_bytes_equal,
     ),
     st.case(
         gemv_init_cond,
-        _fill(1, _KT, torch.float8_e4m3fn, seed=19),
-        _fill(_KT, N, torch.float8_e5m2, seed=23),
-        torch.zeros(1, N, dtype=torch.float32),
+        inputs={
+            "a": st.tensor(
+                (1, _KT), torch.float8_e4m3fn, init=lambda: _fill(1, _KT, torch.float8_e4m3fn, seed=19)
+            ),
+            "b": st.tensor(
+                (_KT, N), torch.float8_e5m2, init=lambda: _fill(_KT, N, torch.float8_e5m2, seed=23)
+            ),
+        },
         name="gemv_a5_init_cond_split_k",
         golden=_whole_k_golden,
         compare=_bytes_equal,

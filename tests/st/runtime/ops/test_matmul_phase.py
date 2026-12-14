@@ -145,13 +145,13 @@ def _dual_accumulators(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]):
 
 
 def _case(kernel, name: str, *, m: int = M, n: int = N, k: int = K):
-    a, b = _values(m, k), _values(k, n, offset=2)
-    out = torch.zeros((m, n), dtype=torch.float32)
     return st.case(
         kernel,
-        a,
-        b,
-        out,
+        inputs={
+            "a": st.tensor((m, k), torch.bfloat16, init=lambda m=m, k=k: _values(m, k)),
+            "b": st.tensor((k, n), torch.bfloat16, init=lambda k=k, n=n: _values(k, n, offset=2)),
+            "out": st.zeros((m, n), torch.float32),
+        },
         name=name,
         golden=lambda tensors: tensors["a"].float() @ tensors["b"].float(),
         rtol=0,
@@ -160,54 +160,63 @@ def _case(kernel, name: str, *, m: int = M, n: int = N, k: int = K):
 
 
 def _split_case(init_cond: bool | None):
-    a, b = _values(M, 2 * K), _values(2 * K, N, offset=2)
-    expected = a.float() @ b.float()
-    if init_cond is True:
-        # A valid existing partial makes overwrite distinguishable from add.
-        expected = a[:, K:].float() @ b[K:].float()
+    def _golden(tensors):
+        if init_cond is True:
+            # A valid existing partial makes overwrite distinguishable from add.
+            return tensors["a"][:, K:].float() @ tensors["b"][K:].float()
+        return tensors["a"].float() @ tensors["b"].float()
+
     return st.case(
         _split_matmul(init_cond),
-        a,
-        b,
-        torch.zeros((M, N)),
+        inputs={
+            "a": st.tensor((M, 2 * K), torch.bfloat16, init=lambda: _values(M, 2 * K)),
+            "b": st.tensor((2 * K, N), torch.bfloat16, init=lambda: _values(2 * K, N, offset=2)),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name=f"matmul_phase_acc_init_{init_cond}",
-        golden=lambda _: expected,
+        golden=_golden,
         rtol=0,
         atol=0,
     )
 
 
 def _lifecycle_case(kernel, name: str, *, runtime_init: bool = False, skip: bool = False):
-    a, b = _values(M, K), _values(K, N, offset=2)
-    product = a.float() @ b.float()
     count = 2 if runtime_init else REPEATS
-    expected = product.repeat(count, 1)
-    if runtime_init:
-        expected[M:] *= 2
-    elif skip:
-        for step in range(1, count, 2):
-            expected[step * M : (step + 1) * M] = SENTINEL
+
+    def _golden(tensors):
+        product = tensors["a"].float() @ tensors["b"].float()
+        expected = product.repeat(count, 1)
+        if runtime_init:
+            expected[M:] *= 2
+        elif skip:
+            for step in range(1, count, 2):
+                expected[step * M : (step + 1) * M] = SENTINEL
+        return expected
+
     return st.case(
         kernel,
-        a,
-        b,
-        torch.full((count * M, N), SENTINEL),
+        inputs={
+            "a": st.tensor((M, K), torch.bfloat16, init=lambda: _values(M, K)),
+            "b": st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
+            "out": st.full((count * M, N), SENTINEL, torch.float32),
+        },
         name=name,
-        golden=lambda _: expected,
+        golden=_golden,
         rtol=0,
         atol=0,
     )
 
 
 def _dual_acc_case():
-    a, b = _values(2 * M, K), _values(K, N, offset=2)
     return st.case(
         _dual_accumulators,
-        a,
-        b,
-        torch.zeros((REPEATS * 2 * M, N)),
+        inputs={
+            "a": st.tensor((2 * M, K), torch.bfloat16, init=lambda: _values(2 * M, K)),
+            "b": st.tensor((K, N), torch.bfloat16, init=lambda: _values(K, N, offset=2)),
+            "out": st.zeros((REPEATS * 2 * M, N), torch.float32),
+        },
         name="matmul_phase_dual_acc_drain",
-        golden=lambda _: (2 * (a.float() @ b.float())).repeat(REPEATS, 1),
+        golden=lambda tensors: (2 * (tensors["a"].float() @ tensors["b"].float())).repeat(REPEATS, 1),
         rtol=0,
         atol=0,
     )
@@ -248,17 +257,23 @@ def _quantized_partial_stores(a: pl.Tensor, b: pl.Tensor, out: pl.Out[pl.Tensor]
 
 
 def _quantized_partial_stores_case():
-    a = (torch.arange(M * K).reshape(M, K) % 7 - 3).to(torch.int8)
-    b = (torch.arange(K * N).reshape(K, N) % 5 - 2).to(torch.int8)
-    product = (a.int() @ b.int()).float()
-    expected = torch.cat([product * 0.5, product * 0.25, product]).half()
+    def _golden(tensors):
+        product = (tensors["a"].int() @ tensors["b"].int()).float()
+        return torch.cat([product * 0.5, product * 0.25, product]).half()
+
     return st.case(
         _quantized_partial_stores,
-        a,
-        b,
-        torch.full((3 * M, N), SENTINEL, dtype=torch.float16),
+        inputs={
+            "a": st.tensor(
+                (M, K), torch.int8, init=lambda: (torch.arange(M * K).reshape(M, K) % 7 - 3).to(torch.int8)
+            ),
+            "b": st.tensor(
+                (K, N), torch.int8, init=lambda: (torch.arange(K * N).reshape(K, N) % 5 - 2).to(torch.int8)
+            ),
+            "out": st.full((3 * M, N), SENTINEL, torch.float16),
+        },
         name="quantized_partial_stores",
-        golden=lambda _: expected,
+        golden=_golden,
         rtol=0,
         atol=0,
     )
@@ -272,22 +287,22 @@ def test_quantized_partial_stores(case_run):
 
 def _dtype_case(dtype: torch.dtype):
     """Exercise each accumulator dtype with exactly representable products."""
-    lhs = torch.arange(M * K).reshape(M, K).remainder(7) - 3
-    rhs = (torch.arange(K * N).reshape(K, N) + 2).remainder(7) - 3
     integer = dtype == torch.int8
-    if integer:
-        a, b = lhs.to(dtype), rhs.to(dtype)
-        accumulator_dtype = torch.int32
-    else:
-        a, b = (lhs.float() / 4).to(dtype), (rhs.float() / 4).to(dtype)
-        accumulator_dtype = torch.float32
+    accumulator_dtype = torch.int32 if integer else torch.float32
+
+    def _make_operand(rows: int, cols: int, shift: int) -> torch.Tensor:
+        raw = (torch.arange(rows * cols).reshape(rows, cols) + shift).remainder(7) - 3
+        return raw.to(dtype) if integer else (raw.float() / 4).to(dtype)
+
     return st.case(
         _final_matmul(M, N, K),
-        a,
-        b,
-        torch.zeros((M, N), dtype=accumulator_dtype),
+        inputs={
+            "a": st.tensor((M, K), dtype, init=lambda: _make_operand(M, K, 0)),
+            "b": st.tensor((K, N), dtype, init=lambda: _make_operand(K, N, 2)),
+            "out": st.zeros((M, N), accumulator_dtype),
+        },
         name=f"matmul_phase_dtype_{str(dtype).removeprefix('torch.')}",
-        golden=lambda _: a.to(accumulator_dtype) @ b.to(accumulator_dtype),
+        golden=lambda tensors, acc_dt=accumulator_dtype: tensors["a"].to(acc_dt) @ tensors["b"].to(acc_dt),
         rtol=0,
         atol=0,
     )
