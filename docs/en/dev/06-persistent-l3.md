@@ -83,6 +83,16 @@ stable program-owned domains through the provider and retain objects in the
 dispatch keepalive. It must ignore submission handles and produce descriptors
 independently of tensor contents.
 
+Before enabling replay, PyPTO validates the HOST entry's AST as pure static
+rank dispatch. The whitelist permits tensor views, stable communication domains,
+and fresh `TaskArgs` builders; imported builder helpers must pass the same
+bounded recursive check. HOST tensor writes (including `pl.assemble`), allocations,
+parameter rebinding, copies, SUB_WORKER submissions, data-dependent control flow,
+mutable global reads, unknown calls, and unavailable source use ordinary dispatch.
+Immutable global bindings are checked again before replay; changed bindings also
+fall back to ordinary dispatch. Generated temporary view keys belong to the
+runtime's dispatch frame and are not returned to the caller.
+
 The first call builds and submits the graph normally. Later calls with the
 same bindings replay the descriptors through ordinary Simpler submission.
 Replay re-enrolls retained domains in the current run and preserves the current call config.

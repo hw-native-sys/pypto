@@ -2259,7 +2259,7 @@ class DistributedWorker(Worker):
                 self._states[prog] = {
                     "window_requirements": window_requirements,
                     "prepared_decode": (
-                        _load_prepared_decode(infos)
+                        _load_prepared_decode(infos, entry_fn)
                         if static_rank_orchestration
                         and program_index == 0
                         and not window_requirements
