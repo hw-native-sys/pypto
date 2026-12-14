@@ -116,6 +116,8 @@ A missing definition produces a linker diagnostic naming the unresolved symbol.
 The source snapshot, compiler versions, options and native-object ABI version
 participate in the binary cache identity.
 
+For A5 VPTO helpers, PyPTO sets the VMI layout search frontier limit to 512 entries per component.
+
 The runtime consumes raw code bytes. This path extracts only `.text`, so the
 linked image must satisfy all of the following:
 
