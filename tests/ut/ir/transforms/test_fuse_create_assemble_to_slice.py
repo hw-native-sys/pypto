@@ -932,14 +932,21 @@ class TestFuseCreateAssembleToSlice:
         ir.assert_structural_equal(after, expected)
 
     @pytest.mark.parametrize("capture_tid", [False, True], ids=["call", "submit"])
-    @pytest.mark.parametrize("scratch_shape", ["[256]", "[8, 8]"], ids=["oversized", "same_type"])
-    def test_spmd_returns_only_live_outputs(self, scratch_shape, capture_tid):
-        """The outlined wrapper drops scratch, but the kernel still writes it (#3824).
+    @pytest.mark.parametrize(
+        ("scratch_shape", "swap"),
+        [("[256]", False), ("[8, 8]", False), ("[8, 8]", True)],
+        ids=["oversized", "same_type", "swapped"],
+    )
+    def test_spmd_projects_only_live_writebacks(self, scratch_shape, swap, capture_tid):
+        """The wrapper returns scratch, but the caller only needs a and b (#3824).
 
         With equal types the wrong mapping also compiles. Check the wrapper's
         return order and the caller's views, including the Submit task ID.
         """
         capture = " as tid" if capture_tid else ""
+        # When write returns b first, b backs ids even though the wrapper
+        # always returns its own parameters in scratch, a, b order.
+        first, second = ("values", "ids") if swap else ("ids", "values")
 
         write = f"""
     @pl.function(type=pl.FunctionType.InCore)
@@ -949,7 +956,7 @@ class TestFuseCreateAssembleToSlice:
         a: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
         b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
     ) -> tuple[pl.Tensor[{scratch_shape}, pl.FP32], pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
-        return scratch, a, b
+        return scratch, {"b, a" if swap else "a, b"}
 """
 
         before = pl.parse_program(f"""
@@ -973,9 +980,9 @@ class Before:
 """)
 
         dispatch = (
-            "(a_out, b_out), tid = pl.spmd_submit(self.main_spmd_0, scratch, a, b, core_num=1)"
+            "results = pl.spmd_submit(self.main_spmd_0, scratch, a, b, core_num=1)"
             if capture_tid
-            else 'a_out, b_out = self.main_spmd_0(scratch, a, b, attrs={"core_num": 1})'
+            else 'results = self.main_spmd_0(scratch, a, b, attrs={"core_num": 1})'
         )
         expected = pl.parse_program(f"""
 @pl.program
@@ -987,9 +994,9 @@ class Expected:
         scratch: pl.Out[pl.Tensor[{scratch_shape}, pl.FP32]],
         a: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
         b: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
-    ) -> tuple[pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
+    ) -> tuple[pl.Tensor[{scratch_shape}, pl.FP32], pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
         scratch_out, a_out, b_out = self.write(scratch, a, b)
-        return a, b
+        return scratch, a, b
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(
@@ -997,13 +1004,65 @@ class Expected:
         ids: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
         values: pl.Out[pl.Tensor[[8, 8], pl.FP32]],
     ) -> tuple[pl.Tensor[[8, 8], pl.FP32], pl.Tensor[[8, 8], pl.FP32]]:
-        a = pl.slice(ids, [8, 8], [0, 0])
-        b = pl.slice(values, [8, 8], [0, 0])
+        a = pl.slice({first}, [8, 8], [0, 0])
+        b = pl.slice({second}, [8, 8], [0, 0])
         scratch = pl.create_tensor({scratch_shape}, dtype=pl.FP32)
         {dispatch}
+        a_out = results[1]
+        b_out = results[2]
+        {"tid = results[3]" if capture_tid else ""}
         return ids, values
 """)
         ir.assert_structural_equal(_run_prereqs_and_fuse(before), passes.convert_to_ssa()(expected))
+
+    @pytest.mark.parametrize("capture_tid", [False, True], ids=["call", "submit"])
+    def test_partial_writeback_tuple_uses_returned_parameters(self, capture_tid):
+        """A later pass can introduce writable scratch without adding a return (#3824)."""
+        dispatch = (
+            "(a, b), tid = pl.spmd_submit(self.kernel, scratch, a, b, core_num=1)"
+            if capture_tid
+            else "a, b = self.kernel(scratch, a, b)"
+        )
+        signature = """
+    @pl.function(type=pl.FunctionType.Spmd)
+    def kernel(
+        self,
+        scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+        a: pl.Out[pl.Tensor[[8], pl.FP32]],
+        b: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        return a, b
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        ids: pl.Out[pl.Tensor[[8], pl.FP32]],
+        values: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        scratch = pl.create_tensor([8], dtype=pl.FP32)
+"""
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+{signature}
+        a = pl.create_tensor([8], dtype=pl.FP32)
+        b = pl.create_tensor([8], dtype=pl.FP32)
+        {dispatch}
+        ids = pl.assemble(ids, a, [0])
+        values = pl.assemble(values, b, [0])
+        return ids, values
+""")
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+{signature}
+        a = pl.slice(ids, [8], [0])
+        b = pl.slice(values, [8], [0])
+        {dispatch}
+        return ids, values
+""")
+        after = passes.fuse_create_assemble_to_slice()(passes.convert_to_ssa()(before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
 
     def test_tuple_input_and_fresh_result_do_not_alias_writable_arguments(self):
         """Neither a forwarded input nor a fresh result proves a writable buffer root."""

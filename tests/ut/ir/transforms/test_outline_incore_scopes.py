@@ -542,14 +542,13 @@ class TestOutlineIncoreScopes:
     def test_outline_if_phi_writebacks_follow_out_param_order(self):
         """Generated returns and caller projections share Out-param order (#2392).
 
-        The scope first captures ``b`` and then ``a``, while ConvertToSSA sorts
+        The scope captures ``b`` before ``a``, while ConvertToSSA sorts
         the If results lexically as ``a`` then ``b``.  The If's internal order
         may remain lexical, but the generated function boundary must use the
         stable captured-parameter order ``b, a``.
 
-        ``scratch`` is another captured Out parameter but is intentionally not
-        returned, proving that the canonical returned subsequence need not cover
-        every Out parameter.
+        The conditional writes are InOut, so both precede the write-only
+        scratch parameter. The caller skips the trailing scratch slot.
         """
 
         @pl.program
@@ -586,18 +585,18 @@ class TestOutlineIncoreScopes:
         ]
 
         output_params = self._output_params(outlined)
-        assert [param.name_hint.split("__ssa_v")[0] for param in output_params] == ["scratch", "b", "a"]
-        returned_params = output_params[1:]
+        assert [param.name_hint.split("__ssa_v")[0] for param in output_params] == ["b", "a", "scratch"]
         assert [ty.dtype for ty in outlined.return_types if isinstance(ty, ir.TensorType)] == [
             DataType.FP32,
             DataType.INT32,
+            DataType.FP32,
         ]
 
         outlined_returns = [
             stmt for stmt in ir.flatten_to_stmts(outlined.body) if isinstance(stmt, ir.ReturnStmt)
         ]
         assert len(outlined_returns) == 1
-        assert list(outlined_returns[0].value) == returned_params
+        assert list(outlined_returns[0].value) == output_params
 
         call_assign = self._outlined_call(caller, outlined)
         call_type = call_assign.value.type
@@ -1226,9 +1225,9 @@ class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
                 self,
-                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
-                peer: pl.Scalar[pl.INT32],
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
+                peer: pl.Scalar[pl.INT32],
+                dst: pl.InOut[pld.DistributedTensor[[16, 64], pl.FP16]],
             ):
                 _out = pld.tensor.put_async(dst, peer, src, engine=pld.CommEngine.URMA)
 
@@ -1239,7 +1238,7 @@ class Expected:
                 src: pld.DistributedTensor[[16, 64], pl.FP16],
                 peer: pl.Scalar[pl.INT32],
             ):
-                self.main_incore_0(dst, peer, src)
+                self.main_incore_0(src, peer, dst)
 
         Before = passes.convert_to_ssa()(Before)
         Expected = passes.convert_to_ssa()(Expected)
@@ -1288,7 +1287,7 @@ class Expected:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, dst: pl.Out[pl.Tensor[[64], pl.FP32]], src: pl.Tensor[[32], pl.FP32]
+                self, src: pl.Tensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 updated: pl.Tensor[[64], pl.FP32] = pl.assemble(dst, src, [0])
                 return dst
@@ -1300,7 +1299,7 @@ class Expected:
                 src: pl.Tensor[[32], pl.FP32],
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(dst, src)
+                updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(src, dst)
                 return pl.assemble(destination, updated, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -1336,7 +1335,7 @@ class Expected:
         class Expected:
             @pl.function(type=pl.FunctionType.InCore)
             def main_incore_0(
-                self, dst: pl.InOut[pl.Tensor[[64], pl.FP32]], src: pl.Tensor[[32], pl.FP32]
+                self, src: pl.Tensor[[32], pl.FP32], dst: pl.InOut[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
                 head: pl.Tensor[[32], pl.FP32] = pl.tensor.slice(dst, [32], [0], [], [])
                 mixed: pl.Tensor[[32], pl.FP32] = pl.add(head, src)
@@ -1350,7 +1349,7 @@ class Expected:
                 src: pl.Tensor[[32], pl.FP32],
                 destination: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> pl.Tensor[[64], pl.FP32]:
-                updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(dst, src)
+                updated: pl.Tensor[[64], pl.FP32] = self.main_incore_0(src, dst)
                 return pl.assemble(destination, updated, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -4372,6 +4371,47 @@ class Expected:
         After = self._outline(Before)
         ir.assert_structural_equal(After, Expected)
         assert not self._structural_errors(After)
+
+    def test_writable_shape_dependency_precedes_its_input_view(self):
+        """Moving view ahead of state would leave tensor.dim unbound in the signature."""
+
+        @pl.program
+        class Before:
+            @pl.function
+            def main(
+                self, x: pl.Tensor[[8, 32], pl.FP32], state: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+            ) -> pl.Tensor[[8, 32], pl.FP32]:
+                view = pl.tensor.slice(x, [pl.tensor.dim(state, 0), 32], [0, 0])
+                with pl.at(level=pl.Level.CORE_GROUP):
+                    value = pl.load(view, [0, 0], [8, 32])
+                    state = pl.store(value, [0, 0], state)
+                return state
+
+        expected = text_parse("""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main_incore_0(
+        self,
+        state: pl.InOut[pl.Tensor[[8, 32], pl.FP32]],
+        view: pl.Tensor[[pl.tensor.dim(state, 0), 32], pl.FP32],
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        value = pl.load(view, [0, 0], [8, 32])
+        written = pl.store(value, [0, 0], state)
+        stored = written
+        return state
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[8, 32], pl.FP32], state: pl.Out[pl.Tensor[[8, 32], pl.FP32]]
+    ) -> pl.Tensor[[8, 32], pl.FP32]:
+        view = pl.tensor.slice(x, [pl.tensor.dim(state, 0), 32], [0, 0])
+        result = self.main_incore_0(state, view)
+        return result
+""")
+        after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+        ir.assert_structural_equal(after, expected)
+        ir.assert_structural_equal(after, pl.parse_program(after.as_python()))
 
     def test_synthesized_carry_keeps_the_seed_shape(self):
         """A loop carry uses the shape of the view actually passed to the loop."""

@@ -54,6 +54,12 @@ kernel-allocated outputs keep their SSA value. This keeps the
 `ReturnParamsExplicit` invariant so orchestration codegen maps returns to
 args by pointer identity.
 
+The [capture and writeback rules](10-outline_incore_scopes.md) also apply to
+Group and Spmd wrappers. For example, a wrapper that writes `(scratch, a, b)`
+and exports only `a` and `b` returns all three parameters. The caller projects
+slots 1 and 2. A `Submit` places its task ID at slot 3. The unused scratch slot
+requires no caller assignment.
+
 ## Example
 
 **Before**:

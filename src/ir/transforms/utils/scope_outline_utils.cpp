@@ -663,10 +663,10 @@ VarPtr DescriptorBoundSymbol(const ExprPtr& dim) {
  *
  * On SSA input the two agree exactly: no Var is defined twice, so a variable
  * defined inside the body can never also be read ahead of that definition.
- * The traversal order deliberately mirrors ``VarDefUseCollector`` so the
- * derived parameter order is unchanged except that tensors referenced by a
- * captured variable's shape precede that variable. Definitions are recorded
- * after the assigned value is visited, matching ``SSAVerifier``.
+ * The traversal mirrors ``VarDefUseCollector`` for the initial capture order,
+ * with tensors referenced by a captured variable's shape preceding that
+ * variable. Definitions are recorded after the assigned value is visited,
+ * matching ``SSAVerifier``.
  */
 class UpwardExposedUseCollector : public IRVisitor {
  public:
@@ -1495,6 +1495,63 @@ std::string ScopeOutliner::DisambiguateOutlinedName(const std::string& candidate
   return NumericSuffix(candidate);
 }
 
+namespace {
+
+// Keep non-tensor slots fixed and first-use order within each direction. Do
+// this before building the callee, call arguments and index-based attributes.
+void OrderTensorCaptures(std::vector<VarPtr>& inputs, std::vector<ParamDirection>& directions) {
+  std::vector<std::pair<VarPtr, ParamDirection>> ordered;
+  ordered.reserve(inputs.size());
+  std::unordered_set<const Var*> declared;
+  for (auto dir : {ParamDirection::In, ParamDirection::InOut, ParamDirection::Out}) {
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (directions[i] == dir && AsTensorTypeLike(inputs[i]->GetType())) {
+        // A retained tensor.dim(state, ...) in an input annotation can name
+        // a writable capture. Keep the dependency order in that case, since
+        // the printed signature must declare state before its first use.
+        TensorTypeDependencyCollector dependencies;
+        var_collectors::VisitTypeExprFields(dependencies, inputs[i]->GetType());
+        for (const Var* dependency : dependencies.tensors) {
+          if (!declared.count(dependency)) return;
+        }
+        declared.insert(inputs[i].get());
+        ordered.emplace_back(inputs[i], dir);
+      }
+    }
+  }
+  size_t next = 0;
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    if (!AsTensorTypeLike(inputs[i]->GetType())) continue;
+    inputs[i] = ordered[next].first;
+    directions[i] = ordered[next].second;
+    ++next;
+  }
+}
+
+// Complete a non-void writeback signature only when every exported value
+// identifies a distinct writable tensor. A null binding reserves a return
+// slot without creating an unused SSA definition in the caller.
+void CompleteWritebacks(const std::vector<VarPtr>& params, const std::vector<ParamDirection>& directions,
+                        const std::vector<std::optional<size_t>>& return_params, std::vector<ExprPtr>& values,
+                        std::vector<VarPtr>& bindings) {
+  std::vector<VarPtr> by_param(params.size());
+  for (size_t i = 0; i < return_params.size(); ++i) {
+    const auto& index = return_params[i];
+    if (!index || directions[*index] == ParamDirection::In || by_param[*index]) return;
+    by_param[*index] = bindings[i];
+  }
+
+  values.clear();
+  bindings.clear();
+  for (size_t i = 0; i < params.size(); ++i) {
+    if (directions[i] == ParamDirection::In || !AsTensorTypeLike(params[i]->GetType())) continue;
+    values.push_back(params[i]);
+    bindings.push_back(by_param[i]);
+  }
+}
+
+}  // namespace
+
 /**
  * @brief Outline a single scope into a separate function.
  *
@@ -1574,7 +1631,7 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // Deliberately NOT ``var_uses \ var_defs``; see UpwardExposedUseCollector
   // for why that flow-insensitive difference drops a rebound capture.
   //
-  // Iterate in first-read order to preserve the callee's parameter ordering.
+  // First-read order breaks ties between captures with the same direction.
   // var_objects_ is a pure identity symbol table (never rewritten with
   // renames), so obj_it->second is the same Var that appears in the body —
   // input_vars[i].get() is the body pointer, the key used for both the body
@@ -1752,16 +1809,16 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
 
   // Create fresh parameters for the outlined function.
   // Infer param directions from the inner callee when possible (requires program_).
-  std::vector<ParamDirection> inferred_directions =
-      InferParamDirections(input_vars, scope_body, store_output_set);
+  auto input_param_directions = InferParamDirections(input_vars, scope_body, store_output_set);
+  const bool device_scope = outlined_func_type_ == FunctionType::InCore ||
+                            outlined_func_type_ == FunctionType::Group ||
+                            outlined_func_type_ == FunctionType::Spmd;
+  if (device_scope) OrderTensorCaptures(input_vars, input_param_directions);
   std::vector<VarPtr> input_params;
-  std::vector<ParamDirection> input_param_directions;
   std::unordered_map<const Var*, VarPtr> var_substitution_map;
-  for (size_t i = 0; i < input_vars.size(); ++i) {
-    const auto& input_var = input_vars[i];
+  for (const auto& input_var : input_vars) {
     auto param_var = std::make_shared<Var>(input_var->name_hint_, input_var->GetType(), op->span_);
     input_params.push_back(param_var);
-    input_param_directions.push_back(inferred_directions[i]);
     // input_var.get() is the body pointer (var_objects_ is identity), so the
     // substitution reaches the actual use-site in the scope body.
     var_substitution_map[input_var.get()] = param_var;
@@ -1899,29 +1956,26 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
 
   // Build outlined function body (transformed body + return statement).
   //
-  // Return params, not SSA result vars: every tensor output the scope
-  // produces is physically one of the function's params (store targets are
-  // InOut inputs; call results write through Out/InOut args). Returning
-  // the param makes the return->param mapping explicit by pointer identity
-  // so orchestration codegen never re-derives it heuristically (#1702).
+  // Name proven writebacks by parameter identity for orchestration codegen
+  // (#1702). Fresh and unproven results retain their SSA values.
   StmtPtr outlined_body;
   std::vector<TypePtr> return_types;
+  std::vector<VarPtr> result_bindings = std::move(output_vars);
   if (outlined_output_vars.empty()) {
     outlined_body = transformed_body;
   } else {
-    // Trace every generated result in one indexed walk. ConvertToSSA may order
-    // If phis by SSA name while captures stay in first-read order; branch
-    // consensus proves which captured buffer each phi still represents.
+    // Trace every result in one indexed walk. ConvertToSSA may order If phis
+    // by SSA name, so use branch consensus to identify their backing buffers.
     auto return_param_indices = return_lineage::TraceToParamIndicesForOutlining(
         outlined_output_vars, transformed_body, input_params, program_,
         /*trace_if_merges=*/outlined_func_type_ == FunctionType::InCore);
     std::vector<ExprPtr> return_exprs(outlined_output_vars.begin(), outlined_output_vars.end());
-    for (size_t i = 0; i < output_vars.size(); ++i) {
+    for (size_t i = 0; i < result_bindings.size(); ++i) {
       auto& ret = return_exprs[i];
       auto& param_idx = return_param_indices[i];
-      if (store_output_set.count(output_vars[i].get())) {
+      if (store_output_set.count(result_bindings[i].get())) {
         // Store target: also an input, so the param is known directly.
-        auto param_it = input_var_to_idx.find(output_vars[i].get());
+        auto param_it = input_var_to_idx.find(result_bindings[i].get());
         param_idx = param_it == input_var_to_idx.end()
                         ? std::nullopt
                         : std::optional<size_t>(static_cast<size_t>(param_it->second));
@@ -1934,34 +1988,9 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
       ret = input_params[*param_idx];
     }
 
-    // An outlined InCore function and its caller are generated together, so
-    // canonicalize their shared output contract here. Out/InOut parameter
-    // declaration order is the ABI order; SSA phi names and definition order
-    // are not. Stay conservative when any result is fresh, scalar, ambiguous,
-    // or duplicates another result's parameter.
-    bool can_order = outlined_func_type_ == FunctionType::InCore;
-    std::unordered_set<size_t> seen_params;
-    for (const auto& param_idx : return_param_indices) {
-      if (!param_idx || *param_idx >= input_param_directions.size() ||
-          (input_param_directions[*param_idx] != ParamDirection::Out &&
-           input_param_directions[*param_idx] != ParamDirection::InOut) ||
-          !seen_params.insert(*param_idx).second) {
-        can_order = false;
-        break;
-      }
-    }
-    if (can_order) {
-      std::vector<size_t> order(return_exprs.size());
-      for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-      std::stable_sort(order.begin(), order.end(), [&](size_t lhs, size_t rhs) {
-        return return_param_indices[lhs].value() < return_param_indices[rhs].value();
-      });
-      auto reorder = [&](auto& values) {
-        auto original = values;
-        for (size_t i = 0; i < order.size(); ++i) values[i] = original[order[i]];
-      };
-      reorder(output_vars);
-      reorder(return_exprs);
+    if (device_scope) {
+      CompleteWritebacks(input_params, input_param_directions, return_param_indices, return_exprs,
+                         result_bindings);
     }
     return_types.reserve(return_exprs.size());
     for (const auto& ret : return_exprs) return_types.push_back(ret->GetType());
@@ -2389,39 +2418,28 @@ StmtPtr ScopeOutliner::OutlineScope(const ScopeStmtPtr& op,
   // store_target_renames_, so the registration must happen after all
   // resolve_call_site_var calls.
   StmtPtr result;
-  if (scope_task_id_var) {
-    // ``with pl.at(...) as tid:`` always goes through the temp+unpack path
-    // even for ≤1 output: the producer TaskId is an extra trailing element
-    // that needs its own ``TupleGetItem``, and we cannot bind it inline.
-    auto ret_var =
-        std::make_shared<Var>(auto_name::BuildName("ret", "", "tmp", 0), call_return_type, op->span_);
-    std::vector<StmtPtr> stmts;
-    stmts.push_back(std::make_shared<AssignStmt>(ret_var, call_expr, op->span_));
-    for (size_t i = 0; i < output_vars.size(); ++i) {
-      auto tuple_get = std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(i), op->span_);
-      auto output_var = resolve_call_site_var(output_vars[i]);
-      stmts.push_back(std::make_shared<AssignStmt>(output_var, tuple_get, op->span_));
-    }
-    // The TaskId element sits at the flat tuple's trailing position.
-    auto tid_get =
-        std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(output_vars.size()), op->span_);
-    stmts.push_back(std::make_shared<AssignStmt>(scope_task_id_var, tid_get, op->span_));
-    result = std::make_shared<SeqStmts>(stmts, op->span_);
-  } else if (output_vars.empty()) {
+  if (!scope_task_id_var && return_types.empty()) {
     result = std::make_shared<EvalStmt>(call_expr, op->span_);
-  } else if (output_vars.size() == 1) {
-    auto output_var = resolve_call_site_var(output_vars[0]);
+  } else if (!scope_task_id_var && return_types.size() == 1) {
+    auto output_var = resolve_call_site_var(result_bindings.front());
     result = std::make_shared<AssignStmt>(output_var, call_expr, op->span_);
   } else {
-    // Assign call result to a temporary variable, then unpack with TupleGetItem
+    // A single live output can still occupy a nonzero slot. Submit appends
+    // the TaskId after the full signature, including unobserved writebacks.
     auto ret_var =
         std::make_shared<Var>(auto_name::BuildName("ret", "", "tmp", 0), call_return_type, op->span_);
     std::vector<StmtPtr> stmts;
     stmts.push_back(std::make_shared<AssignStmt>(ret_var, call_expr, op->span_));
-    for (size_t i = 0; i < output_vars.size(); ++i) {
+    for (size_t i = 0; i < result_bindings.size(); ++i) {
+      if (!result_bindings[i]) continue;
       auto tuple_get = std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(i), op->span_);
-      auto output_var = resolve_call_site_var(output_vars[i]);
+      auto output_var = resolve_call_site_var(result_bindings[i]);
       stmts.push_back(std::make_shared<AssignStmt>(output_var, tuple_get, op->span_));
+    }
+    if (scope_task_id_var) {
+      auto tid_get =
+          std::make_shared<TupleGetItemExpr>(ret_var, static_cast<int>(return_types.size()), op->span_);
+      stmts.push_back(std::make_shared<AssignStmt>(scope_task_id_var, tid_get, op->span_));
     }
     result = std::make_shared<SeqStmts>(stmts, op->span_);
   }

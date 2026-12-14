@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Scope outputs follow external uses, including when that set is empty."""
+"""Scope result bindings follow external uses, including when that set is empty."""
 
 import pypto.language as pl
 import pytest
@@ -144,7 +144,7 @@ def test_live_write_alias_remains_an_output():
     class Expected:
         @pl.function(type=pl.FunctionType.InCore)
         def kernel(
-            self, dst: pl.Out[pl.Tensor[[16, 32], pl.FP32]], x: pl.Tensor[[16, 32], pl.FP32]
+            self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
         ) -> pl.Tensor[[16, 32], pl.FP32]:
             _updated = pl.assemble(dst, x, [0, 0])
             return dst
@@ -153,7 +153,7 @@ def test_live_write_alias_remains_an_output():
         def main(
             self, x: pl.Tensor[[16, 32], pl.FP32], dst: pl.Out[pl.Tensor[[16, 32], pl.FP32]]
         ) -> pl.Tensor[[16, 32], pl.FP32]:
-            updated = self.kernel(dst, x)
+            updated = self.kernel(x, dst)
             return updated
 
     after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))

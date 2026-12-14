@@ -1473,13 +1473,74 @@ class TestOutlinedReturnParamsExplicit:
         assert isinstance(ret, ir.ReturnStmt)
         return ret
 
-    def test_spmd_wrapper_tuple_destructure_returns_param(self):
-        """Spmd wrapper around a multi-out kernel returns the actual out param.
+    def test_group_orders_tensor_captures_and_projects_live_writebacks(self):
+        """Capture out before x and state, with a scalar between writable slots."""
+        kernels = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(self, out: pl.Out[pl.Tensor[[8], pl.FP32]]) -> pl.Tensor[[8], pl.FP32]:
+        return out
 
-        Mirrors #1702: the kernel writes two InOut + one Out, the scope's only
-        consumed result is the Out (last). The wrapper's return must be its own
-        ``out`` param, not the TupleGetItem SSA alias.
-        """
+    @pl.function(type=pl.FunctionType.InCore)
+    def update(
+        self,
+        x: pl.Tensor[[8], pl.FP32],
+        state: pl.InOut[pl.Tensor[[8], pl.FP32]],
+        n: pl.Scalar[pl.INDEX],
+        scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        return state, scratch
+"""
+        main = """
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        x: pl.Tensor[[8], pl.FP32],
+        n: pl.Scalar[pl.INDEX],
+        state: pl.InOut[pl.Tensor[[8], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        scratch = pl.create_tensor([8], dtype=pl.FP32)
+"""
+        before = pl.parse_program(f"""
+@pl.program
+class Before:
+{kernels}
+{main}
+        with pl.cluster():
+            out = self.write(out)
+            state, scratch = self.update(x, state, n, scratch)
+        return state, out
+""")
+        expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+{kernels}
+    @pl.function(type=pl.FunctionType.Group)
+    def main_cluster_0(
+        self,
+        x: pl.Tensor[[8], pl.FP32],
+        state: pl.InOut[pl.Tensor[[8], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]],
+        n: pl.Scalar[pl.INDEX],
+        scratch: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        out_written = self.write(out)
+        state_written, scratch_written = self.update(x, state, n, scratch)
+        return state, out, scratch
+{main}
+        results = self.main_cluster_0(x, state, out, n, scratch)
+        state = results[0]
+        out = results[1]
+        return state, out
+""")
+        after = passes.outline_cluster_scopes()(passes.convert_to_ssa()(before))
+        ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+        props = passes.IRPropertySet()
+        props.insert(passes.IRProperty.SignatureContractValid)
+        passes.verify_properties(props, after, "OutlineClusterScopes")
+
+    def test_spmd_wrapper_tuple_destructure_returns_param(self):
+        """The caller needs only the last of three same-type writebacks (#1702)."""
 
         @pl.program
         class Before:
@@ -1520,16 +1581,15 @@ class TestOutlinedReturnParamsExplicit:
         assert len(spmd_fns) == 1
         wrapper = spmd_fns[0]
         ret = self._first_return(wrapper)
-        # Bind the projected values once: each `ret.value[i]` access creates a
-        # fresh Python wrapper, so `id()` is only stable on a held reference.
-        ret_values = list(ret.value)
-        params = list(wrapper.params)
-        assert len(ret_values) == 1
-        # Pointer identity with the wrapper's own `out` param (params are
-        # [a, pre, post, out] in first-use order).
-        param_ids = {id(p): p.name_hint for p in params}
-        assert id(ret_values[0]) in param_ids, "wrapper must return a param by identity"
-        assert param_ids[id(ret_values[0])].startswith("out")
+        assert list(ret.value) == list(wrapper.params)[1:]
+        caller = after.get_function("main")
+        assert caller is not None
+        dispatch, projection, result = ir.flatten_to_stmts(caller.body)
+        assert isinstance(dispatch, ir.AssignStmt) and isinstance(dispatch.value, ir.Call)
+        assert isinstance(projection, ir.AssignStmt) and isinstance(projection.value, ir.TupleGetItemExpr)
+        assert projection.value.tuple.same_as(dispatch.var)
+        assert projection.value.index == 2
+        assert isinstance(result, ir.ReturnStmt) and result.value[0].same_as(projection.var)
 
     def test_store_target_output_returns_inout_param(self):
         """A store-target output of a cluster scope returns the InOut param itself."""
