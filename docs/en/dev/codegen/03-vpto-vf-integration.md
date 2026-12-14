@@ -57,7 +57,10 @@ windows on the same receive share that pointer. The emitter checks that planned
 allocations fall outside each captured pipe reservation. The manifest records
 the pointer parameter for each capture in `capture_base_indices` (−1 for a
 scalar) and its displacement in `capture_byte_offsets`. VMI adds the Tile
-view's element origin once at the memory instruction.
+view's element origin once at the memory instruction. For planned local captures
+whose absolute UB byte address is a multiple of 32, PyPTO emits
+`pto.assume_divisible` so PTOAS can prove alignment for masked VMI stores.
+Runtime FIFO slot pointers carry no such assumption.
 
 ## Two synchronization boundaries
 
@@ -216,7 +219,7 @@ synchronization and optimization.
 
 ## Run the complete examples
 
-Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.80
+Build PyPTO and its pinned runtime in the current checkout, select PTOAS v0.81
 or newer, and configure the matching CANN/Bisheng toolchain. Keep runtime pin
 checking enabled. Reserve an idle A5 device before running either command:
 

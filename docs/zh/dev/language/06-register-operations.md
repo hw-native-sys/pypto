@@ -677,4 +677,6 @@ squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 registe
 标量广播、索引生成、位重解释、比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数；
 其他操作和非完整寄存器形状会明确报错。验证器会拒绝含流的 scope 内的 `reg.add`。
 不含流的 scope 继续使用 VMI lowering，
-纯 `squeeze` 也走此路径。后续 PTOAS 提供流式 VMI 后，可以保持用户接口不变。
+纯 `squeeze` 也走此路径。PTOAS v0.81 的 `pto.vmi.compress_store` 需要显式传入元素偏移量，
+每次写入都会刷新。PyPTO 通过循环传递 `!pto.align`，整条流只需在最后刷新一次
+（见 [PTOAS #1785](https://github.com/hw-native-sys/PTOAS/issues/1785)）。

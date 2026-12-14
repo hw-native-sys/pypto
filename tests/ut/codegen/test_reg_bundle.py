@@ -940,6 +940,7 @@ def test_fifo_slice_and_distinct_live_slots_keep_their_physical_bases():
     assert helper.capture_base_indices == [0, 0, 1]
     assert helper.capture_byte_offsets == [512, 0, 0]
     assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    assert "pto.assume_divisible" not in helper.source
     (operands,) = re.findall(rf"func.call @{helper.adapter_symbol}\(([^)]+)\)", bundle.caller_source)
     actuals = operands.split(", ")
     assert actuals[0] == actuals[1] != actuals[2]
@@ -1164,7 +1165,8 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.parameter_effects == ["readwrite"]
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
-    assert helper.source.count("pto.vmi.vload %arg0[") == 2
+    (aligned,) = re.findall(r"(%\w+) = pto.assume_divisible %arg0, 32 : !pto.ptr<f32, ub>", helper.source)
+    assert helper.source.count(f"pto.vmi.vload {aligned}[") == 2
     assert "pto.vmi.vstore" in helper.source
 
 
@@ -1419,6 +1421,29 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
     assert "pto.castptr %arg0 : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
     assert "!pto.vmi.vreg<64xsi32>" in helper.source
     assert helper.parameter_effects == ["read", "read"]
+
+
+@pytest.mark.parametrize("byte_offset", [4, 32])
+def test_vmi_alignment_uses_absolute_capture_address(byte_offset):
+    # A sole capture always has zero relative displacement. That does not
+    # imply alignment for an explicitly addressed input to generate_bundle.
+    builder = IRBuilder()
+    with builder.function("capture_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        value = builder.let(
+            "value",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("storage", byte_offset, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        with builder.reg_scope(SPAN):
+            builder.emit_reg(
+                "loaded", "reg.load", [value, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+    bundle = codegen.PTOCodegen().generate_bundle(ir.Program([f.get_result()], "CaptureAlignment", SPAN))
+    (helper,) = bundle.helpers
+    assert helper.capture_byte_offsets == [0]
+    assert ("pto.assume_divisible %arg0, 32" in helper.source) == (byte_offset == 32)
 
 
 def test_dynamic_physical_capture_address_is_explicitly_rejected():

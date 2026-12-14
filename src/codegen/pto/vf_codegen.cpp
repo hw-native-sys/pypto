@@ -343,6 +343,17 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
                   ", ub>, index -> <" + target + ", ub>");
       address = adjusted;
     }
+    // PTOAS v0.81 needs a 32-byte alignment proof for masked VMI stores.
+    // Only local captures have a known absolute UB byte address. A FIFO
+    // displacement says nothing about the runtime slot's alignment. Leave
+    // TileView origins and per-access offsets to PTOAS's address analysis.
+    constexpr int64_t kVmiAlignment = 32;
+    if (!operands.micro && capture.received.empty() && capture.offset % kVmiAlignment == 0) {
+      auto aligned = helper.NewNamedTemp("aligned_capture");
+      helper.Emit(aligned + " = pto.assume_divisible " + address + ", " + std::to_string(kVmiAlignment) +
+                  " : !pto.ptr<" + target + ", ub>");
+      address = aligned;
+    }
     addresses.push_back(address);
   }
   for (const auto& call : operands.memory) {

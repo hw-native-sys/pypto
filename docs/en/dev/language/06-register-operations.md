@@ -350,7 +350,10 @@ scalar broadcast, index generation, reinterpretation, comparisons, selection,
 squeeze, and mask generation, logic and prefix counts. Other operations or
 partial register shapes are diagnosed. The verifier rejects `reg.add` anywhere in a scope containing a
 stream. Scopes without streams retain ordinary VMI lowering, including
-pure `squeeze`. Future PTOAS stream-aware VMI can preserve this public API.
+pure `squeeze`. In PTOAS v0.81, `pto.vmi.compress_store` takes an explicit
+element offset and flushes each write. PyPTO carries `!pto.align` across
+iterations so the stream needs only one final flush (see
+[PTOAS #1785](https://github.com/hw-native-sys/PTOAS/issues/1785)).
 
 ## Vector and mask generators
 

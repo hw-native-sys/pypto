@@ -50,7 +50,9 @@ VF 根据 AIV 调用点的实际参数绑定存储。规划的 Tile 共用捕获
 同一接收值上连续、偏移已知的窗口共用该指针。编译器检查局部规划的分配与所捕获
 FIFO 的预留区互不重叠。manifest 的 `capture_base_indices` 记录各捕获项使用的
 指针形参序号（标量为 −1），`capture_byte_offsets` 记录相对该指针的字节偏移。
-VMI 在具体访存指令上再计入一次 Tile view 的元素起点。
+VMI 在具体访存指令上再计入一次 Tile view 的元素起点。若局部捕获项经规划后的 UB
+绝对字节地址是 32 的倍数，PyPTO 会生成 `pto.assume_divisible`，供 PTOAS 验证带掩码
+VMI 写入的对齐要求。运行时 FIFO 槽位指针没有此假设。
 
 ## 两层同步边界
 
@@ -183,7 +185,7 @@ LLVM 计数器、不插入内存屏障，也不增加链接后指令校验。后
 
 ## 运行完整示例
 
-在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.80 或更新版本，
+在当前 checkout 构建 PyPTO 及其固定版本 runtime，选择 PTOAS v0.81 或更新版本，
 配置匹配的 CANN/Bisheng 工具链，保持 runtime pin 检查开启。先预约空闲 A5 设备，
 再运行以下命令：
 
