@@ -257,7 +257,7 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | -------- | ---------- | ------ | ----- |
 | `compare(lhs, rhs, seed, *, predicate)` | 在必需的 `seed` 控制下比较同类型向量；`predicate` 指定比较关系。 | 与输入同 lane 的 BOOL MaskReg | `C` |
 | `compares(value, scalar, seed, *, predicate)` | 在必需的 `seed` 控制下，将每个 lane 与同 dtype 的 `scalar` 比较。 | 与输入同 lane 的 BOOL MaskReg | `C` |
-| `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。true/false 向量 dtype 和 lane 数必须相同。 | VecReg | `F + I` 及 BF16 |
+| `select(mask, true_value, false_value)` | `mask[i]` 为 true 时取 `true_value[i]`，否则取 `false_value[i]`。至少一个分支为 VecReg。标量分支按向量的 dtype 和 lane 数广播。 | VecReg | `F + I` 及 BF16 |
 | `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量；运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
 | `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
@@ -269,9 +269,27 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
 掩码最后一位不计入任何输出 lane。该操作也支持含 squeeze-store 流的 RegScope。
 
+在 `pl.reg_scope()` 中，中缀比较生成覆盖所有 lane 的 MaskReg。使用 `&`、`|`、`^`、`~` 组合掩码。
+算术运算（`+`、`-`、`*`、`/` 和一元 `-`）遵循相应寄存器算子的 dtype 限制。二元算术任一侧的标量按向量的 lane 数广播。
+两个向量的 dtype 和 lane 数必须一致。字面量按向量 dtype 构造，整数向量要求整数字面量。
+运行时 Scalar 的 dtype 必须与向量一致。
+
+```python
+with pl.reg_scope():
+    v = pl.reg.load(src, lanes=128)
+    shifted = pl.select(v > threshold, v - threshold, 0.0)
+    positive = pl.select(v < 0.0, 0.0, v)
+    clamped = pl.select(v < lower, lower, pl.select(v > upper, upper, v))
+```
+
+对 FP16、BF16、FP32，`==`、`<`、`<=`、`>`、`>=` 分别使用 `oeq`、`olt`、`ole`、`ogt`、`oge`。
+若任一操作数为 NaN，这些比较均返回 false。浮点 `!=` 对 `oeq` 的结果取反，因此遇到 NaN 返回 true。
+在向量与向量、向量与标量两种比较中，PTOAS 0.80 都将显式 `ne` 和 `one` 降为同一条 HIVM 比较指令。
+整数中缀比较使用 `eq`、`ne`、`lt`、`le`、`gt`、`ge`。
+
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
-`"ole"`、`"ogt"` 和 `"oge"`。任一操作数为 NaN 时，有序谓词返回 false。
+`"ole"`、`"ogt"` 和 `"oge"`。
 seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
 predication mask 或 `pmode`；`select` 使用两个值操作数，mask 表示选择条件，
 不是非激活 lane 处理策略。
