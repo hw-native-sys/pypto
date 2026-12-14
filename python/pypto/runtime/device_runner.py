@@ -914,12 +914,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         )
 
     from .worker import ChipWorker as _PyptoWorker  # noqa: PLC0415
-    from .worker import (  # noqa: PLC0415
-        _device_init_lock,
-        evict_session_worker_lease,
-        notify_leased_dispatch_failed,
-        notify_leased_dispatch_succeeded,
-    )
+    from .worker import _device_init_lock  # noqa: PLC0415
 
     cfg = CallConfig()
     if aicpu_thread_num is not None:
@@ -942,29 +937,19 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         _apply_ring_overrides(cfg, config)
 
     env = runtime_env or {}
-    allow_lease = not (any_dfx or bool(env))
-    if not allow_lease:
-        evict_session_worker_lease()
     active = _PyptoWorker.current(
         level=level,
         platform=platform,
         device_id=device_id,
         runtime=runtime_name,
         require_sdma=enable_sdma,
-        allow_session_lease=allow_lease,
-        callable_id=id(chip_callable),
     )
     with _temporary_env(env):
         if active is not None:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
-            try:
-                wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
-                active._run_chip(chip_callable, wire_args, cfg)
-            except BaseException:
-                notify_leased_dispatch_failed(active)
-                raise
-            notify_leased_dispatch_succeeded(active)
+            wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
+            active._run_chip(chip_callable, wire_args, cfg)
             return
         # The one-shot path opens its own device context, so it takes the same
         # lock ChipWorker.init() does -- see _device_init_lock's rationale.

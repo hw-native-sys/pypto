@@ -1607,9 +1607,14 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     set_current_item_platform(item_platform)
     set_current_item_dfx(item_dfx)
     set_current_item_compile(_resolve_item_compile(item, item.config))
+    callspec = getattr(item, "callspec", None)
+    has_declared = bool(callspec and "_st_case" in callspec.params)
+    fixture_names = getattr(item, "fixturenames", None)
+    uses_harness_runner = has_declared or (fixture_names is not None and "test_runner" in fixture_names)
     worker_lease.prepare_item_worker_lease(
         suppress_lease=(
-            item_dfx.any()
+            not uses_harness_runner
+            or item_dfx.any()
             or item_platform.endswith("sim")
             or item.get_closest_marker("multi_card") is not None
             or item.get_closest_marker("isolated_process") is not None

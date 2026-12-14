@@ -99,9 +99,6 @@ class _ProcessKernelState:
                 return self._worker
             if self.state is not KernelState.UNINITIALIZED:
                 self._require_ready()
-            from pypto.runtime.worker import evict_session_worker_lease  # noqa: PLC0415
-
-            evict_session_worker_lease()
             claim_kernel_mode()
             self.config = config
             self._initializing_thread = threading.current_thread()

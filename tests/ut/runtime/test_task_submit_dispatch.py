@@ -19,16 +19,18 @@ that dir to ``sys.path`` so this device-free unit test can import it directly.
 """
 
 import dataclasses
+import gc
 import importlib
 import json
 import os
 import queue
 import subprocess
 import sys
+import weakref
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import yaml
@@ -898,6 +900,155 @@ def test_classify_rc1_with_output_no_marker_is_marker_missing():
     err = test_runner._classify_task_submit_failure(1, "ImportError: boom", "traceback")
     assert "without a result marker" in err
     assert "queue wait timed out" not in err
+
+
+class _BoxedCallable:
+    """Weakref-capable stand-in for a native ``ChipCallable``."""
+
+
+class TestSessionWorkerLease:
+    """Verify ExitStack-based worker-session ``ChipWorker`` reuse, rotation, retention, and eviction."""
+
+    @pytest.fixture
+    def lease_mod(self):
+        mod = importlib.import_module("harness.worker_lease")
+        try:
+            yield mod
+        finally:
+            mod.shutdown_worker_lease()
+
+    def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
+        from pypto.runtime import ChipWorker  # noqa: PLC0415
+
+        impls: list[SimpleNamespace] = []
+
+        def make_impl(**kwargs):
+            state: dict[str, int] = {"inits": 0, "closes": 0, "runs": 0}
+            impl = SimpleNamespace(
+                kwargs=kwargs,
+                state=state,
+                init=lambda **_ikw: state.__setitem__("inits", state["inits"] + 1),
+                register=lambda _cc: object(),
+                run=lambda *_a: state.__setitem__("runs", state["runs"] + 1),
+                unregister=lambda _cid: None,
+                close=lambda: state.__setitem__("closes", state["closes"] + 1),
+                check_exports_retired=lambda: None,
+            )
+            impls.append(impl)
+            return impl
+
+        next_runtime = "tensormap_and_ringbuffer"
+        next_sdma = False
+        should_fail = False
+        seen_active: list[ChipWorker | None] = []
+
+        def fake_reconstruct(_wd, _plat):
+            return _BoxedCallable(), next_runtime, next_sdma
+
+        def fake_run_on_device(_wd, plat, dev, cc, rt, sdma, *, dfx, validate):
+            del _wd, validate
+            if dfx.any():
+                seen_active.append(None)
+                return
+            active = ChipWorker.current(
+                level=2,
+                platform=plat,
+                device_id=dev,
+                runtime=rt,
+                require_sdma=sdma,
+            )
+            assert active is not None, "ExitStack lease must publish ChipWorker to ChipWorker.current()"
+            seen_active.append(active)
+            if should_fail:
+                raise RuntimeError("device error 507901")
+            active._run_chip(cc, MagicMock(), MagicMock())
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        with (
+            patch("pypto.runtime.worker._SimplerWorker", side_effect=make_impl),
+            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
+            patch.object(
+                execute_artifact, "_reconstruct_artifact", side_effect=fake_reconstruct
+            ) as recon_mock,
+            patch.object(execute_artifact, "_run_on_device", side_effect=fake_run_on_device) as run_mock,
+            patch.object(
+                execute_artifact,
+                "_execute_golden_case",
+                side_effect=lambda *_a, **_kw: None,
+            ),
+        ):
+            # 1) Item 1 & Item 2 reuse the same ChipWorker and retain strong callable refs across GC.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            ref1 = weakref.ref(mgr._live_callables[0])
+            lease_mod.finish_item_worker_lease()
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert ref1() is not None
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 1}
+
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 2}
+            assert seen_active[0] is seen_active[1]
+
+            # 2) Item 3 hits max_dispatches=2 -> rotates at item boundary and releases old callables.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert impls[0].state["closes"] == 1 and mgr.rotation_count == 1
+            assert ref1() is None, "rotation must release retained callables after worker close"
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 2 and impls[1].state["inits"] == 1
+
+            # 3) SDMA upgrade (False -> True) rotates cleanly without raising RuntimeError.
+            next_sdma = True
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 3 and impls[1].state["closes"] == 1
+            assert impls[2].kwargs["enable_sdma"] is True
+
+            # 4) Runtime switch rotates cleanly on the same card.
+            next_runtime = "host_build_graph"
+            next_sdma = False
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 4 and impls[2].state["closes"] == 1
+            assert impls[3].kwargs["runtime"] == "host_build_graph"
+
+            # 5) Execution failure immediately evicts the poisoned worker and pops _ACTIVE_WORKERS.
+            should_fail = True
+            with pytest.raises(RuntimeError, match="507901"):
+                lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            should_fail = False
+            assert mgr.active_worker is None and impls[3].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+
+            # 6) Suppressed items (non-runner / multi_card / DFX) evict before item setup.
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 5 and mgr.active_worker is not None
+            lease_mod.prepare_item_worker_lease(suppress_lease=True)
+            assert mgr.active_worker is None and impls[4].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+            lease_mod.finish_item_worker_lease()
 
 
 if __name__ == "__main__":

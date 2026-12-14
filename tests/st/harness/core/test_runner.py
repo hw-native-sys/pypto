@@ -1778,6 +1778,9 @@ def configure_session_defaults(session_platform: str, memory_planner: MemoryPlan
 
 def quiesce_pipeline_before_fork() -> None:
     """Drain background compile and execute tasks in the owning parent before ``os.fork()``."""
+    from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+    evict_worker_lease()
     if _pipeline_pid != os.getpid():
         return
     if _compile_futures:
@@ -1849,6 +1852,9 @@ def cleanup_inline_exec_dirs() -> None:
 def shutdown_pipeline() -> None:
     """Tear down compile/execute pools; called from ``pytest_sessionfinish``."""
     global _execute_pool, _compile_pools, _pipeline_pid, _submitter_thread  # noqa: PLW0603
+    from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+    evict_worker_lease()
     if _pipeline_pid is None or os.getpid() == _pipeline_pid:
         for pool in _compile_pools:
             pool.shutdown(wait=False, cancel_futures=True)
@@ -2069,7 +2075,7 @@ class TestRunner:
         await_batches: bool,
     ) -> RunResult:
         """Execute an already-compiled Stage 1 artifact directly without parent pools."""
-        from pypto.runtime.execute_artifact import execute_artifact_dir  # noqa: PLC0415
+        from harness.worker_lease import execute_artifact_with_lease  # noqa: PLC0415
 
         start = time.monotonic()
         _last_device["value"] = self.config.device_id
@@ -2100,7 +2106,7 @@ class TestRunner:
                         execution_time=time.monotonic() - start,
                     )
             else:
-                execute_artifact_dir(
+                execute_artifact_with_lease(
                     exec_dir,
                     artifact.resolved_platform,
                     self.config.device_id,
@@ -2121,7 +2127,7 @@ class TestRunner:
     def _run_prepared(
         self, case: PTOTestCase, key: str, platform: str, dfx: DfxOptions | None = None
     ) -> RunResult:
-        from pypto.runtime.execute_artifact import execute_artifact_dir  # noqa: PLC0415
+        from harness.worker_lease import execute_artifact_with_lease  # noqa: PLC0415
 
         start = time.monotonic()
         _last_device["value"] = self.config.device_id
@@ -2148,7 +2154,7 @@ class TestRunner:
                     if _dfx_run_tag(eff_dfx) and outputs.is_dir():
                         archive = Path(tempfile.mkdtemp(prefix="previous-", dir=exec_dir))
                         outputs.rename(archive / outputs.name)
-                    execute_artifact_dir(
+                    execute_artifact_with_lease(
                         exec_dir, platform, self.config.device_id, dfx=eff_dfx, validate=False
                     )
                     if session_id:
