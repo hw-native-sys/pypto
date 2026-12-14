@@ -31,7 +31,6 @@
 #include "pypto/ir/transforms/passes.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/mutable_copy.h"
-#include "pypto/ir/transforms/utils/op_predicates.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
 
@@ -48,7 +47,9 @@ class PollLoadFinder : public IRVisitor {
   void VisitExpr_(const VarPtr&) override {}
   void VisitExpr_(const IterArgPtr&) override {}
   void VisitExpr_(const CallPtr& call) override {
-    if (op_predicates::IsDCacheBypassRead(call)) found = true;
+    // A cached read also observes the loop-carried descriptor on each test.
+    // Hoisting it would hide a stale read after a bypass write in the body.
+    if (IsOp(call, "tensor.read")) found = true;
     if (!found) IRVisitor::VisitExpr_(call);
   }
 };

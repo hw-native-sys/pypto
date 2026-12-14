@@ -46,6 +46,17 @@ A5 `HOST_BUILD_GRAPH` 对可能使用本核标量 D-cache 的 kernel 还会在�
 `system.fence` 降为 `pto.fence.barrier_all #pto.fence_scope<gm>` —— 带 DDR 可见性的 GM
 屏障，强于裸的 `pto.barrier <PIPE_ALL>`。
 
+## 标量读取旧值检查
+
+完成 kernel 拆分并插入缓存维护指令后，pass 检查每个函数式 InCore kernel 中保留的标量 GM 访问。
+若先通过缓存执行 `tensor.read`，再用 `DCACHE_BYPASS` 执行 `tensor.write` 写入同一地址，
+随后通过缓存再次读取时可能读到旧值，此时编译器会报错。在同一个 kernel 的多个 `pl.split_aiv`
+区域之间，每个 AIV 核各自保留缓存访问记录。
+
+检查器通过写操作返回的别名、循环携带的值和视图，匹配底层张量与字节偏移。不同分支分别创建的
+视图若指向同一张量的同一起始地址，也能匹配。遇到不透明调用时，检查器清除此前的访问记录。
+读写策略和缓存失效操作见[缓存策略](../language/05-cache-policy.md)。
+
 ## 在 `system.syncall` 处跨核发布数据
 
 硬屏障和软屏障均可用于核间 GM 数据交接。仅 AIV、仅 AIC 以及 AIC/AIV 混合参与时均采用相同规则。
@@ -73,7 +84,7 @@ A5 上的 `pld.tile.put_async` 读取本地 GM 源（包括窗口支持的源）
 发布和信号等待的结构遍历插入以下标记。
 
 - **每个本地发布写之后** —— 写入 window-bound 目标的 `tile.store` 或 `tensor.write`，
-  或写入 window-bound 本地目标的 `get`：一条覆盖整张量的**区域** `system.cacheinvalid`，
+  或写入 window-bound 本地目标的 `get`，插入一条以目标基址为起点的**区域** `system.cacheinvalid`，
   **紧跟一条 `system.fence`**；
 - **每个远端发布写之后** —— `remote_store` / `put`：只插一条 `system.fence`；
 - **每个不透明发布写之后** —— 一个 `Submit`，或对未注册用户函数（其函数体不在本 pass 内分析,
@@ -133,9 +144,8 @@ notify 为何无需标记、fence 为何落在写：ptoas 把所需的释放 fen
 0.50 期间，发布侧的区域 `cacheinvalid` 压根没有生成任何调用（`hw-native-sys/PTOAS#995`），
 从未到达设备，而分布式测试套件全程保持绿色。
 
-区域 cacheinvalid 目前覆盖**整个目标张量**（以全 `0` offset 覆盖完整 shape），复用类型的
-dim 表达式。收窄为精确写入子区域（写自身的 `(shapes, offsets)` 就在写入点旁边）是后续
-升级项。
+插入的区域 `cacheinvalid` 使用目标张量的完整形状和全零偏移。无论形状多大，
+该指令只使基址所在的缓存行失效。
 
 ### 标记落在写 / wait / notify 所在处（必在作用域内）
 

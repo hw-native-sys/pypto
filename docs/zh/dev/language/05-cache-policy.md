@@ -372,6 +372,15 @@ A5 使用 CachePolicy 接口，由后端转换为 ISA 缓存控制模式。
 标量 GM 访问指定 `cache=pl.CachePolicy.DCACHE_BYPASS` 时，读操作生成 `pto.ld_dev`，写操作生成 `pto.st_dev`。
 省略 `cache` 或指定 `CachePolicy.DEFAULT` 时，分别生成 `pto.load` 和 `pto.store`。这两条设备指令不指定 L2 策略。跨核轮询仍需显式保证访存顺序。
 
+普通读可能在 DCache 中留下副本。旁路写同一元素会更新 GM，但缓存副本可能仍是旧值。
+[InsertCommFence](../passes/57-insert_comm_fence.md) 在降级后的单个 kernel 内检查这一序列。
+若同一核随后通过缓存再次读取该元素，编译器会报错。仅加 fence 无法使缓存副本失效。
+
+核内私有数据可统一使用普通读写。共享标志可统一使用旁路读写，并用 GM fence 保证有依赖的访存顺序。
+混用两种策略时，对于 `a[i]`，检查器认可 `pl.system.cacheinvalid(a, [1], [i])` 后接
+`pl.system.fence()`，也认可全缓存失效后接 fence。定点失效请指定同一地址。区域失效只作用于
+起始地址所在的缓存行，而张量基址可能未按缓存行对齐。
+
 在 AIC 和 AIV kernel 中，`pl.tensor.read(tensor, indices, cache=pl.CachePolicy.DCACHE_BYPASS)` 从 GM 读取一个元素，
 返回与元素同类型的标量。`pl.tensor.write(tensor, indices, value, cache=pl.CachePolicy.DCACHE_BYPASS)` 写入一个元素，
 返回与目标张量共享存储的张量。两者都支持 8、16、32、64 位有符号和无符号整数。
