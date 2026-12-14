@@ -1331,28 +1331,6 @@ void DistributedCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
 void DistributedCodegen::VisitExpr_(const ir::CallPtr& op) {
   INTERNAL_CHECK(op != nullptr) << "Internal error: null Call";
 
-  if (ir::IsOp(op, "pld.system.nranks")) {
-    std::vector<size_t> external_args;
-    current_expr_value_ =
-        ResolveCommCtxArg(op->args_.at(0), ResolveRankExpr(op), op->span_, external_args, true);
-    return;
-  }
-  if (ir::IsOp(op, "pld.system.register_ccu")) {
-    auto allocation = ir::AsVarLike(op->args_.at(0));
-    const auto domain = allocation_domains_.find(allocation.get());
-    CHECK_SPAN(domain != allocation_domains_.end(), op->span_)
-        << "register_ccu requires an allocation token in a live domain";
-    const auto callable = op->GetKwarg<std::string>("chip_callee");
-    auto def = ccu_definitions_.find({callable, op->GetKwarg<std::string>("callee")});
-    CHECK_SPAN(def != ccu_definitions_.end(), op->span_)
-        << "register_ccu requires the consuming CHIP callable's generated CCU table";
-    const auto device = ResolveRankExpr(op);
-    INTERNAL_CHECK_SPAN(!device.empty(), op->span_) << "CCU registration requires an explicit device";
-    current_expr_value_ = HandleVarForScope(domain->second) + ".get_or_register_ccu(callables[\"" + callable +
-                          "\"], ccu_id=" + std::to_string(def->second) + ", worker=" + device + ")";
-    return;
-  }
-
   // Check if callee is a GlobalVar (program function reference)
   if (auto gv = std::dynamic_pointer_cast<const ir::GlobalVar>(op->op_)) {
     auto callee = program_->GetFunction(gv->name_);
@@ -2225,6 +2203,18 @@ std::string DistributedCodegen::DataTypeToSimplerEnum(const DataType& dtype) {
   if (dtype == DataType::BOOL) return "BOOL";
   CHECK(false) << "Unsupported DistributedTensor dtype for simpler.DataType mapping: " << dtype.ToString();
   return "FLOAT32";
+}
+
+std::pair<std::string, int> DistributedCodegen::ResolveCcuRegistration(const ir::CallPtr& call,
+                                                                       const std::string& chip_callee) const {
+  const auto allocation = ir::AsVarLike(call->args_.at(0));
+  const auto domain = allocation_domains_.find(allocation.get());
+  CHECK_SPAN(domain != allocation_domains_.end(), call->span_)
+      << "register_ccu requires an allocation token in a live domain";
+  const auto def = ccu_definitions_.find({chip_callee, call->GetKwarg<std::string>("callee")});
+  CHECK_SPAN(def != ccu_definitions_.end(), call->span_)
+      << "register_ccu requires the consuming CHIP callable's generated CCU table";
+  return {HandleVarForScope(domain->second), def->second};
 }
 
 std::string DistributedCodegen::ResolveRankExpr(const ir::CallPtr& call) const {

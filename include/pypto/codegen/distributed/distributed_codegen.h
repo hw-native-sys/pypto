@@ -104,6 +104,10 @@ class DistributedCodegen : public CodegenBase {
   /// Resolve a dispatch call's ``device=`` attr to a Python rank expression.
   [[nodiscard]] std::string ResolveRankExpr(const ir::CallPtr& call) const;
 
+  /// Return the live domain handle and the CCU ID in the consuming CHIP callable's table.
+  [[nodiscard]] std::pair<std::string, int> ResolveCcuRegistration(const ir::CallPtr& call,
+                                                                   const std::string& chip_callee) const;
+
   /// Lower a ``CommCtxType`` call argument. get_comm_ctx-derived locals map to
   /// the runtime device_ctx expression for the current dispatch rank.
   /// External HOST contexts contribute their domain to the ordering-token list.
