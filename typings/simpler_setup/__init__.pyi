@@ -14,4 +14,10 @@ simpler_setup ships its own annotations/stubs.
 
 from .kernel_compiler import KernelCompiler
 
-__all__ = ["KernelCompiler"]
+class ExtractedText(bytes):
+    @property
+    def alignment(self) -> int: ...
+
+def extract_text_section(obj_input: bytes) -> ExtractedText: ...
+
+__all__ = ["ExtractedText", "KernelCompiler", "extract_text_section"]

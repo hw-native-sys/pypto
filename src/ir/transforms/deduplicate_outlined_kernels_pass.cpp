@@ -467,10 +467,6 @@ ProgramPtr Deduplicate(const ProgramPtr& program) {
       // beyond the two call-like kinds collected today.
       if (!call && !submit) return false;
       const auto& args = call ? call->args_ : submit->args_;
-      // Runtime-synthesized Submit outputs still read the callee's parameter
-      // shapes directly. A local proof cannot transport those bindings into
-      // codegen, so shape-distinct aliases must supply every output explicitly.
-      if (args.size() != info.at(name).function->params_.size()) return false;
       CallShapeMap binding;
       // Use the same per-call cap as lowering, within the global search budget.
       size_t remaining = std::min(site_budget, kCallShapeBudget);

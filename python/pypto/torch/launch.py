@@ -26,7 +26,14 @@ def _load_native() -> Any:
             "Torch kernel initialization requires the optional pypto._torch_npu adapter; "
             "build with PYPTO_BUILD_TORCH_NPU=ON and matching torch/torch_npu/CANN"
         ) from exc
-    for name in ("check_call", "borrow_context", "bind_context", "framework_alive", "retain_until_exit"):
+    for name in (
+        "check_call",
+        "borrow_context",
+        "bind_context",
+        "framework_alive",
+        "retain_until_exit",
+        "StorageLease",
+    ):
         if not callable(getattr(native, name, None)):
             raise NotImplementedError(f"Torch lifecycle adapter requires {name}; rebuild the adapter")
     return native
@@ -131,6 +138,7 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
                     session.synchronize_device,
                 )
                 ticket.capture.retain()
+            arguments.validate_storage(frame)
             native.enqueue(
                 tensors,
                 frame.stream.stream_id,

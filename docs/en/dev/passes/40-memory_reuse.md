@@ -144,6 +144,7 @@ program_optimized = reuse_pass(program)
   | ----- | ---------- | ------------------------------------- |
   | `tile.recip`, `tile.rsqrt` | `not_inplace_safe` | high-precision path reads the input **and** a tmp scratch while writing the output |
   | `tile.row_sum` / `row_max` / `row_min` | `not_inplace_safe` | `TROW*` reads the full input row + tmp scratch while writing the reduced `[M, 1]` output |
+  | `tile.col_sum` (A5, binary) | Output disjoint from `tmp` (operand 1) | `TCOLSUM` reuses the same scratch rows for successive groups of columns. A later group can overwrite earlier sums if `dst` overlaps `tmp`. |
   | `tile.mrgsort_format1` | `not_inplace_safe` | merge-sort intrinsic requires `src != dst` |
   | `tile.move` | `not_inplace_safe` | `TMOV` requires distinct source and destination addresses; baked-address PTO codegen rejects a remaining same-address move rather than silently treating it as a no-op |
   | `tile.rem`, `tile.rems`, `tile.fmod`, `tile.fmods` | `not_inplace_safe` | The remainder kernels write intermediate quotient/remainder state into `dst` while still reading the original dividend; aliasing `dst` with that source corrupts the final correction/subtraction. In addition, A2/A3 `tile.rem` / `tile.rems` codegen rejects a scratch `tmp` MemRef that overlaps any live tile source (the dividend and, for `tile.rem`, the divisor), including overlapping subviews; A5 does not consume that scratch operand |

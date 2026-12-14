@@ -581,6 +581,24 @@ def _layout_diagnostics(program: ir.Program) -> list[passes.Diagnostic]:
     return passes.PropertyVerifierRegistry.verify(properties, program)
 
 
+@pytest.mark.parametrize("submit", [False, True])
+@pytest.mark.parametrize("count", [0, 2])
+def test_type_check_requires_full_positional_coverage(submit, count):
+    tensor = ir.TensorType([16], DataType.FP32)
+    out = ir.Var("out", tensor, _SPAN)
+    kernel = ir.Function("sink", [(out, ir.ParamDirection.Out)], [], ir.ReturnStmt([], _SPAN), _SPAN)
+    arg = ir.Var("arg", tensor, _SPAN)
+    target = ir.GlobalVar("sink")
+    launch = (
+        ir.Submit(target, [arg] * count, [], ir.TupleType([ir.ScalarType(DataType.TASK_ID)]), _SPAN)
+        if submit
+        else ir.Call(target, [arg] * count, ir.UnknownType(), _SPAN)
+    )
+    caller = ir.Function("caller", [arg], [], ir.EvalStmt(launch, _SPAN), _SPAN)
+    (diag,) = _layout_diagnostics(ir.Program([kernel, caller], "program", _SPAN))
+    assert f"expects 1 argument(s), got {count}" in diag.message
+
+
 def test_type_check_rejects_a_plain_call_that_changes_layout():
     """Inside one program both ends read the bytes, so both must agree."""
     diagnostics = _layout_diagnostics(_layout_call_program(device_dispatch=False))
@@ -669,8 +687,8 @@ def test_void_call_checks_packed_fp4_formats_without_inline_functions(
 
 @pytest.mark.parametrize("direction", [ir.ParamDirection.Out, ir.ParamDirection.InOut])
 @pytest.mark.parametrize("actual_dtype", [DataType.FP4E2M1X2, DataType.FP4E1M2X2, DataType.UINT8])
-def test_submit_packed_format_checks_skip_omitted_outputs_before_commctx(direction, actual_dtype):
-    """An omitted output cannot steal a required input or the trailing context argument."""
+def test_submit_packed_format_checks_with_outputs_and_commctx(direction, actual_dtype):
+    """Each packed argument is checked against its positional parameter."""
     e2_type = ir.TensorType([16, 32], DataType.FP4E2M1X2)
     e1_type = ir.TensorType([16, 32], DataType.FP4E1M2X2)
     before = ir.Var("before", e2_type, _SPAN)
@@ -693,12 +711,14 @@ def test_submit_packed_format_checks_skip_omitted_outputs_before_commctx(directi
     actual_context = ir.Var("actual_context", ir.CommCtxType(), _SPAN)
     call = ir.Submit(
         ir.GlobalVar("sink"),
-        [actual, actual_context],
+        [before, actual, after, actual_context],
         [],
         ir.TupleType([ir.ScalarType(DataType.TASK_ID)]),
         _SPAN,
     )
-    caller = ir.Function("caller", [actual, actual_context], [], ir.EvalStmt(call, _SPAN), _SPAN)
+    caller = ir.Function(
+        "caller", [before, actual, after, actual_context], [], ir.EvalStmt(call, _SPAN), _SPAN
+    )
     diagnostics = _layout_diagnostics(ir.Program([callee, caller], "PackedFormats", _SPAN))
     if actual_dtype == DataType.FP4E1M2X2:
         assert diagnostics == []

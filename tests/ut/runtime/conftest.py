@@ -9,12 +9,16 @@
 
 """Shared device-image fixtures independent of the optional toolchain."""
 
+import runpy
 import struct
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 
-def _device_elf(*, entry=0x1000, extra_flags=0, extra_kind=1, extra_size=0, text=b"\x10" * 24):
+def _device_elf(*, alignment=4, entry=0x1000, extra_flags=0, extra_kind=1, extra_size=0, text=b"\x10" * 24):
     """Construct a minimal linked image to exercise loader constraints without CANN."""
     section_offset = (128 + len(text) + extra_size + 7) & ~7
     data = bytearray(section_offset + 256)
@@ -26,7 +30,9 @@ def _device_elf(*, entry=0x1000, extra_flags=0, extra_kind=1, extra_size=0, text
     names = b"\0.shstrtab\0.text\0.extra\0"
     data[64 : 64 + len(names)] = names
     struct.pack_into("<IIQQQQIIQQ", data, section_offset + 64, 1, 3, 0, 0, 64, len(names), 0, 0, 1, 0)
-    struct.pack_into("<IIQQQQIIQQ", data, section_offset + 128, 11, 1, 6, 0x1000, 96, len(text), 0, 0, 4, 0)
+    struct.pack_into(
+        "<IIQQQQIIQQ", data, section_offset + 128, 11, 1, 6, 0x1000, 96, len(text), 0, 0, alignment, 0
+    )
     struct.pack_into(
         "<IIQQQQIIQQ",
         data,
@@ -52,3 +58,12 @@ def _device_elf(*, entry=0x1000, extra_flags=0, extra_kind=1, extra_size=0, text
 def device_elf():
     """Build executable AI Core ELF images with controlled entry and sections."""
     return _device_elf
+
+
+@pytest.fixture
+def simpler_elf(monkeypatch):
+    """Exercise the pinned parser without importing the runtime toolchain or native bindings."""
+    parser = Path(__file__).resolve().parents[3] / "runtime/simpler_setup/elf_parser.py"
+    module = SimpleNamespace(**runpy.run_path(str(parser)))
+    monkeypatch.setitem(sys.modules, "simpler_setup", module)
+    return module

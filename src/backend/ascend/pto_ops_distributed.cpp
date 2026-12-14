@@ -1606,12 +1606,11 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   //
   // ``pld.system.get_comm_ctx(dist_t) -> CommCtxType``: pure SSA alias. No
   // MLIR is emitted; the ctx-ptr arg slot that PTOCodegen's
-  // ``GenerateFunction`` appended for ``dist_t`` (see
-  // ``fs_.dist_tensor_to_ctx`` / ``GetCommCtxSSAFor``) is published as the
-  // current expression value, which the surrounding ``VisitStmt_(AssignStmt)``
-  // then binds to the LHS Var. Downstream ``pld.system.rank(ctx)`` /
-  // ``pld.system.nranks(ctx)`` codegen resolves ``ctx`` via the standard
-  // ``GetExprAsCode(call->args_[0])`` path.
+  // ``GenerateFunction`` appended for ``dist_t`` is obtained through
+  // ``GetCommCtxSSAFor`` and published as the current expression value.
+  // The surrounding ``VisitStmt_(AssignStmt)`` binds it to the LHS Var.
+  // Downstream ``pld.system.rank(ctx)`` / ``pld.system.nranks(ctx)`` codegen
+  // resolves ``ctx`` via the standard ``GetExprAsCode(call->args_[0])`` path.
   reg("pld.system.get_comm_ctx",
       [](const ir::CallPtr& op, codegen::CodegenBase& codegen_base) -> std::string {
         auto& cg = AsPto(codegen_base);

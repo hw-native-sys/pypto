@@ -243,8 +243,7 @@ IR 层，只服务于在该属性建立**之前**运行的那些 pass。
 
 不参与重映射的情形：phi/循环 carry 的重赋值（它重新绑定外层 `if`/循环所拥有的左值）
 保留 `<name> = <src>;` 形式；源在读取者的 C++ 作用域中无效的张量（manual scope 局部
-的源——见下文*跨作用域张量与 `manual_scope`*）保留声明路径；绑定到
-`task_<n>_outs.get_ref(k)` 的运行时分配输出同样保留其 `const ChipTensor&` 绑定。
+的源——见下文*跨作用域张量与 `manual_scope`*）保留声明路径。
 
 在嵌套 runtime scope 中复制已提升的 tensor carry 时,副本仍是独立快照。
 如果源在该 scope 外仍有效,codegen 复用 `EmitMutableTensorCarryDecl` 提升副本声明,

@@ -105,7 +105,7 @@ optional keyword. The callee **must** be written `self.<kernel>` — any other e
 parse error.
 
 Pass every callee parameter explicitly, including `Out` tensors. Allocate temporary outputs with
-`pl.create_tensor(...)`. Omitting a trailing `Out` parameter stops compilation before lowering with `SubmitOmittedOut` (1007).
+`pl.create_tensor(...)`. Omitting a trailing `Out` parameter raises a parser arity error.
 
 The unpacking shapes that work:
 
@@ -127,7 +127,7 @@ single producer TaskId, so the whole fan-out is named as one dependency.
 a, tid = pl.spmd_submit(self.k1, x, out, core_num=8)
 ```
 
-Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises `SubmitOmittedOut` (1007).
+Pass all outputs explicitly to `pl.spmd_submit` as well. Omitting one raises a parser arity error.
 
 `core_num` is a **required keyword** — the positional slots belong to the kernel.
 `sync_start` (default `False`) requires all blocks to launch atomically. `deps=`,
@@ -169,10 +169,8 @@ _received, _ = pl.submit(self.recv_orch, out, dst, signal, device=rank,
                          deps=[send_task])
 ```
 
-Two differences from the L2 form above:
+HOST submissions also require every argument, including writable tensors.
 
-- **Every callee argument is required, including `Out` / `InOut` tensors** — L3 does not
-  allocate output tensors, so nothing can fill an omitted slot.
 - **Only `deps=` is available.** `core_num`, `sync_start`, `allow_early_resolve` and
   `predicate=` have no L3 counterpart and are rejected; `pl.spmd_submit` is likewise not
   available at HOST level.

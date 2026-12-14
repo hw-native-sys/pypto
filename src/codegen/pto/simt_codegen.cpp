@@ -35,6 +35,7 @@
 #include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 
 namespace pypto::codegen {
@@ -289,9 +290,9 @@ void PTOCodegen::VisitExpr_(const ir::TupleGetItemExprPtr& op) {
     INTERNAL_CHECK_SPAN(!ir::IsA<ir::TupleType>(expr->GetType()), expr->span_)
         << "SIMT tuple operands must be resolved before scalar codegen";
     VisitExpr(expr);
-    return {fs_.current_expr_value, {}};
+    return {fs_->core.current_expr_value, {}};
   };
-  fs_.current_expr_value = evaluate(evaluate, op).scalar;
+  fs_->core.current_expr_value = evaluate(evaluate, op).scalar;
 }
 
 std::string PTOCodegen::SimtParameterType(const ir::TypePtr& type) {
@@ -323,15 +324,15 @@ std::string PTOCodegen::GenerateSimtFunction(const ir::FunctionPtr& function) {
   PTOCodegen body(backend_);
   body.inside_simt_function_ = true;
   body.emit_source_loc_ = emit_source_loc_;
-  body.fs_.current_function = function;
-  body.fs_.truncating_floor_div_mod = PrepareScalarFloorDivMod(function->body_, function->params_);
+  body.fs_->core.current_function = function;
+  body.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(function->body_, function->params_);
   body.IncreaseIndent();
   body.IncreaseIndent();
-  body.fs_.constants_indent = body.GetIndent();
+  body.fs_->core.constants_indent = body.GetIndent();
   std::vector<std::string> parameters;
   for (size_t i = 0; i < function->params_.size(); ++i) {
     const auto name = "arg" + std::to_string(i);
-    body.fs_.used_ssa_names.insert(name);
+    body.fs_->core.used_ssa_names.insert(name);
     body.BindVarToMlir(function->params_[i], "%" + name);
     parameters.push_back("%" + name + ": " + SimtParameterType(function->params_[i]->GetType()));
   }
@@ -340,7 +341,7 @@ std::string PTOCodegen::GenerateSimtFunction(const ir::FunctionPtr& function) {
   return "  func.func @" + function->name_ + "(" + Join(parameters) +
          ") attributes {pto.simt_entry, pto.simt_max_threads = " + std::to_string(threads) +
          " : i32, pto.simt_max_regs = " + std::to_string(regs) + " : i32} {\n" +
-         body.fs_.constants_section.str() + body.stream_.str() + "  }\n";
+         body.fs_->core.constants_section.str() + body.stream_.str() + "  }\n";
 }
 
 void PTOCodegen::VisitStmt_(const ir::SimtScopeStmtPtr& scope) {
@@ -393,14 +394,14 @@ void PTOCodegen::VisitStmt_(const ir::SimtLaunchStmtPtr& launch) {
         // Follow IR provenance as well, compressing paths so repeated launches
         // over long alias chains do not repeatedly traverse the same suffix.
         while (var) {
-          const auto alias = fs_.tile_aliases.find(var.get());
-          if (alias == fs_.tile_aliases.end()) break;
+          const auto alias = fs_->tile.tile_aliases.find(var.get());
+          if (alias == fs_->tile.tile_aliases.end()) break;
           aliases.push_back(var.get());
-          INTERNAL_CHECK_SPAN(aliases.size() <= fs_.tile_aliases.size(), launch->span_)
+          INTERNAL_CHECK_SPAN(aliases.size() <= fs_->tile.tile_aliases.size(), launch->span_)
               << "Internal error: cyclic SIMT Tile alias";
           var = alias->second;
         }
-        for (const auto* alias : aliases) fs_.tile_aliases[alias] = var;
+        for (const auto* alias : aliases) fs_->tile.tile_aliases[alias] = var;
         if (var) source = GetExprAsCode(var);
       }
       // A pto.subview retains its parent's pitch, but the specialized slice
@@ -424,7 +425,7 @@ void PTOCodegen::VisitStmt_(const ir::SimtLaunchStmtPtr& launch) {
     auto existing = simt_artifacts_.find(key);
     if (existing == simt_artifacts_.end()) {
       artifact.symbol =
-          "__pypto_simt_" + fs_.current_function->name_ + "_" + std::to_string(vf_helpers_.size());
+          "__pypto_simt_" + fs_->core.current_function->name_ + "_" + std::to_string(vf_helpers_.size());
       artifact.adapter_symbol = artifact.symbol + "_adapter";
       std::vector<std::string> signature, params;
       for (size_t i = 0; i < artifact.parameter_types.size(); ++i) {
@@ -548,12 +549,12 @@ bool PTOCodegen::TryEmitSimtCall(const ir::CallPtr& call) {
     return result;
   };
   auto bind_result = [this, &call, &native_type](const std::string& value) {
-    fs_.current_expr_value = value;
+    fs_->core.current_expr_value = value;
     if (!ir::GetScalarDtype(call).IsUnsignedInt()) return;
     const auto result = NewTemp();
     Emit(result + " = builtin.unrealized_conversion_cast " + value + " : " + native_type(call) + " to " +
          GetExprTypeAnnotation(call));
-    fs_.current_expr_value = result;
+    fs_->core.current_expr_value = result;
   };
   const bool store = ir::IsOp(call, "simt.store");
   const bool atomic =
@@ -604,25 +605,25 @@ bool PTOCodegen::TryEmitSimtCall(const ir::CallPtr& call) {
       const auto value = GetExprAsCode(call->args_[2]);
       Emit(std::string(gm ? "pto.stg " : "pto.store ") + value + ", " + pointer + "[" + offset + "]" +
            policy + " : " + type + ", index, " + element);
-      fs_.current_expr_value.clear();
+      fs_->core.current_expr_value.clear();
     } else {
       const auto result = NewTemp();
       Emit(result + (gm ? " = pto.ldg " : " = pto.load ") + pointer + "[" + offset + "]" + policy + " : " +
            type + ", index -> " + element);
-      fs_.current_expr_value = result;
+      fs_->core.current_expr_value = result;
     }
     return true;
   }
   if (ir::IsOp(call, "simt.syncthreads") || ir::IsOp(call, "simt.threadfence") ||
       ir::IsOp(call, "simt.threadfence_block") || ir::IsOp(call, "simt.trap")) {
     Emit("pto." + call->op_->name_.substr(5));
-    fs_.current_expr_value.clear();
+    fs_->core.current_expr_value.clear();
     return true;
   }
   if (ir::IsOp(call, "simt.assert_")) {
     const auto predicate = GetExprAsCode(call->args_[0]);
     Emit("pto.assert " + predicate + " : i1");
-    fs_.current_expr_value.clear();
+    fs_->core.current_expr_value.clear();
     return true;
   }
   if (ir::IsOp(call, "simt.rem")) {
@@ -638,7 +639,7 @@ bool PTOCodegen::TryEmitSimtCall(const ir::CallPtr& call) {
           }
         },
         [this]() { return NewTemp(); });
-    fs_.current_expr_value = emitter.Generate(lhs, rhs);
+    fs_->core.current_expr_value = emitter.Generate(lhs, rhs);
     return true;
   }
   // Explicit scalar math remains in the SIMT execution domain. Validate names
@@ -765,7 +766,7 @@ bool PTOCodegen::TryEmitSimtCall(const ir::CallPtr& call) {
   }
   const auto result = NewTemp();
   Emit(result + " = " + operation + " : i32");
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
   return true;
 }
 }  // namespace pypto::codegen

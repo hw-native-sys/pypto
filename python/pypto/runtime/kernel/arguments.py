@@ -45,24 +45,26 @@ def _tensor_dtype(dtype: Any) -> Any:
 class _Source:
     buffer: Any
     storage: Any  # Keep the actual allocation owner even if preparation fails.
+    lease: Any
     uses: int = 1
 
 
 class SourcePool:
     """One session's source registrations, shared by all pending calls.
 
-    Buffer.wrap rejects overlapping registrations. Equal storage ranges reuse a
+    Buffer.wrap rejects overlapping registrations. Views of the same owner reuse a
     source even when Tensor views differ; each call takes one lease per storage.
     A failed close keeps both the registration and allocation owner for retry.
     """
 
-    def __init__(self, release_buffer: Callable[[Any], None]) -> None:
+    def __init__(self, release_buffer: Callable[[Any], None], retain: Callable[[Any, int, int], Any]) -> None:
         self._release_buffer = release_buffer
+        self._retain = retain
         self._location: Any = None
         self._sources: dict[tuple[int, int], _Source] = {}
         self._lock = threading.Lock()
 
-    def acquire(self, argument: Any, location: Any, api: Any) -> tuple[tuple[int, int], Any]:
+    def acquire(self, argument: Any, location: Any, api: Any) -> tuple[tuple[int, int], _Source]:
         meta = argument.metadata
         key = (meta.storage_ptr, meta.storage_nbytes)
         with self._lock:
@@ -72,11 +74,14 @@ class SourcePool:
                 raise ValueError("Borrowed sources belong to a different Worker location")
             source = self._sources.get(key)
             if source is None:
+                lease = self._retain(argument.storage, *key)
                 buffer = api.Buffer.wrap(address=key[0], nbytes=key[1], location=location)
-                source = self._sources[key] = _Source(buffer, argument.storage)
+                source = self._sources[key] = _Source(buffer, argument.storage, lease)
             else:
+                if source.storage is not argument.storage:
+                    raise ValueError("Distinct Torch storage owners share a borrowed range")
                 source.uses += 1
-            return key, source.buffer
+            return key, source
 
     def release(self, key: tuple[int, int]) -> None:
         with self._lock:
@@ -100,10 +105,9 @@ class BorrowedArguments:
 
     def __init__(self, frame: Any, pool: SourcePool, location: Any) -> None:
         self._pool = pool
-        self._keys: list[tuple[int, int]] = []
         api = _load_api()
         self.task_args = api.TaskArgs()
-        sources: dict[tuple[int, int], Any] = {}
+        self._sources: dict[tuple[int, int], _Source] = {}
         tags = {
             ParamDirection.In: api.TensorArgType.INPUT,
             ParamDirection.Out: api.TensorArgType.OUTPUT_EXISTING,
@@ -115,16 +119,17 @@ class BorrowedArguments:
             for argument in frame.tensors:
                 meta = argument.metadata
                 key = (meta.storage_ptr, meta.storage_nbytes)
-                if key not in sources:
+                if key not in self._sources:
                     key, source = pool.acquire(argument, location, api)
-                    self._keys.append(key)
-                    sources[key] = source
+                    self._sources[key] = source
+                elif self._sources[key].storage is not argument.storage:
+                    raise ValueError("Distinct Torch storage owners share a borrowed range")
                 shape, strides = meta.shape, meta.strides
                 if meta.format == 29:
                     shape = tuple(block_nz_shape(shape, argument.tensor.dtype))
                     strides = tuple(math.prod(shape[i + 1 :]) for i in range(len(shape)))
                 view = api.Tensor(
-                    sources[key],
+                    self._sources[key].buffer,
                     shapes=shape,
                     strides=strides,
                     dtype=_tensor_dtype(argument.tensor.dtype),
@@ -139,7 +144,13 @@ class BorrowedArguments:
             self.release()
             raise
 
+    def validate_storage(self, frame: Any) -> None:
+        for argument in frame.tensors:
+            meta = argument.metadata
+            source = self._sources[meta.storage_ptr, meta.storage_nbytes]
+            source.lease.validate(argument.tensor, meta.data_ptr)
+
     def release(self) -> None:
-        while self._keys:
-            self._pool.release(self._keys[-1])
-            self._keys.pop()
+        for key in reversed(tuple(self._sources)):
+            self._pool.release(key)
+            del self._sources[key]

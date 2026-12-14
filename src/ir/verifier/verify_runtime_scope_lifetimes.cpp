@@ -40,18 +40,14 @@ namespace pypto::ir {
 namespace {
 
 using ReturnSlots = std::vector<std::optional<size_t>>;
-struct CalleeLayout {
-  ReturnSlots returns;
-  size_t trailing_contexts;
-};
-using CalleeSlots = std::unordered_map<std::string, CalleeLayout>;
+using CalleeSlots = std::unordered_map<std::string, ReturnSlots>;
 using Owner = const RuntimeScopeStmt*;
 
 ReturnSlots SafeCalleeReturnSlots(const FunctionPtr& func) {
   try {
     return return_lineage::ExplicitReturnedParamIndices(func);
   } catch (const pypto::Error&) {
-    // Invalid extern return metadata supplies no usable ownership evidence.
+    // An invalid extern signature supplies no usable ownership evidence.
     return {};
   }
 }
@@ -112,7 +108,7 @@ class LifetimeChecker : public IRVisitor {
     auto call = As<Call>(value);
     if (auto dispatch = transform_utils::AsCallOrSubmitView(value);
         dispatch && As<GlobalVar>(dispatch->op_)) {
-      BindDispatchOutputs(op->var_, dispatch, frame);
+      BindDispatchOutputs(op->var_, dispatch);
       return;
     }
     if (AsTensorTypeLike(op->var_->GetType())) {
@@ -163,26 +159,18 @@ class LifetimeChecker : public IRVisitor {
   }
 
  private:
-  void BindDispatchOutputs(const VarPtr& result, const CallPtr& call, Owner frame) {
+  void BindDispatchOutputs(const VarPtr& result, const CallPtr& call) {
     auto found = callees_.find(call->op_->name_);
     if (found == callees_.end()) {
       auto func = program_->GetFunction(call->op_->name_);
       if (!func) return;
-      found = callees_
-                  .emplace(func->name_, CalleeLayout{SafeCalleeReturnSlots(func),
-                                                     transform_utils::TrailingCommCtxParamCount(func)})
-                  .first;
+      found = callees_.emplace(func->name_, SafeCalleeReturnSlots(func)).first;
     }
-    const auto& layout = found->second;
-    if (layout.trailing_contexts > call->args_.size()) return;
-    const auto supplied = call->args_.size() - layout.trailing_contexts;
     std::vector<Ownership> fields;
-    // Caller-supplied tensor outputs retain their buffer's owner. Omitted
-    // Out slots are task-local, even when followed by supplied CommCtx args.
-    // A pre-normalization return of unknown lineage proves neither lifetime.
-    for (auto slot : layout.returns) {
+    // Each returned tensor retains its argument's scope. Unknown lineage proves no owner.
+    for (auto slot : found->second) {
       Ownership owner;
-      if (slot) owner = *slot < supplied ? OwnerOf(call->args_[*slot]) : Ownership{frame, nullptr};
+      if (slot && *slot < call->args_.size()) owner = OwnerOf(call->args_[*slot]);
       fields.push_back(std::move(owner));
     }
     if (AsTensorTypeLike(result->GetType()) && !fields.empty()) {

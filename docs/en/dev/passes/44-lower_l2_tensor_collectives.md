@@ -205,8 +205,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
   traces every operand of the call as written through every value that can
   reach it (AssignStmt, loop-carried and `if`/`for`/`while` results — a loop
   result also traces its initializer, which a zero-trip loop returns) as an
-  **allow-list**: params, windows, `tensor.create` and an Out a `pl.submit`
-  leaves to the runtime to allocate are row-major roots; `reshape`, `view`,
+  **allow-list**: params, windows and `tensor.create` are row-major roots; `reshape`, `view`,
   `set_validshape`, `assemble` (its target), a collective's result (its target),
   a kernel's or `pl.submit`'s result or tuple element (the argument it returns)
   and a slice that narrows only the leading dimension of a statically shaped

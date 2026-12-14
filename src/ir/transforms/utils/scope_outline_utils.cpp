@@ -316,20 +316,12 @@ class ParamReadCollector : public IRVisitor {
   /// the resulting ``has_read`` to keep write-only captures ``Out`` — which is
   /// how a genuine body read next to a write-only call slot got lost.
   ///
-  /// Both call-like kinds are covered. ``Call`` maps ``args_[i]`` to
-  /// ``params_[i]`` with full coverage; ``Submit`` maps the same way over a
-  /// *prefix*, with ``args_.size() <= params_.size()`` — the omitted tail is
-  /// runtime-allocated and never appears as an argument here. The trailing
-  /// ``CommCtx`` params that would break that identity are materialised by
-  /// pass 46, long after any outliner runs, so the prefix mapping is exact at
-  /// this point (`.claude/rules/pass-submit-awareness.md`).
-  ///
+  /// Both call-like kinds bind every argument positionally.
   /// Anything that fails those constraints — no program to resolve the callee,
   /// a non-``GlobalVar`` callee, or a size that violates the coverage bound —
   /// yields no skips, leaving every argument on the read path. That
   /// over-approximates reads, which is the safe direction.
-  [[nodiscard]] std::set<size_t> CalleeWriteOnlySlots(const OpPtr& callee_op, size_t arg_count,
-                                                      bool is_submit) const {
+  [[nodiscard]] std::set<size_t> CalleeWriteOnlySlots(const OpPtr& callee_op, size_t arg_count) const {
     std::set<size_t> slots;
     if (!program_) return slots;
     auto gv = std::dynamic_pointer_cast<const GlobalVar>(callee_op);
@@ -337,8 +329,7 @@ class ParamReadCollector : public IRVisitor {
     auto callee = program_->GetFunction(gv->name_);
     if (!callee) return slots;
     const auto& dirs = callee->param_directions_;
-    const bool covered = is_submit ? (arg_count <= dirs.size()) : (arg_count == dirs.size());
-    if (!covered) return slots;
+    if (arg_count != dirs.size()) return slots;
     for (size_t i = 0; i < arg_count; ++i) {
       if (dirs[i] == ParamDirection::Out) slots.insert(i);
     }
@@ -369,7 +360,7 @@ class ParamReadCollector : public IRVisitor {
     // The operand indices this call purely overwrites; every other operand is
     // walked as a read.
     const auto dst_slots = DestinationSlots(op);
-    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size(), /*is_submit=*/false);
+    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size());
     const bool is_view = op_predicates::IsBufferAliasingViewOp(op->op_->name_);
     for (size_t i = 0; i < op->args_.size(); ++i) {
       // Constructing a view computes a descriptor, not a content read. Actual
@@ -399,7 +390,7 @@ class ParamReadCollector : public IRVisitor {
   /// dependency of issue #2415, for exactly the ``manual_scope`` programs that
   /// launch work asynchronously.
   void VisitExpr_(const SubmitPtr& op) override {
-    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size(), /*is_submit=*/true);
+    const auto callee_out_slots = CalleeWriteOnlySlots(op->op_, op->args_.size());
     for (size_t i = 0; i < op->args_.size(); ++i) {
       if (callee_out_slots.count(i) > 0) continue;
       INTERNAL_CHECK_SPAN(op->args_[i], op->span_) << "Submit has null argument at index " << i;
@@ -2639,8 +2630,7 @@ std::vector<ParamDirection> ScopeOutliner::InferParamDirections(
 
    private:
     // Callee maps share a cache for this unchanged Program. Only returned
-    // parameters alias caller storage; fresh results and omitted Submit Out
-    // parameters have no caller-owned backing buffer.
+    // parameters alias caller storage.
     VarPtr ReturnedSource(const ExprPtr& expr, size_t position) {
       auto call = transform_utils::AsCallOrSubmitView(expr);
       if (!call || !program_ || !As<GlobalVar>(call->op_)) return nullptr;
@@ -2732,10 +2722,7 @@ std::vector<ParamDirection> ScopeOutliner::InferParamDirections(
     /// visitor's Submit handler does not forward here (see
     /// `.claude/rules/pass-submit-awareness.md`), so a `pl.submit` inside an
     /// outlined scope would otherwise contribute no callee direction at all.
-    /// The view is transient — the merge below only reads its `op_` and
-    /// `args_`, and it is never stored in the IR. Its arguments are a
-    /// positional *prefix* of the callee's parameters; the merge is already
-    /// bounded by both sizes.
+    /// The transient view shares the original positional arguments.
     void VisitExpr_(const SubmitPtr& submit) override {
       Record(SubmitToCallView(submit));
       IRVisitor::VisitExpr_(submit);

@@ -20,8 +20,6 @@
 #include <set>
 #include <sstream>
 #include <string>
-#include <tuple>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -49,7 +47,6 @@ namespace codegen {
 
 struct TensorParameterView;
 struct TileAllocSpec;
-struct TileStoragePlan;
 
 /**
  * @brief Collect Vars referenced by a tensor-shape expression, in first-seen DFS order.
@@ -126,7 +123,7 @@ class PTOCodegen : public CodegenBase {
    */
   explicit PTOCodegen(const backend::Backend* backend);
 
-  ~PTOCodegen() override = default;
+  ~PTOCodegen() override;
 
   /// Build the current program's SSA alignment/range facts only if an emitter needs them.
   [[nodiscard]] ir::scalar_offset_facts::ScalarOffsetFacts GetScalarOffsetFacts();
@@ -410,8 +407,9 @@ class PTOCodegen : public CodegenBase {
    * @brief Get tile_buf type string from the current result's own TileType
    *
    * Unlike GetCurrentResultTileBufTypeString(), this bypasses the memref lookup
-   * and uses current_result_tile_type_ directly. Needed for operations like
-   * reshape where the output shape differs from the memref's alloc_tile shape.
+   * and uses the assignment's result tile type directly. This is needed for
+   * operations like reshape where the output shape differs from the MemRef
+   * allocation shape.
    */
   std::string GetCurrentResultTileBufTypeStringFromTileType() const;
 
@@ -433,9 +431,7 @@ class PTOCodegen : public CodegenBase {
    * Backend emitters use this alongside the result buffer/type helpers when an
    * operation's transport shape differs temporarily from its logical shape.
    */
-  std::shared_ptr<const ir::TileType> GetCurrentResultTileType() const {
-    return fs_.current_result_tile_type;
-  }
+  std::shared_ptr<const ir::TileType> GetCurrentResultTileType() const;
 
   /**
    * @brief Get tile_buf type string directly from a TileType
@@ -479,7 +475,7 @@ class PTOCodegen : public CodegenBase {
    * @brief Emit alloc_tile for a tile variable before its first use
    *
    * Idempotent: a Var is only allocated once per function (tracked via
-   * `fs_.emitted_tile_alloc_vars`). Multi-output op codegen (e.g. tile.gather_compare)
+   * `fs_->tile.emitted_tile_alloc_vars`). Multi-output op codegen (e.g. tile.gather_compare)
    * uses this to eagerly allocate DPS dst/cdst tiles bound by downstream
    * `dst = tuple_var[i]` AssignStmts before they are visited.
    */
@@ -615,11 +611,9 @@ class PTOCodegen : public CodegenBase {
   void RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe = -1);
   /// Model returning a VF-borrowed slot on PIPE_V for PTOAS dependency insertion.
   void EmitVFC2VRelease(const ir::ExprPtr& tile);
-  void RecordExplicitPipeFlag() { fs_.has_explicit_pipe_flags = true; }
-  void RecordManualBufferToken() { fs_.has_manual_buffer_tokens = true; }
-  void RecordVecReservation(const std::string& handle, int base, int size) {
-    fs_.vec_reservations[handle] = {base, static_cast<int64_t>(base) + size};
-  }
+  void RecordExplicitPipeFlag();
+  void RecordManualBufferToken();
+  void RecordVecReservation(const std::string& handle, int base, int size);
   void RecordC2VBuffer(int pipe, const std::string& handle, int slot_size, int slot_count);
   /// Whether contiguous reshape/subview ancestry reaches a local allocation or TPOP.
   /// Subview offsets remain distinct for alias checks; unknown roots (including
@@ -698,7 +692,7 @@ class PTOCodegen : public CodegenBase {
    * pointer from the runtime DMA workspace and forwards it as a hidden call
    * argument. Returns empty when the function does not use prefetch.
    */
-  [[nodiscard]] std::string GetSdmaWorkspaceArgSSA() const { return fs_.sdma_workspace_arg_ssa; }
+  [[nodiscard]] std::string GetSdmaWorkspaceArgSSA() const;
 
   /**
    * @brief SSA name of the synthetic device L2 no-cache alias offset parameter.
@@ -715,7 +709,7 @@ class PTOCodegen : public CodegenBase {
    * on every architecture but a2a3: the double mapping is an a2a3 property, and
    * only its runtime exposes an accessor for the distance.
    */
-  [[nodiscard]] std::string GetL2CacheOffsetArgSSA() const { return fs_.l2_cache_offset_arg; }
+  [[nodiscard]] std::string GetL2CacheOffsetArgSSA() const;
 
   /**
    * @brief SSA name of the synthetic raw dispatch-args pointer parameter.
@@ -727,9 +721,7 @@ class PTOCodegen : public CodegenBase {
    * through this slot so deferred-completion and URMA-transfer lowering can
    * reach the runtime's per-task AsyncCtx. Returns empty otherwise.
    */
-  [[nodiscard]] std::string GetDeferredCompletionRawArgsSSA() const {
-    return fs_.deferred_completion_raw_args_ssa;
-  }
+  [[nodiscard]] std::string GetDeferredCompletionRawArgsSSA() const;
 
   /**
    * @brief Register the module-level deferred counter-completion adapter.
@@ -770,13 +762,13 @@ class PTOCodegen : public CodegenBase {
    * as trailing call args. Returns empty when the function does not use
    * SPMD block ops.
    */
-  [[nodiscard]] std::string GetSpmdBlockIdxArgSSA() const { return fs_.spmd_block_idx_arg; }
+  [[nodiscard]] std::string GetSpmdBlockIdxArgSSA() const;
 
   /**
    * @brief SSA name of the synthetic SPMD block_num param. See
    * GetSpmdBlockIdxArgSSA() for the surrounding mechanism.
    */
-  [[nodiscard]] std::string GetSpmdBlockNumArgSSA() const { return fs_.spmd_block_num_arg; }
+  [[nodiscard]] std::string GetSpmdBlockNumArgSSA() const;
 
   /**
    * @brief SSA name of the synthetic SPMD subblock_idx (AIV lane) param.
@@ -788,7 +780,7 @@ class PTOCodegen : public CodegenBase {
    * rather than reading the ccec get_subblockid() register. Returns empty when
    * the function does not use the op.
    */
-  [[nodiscard]] std::string GetSpmdSubblockIdxArgSSA() const { return fs_.spmd_subblock_idx_arg; }
+  [[nodiscard]] std::string GetSpmdSubblockIdxArgSSA() const;
 
   /**
    * @brief SSA name of the materialized CommContext pointer arg for a
@@ -834,7 +826,7 @@ class PTOCodegen : public CodegenBase {
    * AND want the emitted LHS to be the result must also call this — Emit()
    * alone does not update ``current_expr_value``.
    */
-  void SetCurrentExprValue(std::string value) { fs_.current_expr_value = std::move(value); }
+  void SetCurrentExprValue(std::string value);
 
   /**
    * @brief Emit the peer-vs-local element offset arithmetic **inline**, into
@@ -885,20 +877,14 @@ class PTOCodegen : public CodegenBase {
    */
   [[nodiscard]] std::string GetGMSlotBufferSSAForPipe(int pipe_id, int dir_mask);
 
-  void RecordC2VByteQuantPipe(int pipe_id) { fs_.c2v_byte_quant_pipes.insert(pipe_id); }
-  [[nodiscard]] bool IsC2VByteQuantPipe(int pipe_id) const { return fs_.c2v_byte_quant_pipes.count(pipe_id); }
+  void RecordC2VByteQuantPipe(int pipe_id);
+  [[nodiscard]] bool IsC2VByteQuantPipe(int pipe_id) const;
 
   /// Emitter-only, function-local contract from an explicit pipe initializer.
   /// NoConvert in PTOAS also accepts INT32; retain the declared dtype so a pop
   /// cannot silently disagree with the Python API's c2v_dtype.
-  void RecordC2VPipeDtype(int pipe_id, DataType dtype) {
-    fs_.c2v_payload_dtypes.insert_or_assign(pipe_id, dtype);
-  }
-  [[nodiscard]] std::optional<DataType> GetC2VPipeDtype(int pipe_id) const {
-    auto found = fs_.c2v_payload_dtypes.find(pipe_id);
-    if (found == fs_.c2v_payload_dtypes.end()) return std::nullopt;
-    return found->second;
-  }
+  void RecordC2VPipeDtype(int pipe_id, DataType dtype);
+  [[nodiscard]] std::optional<DataType> GetC2VPipeDtype(int pipe_id) const;
   /**
    * @brief Whether physical addresses are baked into the emitted PTO.
    *
@@ -1100,29 +1086,8 @@ class PTOCodegen : public CodegenBase {
    */
   void EmitMakeTensorViews(const std::vector<TensorParameterView>& views);
 
-  struct AllocTileOperands {
-    std::string type_str;
-    std::string addr_ssa;
-    std::string valid_row_ssa;
-    std::string valid_col_ssa;
-    ir::TileTypePtr tile_type;
-  };
-
-  /// One author-declared multi-slot allocation (`pl.MemRef(slots=N)`), lowered to
-  /// a ptoas `pto.alloc_multi_tile` region whose slots are selected per use by
-  /// `pto.multi_tile_get`. Also used with fixed addresses by software pipelines.
-  struct MultiBufferRegion {
-    std::string region_ssa;       ///< The `%mb` handle the slots are taken from
-    std::string mtb_type_str;     ///< `!pto.multi_tile_buf<<slot>, count=N>`
-    std::string slot_type_str;    ///< The single-slot `!pto.tile_buf<...>` type
-    std::string parent_type_str;  ///< Optional flat parent for ordinary slot subviews
-    std::string flat_slot_type_str;
-    int64_t slot_elements = 0;
-    std::string addr_ssa;       ///< Constant base address under the PyPTO planner
-    std::string valid_row_ssa;  ///< valid_row operand (shared by every slot)
-    std::string valid_col_ssa;  ///< valid_col operand (shared by every slot)
-    uint64_t count = 1;         ///< Slots per backend region, in [2, 16]
-  };
+  struct AllocTileOperands;
+  struct MultiBufferRegion;
 
   AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
   AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
@@ -1230,295 +1195,10 @@ class PTOCodegen : public CodegenBase {
    */
   std::string GetTileBufForMemRef(const ir::MemRefPtr& memref) const;
 
-  /// Per-function mutable state that is reset at the start of each GenerateFunction call.
-  struct FunctionState {
-    bool buffer_ir = false;
-    bool inside_repeating_shape_loop = false;
-    bool has_unbound_validity_update = false;
-    std::shared_ptr<const TileStoragePlan> tile_storage_plan;  ///< Prepared only for Tile IR.
-    std::ostringstream constants_section;
-    std::ostringstream body_section;
-    std::string constants_indent;  ///< Fixed indent for constants_section (set once per function)
+  struct FunctionState;
 
-    std::map<const ir::Var*, std::string> var_to_mlir;
-    /// Symbols that appear ONLY in a tensor parameter's valid_shape, mapped to
-    /// that parameter's name. Such a symbol is bound at the call site, so a
-    /// precompiled kernel never receives it — read on the GetVarName failure
-    /// path to name the parameter the unbindable symbol came from.
-    std::map<const ir::Var*, std::string> valid_shape_symbol_origin;
-    std::map<const ir::Var*, std::string> tensor_to_view;
-    std::set<std::string> window_origins;  ///< Adjusted GM pointer SSAs for sampled tensor views
-    std::map<const ir::Var*, std::string> tensor_to_base_ptr;  ///< tensor var → base ptr SSA
-    std::map<std::string, std::string>
-        view_ssa_to_base_ptr;  ///< tensor_view SSA → base ptr SSA (for rebinding IfStmt phi return_vars)
-    std::map<const ir::Var*, std::string> memref_to_mlir;    ///< keyed by base_ Ptr
-    std::map<const ir::Var*, const ir::Var*> var_to_memref;  ///< maps tile var → base_ Ptr
-    /// Plain Tile assignments recorded while emitting the surrounding function.
-    /// RegScope pre-scanning uses this provenance when an external alias is
-    /// defined before the scope and therefore is outside its statement tree.
-    std::map<const ir::Var*, ir::VarPtr> tile_aliases;
-
-    std::map<std::pair<int64_t, uint8_t>, std::string> emitted_numeric_constants;
-
-    struct ExtraAllocTile {
-      std::string name;
-      std::string type_string;
-      std::string addr_ssa;
-      std::string valid_row_ssa;
-      std::string valid_col_ssa;
-    };
-    std::vector<ExtraAllocTile> extra_alloc_tiles;
-    std::map<std::string, std::string> ssa_to_tile_buf_type;
-    // Original descriptor of each emitted tile SSA. ExtractTileTypeInfo applies
-    // the same effective layout / packed-type rules as its declaration. Only
-    // physical configuration is compared here: valid extents and padding have
-    // operation-specific semantics and need not equal the logical result's.
-    std::map<std::string, std::shared_ptr<const ir::TileType>> ssa_to_tile_type;
-    std::map<std::string, SubviewMaterializationInfo> subview_materializations;
-    /// Direct subview handles for multi-buffer slots, which have no slice materialization recipe.
-    std::unordered_set<std::string> subview_ssas;
-
-    // Prepared before emission. Missing signed operations require floor semantics.
-    std::unordered_set<const ir::Expr*> truncating_floor_div_mod;
-
-    /// View SSA -> actual storage origin. Only full-span treshape inherits its
-    /// source's origin; subviews stay distinct because their window can differ.
-    /// This proves no-op copies without trusting IR MemRefs after phi rebinding.
-    std::map<std::string, std::string> tile_view_names;
-    /// Handles whose runtime valid extents can be updated by pto.set_validshape.
-    std::set<std::string> mutable_tile_names;
-    /// Seen mutations use emitted descriptor identity, including through aliases.
-    std::map<std::string, std::optional<bool>> descriptor_update_emptiness;
-    /// Actual descriptor names, not IR Vars/MemRefs: aliases share updates,
-    /// whereas independently initialized views of the same storage do not.
-    struct NZInsertAlignment {
-      int64_t column_block;
-      ir::Span span;
-    };
-    std::map<std::string, NZInsertAlignment> nz_insert_sources;
-    // Node zero is function entry. Writes name the emitted descriptor. Empty
-    // names are joins with predecessors from both branches or a loop backedge.
-    struct ShapeNode {
-      std::string descriptor;
-      std::vector<ir::ExprPtr> shape;
-      std::vector<size_t> predecessors;
-    };
-    struct WritebackShape {
-      std::string descriptor;
-      std::vector<ir::ExprPtr> expected;
-      ir::Span span;
-      size_t position;
-    };
-    struct ScaledInsertShape {
-      std::string descriptor;
-      NZInsertShape requirement;
-      size_t position;
-    };
-    std::vector<ShapeNode> shape_nodes{ShapeNode{}};
-    size_t shape_position = 0;
-    std::set<const ir::Var*> cube_validity_mutated_bases;
-    std::set<size_t> cube_shape_open_loop_headers;
-    std::vector<WritebackShape> writeback_shapes;
-    std::vector<ScaledInsertShape> scaled_insert_shapes;
-    /// FIFO storage is borrowed, but a TPOP descriptor can root initialized views.
-    std::set<std::string> tpop_tile_names;
-    struct C2VView {
-      std::string received;
-      int pipe;
-      int64_t byte_offset;
-    };
-    /// Descriptor -> dominating receive and byte displacement within its slot.
-    std::map<std::string, C2VView> c2v_views;
-    std::map<std::string, std::pair<int64_t, int64_t>> vec_reservations;
-    struct C2VBuffer {
-      std::pair<int64_t, int64_t> reservation;
-      int slot_size;
-    };
-    std::map<int, C2VBuffer> c2v_buffers;
-    std::set<std::string> vf_received_tiles;
-    bool has_explicit_pipe_flags = false;
-    bool has_manual_buffer_tokens = false;
-    /// Subview roots eligible for descriptor initialization, not general mutation.
-    /// Cached at emission time independently of full-span storage alias identity.
-    std::set<std::string> locally_bound_subview_names;
-
-    /// Eligible multi-buffer regions, keyed by the allocation's base Ptr.
-    std::map<const ir::Var*, MultiBufferRegion> multi_buffer_regions;
-    /// The same regions in discovery order — the map is keyed by pointer, which
-    /// is not a stable order to emit declarations in.
-    std::vector<const ir::Var*> multi_buffer_region_order;
-    /// Slot remainders proven to have nonnegative operands in canonical loops.
-    std::set<const ir::Expr*> unsigned_slot_remainders;
-    /// Canonical (induction, offset, count) remainders in one statement region.
-    std::map<std::tuple<const ir::Expr*, int64_t, int64_t>, std::string> slot_index_ssa;
-
-    int temp_counter = 0;
-    std::set<std::string> used_ssa_names;
-
-    std::set<const ir::Var*> emitted_tile_alloc_vars;
-    /// Original SSA handle of each prepared storage group. A later view may rebind its representative.
-    std::vector<std::string> storage_group_names;
-    /// alloc_tile SSA handles already emitted — dedups the alloc when several
-    /// vars share one handle (PTOAS in-place aliasing).
-    std::set<std::string> emitted_tile_alloc_names;
-    /// Declaration region for each emitted/staged alloc_tile. Region 0 is the
-    /// function body/head; every SCF region gets a unique ID, including sibling
-    /// branches at the same nesting depth. Only active ancestor regions dominate
-    /// the current emission point. Keep this separate from function-wide dedup.
-    std::map<std::string, size_t> tile_alloc_scope;
-    /// Fresh view descriptors share region IDs, but are not allocation handles.
-    std::map<std::string, size_t> tile_view_scope;
-    std::vector<size_t> tile_alloc_scope_stack{0};
-    std::set<size_t> active_tile_alloc_scopes{0};
-    size_t next_tile_alloc_scope = 0;
-
-    ir::FunctionPtr current_function;
-    ir::VarPtr current_result_var;
-    std::string current_result_buf;
-    std::shared_ptr<const ir::TileType> current_result_tile_type;
-    /// Paired L0 data derived from a boxed slice, requiring descriptor-based binding.
-    std::set<const ir::Var*> mx_scale_subview_data;
-
-    std::string gm_slot_buffer_ssa;
-    DataType gm_slot_buffer_dtype = DataType::FP32;
-    std::map<std::pair<int, int>, std::string> gm_slot_buffer_region_by_pipe;
-    std::map<int, DataType> c2v_payload_dtypes;
-    std::set<int> c2v_byte_quant_pipes;
-
-    /// SSA name of the synthetic runtime-owned SDMA workspace pointer param.
-    /// Empty when the current function does not use prefetch.make_context.
-    std::string sdma_workspace_arg_ssa;
-
-    /// SSA name of the synthetic device L2 no-cache alias offset param. Empty
-    /// when no tile.load in the current function declared CachePolicy.BYPASS,
-    /// and on every architecture but a2a3.
-    std::string l2_cache_offset_arg;
-
-    /// Raw runtime dispatch-args pointer used by deferred completion adapters.
-    std::string deferred_completion_raw_args_ssa;
-
-    /// SSA names of the synthetic SPMD block_idx/block_num params, appended at
-    /// the func.func signature tail. Empty when the current function does not
-    /// use tile.get_block_idx / tile.get_block_num.
-    std::string spmd_block_idx_arg;
-    std::string spmd_block_num_arg;
-
-    /// SSA name of the synthetic SPMD subblock_idx (AIV lane) param.
-    /// Empty when the current function does not use tile.get_subblock_idx.
-    std::string spmd_subblock_idx_arg;
-
-    /// Mapping from DistributedTensor parameter Var → CommContext pointer
-    /// arg SSA name. Populated in GenerateFunction when appending the
-    /// trailing ``!pto.ptr<i64>`` ctx params. Consumed by
-    /// pld.system.get_comm_ctx / pld.tile.remote_load / pld.tensor.put /
-    /// pld.system.notify / pld.system.wait codegen
-    /// to recover the per-tensor CommContext pointer.
-    std::map<const ir::Var*, std::string> dist_tensor_to_ctx;
-
-    /// Every `<var> = <tuple>[i]` binding in the current function body, keyed by
-    /// the tuple Var. Built once on function entry so a multi-output emitter
-    /// resolves its destinations by lookup rather than by rescanning the body.
-    std::map<const ir::Var*, std::vector<ir::VarPtr>> tuple_element_index;
-    /// Borrowed operands by tuple result and field index, from the op or VF return contract.
-    /// A null field keeps its ordinary result binding (e.g. a hardware event).
-    std::map<const ir::Var*, std::vector<ir::ExprPtr>> tuple_result_aliases;
-
-    std::string current_expr_value;
-    std::vector<std::string> yield_buffer;
-
-    void Reset() {
-      buffer_ir = false;
-      tile_storage_plan.reset();
-      constants_section.str("");
-      constants_section.clear();
-      body_section.str("");
-      body_section.clear();
-      constants_indent.clear();
-
-      var_to_mlir.clear();
-      valid_shape_symbol_origin.clear();
-      tensor_to_view.clear();
-      window_origins.clear();
-      tensor_to_base_ptr.clear();
-      view_ssa_to_base_ptr.clear();
-      memref_to_mlir.clear();
-      var_to_memref.clear();
-      tile_aliases.clear();
-
-      emitted_numeric_constants.clear();
-
-      extra_alloc_tiles.clear();
-      ssa_to_tile_buf_type.clear();
-      ssa_to_tile_type.clear();
-      subview_materializations.clear();
-      subview_ssas.clear();
-      truncating_floor_div_mod.clear();
-      tile_view_names.clear();
-      mutable_tile_names.clear();
-      descriptor_update_emptiness.clear();
-      inside_repeating_shape_loop = false;
-      nz_insert_sources.clear();
-      shape_nodes.assign(1, ShapeNode{});
-      shape_position = 0;
-      cube_validity_mutated_bases.clear();
-      has_unbound_validity_update = false;
-      cube_shape_open_loop_headers.clear();
-      writeback_shapes.clear();
-      scaled_insert_shapes.clear();
-      tpop_tile_names.clear();
-      c2v_views.clear();
-      vec_reservations.clear();
-      c2v_buffers.clear();
-      vf_received_tiles.clear();
-      has_explicit_pipe_flags = false;
-      has_manual_buffer_tokens = false;
-      locally_bound_subview_names.clear();
-
-      temp_counter = 0;
-      used_ssa_names.clear();
-
-      emitted_tile_alloc_vars.clear();
-      storage_group_names.clear();
-      emitted_tile_alloc_names.clear();
-      tile_alloc_scope.clear();
-      tile_view_scope.clear();
-      tile_alloc_scope_stack = {0};
-      active_tile_alloc_scopes = {0};
-      next_tile_alloc_scope = 0;
-      multi_buffer_regions.clear();
-      multi_buffer_region_order.clear();
-      unsigned_slot_remainders.clear();
-      slot_index_ssa.clear();
-
-      tuple_element_index.clear();
-      tuple_result_aliases.clear();
-      current_function.reset();
-      current_result_var.reset();
-      current_result_buf.clear();
-      current_result_tile_type = nullptr;
-      mx_scale_subview_data.clear();
-
-      gm_slot_buffer_ssa.clear();
-      gm_slot_buffer_dtype = DataType::FP32;
-      gm_slot_buffer_region_by_pipe.clear();
-      c2v_payload_dtypes.clear();
-      c2v_byte_quant_pipes.clear();
-
-      sdma_workspace_arg_ssa.clear();
-      l2_cache_offset_arg.clear();
-      deferred_completion_raw_args_ssa.clear();
-      spmd_block_idx_arg.clear();
-      spmd_block_num_arg.clear();
-      spmd_subblock_idx_arg.clear();
-      dist_tensor_to_ctx.clear();
-
-      current_expr_value.clear();
-      yield_buffer.clear();
-    }
-  };
-
-  /// Function-level mutable state, reset per GenerateFunction call.
-  FunctionState fs_;
+  /// Function-level state shared by the Tile and Buffer emitters.
+  std::unique_ptr<FunctionState> fs_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;

@@ -228,13 +228,7 @@ return-position -> parameter map orchestration codegen aliases a call result on,
 so provenance and codegen cannot disagree about which buffer a result names.
 This applies to a boundary *parameter* just as much as to a Step C allocation.
 
-The argument that map points at is resolved with `CallerSuppliedArg`, which
-splits the three regions of the `Submit::args_` contract in `ir/expr.h`. A
-`Submit` legally omits a runtime-allocated `Out` tail, and its caller-supplied
-prefix still maps positionally, so requiring full arity would silently drop
-provenance for every such launch. A parameter in the runtime-allocated gap
-correctly yields nothing: the runtime creates that buffer, so there is no
-caller-side root to inherit.
+`CallerSuppliedArg` resolves the returned parameter to the argument at the same position, including for `Submit`.
 
 **The caller must be able to derive a hoisted view's shape.** It computes the view before submission, and the Graph key includes its boundary shape and strides. A view left inside the Graph still needs a replay-invariant extent and offset because replay restores those from the recording.
 
@@ -386,7 +380,7 @@ which decodes values directly in both supported runtimes.
 | Launch branches must be invariant within each recording | The condition may use a keyable scalar or boundary metadata. Every branch must satisfy the recorded node bounds. |
 | No *call-varying* scalar computed inline at a task argument | Step A hoists *named* derived values; an expression written inline at the call has no name to hoist and no boundary slot, so it would be frozen at the first call's value. A replay-invariant expression is accepted — the freeze is harmless |
 | No Graph calls a Graph | The runtime cannot record a graph from inside one it is already recording |
-| Every parameter supplied at the call site | A `Submit` may normally pass a prefix and let the runtime allocate the tail `Out` params; a Graph has no such tail |
+| Every parameter supplied at the call site | Graph replay reuses the caller-provided buffers |
 | Explicit predecessors order the outer launch | `Submit.deps_` reaches the outer Graph task; its invocation-local ids are not part of the immutable Definition or cache key |
 | No dispatch predicate on the launch | A predicate on a graph launch is neither honoured nor rejected — the runtime silently zeroes it, so the region would run unconditionally |
 | No SPMD launch specification on the Graph | `core_num` and `sync_start` configure recorded kernel launches, not the composite Graph invocation; Graph dispatch rejects them instead of silently ignoring them. |

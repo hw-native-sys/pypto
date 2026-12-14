@@ -21,6 +21,7 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_function_state.h"
 
 namespace pypto {
 namespace codegen {
@@ -107,7 +108,7 @@ void PTOCodegen::VisitBinaryArithExpr(const BinaryExprPtr& op, const std::string
     const auto signless_type = result_type.substr(1);
     auto operand = [&](const ir::ExprPtr& expr) {
       VisitExpr(expr);
-      const auto source = fs_.current_expr_value;
+      const auto source = fs_->core.current_expr_value;
       const auto converted = NewTemp();
       Emit(converted + " = builtin.unrealized_conversion_cast " + source + " : " + result_type + " to " +
            signless_type);
@@ -121,22 +122,22 @@ void PTOCodegen::VisitBinaryArithExpr(const BinaryExprPtr& op, const std::string
     const auto result = NewTemp();
     Emit(result + " = builtin.unrealized_conversion_cast " + value + " : " + signless_type + " to " +
          result_type);
-    fs_.current_expr_value = result;
+    fs_->core.current_expr_value = result;
     return;
   }
 
   if (mlir_op == float_op) {
     VisitExpr(op->left_);
-    std::string lhs = fs_.current_expr_value;
+    std::string lhs = fs_->core.current_expr_value;
     VisitExpr(op->right_);
-    std::string rhs = fs_.current_expr_value;
-    fs_.current_expr_value = EmitArithBinaryOp(mlir_op, lhs, rhs, result_type);
+    std::string rhs = fs_->core.current_expr_value;
+    fs_->core.current_expr_value = EmitArithBinaryOp(mlir_op, lhs, rhs, result_type);
     return;
   }
 
   std::string lhs = EmitArithOperand(op->left_, result_type);
   std::string rhs = EmitArithOperand(op->right_, result_type);
-  fs_.current_expr_value = EmitArithBinaryOp(mlir_op, lhs, rhs, result_type);
+  fs_->core.current_expr_value = EmitArithBinaryOp(mlir_op, lhs, rhs, result_type);
 }
 
 void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predicate) {
@@ -153,9 +154,9 @@ void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predic
 
   if (is_float) {
     VisitExpr(op->left_);
-    std::string lhs = fs_.current_expr_value;
+    std::string lhs = fs_->core.current_expr_value;
     VisitExpr(op->right_);
-    std::string rhs = fs_.current_expr_value;
+    std::string rhs = fs_->core.current_expr_value;
     static const std::map<std::string, std::string> pred_map = {
         {"eq", "oeq"}, {"ne", "one"}, {"slt", "olt"}, {"sle", "ole"}, {"sgt", "ogt"}, {"sge", "oge"}};
     auto it = pred_map.find(predicate);
@@ -167,7 +168,7 @@ void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predic
 
     std::string result = NewTemp();
     Emit(result + " = arith.cmpf " + float_pred + ", " + lhs + ", " + rhs + " : " + operand_type);
-    fs_.current_expr_value = result;
+    fs_->core.current_expr_value = result;
   } else {
     const auto unsigned_operands = ir::GetScalarDtype(op->left_).IsUnsignedInt();
     if (unsigned_operands) operand_type = operand_type.substr(1);
@@ -175,7 +176,7 @@ void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predic
     std::string rhs = EmitArithOperand(op->right_, operand_type);
     auto unsigned_predicate = predicate;
     if (unsigned_operands && unsigned_predicate[0] == 's') unsigned_predicate[0] = 'u';
-    fs_.current_expr_value = EmitArithCmpi(unsigned_predicate, lhs, rhs, operand_type);
+    fs_->core.current_expr_value = EmitArithCmpi(unsigned_predicate, lhs, rhs, operand_type);
   }
 }
 
@@ -183,25 +184,25 @@ void PTOCodegen::VisitCmpExpr(const BinaryExprPtr& op, const std::string& predic
 // Expression visitors - Leaf nodes
 // ========================================================================
 
-void PTOCodegen::VisitExpr_(const ir::VarPtr& op) { fs_.current_expr_value = GetVarName(op); }
+void PTOCodegen::VisitExpr_(const ir::VarPtr& op) { fs_->core.current_expr_value = GetVarName(op); }
 
 void PTOCodegen::VisitExpr_(const ir::IterArgPtr& op) {
-  fs_.current_expr_value = GetVarName(std::dynamic_pointer_cast<const ir::Var>(op));
+  fs_->core.current_expr_value = GetVarName(std::dynamic_pointer_cast<const ir::Var>(op));
 }
 
 void PTOCodegen::VisitExpr_(const ir::ConstIntPtr& op) {
-  fs_.current_expr_value = GetOrEmitConstant(op->value_, op->dtype());
+  fs_->core.current_expr_value = GetOrEmitConstant(op->value_, op->dtype());
 }
 
 void PTOCodegen::VisitExpr_(const ir::ConstFloatPtr& op) {
-  fs_.current_expr_value = GetOrEmitConstant(op->value_, op->dtype());
+  fs_->core.current_expr_value = GetOrEmitConstant(op->value_, op->dtype());
 }
 
 void PTOCodegen::VisitExpr_(const ir::ConstBoolPtr& op) {
   std::string result = NewTemp();
   std::string val = op->value_ ? "1" : "0";
   Emit(result + " = arith.constant " + val + " : i1");
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 // ========================================================================
@@ -218,7 +219,7 @@ void PTOCodegen::VisitExpr_(const ir::FloorDivPtr& op) {
   // floor operation into truncating division plus a conditional correction.
   const auto dtype = ir::GetScalarDtype(op);
   const bool signed_integer = dtype == DataType::INDEX || dtype.IsSignedInt();
-  const bool truncation_is_exact = fs_.truncating_floor_div_mod.count(op.get()) != 0;
+  const bool truncation_is_exact = fs_->core.truncating_floor_div_mod.count(op.get()) != 0;
   VisitBinaryArithExpr(op, (signed_integer && !truncation_is_exact) ? "arith.floordivsi" : "arith.divsi",
                        "arith.divf");
 }
@@ -227,12 +228,13 @@ void PTOCodegen::VisitExpr_(const ir::FloorModPtr& op) {
   // CanonicalSlotCollector proves these INDEX operands nonnegative. Preserve
   // the unsigned remainder PTOAS uses for slot synchronization, while ordinary
   // FloorMod expressions keep the signed floor correction below.
-  if (fs_.unsigned_slot_remainders.count(op.get())) {
+  if (fs_->core.unsigned_slot_remainders.count(op.get())) {
     VisitBinaryArithExpr(op, "arith.remui", "arith.remf");
     return;
   }
   const auto dtype = ir::GetScalarDtype(op);
-  if ((dtype != DataType::INDEX && !dtype.IsSignedInt()) || fs_.truncating_floor_div_mod.count(op.get())) {
+  if ((dtype != DataType::INDEX && !dtype.IsSignedInt()) ||
+      fs_->core.truncating_floor_div_mod.count(op.get())) {
     VisitBinaryArithExpr(op, "arith.remsi", "arith.remf");
     return;
   }
@@ -272,7 +274,7 @@ void PTOCodegen::VisitExpr_(const ir::FloorModPtr& op) {
   const std::string corrected = EmitArithBinaryOp("arith.addi", remainder, rhs, type);
   const std::string result = NewTemp();
   Emit(result + " = arith.select " + needs_correction + ", " + corrected + ", " + remainder + " : " + type);
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 // ========================================================================
@@ -288,7 +290,7 @@ void PTOCodegen::VisitExpr_(const ir::GePtr& op) { VisitCmpExpr(op, "sge"); }
 
 void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
   VisitExpr(op->operand_);
-  std::string src = fs_.current_expr_value;
+  std::string src = fs_->core.current_expr_value;
 
   ::pypto::DataType src_dtype = ir::GetScalarDtype(op->operand_);
   ::pypto::DataType dst_dtype = ir::GetScalarDtype(op);
@@ -306,7 +308,7 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
 
   std::string mlir_op;
   if (src_dtype == dst_dtype) {
-    fs_.current_expr_value = src;
+    fs_->core.current_expr_value = src;
     return;
   } else if (inside_simt_function_ && dst_dtype == DataType::BOOL) {
     // Numeric truth is nonzero (including NaN), not the low bit of an integer
@@ -325,7 +327,7 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
     }
     Emit(result + (src_is_float ? " = arith.cmpf une, " : " = arith.cmpi ne, ") + src + ", " + zero + " : " +
          src_type);
-    fs_.current_expr_value = result;
+    fs_->core.current_expr_value = result;
     return;
   } else if (src_dtype == DataType::BOOL && (dst_dtype.IsInt() || dst_is_index || dst_is_float)) {
     // A logical BOOL is 0/1, whereas interpreting its i1 representation as
@@ -346,7 +348,7 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
       Emit(extended + " = arith.extui " + src + " : i1 to " + signless_dst);
       Emit(result + " = builtin.unrealized_conversion_cast " + extended + " : " + signless_dst + " to " +
            dst_type);
-      fs_.current_expr_value = result;
+      fs_->core.current_expr_value = result;
       return;
     } else {
       mlir_op = "arith.extui";
@@ -362,11 +364,11 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
       Emit(signless_tmp + " = arith.index_cast " + src + " : " + src_type + " to " + signless_dst);
       Emit(result + " = builtin.unrealized_conversion_cast " + signless_tmp + " : " + signless_dst + " to " +
            dst_type);
-      fs_.current_expr_value = result;
+      fs_->core.current_expr_value = result;
       return;
     }
     if (src_is_uint) {
-      fs_.current_expr_value = EmitCastToIndex(op->operand_, src);
+      fs_->core.current_expr_value = EmitCastToIndex(op->operand_, src);
       return;
     }
     mlir_op = "arith.index_cast";
@@ -413,12 +415,12 @@ void PTOCodegen::VisitExpr_(const ir::CastPtr& op) {
       Emit(converted + " = " + mlir_op + " " + src + " : " + src_type + " to " + dst_type.substr(1));
       Emit(result + " = builtin.unrealized_conversion_cast " + converted + " : " + dst_type.substr(1) +
            " to " + dst_type);
-      fs_.current_expr_value = result;
+      fs_->core.current_expr_value = result;
       return;
     }
   }
   Emit(result + " = " + mlir_op + " " + src + " : " + src_type + " to " + dst_type);
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 std::string PTOCodegen::EmitCastToIndex(const ir::VarPtr& var, const std::string& mlir_name) {
@@ -566,7 +568,7 @@ void PTOCodegen::VisitExpr_(const ir::PowPtr& op) {
          result_type);
     value = converted;
   }
-  fs_.current_expr_value = value;
+  fs_->core.current_expr_value = value;
 }
 
 // ========================================================================
@@ -575,7 +577,7 @@ void PTOCodegen::VisitExpr_(const ir::PowPtr& op) {
 
 void PTOCodegen::VisitExpr_(const ir::NotPtr& op) {
   VisitExpr(op->operand_);
-  std::string src = fs_.current_expr_value;
+  std::string src = fs_->core.current_expr_value;
   ::pypto::DataType src_dtype = ir::GetScalarDtype(op->operand_);
   std::string src_type = GetTypeString(src_dtype);
   if (src_dtype.IsUnsignedInt()) {
@@ -594,12 +596,12 @@ void PTOCodegen::VisitExpr_(const ir::NotPtr& op) {
     Emit(zero + " = arith.constant 0 : " + src_type);
     Emit(result + " = arith.cmpi eq, " + src + ", " + zero + " : " + src_type);
   }
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 void PTOCodegen::VisitExpr_(const ir::NegPtr& op) {
   VisitExpr(op->operand_);
-  std::string src = fs_.current_expr_value;
+  std::string src = fs_->core.current_expr_value;
   ::pypto::DataType dtype = ir::GetScalarDtype(op);
   std::string type_str = GetTypeString(dtype);
   std::string result = NewTemp();
@@ -613,7 +615,7 @@ void PTOCodegen::VisitExpr_(const ir::NegPtr& op) {
     Emit(negated + " = arith.subi " + zero + ", " + converted + " : " + type_str.substr(1));
     Emit(result + " = builtin.unrealized_conversion_cast " + negated + " : " + type_str.substr(1) + " to " +
          type_str);
-    fs_.current_expr_value = result;
+    fs_->core.current_expr_value = result;
     return;
   }
   if (dtype.IsFloat()) {
@@ -623,12 +625,12 @@ void PTOCodegen::VisitExpr_(const ir::NegPtr& op) {
     Emit(zero + " = arith.constant 0 : " + type_str);
     Emit(result + " = arith.subi " + zero + ", " + src + " : " + type_str);
   }
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 void PTOCodegen::VisitExpr_(const ir::AbsPtr& op) {
   VisitExpr(op->operand_);
-  std::string src = fs_.current_expr_value;
+  std::string src = fs_->core.current_expr_value;
   ::pypto::DataType dtype = ir::GetScalarDtype(op);
   if (dtype.IsUnsignedInt()) return;
   std::string type_str = GetTypeString(dtype);
@@ -638,12 +640,12 @@ void PTOCodegen::VisitExpr_(const ir::AbsPtr& op) {
   } else {
     Emit(result + " = math.absi " + src + " : " + type_str);
   }
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 void PTOCodegen::VisitExpr_(const ir::BitNotPtr& op) {
   VisitExpr(op->operand_);
-  std::string src = fs_.current_expr_value;
+  std::string src = fs_->core.current_expr_value;
   ::pypto::DataType dtype = ir::GetScalarDtype(op);
   std::string type_str = GetTypeString(dtype);
   const bool unsigned_value = dtype.IsUnsignedInt();
@@ -664,7 +666,7 @@ void PTOCodegen::VisitExpr_(const ir::BitNotPtr& op) {
          type_str);
     result = converted;
   }
-  fs_.current_expr_value = result;
+  fs_->core.current_expr_value = result;
 }
 
 }  // namespace codegen

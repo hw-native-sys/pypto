@@ -203,12 +203,10 @@ def _compare_valid_only(valid):
 # ---------------------------------------------------------------------------
 
 
-def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name=None, platform=None):
+def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name=None):
     rows = M
     build = _scalar_on_false if kind == "false" else _scalar_on_true
     threshold, false_scalar, true_scalar = _literals(torch_dtype)
-    v = _source(rows, cols, torch_dtype)
-    out = torch.zeros(rows, cols, dtype=torch_dtype)
     return st.case(
         build(
             cmp_type,
@@ -219,19 +217,19 @@ def _scalar_case(kind, cmp_type, dtype, torch_dtype, *, valid=None, cols=N, name
             threshold,
             false_scalar if kind == "false" else true_scalar,
         ),
-        v,
-        out,
+        inputs={
+            "v": st.tensor(
+                (rows, cols), torch_dtype, init=lambda r=rows, c=cols, td=torch_dtype: _source(r, c, td)
+            ),
+            "out": st.zeros((rows, cols), torch_dtype),
+        },
         name=name or f"select_scalar_on_{kind}_{_CMP_IDS[cmp_type]}",
         golden=_golden_scalar(kind, cmp_type, valid, torch_dtype),
         compare=_compare_valid_only(valid) if valid else None,
-        platform=platform,
     )
 
 
-def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, name, platform=None):
-    cmp_src = _source(M, N, cmp_torch)
-    v = _source(M, N, val_torch)
-    out = torch.zeros(M, N, dtype=val_torch)
+def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, name):
     threshold = 0 if not cmp_torch.is_floating_point else 0.0
 
     def golden(tensors):
@@ -240,24 +238,24 @@ def _split_dtype_case(cmp_dtype, cmp_torch, val_dtype, val_torch, scalar, *, nam
 
     return st.case(
         _split_dtype(4, cmp_dtype, val_dtype, threshold, scalar, M, N),
-        cmp_src,
-        v,
-        out,
+        inputs={
+            "c": st.tensor((M, N), cmp_torch, init=lambda td=cmp_torch: _source(M, N, td)),
+            "v": st.tensor((M, N), val_torch, init=lambda td=val_torch: _source(M, N, td)),
+            "out": st.zeros((M, N), val_torch),
+        },
         name=name,
         golden=golden,
-        platform=platform,
     )
 
 
 def _two_tile_case(cmp_type, dtype, torch_dtype, *, valid=None, name=None):
-    a = _source(M, N, torch_dtype)
-    b = torch.zeros(M, N, dtype=torch_dtype)
-    out = torch.zeros(M, N, dtype=torch_dtype)
     return st.case(
         _two_tiles(cmp_type, dtype, M, N, list(valid) if valid else None),
-        a,
-        b,
-        out,
+        inputs={
+            "a": st.tensor((M, N), torch_dtype, init=lambda td=torch_dtype: _source(M, N, td)),
+            "b": st.zeros((M, N), torch_dtype),
+            "out": st.zeros((M, N), torch_dtype),
+        },
         name=name or f"select_two_tiles_{_CMP_IDS[cmp_type]}",
         golden=_golden_two_tiles(cmp_type, valid),
         compare=_compare_valid_only(valid) if valid else None,
@@ -291,8 +289,10 @@ def test_comparison_modes_scalar_on_true(case_run):
         _scalar_on_false(
             5, pl.FP32, M, N, None, _THRESHOLD, _FALSE_SCALAR
         ),  # v >= 0 is false for the negative half
-        _source(M, N, torch.float32) + 100.0,
-        torch.zeros(M, N, dtype=torch.float32),
+        inputs={
+            "v": st.tensor((M, N), torch.float32, init=lambda: _source(M, N, torch.float32) + 100.0),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name="select_all_true",
         golden=lambda t: torch.where(
             t["v"] >= 0.0, t["v"], torch.as_tensor(_FALSE_SCALAR, dtype=torch.float32)
@@ -300,8 +300,10 @@ def test_comparison_modes_scalar_on_true(case_run):
     ),
     st.case(
         _scalar_on_false(5, pl.FP32, M, N, None, _THRESHOLD, _FALSE_SCALAR),
-        _source(M, N, torch.float32) - 100.0,
-        torch.zeros(M, N, dtype=torch.float32),
+        inputs={
+            "v": st.tensor((M, N), torch.float32, init=lambda: _source(M, N, torch.float32) - 100.0),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name="select_all_false",
         golden=lambda t: torch.where(
             t["v"] >= 0.0, t["v"], torch.as_tensor(_FALSE_SCALAR, dtype=torch.float32)
@@ -355,10 +357,9 @@ def test_bf16_through_the_tsel_fallback(case_run):
 # 8-bit is A5-only. On A2/A3 every op this could lower through stops at 16 bits
 # -- `tsels`, `tsel`, and the `texpands` behind `tile.full` alike -- so there is
 # no lowering to test and `tile.select` reports that instead of emitting one.
+@pytest.mark.platforms("a5", reason="8-bit selection requires A5 instructions")
 @st.cases(
-    _split_dtype_case(
-        pl.INT32, torch.int32, pl.INT8, torch.int8, -3, name="select_dtype_int8_a5", platform="a5"
-    ),
+    _split_dtype_case(pl.INT32, torch.int32, pl.INT8, torch.int8, -3, name="select_dtype_int8_a5"),
 )
 def test_int8_selection_on_a5(case_run):
     """An 8-bit selection, which only A5 has instructions for."""
@@ -393,8 +394,10 @@ def test_multiple_physical_vector_parts(case_run):
 @st.cases(
     st.case(
         _clamp,
-        _source(M, N, torch.float32),
-        torch.zeros(M, N, dtype=torch.float32),
+        inputs={
+            "v": st.tensor((M, N), torch.float32, init=lambda: _source(M, N, torch.float32)),
+            "out": st.zeros((M, N), torch.float32),
+        },
         name="select_composed_clamp",
         golden=lambda t: t["v"].clamp(-2.0, 2.0),
     )
@@ -424,8 +427,10 @@ def _nan_source() -> torch.Tensor:
     *[
         st.case(
             _scalar_on_false(c, pl.FP32, M, N, None, _THRESHOLD, _FALSE_SCALAR),
-            _nan_source(),
-            torch.zeros(M, N, dtype=torch.float32),
+            inputs={
+                "v": st.tensor((M, N), torch.float32, init=_nan_source),
+                "out": st.zeros((M, N), torch.float32),
+            },
             name=f"select_nan_{_CMP_IDS[c]}",
             golden=_golden_scalar("false", c, None, torch.float32),
         )

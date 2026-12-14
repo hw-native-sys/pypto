@@ -36,7 +36,7 @@ specialization、编译、产物存储及下述参数契约。
 kernel 要求单芯片、单入口、显式提供 Out/InOut buffer，
 且 Tensor 返回必须别名到外部参数。现有 C++ 返回血缘分析从原始 IR 生成有序别名，
 允许重复。该契约检查外部入口签名，不增加独立的内部写入及别名扫描；内部 submit
-仍可省略由 runtime 分配的 Out 参数。lowering 后核对外部参数 ABI：数量、顺序、
+也必须显式传入 Out 缓冲区。lowering 后核对外部参数 ABI：数量、顺序、
 名称、方向、dtype 和 storage。
 外部参数名称去除 SSA 版本后缀。
 HBG Host Tensor 数据读写被拒绝，设备 submit predicate 保留原语义；program 编译
@@ -99,9 +99,11 @@ tensor 的约定。
 session 是生命周期适配层，不是独立执行引擎。Simpler 负责 callable 注册和执行，
 进程管理器负责调用准入和缓存。
 
-`pypto.torch.init()` 显式借用当前 torch_npu 设备上下文，支持 onboard `a2a3` 的
-`tensormap_and_ringbuffer` 和 `host_build_graph`。显式 `device` 必须匹配当前设备，
-初始化不会切换设备。graph capture 在占用进程模式前抛出 `NotImplementedError`。
+`pypto.torch.init()` 借用当前 torch_npu 设备上下文。真机 `a2a3` 支持默认的
+`tensormap_and_ringbuffer` 和 `host_build_graph`。
+A5 上调用 `pypto.torch.init(platform="a5", runtime="host_build_graph")`。
+A5 内核执行会拒绝默认 runtime 和模拟器目标。显式 `device` 必须匹配当前设备，
+初始化不会切换设备。在录图期间调用 `init()` 会在占用进程模式前抛出 `NotImplementedError`。
 共享 `CallConfig.validate()` 在 preflight 中检查 native ring-size 约束。
 配置错误、能力缺失和 runtime 身份不匹配也在 preflight 阶段拒绝；内部异常保持原类型。
 
@@ -156,7 +158,7 @@ pending ticket 在准备和入队前持有 registration 和每次调用的资源
 Torch、torch_npu、CANN 头文件及库，通过 `-DPYPTO_BUILD_TORCH_NPU=ON` 构建；
 它不链接 Simpler C++ 实现或独立 kernel ABI。默认 core 构建不要求这些可选依赖。
 即使启用 `PYTHONOPTIMIZE`，配置阶段仍会执行 C++11 ABI 检查。
-关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`，
+关闭逻辑包装已验证的框架 teardown hooks（torch_npu `2.6.0.post2`、`2.10.0.post2`、`2.10.0.post7`，
 允许构建后缀），在框架拆除前关闭 PyPTO。无法安全清理时通过 native anchor 保留资源
 直至进程退出，避免 context 销毁后运行析构。
 fork 子进程在框架拆除前通过 native anchor 保留继承的状态，不获取继承的锁，也不关闭父进程的 Worker。
@@ -165,15 +167,16 @@ fork 子进程在框架拆除前通过 native anchor 保留继承的状态，不
 
 ```python
 import pypto.torch
-from pypto.runtime import CompileOptions, ExecutionMode
 
-pypto.torch.init()
+pypto.torch.init()  # On A5, use the HBG initialization shown above.
 # x and out are real NPU tensors; every Out/InOut buffer is supplied.
-result = op(x, out, config=CompileOptions(execution_mode=ExecutionMode.ONBOARD))
+result = op(x, out)
 ```
 
 初始化必须先于参数绑定和编译成功完成。省略 `config` 或使用 `CompileOptions` 的默认
-平台时，按初始化绑定的目标编译。直接调用拒绝非默认且不匹配的平台、`RunConfig`
+平台时，按初始化绑定的目标编译。要在 `CompileOptions` 中显式选择 A5，需要同时指定
+`BackendType.Ascend950` 和 `ExecutionMode.ONBOARD`。仅指定执行模式会选择默认的
+A2/A3 后端，与 A5 Worker 冲突。直接调用拒绝非默认且不匹配的平台、`RunConfig`
 及分布式配置。没有活跃 `PassContext` 时，编译使用 `init` 绑定的 runtime，包括 HBG；
 存在活跃 context 时，其 runtime 必须与初始化配置一致。解析后的平台和 runtime
 也用于标识缓存产物。`op.compile(..., config=run_config)`
@@ -191,7 +194,11 @@ CallFrame 构造 TaskArgs，并管理本次调用的 storage 租用，不进入 
 直到退休，再调用其 `release()` 方法。
 storage 按基址和完整容量通过 `Buffer.wrap(..., location=worker.device_location)`
 注册。Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物理 blocked
-维度。同一 storage 的 view 和重叠 pending 调用共享会话 source，每次调用持有租用
+维度。同一 storage 的 view 和重叠 pending 调用共享会话 source。每个 source 持有原生
+`c10::Storage` 引用，不能仅凭地址范围相同就复用不同所有者的 source。入队前适配器
+按调用帧核对 storage 身份、基址、容量和 view 指针。调用方不得在使用期间调整存储大小
+或重新绑定参数。队列回调不持有租用；此机制不向 Simpler 原生调用方分配器注册存储。
+每次调用持有租用
 直到 run 退休；最后一个租用通过 `Worker.release_buffer()` 关闭 source 并清除缓存导入。
 释放失败时保留租用供后续重试。Tensor 使用 INPUT/OUTPUT_EXISTING/
 INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
@@ -284,7 +291,8 @@ eager 提交也会检查 PyPTO 仍持有的录制 stream，因此排队等待加
 处理完其他待清理的 ticket 后报告错误，期间可能等待 eager 调用完成。进程退出前应 reset 或销毁 graph。销毁失败、部分录制、同步失败、
 native release 失败均保留 owner，以便重试清理。
 
-`tests/st/runtime/kernel/test_torch_capture.py` 覆盖 HBG/TMR、task queue 0/1：冷调用拒绝、
+`tests/st/runtime/kernel/test_torch_capture.py` 在 A2/A3 和 A5 上覆盖 HBG，
+在 A2/A3 上还覆盖 TMR。两种 task queue 模式（0 和 1）均测试冷调用拒绝、
 三个存活 graph 中交错的多个 Torch/PyPTO 节点、其他 stream 上修改输入后的 replay、固定
 scalar 快照、独立 model 释放、其余 graph 继续 replay，以及随后复用 eager 路径。
 单测还覆盖排队回调、model 地址复用、retention 失败、清理重试和 graph 方法保持原样。
@@ -327,8 +335,9 @@ frame 使用期间，调用方不能 resize 或使借用的 storage 失效。
 - 要求 base NCHW (0)、ND (2) 或 NCDHW (30) 格式的连续 strided view，保留非零 storage offset
   和逻辑地址。其他格式、转置 view、未解析的 conjugate/negative view 及无效 storage
   边界明确报错，不进行复制或格式转换。
-- 显式 `layout="NZ"` 且 `platform="a2a3"` 时允许只读 FP16/BF16/INT8 的原生
-  format 29 输入；物理维度必须对应完整、无 padding、零 storage offset 的 NZ 矩阵。
+- 显式 `layout="NZ"` 时，适配器可借用原生 format 29 的只读输入。
+  A2/A3 支持 FP16、BF16 和 INT8，A5 仅支持 BF16。
+  物理维度必须对应完整、无 padding、零 storage offset 的 NZ 矩阵。
   声明 NZ 的参数拒绝 base-format storage，适配器不转换布局。
   物理描述符查询按需加载可选 native adapter；UT 仅替换该查询边界。
   签名校验直接比较逻辑 Torch shape 与逻辑 `ParamInfo`；物理查询独立校验
@@ -436,16 +445,18 @@ dispatcher/compiler 集成。
 
 `tests/st/runtime/kernel/test_torch_eager.py` 新增 eager 数值执行 ST，覆盖单次调用、
 八次具有数据依赖的连续调用，以及 Torch NPU/PyPTO 交错调用。三种场景均覆盖默认和
-非默认 stream、两种受支持的 runtime 和 task queue 模式 0/1，并在独立解释器中执行以隔离进程执行模式。
+非默认 stream，在 A2/A3 和 A5 上测试 HBG，在 A2/A3 上还测试 TMR。
+task queue 模式 0 和 1 在独立解释器中执行，以隔离进程执行模式。
 CI 使用单独的 pytest 步骤，确保父进程尚未初始化设备。
 所有结果在最后一次 stream 同步后与 CPU 参考值比较，连续调用和交错调用之间不插入
 同步。输出缓冲区预填 NaN，并改变运行时 scalar，以检测漏写和过期参数。
 
 ```bash
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
+python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-24 个执行用例需要真实 NPU、`torch_npu` 和可选 `pypto._torch_npu` adapter；缺少
+A2/A3 的 24 个或 A5 的 12 个执行用例需要真实 NPU、`torch_npu` 和可选的 `pypto._torch_npu` adapter。缺少
 这些依赖或指定 `--codegen-only` 时跳过。另有两个 codegen 冒烟用例，分别为两种
 runtime 完整编译测试 kernel，但不验证设备执行。执行用例被跳过时，CI 通过不能
 证明 eager 数值执行正确。

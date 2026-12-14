@@ -11,24 +11,88 @@
 
 import ctypes
 import importlib
-import importlib.util
 import os
 import subprocess
 import sys
 from pathlib import Path
 
+import pypto.language as pl
 import pytest
 import torch
 from pypto.torch import init
 
-from tests.st.runtime.kernel.test_torch_eager import eager_add_bias
+from tests.st.runtime.kernel.test_torch_eager import eager_add_bias, require_kernel_npu
+
+
+@pl.jit.incore
+def _nz_mm_core(
+    x: pl.Tensor[[16, 64], pl.BF16],
+    w: pl.Tensor[[32, 64], pl.BF16, pl.NZ],
+    out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+):
+    a = pl.load(x, [0, 0], [16, 64], target_memory=pl.Mem.Mat)
+    b = pl.load(w, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+    pl.store(pl.matmul(a, pl.tile.transpose_view(b)), [0, 0], out)
+    return out
+
+
+@pl.jit
+def nz_matmul(
+    x: pl.Tensor[[16, 64], pl.BF16],
+    w: pl.Tensor[[32, 64], pl.BF16, pl.NZ],
+    out: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
+):
+    out = _nz_mm_core(x, w, out)
+    return out
+
+
+def _nz_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    # Asymmetric, nonconstant blocks expose a swapped row/column layout.
+    x = (torch.arange(16 * 64).reshape(16, 64) % 13 - 6).to(torch.bfloat16)
+    w = (torch.arange(32 * 64).reshape(32, 64) % 19 - 9).to(torch.bfloat16)
+    return x, w
+
+
+def _run_native_nz(device: int) -> None:
+    """Check format-29 borrowing on eager launch and changed-input graph replay."""
+    torch_npu = importlib.import_module("torch_npu")
+    npu = torch_npu.npu
+    npu.config.allow_internal_format = True
+    x, w = _nz_inputs()
+    stream = npu.Stream(device=device)
+    with npu.stream(stream):
+        source = x.to(f"npu:{device}")
+        dense = w.to(source.device)
+        weight = torch_npu.npu_format_cast(dense, 29)
+        assert torch_npu.get_npu_format(weight) == 29
+        out = torch.full((16, 32), float("nan"), device=source.device, dtype=torch.float32)
+        assert nz_matmul(source, weight, out) is out
+        stream.synchronize()
+        torch.testing.assert_close(out.cpu(), x.float() @ w.float().T, rtol=0, atol=0)
+        # A cached specialization must still reject ND storage of the same shape.
+        with pytest.raises(ValueError, match="requires native NZ storage"):
+            nz_matmul(source, dense, out)
+
+        graph = npu.NPUGraph()
+        with npu.graph(graph, stream=stream):
+            assert nz_matmul(source, weight, out) is out
+        for delta in (1, -2):
+            updated = x + delta
+            source.copy_(updated)
+            out.fill_(float("nan"))
+            graph.replay()
+            stream.synchronize()
+            torch.testing.assert_close(out.cpu(), updated.float() @ w.float().T, rtol=0, atol=0)
+        graph.reset()
 
 
 def _reference_input() -> torch.Tensor:
     return torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64) / 64
 
 
-def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Tensor) -> None:
+def _run_capture_case(
+    case: str, device: int, runtime: str, reference: torch.Tensor, platform: str = "a2a3"
+) -> None:
     torch_npu = importlib.import_module("torch_npu")
     if not torch_npu.npu.is_available():
         sys.exit(77)
@@ -38,7 +102,10 @@ def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Ten
     original_methods = tuple(
         getattr(graph_type, name) for name in ("capture_begin", "capture_end", "replay", "reset")
     )
-    init(device=device, runtime=runtime)
+    init(device=device, platform=platform, runtime=runtime)
+    if case == "native_nz":
+        _run_native_nz(device)
+        return
     stream = npu.Stream(device=device)
     replay_stream = npu.Stream(device=device)
     graphs = []
@@ -131,23 +198,23 @@ def _run_capture_case(case: str, device: int, runtime: str, reference: torch.Ten
 
 @pytest.mark.parametrize("task_queue", ["0", "1"])
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-@pytest.mark.parametrize("case", ["cold", "multi", "joined"])
+@pytest.mark.parametrize(
+    "case", ["cold", "multi", "joined", pytest.param("native_nz", marks=pytest.mark.platforms("a5"))]
+)
 def test_torch_capture_execution(test_config, runtime, case, task_queue):
-    if test_config.codegen_only or test_config.platform != "a2a3":
-        pytest.skip("Torch capture execution requires an onboard a2a3 NPU")
-    for dependency in ("torch_npu", "pypto._torch_npu"):
-        if importlib.util.find_spec(dependency) is None:
-            pytest.skip(f"Torch capture execution requires {dependency}")
+    require_kernel_npu(test_config, runtime)
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import runpy, sys; ns = runpy.run_path(sys.argv[1]); "
-            "ns['_run_capture_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], ns['_reference_input']())",
+            "ns['_run_capture_case'](sys.argv[2], int(sys.argv[3]), sys.argv[4], "
+            "ns['_reference_input'](), sys.argv[5])",
             str(Path(__file__).resolve()),
             case,
             str(test_config.device_id),
             runtime,
+            test_config.platform,
         ],
         env={
             **os.environ,

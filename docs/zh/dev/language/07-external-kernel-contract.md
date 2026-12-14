@@ -432,7 +432,7 @@ include 目录及其所有祖先路径也不能与 bundle 中的文件重合；i
 ## 公开返回与写回
 
 每个 tensor 参数必须有且只有一个 `TensorEffect`。每个被写参数必须有一个 `WritebackBinding`，
-与 Python 函数是否返回该参数无关。`ReturnBinding` 独立描述每个公开 tensor 返回；允许重复或只读参数返回。
+与 Python 函数是否返回该参数无关。`ReturnBinding` 独立描述每个公开 tensor 返回；独立的 provider 契约允许重复或只读参数别名；JIT extern 声明要求按规范顺序返回可写张量。
 v1 返回与完整的实参 view 共享存储，不一定对应完整底层分配。新分配、设备 scalar 返回以及任意返回 view
 表达式不属于 v1 支持范围。
 
@@ -455,21 +455,20 @@ contract = KernelContract(
         TensorEffect(1, Access.READ_WRITE, Coverage.PARTIAL),
         TensorEffect(2, Access.WRITE, Coverage.FULL),
     ),
-    public_returns=(ReturnBinding(2),),
+    public_returns=(ReturnBinding(1), ReturnBinding(2)),
     writebacks=(WritebackBinding(1), WritebackBinding(2)),
 )
 plan = plan_call(contract)
 assert plan.result_parameters == (1, 2)
-assert plan.public_slots == (1,)
+assert plan.public_slots == (0, 1)
 assert plan.writeback_slots == ((1, 0), (2, 1))
 ```
 
-对公开调用 `result = stage(x, state, out)`，内部调用返回更新后的 `state` 和 `out`，仅将后者投影为
-`result`。JIT 已根据计划改写后续 state 使用，并通过现有 inline/存储分析跨边界传播写入。
+对公开调用 `state, result = stage(x, state, out)`，内部调用返回更新后的 `state` 和 `out`。
+调用方可使用任一返回值。JIT 已根据计划改写后续 state 使用，并通过现有 inline/存储分析跨边界传播写入。
 运行 pass 前必须将投影落实为 IR；`NormalizeReturnOrder` 后不能继续使用旧的结果序号。
 
-IR 原型复用 `external_return_params` 中对本函数参数的引用，以及 `param_directions` 和返回类型。
-该表示可以在参数重建后保持关系，避免按 shape 或输出位置猜测别名。无需新增 IR 节点或 binding。
+IR 声明根据可写张量参数推导返回别名。非 void 声明先返回全部 InOut 张量，再返回全部 Out 张量，每个位置的 dtype 和形状须匹配。
 参见[已有 extern 返回声明](04-external-kernels.md)。
 
 ## 部分写入、view 与别名
@@ -529,13 +528,10 @@ PyPTO 在 `compile_incore` 返回前校验链接后的 AI Core ELF；对于源�
 普通 extern 校验不会施加 VPTO helper 对其他分配段的禁令，例如 AscendC 的 block-local
 存储段。Helper 构建仍执行 VPTO 的附加自包含镜像校验。
 
-可变二进制缓存 context 使用 schema 3：旧 stamp 会使原始代码缓存和 ELF sidecar 均失效，
-即使文件摘要匹配也不能复用。已发布的 `BINARY_READY` manifest 同样使用 schema 3，包含
-分布式父级和子级 manifest（Simpler #3262 使 A5 HBG manifest 记录的运行时名在已废弃/
-改名的实现之间产生歧义后，从 schema 2 升级而来；详见
-`docs/zh/dev/codegen/02-kernel_wrapper.md`）。旧 prebuilt manifest 会在构造 callable
-前被拒绝，需要从源码重新构建这些产物。仅凭原始代码字节无法证明原 ELF 的入口位置。
-新生成且通过校验的缓存仍可复用。
+可变二进制缓存和 `BINARY_READY` manifest 均使用 schema 4，包括分布式父级和子级
+manifest。硬件内核保留链接后的 ELF，Simpler 每次加载时从 `sh_addralign` 读取
+`.text` 的对齐要求。即使代码字节相同，两个内核的对齐要求也可能不同。模拟器内核
+仍保留共享库。旧版缓存标记会使缓存和 sidecar 失效。旧版预构建产物需从源码重新构建。
 
 ## 版本与缓存身份
 
@@ -570,13 +566,8 @@ JIT 在解析与 SSA 转换前，将外部调用的公开返回值和隐藏 tens
 内部 `SpecializeContext.external_contract` 接收已绑定 extern 声明的已准备契约。
 契约的公开返回参数映射必须与声明一致：调用方元数据在此交接之前已推导，
 不一致的映射会被拒绝，避免后续函数使用过期的结果元数据。
-既有 extern 从经验证的参数方向和返回别名生成同样的调用计划。部分或未知覆盖写入
-使用 `InOut`，保留输入依赖；公开结果顺序、重复别名、只读别名及 Python tuple
-返回注解保持原意，原生 ABI 参数顺序不变。所有投影在 pass 执行前成为 IR，不能在
-`NormalizeReturnOrder` 之后继续使用原始结果槽位编号。
-写回投影保留实际参数的描述符类型，包括通过局部别名读取的动态维度。
-仅有 InOut 参数且使用裸 `-> pl.Tensor` 注解的旧式 stub，以第一个 InOut 缓冲区
-作为公开结果；无返回注解的 void stub 仍只产生隐藏写回。
+非 void 的 JIT extern 声明先返回全部 InOut 张量，再返回全部 Out 张量。写回结果保留对应实参的描述符，
+包括通过局部别名读取的动态维度。void 声明可以仅在内部传递写回结果。
 
 外部调用须为独立语句，或赋值/return 的完整右值。嵌套表达式、条件、循环迭代器和
 上下文管理器头部中的外部调用会报明确错误，应先将调用结果绑定到局部变量。

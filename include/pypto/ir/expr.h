@@ -1105,71 +1105,10 @@ inline constexpr const char* kAttrPredicate = "predicate";
 class Submit : public Expr {
  public:
   OpPtr op_;  // Callee (typically a GlobalVar)
-  // Positional arguments. **Canonical statement of the args-coverage
-  // invariant** — every pass and codegen consumer reads this comment; do not
-  // restate it locally, cross-reference it.
-  //
-  // ``Call`` maps positionally by identity — ``args_[i]`` binds
-  // ``callee->params_[i]`` — with full coverage:
-  // ``args_.size() == params_.size()``.
-  //
-  // ``Submit`` has **bounded** coverage, ``args_.size() <= params_.size()``,
-  // and identity holds only over the leading caller-supplied args. Writing
-  // ``gap = params_.size() - args_.size()`` and ``ctx`` for the number of
-  // trailing ``CommCtxType`` params, the mapping is:
-  //
-  //   * ``i`` in ``[0, args_.size() - ctx)``    → ``params_[i]``
-  //   * ``i`` in ``[args_.size() - ctx, args_.size())`` → ``params_[i + gap]``
-  //
-  // so with params ``[x, omitted_out, ctx]`` the args are ``[x, ctx]`` and
-  // ``args_[1]`` binds ``params_[2]``, not ``params_[1]``. Identity is
-  // recovered exactly when ``gap == 0`` (which includes every ``Call``).
-  //
-  // The regions behind that mapping, in callee param order:
-  //
-  //   1. ``[0, args_.size() - ctx)`` — **caller-supplied**. Any direction:
-  //      ``In``, ``InOut``, *and* ``Out``. A caller-allocated ``Out`` param is
-  //      an ordinary positional arg and is NOT excluded from ``args_``;
-  //      orchestration codegen has a live branch for exactly this case
-  //      (``GenerateSubmitReturnAliases`` aliases the return-tuple element to
-  //      ``args_[param_idx]``, because the runtime's ``TaskOutputTensors``
-  //      holds only runtime-created outputs).
-  //   2. ``[args_.size() - ctx, params_.size() - ctx)`` — **runtime-allocated
-  //      outputs**, present only when the gap is non-empty. These must be
-  //      declared ``Out``; no arg is passed, so orchestration codegen synths
-  //      one ``add_output(TensorCreateInfo)`` per param, in callee param order
-  //      (``EmitSubmitSynthOutputEntry``), and the matching return-tuple
-  //      element aliases to ``task_<n>_outs.get_ref(param_idx - (args_.size()
-  //      - ctx))``.
-  //   3. ``[params_.size() - ctx, params_.size())`` — the **CommCtx suffix**
-  //      appended by ``MaterializeDistTensorCtx``. Both signature and call site
-  //      grow together, so ``args_`` carries this suffix in full and it is
-  //      *not* part of the prefix. ``ctx`` is the count of trailing
-  //      ``CommCtxType`` params. Consequently ``args_`` is a plain prefix of
-  //      ``params_`` only while ``ctx == 0``; after that pass it is a prefix
-  //      plus a suffix, with region 2 as the gap between them. Consumers that
-  //      index ``args_`` against ``params_`` must subtract ``ctx`` first.
-  //
-  // The parser can represent an omitted Out in region 2. At pipeline input,
-  // SignatureContractValid rejects this gap for resolved, non-exempt callees.
-  // Standalone passes and codegen can still receive legacy IR directly and
-  // must account for all three regions when mapping arguments. Regression
-  // coverage: ``TestDeriveSubmit`` in
-  // tests/ut/ir/transforms/test_derive_call_directions.py (pass side) and
-  // ``test_submit_runtime_allocated_out_synths_add_output_and_get_ref_alias``
-  // in tests/ut/codegen/test_orchestration_manual_scope.py (codegen side,
-  // covering all three regions in one program).
-  //
-  // Note the args-side asymmetry does NOT change the return shape: the result
-  // stays ``Tuple[<callee return>..., Scalar[TASK_ID]]``. Appending an ``Out``
-  // param mirrors an existing declared return rather than adding one, so
-  // regions 1 and 2 both surface through the *same* return-tuple elements —
-  // only the aliasing target differs (arg vs synth output).
-  //
-  // This cannot be constructor-checked: ``op_`` is an ``OpPtr``, so the node
-  // has the callee's *name* but not its ``Function``, and ``params_`` is
-  // unreachable from here. The bound is enforced where the callee resolves —
-  // ``DeriveCallDirections`` and orchestration codegen's ``BuildTaskParams``.
+  // Like Call, Submit supplies every callee parameter positionally:
+  // args_.size() == callee->params_.size() and args_[i] binds params_[i].
+  // This includes writable tensor buffers and materialized CommCtx parameters.
+  // The result tuple appends the producer TaskId after the callee's returns.
   std::vector<ExprPtr> args_;
   std::vector<ExprPtr> deps_;  // TaskId dependencies (Scalar[TASK_ID] / Array[N, TASK_ID])
   // SPMD launch spec — populated only by ``pl.spmd_submit(...)``.

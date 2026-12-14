@@ -509,6 +509,78 @@ def test_device_workers_submit_once_and_bind_real_xdist_workers(
     assert [(tmp_path / f"gw{i}").read_text() for i in range(count)] == ids.split(",")
 
 
+def test_device_workers_cards_per_worker_and_task_submit_device(tmp_path, monkeypatch, fake_device_queue):
+    """Multi-card slicing gives each xdist worker K cards and forwards --task-submit-device."""
+    workers = importlib.import_module("harness.device_workers")
+    assert workers.partition_allocation("7,2,5,0", 2, 2) == [[7, 2], [5, 0]]
+    with pytest.raises(pytest.UsageError, match="--cards-per-worker must be positive"):
+        workers.partition_allocation("7,2", 2, 0)
+
+    case = tmp_path / "test_multicard_workers.py"
+    case.write_text(
+        "import os\nfrom pathlib import Path\nimport pytest\n"
+        "@pytest.mark.multi_card(2)\n"
+        '@pytest.mark.parametrize("item", range(4))\n'
+        "def test_slice(item, device_ids, test_config, worker_id):\n"
+        "    expected = [int(x) for x in os.environ['TASK_DEVICE'].split(',')]\n"
+        "    assert len(expected) == 2\n"
+        "    assert device_ids == expected and test_config.device_id == expected[0]\n"
+        "    Path(worker_id).write_text(os.environ['TASK_DEVICE'])\n"
+    )
+    monkeypatch.setenv("TASK_DEVICE", "")
+    monkeypatch.setenv("IDS", "7,2,5,0")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            "--device-workers=2",
+            "--cards-per-worker=2",
+            "--task-submit-device=0-7",
+            "--task-queue-timeout=25",
+            "--task-max-time=10",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert fake_device_queue.read_text().splitlines() == [
+        "--device 0-7 --device-num 4 --timeout 25 --max-time 10 --run"
+    ]
+    assert [(tmp_path / "gw0").read_text(), (tmp_path / "gw1").read_text()] == ["7,2", "5,0"]
+
+    # Pre-existing TASK_DEVICE conflicts with an explicit non-auto --task-submit-device.
+    monkeypatch.setenv("TASK_DEVICE", "7,2,5,0")
+    conflict = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "st.conftest",
+            case.name,
+            "-q",
+            "--device-workers=2",
+            "--cards-per-worker=2",
+            "--task-submit-device=0-7",
+        ],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert conflict.returncode != 0
+    assert "cannot apply --task-submit-device when TASK_DEVICE is already set" in conflict.stderr
+
+
 def test_a5_workflow_runs_both_suites_in_one_allocation(
     tmp_path, tmp_path_factory, monkeypatch, fake_device_queue
 ):

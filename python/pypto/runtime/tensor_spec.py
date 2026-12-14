@@ -70,8 +70,10 @@ class TensorSpec:
             fn = self.init_value
             if fn in (torch.randn, torch.rand, torch.zeros, torch.ones):
                 return fn(self.shape, dtype=self.dtype)
-            # Generic callable: call with no arguments, then cast
+            # Generic callable: call with no arguments, then cast if needed
             result: Any = fn()
+            if isinstance(result, torch.Tensor) and result.dtype == self.dtype:
+                return result
             return torch.as_tensor(result, dtype=self.dtype)
         raise TypeError(f"Unsupported init_value type {type(self.init_value)!r} for tensor {self.name!r}")
 

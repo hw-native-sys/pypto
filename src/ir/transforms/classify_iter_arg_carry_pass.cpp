@@ -111,10 +111,7 @@ ForStmtPtr FindForStmtByReturnVar(const StmtPtr& body, const Var* target) {
 /// a genuine write and, if ``NoDep`` were simply admitted, invents one on a
 /// read-only slot, which shifts every later index in the positional walk below.
 ///
-/// Indices are param indices. They double as arg indices only where the two
-/// coincide; every caller range-checks against ``args_.size()`` before use,
-/// which is also what keeps a ``Submit``'s runtime-allocated (uncovered) params
-/// out — those have no caller-supplied arg to alias to.
+/// Each parameter index also identifies its positional argument.
 [[nodiscard]] std::vector<size_t> CalleeWrittenParamIndices(const FunctionPtr& callee) {
   std::vector<size_t> indices;
   if (!callee) return indices;
@@ -142,8 +139,6 @@ ForStmtPtr FindForStmtByReturnVar(const StmtPtr& body, const Var* target) {
     auto written = CalleeWrittenParamIndices(callee);
     if (position < written.size()) param_idx = written[position];
   }
-  // No mapping, or a runtime-allocated param the caller never passed: there is
-  // no arg to alias to.
   if (!param_idx.has_value() || *param_idx >= call->args_.size()) return nullptr;
   auto out_arg = AsVarLike(call->args_[*param_idx]);
   return out_arg ? out_arg.get() : nullptr;

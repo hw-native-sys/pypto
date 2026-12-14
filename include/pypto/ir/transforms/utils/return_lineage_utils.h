@@ -117,10 +117,9 @@ std::vector<ReturnedValueBinding> AnalyzeReturnedValues(const FunctionPtr& func,
 
 /// Read the return->param map from @p func's explicit return contract.
 ///
-/// External declarations use kAttrExternalReturnParams instead of a ReturnStmt.
-/// Both this structural reader and the general tracer validate that contract;
-/// absent metadata permits only the complete ordered Out/InOut parameter list.
-/// Ambiguous or malformed external contracts raise a user-facing error.
+/// Non-void external declarations return each InOut tensor followed by each Out
+/// tensor. Both readers validate result count, dtype and shape against these slots.
+///
 ///
 /// For InCore/Group/Spmd/Graph/Orchestration, `NormalizeReturnOrder` rewrites each tensor param-writeback
 /// return to reference its param directly, and `IRProperty::ReturnParamsExplicit` verifies it. Once that

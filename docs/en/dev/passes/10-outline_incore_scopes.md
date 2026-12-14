@@ -237,10 +237,7 @@ handing a capture to a write-only slot is not itself counted as a read.
 That skip covers `pl.submit` as well as a plain call. The base visitor does not
 forward `Submit` to the `Call` handler, so a launch needs its own rule or every
 launch argument counts as a read and a capture handed only to an `Out` slot
-comes back `InOut`. `Submit` maps `args_[i]` to `params_[i]` over a prefix
-(`args_.size() <= params_.size()`; the omitted tail is runtime-allocated), and
-the trailing `CommCtx` params that would break that identity are materialised by
-pass 48, long after any outliner runs. Its `deps_` are always read — they are
+comes back `InOut`. Each `Submit` argument binds the parameter at the same index. Its `deps_` are
 TaskId values the launch consumes, never a write destination.
 
 **Hierarchy scopes are an exception.** `OutlineScope` deliberately leaves

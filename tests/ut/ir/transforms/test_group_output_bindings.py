@@ -512,8 +512,8 @@ def test_shared_computed_callees_keep_each_groups_storage_private():
 
 
 @pytest.mark.parametrize("add_fresh_output", [False, True])
-def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_output):
-    """The old Submit output gap is filled before new outputs, with ctx still at the end."""
+def test_existing_out_precedes_added_output_and_comm_ctx(add_fresh_output):
+    """A new output is inserted after the caller-provided Out and before the context on every edge."""
     span = ir.Span.unknown()
     tensor_type = ir.TensorType([16, 16], ir.DataType.FP16)
     ctx_type = ir.CommCtxType()
@@ -533,7 +533,7 @@ def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_outpu
         fresh = ir.Var("fresh", computed.type, span)
         producer_body.append(ir.AssignStmt(fresh, computed, span))
         # Logical result zero belongs to the NEW output parameter; result one
-        # belongs to the original omitted Out parameter.
+        # belongs to the original Out parameter.
         returned.insert(0, fresh)
     producer_body.append(ir.ReturnStmt(returned, span))
     producer = ir.Function(
@@ -546,19 +546,20 @@ def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_outpu
     )
     submit_type = ir.TupleType([tensor_type] * len(returned) + [ir.ScalarType(ir.DataType.TASK_ID)])
     group_x, group_ctx = ir.Var("x", tensor_type, span), ir.Var("ctx", ctx_type, span)
+    group_out = ir.Var("old_buffer", tensor_type, span)
     pair, result = ir.Var("pair", submit_type, span), ir.Var("result", tensor_type, span)
     submit = ir.Submit(
         ir.GlobalVar("producer"),
-        [group_x, group_ctx],
+        [group_x, group_out, group_ctx],
         [],
         {},
-        {"arg_directions": [ir.ArgDirection.Input, ir.ArgDirection.Scalar]},
+        {"arg_directions": [ir.ArgDirection.Input, ir.ArgDirection.OutputExisting, ir.ArgDirection.Scalar]},
         submit_type,
         span,
     )
     group = ir.Function(
         "mixed",
-        [group_x, group_ctx],
+        [group_x, (group_out, ir.ParamDirection.Out), group_ctx],
         [tensor_type],
         ir.SeqStmts(
             [
@@ -572,15 +573,18 @@ def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_outpu
         ir.FunctionType.Group,
     )
     main_x, main_ctx = ir.Var("x", tensor_type, span), ir.Var("ctx", ctx_type, span)
+    main_out = ir.Var("dst", tensor_type, span)
     main_result = ir.Var("result", tensor_type, span)
     main = ir.Function(
         "main",
-        [main_x, main_ctx],
+        [main_x, (main_out, ir.ParamDirection.Out), main_ctx],
         [tensor_type],
         ir.SeqStmts(
             [
                 ir.AssignStmt(
-                    main_result, ir.Call(ir.GlobalVar("mixed"), [main_x, main_ctx], tensor_type, span), span
+                    main_result,
+                    ir.Call(ir.GlobalVar("mixed"), [main_x, main_out, main_ctx], tensor_type, span),
+                    span,
                 ),
                 ir.ReturnStmt([main_result], span),
             ],
@@ -589,7 +593,7 @@ def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_outpu
         span,
         ir.FunctionType.Orchestration,
     )
-    before = ir.Program([producer, group, main], "omitted_group_output_with_ctx", span)
+    before = ir.Program([producer, group, main], "group_output_with_ctx", span)
 
     expected_x, expected_ctx = ir.Var("x", tensor_type, span), ir.Var("ctx", ctx_type, span)
     storage = [ir.Var("old_buffer", tensor_type, span)]
@@ -642,9 +646,9 @@ def test_omitted_existing_out_precedes_added_output_and_comm_ctx(add_fresh_outpu
         and isinstance(statement.value, ir.Call)
         and statement.value.op.name == ir.get_op("tensor.create").name
     ]
-    assert len(creates) == 1 + int(add_fresh_output)
+    assert len(creates) == int(add_fresh_output)
     caller_launch = _global_launches(caller)[0]
-    assert list(caller_launch.args) == [caller.params[0], *creates, caller.params[1]]
+    assert list(caller_launch.args) == [caller.params[0], caller.params[1], *creates, caller.params[2]]
     assert len({value.unique_id for value in creates}) == len(creates)
 
 

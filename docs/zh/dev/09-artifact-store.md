@@ -204,8 +204,9 @@ restored.load()  # Validates metadata and bytes; does not compile or execute.
    句柄物化到私有目录。加锁顺序是产物 key 锁，再到私有运行时构建锁。
 3. 使用现有运行时编译器完成全部芯片构建。即使旧上下文标记匹配，也跳过继承的可变
    二进制缓存和源码旁的二进制文件：generated 身份不能证明这些字节有效。
-   记录传给 `CoreCallable.build` 的最终 kernel
-   字节和传给 `ChipCallable.build` 的 orchestration 字节。编译和组装不会在设备上执行；
+   硬件 kernel 保存链接后的 ELF，供 Simpler 加载时恢复 `.text` 的对齐要求。模拟器
+   kernel 保存共享库。两者均保存传给 `ChipCallable.build` 的 orchestration 字节。
+   编译和组装不会在设备上执行。
    每个私有编译锁释放后，删除其 `cache/` 目录（包括上下文标记和锁文件）及生成源码旁
    的 `.o`/`.so` 输出。保留源码、配置、extern 输入、二进制 manifest，以及 `prebuilt/`
    下每份最终二进制的唯一副本。继承的缓存和旁置二进制文件不再纳入 ready spec。
@@ -213,7 +214,9 @@ restored.load()  # Validates metadata and bytes; does not compile or execute.
 4. 读取带版本的 `binary_manifest.json`，在构造任何 callable 前校验所有子项。
    记录包含相对二进制路径、大小、SHA-256 摘要、平台、运行时配置、函数 ID、签名和
    诊断名称。分布式父标记列出完整的芯片子构建集合。
-5. 从字节重建 callable。Ready 加载不解析 PTO-ISA、不构造编译器、不获取可写缓存锁、
+5. 加载硬件 kernel 时，将 Simpler 提取的带对齐信息的 `.text` 传给
+   `CoreCallable.build`。模拟器直接传入共享库字节。
+   Ready 加载不解析 PTO-ISA、不构造编译器、不获取可写缓存锁、
    不改写头文件、不执行 `kernel_config.py`，也不写二进制上下文标记或 Python 字节码。
    仍需要与所提供 key 对应的兼容运行时库。
 

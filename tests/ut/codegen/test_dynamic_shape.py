@@ -321,8 +321,11 @@ class Program:
     [(64, 0, False, "%arg2"), (63, 1, False, "%c64_index"), (64, 1, True, "%c64_index")],
     ids=["whole_rows", "column_slice", "clamped_column_slice"],
 )
-def test_incore_singleton_batch_preserves_row_stride(tmp_path, width, offset, clamp, row_stride):
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "whole_row_subslice"])
+def test_incore_singleton_batch_preserves_row_stride(tmp_path, width, offset, clamp, row_stride, nested):
     valid_width = min(width, 64 - offset)
+    subslice = "part = pl.slice(window, [1, 8, pl.tensor.dim(window, 2)], [0, 0, 0])" if nested else ""
+    operand = "part" if nested else "window"
     program = pl.parse_program(f"""
 W = pl.dynamic("W")
 
@@ -338,7 +341,8 @@ class Program:
     def main(self, data: pl.Tensor[[2, 8, 64], pl.FP32],
              out: pl.Out[pl.Tensor[[1, 1, 32], pl.FP32]]) -> pl.Tensor[[1, 1, 32], pl.FP32]:
         window = pl.slice(data, [1, 8, {width}], [0, 0, {offset}], clamp={clamp})
-        result = self.read_row(window, out)
+        {subslice}
+        result = self.read_row({operand}, out)
         return result
 """)
     ir.compile(program, output_dir=str(tmp_path), backend_type=BackendType.Ascend950, skip_ptoas=True)
@@ -349,10 +353,13 @@ class Program:
 
 
 @pytest.mark.parametrize("clamped_first", [False, True])
-def test_graph_forwarded_clamp_preserves_row_stride(tmp_path, clamped_first):
+@pytest.mark.parametrize("helper_width", ["64", "J"], ids=["static_width", "dynamic_width"])
+def test_graph_forwarded_clamp_preserves_row_stride(tmp_path, clamped_first, helper_width):
     first, second = ("tail", "whole") if clamped_first else ("whole", "tail")
+    tail_width = 64 if helper_width == "64" else 32
     program = pl.parse_program(f"""
 W = pl.dynamic("W")
+J = pl.dynamic("J")
 
 @pl.program
 class Program:
@@ -363,7 +370,7 @@ class Program:
         return pl.store(tile, [0, 0, 0], out)
 
     @pl.function(type=pl.FunctionType.Graph)
-    def helper(self, x: pl.Tensor[[1, 8, 64], pl.FP32],
+    def helper(self, x: pl.Tensor[[1, 8, {helper_width}], pl.FP32],
                out: pl.Out[pl.Tensor[[1, 1, 32], pl.FP32]]) -> pl.Tensor[[1, 1, 32], pl.FP32]:
         result = self.read_row(x, out)
         return result
@@ -372,7 +379,7 @@ class Program:
     def main(self, data: pl.Tensor[[2, 8, 64], pl.FP32], a: pl.Out[pl.Tensor[[1, 1, 32], pl.FP32]],
              b: pl.Out[pl.Tensor[[1, 1, 32], pl.FP32]]):
         whole = pl.slice(data, [1, 8, 64], [0, 0, 0])
-        tail = pl.slice(data, [1, 8, 64], [0, 0, 1], clamp=True)
+        tail = pl.slice(data, [1, 8, {tail_width}], [0, 0, 1], clamp=True)
         a = self.helper({first}, a)
         b = self.helper({second}, b)
         return

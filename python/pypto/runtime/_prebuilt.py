@@ -33,7 +33,8 @@ BINARY_MANIFEST = "binary_manifest.json"
 # The retired A5 HOST_BUILD_GRAPH_EXPERIMENTAL option recorded "host_build_graph"
 # for the original scheduler. After #3262, that same name identifies the former
 # "percounter" implementation, so the runtime name alone cannot identify the ABI.
-_BINARY_SCHEMA = 3
+# Schema 4 retains hardware ELFs, including .text alignment, in each kernel record.
+_BINARY_SCHEMA = 4
 _DIRECTIONS = {"SCALAR", "IN", "OUT", "INOUT"}
 
 
@@ -462,6 +463,20 @@ def load_prebuilt(
     ChipCallable = native.ChipCallable
     CoreCallable = native.CoreCallable
     from ._callable_identity import register_callable_identity  # noqa: PLC0415
+
+    if not platform.endswith("sim"):
+        from . import _device_image  # noqa: PLC0415
+
+        # Restore all aligned payloads before constructing any callable. Equal
+        # text can have different alignment, so share only identical ELFs.
+        payloads: dict[bytes, bytes] = {}
+        for record in records.values():
+            for kernel in record["kernels"]:
+                image = kernel["binary"]
+                if image not in payloads:
+                    _device_image.validate_device_entry(image)
+                    payloads[image] = _device_image.extract_device_text(image)
+                kernel["binary"] = payloads[image]
 
     result: dict[str, tuple[Any, str, dict[str, Any]]] = {}
     for name, record in records.items():

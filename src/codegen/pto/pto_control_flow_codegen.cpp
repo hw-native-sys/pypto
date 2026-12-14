@@ -29,6 +29,7 @@
 #include "pypto/ir/transforms/utils/memref_utils.h"
 #include "pypto/ir/transforms/utils/transform_utils.h"
 #include "pypto/ir/type.h"
+#include "src/codegen/pto/pto_function_state.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
 
 namespace pypto {
@@ -112,7 +113,7 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
           // this shared view can also restore the base ptr (else
           // GetTensorBasePtr would fall back to the view SSA). Both branches
           // yield the same backing, so the recorded base ptr is consistent.
-          fs_.view_ssa_to_base_ptr[view] = GetTensorBasePtr(tensor_var);
+          fs_->views.view_ssa_to_base_ptr[view] = GetTensorBasePtr(tensor_var);
           if (As<ir::DistributedTensorType>(expr->GetType())) {
             INTERNAL_CHECK_SPAN(!GetCommCtxSSAFor(tensor_var.get()).empty(), op->span_)
                 << "Internal error: yielded DistributedTensor '" << tensor_var->name_hint_
@@ -124,10 +125,10 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
       }
     }
     VisitExpr(expr);
-    yielded_values.push_back(fs_.current_expr_value);
-    fs_.current_expr_value = "";
+    yielded_values.push_back(fs_->core.current_expr_value);
+    fs_->core.current_expr_value = "";
   }
-  fs_.yield_buffer = yielded_values;
+  fs_->core.yield_buffer = yielded_values;
 }
 
 // Tensor loop carries are lowered as in-place references bound to the loop
@@ -135,13 +136,15 @@ void PTOCodegen::VisitControlFlowBody(const ControlFlowBodyPtr& op) {
 // tensor yields; otherwise the next iteration would silently use the old origin.
 void PTOCodegen::CheckLoopTensorYields(const std::vector<ir::IterArgPtr>& iter_args,
                                        const ir::Span& span) const {
-  if (fs_.window_origins.empty()) return;
-  for (size_t i = 0; i < iter_args.size() && i < fs_.yield_buffer.size(); ++i) {
+  if (fs_->views.window_origins.empty()) return;
+  for (size_t i = 0; i < iter_args.size() && i < fs_->core.yield_buffer.size(); ++i) {
     if (!ir::AsTensorTypeLike(iter_args[i]->GetType())) continue;
-    const auto yielded = fs_.view_ssa_to_base_ptr.find(fs_.yield_buffer[i]);
-    if (yielded != fs_.view_ssa_to_base_ptr.end()) {
+    const auto yielded = fs_->views.view_ssa_to_base_ptr.find(fs_->core.yield_buffer[i]);
+    if (yielded != fs_->views.view_ssa_to_base_ptr.end()) {
       const auto init = GetTensorBasePtr(iter_args[i]);
-      if (!fs_.window_origins.count(init) && !fs_.window_origins.count(yielded->second)) continue;
+      if (!fs_->views.window_origins.count(init) && !fs_->views.window_origins.count(yielded->second)) {
+        continue;
+      }
       CHECK_SPAN(yielded->second == init, span)
           << "An InCore loop-carried tensor must keep its GM origin; construct the window inside each "
              "iteration";
@@ -238,25 +241,25 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
   INTERNAL_CHECK_SPAN(op->then_body_ != nullptr, op->span_) << "Internal error: IfStmt has null then_body";
 
   auto emit_else = [&](size_t entry, const auto& emit_body) {
-    const size_t then_exit = fs_.shape_position;
-    fs_.shape_position = entry;
+    const size_t then_exit = fs_->shape.shape_position;
+    fs_->shape.shape_position = entry;
     emit_body();
-    if (fs_.shape_position != then_exit) {
-      fs_.shape_nodes.push_back({{}, {}, {then_exit, fs_.shape_position}});
-      fs_.shape_position = fs_.shape_nodes.size() - 1;
+    if (fs_->shape.shape_position != then_exit) {
+      fs_->shape.shape_nodes.push_back({{}, {}, {then_exit, fs_->shape.shape_position}});
+      fs_->shape.shape_position = fs_->shape.shape_nodes.size() - 1;
     }
   };
 
   // Evaluate condition
   VisitExpr(op->condition_);
-  std::string condition = fs_.current_expr_value;
-  fs_.current_expr_value = "";
+  std::string condition = fs_->core.current_expr_value;
+  fs_->core.current_expr_value = "";
 
   if (op->return_vars_.empty()) {
     // Simple scf.if (no return values)
     EmitStructural("scf.if " + condition + " {");
     IncreaseIndent();
-    const size_t shape_entry = fs_.shape_position;
+    const size_t shape_entry = fs_->shape.shape_position;
     VisitControlFlowBody(op->then_body_);
     DecreaseIndent();
 
@@ -296,7 +299,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // The RegScope pre-scan proved both arms alias one external view and
           // bound this result to its dominating handle. Keep that alias rather
           // than creating a phi buffer and copying Tiles inside vecscope.
-          INTERNAL_CHECK_SPAN(fs_.var_to_mlir.count(GetVarKey(return_var)), op->span_)
+          INTERNAL_CHECK_SPAN(fs_->core.var_to_mlir.count(GetVarKey(return_var)), op->span_)
               << "Register Tile branch result lacks a prepared external handle";
           continue;
         }
@@ -316,9 +319,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // the join. Keep its TPOP provenance and runtime valid shape so a
           // subsequent dynamic view can replay directly from that descriptor.
           if (!tile_type->memref_ && then_value && else_value) {
-            const auto then_it = fs_.var_to_mlir.find(GetVarKey(then_value));
-            const auto else_it = fs_.var_to_mlir.find(GetVarKey(else_value));
-            if (then_it != fs_.var_to_mlir.end() && else_it != fs_.var_to_mlir.end() &&
+            const auto then_it = fs_->core.var_to_mlir.find(GetVarKey(then_value));
+            const auto else_it = fs_->core.var_to_mlir.find(GetVarKey(else_value));
+            if (then_it != fs_->core.var_to_mlir.end() && else_it != fs_->core.var_to_mlir.end() &&
                 then_it->second == else_it->second && IsLocallyBoundTileName(then_it->second)) {
               BindVarToMlir(return_var, then_it->second);
               continue;
@@ -335,9 +338,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           returns_via_scf[i] = true;
           continue;
         }
-        INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, op->span_)
+        INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, op->span_)
             << "Internal error: tile phi allocation requires a tile storage plan";
-        const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+        const auto& phis = fs_->tile.tile_storage_plan->if_return_tile_allocs;
         const auto it = phis.find(return_var.get());
         INTERNAL_CHECK_SPAN(it != phis.end(), op->span_)
             << "Internal error: missing tile phi allocation plan";
@@ -365,7 +368,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         // to the shared one, which no branch ever wrote.
         std::string ret_name =
             TryGetSharedTileBufHandle(tile_type, phi.head_alloc_spec.type_str, then_value, else_value);
-        const bool reuses_view = !ret_name.empty() && fs_.tile_view_scope.count(ret_name) != 0;
+        const bool reuses_view = !ret_name.empty() && fs_->tile.tile_view_scope.count(ret_name) != 0;
         if (!ret_name.empty()) {
           // The shared handle must dominate both branches and the post-if read.
           // Hoist its declaration to the function head unless the body already
@@ -379,7 +382,7 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // This head-declared handle is the phi buffer. Under PTOAS the branch
           // producers are re-bound to it (see emit_branch, fix #1956); mark it
           // emitted so their EmitAllocTileForVar dedups instead of re-declaring it.
-          if (!emit_tile_addr_) fs_.emitted_tile_alloc_names.insert(ret_name);
+          if (!emit_tile_addr_) fs_->tile.emitted_tile_alloc_names.insert(ret_name);
         }
         // Prepare before entering either branch: a phi destination view must
         // dominate branch writes as well as reads after this scf.if. Branch
@@ -469,8 +472,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         for (size_t j = 0; j < yield->yield_values_.size(); ++j) {
           auto var = ir::AsVarLike(yield->yield_values_[j]);
           if (!var || !As<TileType>(var->GetType())) continue;
-          auto bound = fs_.var_to_mlir.find(GetVarKey(var));
-          if (bound != fs_.var_to_mlir.end()) yielded_handles.insert(bound->second);
+          auto bound = fs_->core.var_to_mlir.find(GetVarKey(var));
+          if (bound != fs_->core.var_to_mlir.end()) yielded_handles.insert(bound->second);
           if (auto base = base_of(As<TileType>(var->GetType()))) {
             auto [it, first] = yielded_bases.emplace(base, j);
             if (!first) it->second = yield->yield_values_.size();
@@ -487,17 +490,17 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // Only re-point a branch-local producer; an outer var yielded through
           // the branch is read elsewhere and must keep its own handle.
           if (!IsDefinedInBranch(src.get(), body->stmts_)) continue;
-          auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
+          auto phi_it = fs_->core.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
           auto alias = yielded_bases.find(base_of(As<TileType>(op->return_vars_[i]->GetType())));
-          if (phi_it != fs_.var_to_mlir.end() && !yielded_handles.count(phi_it->second) &&
+          if (phi_it != fs_->core.var_to_mlir.end() && !yielded_handles.count(phi_it->second) &&
               (alias == yielded_bases.end() || alias->second == i)) {
             BindVarToMlir(src, phi_it->second);
           }
         }
       }
-      fs_.yield_buffer.clear();
+      fs_->core.yield_buffer.clear();
       VisitControlFlowBody(body);
-      auto branch_yields = fs_.yield_buffer;
+      auto branch_yields = fs_->core.yield_buffer;
       CHECK(branch_yields.size() == op->return_vars_.size())
           << "IfStmt " << branch_name << "-branch yield count (" << branch_yields.size()
           << ") must match return_vars (" << op->return_vars_.size() << ")";
@@ -519,9 +522,9 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // Restore its valid rectangle before passing it out of this arm.
             if (tile_type->memref_ && source_type != result_type &&
                 result_type.find("v_row=?") != std::string::npos) {
-              INTERNAL_CHECK_SPAN(fs_.tile_storage_plan, op->span_)
+              INTERNAL_CHECK_SPAN(fs_->tile.tile_storage_plan, op->span_)
                   << "Internal error: matrix tile phi requires a tile storage plan";
-              const auto& phis = fs_.tile_storage_plan->if_return_tile_allocs;
+              const auto& phis = fs_->tile.tile_storage_plan->if_return_tile_allocs;
               const auto phi_it = phis.find(op->return_vars_[i].get());
               INTERNAL_CHECK_SPAN(phi_it != phis.end(), op->span_)
                   << "Internal error: missing matrix tile phi allocation plan";
@@ -536,15 +539,15 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
             // Both branch values must describe the same dominating receive and
             // physical window before a later VF can reconstruct its address.
             const auto name = GetVarName(op->return_vars_[i]);
-            const auto candidate = fs_.c2v_views.find(value);
-            if (body == op->then_body_ && candidate != fs_.c2v_views.end()) {
-              fs_.c2v_views[name] = candidate->second;
-            } else if (auto prior = fs_.c2v_views.find(name);
-                       prior != fs_.c2v_views.end() &&
-                       (candidate == fs_.c2v_views.end() ||
+            const auto candidate = fs_->cross_core.c2v_views.find(value);
+            if (body == op->then_body_ && candidate != fs_->cross_core.c2v_views.end()) {
+              fs_->cross_core.c2v_views[name] = candidate->second;
+            } else if (auto prior = fs_->cross_core.c2v_views.find(name);
+                       prior != fs_->cross_core.c2v_views.end() &&
+                       (candidate == fs_->cross_core.c2v_views.end() ||
                         prior->second.received != candidate->second.received ||
                         prior->second.byte_offset != candidate->second.byte_offset)) {
-              fs_.c2v_views.erase(prior);
+              fs_->cross_core.c2v_views.erase(prior);
             }
           }
           ssa_yields.push_back(std::move(value));
@@ -603,8 +606,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
           // otherwise see an uninitialised phi buffer. Borrowed sources need
           // the same copy under PYPTO: YieldFixup cannot compare their absent
           // MemRefs with the allocated phi's address.
-          auto phi_it = fs_.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
-          if (phi_it != fs_.var_to_mlir.end() && !branch_yields[i].empty() &&
+          auto phi_it = fs_->core.var_to_mlir.find(GetVarKey(op->return_vars_[i]));
+          if (phi_it != fs_->core.var_to_mlir.end() && !branch_yields[i].empty() &&
               branch_yields[i] != phi_it->second) {
             if (yielded_tile && !yielded_tile->memref_) {
               // Receives defined outside the branch bypass the finalizer's
@@ -667,10 +670,10 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
       CHECK(ssa_yields.size() == scf_return_types.size())
           << "IfStmt " << branch_name << "-branch SSA yield count (" << ssa_yields.size()
           << ") must match SSA return_vars (" << scf_return_types.size() << ")";
-      fs_.yield_buffer.clear();
+      fs_->core.yield_buffer.clear();
     };
 
-    const size_t shape_entry = fs_.shape_position;
+    const size_t shape_entry = fs_->shape.shape_position;
     emit_branch(op->then_body_, "then");
     DecreaseIndent();
 
@@ -702,8 +705,8 @@ void PTOCodegen::VisitStmt_(const IfStmtPtr& op) {
         BindTensorView(return_var, inplace_return_ssa[i]);
         // Restore the base ptr too, so element-wise pl.read / pl.write on the
         // merged tensor resolve to the backing pointer rather than the view SSA.
-        auto base_it = fs_.view_ssa_to_base_ptr.find(inplace_return_ssa[i]);
-        if (base_it != fs_.view_ssa_to_base_ptr.end()) {
+        auto base_it = fs_->views.view_ssa_to_base_ptr.find(inplace_return_ssa[i]);
+        if (base_it != fs_->views.view_ssa_to_base_ptr.end()) {
           RegisterBasePtr(return_var, base_it->second);
         }
         if (is_distributed) {
@@ -775,16 +778,16 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
   // with how every other integer-at-MLIR-boundary site (tensor views, array
   // offsets) is handled in this codegen.
   VisitExpr(op->start_);
-  std::string start = EmitCastToIndex(op->start_, fs_.current_expr_value);
-  fs_.current_expr_value = "";
+  std::string start = EmitCastToIndex(op->start_, fs_->core.current_expr_value);
+  fs_->core.current_expr_value = "";
 
   VisitExpr(op->stop_);
-  std::string stop = EmitCastToIndex(op->stop_, fs_.current_expr_value);
-  fs_.current_expr_value = "";
+  std::string stop = EmitCastToIndex(op->stop_, fs_->core.current_expr_value);
+  fs_->core.current_expr_value = "";
 
   VisitExpr(op->step_);
-  std::string step = EmitCastToIndex(op->step_, fs_.current_expr_value);
-  fs_.current_expr_value = "";
+  std::string step = EmitCastToIndex(op->step_, fs_->core.current_expr_value);
+  fs_->core.current_expr_value = "";
 
   // Register loop variable
   std::string loop_var_name = NewNamedTemp(op->loop_var_->name_hint_);
@@ -818,8 +821,8 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
       init_mlir_name = GetOrCreateTensorView(init_var);
     } else {
       VisitExpr(iter_arg->initValue_);
-      init_mlir_name = fs_.current_expr_value;
-      fs_.current_expr_value = "";
+      init_mlir_name = fs_->core.current_expr_value;
+      fs_->core.current_expr_value = "";
     }
 
     BindVarToMlir(iter_arg, init_mlir_name);
@@ -851,10 +854,10 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     EmitStructural("scf.for " + loop_var_name + " = " + start + " to " + stop + " step " + step + " {");
     IncreaseIndent();
 
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
     VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
 
     DecreaseIndent();
     EmitStructural("}");
@@ -870,8 +873,8 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
       const auto& iter_arg = op->iter_args_[i];
 
       VisitExpr(iter_arg->initValue_);
-      init_values.push_back(fs_.current_expr_value);
-      fs_.current_expr_value = "";
+      init_values.push_back(fs_->core.current_expr_value);
+      fs_->core.current_expr_value = "";
 
       std::string iter_name = NewNamedTemp(iter_arg->name_hint_);
       BindVarToMlir(iter_arg, iter_name);
@@ -896,15 +899,15 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
                    ") -> (" + JoinCommaSep(iter_arg_types) + ") {");
     IncreaseIndent();
 
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
     VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     // Filter yield_buffer to keep only SSA value iter_arg entries
     std::vector<std::string> ssa_yields;
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-      if (is_ssa[i] && i < fs_.yield_buffer.size()) {
-        ssa_yields.push_back(fs_.yield_buffer[i]);
+      if (is_ssa[i] && i < fs_->core.yield_buffer.size()) {
+        ssa_yields.push_back(fs_->core.yield_buffer[i]);
       }
     }
 
@@ -926,7 +929,7 @@ void PTOCodegen::VisitStmt_(const ForStmtPtr& op) {
     CHECK(ssa_yields.size() == iter_arg_types.size())
         << "ForStmt scalar yield count (" << ssa_yields.size() << ") must match scalar iter_args ("
         << iter_arg_types.size() << ")";
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
 
     DecreaseIndent();
     EmitStructural("}");
@@ -970,8 +973,8 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
       init_mlir_name = GetOrCreateTensorView(init_var);
     } else {
       VisitExpr(iter_arg->initValue_);
-      init_mlir_name = fs_.current_expr_value;
-      fs_.current_expr_value = "";
+      init_mlir_name = fs_->core.current_expr_value;
+      fs_->core.current_expr_value = "";
     }
 
     BindVarToMlir(iter_arg, init_mlir_name);
@@ -1004,20 +1007,20 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     IncreaseIndent();
 
     VisitExpr(op->condition_);
-    std::string cond = fs_.current_expr_value;
-    fs_.current_expr_value = "";
+    std::string cond = fs_->core.current_expr_value;
+    fs_->core.current_expr_value = "";
     Emit("scf.condition(" + cond + ")");
 
     DecreaseIndent();
     EmitStructural("} do {");
     IncreaseIndent();
 
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
     VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     Emit("scf.yield");
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
 
     DecreaseIndent();
     EmitStructural("}");
@@ -1034,8 +1037,8 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
       const auto& iter_arg = op->iter_args_[i];
 
       VisitExpr(iter_arg->initValue_);
-      init_values.push_back(fs_.current_expr_value);
-      fs_.current_expr_value = "";
+      init_values.push_back(fs_->core.current_expr_value);
+      fs_->core.current_expr_value = "";
 
       before_arg_names.push_back(NewTemp());
       after_arg_names.push_back(NewTemp());
@@ -1053,7 +1056,7 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
       return_var_names.push_back(ret_name);
     }
 
-    // Lambda to register SSA value iter_args in fs_.var_to_mlir
+    // Lambda to register SSA value iter_args in fs_->core.var_to_mlir
     auto register_ssa_iter_args = [&](const std::vector<std::string>& ssa_names) {
       size_t ssa_idx = 0;
       for (size_t i = 0; i < op->iter_args_.size(); ++i) {
@@ -1075,8 +1078,8 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     register_ssa_iter_args(before_arg_names);
 
     VisitExpr(op->condition_);
-    std::string cond = fs_.current_expr_value;
-    fs_.current_expr_value = "";
+    std::string cond = fs_->core.current_expr_value;
+    fs_->core.current_expr_value = "";
 
     // Emit: scf.condition(%cond) %before0, %before1 : type0, type1
     Emit("scf.condition(" + cond + ") " + JoinCommaSep(before_arg_names) + " : " +
@@ -1093,15 +1096,15 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     register_ssa_iter_args(after_arg_names);
 
     // Visit body
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
     VisitControlFlowBody(op->body_);
     CheckLoopTensorYields(op->iter_args_, op->span_);
 
     // Filter yield_buffer to keep only SSA value iter_arg entries
     std::vector<std::string> ssa_yields;
     for (size_t i = 0; i < op->iter_args_.size(); ++i) {
-      if (is_ssa[i] && i < fs_.yield_buffer.size()) {
-        ssa_yields.push_back(fs_.yield_buffer[i]);
+      if (is_ssa[i] && i < fs_->core.yield_buffer.size()) {
+        ssa_yields.push_back(fs_->core.yield_buffer[i]);
       }
     }
 
@@ -1112,7 +1115,7 @@ void PTOCodegen::VisitStmt_(const WhileStmtPtr& op) {
     CHECK(ssa_yields.size() == iter_arg_types.size())
         << "WhileStmt scalar yield count (" << ssa_yields.size() << ") must match scalar iter_args ("
         << iter_arg_types.size() << ")";
-    fs_.yield_buffer.clear();
+    fs_->core.yield_buffer.clear();
 
     DecreaseIndent();
     EmitStructural("}");

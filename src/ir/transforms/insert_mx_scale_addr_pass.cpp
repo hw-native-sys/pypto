@@ -25,6 +25,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/stmt.h"
 #include "pypto/ir/transforms/base/mutator.h"
+#include "pypto/ir/transforms/base/visitor.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/pass_properties.h"
 #include "pypto/ir/transforms/passes.h"
@@ -66,8 +68,133 @@ bool IsResolvedMxScaleDataPair(const VarPtr& scale, const VarPtr& data) {
   return is_left || is_right;
 }
 
+// Follow storage-preserving SSA edges. A move/extract allocates new storage,
+// even when its source panel is a formal parameter.
+class MxParameterStorage : public IRVisitor {
+ public:
+  explicit MxParameterStorage(const FunctionPtr& func) {
+    for (const auto& param : func->params_) {
+      auto tile = As<TileType>(param->GetType());
+      if (!tile) continue;
+      const auto space = tile->GetMemorySpace();
+      if (space == MemorySpace::Left || space == MemorySpace::Right) parameter_payloads_.insert(param.get());
+      if (space == MemorySpace::LeftScale || space == MemorySpace::RightScale) {
+        scale_parameters_.insert(param.get());
+      }
+    }
+    if (parameter_payloads_.empty()) return;
+    VisitStmt(func->body_);
+    // Propagate possible caller ownership once, including across loop backedges.
+    // A purely local payload then needs no pair-sensitive search for any scale.
+    std::map<const Var*, std::vector<const Var*>> users;
+    for (const auto& [result, sources] : sources_) {
+      for (const auto* source : sources.values) users[source].push_back(result);
+    }
+    std::vector<const Var*> pending(parameter_payloads_.begin(), parameter_payloads_.end());
+    while (!pending.empty()) {
+      const auto* value = pending.back();
+      pending.pop_back();
+      for (const auto* user : users[value]) {
+        if (parameter_payloads_.insert(user).second) pending.push_back(user);
+      }
+    }
+  }
+
+  [[nodiscard]] bool ValidPair(const VarPtr& data, const VarPtr& scale) {
+    if (!parameter_payloads_.count(data.get())) return true;
+    std::vector<Pair> pending{{data.get(), scale.get()}};
+    std::set<Pair> visited;
+    while (!pending.empty()) {
+      auto [d, s] = pending.back();
+      pending.pop_back();
+      if (!parameter_payloads_.count(d) || scale_parameters_.count(s) || valid_pairs_.count({d, s}) ||
+          !visited.emplace(d, s).second) {
+        continue;
+      }
+      const auto di = sources_.find(d);
+      const auto si = sources_.find(s);
+      const size_t data_order = di == sources_.end() ? 0 : di->second.order;
+      const size_t scale_order = si == sources_.end() ? 0 : si->second.order;
+      if (data_order == 0 && scale_order == 0) return false;
+      // Two results/carries of the same join take the same arm/iteration.
+      // Expand the later definition first so an intervening join on one
+      // operand cannot destroy this correlation at an earlier common join.
+      if (data_order == scale_order) {
+        for (size_t i = 0; i < di->second.values.size(); ++i) {
+          pending.emplace_back(di->second.values[i], si->second.values[i]);
+        }
+      } else if (data_order > scale_order) {
+        for (auto value : di->second.values) pending.emplace_back(value, s);
+      } else {
+        for (auto value : si->second.values) pending.emplace_back(d, value);
+      }
+    }
+    // Only a completed walk proves every reachable pair, including cycles.
+    valid_pairs_.insert(visited.begin(), visited.end());
+    return true;
+  }
+
+ private:
+  using Pair = std::pair<const Var*, const Var*>;
+  struct Sources {
+    size_t order;
+    std::vector<const Var*> values;
+  };
+  size_t next_order_ = 1;
+  std::set<Pair> valid_pairs_;
+  std::set<const Var*> scale_parameters_;
+  std::set<const Var*> parameter_payloads_;
+  std::map<const Var*, Sources> sources_;
+
+  static const Var* StorageSource(ExprPtr value) {
+    while (value) {
+      if (auto var = AsVarLike(value)) return var.get();
+      value = op_predicates::GetBufferAliasSource(value);
+    }
+    return nullptr;
+  }
+
+  void VisitExpr(const ExprPtr&) override {}
+
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    if (!As<TileType>(op->var_->GetType())) return;
+    if (const auto* src = StorageSource(op->value_)) {
+      sources_[op->var_.get()] = {next_order_++, {src}};
+    }
+  }
+
+  void VisitStmt_(const IfStmtPtr& op) override {
+    IRVisitor::VisitStmt_(op);
+    const size_t order = next_order_++;
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      if (!As<TileType>(op->return_vars_[i]->GetType())) continue;
+      sources_[op->return_vars_[i].get()] = {
+          order,
+          {StorageSource(op->then_body_->yield_values_[i]), StorageSource(op->else_body_->yield_values_[i])}};
+    }
+  }
+
+  void VisitLoopStmt_(const LoopStmtPtr& op) override {
+    const size_t order = next_order_++;
+    for (size_t i = 0; i < op->iter_args_.size(); ++i) {
+      const auto& arg = op->iter_args_[i];
+      if (!As<TileType>(arg->GetType())) continue;
+      sources_[arg.get()] = {order,
+                             {StorageSource(arg->initValue_), StorageSource(op->body_->yield_values_[i])}};
+    }
+    IRVisitor::VisitLoopStmt_(op);
+    for (size_t i = 0; i < op->return_vars_.size(); ++i) {
+      if (As<TileType>(op->return_vars_[i]->GetType())) {
+        sources_[op->return_vars_[i].get()] = {next_order_++, {op->iter_args_[i].get()}};
+      }
+    }
+  }
+};
+
 class MxScaleAddrInserter : public IRMutator {
  public:
+  explicit MxScaleAddrInserter(const FunctionPtr& func) : parameter_storage_(func) {}
+
   StmtPtr VisitStmt(const StmtPtr& stmt) override {
     const bool is_scope = As<ScopeStmt>(stmt) != nullptr;
     if (is_scope) ClearBindings();
@@ -103,7 +230,17 @@ class MxScaleAddrInserter : public IRMutator {
 
  protected:
   ExprPtr VisitExpr_(const CallPtr& op) override {
-    if (op_predicates::GetMxDataScalePairs(op).empty()) {
+    const auto pairs = op_predicates::GetMxDataScalePairs(op);
+    for (const auto& [data_index, scale_index] : pairs) {
+      if (scale_index >= op->args_.size()) continue;
+      const auto data = AsVarLike(op->args_[data_index]);
+      const auto scale = AsVarLike(op->args_[scale_index]);
+      if (!data || !scale) continue;
+      CHECK_SPAN(parameter_storage_.ValidPair(data, scale), op->span_)
+          << op->op_->name_ << ": " << (data_index < 2 ? "left" : "right")
+          << " MX payload supplied as a tile parameter requires its scale to be supplied as a tile parameter";
+    }
+    if (pairs.empty()) {
       if (!LookupOpEntry(op->op_)) {
         ClearBindings();
       } else {
@@ -164,6 +301,8 @@ class MxScaleAddrInserter : public IRMutator {
   }
 
  private:
+  MxParameterStorage parameter_storage_;
+
   struct Binding {
     VarPtr scale;
     VarPtr data;
@@ -302,7 +441,7 @@ class MxScaleAddrInserter : public IRMutator {
 };
 
 FunctionPtr TransformInsertMxScaleAddr(const FunctionPtr& func) {
-  MxScaleAddrInserter inserter;
+  MxScaleAddrInserter inserter(func);
   auto new_body = inserter.RewriteBody(func->body_);
   if (new_body.get() == func->body_.get()) return func;
   auto updated = MutableCopy(func);

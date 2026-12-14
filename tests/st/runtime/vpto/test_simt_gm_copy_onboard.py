@@ -33,7 +33,6 @@ from pypto.runtime._artifact_sources import (
     read_kernel_config,
     validate_generated_sources,
 )
-from pypto.runtime.elf_parser import extract_text_section
 from pypto.runtime.runtime_pin import check_runtime_pin
 
 pytestmark = pytest.mark.platforms("a5", reason="Native SIMT requires the A5 AIV backend")
@@ -89,6 +88,8 @@ def _prepare(directory: Path) -> CompiledProgram:
 
 
 def _variants(output: Path):
+    from simpler_setup import extract_text_section  # noqa: PLC0415
+
     assert os.environ.get("PYPTO_SKIP_RUNTIME_PIN_CHECK", "0") == "0"
     pin = check_runtime_pin(checkout_root=ROOT)
     assert pin.matches and pin.installed == pin.pinned, pin
@@ -102,12 +103,17 @@ def _variants(output: Path):
         native["check_native_image"](output / "compilation-1")
         binaries = list((directory / "cache").glob("incore_*.bin"))
         assert len(binaries) == 1
-        text = extract_text_section((output / "compilation-1/kernel.elf").read_bytes())
-        assert binaries[0].read_bytes() == text, "CoreCallable must consume the linked SIMT .text"
+        cached_elf = binaries[0].read_bytes()
+        assert cached_elf == (output / "compilation-1/kernel.elf").read_bytes()
+        text = extract_text_section(cached_elf)
+        child = compiled.chip_callable.child(0)
+        assert child.binary_size == len(text)
+        assert child.binary_align == max(16, text.alignment)
         yield "cold", compiled
         warm = CompiledProgram.from_dir(directory)
         warm.load()
         assert len(calls) == 1, "Warm load must reuse the SIMT binary cache"
+        assert warm.chip_callable.child(0).binary_align == child.binary_align
         yield "warm", warm
         relocated = output / "relocated"
         directory.rename(relocated)

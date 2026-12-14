@@ -229,11 +229,6 @@ class GraphReferenceChecker : public IRVisitor {
   }
 
   /// A Graph launch must supply every parameter, `Submit` or not.
-  ///
-  /// The usual `Submit` prefix rule lets the runtime allocate the tail `Out`
-  /// params, and a Graph has no such tail: `rt_graph_args_cacheable` refuses a
-  /// boundary carrying a runtime-allocated output outright. Without this, a
-  /// later rewrite that drops an argument leaves the property still verifying.
   void CheckLaunchArity(const FunctionPtr& callee, size_t argc, const Span& span) const {
     if (argc == callee->params_.size()) return;
     Report(callee, span,
@@ -404,7 +399,7 @@ class GraphBodyChecker : public IRVisitor {
     CheckBoundaryView(op);
     if (!IsTaskLaunch(op)) return;
     AddNodes(1, 1);
-    CheckArity(op->op_, op->args_.size(), /*is_submit=*/false, op->span_);
+    CheckArity(op->op_, op->args_.size(), op->span_);
     CheckScalarArgs(op->args_, op->span_);
   }
 
@@ -417,7 +412,7 @@ class GraphBodyChecker : public IRVisitor {
     }
     CheckLaunchSpec(submit_core_num, Callee(op->op_), op->span_);
     AddNodes(1, 1);
-    CheckArity(op->op_, op->args_.size(), /*is_submit=*/true, op->span_);
+    CheckArity(op->op_, op->args_.size(), op->span_);
     CheckScalarArgs(op->args_, op->span_);
   }
 
@@ -512,8 +507,6 @@ class GraphBodyChecker : public IRVisitor {
     // Named before the guard; see the matching comment in `LegalizeGraphBoundary`.
     const auto& returned_param = ret_map[return_position];
     if (!returned_param.has_value()) return;
-    // The caller-supplied prefix of a `Submit` maps positionally even when it
-    // omits a runtime-allocated `Out` tail; see `Submit::args_` in ir/expr.h.
     auto source = AsVarLike(transform_utils::CallerSuppliedArg(call, callee, *returned_param));
     if (source && tensor_root_.count(source.get()) != 0) tensor_root_.insert(var.get());
   }
@@ -679,38 +672,16 @@ class GraphBodyChecker : public IRVisitor {
                               "Graph function '" + func_->name_ + "' " + message, span);
   }
 
-  /// A `Submit`'s args are a positional *prefix* of the callee's params — the
-  /// tail is runtime-allocated `Out` params the runtime fills in. Requiring
-  /// equality there would reject legal IR; only a plain `Call` covers every
-  /// param. (The stricter "supply every parameter" rule belongs on launches *of*
-  /// a Graph, which `GraphReferenceChecker` checks, not on the ordinary tasks a
-  /// Graph body launches.)
-  void CheckArity(const OpPtr& callee_op, size_t argc, bool is_submit, const Span& span) {
+  void CheckArity(const OpPtr& callee_op, size_t argc, const Span& span) {
     auto gvar = As<GlobalVar>(callee_op);
     if (!gvar || !program_) return;
     auto callee = program_->GetFunction(gvar->name_);
     if (!callee) return;
     const size_t params = callee->params_.size();
-    if (argc > params || (!is_submit && argc != params)) {
+    if (argc != params) {
       Report("launches '" + callee->name_ + "' with " + std::to_string(argc) + " arguments for " +
                  std::to_string(params) + " parameters.",
              span);
-      return;
-    }
-    // A Submit may stop short only where the tail it omits is entirely `Out` —
-    // those are the runtime-allocated outputs it lets the runtime fill in. An
-    // omitted `In` or `InOut` is a missing argument, and checking only the count
-    // lets it through here and fails much later, as an INTERNAL_CHECK in
-    // codegen's direction handling.
-    for (size_t i = argc; i < params; ++i) {
-      if (i < callee->param_directions_.size() && callee->param_directions_[i] == ParamDirection::Out) {
-        continue;
-      }
-      Report("launches '" + callee->name_ + "' without supplying '" + callee->params_[i]->name_hint_ +
-                 "', which is not an Out parameter. A Submit may omit only a runtime-allocated Out "
-                 "tail.",
-             span);
-      return;
     }
   }
 

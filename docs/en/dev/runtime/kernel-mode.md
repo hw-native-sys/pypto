@@ -49,7 +49,7 @@ and entry, caller-supplied Out/InOut buffers, and tensor returns
 that alias external parameters. The existing C++ return-lineage analysis derives
 the ordered aliases from the original IR, including duplicates. This contract
 checks the external entry signature, without a separate internal write/alias scan.
-Internal submits may omit runtime-allocated Out parameters. Post-lowering
+Internal submits also require explicit Out buffers. Post-lowering
 checks validate the external parameter ABI: count, order, names, directions,
 dtype and storage. SSA version suffixes are removed from external parameter names.
 HBG host tensor data reads/writes are rejected; device submit
@@ -125,11 +125,14 @@ The internal `runtime/kernel` package groups code by ownership:
 The session is a lifecycle adapter, not a separate execution engine. Simpler owns
 callable registration and execution; the process manager owns admission and caches.
 
-`pypto.torch.init()` explicitly borrows the current torch_npu device context. It
-supports onboard `a2a3` with `tensormap_and_ringbuffer` or `host_build_graph`.
-An explicit `device` must equal the framework's current device; initialization
-never selects a device. Graph capture raises `NotImplementedError` before a
-process mode is claimed. Shared `CallConfig.validate()` checks native ring-size
+`pypto.torch.init()` borrows the current torch_npu device context. Onboard
+`a2a3` supports `tensormap_and_ringbuffer` (default) and `host_build_graph`.
+On A5 use `pypto.torch.init(platform="a5", runtime="host_build_graph")`.
+The default runtime and simulator targets are rejected for A5 kernel execution.
+An explicit `device` must equal the framework's current device. Initialization
+never selects a device. Calling `init()` during graph capture raises
+`NotImplementedError` before a process mode is claimed.
+Shared `CallConfig.validate()` checks native ring-size
 constraints during preflight. Invalid configuration, missing capabilities and stale
 runtime identity also fail during preflight. Internal/runtime exceptions retain
 their original types.
@@ -204,7 +207,7 @@ headers/libraries. The configure-time C++11 ABI check also runs when
 `PYTHONOPTIMIZE` is enabled. It links no Simpler C++
 implementation or separate kernel ABI. The default core build does not require
 these optional dependencies. Shutdown wraps the verified framework teardown
-hooks (torch_npu `2.6.0.post2` and `2.10.0.post2`, allowing build suffixes), closing
+hooks (torch_npu `2.6.0.post2`, `2.10.0.post2`, and `2.10.0.post7`, allowing build suffixes), closing
 PyPTO before framework teardown. Unsafe cleanup retains a native lifetime anchor
 through process exit rather than running destructors after context destruction.
 In a forked child, shutdown anchors the inherited state before framework teardown
@@ -214,17 +217,19 @@ without acquiring inherited locks or closing the parent's Worker.
 
 ```python
 import pypto.torch
-from pypto.runtime import CompileOptions, ExecutionMode
 
-pypto.torch.init()
+pypto.torch.init()  # On A5, use the HBG initialization shown above.
 # x and out are real NPU tensors; every Out/InOut buffer is supplied.
-result = op(x, out, config=CompileOptions(execution_mode=ExecutionMode.ONBOARD))
+result = op(x, out)
 ```
 
 Initialization must succeed before argument binding or compilation. Omitting
 `config` or using the default platform in `CompileOptions` selects the initialized
-target. A non-default different platform is rejected, as are `RunConfig` and
-distributed configurations. Without an active `PassContext`, compilation uses
+target. To target A5 explicitly in `CompileOptions`, pair `BackendType.Ascend950`
+with `ExecutionMode.ONBOARD`. Setting only the execution mode selects the default
+A2/A3 backend and conflicts with an A5 worker. A non-default different platform
+is rejected, as are `RunConfig` and distributed configurations.
+Without an active `PassContext`, compilation uses
 the runtime bound by `init`, including HBG. An active context must select the
 same runtime. The resolved platform and runtime also identify cached artifacts.
 `op.compile(..., config=run_config)` and `op.warmup(...)` keep program semantics
@@ -245,7 +250,12 @@ retains BorrowedArguments until retirement, then calls its `release()` method.
 Storage is registered by its base address and full capacity with
 `Buffer.wrap(..., location=worker.device_location)`. Tensor views preserve byte
 offsets and strides; native NZ uses validated physical blocked dimensions.
-Same-storage views and overlapping pending calls share a session source. Each
+Same-storage views and overlapping pending calls share a session source. A source
+keeps a native `c10::Storage` reference, not just an address. Distinct owners of
+the same range cannot share a source. Before enqueue, the adapter checks the
+storage identity, base, capacity and view pointer against the call frame. Callers
+must not resize or rebind live arguments. The lease stays off the queue callback;
+it does not register the allocation with Simpler's native caller allocator. Each
 call holds a lease until retirement; the final lease calls `Worker.release_buffer()`
 to close the source and evict its cached imports. Failed release retains the lease for retry. Tensor
 arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
@@ -362,8 +372,9 @@ processing other pending tickets, which can include waiting for eager work. Rese
 or destroy graphs before process teardown. Failed destruction, partial recording,
 failed synchronization and failed native release retain owners for cleanup retry.
 
-`tests/st/runtime/kernel/test_torch_capture.py` covers HBG/TMR and task queue 0/1:
-cold-call refusal, three live graphs with multiple interleaved Torch/PyPTO nodes,
+`tests/st/runtime/kernel/test_torch_capture.py` exercises HBG on A2/A3 and A5
+and TMR on A2/A3 with task queue modes 0 and 1. The cases cover cold-call
+refusal, three live graphs with multiple interleaved Torch/PyPTO nodes,
 changed-input replay on another stream, fixed scalar snapshots, independent model
 release, survivor replay and subsequent eager reuse. Unit tests additionally
 cover queued callbacks, model-address reuse, failed retention, cleanup retry and
@@ -412,8 +423,9 @@ borrowed storage while a frame is in use.
   nonzero storage offsets and logical data pointers. Other formats, transposed
   views, unresolved conjugate/negative views and invalid storage bounds fail
   explicitly, without copying or format conversion.
-- An explicit `layout="NZ"` and `platform="a2a3"` permit native format 29 for
-  read-only FP16/BF16/INT8 inputs. Physical dimensions must match the complete,
+- For `layout="NZ"`, the adapter borrows native format 29 for read-only inputs.
+  A2/A3 accepts FP16, BF16 and INT8. A5 accepts BF16 only.
+  Physical dimensions must match the complete,
   unpadded NZ matrix, with zero storage offset. A declared NZ parameter rejects
   base-format storage; the adapter never converts its layout. The physical descriptor query is
   lazy and requires the optional native adapter; tests replace only that query.
@@ -550,8 +562,9 @@ test-only dispatcher/compiler integration without a real kernel executor.
 
 `tests/st/runtime/kernel/test_torch_eager.py` adds numerical eager execution STs
 for a single call, eight dependent calls, and alternating Torch NPU/PyPTO calls.
-Each scenario runs on default and non-default streams with both supported
-runtimes and task queue modes 0/1, in a fresh interpreter to isolate process execution modes. CI uses a
+Each scenario runs on default and non-default streams with HBG on A2/A3 and
+A5 and with TMR on A2/A3. Task queue modes 0 and 1 run in fresh interpreters
+to isolate process execution modes. CI uses a
 separate pytest invocation so the parent has not initialized the device. Outputs are
 checked against CPU references after one final stream synchronization; no
 synchronization separates the dependent or interleaved calls. NaN-initialized
@@ -559,9 +572,10 @@ output buffers and changing runtime scalars detect missing or stale writes.
 
 ```bash
 python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a2a3 --device=0 -v
+python -m pytest tests/st/runtime/kernel/test_torch_eager.py --platform=a5 --device=0 -v
 ```
 
-The 24 execution cases require a real NPU, `torch_npu`, and the optional
+The 24 A2/A3 or 12 A5 execution cases require a real NPU, `torch_npu`, and the optional
 `pypto._torch_npu` adapter. They skip when these prerequisites are absent or
 `--codegen-only` is selected. Two separate codegen smoke cases compile the test
 kernel for both runtimes without claiming to validate device execution. A green
