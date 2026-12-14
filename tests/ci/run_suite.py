@@ -21,6 +21,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -393,10 +394,8 @@ def _merge_junit_xml_files(sources: Sequence[Path], dest: Path, suite_name: str)
         totals["skipped"] += int(
             ts.attrib.get("skipped", sum(1 for c in cases if c.find("skipped") is not None)) or 0
         )
-        try:
+        with suppress(ValueError):
             total_time += float(ts.attrib.get("time", "0") or 0.0)
-        except ValueError:
-            pass
 
     merged_attrs = {
         "name": sanitize_xml_text(suites[0].attrib.get("name") or suite_name),
@@ -431,11 +430,9 @@ def _probe_execute_pass_counts(  # noqa: PLR0913
     """Return ``(unforked_items, forked_items)`` or ``None`` if collection cannot be probed."""
     meta_path = resolved_out / "prepared_cases" / "collection_meta.json"
     if meta_path.is_file():
-        try:
+        with suppress(OSError, ValueError, KeyError, TypeError):
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             return int(meta["unforked_pass_items"]), int(meta["forked_pass_items"])
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
 
     forked_expr = _combine_marker_expr(suite.marker_expr, _FORKED_PASS_MARKER_EXPR)
     probe_forked = [
