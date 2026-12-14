@@ -28,6 +28,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/function.h"
 #include "pypto/ir/kind_traits.h"
+#include "pypto/ir/memref.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
@@ -525,10 +526,10 @@ class SqueezeStreamChecker : public IRVisitor {
       auto source_type = As<TileType>(target->GetType());
       auto dst_type = As<TileType>(destination_->GetType());
       bool aliases = target == destination_;
-      // Views of one allocation share a root even when their variable names
-      // differ. Pending partial blocks must not be observed through an alias.
+      // Disjoint slices can share an allocation. Overlapping or unknown
+      // windows may observe the pending partial block before flush.
       if (source_type->memref_ && dst_type->memref_) {
-        aliases |= (*source_type->memref_)->base_ == (*dst_type->memref_)->base_;
+        aliases |= MemRef::MayAlias(*source_type->memref_, *dst_type->memref_);
       }
       if (aliases) {
         Error("Flush the squeeze stream before accessing its destination or an alias", stmt->span_);

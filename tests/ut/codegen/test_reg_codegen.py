@@ -1832,20 +1832,23 @@ def squeeze_carried_value(rows: pl.Scalar[pl.INDEX]):
     assert "pto.vstar" in after
 
 
-def test_squeeze_store_rejects_gather_from_outlined_destination_view():
+@pytest.mark.parametrize("source_row", [0, 1])
+def test_squeeze_store_gather_checks_outlined_destination_window(source_row):
     # Outlining gives the view and destination distinct formal parameters.
-    # Only binding the caller's captures reveals their shared allocation.
-    function = pl.parse("""
+    # Binding the caller's captures reveals which 512-byte windows overlap.
+    function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def pending_view():
-    dst = pl.tile.full([1, 128], pl.UINT32, 7)
-    alias = pl.tile.reshape(dst, [128])
+    pool = pl.tile.full([2, 128], pl.UINT32, 7)
+    dst = pl.tile.slice(pool, [1, 128], [0, 0])
+    row = pl.tile.slice(pool, [1, 128], [{source_row}, 0])
+    view = pl.tile.reshape(row, [128])
     with pl.reg_scope():
         indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         one = pl.reg.active_mask(1, lanes=64)
         state = pl.reg.squeeze_store_init(dst)
         state = pl.reg.squeeze_store_step(state, dst, indices, one)
-        pending = pl.reg.gather(alias, indices, one)
+        pending = pl.reg.gather(view, indices, one)
         state = pl.reg.squeeze_store_step(state, dst, pending, one)
         written = pl.reg.squeeze_store_flush(state, dst)
 """)
@@ -1853,8 +1856,13 @@ def pending_view():
     with passes.PassContext([]):
         program = passes.convert_to_ssa()(ir.Program([function], "PendingView", SPAN))
         program = passes.outline_reg_scopes()(program)
-        with pytest.raises(ValueError, match="Flush the squeeze stream before accessing its destination"):
-            passes.init_mem_ref()(program)
+        if source_row == 0:
+            with pytest.raises(ValueError, match="Flush the squeeze stream before accessing its destination"):
+                passes.init_mem_ref()(program)
+            return
+        program = passes.init_mem_ref()(program)
+    source = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0].source
+    assert source.index("pto.vstur ") < source.index("pto.vgather2 ") < source.index("pto.vstar ")
 
 
 @pytest.mark.ptoas_compile
