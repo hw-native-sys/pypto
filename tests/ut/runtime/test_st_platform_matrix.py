@@ -416,5 +416,48 @@ def test_platform_xfail_rejects_a_typo():
         _setup(item)
 
 
+def test_discover_cases_tracks_xfail_only_keys():
+    class _SharedCase(_Case):
+        def get_name(self) -> str:
+            return "shared_case"
+
+    conftest = _load_st_conftest()
+    st_mod = importlib.import_module("harness.st")
+    xfail_case = st_mod.from_legacy(_Case())
+    shared_case = st_mod.from_legacy(_SharedCase())
+    st_file = conftest._ST_DIR / "test_dummy.py"
+    cfg = SimpleNamespace(
+        option=SimpleNamespace(collectonly=True),
+        getoption=lambda name, default=None: "a2a3" if name == "--platform" else default,
+    )
+    xfail_mark = pytest.mark.xfail(reason="known compile gap").mark
+    inactive_plat_xfail = SimpleNamespace(name="platform_xfail", args=("a5",), kwargs={"reason": "a5 only"})
+
+    def _mk_item(item_name: str, case_obj: Any, marks: tuple[Any, ...]) -> Any:
+        return SimpleNamespace(
+            name=item_name,
+            nodeid=f"tests/st/test_dummy.py::{item_name}",
+            path=st_file,
+            fixturenames=("case_run", "test_runner"),
+            config=cfg,
+            callspec=SimpleNamespace(params={"_st_case": case_obj}),
+            iter_markers=lambda name=None: iter([m for m in marks if name in (None, m.name)]),
+            get_closest_marker=lambda name: next((m for m in marks if m.name == name), None),
+        )
+
+    session = SimpleNamespace(
+        config=cfg,
+        items=[
+            _mk_item("test_xfail_only", xfail_case, (xfail_mark,)),
+            _mk_item("test_shared_xfail", shared_case, (xfail_mark,)),
+            _mk_item("test_shared_required", shared_case, (inactive_plat_xfail,)),
+        ],
+    )
+    seen: dict[str, Any] = {}
+    xfail_only: set[str] = set()
+    conftest._discover_cases(session, seen, None, "a2a3", None, xfail_only)
+    assert xfail_only == {f"{xfail_case.name}@a2a3@default@buffer_ir"}
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

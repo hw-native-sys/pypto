@@ -811,6 +811,7 @@ def _fused_compile_task(  # noqa: PLR0913
 # case failure apart from an infra kill (queue timeout / watchdog / missing
 # binary).  Keep in sync with execute_artifact._RESULT_PREFIX.
 _RESULT_MARKER_PREFIX = "PYPTO_EXEC_RESULT"
+_PREPARED_COMPILE_ERROR_FILE = ".compile_error"
 
 
 def _dfx_to_cli(dfx: "DfxOptions") -> list[str]:
@@ -1477,6 +1478,28 @@ def _build_runs_by_key(
     return runs_by_key
 
 
+def _publish_prepared_manifest(
+    cache_dir: Path,
+    pool_cases: "dict[str, PTOTestCase]",
+    xfail_only_keys: "set[str] | frozenset[str] | None" = None,
+) -> None:
+    """Drain Stage 1 compiles and publish ``prepared.json`` for ``prepare-only`` mode."""
+    allowed_error_keys = xfail_only_keys or frozenset()
+    for key in pool_cases:
+        artifact = _compile_futures[key].result()
+        err_file = artifact.work_dir / _PREPARED_COMPILE_ERROR_FILE
+        if artifact.error is not None:
+            if key not in allowed_error_keys:
+                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
+            artifact.work_dir.mkdir(parents=True, exist_ok=True)
+            err_file.write_text(artifact.error, encoding="utf-8")
+        elif err_file.exists():
+            err_file.unlink()
+    manifest = cache_dir / "prepared.json.tmp"
+    manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
+    manifest.replace(cache_dir / "prepared.json")
+
+
 def start_pipeline(  # noqa: PLR0913
     *,
     test_cases: "list[PTOTestCase]",
@@ -1502,6 +1525,7 @@ def start_pipeline(  # noqa: PLR0913
     memory_planner: MemoryPlanner | None = None,
     exec_runs: "list[tuple[PTOTestCase, DfxOptions]] | None" = None,
     fork_mode: bool = False,
+    xfail_only_keys: "set[str] | frozenset[str] | None" = None,
 ) -> None:
     """Spin up the compile pipeline and populate :data:`_compile_futures`.
 
@@ -1656,15 +1680,7 @@ def start_pipeline(  # noqa: PLR0913
         reset_for_testing()
 
     if execute_mode == "prepare-only":
-        # Collection ends immediately in this mode. Drain every compiler before
-        # pytest_sessionfinish cancels outstanding work. Publish only a complete run.
-        for key in pool_cases:
-            artifact = _compile_futures[key].result()
-            if artifact.error is not None:
-                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
-        manifest = cache_dir / "prepared.json.tmp"
-        manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
-        manifest.replace(cache_dir / "prepared.json")
+        _publish_prepared_manifest(cache_dir, pool_cases, xfail_only_keys)
         return
 
     if fork_mode:
@@ -1750,7 +1766,9 @@ def artifact_work_dir(test_case: Any, dfx: DfxOptions | None = None) -> "Path | 
     if inline_dir is not None:
         return inline_dir
     if "prepared_cases" in _pipeline_ctx:
-        compiled_dir = _pipeline_ctx["prepared_cases"].get(cache_k)
+        candidate = _pipeline_ctx["prepared_cases"].get(cache_k)
+        if candidate is not None and not (candidate / _PREPARED_COMPILE_ERROR_FILE).is_file():
+            compiled_dir = candidate
     elif "cache_dir" in _pipeline_ctx or _compile_futures:
         fut = _compile_futures.get(cache_k)
         if fut is not None and fut.done():
@@ -2138,6 +2156,15 @@ class TestRunner:
             compiled_dir = _pipeline_ctx["prepared_cases"].get(key)
             if compiled_dir is None:
                 raise ValueError(f"No prepared artifact for {key}")
+            err_file = compiled_dir / _PREPARED_COMPILE_ERROR_FILE
+            if err_file.is_file():
+                _last_device["value"] = None
+                return RunResult(
+                    passed=False,
+                    test_name=case.get_name(),
+                    error=f"Pre-compilation failed: {err_file.read_text(encoding='utf-8')}",
+                    execution_time=0.0,
+                )
             exec_dir = _execution_work_dir(compiled_dir, eff_dfx)
             # Distinct pytest items (and sibling xdist workers in this consumer
             # invocation) can share a (case, dfx), while a subsequent consumer

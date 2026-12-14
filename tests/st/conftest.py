@@ -46,7 +46,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pytest  # noqa: E402
-from _pytest.skipping import evaluate_skip_marks  # noqa: E402
+from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks  # noqa: E402
 from harness import device_workers, worker_lease  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
@@ -1981,12 +1981,29 @@ def _will_not_run(item: pytest.Item) -> bool:
     return evaluate_skip_marks(item) is not None or marker_skip_reason(item) is not None
 
 
+def _item_expects_failure(item: pytest.Item) -> bool:
+    """Return True when *item* carries an active ``xfail`` or ``platform_xfail`` mark."""
+    cfg = getattr(item, "config", None)
+    if hasattr(cfg, "getini"):
+        if evaluate_xfail_marks(item) is not None:
+            return True
+    elif item.get_closest_marker("xfail") is not None:
+        return True
+    marker = item.get_closest_marker("platform_xfail")
+    if marker is not None:
+        platforms = _marker_platforms(marker, "platform_xfail", item.name)
+        if _resolve_item_platform(item, cfg) in platforms:
+            return True
+    return False
+
+
 def _discover_cases(
     session: pytest.Session,
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] | None = None,
+    xfail_only_keys: set[str] | None = None,
 ) -> None:
     """Fill *seen* from every collected item, and record the ones that miss.
 
@@ -2011,6 +2028,9 @@ def _discover_cases(
     dict: the answer is computed, the case is not kept.
     """
     discarded: dict[str, PTOTestCase] = {}
+    required_keys: set[str] = set()
+    xfail_keys: set[str] = set()
+    need_item_cases = exec_runs is not None or xfail_only_keys is not None
     session_forked = bool(_get_opt(session.config, "--forked", False))
     for item in session.items:
         # Session hook: without this it walks tests/ut bodies too. See _is_st_item.
@@ -2028,8 +2048,12 @@ def _discover_cases(
             seen if runs else discarded,
             session_memory_planner,
             session_platform,
-            item_cases if (runs and exec_runs is not None) else None,
+            item_cases if (runs and need_item_cases) else None,
         )
+        if runs and xfail_only_keys is not None and item_cases:
+            target_keys = xfail_keys if _item_expects_failure(item) else required_keys
+            for tc in item_cases:
+                target_keys.add(_cache_key(tc, tc.get_platform() or session_platform, session_memory_planner))
         is_isolated = not getattr(getattr(session.config, "option", None), "collectonly", False) and (
             session_forked
             or item.get_closest_marker("isolated_process") is not None
@@ -2043,6 +2067,10 @@ def _discover_cases(
         if not runs:
             continue
         _undiscovered_items.append(item.nodeid)
+
+    if xfail_only_keys is not None:
+        xfail_only_keys.clear()
+        xfail_only_keys.update(xfail_keys - required_keys)
 
     # Fail here rather than only reporting at the end. tests/st is at zero
     # inline-compiled cases, and that is a property worth keeping: an undeclared
@@ -2155,8 +2183,16 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     configure_session_defaults(session_platform, session_memory_planner)
     seen: dict[str, PTOTestCase] = {}  # effective cache_key → instance (deduped)
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] = []
+    xfail_only_keys: set[str] = set()
 
-    _discover_cases(session, seen, session_memory_planner, session_platform, exec_runs)
+    _discover_cases(
+        session,
+        seen,
+        session_memory_planner,
+        session_platform,
+        exec_runs,
+        xfail_only_keys,
+    )
 
     # Read the task-submit / pipeline options *before* the empty-discovery guard:
     # a suite that only creates PTOTestCases dynamically leaves ``seen`` empty yet
@@ -2253,6 +2289,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             memory_planner=session_memory_planner,
             exec_runs=exec_runs,
             fork_mode=bool(_get_opt(session.config, "--forked", False)),
+            xfail_only_keys=xfail_only_keys,
         )
     finally:
         _clear_thread_log_level()

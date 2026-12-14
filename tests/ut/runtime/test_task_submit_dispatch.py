@@ -726,6 +726,48 @@ def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
         assert execute.call_count == 1
 
 
+def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, monkeypatch):
+    case = _planner_case()
+    case.get_platform = lambda: "a2a3"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a2a3")
+    work_dir = tmp_path / key
+    artifact = test_runner.CompileArtifact(work_dir, "a2a3", error="ValueError: unsupported split")
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(test_runner, "_fused_compile_task", return_value=artifact),
+    ):
+        try:
+            test_runner.start_pipeline(
+                test_cases=[case],
+                cache_dir=tmp_path,
+                session_platform="a2a3",
+                dump_passes=False,
+                codegen_only=False,
+                pypto_log_level=test_runner.LogLevel.ERROR,
+                compile_workers=1,
+                device_pool=queue.Queue(),
+                execute_mode="prepare-only",
+                xfail_only_keys={key},
+            )
+            assert json.loads((tmp_path / "prepared.json").read_text()) == [key]
+            assert (work_dir / ".compile_error").read_text() == "ValueError: unsupported split"
+        finally:
+            test_runner.shutdown_pipeline()
+
+    test_runner.configure_prepared_cases(tmp_path, None)
+    test_runner.configure_session_defaults("a2a3", None)
+    runner = test_runner.TestRunner(RunConfig(platform="a2a3", device_id=0))
+    with patch.object(execute_artifact, "execute_artifact_dir") as execute:
+        res = runner.run(case)
+        assert not res.passed
+        assert res.error == "Pre-compilation failed: ValueError: unsupported split"
+        assert test_runner.artifact_work_dir(case) is None
+        execute.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # _run_batch_via_task_submit — one task-submit task per batch, marker parsing
 # ---------------------------------------------------------------------------
