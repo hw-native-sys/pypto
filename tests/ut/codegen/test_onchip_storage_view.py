@@ -86,12 +86,13 @@ def test_inline_onchip_windows(program, windows, load_count, pipes, planner, tmp
     lowered = _lower(program, planner)
     kernel = lowered.get_function("kernel")
     assert kernel is not None and isinstance(kernel.body, ir.SeqStmts)
+    storage_view_op = ir.get_op("tile.storage_view").name
     bindings = [
         (stmt.var.type, stmt.value.args[0].type)
         for stmt in kernel.body.stmts
         if isinstance(stmt, ir.AssignStmt)
         and isinstance(stmt.value, ir.Call)
-        and stmt.value.op.name == "tile.storage_view"
+        and stmt.value.op.name == storage_view_op
     ]
     assert len(bindings) == len(windows)
     for (view, source), (expected_offset, expected_size, dtype) in zip(bindings, windows, strict=True):
