@@ -59,7 +59,7 @@ with compiled.prepare() as rt:
 
 | 方法 | 描述 |
 | ---- | ---- |
-| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, callbacks=None, sub_worker_overrides=None, startup_timeout_s=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
+| `compiled.prepare(config=None, *, extra_compiled=(), persistent=False, reset_persistent_windows=None, window_sources=None, callbacks=None, sub_worker_overrides=None, inherited_host_tensors=None, startup_timeout_s=None, l2_transport=None)` | 创建 worker、fork 芯片进程，返回 `DistributedWorker`。作为上下文管理器使用。 |
 | `rt(x, y, z)` | 单次分发——转换参数，调用 host_orch。 |
 | `rt.run(compiled, x, y, z)` | 多程序分发——选择目标程序。 |
 | `rt.submit(compiled, x, y, z)` | 有界异步分发——返回 `DistributedRunHandle`。 |
@@ -377,5 +377,12 @@ with DistributedWorker([prefill, decode]) as worker:
 
 `members` 按域内 rank 顺序列出本地 worker 下标。窗口在建域的 worker 上使用。
 默认的 `memory_source="device"` 通过 CHIP 任务填充窗口，无需传入 `window_sources`。
+退出域的 `with` 块时会等待已接受的调用完成并释放分配。
+
+在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，用 `pld.tile.remote_load` 等操作
+读取其他 rank 的外部 Host 窗口时，给 `create_comm_domain()` 传入
+`workspace_engines=("sdma",)` 即可。如果预取尚未申请 SDMA 资源，Simpler 会在首次创建
+此类通信域时申请。仅用 `pl.load` 读取本地 Host 窗口时可以省略该参数。
+
 A5 Host 域的异步远端 GET 需要指定 `workspace_engines=("urma",)`，底层运行时要求
-成员从 worker 0 开始连续排列。退出域的 `with` 块时会等待已接受的调用完成并释放分配。
+成员从 worker 0 开始连续排列。

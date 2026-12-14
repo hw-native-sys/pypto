@@ -836,9 +836,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             user-API support.
         aicpu_thread_num: Number of AICPU threads. ``None`` leaves the
             field unset and uses the simpler runtime default.
-        enable_sdma: Whether the worker must provision the SDMA workspace
-            required by prefetch artifacts. Defaults to ``False`` for legacy,
-            hand-built, and non-prefetch callables.
+        enable_sdma: Whether the artifact requires a Worker SDMA workspace for prefetch.
         output_prefix: Directory under which the runtime writes diagnostic
             artifacts (``chip_swimlane_records.json`` / ``args_dump/`` /
             ``pmu.csv`` / ``deps.json`` / ``scope_stats/``). Required
@@ -914,7 +912,7 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         )
 
     from .worker import ChipWorker as _PyptoWorker  # noqa: PLC0415
-    from .worker import _device_init_lock  # noqa: PLC0415
+    from .worker import _device_init_lock, _validate_sdma_workspace  # noqa: PLC0415
 
     cfg = CallConfig()
     if aicpu_thread_num is not None:
@@ -937,17 +935,19 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
+    _validate_sdma_workspace(platform, enable_sdma)
     active = _PyptoWorker.current(
         level=level,
         platform=platform,
         device_id=device_id,
         runtime=runtime_name,
-        require_sdma=enable_sdma,
     )
     with _temporary_env(env):
         if active is not None:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
+            if enable_sdma and platform == "a2a3":
+                active._impl.prepare_sdma()
             wire_args = _coerced_to_orch_args(orch_args, active._impl, host_tensor_indices)
             active._run_chip(chip_callable, wire_args, cfg)
             return
@@ -962,7 +962,6 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
                 device_id=device_id,
                 platform=platform,
                 runtime=runtime_name,
-                enable_sdma=enable_sdma,
             )
             # Prewarm with this dispatch's own config so the single run below hits the
             # prebuilt runtime-arena cache instead of paying the ~800ms cold build
@@ -971,6 +970,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
         try:
             from .runner import _coerced_to_orch_args  # noqa: PLC0415
 
+            if enable_sdma and platform == "a2a3":
+                worker.prepare_sdma()
             wire_args = _coerced_to_orch_args(orch_args, worker, host_tensor_indices)
             # Simpler's L2 ABI now dispatches by callable id (see runtime PR #710);
             # register the callable, run it, then close — close() runs finalize()

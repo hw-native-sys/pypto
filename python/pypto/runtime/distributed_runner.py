@@ -749,14 +749,18 @@ def _construct_worker(
         Worker,
     )
 
+    from .worker import _validate_sdma_workspace  # noqa: PLC0415
+
+    _validate_sdma_workspace(platform, enable_sdma)
     worker_config: dict[str, Any] = {
         "level": 3,
         "device_ids": dc.device_ids,
         "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
-        "enable_sdma": enable_sdma,
     }
+    if enable_sdma and platform == "a2a3":
+        worker_config["program_workspaces"] = ("sdma",)
     if startup_timeout_s is not None:
         worker_config["startup_timeout_s"] = startup_timeout_s
     if use_direct_mpi is None:

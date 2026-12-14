@@ -871,8 +871,8 @@ def test_batch_submitter_never_mixes_runtimes_within_a_batch(tmp_path):
     assert sorted(len(b) for b in submitted) == [2, 2]
 
 
-def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
-    """An ordinary worker cannot safely host a later SDMA-required artifact."""
+def test_batch_submitter_groups_plain_and_prefetch_artifacts(tmp_path):
+    """A single A2/A3 Worker supports both plain and prefetch artifacts."""
     from concurrent.futures import Future  # noqa: PLC0415
 
     compile_futures: dict[str, Future] = {}
@@ -908,8 +908,7 @@ def test_batch_submitter_never_mixes_sdma_capabilities_within_a_batch(tmp_path):
         test_runner._batch_submitter(batch_size=10, cache_dir=tmp_path)
 
     assert test_runner._batches_ready.is_set()
-    assert len(submitted) == 2
-    assert all(len(batch) == 1 for batch in submitted)
+    assert [len(batch) for batch in submitted] == [2]
 
 
 def test_marker_value():

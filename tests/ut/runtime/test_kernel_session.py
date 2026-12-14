@@ -149,7 +149,6 @@ def test_public_worker_receives_config_generation_and_opaque_handle(public_runti
         platform=platform,
         runtime="host_build_graph",
         device_id=3,
-        enable_sdma=False,
         collect_across_runs=True,
         workspace_budget_bytes=4096,
     )

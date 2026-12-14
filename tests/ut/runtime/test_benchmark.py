@@ -1155,15 +1155,15 @@ def test_benchmark_binds_worker_to_compiled_runtime():
     assert ctor.call_args.kwargs["runtime"] == "tensormap_and_ringbuffer"
 
 
-@pytest.mark.parametrize(("artifact_enable_sdma", "expected"), [(False, False), (True, True)])
-def test_benchmark_binds_worker_to_compiled_sdma_capability(artifact_enable_sdma, expected):
+@pytest.mark.parametrize("artifact_enable_sdma", [False, True])
+def test_benchmark_leaves_sdma_provisioning_to_runtime(artifact_enable_sdma):
     _stats, _worker, ctor, _cfg, _parse = _run_benchmark(
         rounds=1,
         warmup=0,
         artifact_enable_sdma=artifact_enable_sdma,
     )
 
-    assert ctor.call_args.kwargs["enable_sdma"] is expected
+    assert "enable_sdma" not in ctor.call_args.kwargs
 
 
 @pytest.mark.filterwarnings("error::DeprecationWarning")
