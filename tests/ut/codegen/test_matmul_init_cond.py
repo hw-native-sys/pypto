@@ -29,10 +29,12 @@ valid ``[1, N]`` rather than created at its logical shape.
 
 import pypto.language as pl
 import pytest
-from pypto import backend, codegen
-from pypto.backend import BackendType
+from pypto import backend, codegen, ir
+from pypto.backend import BackendType, pto_backend
+from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir import OptimizationStrategy, PassManager
-from pypto.language.parser.diagnostics import InvalidOperationError
+from pypto.ir.printer import python_print
+from pypto.language.parser.diagnostics import InvalidOperationError, ParserSyntaxError
 from pypto.runtime import RunConfig
 
 PTOCodegen = codegen.PTOCodegen
@@ -777,6 +779,82 @@ def test_hf32_rejects_ascend910_codegen():
 
     with pytest.raises(ValueError, match="tf32_mode requires the Ascend950 PTO backend"):
         _generate_default_mlir(Kernel)
+
+
+@pytest.mark.ptoas_compile
+def test_hf32_scope_inherits_through_inline_calls_and_restores_ctrl(tmp_path):
+    @pl.inline
+    def product(lhs, rhs):
+        return pl.tile.matmul(lhs, rhs)
+
+    @pl.program
+    class Kernel:
+        @pl.function(type=pl.FunctionType.InCore)
+        def kernel(
+            self,
+            a: pl.Tensor[[32, 32], pl.FP32],
+            b: pl.Tensor[[32, 32], pl.FP32],
+            out: pl.Out[pl.Tensor[[32, 32], pl.FP32]],
+        ) -> pl.Tensor[[32, 32], pl.FP32]:
+            lhs = pl.load(a, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            rhs = pl.load(b, [0, 0], [32, 32], target_memory=pl.Mem.Mat)
+            with pl.hf32():
+                acc = product(lhs, rhs)
+                acc = pl.matmul_acc(acc, lhs, rhs)
+                with pl.hf32(mode="round_away"):
+                    with pl.hf32():
+                        acc = pl.tile.matmul_acc(acc, lhs, rhs)
+                acc = pl.matmul_acc(acc, lhs, rhs)
+                acc = pl.matmul_acc(acc, lhs, rhs, tf32_mode=None)
+            acc = pl.matmul_acc(acc, lhs, rhs)
+            return pl.store(acc, [0, 0], out)
+
+    ir.assert_structural_equal(Kernel, pl.parse(python_print(Kernel, format=False)), enable_auto_mapping=True)
+    backend.reset_for_testing()
+    backend.set_backend_type(BackendType.Ascend950)
+    mlir = _generate_default_mlir(Kernel)
+    matmuls = [line for line in mlir.splitlines() if "pto.tmatmul" in line]
+    assert len(matmuls) == 6
+    assert [line.partition("#pto<tf32_mode ")[2].partition(">")[0] for line in matmuls] == [
+        "round_even",
+        "round_even",
+        "round_away",
+        "round_even",
+        "",
+        "",
+    ]
+
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+    cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+    # The inline product and its first accumulation must share one CTRL
+    # save/restore. The two FP32 accumulations run after the final restore.
+    ctrl_and_matmuls = [
+        line.strip()
+        for line in cpp.splitlines()
+        if "get_ctrl()" in line or "set_ctrl(" in line or "TMATMUL" in line
+    ]
+    assert len(ctrl_and_matmuls) == 15
+    assert ctrl_and_matmuls[0].endswith("__pto_saved_ctrl_0 = get_ctrl();")
+    assert ctrl_and_matmuls[1] == "set_ctrl(sbitset0(sbitset1(__pto_saved_ctrl_0, 46), 47));"
+    assert ctrl_and_matmuls[2].startswith("TMATMUL(")
+    assert ctrl_and_matmuls[3].startswith("TMATMUL_ACC(")
+    assert ctrl_and_matmuls[4] == "set_ctrl(__pto_saved_ctrl_0);"
+    assert ctrl_and_matmuls[6] == "set_ctrl(sbitset1(sbitset1(__pto_saved_ctrl_1, 46), 47));"
+    assert ctrl_and_matmuls[8] == "set_ctrl(__pto_saved_ctrl_1);"
+    assert ctrl_and_matmuls[10] == "set_ctrl(sbitset0(sbitset1(__pto_saved_ctrl_2, 46), 47));"
+    assert ctrl_and_matmuls[12] == "set_ctrl(__pto_saved_ctrl_2);"
+    assert all(line.startswith("TMATMUL_ACC(") for line in ctrl_and_matmuls[13:])
+
+
+def test_hf32_scope_rejects_runtime_rounding_mode():
+    with pytest.raises(ParserSyntaxError, match="pl.hf32 mode must be a compile-time value"):
+        pl.parse("""
+@pl.function(type=pl.FunctionType.InCore)
+def kernel(mode: pl.Scalar[pl.INDEX]):
+    with pl.hf32(mode=mode):
+        pass
+""")
 
 
 if __name__ == "__main__":

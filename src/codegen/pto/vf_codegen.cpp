@@ -375,7 +375,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
 
   helper.EmitStructural("pto.vecscope {");
   helper.IncreaseIndent();
-  helper.VisitStmt(scope->body_);
+  helper.VisitStmt(FoldRegCompareMasks(scope->body_));
   helper.DecreaseIndent();
   helper.EmitStructural("}");
   helper.Emit("return");

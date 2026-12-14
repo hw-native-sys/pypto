@@ -452,6 +452,12 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
 
+An adjacent `mask_and` or `copy_mask` can fold into a single-use `compare`
+or `compares` when both predicates are the same or one is full. Inactive
+lanes remain false. Physical VPTO register scopes pass the effective predicate
+directly to `vcmp` or `vcmps`. PTOAS v0.80 still lowers partial predicates
+in logical VMI comparisons through a native `pand`.
+
 `mask_prefix_sum` computes a count for every lane, including false lanes. For a
 mask starting with `[true, false, true, true]`, the result starts with
 `[0, 1, 1, 2]`. The last mask bit does not contribute to any output lane.

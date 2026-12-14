@@ -274,7 +274,7 @@ from .op.unified_ops import (
     xor,
     xors,
 )
-from .scope import ScopeMode, manual_scope, reg_scope, scope, simt_scope, spmd_submit, submit
+from .scope import ScopeMode, hf32, manual_scope, reg_scope, scope, simt_scope, spmd_submit, submit
 from .typing import (
     RUNTIME,
     Array,
@@ -665,6 +665,7 @@ __all__ = [
     "fp4e1m2x2",
     "quant",
     "reg",
+    "hf32",
     "reg_scope",
     "simt",
     "simt_scope",

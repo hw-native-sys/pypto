@@ -2,7 +2,17 @@
 
 PTO 代码生成 (CodeGen) (`PTOCodegen`) 从 PyPTO 中间表示 (IR) 生成 PTO-ISA 方言的 MLIR 代码。它将高层 PyPTO 程序转换为适合加速器执行的低层 PTO 指令。
 
-PyPTO 要求 PTOAS v0.80 或更新版本。Tile 与 Buffer 代码生成均为 `div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`；Python API 与 `log`/`recip` 的属性保持不变。Runtime `ec5dd4f` 通过 `runtime/pto_isa.pin` 固定 PTO-ISA `45435c06`，提供 PTOAS v0.74 为 A2/A3 行收集操作生成的 `pto::GatherSync::Async`。
+PyPTO 要求 PTOAS v0.80 或更新版本。Tile 与 Buffer 代码生成均为
+`div(high_precision=True)` 发射 `#pto<div_precision diff_compensation>`。
+运行时在 `runtime/pto_isa.pin` 中固定 PTO-ISA 版本，其中的
+`pto::GatherSync::Async` 供 PTOAS 的 A2/A3 行收集操作使用。
+
+在 A5 上，`pl.recip(x, high_precision=True)` 为 FP16 和 FP32 选择原生
+高精度 `TRECIP`。Tile 与 Buffer 代码生成均使用
+`#pto<recip_precision high_precision>`。PTO-ISA 以数值 1 为分子执行标量除以
+向量的运算。FP32 路径采用差值补偿，FP16 路径采用 IEEE 754 半精度除法。
+在 A2/A3 上，固定版本的 PTO-ISA 使用默认算法，PyPTO 会发出警告。固定版本的
+PTOAS 未提供操作 VMI 或 VPTO 寄存器的高精度倒数指令。
 
 在 A5 上，有效行列数均为正静态值时，Vec 中带分形布局的 E8M0 缩放因子可通过一条保留 E8M0 类型的 `pto.treshape` 转置。两种布局共享同一份打包数据。
 

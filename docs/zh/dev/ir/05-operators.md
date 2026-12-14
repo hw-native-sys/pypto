@@ -220,10 +220,26 @@ FP32。这些累加器类型支持 FIXPIPE 无缩放写回。FP16、BF16 和 FP3
 对于 Ascend950 上的二维 FP32 操作数，`matmul`、`matmul_acc` 和
 `tile.matmul_bias` 支持仅限关键字参数 `tf32_mode="round_even"` 或
 `tf32_mode="round_away"`。两者将输入舍入为 HF32（e8m10），仍使用 FP32 累加；
-中间值分别采用向偶数舍入或远离零舍入。省略该参数时保持普通 FP32 矩阵乘法。
-该设置贯穿 tensor 到 tile 的降级和自动 L0 分块，仅作用于指定操作。
-需要 PTOAS v0.77 或更新版本的 PTO/EmitC 路径，不支持 VPTO 降级。
-其他输入类型、非二维操作数和 Ascend910 会被拒绝。
+恰好位于两个可表示值中间时，分别舍入至偶数或远离零的方向。在 HF32 作用域外
+省略该参数时执行普通 FP32 矩阵乘法。请求 HF32 时，只支持 Ascend950 上的
+二维 FP32 操作数。
+
+`with pl.hf32(mode="round_even"):` 为块内上述算子设置默认 `tf32_mode`，
+包括由 `@pl.inline` 辅助函数展开的算子。省略 `mode` 或传入 `None` 时继承
+外层模式，最外层的默认模式为 `round_even`。调用显式传入的 `tf32_mode`
+优先。在作用域内可用 `tf32_mode=None` 选择普通 FP32 矩阵乘法。
+
+```python
+with pl.hf32():
+    acc = pl.matmul(a, b)
+    acc = pl.matmul_acc(acc, c, d)
+```
+
+两个调用的实际模式都会在 Tensor 到 Tile 的降级和 L0 分块过程中保留。PTOAS
+在同一个 EmitC 函数内合并模式兼容的矩阵乘法，并在每组结束时恢复进入该组时的
+CTRL 寄存器值。舍入模式切换、普通 FP32 矩阵乘法或独立设备调用会结束当前组。
+独立编译的内核自行指定模式。HF32 由 PTO/EmitC 路径支持。
+
 Torch 参考代码生成器会在 Tensor、Tile 和 Buffer IR 中按指定模式舍入两个乘法操作数；
 偏置与累加器的值保持 FP32。
 

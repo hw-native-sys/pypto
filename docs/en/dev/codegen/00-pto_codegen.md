@@ -2,7 +2,18 @@
 
 The PTO Codegen (`PTOCodegen`) generates MLIR code in PTO-ISA dialect from PyPTO IR. It transforms high-level PyPTO programs into low-level PTO instructions suitable for accelerator execution.
 
-PyPTO requires PTOAS v0.80 or newer. Tile and Buffer codegen emit `#pto<div_precision diff_compensation>` for `div(high_precision=True)`; the Python API and `log`/`recip` attributes are unchanged. Runtime `ec5dd4f` pins PTO-ISA `45435c06` in `runtime/pto_isa.pin`, providing `pto::GatherSync::Async` for the A2/A3 row gathers emitted by PTOAS v0.74.
+PyPTO requires PTOAS v0.80 or newer. Tile and Buffer codegen emit
+`#pto<div_precision diff_compensation>` for `div(high_precision=True)`.
+The runtime pins PTO-ISA in `runtime/pto_isa.pin`, including the
+`pto::GatherSync::Async` support that PTOAS uses for A2/A3 row gathers.
+
+For A5, `pl.recip(x, high_precision=True)` selects the native high-precision
+`TRECIP` for FP16 and FP32. Tile and Buffer codegen use
+`#pto<recip_precision high_precision>`. PTO-ISA implements it as scalar-over-
+vector division with numerator one. FP32 uses difference compensation, and
+FP16 uses the IEEE 754 half-precision division path. On A2/A3, the pinned
+PTO-ISA uses its default algorithm and PyPTO emits a warning. The pinned
+PTOAS has no high-precision reciprocal operation on VMI or VPTO registers.
 
 On A5, transposing a boxed Vec E8M0 scale tile with positive static valid extents can use a single typed `pto.treshape`. The two layouts share the same packed scale bytes.
 

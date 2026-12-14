@@ -269,6 +269,12 @@ scalar 移位量在 PyPTO 中是 INT16，发射为 PTOAS signless `i16`。
 | `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64 lane MaskReg，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
 
+`compare` 或 `compares` 的结果仅使用一次且紧接 `mask_and` 或 `copy_mask`
+时，如果两个谓词相同或其中一个为全真掩码，代码生成会将掩码运算折叠到比较
+指令中。非活动 lane 的结果仍为假。使用物理 VPTO 寄存器的作用域会将实际谓词
+直接传给 `vcmp` 或 `vcmps`。PTOAS v0.80 对逻辑 VMI 比较中的部分有效谓词
+仍会生成一条原生 `pand`。
+
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位为
 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。
 掩码最后一位不计入任何输出 lane。该操作也支持含 squeeze-store 流的 RegScope。

@@ -46,6 +46,7 @@ from .syntax_helpers import (
     is_dep_var_type,
     is_pl_call,
     is_self_method_call,
+    references_ir_binding,
     spmd_body_calls,
     spmd_body_has_call,
 )
@@ -2703,6 +2704,29 @@ class ScopeParser:
             finally:
                 self.services.scope_manager.exit_scope()
 
+    def parse_hf32_scope(self, stmt: ast.With, call: ast.Call) -> None:
+        """Apply a lexical matmul default in the caller's existing DSL scope."""
+        span = self.services.span_tracker.get_span(stmt)
+        if call.args or len(call.keywords) > 1 or any(keyword.arg != "mode" for keyword in call.keywords):
+            raise ParserSyntaxError("pl.hf32() accepts only keyword mode", span=span)
+        previous = self.regions.tf32_mode
+        mode = previous or "round_even"
+        if call.keywords:
+            node = call.keywords[0].value
+            if references_ir_binding(node, self.services.scope_manager.lookup_var):
+                raise ParserSyntaxError("pl.hf32 mode must be a compile-time value", span=span)
+            success, value = self.services.expr_evaluator.try_eval_expr(node)
+            if success and isinstance(value, str) and value in ("round_even", "round_away"):
+                mode = value
+            elif not success or value is not None:
+                raise ParserSyntaxError('pl.hf32 mode must be "round_even", "round_away", or None', span=span)
+        self.regions.tf32_mode = mode
+        try:
+            self.callbacks.body(stmt.body)
+            self.comments.discard_tail_block_comments(stmt.body, upper_line=stmt.end_lineno)
+        finally:
+            self.regions.tf32_mode = previous
+
     def parse_reg_scope(self, stmt: ast.With, context_expr: ast.Call) -> None:
         """Parse a compile-time policy without evaluating runtime bindings."""
         span = self.services.span_tracker.get_span(stmt)
@@ -2796,6 +2820,10 @@ class ScopeParser:
 
                 if func.attr == "simt_scope":
                     self.parse_simt_scope(stmt, context_expr)
+                    return
+
+                if func.attr == "hf32":
+                    self.parse_hf32_scope(stmt, context_expr)
                     return
 
                 if func.attr == "reg_scope":

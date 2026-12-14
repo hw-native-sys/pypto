@@ -9,6 +9,7 @@
 
 """Runtime scope context managers and submit primitive for the PyPTO Language DSL."""
 
+from contextlib import AbstractContextManager
 from enum import Enum
 from types import TracebackType
 from typing import Any
@@ -268,6 +269,17 @@ def spmd_submit(*args: Any, **kwargs: Any) -> Any:
     )
 
 
+def hf32(*, mode: str | None = None) -> AbstractContextManager[None]:
+    """Set the default HF32 rounding mode for matmuls in a DSL block.
+
+    The default is the enclosing block's mode or ``round_even``. Inline
+    helpers inherit the mode. An explicit matmul ``tf32_mode`` takes
+    precedence, including ``None`` for FP32.
+    """
+
+    raise RuntimeError("pl.hf32() is only valid inside a parsed PyPTO function")
+
+
 class reg_scope:
     """Implicitly capture inputs for a non-nested A5 register region.
 
@@ -304,4 +316,4 @@ class simt_scope:
         pass
 
 
-__all__ = ["ScopeMode", "manual_scope", "reg_scope", "simt_scope", "scope", "submit", "spmd_submit"]
+__all__ = ["ScopeMode", "hf32", "manual_scope", "reg_scope", "simt_scope", "scope", "submit", "spmd_submit"]

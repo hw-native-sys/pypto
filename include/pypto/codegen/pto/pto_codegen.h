@@ -946,6 +946,8 @@ class PTOCodegen : public CodegenBase {
   /// so assignment emission can fall back to the normal Tile/scalar path.
   /// RegOps require a named result inside their owning RegScope.
   bool TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  /// Canonicalize compare/mask pairs before either register emitter consumes them.
+  static ir::StmtPtr FoldRegCompareMasks(const ir::StmtPtr& body);
   /// Validate backend support and spell a vector or predicate-mask VMI type.
   std::string GetRegTypeString(const ir::RegTypePtr& type) const;
   /// Accessed Tile variable -> UB pointer SSA hoisted before pto.vecscope.

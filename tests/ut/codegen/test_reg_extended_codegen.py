@@ -10,6 +10,7 @@
 """Extended register APIs through parsing, passes and VMI lowering."""
 
 import re
+import shutil
 import subprocess
 
 import pypto.language as pl
@@ -490,6 +491,91 @@ def _compile_reg_helper(source, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     return output.read_text()
+
+
+def _compare_mask_program(op, seed, gate, combine, *, micro=False, multiple=False):
+    other = "0.0" if op == "compares" else "x"
+    operand = f"pred, {gate}" if combine == "copy_mask" else f"{gate}, pred"
+    use_pred = "_stored = pl.reg.store(dst, value=x, mask=pred)" if multiple else ""
+    if micro:
+        consume = """state = pl.reg.squeeze_store_init(dst)
+        words = pl.reg.interpret_cast(x, dtype=pl.UINT32)
+        state = pl.reg.squeeze_store_step(state, dst, words, selected)
+        _result = pl.reg.squeeze_store_flush(state, dst)"""
+    else:
+        consume = "_result = pl.reg.store(dst, value=x, mask=selected)"
+    function = pl.parse(f"""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(count: pl.Scalar[pl.INDEX], limit: pl.Scalar[pl.INDEX]):
+    src = pl.tile.full([64], pl.FP32, 1.0)
+    dst = pl.tile.full([64], pl.{"UINT32" if micro else "FP32"}, 0)
+    with pl.reg_scope():
+        x = pl.reg.load(src, lanes=64)
+        all_lanes = pl.reg.full_mask(lanes=64)
+        active = pl.reg.active_mask(count, lanes=64)
+        other_mask = pl.reg.active_mask(limit, lanes=64)
+        pred = pl.reg.{op}(x, {other}, {seed}, predicate="eq")
+        selected = pl.reg.{combine}({operand})
+        {use_pred}
+        {consume}
+""")
+    return lower(function)
+
+
+@pytest.mark.parametrize(
+    "op,seed,gate,combine,multiple,fold",
+    [
+        ("compare", "all_lanes", "active", "mask_and", False, True),
+        ("compares", "all_lanes", "active", "copy_mask", False, True),
+        ("compare", "active", "active", "copy_mask", False, True),
+        ("compare", "active", "all_lanes", "mask_and", False, True),
+        ("compare", "active", "other_mask", "mask_and", False, False),
+        ("compares", "all_lanes", "active", "copy_mask", True, False),
+    ],
+)
+def test_single_use_compare_mask_folding(op, seed, gate, combine, multiple, fold):
+    program = _compare_mask_program(op, seed, gate, combine, multiple=multiple)
+    emitter = codegen.PTOCodegen()
+    sources = [emitter.generate(program), emitter.generate_bundle(program).helpers[0].source]
+    opcode = "pto.vmi.vcmp" if op == "compare" else "pto.vmi.vcmps"
+    for source in sources:
+        assert isinstance(source, str)
+        [compare] = [line for line in source.splitlines() if f"{opcode} " in line]
+        expected_seed = "active" if fold else seed
+        assert re.search(rf", %{expected_seed}(?:__ssa_v\d+)? \{{", compare)
+        assert ("pto.vmi.vand " not in source) == fold
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("op", ["compare", "compares"])
+def test_native_compare_mask_folding(op, tmp_path):
+    program = _compare_mask_program(op, "all_lanes", "active", "mask_and", micro=True)
+    source = codegen.PTOCodegen().generate_bundle(program).helpers[0].source
+    opcode = "vcmp" if op == "compare" else "vcmps"
+    compare = next(line for line in source.splitlines() if f"pto.{opcode} " in line)
+    assert re.search(r', %active(?:__ssa_v\d+)?, "eq"', compare)
+    assert "pto.pand " not in source
+    llvm = _compile_reg_helper(source, tmp_path)
+    # The intrinsic receives the runtime predicate, so inactive lanes stay
+    # false and squeeze-store never sees them as selected lanes.
+    assert f"call <256 x i1> @llvm.hivm.{opcode}.eq.s.z.v64f32(" in llvm
+    assert "@llvm.hivm.pand" not in llvm
+
+    if shutil.which("bisheng") is None:
+        return
+    compiler = find_ptoas_binary()
+    assert compiler is not None
+    obj = tmp_path / "helper.o"
+    subprocess.run(
+        [compiler, str(tmp_path / "helper.pto"), *ptoas_flags_for_source(source), "-o", str(obj)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+    )
+    header = obj.read_bytes()[:20]
+    # Little-endian ELF64, ET_REL, AI Core e_machine.
+    assert header[:6] == b"\x7fELF\x02\x01" and header[16:20] == b"\x01\x00\x29\x10"
 
 
 @pytest.mark.ptoas_compile

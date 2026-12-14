@@ -232,11 +232,30 @@ fractal packs 32 bytes along K); valid K carries no such restriction.
 For rank-2 FP32 operands on Ascend950, `matmul`, `matmul_acc`, and
 `tile.matmul_bias` accept keyword-only `tf32_mode="round_even"` or
 `tf32_mode="round_away"`. Both round inputs to HF32 (e8m10) and accumulate in
-FP32; halfway values round to even or away from zero, respectively. Omitting
-the option preserves ordinary FP32 matmul. The setting survives tensor-to-tile
-lowering and automatic L0 tiling and applies only to that operation. This
-requires PTOAS v0.77 or newer and its PTO/EmitC path; it does not enable VPTO
-lowering. Other input dtypes, non-2D operands, and Ascend910 are rejected.
+FP32. Halfway values round to even or away from zero, respectively. Omitting
+the option outside an HF32 block preserves ordinary FP32 matmul. Other input
+dtypes, non-2D operands, and Ascend910 are rejected when HF32 is requested.
+
+`with pl.hf32(mode="round_even"):` sets the default `tf32_mode` for those
+operators in the block, including operations expanded from `@pl.inline`
+helpers. Omitting `mode` or passing `None` inherits the enclosing mode and
+defaults to `round_even` at the outermost block. An explicit `tf32_mode` on
+a call takes precedence. Use `tf32_mode=None` to request ordinary FP32
+inside the block.
+
+```python
+with pl.hf32():
+    acc = pl.matmul(a, b)
+    acc = pl.matmul_acc(acc, c, d)
+```
+
+Both calls carry their effective mode through tensor-to-tile lowering and L0
+tiling. PTOAS groups compatible matmuls within the same EmitC function and
+restores the incoming CTRL register at the end of each group. A different
+rounding mode, an ordinary FP32 matmul, or a separate device call ends the
+group. A separately compiled kernel selects its own mode. HF32 is available
+on the PTO/EmitC path.
+
 The Torch reference generator rounds both multiplicands using the requested
 mode for Tensor, Tile, and Buffer IR; bias and accumulator values stay FP32.
 

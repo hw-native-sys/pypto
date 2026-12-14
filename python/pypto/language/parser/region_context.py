@@ -34,6 +34,7 @@ class RegionContext:
         self.services = services
         self.scope_kind_stack: list[ir.ScopeKind] = []
         self.effective_level: ir.Level | None = None
+        self.tf32_mode: str | None = None
 
         # Set while parsing the body of an InCore scope the user declared with an
         # explicit ``optimizations=[pl.split(MODE)]`` — MODE included when it is

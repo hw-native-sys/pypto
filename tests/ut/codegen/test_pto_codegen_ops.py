@@ -1000,6 +1000,28 @@ class TestB01PrecisionAndRowExpandAddCodegen:
             "{precisionType = #pto<recip_precision high_precision>}"
         )
 
+    @pytest.mark.ptoas_compile
+    @pytest.mark.parametrize("dtype", [pl.FP16, pl.FP32])
+    @pytest.mark.parametrize("high_precision", [False, True])
+    def test_trecip_selects_the_a5_isa_algorithm(self, tmp_path, dtype, high_precision):
+        @pl.program
+        class Reciprocal:
+            @pl.function(type=pl.FunctionType.InCore)
+            def kernel(
+                self,
+                src: pl.Tensor[[16, 32], dtype],
+                out: pl.Out[pl.Tensor[[16, 32], dtype]],
+            ) -> pl.Tensor[[16, 32], dtype]:
+                return pl.assemble(out, pl.recip(src, high_precision=high_precision), [0, 0])
+
+        mlir = self._generate_mlir(Reciprocal, BackendType.Ascend950)
+        trecip = self._op_line(mlir, "pto.trecip")
+        assert ("#pto<recip_precision high_precision>" in trecip) == high_precision
+        if find_ptoas_binary() is None:
+            pytest.skip("PTOAS is not available")
+        cpp = pto_backend._compile_pto_module(mlir, "kernel", str(tmp_path))
+        assert ("TRECIP<pto::RecipAlgorithm::HIGH_PRECISION>(" if high_precision else "TRECIP(") in cpp
+
     def test_trowexpandadd_emits_two_and_three_operand_forms(self):
         @pl.program
         class WithoutTmpProg:

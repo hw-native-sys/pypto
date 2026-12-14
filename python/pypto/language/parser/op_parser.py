@@ -808,6 +808,14 @@ class OpParser:
             expression_keywords=expression_keywords,
             inferred_operand="kvalue" if is_tensor_gather_compare else None,
         )
+        if (
+            self.regions.tf32_mode is not None
+            and module_name in ("pl", "pl.tile", "pl.tensor")
+            and op_name in ("matmul", "matmul_acc", "matmul_bias")
+        ):
+            # Materialize the default in the existing op attribute so it survives
+            # inlining, tiling and serialization. PTOAS owns CTRL region formation.
+            kwargs.setdefault("tf32_mode", self.regions.tf32_mode)
         attrs = self.attrs.parse_op_attrs(call)
         op_func = getattr(module, op_name)
         span = self.services.span_tracker.get_span(call)

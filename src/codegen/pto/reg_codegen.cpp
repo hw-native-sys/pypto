@@ -28,7 +28,9 @@
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/stmt.h"
+#include "pypto/ir/transforms/base/mutator.h"
 #include "pypto/ir/transforms/base/visitor.h"
+#include "pypto/ir/transforms/utils/mutable_copy.h"
 #include "pypto/ir/type.h"
 #include "src/codegen/pto/pto_function_state.h"
 
@@ -127,7 +129,94 @@ class ScopeOperands : public IRVisitor {
     }
   }
 };
+
+class MaskReferences : public IRVisitor {
+ public:
+  std::map<const Var*, size_t> counts;
+
+ protected:
+  void VisitVarLike_(const VarPtr& var) override {
+    if (const auto type = As<RegType>(var->GetType()); type && type->GetRegKind() == RegKind::MaskReg) {
+      ++counts[var.get()];
+    }
+  }
+};
+
+class FoldCompareMasks : public IRMutator {
+ public:
+  explicit FoldCompareMasks(const MaskReferences& references) : references_(references) {}
+
+ protected:
+  StmtPtr VisitStmt_(const SeqStmtsPtr& seq) override {
+    std::vector<StmtPtr> statements;
+    statements.reserve(seq->stmts_.size());
+    std::set<const Var*> full_masks;
+    bool changed = false;
+    for (const auto& stmt : seq->stmts_) {
+      auto next = IRMutator::VisitStmt(stmt);
+      auto assign = As<AssignStmt>(next);
+      if (!assign) {
+        // Control flow can redefine a pre-SSA mask. Track full masks only
+        // within this straight-line segment of the block.
+        full_masks.clear();
+      } else {
+        auto call = As<Call>(assign->value_);
+        if (auto previous = statements.empty() ? nullptr : As<AssignStmt>(statements.back());
+            previous && (IsOp(call, "reg.mask_and") || IsOp(call, "reg.copy_mask"))) {
+          if (auto folded = Fold(previous, assign, call, full_masks)) {
+            statements.pop_back();
+            next = folded;
+          }
+        }
+        full_masks.erase(assign->var_.get());
+        if (IsOp(call, "reg.full_mask")) full_masks.insert(assign->var_.get());
+      }
+      changed |= next != stmt;
+      statements.push_back(next);
+    }
+    if (!changed) return seq;
+    auto result = MutableCopy(seq);
+    result->stmts_ = std::move(statements);
+    return result;
+  }
+
+ private:
+  StmtPtr Fold(const AssignStmtPtr& previous, const AssignStmtPtr& assign, const CallPtr& mask_and,
+               const std::set<const Var*>& full_masks) const {
+    auto cmp = As<Call>(previous->value_);
+    if (!IsOp(cmp, "reg.compare") && !IsOp(cmp, "reg.compares")) return nullptr;
+    // The count includes the defining assignment. A second use or a second
+    // definition (possible before SSA conversion) prevents removal.
+    if (references_.counts.at(previous->var_.get()) != 2 || cmp->args_.size() != 3 ||
+        mask_and->args_.size() != 2) {
+      return nullptr;
+    }
+    const auto& lhs = mask_and->args_[0];
+    const auto& rhs = mask_and->args_[1];
+    auto gate = AsVarLike(lhs == previous->var_ ? rhs : rhs == previous->var_ ? lhs : nullptr);
+    auto seed = AsVarLike(cmp->args_[2]);
+    if (!gate || !seed || (gate != seed && !full_masks.count(gate.get()) && !full_masks.count(seed.get()))) {
+      return nullptr;
+    }
+    // Inactive compare lanes are false. The intersection is already the
+    // seed or the gate in these cases. Independent partial predicates need
+    // both masks. Adjacent assignments keep the compare's inputs unchanged.
+    auto args = cmp->args_;
+    if (full_masks.count(seed.get())) args[2] = gate;
+    auto result = MutableCopy(assign);
+    result->value_ = OpRegistry::GetInstance().Create(cmp->op_->name_, args, cmp->kwargs_, cmp->span_);
+    return result;
+  }
+
+  const MaskReferences& references_;
+};
 }  // namespace
+
+ir::StmtPtr PTOCodegen::FoldRegCompareMasks(const ir::StmtPtr& body) {
+  MaskReferences references;
+  references.VisitStmt(body);
+  return FoldCompareMasks(references).VisitStmt(body);
+}
 
 std::string PTOCodegen::GetRegTypeString(const ir::RegTypePtr& type) const {
   const auto* reg = backend_->GetExtension<backend::AscendRegSpec>();
@@ -240,7 +329,7 @@ void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& scope) {
   micro_reg_scope_ = operands.micro;
   EmitStructural("pto.vecscope {");
   IncreaseIndent();
-  VisitStmt(scope->body_);
+  VisitStmt(FoldRegCompareMasks(scope->body_));
   DecreaseIndent();
   EmitStructural("}");
   CHECK_SPAN(!squeeze_destination_, scope->span_) << "Unflushed squeeze-store state";
