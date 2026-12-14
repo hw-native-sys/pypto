@@ -160,8 +160,8 @@ def _build_runtime_core_num_program(signal_stride: int = 8, *, nr: int = NR):
             counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
             core_num: pl.Scalar[pl.INDEX],
-        ) -> pld.DistributedTensor[[total, SIZE], dtype]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
         @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
         def host_orch(self, core_num: pl.Scalar[pl.INDEX]):
@@ -562,9 +562,9 @@ def test_host_build_graph_forwards_destination_rank_count(tmp_path):
         def chip_pipeline(
             self,
             stage: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 8], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             limit: pl.Scalar[pl.INDEX],
         ):
@@ -574,13 +574,13 @@ def test_host_build_graph_forwards_destination_rank_count(tmp_path):
         def host_orch(
             self,
             stage: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 8], pl.INT32]],
-            counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             limit: pl.Scalar[pl.INDEX],
         ):
-            self.chip_pipeline(stage, data, signal, counts, recv, limit, device=1)
+            self.chip_pipeline(stage, counts, data, signal, recv, limit, device=1)
 
     with passes.PassContext(
         [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
@@ -591,7 +591,7 @@ def test_host_build_graph_forwards_destination_rank_count(tmp_path):
     assert "int32_t data_nranks = orch_args.scalar<int32_t>(0)" in source
     assert "->rankNum" not in source
     host = (chip.output_dir / "orchestration" / "host_orch.py").read_text()
-    assert re.search(r"domain_nranks = __domain_1\[\w+\]\.domain_size", host), host
+    assert re.search(r"domain_nranks = __domain_2\[\w+\]\.domain_size", host), host
     assert ".add_scalar(domain_nranks)" in host
 
 
