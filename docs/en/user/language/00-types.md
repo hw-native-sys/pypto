@@ -34,8 +34,8 @@ out of that, at the cost of everything the compiler could have concluded from kn
 
 ## Register annotations (IR infrastructure)
 
-`pl.Reg[L, dtype]` describes a register value with a static positive logical lane
-count `L`. The optional third parameter is `pl.RegKind.VecReg` (the default) or
+`pl.Reg[L, dtype]` describes a register value with a static lane count `L`
+of 1, 2, 4, 8, 64, 128 or 256. The optional third parameter is `pl.RegKind.VecReg` (the default) or
 `pl.RegKind.MaskReg`. MaskReg requires `pl.BOOL`; VecReg forbids it. For example,
 `pl.Reg[64, pl.FP32]` and `pl.Reg[64, pl.BOOL, pl.RegKind.MaskReg]` are valid
 annotations. `pl.reg` provides P0 register operations inside `pl.reg_scope()`;

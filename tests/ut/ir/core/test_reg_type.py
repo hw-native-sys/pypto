@@ -24,7 +24,7 @@ def test_reg_type_fields_and_identity():
     assert ir.structural_equal(vec, same)
     assert ir.structural_hash(vec) == ir.structural_hash(same)
     for other in (
-        ir.RegType(32, DataType.FP32, ir.RegKind.VecReg),
+        ir.RegType(8, DataType.FP32, ir.RegKind.VecReg),
         ir.RegType(64, DataType.INT32, ir.RegKind.VecReg),
         ir.RegType(64, DataType.BOOL, ir.RegKind.MaskReg),
     ):
@@ -32,6 +32,21 @@ def test_reg_type_fields_and_identity():
         assert ir.structural_hash(vec) != ir.structural_hash(other)
     with pytest.raises(AttributeError):
         setattr(vec, "shape", 128)
+
+
+@pytest.mark.parametrize("lanes", [1, 2, 4, 8, 64, 128, 256])
+def test_reg_type_supports_vmi_widths(lanes):
+    assert ir.RegType(lanes, DataType.FP32, ir.RegKind.VecReg).lanes == lanes
+    assert ir.RegType(lanes, DataType.BOOL, ir.RegKind.MaskReg).lanes == lanes
+
+
+@pytest.mark.parametrize("lanes", [3, 16, 32, 512, 1 << 27])
+def test_reg_type_rejects_unsupported_widths(lanes):
+    message = f"Unsupported register lane count {lanes}"
+    with pytest.raises(ValueError, match=message):
+        ir.RegType(lanes, DataType.FP32, ir.RegKind.VecReg)
+    with pytest.raises(ValueError, match=message):
+        ir.RegType(lanes, DataType.BOOL, ir.RegKind.MaskReg)
 
 
 @pytest.mark.parametrize("shape", [0, -1, -(2**63)])
@@ -105,6 +120,7 @@ def test_ureg_serialization_and_legacy_descriptor():
         ("kind", b"\xff"),
         ("kind", b"\xc3"),
         ("shape", b"\x00"),
+        ("shape", b"\x20"),
         ("shape", b"\xc3"),
         ("shape", b"\xcf\x80\x00\x00\x00\x00\x00\x00\x00"),
         ("shape", b"\x91\x40"),

@@ -12,7 +12,6 @@
 
 import json
 import re
-import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -30,6 +29,19 @@ _DYNAMIC = """  func.func @manual(%slot: index) {
 _STATIC = _DYNAMIC.replace("_dyn", "").replace(", %slot", ", 0").replace("@manual", "@fixed")
 _AUTO = "  func.func @automatic() {\n    return\n  }\n"
 _BUFID = "--enable-bufid_sync"
+_DYNAMIC_MODULE = """!view = !pto.partition_tensor_view<1x64xf32>
+module {
+  func.func @probe(%src: !view, %dst: !view, %id: index) {
+    %tile = pto.alloc_tile : !pto.tile_buf<vec, 1x64xf32>
+    pto.get_buf_dyn "TLOAD", %id, 0
+    pto.tload ins(%src : !view) outs(%tile : !pto.tile_buf<vec, 1x64xf32>)
+    pto.rls_buf_dyn "TLOAD", %id, 0
+    pto.get_buf_dyn "TSTORE_VEC", %id, 0
+    pto.tstore ins(%tile : !pto.tile_buf<vec, 1x64xf32>) outs(%dst : !view)
+    pto.rls_buf_dyn "TSTORE_VEC", %id, 0
+    return
+  }
+}"""
 _A5_FLAGS = ["--pto-level=level3", "--pto-arch", "a5"]
 
 
@@ -38,12 +50,7 @@ def _canonical_module(functions):
 
 
 def test_compile_and_edited_replay_share_manual_ownership_policy(tmp_path, monkeypatch):
-    # Stand in for the native canonical printer and the two-stage hazard probe.
-    # The affected binary inserts an additional static op in the dynamic-only probe.
     def emit(binary, source, flags):
-        if source == _ptoas_buffer_sync._DYNAMIC_PROBE:
-            assert _BUFID in flags
-            return _DYNAMIC.replace("    return", '    pto.get_buf "TMATMUL", 0, 0\n    return')
         assert _BUFID not in flags
         return _canonical_module(source)
 
@@ -72,44 +79,79 @@ def test_compile_and_edited_replay_share_manual_ownership_policy(tmp_path, monke
 
     for source, expected in [
         (_DYNAMIC + _STATIC, _A5_FLAGS),
-        (_STATIC + _AUTO, [_BUFID, *_A5_FLAGS]),
+        (_STATIC, _A5_FLAGS),
         (_AUTO, [_BUFID, *_A5_FLAGS]),
     ]:
         path.write_text(source)
         pto_rebuild._run_ptoas("ptoas", path, path.with_suffix(".cpp"))
         assert invocations[-1] == expected
-    path.write_text(_DYNAMIC + _AUTO)
-    with pytest.raises(
-        ValueError,
-        match=r"dynamic manual.*sync_strategy=passes\.AutoSyncStrategy\.EVENT.*ptoas_buffer_id_sync=False",
-    ):
-        pto_rebuild._run_ptoas("ptoas", path, path.with_suffix(".cpp"))
+    for manual in (_DYNAMIC, _STATIC):
+        path.write_text(manual + _AUTO)
+        with pytest.raises(
+            ValueError,
+            match=r"manual and automatic.*AutoSyncStrategy\.EVENT.*ptoas_buffer_id_sync=False",
+        ):
+            pto_rebuild._run_ptoas("ptoas", path, path.with_suffix(".cpp"))
+        with pytest.raises(ValueError, match="manual and automatic"):
+            pto_backend._compile_pto_module(
+                manual + _AUTO, "mixed", str(tmp_path), sync_strategy=passes.AutoSyncStrategy.BUFID
+            )
     assert len(invocations) == 4
 
 
-def test_fixed_compiler_preserves_mixed_dynamic_and_automatic_functions(tmp_path, monkeypatch):
-    flags = [_BUFID, *_A5_FLAGS]
-    pto = tmp_path / "unit.pto"
-    pto.write_text(_DYNAMIC + _AUTO)
-    monkeypatch.setattr(
-        _ptoas_buffer_sync,
-        "_emit_ir",
-        lambda binary, source, flags: _canonical_module(
-            _DYNAMIC if source == _ptoas_buffer_sync._DYNAMIC_PROBE else source
-        ),
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+@pytest.mark.parametrize(("kind", "suffix"), [("vf", "_tile_adapter"), ("simt", "_adapter")])
+def test_manual_bufid_with_private_adapter_compiles_and_replays(tmp_path, ascend_backend, kind, suffix):
+    binary = pto_backend._find_ptoas_binary()
+    if binary is None:
+        pytest.skip("PTOAS is not installed")
+
+    # EmitVFAdapter forwards the caller's tile to an external device function.
+    # Only the entry owns the tokens, even though the adapter has a body.
+    helper = f"__pypto_{kind}_probe_0"
+    adapter = helper + suffix
+    source = f"""!tile = !pto.tile_buf<vec, 1x64xf32>
+module attributes {{pto.kernel_kind = #pto.kernel_kind<vector>}} {{
+  func.func @probe(%tile: !tile) {{
+    pto.get_buf "TVEC", 7, 0
+    func.call @{adapter}(%tile) : (!tile) -> ()
+    pto.rls_buf "TVEC", 7, 0
+    return
+  }}
+  func.func private @{helper}(!pto.ptr<f32, ub>)
+  func.func private @{adapter}(%arg0: !tile)
+      attributes {{pto.ptodsl.subkernel_helper = "simd", pto.tileop.effects = ["readwrite"]}} {{
+    %ptr = pto.tile_buf_addr %arg0 : !tile -> !pto.ptr<f32, ub>
+    func.call @{helper}(%ptr) : (!pto.ptr<f32, ub>) -> ()
+    return
+  }}
+}}"""
+    cpp = pto_backend._compile_pto_module(
+        source, "unit", str(tmp_path), sync_strategy=passes.AutoSyncStrategy.BUFID
     )
-    assert _ptoas_buffer_sync.resolve_buffer_id_flags("ptoas", pto, flags) == flags
+    path = tmp_path / "ptoas" / "unit.pto"
+    replay = tmp_path / "replay.cpp"
+    pto_rebuild._run_ptoas(binary, path, replay)
+    for text in (cpp, replay.read_text()):
+        assert text.count("get_buf(PIPE_V, 7, 0)") == text.count("rls_buf(PIPE_V, 7, 0)") == 1
+
+    # A real peer still needs automatic synchronization, even if it is private.
+    peer = _AUTO.replace("func.func @automatic", "func.func private @automatic")
+    path.write_text(source[:-1] + peer + "}")
+    with pytest.raises(ValueError, match="manual and automatic"):
+        pto_rebuild._run_ptoas(binary, path, replay)
 
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
-def test_real_ptoas_rechecks_edited_module_and_preserves_automatic_peer(tmp_path, ascend_backend):
+def test_real_ptoas_rechecks_edited_module_and_preserves_last_valid_output(tmp_path, ascend_backend):
     binary = pto_backend._find_ptoas_binary()
     if binary is None:
         pytest.skip("PTOAS is not installed")
 
     # The load and store on separate pipes make automatic synchronization observable.
     # Start with dynamic ownership, then edit the emitted PTO under its original sidecar.
-    source = _ptoas_buffer_sync._DYNAMIC_PROBE
+    source = _DYNAMIC_MODULE
     preamble, kernel = source.split("module {", 1)
     kernel = kernel.rsplit("}", 1)[0]
     automatic = "\n".join(
@@ -124,31 +166,20 @@ def test_real_ptoas_rechecks_edited_module_and_preserves_automatic_peer(tmp_path
 
     path = tmp_path / "ptoas" / "unit.pto"
     output = path.with_suffix(".cpp")
-    path.write_text(f"{preamble}module {{{fixed}{automatic}\n}}")
+    path.write_text(f"{preamble}module {{{fixed}\n}}")
     pto_rebuild._run_ptoas(binary, path, output)
-    static_cpp, auto_cpp = output.read_text().split("AICORE void automatic", 1)
+    static_cpp = output.read_text()
     assert static_cpp.count("get_buf(") == static_cpp.count("rls_buf(") == 2
     assert "get_buf(PIPE_MTE2, 17, 0)" in static_cpp
     assert "get_buf(PIPE_MTE3, 17, 0)" in static_cpp
+    path.write_text(f"{preamble}module {{{automatic}\n}}")
+    pto_rebuild._run_ptoas(binary, path, output)
+    auto_cpp = output.read_text()
     assert re.search(r"get_buf\(PIPE_MTE2, \d+, 0\)", auto_cpp)
     assert re.search(r"get_buf\(PIPE_MTE3, \d+, 0\)", auto_cpp)
 
-    path.write_text(f"{preamble}module {{{kernel}{automatic}\n}}")
-    # A fixed development backend can retain automatic insertion on the peer;
-    # compare against a direct, unguarded invocation on the same dynamic kernel.
-    unguarded = subprocess.run(
-        [binary, "-", "-o", "-", "--pto-arch=a5", "--pto-level=level2", _BUFID],
-        input=source,
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=pto_rebuild.get_ptoas_timeout(),
-    )
-    if unguarded.stdout.count("get_buf(") > 2:
-        with pytest.raises(ValueError, match="dynamic manual"):
+    for manual in (fixed, kernel):
+        path.write_text(f"{preamble}module {{{manual}{automatic}\n}}")
+        with pytest.raises(ValueError, match="manual and automatic"):
             pto_rebuild._run_ptoas(binary, path, output)
-    else:
-        pto_rebuild._run_ptoas(binary, path, output)
-        dynamic_cpp, auto_cpp = output.read_text().split("AICORE void automatic", 1)
-        assert dynamic_cpp.count("get_buf(") == dynamic_cpp.count("rls_buf(") == 2
-        assert "get_buf(PIPE_MTE2," in auto_cpp
+        assert output.read_text() == auto_cpp

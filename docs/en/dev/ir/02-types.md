@@ -25,7 +25,7 @@ float_type = ir.ScalarType(DataType.FP32)
 
 `RegType` inherits directly from `Type`. Its three kinds are `VecReg`, `MaskReg`,
 and `UReg`. For VecReg and MaskReg, the `RegType(shape, dtype, kind)` constructor
-takes a positive logical lane count independent of the physical vector width.
+accepts 1, 2, 4, 8, 64, 128 or 256 logical lanes, matching the VMI type system.
 `lanes` aliases that integer. `RegKind.VecReg` rejects `BOOL` and
 `RegKind.MaskReg` requires `BOOL`. Invalid shapes, unknown dtypes, and unknown
 kinds fail at construction or deserialization.

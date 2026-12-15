@@ -185,10 +185,11 @@ def create_group_mask(
     """Activate a prefix in each of num_groups contiguous groups.
 
     Lane i is active when i % group_size < active_elems_per_group. The result
-    has num_groups * group_size lanes. Group geometry must be positive static
-    integers. The INDEX active count may be dynamic; callers must keep it in
-    [0, group_size]. Constant counts are checked at construction. On A5, dynamic
-    counts support 8-, 16-, and 32-bit consumers with power-of-two group sizes.
+    has num_groups * group_size lanes. Both factors must be positive static
+    integers whose product is a supported register width. The INDEX active
+    count may be dynamic. Callers must keep it in [0, group_size]. Constant
+    counts are checked at construction. On A5, dynamic counts support 8-,
+    16-, and 32-bit consumers.
     """
     return Reg(
         _call(

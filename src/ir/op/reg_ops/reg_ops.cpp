@@ -834,11 +834,8 @@ REGISTER_OP("reg.create_group_mask")
       if (auto active = As<ConstInt>(a[0])) {
         CHECK_SPAN(active->value_ >= 0 && active->value_ <= size, a[0]->span_)
             << "active_elems_per_group must be in [0, group_size]";
-      } else {
-        CHECK_SPAN((size & (size - 1)) == 0, a[0]->span_)
-            << "reg.create_group_mask with a runtime count requires a power-of-two group_size, got " << size
-            << ". Use a constant active_elems_per_group for this group_size.";
       }
+      // Every supported width is a power of two, so both factors must be powers of two as well.
       return std::make_shared<RegType>(groups * size, DataType::BOOL, RegKind::MaskReg);
     });
 

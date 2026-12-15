@@ -86,6 +86,18 @@ std::string RegisterElement(DataType dtype) {
   return "f32";
 }
 
+// PTOAS 0.82 has only unpredicated layouts for these conversion paths.
+// They all map a zero input to zero. Preserve the active bits and apply the
+// source predicate once, before any change in lane width or FP4 packing.
+bool MaskBeforeConversion(DataType src, DataType dst, bool saturate) {
+  if (src.IsInt() && dst.IsInt()) return src.GetBit() < dst.GetBit() || !saturate;
+  if (src == DataType::INT8) return dst == DataType::FP16;
+  if (src == DataType::BF16) return dst.IsPackedFp4() || dst == DataType::FP16;
+  if (src == DataType::FP16) return dst == DataType::BF16 || dst == DataType::HF8;
+  return src == DataType::FP32 && (dst == DataType::BF16 || dst == DataType::HF8 ||
+                                   dst == DataType::FP8E4M3FN || dst == DataType::FP8E5M2);
+}
+
 // Pre-scan one RegScope before emitting it: pointer extraction must dominate
 // vecscope, while SSA bindings for values defined inside must not escape it.
 class ScopeOperands : public IRVisitor, public RegTileAliases {
@@ -671,15 +683,24 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       << "Register operations require a named assignment inside RegScope";
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
+  EmitRegOp(validated, result, spec->emitter);
+  return true;
+}
+
+void RegScopeEmitter::EmitRegOp(const ir::CallPtr& call, const ir::VarPtr& result,
+                                const std::string& emitter) {
   const auto& args = call->args_;
   if (ir::IsOp(call, "reg.squeeze_store_init") || ir::IsOp(call, "reg.squeeze_store_step") ||
       ir::IsOp(call, "reg.squeeze_store_flush") || ir::IsOp(call, "reg.squeeze_store_status")) {
     CHECK_SPAN(!micro_reg_scope_, call->span_)
         << "Use separate RegScopes for repeat_block loads and VMI squeeze stores";
-    EmitSqueezeStore(validated, result);
-    return true;
+    EmitSqueezeStore(call, result);
+    return;
   }
-  if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
+  if (micro_reg_scope_) {
+    TryEmitMicroRegCall(call, result);
+    return;
+  }
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
     return cg_.GetTypeString(ir::As<ir::ScalarType>(expr->GetType())->dtype_);
@@ -687,7 +708,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   if (ir::IsOp(call, "reg.duplicate_highest")) {
     // VMI has no position selector. Repeat the last index in a register
     // matching the data width, then predicate the output of the permutation.
-    auto reg = ir::As<ir::RegType>(validated->GetType());
+    auto reg = ir::As<ir::RegType>(call->GetType());
     const auto lanes = reg->GetShape();
     const auto index_dtype = lanes == 64    ? DataType::UINT32
                              : lanes == 128 ? DataType::UINT16
@@ -703,7 +724,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     const auto indices = broadcast_index(lanes - 1);
     const auto type = GetRegTypeString(reg);
     auto last = cg_.NewNamedTemp(result->name_hint_);
-    cg_.Emit(last + " = " + spec->emitter + " " + cg_.GetExprAsCode(args[0]) + ", " + indices + " : " + type +
+    cg_.Emit(last + " = " + emitter + " " + cg_.GetExprAsCode(args[0]) + ", " + indices + " : " + type +
              ", " + index_type + " -> " + type);
     if (args.size() == 2) {
       auto zero = broadcast_index(0);
@@ -718,7 +739,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       last = masked;
     }
     cg_.BindVarToMlir(result, last);
-    return true;
+    return;
   }
   // Some VMI operations have no predicate operand. A zeroing OR of equal
   // operands preserves every active bit, including float NaN payloads and -0.
@@ -749,14 +770,10 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   if (convert) {
     auto source = ir::As<ir::RegType>(args[0]->GetType());
     const auto src = source->GetDType();
-    const auto dst = ir::As<ir::RegType>(validated->GetType())->GetDType();
+    const auto dst = ir::As<ir::RegType>(call->GetType())->GetDType();
     packed_encode = src == DataType::BF16 && dst.IsPackedFp4();
-    // PTOAS lowers integer unpack and NOSAT narrowing through VMI operations
-    // without a predicate operand. Zero the inactive source lanes before vcvt.
-    const bool integer_conversion_without_predicate =
-        src.IsInt() && dst.IsInt() &&
-        (src.GetBit() < dst.GetBit() || !ir::GetKwargOr<bool>(call->kwargs_, "saturate", true));
-    if (args.size() == 2 && (packed_encode || integer_conversion_without_predicate)) {
+    if (args.size() == 2 &&
+        MaskBeforeConversion(src, dst, ir::GetKwargOr<bool>(call->kwargs_, "saturate", true))) {
       masked_convert_input = zero_inactive(cg_.GetExprAsCode(args[0]), source, args[1], "convert");
     }
   }
@@ -801,15 +818,15 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     // including aliased views and surrounding contiguous UB accesses.
     if (indexed_read) {
       auto name = cg_.NewNamedTemp(result->name_hint_);
-      cg_.Emit(name + " = " + spec->emitter + " " + pointer + ", " + cg_.GetExprAsCode(args[1]) + ", " +
+      cg_.Emit(name + " = " + emitter + " " + pointer + ", " + cg_.GetExprAsCode(args[1]) + ", " +
                cg_.GetExprAsCode(args[2]) + " {pmode = \"zero\"} : " + ptr_type + ", " +
                operand_type(args[1]) + ", " + operand_type(args[2]) + " -> " +
-               GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
+               GetRegTypeString(ir::As<ir::RegType>(call->GetType())));
       cg_.BindVarToMlir(result, name);
     } else {
       // Scatter is intrinsically mask-governed: inactive addresses retain their
       // contents. Its PTOAS schema uses zero pmode, not vstore's merge attribute.
-      cg_.Emit(spec->emitter + " " + cg_.GetExprAsCode(args[2]) + ", " + pointer + ", " +
+      cg_.Emit(emitter + " " + cg_.GetExprAsCode(args[2]) + ", " + pointer + ", " +
                cg_.GetExprAsCode(args[1]) + ", " + cg_.GetExprAsCode(args[3]) + " : " +
                operand_type(args[2]) + ", " + ptr_type + ", " + operand_type(args[1]) + ", " +
                operand_type(args[3]));
@@ -817,7 +834,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       auto ctx = cg_.GetCommCtxSSAFor(target.get());
       if (!ctx.empty()) cg_.RegisterCommCtxFor(result, ctx);
     }
-    return true;
+    return;
   }
   const bool store = ir::IsOp(call, "reg.store");
   if (store || ir::IsOp(call, "reg.load")) {
@@ -846,7 +863,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       access += ", " + scalar;
     }
     if (store) {
-      std::string line = spec->emitter + " " + cg_.GetExprAsCode(args[2]) + ", " + access;
+      std::string line = emitter + " " + cg_.GetExprAsCode(args[2]) + ", " + access;
       // VMI prints the offset type after the pointer. A block stride is an
       // implicit i16 and its predicate is explicit, even for an all-lane store.
       auto types = operand_type(args[2]) + ", " + ptr_type + ", index";
@@ -864,16 +881,16 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       cg_.BindVarToMlir(result, cg_.GetExprAsCode(args[0]));
       auto ctx = cg_.GetCommCtxSSAFor(target.get());
       if (!ctx.empty()) cg_.RegisterCommCtxFor(result, ctx);
-      return true;
+      return;
     }
     auto name = cg_.NewNamedTemp(result->name_hint_);
-    cg_.Emit(name + " = " + spec->emitter + " " + access + " : " + ptr_type + ", index -> " +
-             GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
+    cg_.Emit(name + " = " + emitter + " " + access + " : " + ptr_type + ", index -> " +
+             GetRegTypeString(ir::As<ir::RegType>(call->GetType())));
     cg_.BindVarToMlir(result, name);
-    return true;
+    return;
   }
   if (ir::IsOp(call, "reg.convert") && ir::As<ir::RegType>(args[0]->GetType())->GetDType().IsPackedFp4() &&
-      ir::As<ir::RegType>(validated->GetType())->GetDType() == DataType::BF16) {
+      ir::As<ir::RegType>(call->GetType())->GetDType() == DataType::BF16) {
     // VMI vcvt preserves its element count. The native conversion row takes
     // packed FP4 carriers to bf16x2; reinterpret the pair to ordinary BF16 lanes.
     auto src = ir::As<ir::RegType>(args[0]->GetType());
@@ -886,9 +903,9 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     cg_.Emit(pair + " = pto.vmi.vcvt " + cg_.GetExprAsCode(args[0]) + pred + " : " + operand_type(args[0]) +
              pred_type + " -> " + pair_type);
     cg_.Emit(name + " = pto.vmi.vinterpret_cast " + pair + " : " + pair_type + " -> " +
-             GetRegTypeString(ir::As<ir::RegType>(validated->GetType())));
+             GetRegTypeString(ir::As<ir::RegType>(call->GetType())));
     cg_.BindVarToMlir(result, name);
-    return true;
+    return;
   }
   // PTOAS VMULL uniquely spells the signed form as signless i32 (and rejects
   // si32). Bitwise reinterpretation bridges that ABI without changing PyPTO's
@@ -899,7 +916,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     return "!pto.vmi.vreg<" + std::to_string(type->GetShape()) + "xi32>";
   };
   const bool copy = ir::IsOp(call, "reg.copy");
-  auto result_reg = ir::As<ir::RegType>(validated->GetType());
+  auto result_reg = ir::As<ir::RegType>(call->GetType());
   // Keep BF16 copy bit-preserving by selecting through the 16-bit integer VMI form.
   ir::RegTypePtr bitwise_reg;
   if (result_reg && ((copy && result_reg->GetDType() == DataType::BF16) ||
@@ -912,7 +929,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   std::string operands, types, attrs;
   if (packed_encode) {
     auto input = masked_convert_input.empty() ? cg_.GetExprAsCode(args[0]) : masked_convert_input;
-    auto target = ir::As<ir::RegType>(validated->GetType());
+    auto target = ir::As<ir::RegType>(call->GetType());
     types = "!pto.vmi.vreg<" + std::to_string(target->GetShape()) + "x!pto.bf16x2>";
     operands = cg_.NewNamedTemp("convert_bf16_pair");
     cg_.Emit(operands + " = pto.vmi.vinterpret_cast " + input + " : " + operand_type(args[0]) + " -> " +
@@ -976,11 +993,27 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   }
   if (ir::IsOp(call, "reg.full_mask")) operands = "\"PAT_ALL\"";
   if (ir::IsOp(call, "reg.create_group_mask")) {
-    attrs = " {num_groups = " +
-            std::to_string(ir::GetRequiredKwarg<int>(call->kwargs_, "num_groups", "reg.create_group_mask")) +
-            ", group_size = " +
-            std::to_string(ir::GetRequiredKwarg<int>(call->kwargs_, "group_size", "reg.create_group_mask")) +
-            "}";
+    const auto groups = ir::GetRequiredKwarg<int>(call->kwargs_, "num_groups", "reg.create_group_mask");
+    const auto size = ir::GetRequiredKwarg<int>(call->kwargs_, "group_size", "reg.create_group_mask");
+    // The native grouped mask stops at eight groups. For more groups VCI
+    // provides i % group_size directly. At most 256 lanes means the in-range
+    // count and every group position fit in one byte.
+    if (groups > 8) {
+      auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT8);
+      auto positions = cg_.NewNamedTemp("group_positions");
+      auto count = cg_.NewNamedTemp("group_count");
+      auto [all, mask_type] = emit_full_mask(result, "group_all");
+      auto vector_type = "!pto.vmi.vreg<" + std::to_string(result_reg->GetShape()) + "xi8>";
+      cg_.Emit(positions + " = pto.vmi.vci " + zero + " {group = " + std::to_string(groups) +
+               " : i64} : i8 -> " + vector_type);
+      cg_.Emit(count + " = arith.index_cast " + operands + " : index to i8");
+      auto name = cg_.NewNamedTemp(result->name_hint_);
+      cg_.Emit(name + " = pto.vmi.vcmps " + positions + ", " + count + ", " + all +
+               " {cmp = \"lt\"} : " + vector_type + ", i8, " + mask_type + " -> " + mask_type);
+      cg_.BindVarToMlir(result, name);
+      return;
+    }
+    attrs = " {num_groups = " + std::to_string(groups) + ", group_size = " + std::to_string(size) + "}";
   }
   if (ir::IsOp(call, "reg.index_gen")) {
     auto order = ir::GetStringKwarg(call->kwargs_, "order", "ascending");
@@ -1042,7 +1075,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   for (const auto& kwarg : call->kwargs_) {
     if (kwarg.first == "pmode") attrs = " {pmode = \"zero\"}";
   }
-  if (auto tuple = ir::As<ir::TupleType>(validated->GetType())) {
+  if (auto tuple = ir::As<ir::TupleType>(call->GetType())) {
     std::vector<std::string> names;
     std::string results, result_types;
     for (size_t i = 0; i < tuple->types_.size(); ++i) {
@@ -1057,8 +1090,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
       result_types += signed_mull ? mull_type(type) : GetRegTypeString(type);
       names.push_back(name);
     }
-    cg_.Emit(results + " = " + spec->emitter + " " + operands + attrs + " : " + types + " -> " +
-             result_types);
+    cg_.Emit(results + " = " + emitter + " " + operands + attrs + " : " + types + " -> " + result_types);
     if (signed_mull) {
       for (size_t i = 0; i < names.size(); ++i) {
         auto type = ir::As<ir::RegType>(tuple->types_[i]);
@@ -1073,7 +1105,7 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     // payloads. Bind native results directly, without PyPTO vsel/bitcast
     // compensation. The independent small-VL placement issue is PTOAS #1659.
     reg_tuple_values_[result.get()] = std::move(names);
-    return true;
+    return;
   }
   auto name = cg_.NewNamedTemp(result->name_hint_);
   auto type = GetRegTypeString(bitwise_reg ? bitwise_reg : result_reg);
@@ -1082,15 +1114,13 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     // it so PyPTO INT32 consumers receive their usual signed register type.
     const std::string signless_type = "!pto.vmi.vreg<64xi32>";
     auto signless = cg_.NewNamedTemp("prefix_signless");
-    cg_.Emit(signless + " = \"" + spec->emitter + "\"(" + operands + ") : (" + types + ") -> " +
-             signless_type);
+    cg_.Emit(signless + " = \"" + emitter + "\"(" + operands + ") : (" + types + ") -> " + signless_type);
     cg_.Emit(name + " = pto.vmi.vinterpret_cast " + signless + " : " + signless_type + " -> " + type);
   } else if (ir::IsOp(call, "reg.axpy") || ir::IsOp(call, "reg.lrelu")) {
     // These scalar-float VMI schemas provide only MLIR's generic assembly form.
-    cg_.Emit(name + " = \"" + spec->emitter + "\"(" + operands + ")" + attrs + " : (" + types + ") -> " +
-             type);
+    cg_.Emit(name + " = \"" + emitter + "\"(" + operands + ")" + attrs + " : (" + types + ") -> " + type);
   } else {
-    cg_.Emit(name + " = " + spec->emitter + " " + operands + attrs + " : " +
+    cg_.Emit(name + " = " + emitter + " " + operands + attrs + " : " +
              (types.empty() ? type : types + " -> " + type));
   }
   if (masked_broadcast) {
@@ -1114,6 +1144,5 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
     name = restored;
   }
   cg_.BindVarToMlir(result, name);
-  return true;
 }
 }  // namespace pypto::codegen

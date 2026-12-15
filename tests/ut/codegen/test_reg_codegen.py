@@ -139,8 +139,8 @@ def test_elementwise_select_mask_lanes(active):
         ("UINT32", 128),
         ("INT16", 256),
         ("UINT16", 256),
-        ("INT8", 512),
-        ("UINT8", 512),
+        ("INT8", 256),
+        ("UINT8", 256),
     ],
 )
 @pytest.mark.ptoas_compile
@@ -970,6 +970,17 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
     cvt = next(line for line in source.splitlines() if "%y = pto.vmi.vcvt" in line)
     source_zeroing = masked and (
         dst_dtype in _CONVERT_PACKED_FP4_DTYPES
+        or (src_dtype, dst_dtype)
+        in {
+            (DataType.INT8, DataType.FP16),
+            (DataType.FP16, DataType.BF16),
+            (DataType.BF16, DataType.FP16),
+            (DataType.FP16, DataType.HF8),
+            (DataType.FP32, DataType.HF8),
+            (DataType.FP32, DataType.BF16),
+            (DataType.FP32, DataType.FP8E4M3FN),
+            (DataType.FP32, DataType.FP8E5M2),
+        }
         or (
             src_dtype.is_int()
             and dst_dtype.is_int()
@@ -978,6 +989,11 @@ def test_review_conversion_attribute_presence(src_dtype, dst_dtype, attrs, maske
     )
     assert ("!pto.vmi.mask<" in cvt) == (masked and not source_zeroing)
     assert ("pto.vmi.vor " in source) == source_zeroing
+    if source_zeroing:
+        assert '%keep {pmode = "zero"}' in source
+        if src_dtype.is_float():
+            assert f"!pto.vmi.vreg<{lanes}xui{src_dtype.get_bit()}>" in source
+            assert "%convert_masked_input = pto.vmi.vinterpret_cast %convert_masked_carrier" in source
     assert "pto.vmi.vsel " not in source
     assert ("rounding" in cvt) == ("rounding" in attrs)
     assert ("saturate" in cvt) == ("saturate" in attrs)
@@ -1468,7 +1484,7 @@ def test_scalar_shift_requires_i16_ssa():
         )
 
 
-@pytest.mark.parametrize("lanes,dtype", [(32, DataType.UINT32), (64, DataType.UINT16)])
+@pytest.mark.parametrize("lanes,dtype", [(8, DataType.UINT32), (64, DataType.UINT16)])
 def test_gather_rejects_unsupported_lanes_or_index_width(lanes, dtype):
     with pytest.raises(ValueError, match="lane|width"):
         pl.reg.gather_lanes(vector(lanes=lanes), vector(dtype, lanes))
@@ -1685,7 +1701,7 @@ def test_bf16_block_stride_lowers_to_vsstb(lanes, active, tmp_path):
 
 
 def squeeze_store_program(dtype="UINT32", lanes=64, trips=4, *, partial_load=False):
-    extra = "\n            _partial = pl.reg.load(src, lanes=32)" if partial_load else ""
+    extra = "\n            _partial = pl.reg.load(src, lanes=8)" if partial_load else ""
     function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def squeeze_chunks():
@@ -1828,11 +1844,14 @@ def test_scalar_select_in_squeeze_store(tmp_path):
     compile_review_pto(source, tmp_path)
 
 
-def test_squeeze_store_allows_partial_load_and_resets_pointer_type():
+@pytest.mark.ptoas_compile
+def test_squeeze_store_allows_partial_load_and_resets_pointer_type(tmp_path):
     emitter = codegen.PTOCodegen()
     source = emitter.generate(squeeze_store_program(partial_load=True), emit_tile_addr=False)
-    assert "!pto.vmi.vreg<32xui32>" in source
+    assert source.count("index -> !pto.vmi.vreg<8xui32>") == 1
+    assert "!pto.vmi.vreg<32xui32>" not in source
     assert "-> (!pto.ptr<ui32, ub>)" in source
+    compile_review_pto(source, tmp_path)
     source = emitter.generate(squeeze_store_program("UINT16", 128), emit_tile_addr=False)
     assert "-> (!pto.ptr<ui16, ub>)" in source
 
