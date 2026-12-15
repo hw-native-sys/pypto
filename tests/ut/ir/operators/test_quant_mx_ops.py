@@ -136,7 +136,7 @@ class TestQuantMxTypes:
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (64, 64), pl.BF16),
             _tile("max", (2, 64), pl.BF16),
-            _tile("scaling", (2, 64), pl.BF16),
+            _tile("scaling", (3, 64), pl.BF16),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
             quant_scale_alg="nv",
@@ -151,7 +151,7 @@ class TestQuantMxTypes:
     def test_fp4_raw_axis1_accepts_small_rows(self, rows):
         quant, exp = pl.tile.quant_mx_raw(
             pl.Tile(expr=_tile("src", (4, 64), pl.BF16, valid_shape=[rows, 64])),
-            pl.Tile(expr=_tile("max", (1, 16), pl.BF16, valid_shape=[1, rows * 2])),
+            pl.Tile(expr=_tile("max", (1, 128), pl.BF16, valid_shape=[1, rows * 2])),
             pl.Tile(expr=_tile("scaling", (1, 128), pl.BF16, valid_shape=[1, rows * 2])),
             group_axis=1,
             dtype=pl.FP4E2M1X2,
@@ -209,8 +209,8 @@ class TestQuantMxTypes:
     def test_fp4_raw_axis0_preserves_padded_row_stride(self):
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (64, 64), pl.BF16, valid_shape=[32, 32]),
-            _tile("max", (1, 64), pl.BF16, valid_shape=[1, 32]),
-            _tile("scaling", (1, 64), pl.BF16, valid_shape=[1, 32]),
+            _tile("max", (1, 128), pl.BF16, valid_shape=[1, 32]),
+            _tile("scaling", (1, 128), pl.BF16, valid_shape=[1, 32]),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
         )
@@ -226,8 +226,8 @@ class TestQuantMxTypes:
     def test_fp4_raw_interleaved_exponent_shape(self):
         call = ir.op.tile.tquant_mx_raw(
             _tile("src", (128, 64), pl.BF16),
-            _tile("max", (4, 64), pl.BF16),
-            _tile("scaling", (4, 64), pl.BF16),
+            _tile("max", (5, 64), pl.BF16),
+            _tile("scaling", (5, 64), pl.BF16),
             group_axis=0,
             dtype=pl.FP4E2M1X2,
             interleave=True,
@@ -269,7 +269,7 @@ class TestQuantMxTypes:
         src = _tile("src", (16, 64), pl.FP16)
         call = ir.op.tile.tquant_mx_raw(
             src,
-            _tile("max", (1, 32), pl.FP16),
+            _tile("max", (1, 128), pl.FP16),
             _tile("scaling", (1, 128), pl.FP16, valid_shape=[1, 32]),
             dtype=pl.FP8E4M3FN,
             group_axis=1,
@@ -280,21 +280,23 @@ class TestQuantMxTypes:
         assert isinstance(exp, ir.TileType) and exp.dtype == pl.UINT8
 
     def test_raw_rejects_wrong_scratch_size(self):
-        with pytest.raises(ValueError, match="max scratch capacity for 32 elements"):
+        with pytest.raises(ValueError, match="max scratch capacity for 128 elements"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (16, 64), pl.FP16),
-                _tile("max", (1, 31), pl.FP16),
+                _tile("max", (1, 127), pl.FP16),
                 _tile("scaling", (1, 128), pl.FP16, valid_shape=[1, 32]),
                 group_axis=1,
             )
 
-    @pytest.mark.parametrize("source_dtype", [pl.FP16, pl.BF16, pl.FP32])
-    def test_raw_checks_scaling_storage(self, source_dtype):
+    @pytest.mark.parametrize(
+        "source_dtype,maxima,scales", [(pl.FP16, 128, 32), (pl.BF16, 128, 32), (pl.FP32, 64, 64)]
+    )
+    def test_raw_checks_scaling_storage(self, source_dtype, maxima, scales):
         src = _tile("src", (16, 64), source_dtype)
-        amax = _tile("amax", (1, 32), source_dtype)
-        with pytest.raises(ValueError, match="scaling scratch capacity for 32 elements"):
-            ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, 16), source_dtype), group_axis=1)
-        call = ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, 32), source_dtype), group_axis=1)
+        amax = _tile("amax", (1, maxima), source_dtype)
+        with pytest.raises(ValueError, match=f"scaling scratch capacity for {scales} elements"):
+            ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, scales - 1), source_dtype), group_axis=1)
+        call = ir.op.tile.tquant_mx_raw(src, amax, _tile("scaling", (1, scales), source_dtype), group_axis=1)
         assert isinstance(call.type, ir.TupleType)
 
     def test_raw_requires_doubled_scaling_for_unrolled_fp32(self):
@@ -318,7 +320,7 @@ class TestQuantMxTypes:
         operands = []
         for name, shape, valid in [
             ("src", [16, 64], [16, 64]),
-            ("max", [1, 32], [1, 32]),
+            ("max", [1, 128], [1, 32]),
             ("scaling", [1, 128], [1, 32]),
         ]:
             view = ir.TileView(valid_shape=valid)
@@ -341,7 +343,7 @@ class TestQuantMxTypes:
         with pytest.raises(ValueError, match="max scratch valid extents to fit its physical shape"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (16, 64), pl.BF16),
-                _tile("max", (2, 16), pl.BF16, valid_shape=[1, 32]),
+                _tile("max", (8, 16), pl.BF16, valid_shape=[1, 32]),
                 _tile("scaling", (1, 128), pl.BF16, valid_shape=[1, 32]),
                 group_axis=1,
             )
@@ -350,18 +352,18 @@ class TestQuantMxTypes:
         with pytest.raises(ValueError, match="scaling scratch capacity overflows int64 in bytes"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (16, 64), pl.FP16),
-                _tile("max", (1, 32), pl.FP16),
+                _tile("max", (1, 128), pl.FP16),
                 _tile("scaling", (1, 1 << 62), pl.FP16),
                 group_axis=1,
             )
 
-    @pytest.mark.parametrize("max_shape", [(1, 64), (2, 32)])
+    @pytest.mark.parametrize("max_shape", [(1, 191), (2, 64)])
     def test_raw_axis0_checks_source_pitch_capacity(self, max_shape):
-        with pytest.raises(ValueError, match="max scratch capacity for 128 elements"):
+        with pytest.raises(ValueError, match="max scratch capacity for 192 elements"):
             ir.op.tile.tquant_mx_raw(
                 _tile("src", (64, 64), pl.BF16, valid_shape=[64, 32]),
                 _tile("max", max_shape, pl.BF16),
-                _tile("scaling", (2, 64), pl.BF16, valid_shape=[2, 32]),
+                _tile("scaling", (3, 64), pl.BF16, valid_shape=[2, 32]),
                 group_axis=0,
             )
 

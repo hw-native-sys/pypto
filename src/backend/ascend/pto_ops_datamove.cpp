@@ -1404,7 +1404,13 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   const auto rows = As<ir::ConstInt>(tile->shape_[0])->value_;
   const auto cols = As<ir::ConstInt>(tile->shape_[1])->value_;
   const int64_t elements = rows * cols;
-  if (pitch == 0) pitch = elements;
+  // A partial final pitch may contain the tail of the last vector load.
+  // TQUANT derives its pitch from the source, so expose all available bytes.
+  if (pitch == 0 || elements % pitch != 0) {
+    pitch = elements;
+    valid_cols *= valid_rows;
+    valid_rows = 1;
+  }
   auto dim = [&](int64_t value) -> ExprPtr {
     return std::make_shared<ir::ConstInt>(value, DataType::INDEX, operand->span_);
   };
@@ -1435,29 +1441,22 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   if (type == target_type) return {value, type};
   const auto target = codegen.NewNamedTemp(name);
   if (ir::tile_view_semantics::GetEffectiveTileView(*tile).slayout == ir::TileLayout::none_box) {
-    if (elements % pitch != 0) {
-      const auto flat_type = descriptor(1, elements, {});
-      const auto flat = codegen.NewNamedTemp(name + "_flat");
-      codegen.Emit(flat + " = pto.treshape " + value + " : " + type + " -> " + flat_type);
-      const int64_t prefix = (elements / pitch) * pitch;
-      type = descriptor(1, prefix, {});
-      value = codegen.NewNamedTemp(name + "_prefix");
-      const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-      codegen.Emit(value + " = pto.subview " + flat + "[" + zero + ", " + zero + "] sizes [1, " +
-                   std::to_string(prefix) + "] : " + flat_type + " -> " + type);
-    }
     codegen.Emit(target + " = pto.treshape " + value + " : " + type + " -> " + target_type);
   } else {
-    // PTOAS cannot reshape a boxed tile to ND. The actual tile handle includes
-    // any subview offset and selected buffer slot.
+    // Rebinding a boxed tile through tile_buf_addr/castptr loses the base
+    // alignment required by TQUANT. Only use a proven static local address.
     CHECK_SPAN(codegen.EmitTileAddr(), operand->span_)
-        << "PTOAS v0.79 level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or "
-           "DSA_RP planner";
-    const auto pointer_type = "!pto.ptr<" + codegen.GetTypeString(tile->dtype_) + ", ub>";
-    const auto pointer = codegen.NewNamedTemp(name + "_ptr");
-    const auto address = codegen.NewNamedTemp(name + "_addr");
-    codegen.Emit(pointer + " = pto.tile_buf_addr " + value + " : " + type + " -> " + pointer_type);
-    codegen.Emit(address + " = pto.castptr " + pointer + " : " + pointer_type + " -> i64");
+        << "PTOAS level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or DSA_RP "
+           "planner";
+    const auto memref = ir::GetDefinedMemRef(tile);
+    const auto offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+    const auto* window = codegen.FindSubviewAncestor(value);
+    CHECK_SPAN(offset && offset->value_ >= 0 && offset->value_ % 32 == 0 &&
+                   !codegen.IsParameterBackedTile(tile) && !codegen.UsesSoftwarePipelineViewType(tile) &&
+                   (!window || (window->const_offset && !codegen.IsTileViewName(window->source_ssa))),
+               operand->span_)
+        << "Boxed TQUANT scratch requires a static 32-byte aligned local allocation or direct subview";
+    const auto address = codegen.GetOrEmitConstant(offset->value_, DataType::INT64);
     codegen.Emit(target + " = pto.alloc_tile addr = " + address + " : " + target_type);
   }
   return {target, target_type};

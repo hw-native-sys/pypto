@@ -34,6 +34,7 @@
 #include "pypto/ir/span.h"
 #include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/quant_mx_utils.h"
 #include "src/ir/transforms/lower_composite/lower_composite_builder.h"
 #include "src/ir/transforms/lower_composite/lower_composite_rules.h"
 
@@ -318,32 +319,18 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   // remain supported by the pinned PTO-ISA. Axis0 uses canonical [M/32,N].
   const int64_t aux_rows = group_axis == 0 ? group_rows : 1;
   const int64_t aux_cols = group_axis == 0 ? group_cols : groups;
-  auto max_tile = bind_typed_create("tq_max", aux_rows, aux_cols, aux_rows, aux_cols, src_tile->dtype_,
-                                    TileLayout::none_box);
-
-  int64_t scaling_physical_cols = aux_cols;
-  if (group_axis == 1) {
-    // PTOAS grouped-TQUANT scratch sizing and FP32 unroll thresholds.
-    constexpr int64_t kFp32ScaleAlignment = 64;
-    constexpr int64_t kFp16ScaleAlignment = 128;
-    constexpr int64_t kFp32UnrollMinElements = 1024;
-    constexpr int64_t kFp32UnrollMultiple = 256;
-    const int64_t align = src_tile->dtype_ == DataType::FP32 ? kFp32ScaleAlignment : kFp16ScaleAlignment;
-    int64_t scale_elements = groups;
-    INTERNAL_CHECK_SPAN(rows <= std::numeric_limits<int64_t>::max() / cols, span)
-        << "Internal error: tile.tquant_mx source element count overflows int64";
-    const int64_t source_elements = rows * cols;
-    const bool unroll = src_tile->dtype_ == DataType::FP32 && source_elements > kFp32UnrollMinElements &&
-                        source_elements % kFp32UnrollMultiple == 0;
-    INTERNAL_CHECK_SPAN(!unroll || scale_elements <= std::numeric_limits<int64_t>::max() / 2, span)
-        << "Internal error: tile.tquant_mx unrolled scale scratch size overflows int64";
-    if (unroll) scale_elements *= 2;
-    INTERNAL_CHECK_SPAN(scale_elements <= std::numeric_limits<int64_t>::max() - (align - 1), span)
-        << "Internal error: tile.tquant_mx aligned scale scratch size overflows int64";
-    scaling_physical_cols = (scale_elements + align - 1) / align * align;
-  }
-  auto scaling_tile = bind_typed_create("tq_scaling", aux_rows, scaling_physical_cols, aux_rows, aux_cols,
-                                        src_tile->dtype_, TileLayout::none_box);
+  const std::string algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
+  const auto workspace = GetMxWorkspaceElements(src_tile->dtype_, group_axis, rows, cols, rows, cols,
+                                                /*canonical=*/false, algorithm == "nv", span);
+  auto allocate_workspace = [&](const std::string& name, int64_t elements) {
+    // Keep the axis0 source pitch. Extra physical rows back the final vector load.
+    const int64_t physical_cols = group_axis == 0 ? aux_cols : elements;
+    const int64_t physical_rows = 1 + (elements - 1) / physical_cols;
+    return bind_typed_create(name, physical_rows, physical_cols, aux_rows, aux_cols, src_tile->dtype_,
+                             TileLayout::none_box);
+  };
+  auto max_tile = allocate_workspace("tq_max", workspace.maxima);
+  auto scaling_tile = allocate_workspace("tq_scaling", workspace.scaling);
 
   INTERNAL_CHECK_SPAN(
       public_dst_type->dtype_ == DataType::FP8E4M3FN || public_dst_type->dtype_ == DataType::FP4E2M1X2, span)
@@ -352,7 +339,6 @@ ExprPtr LowerTileTQuantMxRule(const CallPtr& call, const std::vector<ExprPtr>& a
   // Value-returning TQUANT (gather_compare-style): Bind the TupleType result,
   // then project dst/exp so InitMemRef + ResolveTupleResultElements see real
   // TupleGetItem consumers. max/scaling remain write-only workspace inputs.
-  const std::string algorithm = call->GetKwarg<std::string>("quant_scale_alg", "ocp");
   std::vector<std::pair<std::string, std::any>> quant_kwargs = {{"dtype", dtype}, {"group_axis", group_axis}};
   if (algorithm != "ocp") quant_kwargs.emplace_back("quant_scale_alg", algorithm);
   auto raw_call = reg.Create("tile.tquant_mx_raw", {src, max_tile, scaling_tile}, quant_kwargs, span);

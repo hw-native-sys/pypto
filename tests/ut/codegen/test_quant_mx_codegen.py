@@ -112,7 +112,7 @@ class TestQuantMxCodegen:
                 out: pl.Tensor[[3, 32], pl.FP4E2M1X2],
             ):
                 values = pl.load(src, [0, 0], [3, 64])
-                max_workspace = pl.tile.set_validshape(pl.tile.create([1, 16], pl.BF16), 1, 6)
+                max_workspace = pl.tile.set_validshape(pl.tile.create([1, 128], pl.BF16), 1, 6)
                 scaling_workspace = pl.tile.set_validshape(pl.tile.create([1, 128], pl.BF16), 1, 6)
                 quant, _exp = pl.tile.quant_mx_raw(
                     values, max_workspace, scaling_workspace, group_axis=1, dtype=pl.FP4E2M1X2
@@ -128,12 +128,12 @@ class TestQuantMxCodegen:
     @pytest.mark.parametrize(
         ("dtype", "rows", "axis", "scratch_rows", "scratch_cols", "scale_cols"),
         [
-            (pl.BF16, 16, 1, 1, 32, 128),
+            (pl.BF16, 16, 1, 1, 128, 32),
             (pl.FP32, 32, 1, 1, 64, 128),
-            (pl.BF16, 64, 0, 2, 64, 64),
-            (pl.BF16, 64, 0, 1, 128, 160),
-            (pl.BF16, 64, 0, 1, 160, 160),
-            (pl.BF16, 16, 1, 2, 32, 64),
+            (pl.BF16, 64, 0, 3, 64, 64),
+            (pl.BF16, 64, 0, 1, 192, 224),
+            (pl.BF16, 64, 0, 1, 224, 224),
+            (pl.BF16, 16, 1, 2, 64, 32),
         ],
     )
     def test_raw_workspace_geometry_assembles(
@@ -178,8 +178,10 @@ class TestQuantMxCodegen:
                 _generate_mlir(Program, planner)
             return
         mlir = _generate_mlir(Program, planner)
-        assert re.search(r"pto.tile_buf_addr %slice_view\b", mlir)
-        assert "tquant_max_static = pto.alloc_tile addr" in mlir
+        # Rebinding must retain the slice displacement and the known UB alignment.
+        window = re.search(r"%window\w* = pto.alloc_tile addr = (%\w+)", mlir)
+        assert window is not None
+        assert f"tquant_max_static = pto.alloc_tile addr = {window[1]} " in mlir
         assert "TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>" in _assemble_a5(mlir, tmp_path)
 
     @pytest.mark.ptoas_compile
@@ -462,16 +464,16 @@ class TestQuantMxCodegen:
         assert "quant_type MXFP8" in tquant
         assert f"grpAxis = #pto<mx_group_axis axis{group_axis}>" in tquant
         assert ("quant_scale_alg nv" in tquant) == (algorithm == "nv")
-        # The max / scaling scratch carries the source dtype, and FP32 axis1
-        # rounds the scaling buffer to 64 elements against B16's 128.
+        # A full vector of maxima is read even for a partial last group.
+        # Flat B16 scales are read eight at a time.
         dtype_str = {pl.FP32: "f32", pl.FP16: "f16", pl.BF16: "bf16"}[source]
+        maxima = next(line for line in mlir.splitlines() if "tq_max" in line and "alloc_tile" in line)
         scaling = next(line for line in mlir.splitlines() if "tq_scaling" in line and "alloc_tile" in line)
+        assert f"dtype={dtype_str}" in maxima
         assert f"dtype={dtype_str}" in scaling
         if group_axis == 1:
-            groups = src_rows * src_cols // 32
-            alignment = 64 if source == pl.FP32 else 128
-            expected = (groups + alignment - 1) // alignment * alignment
-            assert f"rows=1, cols={expected}" in scaling
+            assert f"rows=1, cols={64 if source == pl.FP32 else 128}," in maxima
+            assert f"rows=1, cols={64 if source == pl.FP32 else 32}," in scaling
 
     def test_tensor_source_larger_than_ub_is_rejected(self):
         """A whole-tensor quantization is not tiled — it has to fail loudly.

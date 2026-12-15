@@ -901,6 +901,9 @@ class PTOCodegen : public CodegenBase {
    * `pto.reserve_buffer` is emitted as `auto = true` with no `base`.
    */
   [[nodiscard]] bool EmitTileAddr() const { return emit_tile_addr_; }
+
+  /// Whether the tile is addressed through a runtime-selected pipeline slot.
+  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   /// Test MemRef-base ownership, including views derived from Tile parameters.
   /// Caller-backed storage must keep its incoming handle/address instead of
   /// receiving a new local allocation or an unrelated view handle.
@@ -1046,7 +1049,6 @@ class PTOCodegen : public CodegenBase {
 
   AllocTileOperands EmitAllocTileOperands(const TileAllocSpec& spec, const ir::Span* span);
   AllocTileOperands EmitTileValidShapeOperands(const TileAllocSpec& spec);
-  [[nodiscard]] bool UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const;
   std::string EmitMxScaleAddress(const ir::VarPtr& data, const ir::Span& span);
   std::string EmitTileByteAddress(const ir::ExprPtr& offset);
 

@@ -119,20 +119,23 @@ def quant_mx_raw(
     requires physical columns divisible by 64 (32 carrier bytes). Partial valid rows are allowed.
 
     The source is row-major and unboxed. Both write-only workspaces use the source
-    dtype. Their physical storage covers the group count on axis1, doubled for
-    scaling on the unrolled FP32 path. Axis0 needs one source row pitch per
-    group row. The workspaces' own valid shapes do not determine these addresses.
-    Use a contiguous region within a workspace tile. PTOAS v0.79 rounds flat
-    axis1 scaling capacity to 128 elements for B16 or 64 for FP32. Boxed
-    workspaces require the PYPTO or DSA_RP memory planner in this version.
+    dtype and require contiguous storage with a 32-byte aligned base. A flat
+    axis1 max buffer covers the group count rounded up to a 256-byte vector.
+    Round scaling to 8 elements for B16 or 64 for FP32, doubling the group
+    count before rounding for unrolled FP32. Canonical FP32 requires one
+    extra element per buffer when the number of groups per row is odd.
+    For axis0, allow one source pitch per group row and enough space to read
+    the last row through its final 256-byte vector (128 bytes for B16 NV max).
+    Workspace valid shapes do not reduce these capacities. Boxed workspaces
+    require a static local address under the PYPTO or DSA_RP planner.
     FP4E2M1X2 returns native carriers; MXFP8 returns
     INT8 carrier bytes. Exponents are flat by default on axis1 and grouped on axis0.
     Set ``canonical_axis1=True`` for padded input columns and a UINT8
     exponent tile with valid shape ``[valid_rows, valid_cols/32]`` and a
-    32-byte aligned row stride. PTOAS v0.79 accepts this mode for FP32 with
+    32-byte aligned row stride. PTOAS v0.82 accepts this mode for FP32 with
     at least two valid rows and rejects flat axis1 B16 NV quantization.
     ``interleave=True`` interleaves adjacent axis0 exponent groups along columns;
-    Physical and valid source rows must then be divisible by 64. PTOAS v0.79
+    Physical and valid source rows must then be divisible by 64. PTOAS v0.82
     accepts interleaved FP16/BF16 sources.
     """
     call_expr = _ir_ops.tquant_mx_raw(
