@@ -216,4 +216,32 @@ aliases in a declaration with an empty body.
 - A `Group` must be all-external or all-DSL — mixing external and DSL members in
   one group is rejected.
 
-See [Internal external-kernel contract](07-external-kernel-contract.md) for the provider/bridge interface baseline.
+## External DSL Kernels (Automatic `@pl.jit` Discovery)
+
+On A5, call an unconfigured CANNBotDSL kernel by name inside `@pl.jit`.
+PyPTO discovers the kernel and tracks writes to `out` even though the native
+call returns no Python value. The C++ stub and source path are unnecessary.
+
+```python
+import cannbotdsl as cb
+import pypto.language as pl
+
+@cb.kernel
+def increment(x, out):
+    for i in cb.range(x.shape[0]):
+        out[i] = x[i] + 1.0
+
+@pl.jit
+def pipeline(x: pl.Tensor[[64], pl.FP32], out: pl.InOut[pl.Tensor[[64], pl.FP32]]):
+    increment(x, out)
+    return out
+```
+
+Compile for `BackendType.Ascend950` with `ExecutionMode.ONBOARD` and TMR or
+`host_build_graph` (HBG). Use packed tensors aligned to 64 bytes whose sizes
+are multiples of 64 bytes. For complete examples, see
+[QK scores](../../../../examples/a5/cannbotdsl/qk_scores.py) and
+[PV context](../../../../examples/a5/cannbotdsl/pv_context.py).
+
+See the [external kernel contract](07-external-kernel-contract.md) for the
+support matrix, caching behavior and provider interface.
