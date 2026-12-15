@@ -1420,6 +1420,8 @@ def test_fifo_and_planned_captures_require_disjoint_storage(overlap):
         assert helper.capture_base_indices == helper.parameter_indices == [0, 1]
         assert helper.capture_byte_offsets == [0, 0]
         assert bundle.caller_source.count("pto.tile_buf_addr") == 2
+        # The second parameter is a runtime FIFO slot, even at zero displacement.
+        assert re.findall(r"pto\.assume_divisible (%\w+), 32", helper.source) == ["%arg0"]
 
 
 def test_same_slot_branch_keeps_the_canonical_capture_and_release():
@@ -1591,9 +1593,9 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert helper.parameter_effects == ["readwrite"]
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
     # The local UB alignment proof applies to both versions of this Tile.
-    assert helper.source.count("pto.assume_divisible %arg0, 32") == 1
-    assert helper.source.count("pto.vmi.vload %aligned_capture[") == 2
-    assert "pto.vmi.vstore %first, %aligned_capture[" in helper.source
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert helper.source.count(f"pto.vmi.vload {aligned}[") == 2
+    assert f"pto.vmi.vstore %first, {aligned}[" in helper.source
 
 
 def test_bundle_rejects_dynamic_register_offset():
@@ -1603,7 +1605,7 @@ def test_bundle_rejects_dynamic_register_offset():
 
 
 @pytest.mark.ptoas_compile
-@pytest.mark.parametrize("origin", [None, 32])
+@pytest.mark.parametrize("origin", [None, 4, 32])
 def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     """The adapter extracts MemRef bases; VMI adds each view origin once."""
     builder = IRBuilder()
@@ -1641,8 +1643,16 @@ def test_capture_offsets_exclude_tile_view_origin(origin, tmp_path):
     assert helper.capture_byte_offsets == [0, 640]
     assert helper.parameter_indices == [0]
     assert "arith.constant 160 : index" in helper.source
-    assert ("arith.constant 32 : index" in helper.source) == (origin is not None)
+    if origin is not None:
+        assert f"arith.constant {origin} : index" in helper.source
     assert helper.source.count("arith.addi") == (origin is not None)
+    # Four FP32 elements shift only the load by 16 bytes. The shared
+    # alignment proof must not override the access-specific view origin.
+    assert helper.source.count("pto.assume_divisible ") == 1
+    vpto = compile_review_pto(helper.source, tmp_path, level="level3").read_text()
+    assert ("pto.vldus " in vpto) == (origin == 4)
+    assert ("pto.vlds " in vpto) == (origin != 4)
+    assert "pto.vsts " in vpto
 
 
 @pytest.mark.ptoas_compile
@@ -1755,7 +1765,10 @@ def test_distinct_captured_views_preserve_shared_base(offset, reverse, tmp_path)
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.capture_byte_offsets == ([offset * 4, 0] if reverse else [0, offset * 4])
     assert helper.parameter_indices == ([1] if reverse and offset else [0])
-    assert ("pto.addptr" in helper.source) == (offset != 0)
+    # The first use may be displaced from the shared pointer parameter.
+    assert helper.source.count("pto.assume_divisible ") == 1
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert (f"pto.addptr {aligned}," in helper.source) == (offset != 0)
     assert helper.parameter_effects == ["readwrite", "read"]
 
 
@@ -1844,9 +1857,88 @@ def test_mixed_element_memory_captures_preserve_signed_pointer_types():
         program = passes.init_mem_ref()(ir.Program([f.get_result()], "Mixed", SPAN))
     helper = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False).helpers[0]
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
-    assert "pto.castptr %arg0 : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
+    (aligned,) = re.findall(r"(%\w+) = pto\.assume_divisible %arg0, 32", helper.source)
+    assert f"pto.castptr {aligned} : !pto.ptr<f32, ub> -> !pto.ptr<si32, ub>" in helper.source
     assert "!pto.vmi.vreg<64xsi32>" in helper.source
     assert helper.parameter_effects == ["read", "read"]
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("src_offset", [32, 4])
+def test_shared_ub_alignment_for_masked_bf16_stores(src_offset, tmp_path):
+    # The FP32 load and two BF16 stores share a pointer. Use the higher
+    # output first to check that the proof is independent of discovery order.
+    builder = IRBuilder()
+    with builder.function("shared_alignment", span=SPAN, type=ir.FunctionType.AIV) as f:
+        src = builder.let(
+            "src",
+            tile.full([64], dtype=DataType.FP32, value=1),
+            type=ir.TileType(
+                [64], DataType.FP32, ir.MemRef("src", src_offset, 256), memory_space=ir.MemorySpace.Vec
+            ),
+        )
+        high, low = [
+            builder.let(
+                name,
+                tile.full([128], dtype=DataType.BF16, value=0),
+                type=ir.TileType(
+                    [128], DataType.BF16, ir.MemRef(name, start, 256), memory_space=ir.MemorySpace.Vec
+                ),
+            )
+            for name, start in (("high", 544), ("low", 288))
+        ]
+        with builder.reg_scope(SPAN):
+            value = builder.emit_reg(
+                "loaded", "reg.load", [src, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            bf = builder.emit_reg(
+                "bf",
+                "reg.convert",
+                [value],
+                {"dtype": DataType.BF16, "rounding": "R", "saturate": False},
+                SPAN,
+            )
+            mask = builder.emit_reg(
+                "keep", "reg.active_mask", [ir.ConstInt(32, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            updated = builder.emit_reg_store("updated", high, bf, mask=mask, span=SPAN)
+            # Reuse the stored Tile to require VST_VLD synchronization after lowering.
+            copied = builder.emit_reg(
+                "copied", "reg.load", [updated, ir.ConstInt(0, DataType.INDEX, SPAN)], {"lanes": 64}, SPAN
+            )
+            builder.emit_reg_store("out", low, copied, mask=mask, span=SPAN)
+    program = ir.Program([f.get_result()], "SharedAlignment", SPAN)
+    bundle = codegen.PTOCodegen().generate_bundle(program, emit_source_loc=False)
+    (helper,) = bundle.helpers
+    assert helper.parameter_indices == [0]
+    assert helper.capture_base_indices == [0, 0, 0]
+    assert helper.capture_byte_offsets == [0, 544 - src_offset, 288 - src_offset]
+    assert helper.parameter_effects == ["read", "readwrite", "readwrite"]
+    source = helper.source
+    ((aligned, operand),) = re.findall(r"(%\w+) = pto\.assume_divisible (%\w+), 32", source)
+    # The manifest uses bytes from the caller. addptr uses BF16 elements
+    # from its operand, which can change when the first aligned Tile is low.
+    constants = dict(re.findall(r"(%\w+) = arith\.constant (\d+) : index", source))
+    offsets = re.findall(r"pto\.addptr %\w+, (%\w+) : <bf16, ub>", source)
+    assert [int(constants[name]) for name in offsets] == ([256, 128] if src_offset == 32 else [142, 128])
+    if src_offset == 32:
+        assert operand == "%arg0"
+        assert f"pto.vmi.vload {aligned}[" in source
+        assert f"pto.castptr {aligned} : !pto.ptr<f32, ub> -> !pto.ptr<bf16, ub>" in source
+        compile_vf_bundle(bundle, tmp_path)
+    else:
+        # Explicitly addressed IR can exercise an unaligned VF parameter.
+        # Only compile the VF here since caller alloc_tile requires 32-byte alignment.
+        assert "pto.vmi.vload %arg0[" in source
+        assert f"{operand} = pto.addptr " in source
+        assert f"pto.addptr {aligned}," in source
+    assert len(re.findall(r"pto\.vmi\.vstore [^\n]*, %keep\b", source)) == 2
+    vpto = compile_review_pto(source, tmp_path, level="level3").read_text()
+    assert "pto.assume_divisible" not in vpto
+    assert ("pto.vldus " in vpto) == (src_offset == 4)
+    assert vpto.count("pto.vsts ") == 2
+    between_stores = vpto.split("pto.vsts ")[1]
+    assert between_stores.index('pto.mem_bar "VST_VLD"') < between_stores.index("pto.vlds ")
 
 
 @pytest.mark.parametrize("byte_offset", [4, 32])
