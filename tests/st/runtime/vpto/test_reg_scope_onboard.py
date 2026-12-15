@@ -181,7 +181,8 @@ def test_reg_scope_persistent_cache_relocation(tmp_path: Path, test_config: RunC
     if not run_onboard and not run_validation:
         pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
     if run_onboard:
-        _acceptance(tmp_path, test_config.device_id, _prepare)
+        device_id = int(os.environ.get("PYPTO_VPTO_DEVICE_ID", test_config.device_id))
+        _acceptance(tmp_path, device_id, _prepare)
         assert json.loads((tmp_path / "result.json").read_text())["numerical_checks"] == 108
     else:
         stages = [stage for stage, _ in _build_variants(tmp_path, _prepare)]

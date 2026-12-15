@@ -95,18 +95,16 @@ with PTOAS v0.72, CANN 9.3.0 and pinned runtime
 checkout and reserve a device through the host queue before running:
 
 ```bash
-PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_DEVICE_ID="$DEVICE_ID" \
-PYPTO_VPTO_TIMEOUT=600 python -m pytest \
-  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k persistent -v
+PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_TIMEOUT=600 python -m pytest \
+  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 --device="$DEVICE_ID" -k persistent -v
 ```
 
-The `build` variants use `PYPTO_RUN_VPTO_VF_VALIDATION=1` and omit device execution.
-On a host where pytest requires visible device nodes even for build-only tests,
-invoke the bounded build worker directly with an existing output directory:
+Compiler, cache, and relocation checks also run without opening a device when
+`PYPTO_RUN_VPTO_VF_VALIDATION=1` is set:
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py --worker build/simt-ir-runtime gm
-python tests/st/runtime/vpto/test_simt_ir_onboard.py --worker build/simt-ir-runtime ub
+PYPTO_RUN_VPTO_VF_VALIDATION=1 python -m pytest \
+  tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k persistent -v
 ```
 
 Warp acceptance is separate from the earlier GM/UB acceptance above.
@@ -146,8 +144,8 @@ is a synchronization protocol or promise system-wide visibility.
 
 `tests/st/runtime/vpto/test_simt_atomics_onboard.py` provides the contention and
 barrier cases (15 checks). `test_simt_atomic_edges_onboard.py` provides boundary
-cases (9 checks). Both expose opt-in `build`/`persistent` pytest variants under
-the same environment gates as the other SIMT tests, plus `--worker OUTPUT [DEVICE]`.
+cases (9 checks). Both declare `@st.cases` acceptance cases executed through the
+two-phase pytest harness flow below.
 The unit JIT tests compile all four entries and export native LLVM without a device.
 Structural regressions reject readonly/uninitialized atomic captures and nested
 barriers or bypassing exits. No lock-free forward-progress guarantee is tested.
@@ -183,17 +181,18 @@ the dedicated onboard acceptance below provides numerical coverage.
 Prepare without a card, then replay under the local device queue:
 
 ```bash
-python tests/st/runtime/vpto/test_simt_collectives_onboard.py \
-  --compaction-worker build/simt-compaction
+python -m pytest tests/st/runtime/vpto/test_simt_collectives_onboard.py \
+  --platform=a5 -k test_simt_compaction \
+  --collect-only -q --prepared-cases=build/simt-compaction --precompile-workers=16
 task-submit --device auto --max-time 600 --run \
-  'python tests/st/runtime/vpto/test_simt_collectives_onboard.py --compaction-worker build/simt-compaction "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_collectives_onboard.py --platform=a5 -k test_simt_compaction --prepared-cases=build/simt-compaction --device="$TASK_DEVICE" -v'
 ```
 
-Both commands use the configured project environment. Set
-`PYPTO_SIMT_COMPACTION_BENCH_ROUNDS=20` in the queued job to record three warmups
-and 20 measured launches per method in `result.json`. Preparation records the
-artifact directories in `artifacts.json`; rerun preparation after changing the
-example. The replay uses `CompiledProgram.from_dir` with those artifacts.
+Both commands use the configured project environment. Card-free preparation
+compiles both `ballot` and `scan` cases and writes their golden inputs into a
+fresh artifact directory (`build/simt-compaction`); rerun preparation into a
+fresh directory after changing the example. The queued execution step replays
+those prebuilt artifacts on `$TASK_DEVICE` without recompiling.
 
 On A5 with PTOAS v0.72 and CANN 9.3.0, the 2026-11-16 sample passed all 126
 checks. Median device wall times were 63.03 µs (ballot) and 63.47 µs (scan), with
@@ -210,25 +209,27 @@ Both process `[8, 64]` FP32 data and eight row coefficients, return the updated
 Tile after a vector consumer, and preserve an original-Tile snapshot. The
 coefficient row is 32-byte aligned. There are no manual synchronization calls.
 
-`test_simt_integration` in `tests/st/runtime/vpto/test_simt_ir_onboard.py`
-checks seven valid column counts (0/1/31/32/33/63/64) and three changing input
-sets for each row variant. It also replays the existing GM-copy and UB-gather
+`test_simt_row_update_onboard` and `test_simt_ir_onboard` in
+`tests/st/runtime/vpto/test_simt_ir_onboard.py`
+check seven valid column counts (0/1/31/32/33/63/64) and three changing input
+sets for each row variant, and replay the GM-copy and UB-gather
 kernels for seven lengths and three inputs each: **84 device checks** in all.
 The oracle checks outputs, untouched tails, snapshots and unchanged row inputs.
 GM copy retains nonzero-offset guards and a downstream Tile load; UB gather
 retains two-dimensional addressing, a vector producer and an old-Tile read.
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py \
-  --integration-worker build/simt-integration
+python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py \
+  --platform=a5 -k "test_simt_row_update_onboard or test_simt_ir_onboard" \
+  --collect-only -q --prepared-cases=build/simt-integration --precompile-workers=16
 task-submit --device auto --max-time 600 --run \
-  'PYPTO_SIMT_INTEGRATION_BENCH_ROUNDS=30 python tests/st/runtime/vpto/test_simt_ir_onboard.py --integration-worker build/simt-integration "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k "test_simt_row_update_onboard or test_simt_ir_onboard" --prepared-cases=build/simt-integration --device="$TASK_DEVICE" -v'
 ```
 
 Run both commands in the configured project environment. Preparation builds
-and loads all four programs without reserving a card; replay reconstructs them
-from `integration-artifacts.json`. Rebuild after changing the example.
-`integration-result.json` retains check counts and all timing samples.
+all four `@st.cases` programs and golden inputs without reserving a card; replay
+executes the prebuilt artifacts from `build/simt-integration` on `$TASK_DEVICE`.
+Rebuild into a fresh directory after changing the example.
 
 The 2026-11-16 A5 sample (PTOAS v0.72, CANN 9.3.0) passed all 84 checks. With
 three warmups and 30 measured launches per variant and length:
@@ -264,7 +265,7 @@ math and INT32 bit carriers. No toolchain version change is required beyond v0.7
 `tests/st/runtime/vpto/test_simt_math_onboard.py` exercises all 18 APIs through
 public JIT, including both signedness modes, five rounding modes, saturation,
 NaN/Inf, negative division/modulo, fused arithmetic and partial active blocks.
-Its build/persistent variants use the same gates and queue requirements above.
+It runs through the same two-phase pytest preparation and queued A5 execution flow above.
 Native LLVM export is covered by `test_public_math_native_compile` in the JIT
 unit tests. Compilation and device execution are separate validation stages.
 
@@ -297,17 +298,17 @@ and pinned runtime `27fe21756a5230cc4cfe7e44fa360d07d782a111`. Prepare artifacts
 without reserving a device, then execute them on a queued device:
 
 ```bash
-python tests/st/runtime/vpto/test_simt_ir_onboard.py \
-  --strided-worker build/simt-strided
+python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py \
+  --platform=a5 -k test_simt_strided_onboard \
+  --collect-only -q --prepared-cases=build/simt-strided --precompile-workers=16
 
 task-submit --device auto --max-time 600 --run \
-  'python tests/st/runtime/vpto/test_simt_ir_onboard.py --strided-worker build/simt-strided "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_simt_ir_onboard.py --platform=a5 -k test_simt_strided_onboard --prepared-cases=build/simt-strided --device="$TASK_DEVICE" -v'
 ```
 
-`strided-artifacts.json` records the prepared artifact directories;
-`strided-result.json` records the per-variant counts, device, and runtime pin.
-The opt-in pytest case is `test_simt_strided`, with the same build/persistent
-gates as the earlier acceptance cases.
+`test_simt_strided_onboard` compiles all nine launch geometries during card-free
+preparation and verifies both the emitted `.pto` `pto.simt_launch` target and
+each linked ELF `check_simt_launch_size` during queued A5 execution.
 
 Generated AIV kernels require static physical strides for sliced arguments,
 consistent across calls to each parameter. If pitches vary, pass the full

@@ -1143,5 +1143,60 @@ class TestSessionWorkerLease:
                 assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
 
 
+def test_vpto_onboard_device_reconciliation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Standalone VPTO onboard runs reconcile ``--device``, ``TASK_DEVICE``, and ``PYPTO_VPTO_DEVICE_ID``."""
+    import importlib.util  # noqa: PLC0415
+
+    vpto_conftest_path = Path(__file__).resolve().parents[2] / "st" / "runtime" / "vpto" / "conftest.py"
+    spec = importlib.util.spec_from_file_location("_vpto_conftest_test", vpto_conftest_path)
+    assert spec is not None and spec.loader is not None
+    vpto_conftest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(vpto_conftest)
+
+    def _make_config(*, cli_args: tuple[str, ...] = (), device: str = "0", device_workers: int | None = None):
+        opt = SimpleNamespace(device=device, device_workers=device_workers)
+        opts = {"--device": device, "--device-workers": device_workers}
+
+        def _getoption(name: str, default=None):
+            if name == "--device":
+                return opt.device
+            return opts.get(name, default)
+
+        return SimpleNamespace(
+            option=opt,
+            invocation_params=SimpleNamespace(args=cli_args),
+            getoption=_getoption,
+        )
+
+    # 1. PYPTO_VPTO_DEVICE_ID=3 without explicit --device updates config.option.device to "3".
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    monkeypatch.delenv("TASK_DEVICE", raising=False)
+    cfg = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg) == 3
+    assert cfg.option.device == "3"
+
+    # 2. Explicit --device=5 without PYPTO_VPTO_DEVICE_ID selects card 5 without KeyError.
+    monkeypatch.delenv("PYPTO_VPTO_DEVICE_ID", raising=False)
+    cfg_cli = _make_config(cli_args=("--device=5",), device="5")
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_cli) == 5
+    assert cfg_cli.option.device == "5"
+
+    # 3. TASK_DEVICE=6 without --device or PYPTO_VPTO_DEVICE_ID syncs config.option.device to "6".
+    monkeypatch.setenv("TASK_DEVICE", "6")
+    cfg_task = _make_config()
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_task) == 6
+    assert cfg_task.option.device == "6"
+
+    # 4. Conflicting explicit --device=2 and PYPTO_VPTO_DEVICE_ID=3 fails fast with UsageError.
+    monkeypatch.setenv("PYPTO_VPTO_DEVICE_ID", "3")
+    cfg_conflict = _make_config(cli_args=("--device", "2"), device="2")
+    with pytest.raises(pytest.UsageError, match="Conflicting VPTO device selection"):
+        vpto_conftest._reconcile_vpto_onboard_device(cfg_conflict)
+
+    # 5. --device-workers worker preserves its assigned slice even if PYPTO_VPTO_DEVICE_ID differs.
+    cfg_worker = _make_config(device="7", device_workers=4)
+    assert vpto_conftest._reconcile_vpto_onboard_device(cfg_worker) == 7
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

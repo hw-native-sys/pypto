@@ -374,7 +374,8 @@ def test_mixed_reg_persistent_cache_relocation(
     if not run_onboard and not run_validation:
         pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
     if run_onboard:
-        _execute_mixed_reg_variants(tmp_path, test_config.device_id, dual, fifo)
+        device_id = int(os.environ.get("PYPTO_VPTO_DEVICE_ID", test_config.device_id))
+        _execute_mixed_reg_variants(tmp_path, device_id, dual, fifo)
     else:
         stages = [stage for stage, _ in _build_variants(tmp_path, dual, fifo)]
         assert stages == ["cold", "warm", "changed", "relocated"]

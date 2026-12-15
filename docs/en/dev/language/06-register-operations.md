@@ -675,17 +675,17 @@ have zero in inactive lanes and preserve the bit patterns of active BF16
 values. Omitting the mask enables all lanes and preserves fusion opportunities.
 
 `tests/st/runtime/vpto/test_reg_interleave_onboard.py` checks both results for explicit and
-omitted masks, including raw bits and guard regions. The default run covers
-lengths at least as wide as one physical register. Short-vector code generation
-has compile coverage with PTOAS v0.77. A5 numerical validation for those lengths
-is pending. Use `--lanes 8` to run a targeted hardware regression. Build outside
+omitted masks, including raw bits and guard regions. The `@st.cases` matrix
+(`test_reg_interleave_onboard`) covers lengths at least as wide as one physical
+register. Short-vector code generation has compile coverage with PTOAS v0.77;
+A5 numerical validation for those lengths is pending. Prepare artifacts outside
 device allocation, then execute the saved artifacts on A5:
 
 ```bash
-task-submit --no-device --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --build build/interleave'
+python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py \
+  --platform=a5 --collect-only -q --prepared-cases=build/interleave --precompile-workers=16
 task-submit --device auto --run \
-  'python tests/st/runtime/vpto/test_reg_interleave_onboard.py --worker build/interleave "$TASK_DEVICE"'
+  'python -m pytest tests/st/runtime/vpto/test_reg_interleave_onboard.py --platform=a5 --prepared-cases=build/interleave --device="$TASK_DEVICE" -v'
 ```
 
 ```python

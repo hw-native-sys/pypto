@@ -583,7 +583,7 @@ def test_simt_ir_persistent_cache_relocation(case: str, tmp_path: Path, test_con
     config = RunConfig(
         backend_type=BackendType.Ascend950,
         execution_mode=ExecutionMode.ONBOARD,
-        device_id=test_config.device_id,
+        device_id=int(os.environ.get("PYPTO_VPTO_DEVICE_ID", test_config.device_id)),
     )
     checks = 0
     with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
