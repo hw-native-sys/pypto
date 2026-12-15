@@ -23,6 +23,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import yaml
 
+from tests.ci.suites import SUITES
+
 ROOT = Path(__file__).resolve().parents[3]
 REPO = "owner/repo"
 HEAD, BASE, MERGE = "a" * 40, "b" * 40, "c" * 40
@@ -3783,7 +3785,9 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert ut_setup["install-toolchain"] == "false"
     assert ut_setup["install-ptoas"] == "false"
     assert ut_setup["toolchain"] == "bundle"
-    assert "-p pytest_ci_progress --tb=short -rfE" in ut["steps"][-1]["run"]
+    ut_suites = [s["with"] for s in ut["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert ut_suites == [{"checkout-path": "ut-checkout", "suite": "ut-host"}]
+    assert SUITES["ut-host"].host_workers == 32
 
     a5sim = jobs["system-tests-a5sim"]
     assert a5sim["runs-on"] == ["self-hosted", "linux", "cpu"]
@@ -3794,14 +3798,14 @@ def test_self_hosted_cpu_migrations_and_parallelism():
     assert a5sim_setup["needs-device"] == "false"
     assert a5sim_setup["toolchain"] == "bundle"
     assert a5sim_setup["runtime-targets"] == "build_package_sim"
-    test_steps = [s for s in a5sim["steps"] if "run" in s]
-    assert len(test_steps) == 7
-    for step in test_steps:
-        assert "source activate.sh" in step["run"]
-        assert "-n 16" in step["run"]
-        assert "-p pytest_ci_progress --tb=short -rfE" in step["run"]
-        if "--forked" in step["run"]:
-            assert "--precompile-workers" not in step["run"]
+    a5sim_suites = [s["with"] for s in a5sim["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert [s["suite"] for s in a5sim_suites] == ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"]
+    for cfg in a5sim_suites:
+        assert cfg["checkout-path"] == "a5sim-checkout"
+        spec = SUITES[cfg["suite"]]
+        assert spec.host_workers == 16
+        if spec.forked:
+            assert spec.precompile_workers == 0
 
     docs_setup = next(
         s for s in jobs["docs-examples"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
@@ -3810,6 +3814,85 @@ def test_self_hosted_cpu_migrations_and_parallelism():
 
     compile_step = next(s for s in jobs["pypto-lib-compile"]["steps"] if s.get("id") == "compile")
     assert "--jobs 16" in compile_step["run"]
+
+
+def test_workflow_suite_cutover_and_torch_npu_setup_contracts():
+    full_jobs = yaml.safe_load((ROOT / ".github/workflows/ci-full.yml").read_text())["jobs"]
+    daily_jobs = yaml.safe_load((ROOT / ".github/workflows/daily_ci.yml").read_text())["jobs"]
+    a5_dist_jobs = yaml.safe_load((ROOT / ".github/workflows/ci-a5-distributed.yml").read_text())["jobs"]
+    setup_action = yaml.safe_load((ROOT / ".github/actions/setup-ci-job/action.yml").read_text())
+    suite_action = yaml.safe_load((ROOT / ".github/actions/run-ci-suite/action.yml").read_text())
+
+    assert setup_action["inputs"]["with-torch-npu"]["default"] == "false"
+    assert "kill-orphaned-tasks" not in suite_action["inputs"]
+    assert not any(
+        step.get("uses") == "./.github/actions/kill-orphaned-tasks" for step in suite_action["runs"]["steps"]
+    )
+    for step in suite_action["runs"]["steps"]:
+        if "run" in step:
+            assert "${{" not in step["run"], f"Untrusted expression interpolation in {step.get('name')}"
+
+    expected_job_suites = {
+        "unit-tests": (full_jobs["unit-tests"], ["ut-host"], None, False),
+        "codegen-tests": (full_jobs["codegen-tests"], ["st-codegen"], None, False),
+        "system-tests": (full_jobs["system-tests"], ["st-a2a3-shard-a", "st-a2a3-isolated"], "runner", True),
+        "system-tests-direct": (
+            full_jobs["system-tests-direct"],
+            ["st-a2a3-shard-b", "st-a2a3-torch-npu"],
+            "runner",
+            True,
+        ),
+        "dist-system-tests": (
+            full_jobs["dist-system-tests"],
+            ["st-a2a3-dist", "st-a2a3-multicard"],
+            "runner",
+            True,
+        ),
+        "onboard-tests-a5": (full_jobs["onboard-tests-a5"], ["st-a5-onboard"], "auto", True),
+        "system-tests-a5sim": (
+            full_jobs["system-tests-a5sim"],
+            ["ut-ptoas", "ut-ptoas-sim", "st-sim", "st-a5sim"],
+            None,
+            False,
+        ),
+        "daily:a5-system-tests": (daily_jobs["a5-system-tests"], ["st-a5-daily"], "runner", True),
+        "optin:onboard-tests-a5-distributed": (
+            a5_dist_jobs["onboard-tests-a5-distributed"],
+            ["st-a5-dist-optin"],
+            "auto",
+            True,
+        ),
+    }
+    for label, (job, suites, expected_dev, expect_kill) in expected_job_suites.items():
+        suite_steps = [s["with"] for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+        assert [s["suite"] for s in suite_steps] == suites, label
+        checkout_paths = {cfg["checkout-path"] for cfg in suite_steps}
+        assert len(checkout_paths) == 1, label
+        for cfg in suite_steps:
+            assert cfg["suite"] in SUITES
+            assert cfg.get("task-submit-device") == expected_dev, label
+            assert "kill-orphaned-tasks" not in cfg, label
+        kill_steps = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+        if expect_kill:
+            assert len(kill_steps) == 1, label
+            assert kill_steps[0].get("if") == "always()", label
+            assert kill_steps[0]["with"] == {"checkout-path": next(iter(checkout_paths))}, label
+        else:
+            assert not kill_steps, label
+
+    st_direct_setup = next(
+        s
+        for s in full_jobs["system-tests-direct"]["steps"]
+        if s.get("uses") == "./.github/actions/setup-ci-job"
+    )["with"]
+    assert st_direct_setup["with-torch-npu"] == "true"
+    st_setup = next(
+        s for s in full_jobs["system-tests"]["steps"] if s.get("uses") == "./.github/actions/setup-ci-job"
+    )["with"]
+    assert st_setup.get("with-torch-npu", "false") == "false"
+
+    lib_model_runs = [s.get("run", "") for s in full_jobs["pypto-lib-model"]["steps"] if "run" in s]
+    assert any("python -m tests.ci.run_pypto_lib_models" in r for r in lib_model_runs)
 
 
 if __name__ == "__main__":

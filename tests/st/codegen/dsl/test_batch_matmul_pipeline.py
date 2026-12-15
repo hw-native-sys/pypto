@@ -23,7 +23,6 @@ generated ``.pto`` contains zero Mat->Mat ``pto.tmov``.
 """
 
 import re
-import shutil
 from pathlib import Path
 
 import pytest
@@ -35,9 +34,6 @@ from pypto.runtime import RunConfig  # noqa: E402
 
 # K reduced in chunks of KC; the leading dim is the batch dimension.
 T, K, N, KC = 32, 4096, 128, 512
-
-# Deterministic dump location so the per-pass IR / .pto is easy to inspect.
-DUMP_DIR = Path(__file__).resolve().parents[4] / "build_output" / "batch_matmul_pipeline_repro"
 
 # A pto.tmov whose input and output tile_buf are both loc=mat (the illegal
 # Mat->Mat move this test guards against). The op spans two lines in the .pto.
@@ -65,12 +61,11 @@ def batch_matmul_pipeline_repro(
     return out
 
 
-def test_no_mat_to_mat_tmov():
+def test_no_mat_to_mat_tmov(tmp_path: Path):
     """The 3D-batch pipelined matmul must not lower a Mat ``tile.slice`` to a
     ``loc=mat -> loc=mat`` ``pto.tmov``."""
     batch_matmul_pipeline_repro._cache.clear()
-    if DUMP_DIR.exists():
-        shutil.rmtree(DUMP_DIR)
+    dump_dir = tmp_path / "batch_matmul_pipeline_repro"
 
     x = torch.zeros((1, T, K), dtype=torch.int8)
     w = torch.zeros((1, N, K), dtype=torch.int8)
@@ -81,7 +76,7 @@ def test_no_mat_to_mat_tmov():
         codegen_only=True,
         dump_passes=True,
         save_kernels=True,
-        save_kernels_dir=str(DUMP_DIR),
+        save_kernels_dir=str(dump_dir),
     )
     # End-to-end compilation may still fail on an unrelated downstream codegen
     # bug (transposed-weight DN->NZ TLOAD — tracked separately); the Mat->Mat
@@ -97,9 +92,9 @@ def test_no_mat_to_mat_tmov():
     # is available: ``ptoas/<name>.pto`` (the ptoas input) when it runs, or the
     # raw MLIR ``kernels/<core>/<name>.pto`` under ``--codegen-only`` / no ptoas.
     # Both carry the same pre-ptoas ``pto.tmov`` ops, so scan every emitted .pto.
-    ptos = sorted(DUMP_DIR.rglob("*.pto"))
+    ptos = sorted(dump_dir.rglob("*.pto"))
     assert ptos, (
-        f"codegen did not emit any .pto under {DUMP_DIR}; "
+        f"codegen did not emit any .pto under {dump_dir}; "
         f"compile raised before .pto materialized: {compile_error!r}"
     )
     mat_to_mat = [m for p in ptos for m in _MAT_TO_MAT_TMOV.findall(p.read_text())]

@@ -18,22 +18,28 @@ The harness package (``harness.core.test_runner``) lives under ``tests/st``; add
 that dir to ``sys.path`` so this device-free unit test can import it directly.
 """
 
+import dataclasses
+import gc
 import importlib
 import json
 import os
 import queue
 import subprocess
 import sys
+import weakref
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import yaml
 from pypto.pypto_core.passes import MemoryPlanner
 from pypto.runtime import execute_artifact
 from pypto.runtime.runner import DfxOptions, RunConfig
+
+from tests.ci import run_suite
+from tests.ci.suites import SUITES
 
 _ST_DIR = Path(__file__).resolve().parents[2] / "st"
 if str(_ST_DIR) not in sys.path:
@@ -586,17 +592,27 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
 ):
     workflow = yaml.safe_load((_ST_DIR.parents[1] / ".github/workflows/ci-full.yml").read_text())
     job = workflow["jobs"]["onboard-tests-a5"]
-    steps = job["steps"]
-    (onboard,) = [step for step in steps if "--device-workers=" in step.get("run", "")]
-    for prepare in ("prepare", "reg-extended-build"):
-        assert next(i for i, step in enumerate(steps) if step.get("id") == prepare) < steps.index(onboard)
+    (suite_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/run-ci-suite"]
+    assert suite_step["with"]["suite"] == "st-a5-onboard"
+    assert suite_step["with"]["task-submit-device"] == "auto"
+    assert "kill-orphaned-tasks" not in suite_step["with"]
+    (kill_step,) = [s for s in job["steps"] if s.get("uses") == "./.github/actions/kill-orphaned-tasks"]
+    assert kill_step.get("if") == "always()"
+    assert kill_step["with"] == {"checkout-path": "a5-checkout"}
 
-    # Run the workflow body through real pytest/xdist/forked with a tiny mixed suite.
+    base_spec = SUITES["st-a5-onboard"]
+    assert base_spec.forked is False
+    plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
+    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+
+    # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
+    # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
+    # are disabled here (covered by build_suite_plan above) and device_workers is scaled
+    # from 4 to 2 so local unit runs stay device- and build-free.
+    controller_pid = os.getpid()
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path_factory.mktemp("runner-temp")))
     (tmp_path / "activate.sh").write_text('export TMPDIR="$RUNNER_TEMP"\n')
-    for name in ("vf", "reg", "cases", "vpto"):
-        (tmp_path / name).mkdir()
-    (tmp_path / "cases/prepared.json").write_text("[]")
+    (tmp_path / "vpto").mkdir()
     (tmp_path / "test_ops.py").write_text(
         "import os\nfrom pathlib import Path\ndef test_operator(test_config, tmp_path):\n"
         "    assert tmp_path.is_relative_to(Path(__file__).resolve().parent)\n"
@@ -605,35 +621,32 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     (tmp_path / "vpto/test_suite.py").write_text(
         "import os\n"
         "worker_pid = os.getpid()\n"
-        "def test_persistent(): assert os.getpid() != worker_pid\n"
+        f"def test_persistent(): assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "def test_reg_extended_onboard():\n"
-        "    assert os.getpid() != worker_pid\n"
+        f"    assert os.getpid() == worker_pid and worker_pid != {controller_pid}\n"
         "    assert False, 'injected register failure'\n"
         "def test_build_only(): assert False, 'unexpected selection'\n"
     )
     monkeypatch.setenv("PYTEST_ADDOPTS", "-p st.conftest")
     monkeypatch.setenv("TASK_DEVICE", "")
     monkeypatch.setenv("IDS", "7,2")
-    monkeypatch.setenv("A5_DEVICE_WORKERS", "2")
-    monkeypatch.setenv("A5_TEST_PATHS", "test_ops.py\nvpto")
-    monkeypatch.setenv("A5_TEST_FILTER", job["env"]["A5_TEST_FILTER"])
-    monkeypatch.setenv("OUTPUT", str(tmp_path))
-    # The workflow invokes python by name after sourcing activate.sh.
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
-    result = subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", onboard["run"]],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=90,
+
+    mini_a5_spec = dataclasses.replace(
+        base_spec,
+        targets=("test_ops.py", "vpto"),
+        precompile_workers=0,
+        device_workers=2,
+        prebuild_hooks=(),
     )
-    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    out_dir = tmp_path / "ci-out"
+    rc = run_suite.execute_suite(mini_a5_spec, out_dir, task_submit_device="auto", cwd=tmp_path)
+    assert rc == pytest.ExitCode.TESTS_FAILED
     assert fake_device_queue.read_text().splitlines() == [
         "--device auto --device-num 2 --timeout 7200 --max-time 3600 --run"
     ]
-    report = tmp_path / "vf/junit.xml"
-    assert report.read_bytes() == (tmp_path / "reg/junit.xml").read_bytes()
+    report = out_dir / "junit.xml"
+    assert report.is_file() and (out_dir / "timings.json").is_file()
     cases = {node.attrib["name"]: node.find("failure") for node in ET.parse(report).iter("testcase")}
     assert set(cases) == {"test_operator", "test_persistent", "test_reg_extended_onboard"}
     assert cases["test_operator"] is None and cases["test_persistent"] is None
@@ -703,6 +716,58 @@ def test_prepared_case_uses_assigned_device_and_real_tolerance(tmp_path):
         missing = runner.run(case)
         assert not missing.passed and "No prepared artifact" in missing.error
         assert execute.call_count == 1
+
+        # Explicit codegen_only=True TestRunner calls bypass _run_prepared and compile inline.
+        codegen_runner = test_runner.TestRunner(RunConfig(platform="a5", codegen_only=True))
+        with patch.object(codegen_runner, "_run_inline") as run_inline:
+            run_inline.return_value = test_runner.RunResult(
+                passed=True, test_name="inline_codegen", execution_time=0.0
+            )
+            assert codegen_runner.run(case).passed
+            run_inline.assert_called_once()
+        assert execute.call_count == 1
+
+
+def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, monkeypatch):
+    case = _planner_case()
+    case.get_platform = lambda: "a2a3"
+    case.bind_platform = lambda _platform: None
+    key = test_runner._cache_key(case, "a2a3")
+    work_dir = tmp_path / key
+    artifact = test_runner.CompileArtifact(work_dir, "a2a3", error="ValueError: unsupported split")
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(test_runner, "_fused_compile_task", return_value=artifact),
+    ):
+        try:
+            test_runner.start_pipeline(
+                test_cases=[case],
+                cache_dir=tmp_path,
+                session_platform="a2a3",
+                dump_passes=False,
+                codegen_only=False,
+                pypto_log_level=test_runner.LogLevel.ERROR,
+                compile_workers=1,
+                device_pool=queue.Queue(),
+                execute_mode="prepare-only",
+                xfail_only_keys={key},
+            )
+            assert json.loads((tmp_path / "prepared.json").read_text()) == [key]
+            assert (work_dir / ".compile_error").read_text() == "ValueError: unsupported split"
+        finally:
+            test_runner.shutdown_pipeline()
+
+    test_runner.configure_prepared_cases(tmp_path, None)
+    test_runner.configure_session_defaults("a2a3", None)
+    runner = test_runner.TestRunner(RunConfig(platform="a2a3", device_id=0))
+    with patch.object(execute_artifact, "execute_artifact_dir") as execute:
+        res = runner.run(case)
+        assert not res.passed
+        assert res.error == "Pre-compilation failed: ValueError: unsupported split"
+        assert test_runner.artifact_work_dir(case) is None
+        execute.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -879,6 +944,203 @@ def test_classify_rc1_with_output_no_marker_is_marker_missing():
     err = test_runner._classify_task_submit_failure(1, "ImportError: boom", "traceback")
     assert "without a result marker" in err
     assert "queue wait timed out" not in err
+
+
+class _BoxedCallable:
+    """Weakref-capable stand-in for a native ``ChipCallable``."""
+
+
+class TestSessionWorkerLease:
+    """Verify ExitStack-based worker-session ``ChipWorker`` reuse, rotation, retention, and eviction."""
+
+    @pytest.fixture
+    def lease_mod(self):
+        mod = importlib.import_module("harness.worker_lease")
+        try:
+            yield mod
+        finally:
+            mod.shutdown_worker_lease()
+
+    def test_exitstack_reuse_rotation_callable_retention_and_eviction(self, lease_mod, tmp_path):
+        from pypto.runtime import ChipWorker  # noqa: PLC0415
+
+        impls: list[SimpleNamespace] = []
+
+        def make_impl(**kwargs):
+            state: dict[str, int] = {"inits": 0, "closes": 0, "runs": 0}
+            impl = SimpleNamespace(
+                kwargs=kwargs,
+                state=state,
+                init=lambda **_ikw: state.__setitem__("inits", state["inits"] + 1),
+                register=lambda _cc: object(),
+                run=lambda *_a: state.__setitem__("runs", state["runs"] + 1),
+                unregister=lambda _cid: None,
+                close=lambda: state.__setitem__("closes", state["closes"] + 1),
+                check_exports_retired=lambda: None,
+            )
+            impls.append(impl)
+            return impl
+
+        next_runtime = "tensormap_and_ringbuffer"
+        next_sdma = False
+        should_fail = False
+        seen_active: list[ChipWorker | None] = []
+
+        def fake_reconstruct(_wd, _plat):
+            return _BoxedCallable(), next_runtime, next_sdma
+
+        def fake_run_on_device(_wd, plat, dev, cc, rt, sdma, *, dfx, validate):
+            del _wd, validate
+            if dfx.any():
+                seen_active.append(None)
+                return
+            active = ChipWorker.current(
+                level=2,
+                platform=plat,
+                device_id=dev,
+                runtime=rt,
+                require_sdma=sdma,
+            )
+            assert active is not None, "ExitStack lease must publish ChipWorker to ChipWorker.current()"
+            seen_active.append(active)
+            if should_fail:
+                raise RuntimeError("device error 507901")
+            active._run_chip(cc, MagicMock(), MagicMock())
+
+        mgr = lease_mod.install_worker_lease(max_dispatches=2)
+        with (
+            patch("pypto.runtime.worker._SimplerWorker", side_effect=make_impl),
+            patch("pypto.runtime.worker._SimplerCallConfig", MagicMock()),
+            patch.object(
+                execute_artifact, "_reconstruct_artifact", side_effect=fake_reconstruct
+            ) as recon_mock,
+            patch.object(execute_artifact, "_run_on_device", side_effect=fake_run_on_device) as run_mock,
+            patch.object(
+                execute_artifact,
+                "_execute_golden_case",
+                side_effect=lambda *_a, **_kw: None,
+            ),
+        ):
+            # 1) Item 1 & Item 2 reuse the same ChipWorker and retain strong callable refs across GC.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            ref1 = weakref.ref(mgr._live_callables[0])
+            lease_mod.finish_item_worker_lease()
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert ref1() is not None
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 1}
+
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 1 and impls[0].state == {"inits": 1, "closes": 0, "runs": 2}
+            assert seen_active[0] is seen_active[1]
+
+            # 2) Item 3 hits max_dispatches=2 -> rotates at item boundary and releases old callables.
+            lease_mod.prepare_item_worker_lease(suppress_lease=False)
+            recon_mock.reset_mock()
+            run_mock.reset_mock()
+            gc.collect()
+            assert impls[0].state["closes"] == 1 and mgr.rotation_count == 1
+            assert ref1() is None, "rotation must release retained callables after worker close"
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            lease_mod.finish_item_worker_lease()
+            assert len(impls) == 2 and impls[1].state["inits"] == 1
+
+            # 3) SDMA upgrade (False -> True) rotates cleanly without raising RuntimeError.
+            next_sdma = True
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 3 and impls[1].state["closes"] == 1
+            assert impls[2].kwargs["enable_sdma"] is True
+
+            # 4) Runtime switch rotates cleanly on the same card.
+            next_runtime = "host_build_graph"
+            next_sdma = False
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 4 and impls[2].state["closes"] == 1
+            assert impls[3].kwargs["runtime"] == "host_build_graph"
+
+            # 5) Execution failure immediately evicts the poisoned worker and pops _ACTIVE_WORKERS.
+            should_fail = True
+            with pytest.raises(RuntimeError, match="507901"):
+                lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            should_fail = False
+            assert mgr.active_worker is None and impls[3].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+
+            # 6) Suppressed items (non-runner / multi_card / DFX) evict before item setup.
+            lease_mod.execute_artifact_with_lease(tmp_path, "a2a3", 0, dfx=DfxOptions(), validate=False)
+            assert len(impls) == 5 and mgr.active_worker is not None
+            lease_mod.prepare_item_worker_lease(suppress_lease=True)
+            assert mgr.active_worker is None and impls[4].state["closes"] == 1
+            assert (
+                ChipWorker.current(
+                    level=2,
+                    platform="a2a3",
+                    device_id=0,
+                    runtime="host_build_graph",
+                )
+                is None
+            )
+            lease_mod.finish_item_worker_lease()
+
+            # 7) Inline golden execution (execute_golden_case_with_lease) reuses the leased ChipWorker too.
+            inline_active: list[ChipWorker | None] = []
+
+            def fake_golden_case(_wd, _gp, cc, rt, plat, dev, *, dfx, enable_sdma, validate, actual_out_dir):
+                del _wd, _gp, validate, actual_out_dir
+                if dfx.any():
+                    inline_active.append(None)
+                    return
+                active = ChipWorker.current(
+                    level=2,
+                    platform=plat,
+                    device_id=dev,
+                    runtime=rt,
+                    require_sdma=enable_sdma,
+                )
+                assert active is not None
+                inline_active.append(active)
+                active._run_chip(cc, MagicMock(), MagicMock())
+
+            with (
+                patch.object(lease_mod, "_execute_golden_case", fake_golden_case),
+                patch.object(lease_mod, "_ORIG_EXECUTE_GOLDEN_CASE", fake_golden_case),
+            ):
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                lease_mod.prepare_item_worker_lease(suppress_lease=False)
+                lease_mod.execute_golden_case_with_lease(
+                    fake_golden_case,
+                    tmp_path,
+                    tmp_path / "golden.py",
+                    _BoxedCallable(),
+                    "tensormap_and_ringbuffer",
+                    "a5",
+                    0,
+                )
+                lease_mod.finish_item_worker_lease()
+                assert len(inline_active) == 2 and inline_active[0] is inline_active[1]
+                assert len(impls) == 6 and impls[5].state == {"inits": 1, "closes": 0, "runs": 2}
 
 
 if __name__ == "__main__":

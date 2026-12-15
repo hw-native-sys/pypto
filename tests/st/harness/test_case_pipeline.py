@@ -108,7 +108,10 @@ def test_declared_case_runs(case_run, test_config, request):
     # Discovery check: with the pre-compile pool active, a discovered case owns
     # a published artifact directory. ``None`` here means collection did not see
     # the declaration and the case fell back to inline compilation.
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, (
             "case was not picked up by the pre-compile pipeline — "
             "pytest_collection_finish did not read it from callspec.params"
@@ -187,10 +190,16 @@ def test_shared_case_default_compile(case_run, test_config, request):
     assert _SHARED_COMPILE_CASE.get_enable_buffer_ir() is True
     assert case_run.case.get_enable_buffer_ir() is True
     assert case_run.config is test_config
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
-        assert case_run.work_dir.name.endswith("@buffer_ir")
-        assert (case_run.work_dir / "buffer_ir.msgpack").exists()
+        compiled_dir = (
+            case_run.work_dir.parent.parent if case_run.work_dir.parent.name == "runs" else case_run.work_dir
+        )
+        assert compiled_dir.name.endswith("@buffer_ir")
+        assert (compiled_dir / "buffer_ir.msgpack").exists()
 
 
 @pytest.mark.compile(memory_planner=MemoryPlanner.PTOAS, enable_buffer_ir=False)
@@ -205,10 +214,16 @@ def test_shared_case_compile_override(case_run, test_config, test_runner, reques
     assert case_run.case.get_enable_buffer_ir() is False
     assert test_config.memory_planner == MemoryPlanner.PTOAS
     assert test_runner.config is test_config
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None
-        assert case_run.work_dir.name.endswith("@ptoas")
-        assert not (case_run.work_dir / "buffer_ir.msgpack").exists()
+        compiled_dir = (
+            case_run.work_dir.parent.parent if case_run.work_dir.parent.name == "runs" else case_run.work_dir
+        )
+        assert compiled_dir.name.endswith("@ptoas")
+        assert not (compiled_dir / "buffer_ir.msgpack").exists()
 
 
 @pytest.mark.compile(memory_planner="dsa-rp")

@@ -485,29 +485,11 @@ jobs:
           toolchain: bundle
           pip-cache-name: pip-ut
 
-      - name: Test unit and lint tests
-        run: |
-          source activate.sh
-          # Keep unit tests independent of unpinned runner-local assemblers
-          # (e.g. ~/.local/bin/ptoas on shared self-hosted hosts), including
-          # tests that temporarily unset PTOAS_ROOT to exercise PATH fallback.
-          PTOAS_ROOT="$(mktemp -d "$RUNNER_TEMP/pypto-ut-no-ptoas.XXXXXX")"
-          export PTOAS_ROOT
-          _ut_path=""
-          _ut_rest="$PATH"
-          while [ -n "$_ut_rest" ]; do
-            _ut_dir="${_ut_rest%%:*}"
-            if [ "$_ut_dir" = "$_ut_rest" ]; then _ut_rest=""; else _ut_rest="${_ut_rest#*:}"; fi
-            case "$_ut_dir" in
-              ""|/bin|/usr/bin|/usr/local/bin|"${_PYPTO_TOOLCHAIN:-}"/*) ;;
-              *) [ -x "$_ut_dir/ptoas" ] && continue ;;
-            esac
-            [ -n "$_ut_dir" ] && _ut_path="${_ut_path:+${_ut_path}:}${_ut_dir}"
-          done
-          export PATH="$_ut_path"
-          unset _ut_path _ut_rest _ut_dir
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/ut tests/lint -n 32 -p pytest_ci_progress --tb=short -rfE
+      - name: Run host unit and lint suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: ut-checkout
+          suite: ut-host
 
   docs-examples:
     # The user manual's runnable code blocks, on the path examples-tests cannot
@@ -754,50 +736,22 @@ jobs:
           # to cover that runner class: no device, no simpler.
           toolchain: bundle
 
-      - name: Test codegen (codegen-only, no device)
-        # test_torch_codegen_paged_attention does a numeric golden compare whose
-        # bf16/fp16 accumulation is sensitive to the host torch/BLAS build; it
-        # drifts past tolerance on this CPU host, so it runs in the npu
-        # system-tests job instead (it needs no device, only that environment).
-        # `python -m pytest`, not bare `pytest`: the per-job venv is layered on
-        # conda py310 with --system-site-packages, so pip leaves pytest's entry
-        # point in the base env (already satisfied) and a bare `pytest` would run
-        # under the base interpreter, which cannot see the venv-installed pypto.
-        run: |
-          source activate.sh
-          # Keep raw codegen independent of runner-local assemblers.
-          PTOAS_ROOT="$(mktemp -d "$RUNNER_TEMP/pypto-codegen-no-ptoas.XXXXXX")"
-          export PTOAS_ROOT
-          python -m pytest tests/st/codegen -v --codegen-only \
-            --ignore=tests/st/codegen/torch/test_torch_codegen_paged_attention.py
+      - name: Run codegen-only suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: codegen-checkout
+          suite: st-codegen
 
   system-tests:
-    # Batched shard A (mechanism A): the HEAVY device_batch directories — all of
-    # tests/st EXCEPT runtime/ops + runtime/cross_core. The batched `Test system
-    # tests` step used to run ~7-15 min and dominated the whole job, so it is
-    # split by directory across two jobs that run in parallel:
-    #   - system-tests        (this job): device_batch on the heavy dirs (the
-    #                                      model tests in framework_and_models +
-    #                                      scheduling + control_flow dominate).
-    #   - system-tests-direct (sibling)  : device_batch on ops + cross_core (cheap
-    #                                      compiles) + all the direct-device
-    #                                      (mechanism B) + DFX steps.
-    # Measured on run 29468368196: this heavy batched shard ≈ 404s vs the light
-    # ops/cross_core shard ≈ 80s — ops/cross_core have MANY tests but cheap
-    # compiles, so the direct + DFX tail (~268s) is paired with them, not here.
-    # Coverage is preserved: heavy dirs ∪ ops/cross_core = the original batched
-    # scope, with no overlap (this shard --ignore's ops/cross_core). Both jobs do
-    # their own (ccache-shared) build; keep them in sync on setup and on the
-    # directory partition (re-check the balance if a heavy new dir is added).
-    #
-    # No container: compile + golden run card-free on this CPU host, and each
-    # case's device run borrows an NPU from the host-level `task-submit --device
-    # auto` queue (mechanism A; --execute-via-task-submit). The job therefore
-    # holds no card and is no longer pinned to a single-device runner. Host setup
-    # mirrors dist-system-tests (conda py310 + per-job venv + activate.sh) so the
-    # CI job and the task-submit child share one filesystem / absolute path —
-    # the compiled .o/.so in the precompile cache_dir are readable by the child
-    # with no path translation.
+    # Unified two-phase A2/A3 onboard system tests (Shard A + isolated-process):
+    #   - st-a2a3-shard-a  : examples + harness + runtime (excluding ops/cross_core/
+    #                        kernel/vpto), combining card-free 16-worker Stage 1
+    #                        preparation with a persistent Stage 2 device worker
+    #                        (covering @st.cases, direct @pl.jit, and @pytest.mark.dfx).
+    #   - st-a2a3-isolated : process-isolated runtime suites (--forked: graph
+    #                        execution, cross-process persistent cache, multi-orch L2).
+    # Paired against `system-tests-direct` (st-a2a3-shard-b + st-a2a3-torch-npu +
+    # two-rank KERNEL SHMEM) so both jobs balance to ~16-18m without overlapping.
     #
     # Checkout / install happen under ./st-checkout so they don't collide with
     # other jobs' workspaces.
@@ -880,46 +834,21 @@ jobs:
           # conda, and a job is reverted by deleting this one line.
           toolchain: bundle
 
-      - name: Test system tests (batched shard A — heavy dirs, all but ops/cross_core)
+      - name: Run A2/A3 system tests (Shard A)
+        timeout-minutes: 45
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: st-checkout
+          suite: st-a2a3-shard-a
+          task-submit-device: runner
+
+      - name: Run A2/A3 isolated-process system tests
         timeout-minutes: 30
-        # Mechanism A: compile + golden run card-free in the precompile pool;
-        # each case's device run borrows an NPU via `task-submit --device auto`
-        # (--execute-via-task-submit). No --device: the harness no longer owns a
-        # card. cache_dir auto-lands under the repo's build_output (host-visible
-        # to the task-submit child), cleaned at session end.
-        #
-        # SHARD A = the HEAVY batched dirs: device_batch on every dir EXCEPT
-        # ops + cross_core (which are the cheap-compile shard, run in
-        # `system-tests-direct`), plus the standing exclusions — distributed
-        # (own multi-card job), codegen (own CPU --codegen-only job), and
-        # test_dump_tag (its own --dump-args DFX step in the sibling job). The two
-        # shards --ignore each other's dirs so no batched test runs twice.
-        run: |
-          source activate.sh
-          # TEST MODE: --task-submit-device pins EVERY device run (batched + the
-          # undiscovered-case tail) to this runner's card (DEVICE_ID) through
-          # task-submit's per-card lock. FLIP TO PROD: cpu runner, drop
-          # --task-submit-device, use --device auto (borrow any free card).
-          # DEVICE_ID must be non-empty, else task-submit would auto-borrow a
-          # host card this runner does not own (halMemCtl EACCES).
-          echo "[device] DEVICE_ID=$DEVICE_ID"
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          # `-m device_batch` (auto-applied to tests using test_runner.run):
-          # compile + golden card-free, device run BATCHED via task-submit. The
-          # `not device_batch` (direct @pl.jit / config=test_config) tests for
-          # ALL dirs run in the `system-tests-direct` job.
-          #
-          # `not dfx` because DFX-marked tests collect runtime diagnostic
-          # artifacts and run in the dedicated DFX steps of `system-tests-direct`.
-          python -m pytest tests/st -v -m "device_batch and not dfx and not multi_card" \
-            --ignore=tests/st/distributed \
-            --ignore=tests/st/codegen \
-            --ignore=tests/st/runtime/ops \
-            --ignore=tests/st/runtime/cross_core \
-            --ignore=tests/st/runtime/framework_and_models/test_dump_tag.py \
-            --precompile-workers=32 --strict-case-discovery \
-            --execute-via-task-submit --execute-batch-size=64 \
-            --task-queue-timeout=1800 --task-max-time=600 --task-submit-device="$DEVICE_ID"
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: st-checkout
+          suite: st-a2a3-isolated
+          task-submit-device: runner
 
       - name: Kill orphaned task-submit tasks
         if: always()
@@ -928,23 +857,11 @@ jobs:
           checkout-path: st-checkout
 
   system-tests-direct:
-    # The complement of `system-tests`, sized to balance it:
-    #   1. Batched shard B (mechanism A): device_batch on the LIGHT dirs — only
-    #      runtime/ops + runtime/cross_core. These have many tests but cheap
-    #      compiles (~80s measured vs ~404s for the heavy dirs in `system-tests`),
-    #      so they are paired here with the direct + DFX tail.
-    #   2. Direct-device (mechanism B): `-m 'not device_batch and not multi_card'` over ALL of
-    #      tests/st (the in-process @pl.jit / config=test_config tests, including
-    #      the direct tests under the heavy dirs that `system-tests` skips).
-    #   3. DFX steps: paged-attention / multi-orch L2 / swimlane / dump-args.
-    # Balance (run 29468368196): heavy batched ≈ 404s alone in `system-tests`;
-    # here ≈ 80s batched + ~168s direct + ~100s DFX ≈ 348s, so the two jobs finish
-    # within ~1 min of each other. Setup is identical to `system-tests` (same
-    # composite action, same env) — keep the two in sync, including the shard
-    # partition (ops/cross_core here must be exactly the dirs `system-tests`
-    # --ignore's). This job checks out under ./st-direct-checkout so it never
-    # collides with system-tests' ./st-checkout on the shared self-hosted host,
-    # and cleans up its own orphaned task-submit tasks.
+    # Balanced complement of `system-tests` (with cached `pypto._torch_npu`):
+    #   1. st-a2a3-shard-b   : runtime/ops + runtime/cross_core + paged_attention
+    #                          (16-worker card-free prepare + 1-card xdist worker).
+    #   2. st-a2a3-torch-npu : runtime/kernel Torch-NPU eager, capture, and interop.
+    #   3. Two-rank KERNEL SHMEM (TMR and HBG, eager and graph replay).
     #
     # Lint gate (see the lint-gate job) — never claim an NPU slot for a tree
     # that doesn't lint. `toolchain` is ungated and runs alongside the gate.
@@ -1019,203 +936,23 @@ jobs:
           pip-cache-name: pip-st-direct
           pto-isa-commit: ${{ needs.toolchain.outputs.pto_isa_commit }}
           runtime-targets: build_package_a2a3;build_package_sim
+          with-torch-npu: 'true'
 
-      - name: Test system tests (batched shard B — ops + cross_core, cheap compiles)
+      - name: Run A2/A3 system tests (Shard B)
+        timeout-minutes: 45
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: st-direct-checkout
+          suite: st-a2a3-shard-b
+          task-submit-device: runner
+
+      - name: Run A2/A3 Torch-NPU kernel suite
         timeout-minutes: 30
-        # Mechanism A, complement of system-tests' heavy shard: device_batch on
-        # ONLY runtime/ops + runtime/cross_core (the cheap-compile dirs, ~80s
-        # measured). The heavy dirs run in `system-tests`. Selecting by directory
-        # (not by --ignore of everything else) keeps this list short and explicit;
-        # `system-tests` --ignore's these two dirs so nothing double-runs. Neither
-        # dir contains distributed/codegen/dump_tag, so no --ignore is needed here.
-        # Same precompile/task-submit flags as the heavy shard.
-        run: |
-          source activate.sh
-          echo "[device] DEVICE_ID=$DEVICE_ID"
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          python -m pytest tests/st/runtime/ops tests/st/runtime/cross_core \
-            -v -m device_batch \
-            --precompile-workers=32 --strict-case-discovery \
-            --execute-via-task-submit --execute-batch-size=64 \
-            --task-queue-timeout=1800 --task-max-time=600 --task-submit-device="$DEVICE_ID"
-
-      - name: Test direct-device (mechanism B — one card, in-process)
-        timeout-minutes: 30
-        # ALL `-m 'not device_batch and not multi_card'` tests across tests/st (both shards' dirs):
-        # direct @pl.jit kernel calls / config=test_config (and no-fixture device
-        # tests), which execute the device synchronously in-process and cannot be
-        # batched. Wrap them whole in ONE task-submit card session and run
-        # in-process on the borrowed card (--device=$TASK_DEVICE, no
-        # --execute-via-task-submit): one device init for the step, pytest's native
-        # full capture on failure. Selection is by marker, so mixed files split
-        # per-test and new tests need no edit. swimlane is --ignore'd here — it runs
-        # in its own flagged step. (paged_attention has its own step below — passing
-        # it as an explicit path here collapses pytest's dir collection.)
-        # test_graph_execution is --ignore'd for a different reason: a ChipWorker
-        # binds one (platform, device_id, runtime), and that file mixes
-        # host_build_graph cases with a default-runtime A/B twin. Two runtimes in
-        # one process poison the shared lane — the first Graph test failed 507018
-        # and took the rest of the step's tests with it — so it runs --forked
-        # below, one process per test.
-        run: |
-          source activate.sh
-          echo "[device] DEVICE_ID=$DEVICE_ID"
-          test -n "$DEVICE_ID" || { echo "DEVICE_ID is empty in the runner env"; exit 1; }
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest \
-              tests/st -v -m 'not device_batch and not multi_card' \
-              --ignore=tests/st/distributed \
-              --ignore=tests/st/codegen \
-              --ignore=tests/st/runtime/framework_and_models/test_perf_swimlane.py \
-              --ignore=tests/st/runtime/framework_and_models/test_graph_execution.py \
-              --ignore=tests/st/runtime/kernel/test_torch_eager.py \
-              --ignore=tests/st/runtime/kernel/test_torch_capture.py \
-              --ignore=tests/st/runtime/kernel/test_torch_interop.py \
-              --deselect=tests/st/runtime/framework_and_models/test_jit.py::TestJITExecution::test_persistent_cache_across_processes \
-              --device=\$TASK_DEVICE --platform=a2a3"
-
-      - name: Test persistent cache across processes (isolated pytest invocation)
-        # The parent must never have initialized the card: earlier direct tests
-        # retain process-level device state even after Worker.close(), so spawned
-        # consumers cannot map registers (halMemCtl EACCES). A per-test fork does
-        # not release that parent's state. Cover both READY reuse and startup-hook
-        # bypass with the test's explicit, isolated PTOAS interpreter setup.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest \
-              tests/st/runtime/framework_and_models/test_jit.py::TestJITExecution::test_persistent_cache_across_processes \
-              -v --device=\$TASK_DEVICE --platform=a2a3"
-
-      - name: Test paged-attention codegen (numeric compare, in device env)
-        # tests/st/codegen runs device-free in the CPU codegen-tests job, but this
-        # one file's numeric golden compare is unstable on a CPU torch/BLAS build,
-        # so it runs here in the device job's environment. Own step (in-process
-        # via task-submit) because it lives under the --ignore'd tests/st/codegen.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest \
-              tests/st/codegen/torch/test_torch_codegen_paged_attention.py \
-              -v --device=\$TASK_DEVICE --platform=a2a3"
-
-      - name: Test multi-orch L2 (isolated pytest invocation)
-        # Mechanism B: a single forked pytest wrapped whole in task-submit (no
-        # precompile pipeline here). A ``Worker(level=2)`` session leaves runtime
-        # state that poisons the next ``Worker(level=3)`` init in the same
-        # process, so this file runs in its own pytest invocation.
-        timeout-minutes: 5
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest tests/st/distributed/test_l2_multi_orch.py -v --device=\$TASK_DEVICE"
-
-      - name: Test swimlane output
-        # --precompile-workers is what gives these tests an artifact directory at
-        # all: they read the record through `case_run.dfx(...)`, which resolves
-        # inside the case's own work_dir, and conftest returns early -- no pool,
-        # no work_dir -- when the flag is absent.
-        #
-        # No --forked, which it used to pass: a forked child cannot resolve the
-        # parent's compile futures, and the step hung until the 900s task cap
-        # when the two were combined. Unforked it is 4 passed in 11s.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest tests/st/runtime/framework_and_models/test_perf_swimlane.py -v --device=\$TASK_DEVICE --platform=a2a3 --enable-chip-swimlane --precompile-workers=8"
-
-      - name: Test scheduling swimlane assertions
-        # The 35 swimlane assertions under runtime/scheduling had never run: they
-        # gate on `--enable-chip-swimlane`, which CI passed only to
-        # test_perf_swimlane.py, so every one of them skipped in the batched
-        # shard. Selected by the `dfx` marker rather than by path, so the
-        # correctness cases sharing these files are not re-run here.
-        #
-        # --precompile-workers, and no --forked, for the reasons on the two steps
-        # above: each test reads its record through `case_run.dfx(...)`, which
-        # needs the pool to have published a work_dir, and several tests sharing
-        # one declared case then share its single device run.
-        #
-        # --device-num 2 because the device-pool path runs one case per card in
-        # --device. Measured on a2a3 over these 19 cases: 122s on one card, 66s
-        # on two, 35s on four. Two is the setting, not four: the extra 31s does
-        # not justify holding four of a shared pool's cards for the length of
-        # this step. Concurrency here was unreachable until the pre-submitter,
-        # and unsafe until the device-init lock in pypto.runtime.worker.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1200 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest \
-              tests/st/runtime/scheduling -v -m dfx \
-              --device=\$TASK_DEVICE --platform=a2a3 --enable-chip-swimlane \
-              --precompile-workers=8 --strict-case-discovery"
-
-      - name: Test Graph record-and-replay (one process per test)
-        # --forked because a ChipWorker binds one (platform, device_id, runtime):
-        # the host_build_graph cases and the default-runtime A/B twin in this file
-        # cannot share a process.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest tests/st/runtime/framework_and_models/test_graph_execution.py -v --device=\$TASK_DEVICE --platform=a2a3 --forked"
-
-      - name: Test dump-args output
-        # No pool and --forked, unlike the swimlane steps: this file's cases stay
-        # fixture-driven (see TestSubmitDumpsManifest's inline_case marker), and
-        # --forked is what keeps TestDumpTagManifest's module fixture in a
-        # process of its own.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 600 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && python -m pytest tests/st/runtime/framework_and_models/test_dump_tag.py -v --device=\$TASK_DEVICE --platform=a2a3 --dump-args --forked"
-
-      - name: Test Torch kernel NPU execution (isolated pytest invocation)
-        # Install torch-npu and build the optional _torch_npu adapter after all
-        # non-Torch-NPU steps so it cannot affect earlier tests. Keep the parent
-        # pytest process device-free for eager and capture child processes, then
-        # run interop in a separate pytest invocation on the same card.
-        timeout-minutes: 30
-        run: |
-          set -euo pipefail
-          source activate.sh
-          TORCH_VER="$(python -c 'import importlib.metadata as m; print(m.version("torch"))')"
-          if command -v uv >/dev/null 2>&1; then
-            uv pip install \
-              --extra-index-url https://download.pytorch.org/whl/cpu \
-              --index-strategy unsafe-best-match \
-              "torch==${TORCH_VER}" 'torch-npu==2.10.0.post2'
-          else
-            pip install \
-              --extra-index-url https://download.pytorch.org/whl/cpu \
-              "torch==${TORCH_VER}" 'torch-npu==2.10.0.post2'
-          fi
-          PYPTO_PKG_DIR="$(python -c 'import pathlib, pypto; print(pathlib.Path(pypto.__file__).resolve().parent)')"
-          NANOBIND_CMAKE_DIR="$(python -m nanobind --cmake_dir)"
-          rm -rf build-torch-npu python/pypto/_torch_npu*.so
-          cmake -S . -B build-torch-npu -G Ninja \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DPYPTO_DEBUG_INFO_LEVEL=1 \
-            -DPYPTO_BUILD_TORCH_NPU=ON \
-            -DPython_EXECUTABLE="$(command -v python)" \
-            -Dnanobind_DIR="$NANOBIND_CMAKE_DIR"
-          cmake --build build-torch-npu --target _torch_npu --parallel 16
-          cp -f python/pypto/_torch_npu*.so "$PYPTO_PKG_DIR/"
-          rm -rf build-torch-npu python/pypto/_torch_npu*.so
-          python -c '
-          import torch, torch_npu, pypto._torch_npu
-          assert torch.__version__.startswith("2.10.0"), torch.__version__
-          assert torch_npu.__version__.startswith("2.10.0.post2"), torch_npu.__version__
-          print("torch_npu adapter OK:", torch.__version__, torch_npu.__version__, pypto._torch_npu.__file__)
-          '
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --run "cd $GITHUB_WORKSPACE/st-direct-checkout && source activate.sh && \
-              python -m pytest \
-                tests/st/runtime/kernel/test_torch_eager.py \
-                tests/st/runtime/kernel/test_torch_capture.py \
-                -v -rs --device=\$TASK_DEVICE --platform=a2a3 && \
-              python -m pytest \
-                tests/st/runtime/kernel/test_torch_interop.py \
-                -v -rs --device=\$TASK_DEVICE --platform=a2a3"
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: st-direct-checkout
+          suite: st-a2a3-torch-npu
+          task-submit-device: runner
 
       - name: Checkout CANN SHMEM for the Torch symmetric-memory backend
         uses: actions/checkout@v4
@@ -1359,56 +1096,21 @@ jobs:
           unset-ring: 'true'
           runtime-targets: build_package_a2a3;build_package_sim
 
-      - name: Test distributed system tests
-        # task-submit --timeout is the total wait for queueing plus execution;
-        # allow 90 minutes while --max-time still caps device execution at 30m.
-        # Give the Actions step another five minutes so the client can report
-        # its timeout and clean up before the runner cancels the step.
+      - name: Run A2/A3 distributed system tests
         timeout-minutes: 95
-        # Mechanism B (multi-card): borrow 4 NPUs via `task-submit --device auto
-        # --device-num 4` for the whole pytest run; $TASK_DEVICE is the lent set
-        # (comma-separated), passed to --device. The job no longer pins an
-        # npu-2-device runner. activate.sh already unset PTO2_RING_* (they break
-        # HCCL); task-submit preserves that env into the child.
-        #
-        # Most of a distributed test is card-free compilation, so the dist
-        # conftest installs a lock that serializes only the device phase: while
-        # one worker drives the cards the others compile. Measured on an a2a3
-        # pair, identical results at every width -- 669s serial, 377s at -n 3,
-        # where a worker is on the cards for ~95% of the wall clock and a fourth
-        # would have nothing left to overlap.
-        #
-        # `--device-group-size 2` then splits the four cards into two such lanes
-        # and deals the six workers between them, three each. The lock is named
-        # after the cards it protects, so the lanes never wait on each other.
-        # Two lanes measured 247s and three 165s against 377s for one -- 76%
-        # efficiency at both widths, so the loss is the lane count, not something
-        # that compounds. Card *time* barely moves (753 -> 833 card-seconds at
-        # two lanes): a lane returns its cards as it finishes, so this is the
-        # same work in half the wall clock, not more work.
-        #
-        # xdist's default `--dist load` is left alone: no fixture here is scoped
-        # wider than a test, it measured 377s against `--dist loadfile`'s 388s,
-        # and dealing tests to whichever worker is free is what keeps the lanes
-        # balanced -- splitting the suite by hand cost 25% to imbalance at both
-        # two and three ways.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 4 --timeout 5400 --max-time 1800 \
-            --run "cd $GITHUB_WORKSPACE/dist-checkout && source activate.sh && python -m pytest tests/st/distributed -v -n 6 --device-group-size 2 --device=\$TASK_DEVICE --ignore=tests/st/distributed/test_l2_multi_orch.py"
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: dist-checkout
+          suite: st-a2a3-dist
+          task-submit-device: runner
 
-      - name: Test multi-card cases outside tests/st/distributed
-        # Multi-card used to be selected by directory, so a test needing two
-        # cards anywhere else was collected by a single-card step and skipped
-        # itself from the body. `@pytest.mark.multi_card(n)` makes the
-        # requirement selectable, and this step is where those tests get the
-        # cards: test_benchmark_l3_surfaces_per_rank_timing had never once run.
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 900 \
-            --run "cd $GITHUB_WORKSPACE/dist-checkout && source activate.sh && python -m pytest \
-              tests/st -v -m multi_card --ignore=tests/st/distributed \
-              --device=\$TASK_DEVICE --platform=a2a3"
+      - name: Run A2/A3 multi-card system tests
+        timeout-minutes: 30
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: dist-checkout
+          suite: st-a2a3-multicard
+          task-submit-device: runner
 
       - name: Kill orphaned task-submit tasks
         if: always()
@@ -1605,82 +1307,37 @@ jobs:
           pto-isa-commit: ${{ needs.toolchain.outputs.pto_isa_commit }}
           runtime-targets: build_package_a2a3;build_package_sim
 
-      - name: Clone pypto-lib (Qwen3-14B + DeepSeek-V4-Flash models)
-        # $GITHUB_WORKSPACE/pypto-lib is a sibling of lib-checkout, so
-        # actions/checkout won't clean it on a persistent self-hosted runner — a
-        # leftover dir from a previous run makes `git clone` fail with
-        # "destination path already exists". Remove it first (mirrors daily_ci).
+      - name: Clone pypto-lib
         run: |
-          rm -rf "$GITHUB_WORKSPACE/pypto-lib"
-          git clone --depth 1 https://github.com/hw-native-sys/pypto-lib.git "$GITHUB_WORKSPACE/pypto-lib"
+          rm -rf build/pypto-lib
+          git clone --depth 1 https://github.com/hw-native-sys/pypto-lib.git build/pypto-lib
 
-      # Each model run borrows its cards via task-submit for the whole `python ...`
-      # invocation (compile + run). task-submit propagates the inner exit code,
-      # so a model crash fails the step. $TASK_DEVICE identifies the allocated devices.
-      #
-      # HOW MANY CARDS. pypto-lib states each model's requirement in the model
-      # file itself, as a `# ci: devices=N` marker on its own line, and the
-      # --device-num below must match it. Qwen3-14B decode and prefill each use
-      # one card. MTP prefill_csa and DSpark decode_hca, decode_moe, and prefill_swa
-      # each use two cards. This job clones pypto-lib main, so check the marker
-      # if a model reports a device count mismatch.
-      - name: Run pypto-lib Qwen3-14B decode example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
+      # Declarative model execution (`tests/ci/pypto_lib_models.json`): validates
+      # each script's `# ci: devices=N` header, runs via task-submit, and emits a
+      # standardized report bundle (`junit.xml` + `timings.json`). Qwen3-14B
+      # decode L2-swimlane perf monitoring stays in daily_ci.yml `qwen3-perf`.
+      - name: Run configured pypto-lib models
+        id: models
         run: |
           source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/qwen3_14b/decode_fwd.py -p a2a3 -d \$TASK_DEVICE"
+          echo "[device] DEVICE_ID=${DEVICE_ID:-}"
+          test -n "${DEVICE_ID:-}" || { echo "::error::DEVICE_ID is empty in the runner env"; exit 1; }
+          python -m tests.ci.run_pypto_lib_models \
+            --pypto-lib-dir build/pypto-lib \
+            --output-dir build/ci/pypto-lib-models \
+            --platform a2a3 \
+            --task-submit-device "$DEVICE_ID"
 
-      # Prefill exercises the dynamic-shape host path that decode does not: its
-      # token axis is a `pl.dynamic()` symbol, the per-layer temp is sized from
-      # `pl.tensor.dim(...)`, and the layer result is reassigned to the same
-      # loop-carried var. Regressions in cross-function dynamic-shape typing
-      # surface here (and only here) before they reach pypto-serving.
-      - name: Run pypto-lib Qwen3-14B prefill example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/qwen3_14b/prefill_fwd.py -p a2a3 -d \$TASK_DEVICE"
-
-      # NOTE: Qwen3-14B decode performance monitoring (L2-swimlane makespan +
-      # perf_guard) lives in the daily_ci.yml `qwen3-perf` job, not here. Per-PR
-      # CI only checks functional correctness; perf is noisy (~8.5% jitter) and
-      # is sampled daily with multiple runs averaged to keep the signal stable.
-
-      - name: Run pypto-lib DeepSeek-V4-Flash prefill_csa example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/deepseek_v4_flash_mtp/prefill_csa.py -p a2a3 -d \$TASK_DEVICE"
-
-      - name: Run pypto-lib DeepSeek-V4-Flash DSpark decode_hca example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/deepseek_v4_flash_dspark/decode_hca.py -p a2a3 -d \$TASK_DEVICE"
-
-      - name: Run pypto-lib DeepSeek-V4-Flash DSpark decode_moe example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/deepseek_v4_flash_dspark/decode_moe.py -p a2a3 -d \$TASK_DEVICE"
-
-      - name: Run pypto-lib DeepSeek-V4-Flash DSpark prefill_swa example
-        env:
-          PYTHONPATH: ${{ github.workspace }}/pypto-lib
-        run: |
-          source activate.sh
-          task-submit --device "$DEVICE_ID" --device-num 2 --timeout 3600 --max-time 1800 \
-            --run "source $GITHUB_WORKSPACE/lib-checkout/activate.sh && cd $GITHUB_WORKSPACE/pypto-lib && python models/deepseek_v4_flash_dspark/prefill_swa.py -p a2a3 -d \$TASK_DEVICE"
+      - name: Upload pypto-lib model report bundle
+        if: always() && (steps.models.outcome == 'success' || steps.models.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-suite-pypto-lib-models
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            lib-checkout/build/ci/pypto-lib-models/junit.xml
+            lib-checkout/build/ci/pypto-lib-models/timings.json
 
       - name: Kill orphaned task-submit tasks
         if: always()
@@ -1822,21 +1479,6 @@ jobs:
       run:
         working-directory: a5-checkout
     env:
-      A5_DEVICE_WORKERS: 4
-      A5_TEST_PATHS: |-
-        tests/st/runtime/cross_core/test_cross_core.py
-        tests/st/runtime/cross_core/test_w2_fp4_nz_mx_scale.py
-        tests/st/runtime/ops/test_matmul.py::test_fp32_matmul_clears_inherited_hf32
-        tests/st/runtime/ops/test_rsqrt.py::test_a5_rsqrt_precision_ulp
-        tests/st/runtime/ops/test_gemv_a5.py
-        tests/st/runtime/ops/test_matmul_fp8_mixed.py
-        tests/st/runtime/ops/test_matmul_mx.py
-        tests/st/runtime/ops/test_fp4.py::test_direct_fp4_to_fp8_all_patterns
-        tests/st/runtime/ops/test_quant_mx.py
-        tests/st/runtime/ops/test_quantized_matmul_mx.py
-        tests/st/runtime/vpto
-      # All selected operator tests plus the persistent VF and extended register cases.
-      A5_TEST_FILTER: "not vpto or persistent or test_reg_extended_onboard"
       OMP_NUM_THREADS: 1
       PTOAS_ROOT: ${{ github.workspace }}/a5-checkout/ptoas-bin
       PTOAS_VERSION: ${{ needs.toolchain.outputs.ptoas_version }}
@@ -1880,70 +1522,14 @@ jobs:
           # bundle and carries no conda env, so this is not optional here.
           toolchain: bundle
 
-      - name: Prepare A5 programs and golden data
-        id: prepare
-        shell: bash
-        env:
-          PYPTO_TEST_JOBS: 16
-          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-        run: |
-          source activate.sh
-          mkdir -p build
-          output=$(mktemp -d "$PWD/build/onboard-a5.XXXXXX")
-          mkdir "$output/vf" "$output/reg"
-          echo "artifacts=$output" >> "$GITHUB_OUTPUT"
-          mapfile -t cases <<< "$A5_TEST_PATHS"
-          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery --collect-only -q \
-            --prepared-cases="$output/cases" --precompile-workers="$PYPTO_TEST_JOBS"
-
-      - name: Build extended register ST artifacts
-        id: reg-extended-build
-        env:
-          OUTPUT: ${{ steps.prepare.outputs.artifacts }}
-          TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
-          PYPTO_SKIP_RUNTIME_PIN_CHECK: "0"
-        shell: bash
-        run: |
-          source activate.sh
-          python tests/st/runtime/vpto/test_reg_extended_onboard.py --build "$OUTPUT/reg" 2>&1 | tee "$OUTPUT/reg/build.log"
-
-      - name: Run A5 onboard tests
-        id: onboard
-        shell: bash
-        env:
-          OUTPUT: ${{ steps.prepare.outputs.artifacts }}
+      - name: Run A5 onboard suite
         timeout-minutes: 125
-        run: |
-          source activate.sh
-          export PYPTO_RUN_VPTO_ONBOARD=1 PYPTO_VPTO_TIMEOUT=900 PYPTO_SKIP_RUNTIME_PIN_CHECK=0
-          export PYPTO_VPTO_RUNTIME_OUTPUT="$OUTPUT/vf" PYPTO_REG_EXTENDED_ARTIFACTS="$OUTPUT/reg"
-          export TORCH_DEVICE_BACKEND_AUTOLOAD=0
-          mapfile -t cases <<< "$A5_TEST_PATHS"
-          status=0
-          python -m pytest "${cases[@]}" -k "$A5_TEST_FILTER" --platform=a5 --strict-case-discovery -v --forked \
-            --durations=10 --prepared-cases="$OUTPUT/cases" --device-workers="$A5_DEVICE_WORKERS" \
-            --task-queue-timeout=7200 --task-max-time=3600 \
-            --junitxml="$OUTPUT/vf/junit.xml" 2>&1 | tee "$OUTPUT/vf/task-submit.log" "$OUTPUT/reg/task-submit.log" || status=$?
-          if [[ -f $OUTPUT/vf/junit.xml ]]; then cp "$OUTPUT/vf/junit.xml" "$OUTPUT/reg/junit.xml"; fi
-          exit "$status"
-
-      - name: Upload VF A5 results
-        if: always() && (steps.onboard.outcome == 'success' || steps.onboard.outcome == 'failure')
-        uses: actions/upload-artifact@v4
+        uses: ./.github/actions/run-ci-suite
         with:
-          name: vf-a5-results
-          path: ${{ steps.prepare.outputs.artifacts }}/vf
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload extended register A5 results
-        if: always() && (steps.reg-extended-build.outcome == 'success' || steps.reg-extended-build.outcome == 'failure')
-        uses: actions/upload-artifact@v4
-        with:
-          name: reg-extended-a5-results
-          path: ${{ steps.prepare.outputs.artifacts }}/reg
-          if-no-files-found: error
-          retention-days: 14
+          checkout-path: a5-checkout
+          suite: st-a5-onboard
+          task-submit-device: auto
+          retention-days: '14'
 
       - name: Kill orphaned task-submit tasks
         if: always()
@@ -1999,149 +1585,29 @@ jobs:
           pto-isa-commit: ${{ needs.toolchain.outputs.pto_isa_commit }}
           runtime-targets: build_package_sim
 
-      - name: Test PTOAS compilation regressions
-        # Reuse the pinned compiler above. Missing or incompatible PTOAS must
-        # fail this step instead of skipping the native compilation assertions.
-        run: |
-          source activate.sh
-          # Exported PTOAS LLVM IR uses LLVM 15+ opaque pointers (`ptr`). Prefer a
-          # modern host clang >= 15 when present; on older distro hosts whose
-          # /usr/bin/clang predates opaque pointers (e.g. HCE 2.0 LLVM 12), mirror
-          # the former container image (no clang on PATH) so optional host-clang
-          # execution skips cleanly rather than failing to parse `ptr`.
-          export PATH="$(python - <<'PY'
-          import ctypes, glob, os, shlex, shutil, subprocess, tempfile
-          from pathlib import Path
-          ir = (
-              "define void @f(ptr %p) {\n"
-              "  %v = load i32, ptr %p\n"
-              "  store i32 %v, ptr %p\n"
-              "  ret void\n"
-              "}\n"
-          )
-          def works_end_to_end(exe: str) -> bool:
-              with tempfile.TemporaryDirectory() as td:
-                  ll, so = os.path.join(td, "p.ll"), os.path.join(td, "p.so")
-                  Path(ll).write_text(ir)
-                  res = subprocess.run(
-                      [exe, "-shared", "-fPIC", "-O2", ll, "-o", so],
-                      text=True, capture_output=True, check=False,
-                  )
-                  if res.returncode != 0:
-                      return False
-                  try:
-                      fn = ctypes.CDLL(so).f
-                      val = ctypes.c_int32(42)
-                      fn(ctypes.byref(val))
-                      return val.value == 42
-                  except OSError:
-                      return False
-          cur = shutil.which("clang")
-          if cur and works_end_to_end(cur):
-              print(os.environ["PATH"])
-              raise SystemExit(0)
-          candidates = [shutil.which(f"clang-{v}") for v in range(21, 14, -1)]
-          for tidy in ("clang-tidy-18", "clang-tidy"):
-              found = shutil.which(tidy)
-              if found:
-                  candidates.append(os.path.join(os.path.dirname(os.path.realpath(found)), "clang"))
-          for pat in ("/usr/lib/llvm-*/bin/clang", "/usr/local/*llvm*/bin/clang", "/opt/*llvm*/bin/clang"):
-              candidates.extend(sorted(glob.glob(pat), reverse=True))
-          conda = os.environ.get("CONDA_ROOT", "")
-          if conda:
-              candidates.extend([os.path.join(conda, "bin/clang"), *glob.glob(os.path.join(conda, "envs/*/bin/clang"))])
-          for cand in dict.fromkeys(candidates):
-              if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-                  wrap_dir = tempfile.mkdtemp(prefix="pypto-clang-wrap-", dir=os.environ.get("RUNNER_TEMP") or None)
-                  wrap = os.path.join(wrap_dir, "clang")
-                  Path(wrap).write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(cand)} "$@"\n')
-                  os.chmod(wrap, 0o755)
-                  if works_end_to_end(wrap):
-                      print(f"{wrap_dir}:{os.environ['PATH']}")
-                      raise SystemExit(0)
-                  shutil.rmtree(wrap_dir, ignore_errors=True)
-          if not cur:
-              print(os.environ["PATH"])
-              raise SystemExit(0)
-          bad_real = os.path.realpath(os.path.dirname(cur))
-          shim_dir = tempfile.mkdtemp(prefix="pypto-no-legacy-clang-", dir=os.environ.get("RUNNER_TEMP") or None)
-          for entry in os.listdir(bad_real):
-              if entry != "clang":
-                  os.symlink(os.path.join(bad_real, entry), os.path.join(shim_dir, entry))
-          parts = [shim_dir if p and os.path.realpath(p) == bad_real else p for p in os.environ["PATH"].split(":")]
-          print(":".join(dict.fromkeys(p for p in parts if p)))
-          PY
-          )"
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/ut/codegen/ --require-ptoas -m ptoas_compile -n 16 \
-            -p pytest_ci_progress --tb=short -rfE
+      - name: Run PTOAS compilation unit suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: a5sim-checkout
+          suite: ut-ptoas
 
-      - name: Test CPU simulator target admission
-        # The unit-test job lacks Simpler. Require both optional prerequisites
-        # here so all four architecture/core cases run instead of skipping.
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -c "import simpler_setup"
-          g++-15 --version
-          python -m pytest tests/ut/runtime/test_cpu_sim_target.py -n 16 \
-            -p pytest_ci_progress --tb=short -rfE
+      - name: Run CPU simulator admission and PTOAS view suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: a5sim-checkout
+          suite: ut-ptoas-sim
 
-      - name: Test fillpad_inplace numerical correctness with PTOAS
-        # The default ST planner is PYPTO. Select PTOAS explicitly to exercise
-        # shared views and compare both valid and padded rows with the golden.
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/st/runtime/ops/test_fillpad_inplace.py \
-            --memory-planner=ptoas --platform=a2a3sim,a5sim -n 16 --forked \
-            -p pytest_ci_progress --tb=short -rfE
+      - name: Run dual-arch simulator suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: a5sim-checkout
+          suite: st-sim
 
-      - name: Test A5 system tests (simulator)
-        # TestMscatter is deselected: the a5 simulator compiles incore kernels
-        # against the runtime's bundled pto-isa, which still clones from the
-        # stale PTO-ISA/pto-isa mirror (lacks pto::Coalesce) until the runtime
-        # submodule is bumped past simpler #806. Re-enable once that lands.
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest \
-            tests/st/runtime/ops/test_assemble.py \
-            tests/st/runtime/ops/test_gather.py \
-            tests/st/runtime/ops/test_gatherb.py \
-            tests/st/runtime/ops/test_mscatter.py \
-            tests/st/runtime/ops/test_prelu.py \
-            tests/st/runtime/ops/test_random.py \
-            tests/st/runtime/ops/test_sels.py \
-            tests/st/runtime/ops/test_tri.py \
-            tests/st/runtime/framework_and_models/test_qwen3_decode_scope3_mixed.py \
-            tests/st/runtime/control_flow/test_dyn_orch_shape.py::TestDynOrchShapeOperations::test_dyn_orch_paged_attention \
-            -n 16 -p pytest_ci_progress --tb=short -rfE \
-            --platform=a5sim --forked -k "not TestMscatter"
-
-      - name: Test cast scratch planning and A2A3 numerical results
-        # This job installs PTOAS, so the codegen matrix also assembles both backends.
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/ut/codegen/test_ptoas_planner_views.py -n 16 \
-            -p pytest_ci_progress --tb=short -rfE -k "tcvt_"
-          python -m pytest tests/st/runtime/ops/test_cast_saturation.py -n 16 \
-            -p pytest_ci_progress --tb=short -rfE --forked --platform=a2a3sim
-
-      - name: Test A5 cross-core system tests (simulator)
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
-            -p pytest_ci_progress --tb=short -rfE --forked --platform=a5sim
-
-      - name: Test A2A3 cross-core system tests (simulator)
-        run: |
-          source activate.sh
-          export PYTHONPATH="$PWD/.github/scripts${PYTHONPATH:+:$PYTHONPATH}"
-          python -m pytest tests/st/runtime/cross_core/test_cross_core.py -n 16 \
-            -p pytest_ci_progress --tb=short -rfE --forked --platform=a2a3sim
+      - name: Run A5 simulator suite
+        uses: ./.github/actions/run-ci-suite
+        with:
+          checkout-path: a5sim-checkout
+          suite: st-a5sim
 
   # Always run after all tests, including failed/skipped dependencies. A skipped
   # job counts as success to GitHub rulesets, so only this explicit validation

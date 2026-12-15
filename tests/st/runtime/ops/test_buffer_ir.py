@@ -74,7 +74,10 @@ _PLANNERS = (passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.DSA_RP, passes.Mem
 def test_public_buffer_arithmetic(case_run, request):
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is not None:
+    if (
+        request.config.getoption("--precompile-workers") is not None
+        or request.config.getoption("--prepared-cases") is not None
+    ):
         assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
         program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())
         assert isinstance(program, ir.Program)
@@ -156,7 +159,10 @@ class _MixedProgram:
 )
 def test_mixed_buffer_tile_manual_dependency(case_run, request):
     case_run.assert_passed()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return
     assert case_run.work_dir is not None
     receipt = case_run.work_dir / "buffer_ir.msgpack"
@@ -177,7 +183,10 @@ def _executed_native(case_run, request) -> str | None:
     """Native source of a recipe fixture, including its explicit selection receipt."""
     case_run.assert_passed()
     assert case_run.case.get_enable_buffer_ir()
-    if request.config.getoption("--precompile-workers") is None:
+    if (
+        request.config.getoption("--precompile-workers") is None
+        and request.config.getoption("--prepared-cases") is None
+    ):
         return None
     assert case_run.work_dir is not None, "Buffer case bypassed the precompile pipeline"
     program = ir.deserialize((case_run.work_dir / "buffer_ir.msgpack").read_bytes())

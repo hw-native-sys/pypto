@@ -28,12 +28,14 @@ The runtime-valued and LEFT_RIGHT narrowings are the other two no-carrier shapes
 they are covered by ``test_cross_core_split_parity.py``.
 """
 
+import dataclasses
 from typing import Any
 
 import pypto.language as pl
 import pytest
 import torch
 from harness.core.harness import DataType, PTOTestCase, TensorSpec
+from harness.core.test_runner import TestRunner
 
 ROWS, COLS = 16, 16
 SLOT = ROWS * COLS * 4
@@ -153,14 +155,15 @@ def test_static_narrowed_column_is_carried(test_runner, vr, vc, platform):
 
 @pytest.mark.platforms("a2a3")
 @pytest.mark.parametrize("platform", [pytest.param("a2a3", id="a2a3")])
-def test_per_lane_row_with_narrowed_column_is_rejected(test_runner, platform):
+def test_per_lane_row_with_narrowed_column_is_rejected(test_config, platform):
     """Both axes narrowed has no carrier: treshape rebuilds them from one type.
 
     The per-lane row extent rides on the TPOP valid_row operand; the narrowed
     column can only come back through ``pto.treshape``, which carries no operands
     and rewrites BOTH axes -- overwriting the row the lane needs.
     """
-    result = test_runner.run(_Case(8, 12, platform=platform))
+    runner = TestRunner(dataclasses.replace(test_config, codegen_only=True))
+    result = runner.run(_Case(8, 12, platform=platform))
 
     assert not result.passed, "a per-lane row beside a narrowed column must not compile"
     assert "narrowed column extent" in result.error, result.error

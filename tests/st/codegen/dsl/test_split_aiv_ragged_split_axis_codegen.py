@@ -29,8 +29,6 @@ Before this was handled, both shapes silently truncated BOTH lanes to
 """
 
 import re
-import shutil
-from pathlib import Path
 
 import pypto.language as pl
 import pytest
@@ -39,8 +37,6 @@ from pypto.language.parser.diagnostics import ParserSyntaxError
 torch = pytest.importorskip("torch")
 
 from pypto.runtime import RunConfig  # noqa: E402
-
-DUMP_DIR = Path(__file__).resolve().parents[4] / "build_output" / "split_aiv_ragged_split_axis"
 
 ROWS, COLS, K = 16, 256, 256
 HALF = ROWS // 2
@@ -168,31 +164,27 @@ def _pto_aiv(pto_text: str) -> str:
     return pto_text.split(f"func.func @{match.group(1)}(")[1].split("func.func")[0]
 
 
-_PTO_CACHE: dict[str, str] = {}
+@pytest.fixture(scope="module")
+def ragged_rows_pto(tmp_path_factory: pytest.TempPathFactory) -> str:
+    """Codegen-only .pto for `ragged_rows`, emitted once per worker and shared.
 
-
-def _ragged_rows_pto() -> str:
-    """Codegen-only .pto for `ragged_rows`, emitted once and shared.
+    The dump directory comes from ``tmp_path_factory`` so concurrent pytest-xdist
+    workers never share (or delete) one another's output.
 
     PTO codegen writes the .pto before the downstream kernel-compilation step
     (simpler_setup), which is absent in a codegen-only CI env, so a post-codegen
-    failure is captured rather than raised. The result is cached because a second
-    compile into the same directory tries to LOAD it as a built artifact.
+    failure is captured rather than raised.
     """
-    if "pto" in _PTO_CACHE:
-        return _PTO_CACHE["pto"]
-    if DUMP_DIR.exists():
-        shutil.rmtree(DUMP_DIR)
-    cfg = RunConfig(platform="a2a3", codegen_only=True, save_kernels=True, save_kernels_dir=str(DUMP_DIR))
+    dump_dir = tmp_path_factory.mktemp("split_aiv_ragged_split_axis")
+    cfg = RunConfig(platform="a2a3", codegen_only=True, save_kernels=True, save_kernels_dir=str(dump_dir))
     error: Exception | None = None
     try:
         ragged_rows.compile(*_ragged_rows_args(), config=cfg)
     except Exception as e:  # noqa: BLE001 - see docstring
         error = e
-    ptos = sorted(DUMP_DIR.rglob("*.pto"))
-    assert ptos, f"codegen emitted no .pto under {DUMP_DIR}; compile raised: {error!r}"
-    _PTO_CACHE["pto"] = ptos[0].read_text()
-    return _PTO_CACHE["pto"]
+    ptos = sorted(dump_dir.rglob("*.pto"))
+    assert ptos, f"codegen emitted no .pto under {dump_dir}; compile raised: {error!r}"
+    return ptos[0].read_text()
 
 
 def _ragged_rows_args():
@@ -217,29 +209,27 @@ def test_ragged_rows_localize_to_a_per_lane_extent():
     assert "valid_shape=[3," not in aiv, f"ceil(V/2) must not survive:\n{aiv}"
 
 
-def test_ragged_rows_transport_keeps_the_full_column_box():
+def test_ragged_rows_transport_keeps_the_full_column_box(ragged_rows_pto: str):
     """The row extent rides on TPOP; the column extent stays the physical box.
 
     A narrowed column would collapse the FIFO's GM row gap (gmGap = gStride3 -
     gShape4) and mis-stride the pop, so a full column is what makes the per-lane
     row extent carriable at all — and it needs no pto.treshape to restore.
     """
-    pto = _ragged_rows_pto()
-    aiv = _pto_aiv(pto)
+    aiv = _pto_aiv(ragged_rows_pto)
 
     pop = next(line for line in aiv.splitlines() if "pto.tpop_from_aic" in line)
     assert re.search(r"pto\.tpop_from_aic\(%\w+, %c256_index\) \{split = 1\}", pop), pop
     assert "pto.treshape" not in aiv, f"a full column extent needs no restore:\n{aiv}"
 
 
-def test_empty_lane_skips_the_store_but_still_pops_and_frees():
+def test_empty_lane_skips_the_store_but_still_pops_and_frees(ragged_rows_pto: str):
     """A zero-row TSTORE is outside pto-isa's contract, so the store is guarded.
 
     The tpop and the tfree must stay UNCONDITIONAL: both lanes hold a slot and
     must release it, or the FIFO credit protocol desynchronizes.
     """
-    pto = _ragged_rows_pto()
-    aiv = _pto_aiv(pto)
+    aiv = _pto_aiv(ragged_rows_pto)
     lines = [line.strip() for line in aiv.splitlines()]
 
     guard = next(i for i, line in enumerate(lines) if line.startswith("scf.if"))

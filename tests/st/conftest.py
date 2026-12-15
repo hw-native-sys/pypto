@@ -18,6 +18,7 @@ import argparse
 import ast
 import dataclasses
 import inspect
+import json
 import os
 import queue
 import shutil
@@ -46,8 +47,8 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import pytest  # noqa: E402
-from _pytest.skipping import evaluate_skip_marks  # noqa: E402
-from harness import device_workers  # noqa: E402
+from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks  # noqa: E402
+from harness import device_workers, worker_lease  # noqa: E402
 from harness.core.case import Case  # noqa: E402
 from harness.core.environment import (  # noqa: E402
     get_simpler_python_path,
@@ -939,16 +940,6 @@ def pytest_configure(config):
     )
     config.addinivalue_line(
         "markers",
-        "device_batch: auto-applied to tests that execute via test_runner.run "
-        "(PTOTestCase) — compile/golden card-free, device run batched through "
-        "task-submit. Tests WITHOUT it call the device directly (@pl.jit / "
-        "config=test_config) and must run in-process. CI selects them with "
-        "`-m device_batch` (batched step) vs `-m 'not device_batch'` (in-process "
-        "step); the split is by fixture usage, so new tests self-classify with no "
-        "ci.yml change.",
-    )
-    config.addinivalue_line(
-        "markers",
         "multi_card(n): the test needs n devices. Declared rather than checked in the "
         "body, so the requirement is visible to selection: `-m multi_card` routes these "
         "to the job that borrows enough cards, and the single-card steps deselect them "
@@ -1374,6 +1365,7 @@ class _IsolatedProcessPlugin:
         ):
             return None
         if _get_opt(item.config, "--forked", False) or item.get_closest_marker("forked") is not None:
+            worker_lease.evict_worker_lease()
             quiesce_pipeline_before_fork()
             return None
         if marker is None:
@@ -1385,6 +1377,7 @@ class _IsolatedProcessPlugin:
                 f"{item.nodeid}: @pytest.mark.isolated_process requires pytest-forked"
             ) from exc
 
+        worker_lease.evict_worker_lease()
         quiesce_pipeline_before_fork()
         ihook = item.ihook
         ihook.pytest_runtest_logstart(nodeid=item.nodeid, location=item.location)
@@ -1502,25 +1495,6 @@ def pytest_make_collect_report(collector: pytest.Collector):
     yield from _run_under_collection_guard(Path(str(collector_path)))
 
 
-def pytest_itemcollected(item):
-    """Auto-classify each test into the batched (A) vs in-process (B) execute path.
-
-    The discriminator is fixture usage, resolved at collection time — so a new
-    test needs no ci.yml edit to be routed correctly, and a file mixing both
-    styles is split per-test:
-
-    - Uses the ``test_runner`` fixture (``test_runner.run(PTOTestCase)``) → mark
-      ``device_batch``: the harness pre-compiles it card-free and runs its device
-      step through the batched task-submit pipeline.
-    - Otherwise (direct ``@pl.jit`` kernel call / ``config=test_config``, or no
-      device at all) → left unmarked: CI runs it in-process via
-      ``-m 'not device_batch'`` (one task-submit card session), which is the only
-      correct path for a synchronous direct-device call.
-    """
-    if isinstance(item, pytest.Function) and "test_runner" in getattr(item, "fixturenames", ()):
-        item.add_marker("device_batch")
-
-
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Expand ``test_runner``-based tests over the active platform allowlist.
 
@@ -1629,9 +1603,25 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
     Raises:
         pytest.UsageError: The marker names no/unknown platforms, or no reason.
     """
-    set_current_item_platform(_resolve_item_platform(item, item.config))
-    set_current_item_dfx(_resolve_item_dfx(item, item.config))
+    item_platform = _resolve_item_platform(item, item.config)
+    item_dfx = _resolve_item_dfx(item, item.config)
+    set_current_item_platform(item_platform)
+    set_current_item_dfx(item_dfx)
     set_current_item_compile(_resolve_item_compile(item, item.config))
+    callspec = getattr(item, "callspec", None)
+    has_declared = bool(callspec and "_st_case" in callspec.params)
+    fixture_names = getattr(item, "fixturenames", None)
+    uses_harness_runner = has_declared or (fixture_names is not None and "test_runner" in fixture_names)
+    worker_lease.prepare_item_worker_lease(
+        suppress_lease=(
+            not uses_harness_runner
+            or item_dfx.any()
+            or item_platform.endswith("sim")
+            or item.get_closest_marker("multi_card") is not None
+            or item.get_closest_marker("isolated_process") is not None
+            or item.get_closest_marker("forked") is not None
+        )
+    )
 
     # A DFX marker has always meant "needs its collection flag and skips without
     # it", but each DFX fixture implemented that skip itself. A test that
@@ -1659,6 +1649,7 @@ def pytest_runtest_setup(item: pytest.Item) -> None:
 
 def pytest_runtest_teardown(item: pytest.Item) -> None:  # noqa: ARG001
     """Drop the published platform, compile, DFX, and per-item inline temp directories."""
+    worker_lease.finish_item_worker_lease()
     set_current_item_platform(None)
     set_current_item_dfx(None)
     set_current_item_compile(None)
@@ -1833,12 +1824,21 @@ def _collect_declared_case(
     # this is the whole discovery step.
     declared = params.get("_st_case")
     if isinstance(declared, Case):
-        platform = params.get("platform") or params.get("_st_platform") or session_platform
+        cfg = getattr(item, "config", None)
+        platform = (
+            params.get("platform")
+            or params.get("_st_platform")
+            or (
+                _resolve_item_platform(item, cfg)
+                if cfg is not None and _get_opt(cfg, "--platform", None) is not None
+                else session_platform
+            )
+        )
         # One Case object may be shared across platform variants and even across
         # multiple test functions carrying different @pytest.mark.compile(...)
         # overrides. Bind onto a per-item clone and replace _st_case in this
         # item's callspec so the shared declaration is never mutated.
-        bound = _bind_declared_case_for_item(declared, item, platform, getattr(item, "config", None))
+        bound = _bind_declared_case_for_item(declared, item, platform, cfg)
         if bound is not declared and callspec is not None:
             callspec.params["_st_case"] = bound
         seen.setdefault(_cache_key(bound, bound.get_platform() or platform, session_memory_planner), bound)
@@ -1951,10 +1951,19 @@ def _collect_test_case_from_item(
         # Bind the item's platform so each matrix variant compiles its own
         # artefact; without this the variants share one cache key and only the
         # first platform is ever built. An item the matrix did not expand runs
-        # on the session platform, which is what the pipeline resolves for it.
-        platform = params.get("platform") or params.get("_st_platform") or session_platform
+        # on the platform _resolve_item_platform picks for it.
+        cfg = getattr(item, "config", None)
+        platform = (
+            params.get("platform")
+            or params.get("_st_platform")
+            or (
+                _resolve_item_platform(item, cfg)
+                if cfg is not None and _get_opt(cfg, "--platform", None) is not None
+                else session_platform
+            )
+        )
         instance.bind_platform(platform)
-        bind_compile_overrides(instance, _resolve_item_compile(item, getattr(item, "config", None)))
+        bind_compile_overrides(instance, _resolve_item_compile(item, cfg))
         # Effective platform, for the same reason as the declared branch above:
         # a case constructed with platform=... keeps its own, and bind_platform
         # leaves it alone.
@@ -1973,12 +1982,29 @@ def _will_not_run(item: pytest.Item) -> bool:
     return evaluate_skip_marks(item) is not None or marker_skip_reason(item) is not None
 
 
+def _item_expects_failure(item: pytest.Item) -> bool:
+    """Return True when *item* carries an active ``xfail`` or ``platform_xfail`` mark."""
+    cfg = getattr(item, "config", None)
+    if hasattr(cfg, "getini"):
+        if evaluate_xfail_marks(item) is not None:
+            return True
+    elif item.get_closest_marker("xfail") is not None:
+        return True
+    marker = item.get_closest_marker("platform_xfail")
+    if marker is not None:
+        platforms = _marker_platforms(marker, "platform_xfail", item.name)
+        if _resolve_item_platform(item, cfg) in platforms:
+            return True
+    return False
+
+
 def _discover_cases(
     session: pytest.Session,
     seen: dict[str, PTOTestCase],
     session_memory_planner: MemoryPlanner | None,
     session_platform: str,
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] | None = None,
+    xfail_only_keys: set[str] | None = None,
 ) -> None:
     """Fill *seen* from every collected item, and record the ones that miss.
 
@@ -2003,10 +2029,18 @@ def _discover_cases(
     dict: the answer is computed, the case is not kept.
     """
     discarded: dict[str, PTOTestCase] = {}
+    required_keys: set[str] = set()
+    xfail_keys: set[str] = set()
+    need_item_cases = exec_runs is not None or xfail_only_keys is not None
     session_forked = bool(_get_opt(session.config, "--forked", False))
     for item in session.items:
         # Session hook: without this it walks tests/ut bodies too. See _is_st_item.
         if not _is_st_item(item):
+            continue
+        callspec = getattr(item, "callspec", None)
+        has_declared = bool(callspec and "_st_case" in callspec.params)
+        fixture_names = getattr(item, "fixturenames", None)
+        if not has_declared and fixture_names is not None and "test_runner" not in fixture_names:
             continue
         runs = not _will_not_run(item)
         item_cases: list[PTOTestCase] = []
@@ -2015,8 +2049,12 @@ def _discover_cases(
             seen if runs else discarded,
             session_memory_planner,
             session_platform,
-            item_cases if (runs and exec_runs is not None) else None,
+            item_cases if (runs and need_item_cases) else None,
         )
+        if runs and xfail_only_keys is not None and item_cases:
+            target_keys = xfail_keys if _item_expects_failure(item) else required_keys
+            for tc in item_cases:
+                target_keys.add(_cache_key(tc, tc.get_platform() or session_platform, session_memory_planner))
         is_isolated = not getattr(getattr(session.config, "option", None), "collectonly", False) and (
             session_forked
             or item.get_closest_marker("isolated_process") is not None
@@ -2030,6 +2068,10 @@ def _discover_cases(
         if not runs:
             continue
         _undiscovered_items.append(item.nodeid)
+
+    if xfail_only_keys is not None:
+        xfail_only_keys.clear()
+        xfail_only_keys.update(xfail_keys - required_keys)
 
     # Fail here rather than only reporting at the end. tests/st is at zero
     # inline-compiled cases, and that is a property worth keeping: an undeclared
@@ -2070,6 +2112,45 @@ def _precompile_directory(config: pytest.Config, prepared: Path | None, via_task
     path = Path(tempfile.mkdtemp(prefix="pypto_precompile_", dir=base))
     _temp_precompile_dirs.append(path)
     return path
+
+
+def _maybe_install_worker_lease(config: pytest.Config) -> None:
+    """Enable worker-session L2 ``ChipWorker`` reuse on single-card non-forked ST workers."""
+    opt = getattr(config, "option", None)
+    if getattr(opt, "collectonly", False) or _get_opt(config, "--codegen-only", False):
+        return
+    if _get_opt(config, "--forked", False) or _get_opt(config, "--execute-via-task-submit", False):
+        return
+    if _get_opt(config, "--precompile-workers", None) is not None:
+        return
+    if (_get_opt(config, "--cards-per-worker", 1) or 1) != 1:
+        return
+    if (_get_opt(config, "--device-group-size", 0) or 0) != 0:
+        return
+    if not hasattr(config, "workerinput") and getattr(opt, "dist", "no") not in (None, "no"):
+        return
+    platforms = _parse_platform_filter(_get_opt(config, "--platform", "a2a3")) or ALL_PLATFORM_IDS
+    if all(p.endswith("sim") for p in platforms):
+        return
+    if len(_parse_device_option(_get_opt(config, "--device", "0"))) != 1:
+        return
+    worker_lease.install_worker_lease()
+
+
+def _write_prepared_collection_meta(cache_dir: Path, items: list[pytest.Item]) -> None:
+    """Persist Stage 1 item counts so ``run_suite.py`` splits ``--forked`` passes only when needed."""
+    forked_items = sum(
+        1
+        for item in items
+        if item.get_closest_marker("isolated_process") is not None
+        or item.get_closest_marker("dfx") is not None
+    )
+    meta = {
+        "total_items": len(items),
+        "forked_pass_items": forked_items,
+        "unforked_pass_items": len(items) - forked_items,
+    }
+    (cache_dir / "collection_meta.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
 
 
 def _configure_prepared_run(config: pytest.Config, directory: Path, seen: dict[str, PTOTestCase]) -> bool:
@@ -2119,8 +2200,16 @@ def pytest_collection_finish(session: pytest.Session) -> None:
     configure_session_defaults(session_platform, session_memory_planner)
     seen: dict[str, PTOTestCase] = {}  # effective cache_key → instance (deduped)
     exec_runs: list[tuple[PTOTestCase, DfxOptions]] = []
+    xfail_only_keys: set[str] = set()
 
-    _discover_cases(session, seen, session_memory_planner, session_platform, exec_runs)
+    _discover_cases(
+        session,
+        seen,
+        session_memory_planner,
+        session_platform,
+        exec_runs,
+        xfail_only_keys,
+    )
 
     # Read the task-submit / pipeline options *before* the empty-discovery guard:
     # a suite that only creates PTOTestCases dynamically leaves ``seen`` empty yet
@@ -2148,6 +2237,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
     max_workers: int | None = session.config.getoption("--precompile-workers")
     prepared_dir: Path | None = session.config.getoption("--prepared-cases")
+    _maybe_install_worker_lease(session.config)
     if prepared_dir is not None and _configure_prepared_run(session.config, prepared_dir, seen):
         return
     # An undiscovered inline case still needs to go through the device queue
@@ -2216,7 +2306,10 @@ def pytest_collection_finish(session: pytest.Session) -> None:
             memory_planner=session_memory_planner,
             exec_runs=exec_runs,
             fork_mode=bool(_get_opt(session.config, "--forked", False)),
+            xfail_only_keys=xfail_only_keys,
         )
+        if execute_mode == "prepare-only":
+            _write_prepared_collection_meta(cache_dir, session.items)
     finally:
         _clear_thread_log_level()
     print("[PyPTO] Pipeline scheduled — pytest item loop starting\n")
@@ -2224,6 +2317,7 @@ def pytest_collection_finish(session: pytest.Session) -> None:
 
 def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:  # noqa: ARG001
     """Tear down the pipeline and clean up temporary precompile directories."""
+    worker_lease.shutdown_worker_lease()
     shutdown_pipeline()
     for d in _temp_precompile_dirs:
         shutil.rmtree(d, ignore_errors=True)

@@ -96,6 +96,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         keyword_expr="test_cpu_sim_target or tcvt_",
         require_ptoas=True,
         host_workers=16,
+        prebuild_hooks=("verify_sim_toolchain",),
         is_supplementary=True,
     ),
     SuiteSpec(
@@ -151,6 +152,7 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         forked=True,
         device_workers=1,
         requires_torch_npu=True,
+        extra_env=(("TORCH_DEVICE_BACKEND_AUTOLOAD", "0"),),
     ),
     SuiteSpec(
         name="st-a2a3-dist",
@@ -192,7 +194,6 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
             "tests/st/runtime/vpto",
         ),
         keyword_expr="not vpto or persistent or test_reg_extended_onboard",
-        forked=True,
         precompile_workers=16,
         device_workers=4,
         prebuild_hooks=("vpto_reg_extended",),
@@ -250,7 +251,6 @@ _SUITE_LIST: tuple[SuiteSpec, ...] = (
         keyword_expr=(
             "not (test_tile_row_expand or test_fillpad_zero or test_fillpad_max or test_fillpad_min)"
         ),
-        forked=True,
         device_workers=1,
         max_time_sec=3600,
     ),

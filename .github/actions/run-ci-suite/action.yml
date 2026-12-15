@@ -1,0 +1,143 @@
+name: Run CI suite
+description: >-
+  Execute a declarative CI pytest suite via `python -m tests.ci.run_suite` and
+  upload its standardized report bundle (`junit.xml`, `timings.json`, and any
+  diagnostic/runtime logs) on `always()`. Device jobs that allocate cards via
+  `task-submit` must keep `./.github/actions/kill-orphaned-tasks` as a separate
+  job-level `if: always()` step so an expired `timeout-minutes` on this suite
+  step cannot cancel orphan cleanup.
+
+inputs:
+  checkout-path:
+    description: Workspace-relative checkout directory containing activate.sh.
+    required: true
+  suite:
+    description: Registered suite name in tests/ci/suites.py.
+    required: true
+  output-dir:
+    description: >-
+      Checkout-relative report bundle output directory. Defaults to
+      `build/ci/<suite>` when empty.
+    required: false
+    default: ''
+  task-submit-device:
+    description: >-
+      Device selector forwarded to `--task-submit-device`. Use `'runner'` to pin
+      to `$DEVICE_ID` from the self-hosted runner `.env` (failing loudly if
+      unset), `'auto'` for dynamic pool allocation, or leave empty to omit.
+    required: false
+    default: ''
+  artifact-name:
+    description: >-
+      Uploaded artifact name override. Defaults to `ci-suite-<suite>` when
+      empty.
+    required: false
+    default: ''
+  retention-days:
+    description: Artifact retention period in days.
+    required: false
+    default: '7'
+  placeholder-if-missing:
+    description: >-
+      Optional checkout-relative file path; when non-empty and absent in the
+      checked-out revision, run `tests/lint/test_ci_placeholder.py` so
+      comment-triggered workflows on pre-suite branches report cleanly.
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve suite report paths
+      id: meta
+      shell: bash
+      env:
+        SUITE_NAME: ${{ inputs.suite }}
+        OUTPUT_DIR_IN: ${{ inputs.output-dir }}
+        ARTIFACT_NAME_IN: ${{ inputs.artifact-name }}
+      run: |
+        set -euo pipefail
+        if [ -z "$SUITE_NAME" ]; then
+          echo "::error::suite input must not be empty"
+          exit 1
+        fi
+        out_rel="${OUTPUT_DIR_IN:-build/ci/$SUITE_NAME}"
+        case "$out_rel" in
+          /*|*..*|*$'\n'*|*$'\r'*)
+            echo "::error::output-dir must be a clean checkout-relative path, got '$out_rel'"
+            exit 1
+            ;;
+        esac
+        art_name="${ARTIFACT_NAME_IN:-ci-suite-$SUITE_NAME}"
+        {
+          echo "output_dir=$out_rel"
+          echo "artifact_name=$art_name"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Execute CI suite
+      id: execute
+      shell: bash
+      working-directory: ${{ inputs.checkout-path }}
+      env:
+        SUITE_NAME: ${{ inputs.suite }}
+        OUTPUT_DIR: ${{ steps.meta.outputs.output_dir }}
+        TASK_SUBMIT_DEVICE_IN: ${{ inputs.task-submit-device }}
+        PLACEHOLDER_IF_MISSING: ${{ inputs.placeholder-if-missing }}
+      run: |
+        set -euo pipefail
+        rm -rf \
+          "$OUTPUT_DIR/junit.xml" \
+          "$OUTPUT_DIR/timings.json" \
+          "$OUTPUT_DIR/diagnostics.json" \
+          "$OUTPUT_DIR/collected.json" \
+          "$OUTPUT_DIR/ledger.json" \
+          "$OUTPUT_DIR/vf" \
+          "$OUTPUT_DIR/reg" \
+          "$OUTPUT_DIR/ascend"
+        source activate.sh
+        if [ -n "$PLACEHOLDER_IF_MISSING" ] && [ ! -f "$PLACEHOLDER_IF_MISSING" ]; then
+          mkdir -p "$OUTPUT_DIR"
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            echo "report_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+          python -m pytest tests/lint/test_ci_placeholder.py -v \
+            --junitxml="$OUTPUT_DIR/junit.xml"
+          exit 0
+        fi
+        extra_args=()
+        if [ "$TASK_SUBMIT_DEVICE_IN" = "runner" ]; then
+          echo "[device] DEVICE_ID=${DEVICE_ID:-}"
+          if [ -z "${DEVICE_ID:-}" ]; then
+            echo "::error::DEVICE_ID is empty in the runner env"
+            exit 1
+          fi
+          extra_args+=(--task-submit-device "$DEVICE_ID")
+        elif [ -n "$TASK_SUBMIT_DEVICE_IN" ]; then
+          extra_args+=(--task-submit-device "$TASK_SUBMIT_DEVICE_IN")
+        fi
+        if [ -n "${GITHUB_OUTPUT:-}" ]; then
+          echo "report_ready=true" >> "$GITHUB_OUTPUT"
+        fi
+        python -m tests.ci.run_suite \
+          --suite "$SUITE_NAME" \
+          --output-dir "$OUTPUT_DIR" \
+          "${extra_args[@]}"
+
+    - name: Upload suite report bundle
+      if: always() && steps.execute.outputs.report_ready == 'true'
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ steps.meta.outputs.artifact_name }}
+        if-no-files-found: warn
+        retention-days: ${{ inputs.retention-days }}
+        path: |
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/junit.xml
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/timings.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/diagnostics.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/collected.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/ledger.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/vf/**/*.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/vf/**/*.log
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.json
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/reg/**/*.log
+          ${{ inputs.checkout-path }}/${{ steps.meta.outputs.output_dir }}/ascend/**
