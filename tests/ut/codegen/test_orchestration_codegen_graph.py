@@ -2203,6 +2203,43 @@ def test_direct_codegen_rejects_graph_hints_before_wrapper_dispatch(kind, hint, 
         _generate_orch_code(pl.parse_program(source))
 
 
+def test_hoisted_writeback_omits_unobserved_parent_from_graph_task_args():
+    """A varying offset between bank and view would split the Graph replay key."""
+
+    @pl.program
+    class PerLayerWrite:
+        @pl.function(type=pl.FunctionType.InCore)
+        def copy(
+            self, x: pl.Tensor[[128, 128], pl.FP32], dst: pl.Out[pl.Tensor[[128, 128], pl.FP32]]
+        ) -> pl.Tensor[[128, 128], pl.FP32]:
+            tile = pl.load(x, [0, 0], [128, 128])
+            pl.store(tile, [0, 0], dst)
+            return dst
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            x: pl.Tensor[[128, 128], pl.FP32],
+            bank: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
+            out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
+        ) -> tuple[pl.Tensor[[512, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+            for i in pl.range(4):
+                with pl.graph("layer"):
+                    view = pl.slice(bank, [128, 128], [i * 128, 0])
+                    _written = self.copy(x, view)
+                    out = self.copy(x, out)
+            return bank, out
+
+    entry = _entry_body(_compile_orch(PerLayerWrite, platform="a5"))
+    view = re.search(r"Tensor (\w+) = ext_bank\.view\(", entry)
+    assert view is not None, entry
+    assert re.findall(r"\.add_(input|output|inout)\((\w+)\)", entry) == [
+        ("input", "ext_x"),
+        ("inout", view.group(1)),
+        ("inout", "ext_out"),
+    ]
+
+
 def test_hoisted_per_layer_slice_omits_dead_parent_from_graph_task_args(tmp_path):
     """A per-layer slice hoisted out of a Graph must not leave its dead parent in GraphTaskArgs.
 

@@ -131,6 +131,8 @@ struct HoistedValue {
   ParamDirection direction;  ///< How the new parameter is declared.
   bool is_tensor;            ///< Tensor params must precede scalar ones.
   bool expose_param = true;  ///< False for intermediate hoists unused by the surviving body.
+  /// A view replacing a dead parent occupies its existing parameter and return slots.
+  std::optional<size_t> writeback_slot = std::nullopt;
 };
 
 /// A pure, side-effect-free scalar conditional hoisted to the call site so
@@ -173,6 +175,8 @@ struct GraphPlan {
   /// Parallel to `original_params`: false for original parameters made dead by
   /// hoisting and pruned from both the Graph signature and every call site.
   std::vector<bool> keep_original_param;
+  /// Original parameter index -> index in hoisted for in-place boundary replacements.
+  std::unordered_map<size_t, size_t> writeback_views;
 };
 
 /// Collects scalar variables a Graph body derives from its own scalar params.
@@ -988,6 +992,9 @@ class UnhoistableScalarChecker : public IRVisitor {
 class HoistedValueRewriter : public IRMutator {
  public:
   explicit HoistedValueRewriter(const GraphPlan& plan) : erased_ifs_(plan.hoisted_scalar_if_stmts) {
+    for (const auto& [index, view] : plan.writeback_views) {
+      replacement_[plan.original_params[index].get()] = plan.hoisted[view].param;
+    }
     for (const auto& h : plan.hoisted) {
       erased_assigns_.insert(h.original.get());
       if (h.expose_param) replacement_[h.original.get()] = h.param;
@@ -1079,9 +1086,16 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
   std::vector<ParamDirection> dirs;
   params.reserve(func->params_.size() + plan.hoisted.size());
   dirs.reserve(func->param_directions_.size() + plan.hoisted.size());
+  auto returns = func->return_types_;
   for (size_t i = 0; i < func->params_.size(); ++i) {
     if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
-    params.push_back(func->params_[i]);
+    if (auto it = plan.writeback_views.find(i); it != plan.writeback_views.end()) {
+      const auto& view = plan.hoisted[it->second];
+      params.push_back(view.param);
+      returns[*view.writeback_slot] = view.param->GetType();
+    } else {
+      params.push_back(func->params_[i]);
+    }
     if (i < func->param_directions_.size()) {
       dirs.push_back(func->param_directions_[i]);
     } else if (!func->param_directions_.empty()) {
@@ -1092,7 +1106,7 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
   // group — `CoreTaskArgs` requires every tensor argument to precede every
   // scalar one. BuildPlan already orders `hoisted` that way.
   for (const auto& h : plan.hoisted) {
-    if (!h.expose_param) continue;
+    if (!h.expose_param || h.writeback_slot) continue;
     params.push_back(h.param);
     dirs.push_back(h.direction);
   }
@@ -1103,7 +1117,7 @@ bool DerivedScalarCollector::KeepConstantLocal(const VarPtr& var, const ExprPtr&
       dirs.push_back(ParamDirection::In);
     }
   }
-  return std::make_shared<Function>(func->name_, std::move(params), std::move(dirs), func->return_types_,
+  return std::make_shared<Function>(func->name_, std::move(params), std::move(dirs), std::move(returns),
                                     new_body, func->span_, func->func_type_, func->level_, func->role_,
                                     func->attrs_, func->requires_runtime_binding_, func->ir_stage_);
 }
@@ -1821,12 +1835,75 @@ class GraphCallSiteChecker : public IRVisitor {
 // Driver
 // ---------------------------------------------------------------------------
 
+/// A Graph signature is shared across launches. A writeback is unobserved
+/// only if every caller uses the SSA result through other tuple projections.
+class GraphResultUses : public IRVisitor {
+ public:
+  explicit GraphResultUses(const ProgramPtr& program) : program_(program) {}
+
+  [[nodiscard]] bool CanReplace(const std::string& name, size_t slot) const {
+    auto it = projected_.find(name);
+    return it != projected_.end() && !escaped_.count(name) && !it->second.count(slot);
+  }
+
+ protected:
+  void VisitStmt_(const AssignStmtPtr& op) override {
+    auto saved = std::exchange(assignment_, op.get());
+    IRVisitor::VisitStmt_(op);
+    assignment_ = saved;
+  }
+
+  void VisitExpr_(const CallPtr& op) override {
+    Record(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const SubmitPtr& op) override {
+    Record(op);
+    IRVisitor::VisitExpr_(op);
+  }
+
+  void VisitExpr_(const TupleGetItemExprPtr& op) override {
+    auto it = results_.find(op->tuple_.get());
+    if (it == results_.end()) return IRVisitor::VisitExpr_(op);
+    projected_[it->second].insert(op->index_);
+  }
+
+  void VisitVarLike_(const VarPtr& op) override {
+    if (auto it = results_.find(op.get()); it != results_.end()) escaped_.insert(it->second);
+  }
+
+ private:
+  template <typename T>
+  void Record(const T& op) {
+    auto global = As<GlobalVar>(op->op_);
+    if (!global) return;
+    const auto it = program_->functions_.find(global);
+    if (it == program_->functions_.end() || !it->second || it->second->func_type_ != FunctionType::Graph) {
+      return;
+    }
+    if (!assignment_ || assignment_->value_ != op || !As<TupleType>(op->GetType())) {
+      escaped_.insert(global->name_);
+      return;
+    }
+    projected_.try_emplace(global->name_);
+    results_[assignment_->var_.get()] = global->name_;
+  }
+
+  ProgramPtr program_;
+  const AssignStmt* assignment_ = nullptr;
+  std::unordered_map<const Expr*, std::string> results_;
+  std::unordered_map<std::string, std::unordered_set<size_t>> projected_;
+  std::unordered_set<std::string> escaped_;
+};
+
 /// Builds the hoisting plan for one Graph function, or an empty plan.
 ///
 /// Tensors are appended before scalars so the resulting signature keeps
 /// `CoreTaskArgs`' tensor-before-scalar ordering, which the runtime enforces.
 [[nodiscard]] GraphPlan BuildPlan(const FunctionPtr& func, const ProgramPtr& program,
-                                  const std::unordered_set<const Var*>& width_locals) {
+                                  const std::unordered_set<const Var*>& width_locals,
+                                  const GraphResultUses& result_uses) {
   GraphPlan plan;
   plan.name = func->name_;
   if (!func->body_) return plan;
@@ -1968,6 +2045,7 @@ class GraphCallSiteChecker : public IRVisitor {
                           const std::unordered_set<const IfStmt*>& erased_ifs)
         : skipped_assigns_(skipped_assigns), erased_ifs_(erased_ifs) {}
     std::unordered_set<const Var*> used;
+    ReturnStmtPtr returned;
 
     void VisitTypeExtents(const TypePtr& type) {
       if (auto tuple = As<TupleType>(type)) {
@@ -1980,6 +2058,12 @@ class GraphCallSiteChecker : public IRVisitor {
     }
 
    protected:
+    // Delay the terminal return until we know which of its slots escape.
+    void VisitStmt_(const ReturnStmtPtr& op) override {
+      if (returned) IRVisitor::VisitStmt_(returned);
+      returned = op;
+    }
+
     void VisitStmt_(const AssignStmtPtr& op) override {
       auto v = AsVarLike(op->var_);
       if (v && skipped_assigns_.count(v.get()) != 0) return;
@@ -2007,6 +2091,22 @@ class GraphCallSiteChecker : public IRVisitor {
 
   SurvivingUseCollector surviving(skipped_assigns, plan.hoisted_scalar_if_stmts);
   surviving.VisitStmt(func->body_);
+  // A direct parameter return may just fill an unused ABI slot. Keep all
+  // other returns live, including any whole-tuple use by another caller.
+  std::unordered_map<const Var*, size_t> unused_slots;
+  if (auto ret = surviving.returned) {
+    for (size_t i = 0; i < ret->value_.size(); ++i) {
+      const auto& value = ret->value_[i];
+      auto var = AsVarLike(value);
+      auto dir = param_direction.find(var.get());
+      if (dir != param_direction.end() && dir->second != ParamDirection::In &&
+          ret->value_.size() == func->return_types_.size() && result_uses.CanReplace(func->name_, i) &&
+          unused_slots.emplace(var.get(), i).second) {
+        continue;
+      }
+      surviving.VisitExpr(value);
+    }
+  }
   for (const auto& ret_type : func->return_types_) surviving.VisitTypeExtents(ret_type);
   // Resolve pure bare tensor aliases backwards: keep live aliases (and mark
   // their targets and type extents used), and erase dead ones so they do not
@@ -2021,12 +2121,22 @@ class GraphCallSiteChecker : public IRVisitor {
   }
 
   // Decide surviving tensor parameters first (both hoisted and original).
-  for (auto& h : plan.hoisted) {
-    if (h.is_tensor) h.expose_param = surviving.used.count(h.original.get()) != 0;
+  std::unordered_map<const Var*, size_t> live_views;
+  for (size_t i = 0; i < plan.hoisted.size(); ++i) {
+    auto& h = plan.hoisted[i];
+    if (!h.is_tensor) continue;
+    h.expose_param = surviving.used.count(h.original.get()) != 0;
+    auto root = roots.find(h.original.get());
+    if (h.expose_param && root != roots.end() && unused_slots.count(root->second)) {
+      // In definition order, the first exposed view inherits the parent
+      // slot. Any additional views use the usual appended arguments.
+      live_views.emplace(root->second, i);
+    }
   }
   for (size_t i = 0; i < func->params_.size(); ++i) {
     const auto& param = func->params_[i];
     if (IsBoundaryScalarType(param->GetType())) continue;
+    if (unused_slots.count(param.get()) && !live_views.count(param.get())) continue;
     if (hoist_consumed.count(param.get()) != 0 && surviving.used.count(param.get()) == 0) {
       plan.keep_original_param[i] = false;
     }
@@ -2084,6 +2194,18 @@ class GraphCallSiteChecker : public IRVisitor {
           if (needed_free_dims.empty()) break;
         }
       }
+    }
+  }
+
+  // The live view inherits the parent's direction. Reuse both slots so that
+  // other projections and the trailing Submit task ID retain their indices.
+  for (size_t i = 0; i < func->params_.size(); ++i) {
+    if (plan.keep_original_param[i]) continue;
+    const auto* param = func->params_[i].get();
+    if (auto it = live_views.find(param); it != live_views.end()) {
+      plan.keep_original_param[i] = true;
+      plan.writeback_views.emplace(i, it->second);
+      plan.hoisted[it->second].writeback_slot = unused_slots.at(param);
     }
   }
 
@@ -2160,14 +2282,15 @@ class CallSiteExtender : public IRMutator {
     const auto* plan = LookupPlan(call->op_);
     if (plan == nullptr) return call;
 
-    auto new_args = AppendHoistedArgs(*plan, call->op_, call->args_);
+    auto type = call->GetType();
+    auto new_args = AppendHoistedArgs(*plan, call->op_, call->args_, type);
     auto attrs = call->attrs_;
     if (call->HasArgDirections()) {
       attrs =
           WithArgDirectionsAttr(std::move(attrs), AppendHoistedDirections(call->GetArgDirections(), *plan));
     }
-    return std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, std::move(attrs),
-                                  call->GetType(), call->span_);
+    return std::make_shared<Call>(call->op_, std::move(new_args), call->kwargs_, std::move(attrs), type,
+                                  call->span_);
   }
 
   ExprPtr VisitExpr_(const SubmitPtr& op) override {
@@ -2177,14 +2300,15 @@ class CallSiteExtender : public IRMutator {
     const auto* plan = LookupPlan(submit->op_);
     if (plan == nullptr) return submit;
 
-    auto new_args = AppendHoistedArgs(*plan, submit->op_, submit->args_);
+    auto type = submit->GetType();
+    auto new_args = AppendHoistedArgs(*plan, submit->op_, submit->args_, type);
     auto attrs = submit->attrs_;
     if (submit->HasArgDirections()) {
       attrs =
           WithArgDirectionsAttr(std::move(attrs), AppendHoistedDirections(submit->GetArgDirections(), *plan));
     }
     return std::make_shared<Submit>(submit->op_, std::move(new_args), submit->deps_, submit->kwargs_,
-                                    std::move(attrs), submit->GetType(), submit->span_, submit->core_num_,
+                                    std::move(attrs), type, submit->span_, submit->core_num_,
                                     submit->sync_start_, submit->allow_early_resolve_, submit->predicate_);
   }
 
@@ -2193,6 +2317,15 @@ class CallSiteExtender : public IRMutator {
   StmtPtr VisitStmt_(const AssignStmtPtr& op) override {
     pending_prefix_.clear();
     auto stmt = IRMutator::VisitStmt_(op);
+    auto assign = As<AssignStmt>(stmt);
+    // A replacement changes the physical tuple type, even though no user
+    // reads that slot. Rebind projections to the new SSA definition.
+    if (assign && assign->value_->GetType() != op->value_->GetType() &&
+        As<TupleType>(assign->value_->GetType()) && transform_utils::AsCallOrSubmitView(op->value_)) {
+      auto result = std::make_shared<Var>(op->var_->name_hint_, assign->value_->GetType(), op->var_->span_);
+      var_remap_[op->var_.get()] = result;
+      stmt = std::make_shared<AssignStmt>(result, assign->value_, op->span_);
+    }
     return WithPrefix(std::move(stmt), op->span_);
   }
 
@@ -2253,7 +2386,7 @@ class CallSiteExtender : public IRMutator {
   /// accumulate in `pending_prefix_` and the statement overrides splice them in
   /// immediately before the call.
   [[nodiscard]] std::vector<ExprPtr> AppendHoistedArgs(const GraphPlan& plan, const OpPtr& callee_op,
-                                                       const std::vector<ExprPtr>& old_args) {
+                                                       const std::vector<ExprPtr>& old_args, TypePtr& type) {
     auto gvar = As<GlobalVar>(callee_op);
     auto callee = program_->GetFunction(gvar->name_);
     INTERNAL_CHECK(callee) << "Internal error: planned Graph '" << plan.name << "' not found in program";
@@ -2422,12 +2555,28 @@ class CallSiteExtender : public IRMutator {
 
     std::vector<ExprPtr> args;
     args.reserve(old_args.size() + plan.hoisted.size());
+    std::vector<TypePtr> result_types;
+    if (!plan.writeback_views.empty()) {
+      auto tuple = As<TupleType>(type);
+      INTERNAL_CHECK(tuple) << "Expected a tuple result for Graph writeback substitution";
+      result_types = tuple->types_;
+    }
     for (size_t i = 0; i < old_args.size(); ++i) {
       if (i < plan.keep_original_param.size() && !plan.keep_original_param[i]) continue;
-      args.push_back(old_args[i]);
+      if (auto it = plan.writeback_views.find(i); it != plan.writeback_views.end()) {
+        const auto& view = plan.hoisted[it->second];
+        auto local = local_for.at(view.param.get());
+        args.push_back(local);
+        // Use the caller's shape symbols and keep Submit's trailing task ID.
+        INTERNAL_CHECK(*view.writeback_slot < result_types.size()) << "Missing Graph writeback slot";
+        result_types[*view.writeback_slot] = local->GetType();
+      } else {
+        args.push_back(old_args[i]);
+      }
     }
+    if (!result_types.empty()) type = std::make_shared<TupleType>(std::move(result_types));
     for (const auto& h : plan.hoisted) {
-      if (!h.expose_param) continue;
+      if (!h.expose_param || h.writeback_slot) continue;
       args.push_back(local_for.at(h.param.get()));
     }
     for (const auto& hif : plan.hoisted_scalar_ifs) {
@@ -2450,7 +2599,7 @@ class CallSiteExtender : public IRMutator {
       dirs.push_back(old_dirs[i]);
     }
     for (const auto& h : plan.hoisted) {
-      if (!h.expose_param) continue;
+      if (!h.expose_param || h.writeback_slot) continue;
       if (!h.is_tensor) {
         dirs.push_back(ArgDirection::Scalar);
       } else if (h.direction == ParamDirection::InOut) {
@@ -2664,10 +2813,14 @@ class ReturnOnlyPhiRewriter : public IRMutator {
   }
 
   // Step A/B/C: plan, then rewrite bodies and call sites together.
+  GraphResultUses result_uses(program);
+  for (const auto& [_, func] : program->functions_) {
+    if (func && func->body_ && func->func_type_ != FunctionType::Graph) result_uses.VisitStmt(func->body_);
+  }
   std::unordered_map<std::string, GraphPlan> plans;
   for (const auto& [gvar, func] : program->functions_) {
     if (!func || !func->body_ || func->func_type_ != FunctionType::Graph) continue;
-    auto plan = BuildPlan(func, program, width_locals.at(func.get()));
+    auto plan = BuildPlan(func, program, width_locals.at(func.get()), result_uses);
     if (!plan.hoisted.empty() || !plan.hoisted_scalar_ifs.empty() || !plan.scalar_aliases.empty()) {
       plans.emplace(func->name_, std::move(plan));
     }

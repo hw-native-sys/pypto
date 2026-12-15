@@ -3426,5 +3426,80 @@ class TestReplayInvariantScalars:
             _legalize_outlined(Before)
 
 
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+@pytest.mark.parametrize("use", ["unused", "projected", "whole"])
+def test_hoisted_view_replaces_only_unobserved_parent_writeback(submit, use):
+    """The same Graph may be called again with a live parent result."""
+    kernel = """
+    @pl.function(type=pl.FunctionType.InCore)
+    def copy(
+        self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        return dst
+"""
+    main = """
+    @pl.function
+    def main(
+        self, x: pl.Tensor[[8], pl.FP32], bank: pl.InOut[pl.Tensor[[32], pl.FP32]],
+        out: pl.InOut[pl.Tensor[[8], pl.FP32]], i: pl.Scalar[pl.INDEX],
+    ) -> tuple[pl.Tensor[[32], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+"""
+
+    def caller(parent, extra):
+        args = f"x, {parent}, out, i{extra}"
+        launch = f"pl.submit(self.layer, {args})" if submit else f"self.layer({args})"
+        second = f"self.layer(x, other, result, i{extra})"
+        prefix = "other = pl.create_tensor([32], dtype=pl.FP32)\n        " if use != "unused" else ""
+        if extra:
+            prefix += "view = pl.slice(other, [8], [i])\n        "
+        tail = {
+            "unused": "return bank, result",
+            "projected": f"more = {second}\n        live = more[0]\n        return live, more[1]",
+            "whole": f"more = {second}\n        return more",
+        }[use]
+        return f"""
+        values = {launch}
+        result = values[1]
+        {"done = values[2]" if submit else ""}
+        {prefix}{tail}
+"""
+
+    before = pl.parse_program(f"""@pl.program
+class Before:
+{kernel}
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(
+        self, x: pl.Tensor[[8], pl.FP32], bank: pl.Out[pl.Tensor[[32], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]], i: pl.Scalar[pl.INDEX],
+    ) -> tuple[pl.Tensor[[32], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        view = pl.slice(bank, [8], [i])
+        written = self.copy(x, view)
+        updated = self.copy(x, out)
+        return bank, out
+{main}
+{caller("bank", "")}
+""")
+    replace = use == "unused"
+    parent = "view" if replace else "bank"
+    size = 8 if replace else 32
+    extra = "" if replace else "view: pl.Out[pl.Tensor[[8], pl.FP32]],"
+    expected = pl.parse_program(f"""@pl.program
+class Expected:
+{kernel}
+    @pl.function(type=pl.FunctionType.Graph)
+    def layer(
+        self, x: pl.Tensor[[8], pl.FP32], {parent}: pl.Out[pl.Tensor[[{size}], pl.FP32]],
+        out: pl.Out[pl.Tensor[[8], pl.FP32]], i: pl.Scalar[pl.INDEX], {extra}
+    ) -> tuple[pl.Tensor[[{size}], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        written = self.copy(x, view)
+        updated = self.copy(x, out)
+        return {parent}, out
+{main}
+        view = pl.slice(bank, [8], [i])
+{caller(parent, "" if replace else ", view")}
+""")
+    ir.assert_structural_equal(_legalize(before), passes.convert_to_ssa()(expected))
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
