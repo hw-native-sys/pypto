@@ -286,6 +286,40 @@ def test_binary_schema(name):
         call(name, [vec(), vec()], pmode="merge")
 
 
+def test_xor_merge_requires_explicit_mask_and_is_xor_only():
+    x = vec(256, DataType.UINT8)
+    args = [x, x, mask(256)]
+    result = reg_type(call("bitwise_xor", args, pmode="merge"))
+    assert result.lanes == 256 and result.dtype == DataType.UINT8
+    with pytest.raises(ValueError, match="requires a mask"):
+        call("bitwise_xor", [x, x], pmode="merge")
+    with pytest.raises(ValueError, match="pmode"):
+        call("bitwise_xor", args, pmode="unknown")
+    for name in ("bitwise_and", "bitwise_or", "shift_left", "shift_right"):
+        with pytest.raises(ValueError, match="pmode"):
+            call(name, args, pmode="merge")
+
+
+@pytest.mark.parametrize(
+    "name,args,kwargs",
+    [
+        ("mask_not", [mask()], {}),
+        ("mask_or", [mask(), mask()], {}),
+        ("broadcast", [typed_integer(7, DataType.INT32)], {"lanes": 64, "dtype": DataType.INT32}),
+    ],
+)
+def test_optional_control_mask_validation(name, args, kwargs):
+    result = reg_type(call(name, [*args, mask()], **kwargs))
+    assert result.lanes == 64
+    assert result.kind == (ir.RegKind.VecReg if name == "broadcast" else ir.RegKind.MaskReg)
+    with pytest.raises(ValueError, match="Expected MaskReg"):
+        call(name, [*args, vec()], **kwargs)
+    with pytest.raises(ValueError, match="lane"):
+        call(name, [*args, mask(128)], **kwargs)
+    with pytest.raises(ValueError, match="operand count"):
+        call(name, [*args, mask(), mask()], **kwargs)
+
+
 def test_mask_compare_select_convert_and_generators():
     full = call("full_mask", lanes=64)
     active = call("active_mask", [integer(32)], lanes=64)

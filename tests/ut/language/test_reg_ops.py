@@ -38,6 +38,28 @@ def test_dynamic_active_mask_roundtrip():
     ir.assert_structural_equal(kernel, restored, enable_auto_mapping=True)
 
 
+def test_controlled_predication_roundtrip():
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(
+        src: pl.Tile[[256], pl.UINT8, pl.MemorySpace.Vec],
+        count: pl.Scalar[pl.INDEX],
+        bits: pl.Scalar[pl.UINT8],
+    ):
+        with pl.reg_scope():
+            x = pl.reg.load(src, lanes=256)
+            active = pl.reg.active_mask(count, lanes=256)
+            low = pl.reg.compares(x, 32, active, predicate="lt")
+            high = pl.reg.mask_not(low, control_mask=active)
+            selected = pl.reg.mask_or(low, high, control_mask=active)
+            flip = pl.reg.broadcast(bits, mask=high, lanes=256, dtype=pl.UINT8)
+            key = pl.reg.bitwise_xor(x, flip, selected, pmode="merge")
+            _out = pl.reg.store(src, value=key)
+
+    printed = python_print(kernel, format=False)
+    assert 'pmode="merge"' in printed or "pmode='merge'" in printed
+    ir.assert_structural_equal(kernel, pl.parse(printed), enable_auto_mapping=True)
+
+
 def test_reg_region_roundtrip():
     @pl.function(type=pl.FunctionType.InCore)
     def kernel(

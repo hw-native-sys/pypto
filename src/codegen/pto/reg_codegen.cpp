@@ -36,6 +36,10 @@ namespace pypto::codegen {
 namespace {
 using namespace ir;  // NOLINT(build/namespaces)
 
+bool IsMergingXor(const CallPtr& call) {
+  return IsOp(call, "reg.bitwise_xor") && GetStringKwarg(call->kwargs_, "pmode", "zero") == "merge";
+}
+
 // Tile storage keeps its ordinary signless element type. Register arithmetic
 // needs explicit signedness: VMI interprets a signless integer as unsigned.
 std::string RegisterElement(DataType dtype) {
@@ -371,8 +375,15 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
                         : IsOp(call, "reg.adds") ? "pto.vadds"
                                                  : "pto.vxor";
     auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 2);
-    Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + mask + " : " +
-         type(args[0]) + ", " + type(args[1]) + ", " + mask_type + " -> " + result_type);
+    const auto lhs = value(args[0]);
+    const bool merging = IsMergingXor(call);
+    const auto computed = merging ? NewNamedTemp("xor_active") : name;
+    Emit(computed + " = " + opcode + " " + lhs + ", " + value(args[1]) + ", " + mask + " : " + type(args[0]) +
+         ", " + type(args[1]) + ", " + mask_type + " -> " + result_type);
+    if (merging) {
+      Emit(name + " = pto.vsel " + computed + ", " + lhs + ", " + mask + " : " + result_type + ", " +
+           result_type + ", " + mask_type + " -> " + result_type);
+    }
   } else if (IsOp(call, "reg.duplicate_highest")) {
     auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 1);
     Emit(name + " = pto.vdup " + value(args[0]) + ", " + mask + " {position = \"HIGHEST\"} : " + result_type +
@@ -424,7 +435,12 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
   } else if (IsOp(call, "reg.broadcast")) {
     CHECK_SPAN(As<ScalarType>(args[0]->GetType()), call->span_)
         << "Squeeze-store micro broadcast requires a scalar";
-    Emit(name + " = pto.vbr " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
+    if (args.size() == 2) {
+      Emit(name + " = pto.vdup " + value(args[0]) + ", " + value(args[1]) + " : " + type(args[0]) + ", " +
+           type(args[1]) + " -> " + result_type);
+    } else {
+      Emit(name + " = pto.vbr " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
+    }
   } else if (IsOp(call, "reg.index_gen")) {
     auto input = value(args[0]);
     auto scalar_type = type(args[0]);
@@ -468,18 +484,19 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     }
   } else if (IsOp(call, "reg.mask_and") || IsOp(call, "reg.mask_or") || IsOp(call, "reg.mask_xor") ||
              IsOp(call, "reg.mask_not") || IsOp(call, "reg.copy_mask")) {
-    auto [all, all_type] = governing_mask(result_reg->GetShape(), args.size());
+    const size_t inputs = IsOp(call, "reg.mask_not") ? 1 : 2;
+    auto [control, control_type] = governing_mask(result_reg->GetShape(), inputs);
     auto opcode = IsOp(call, "reg.copy_mask")
                       ? "pto.pand"
                       : "pto.p" + call->op_->name_.substr(std::string("reg.mask_").size());
     std::string operands = value(args[0]);
     std::string types = type(args[0]);
-    if (args.size() == 2) {
+    if (inputs == 2) {
       operands += ", " + value(args[1]);
       types += ", " + type(args[1]);
     }
-    Emit(name + " = " + opcode + " " + operands + ", " + all + " : " + types + ", " + all_type + " -> " +
-         result_type);
+    Emit(name + " = " + opcode + " " + operands + ", " + control + " : " + types + ", " + control_type +
+         " -> " + result_type);
   } else {
     CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in squeeze-store micro lowering";
   }
@@ -542,6 +559,29 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     BindVarToMlir(result, last);
     return true;
   }
+  // Some VMI operations have no predicate operand. A zeroing OR of equal
+  // operands preserves every active bit, including float NaN payloads and -0.
+  auto zero_inactive = [&](std::string input, const ir::RegTypePtr& source, const ir::ExprPtr& mask,
+                           const std::string& hint) {
+    const auto source_type = GetRegTypeString(source);
+    auto carrier_type = source_type;
+    if (source->GetDType().IsFloat()) {
+      const auto bits = source->GetDType() == DataType::FP32 ? DataType::UINT32 : DataType::UINT16;
+      carrier_type =
+          GetRegTypeString(std::make_shared<ir::RegType>(source->GetShape(), bits, ir::RegKind::VecReg));
+      auto carrier = NewNamedTemp(hint + "_carrier");
+      Emit(carrier + " = pto.vmi.vinterpret_cast " + input + " : " + source_type + " -> " + carrier_type);
+      input = carrier;
+    }
+    auto masked = NewNamedTemp(hint + "_masked_carrier");
+    Emit(masked + " = pto.vmi.vor " + input + ", " + input + ", " + GetExprAsCode(mask) +
+         " {pmode = \"zero\"} : " + carrier_type + ", " + carrier_type + ", " + operand_type(mask) + " -> " +
+         carrier_type);
+    if (carrier_type == source_type) return masked;
+    auto restored = NewNamedTemp(hint + "_masked_input");
+    Emit(restored + " = pto.vmi.vinterpret_cast " + masked + " : " + carrier_type + " -> " + source_type);
+    return restored;
+  };
   const bool convert = ir::IsOp(call, "reg.convert");
   bool packed_encode = false;
   std::string masked_convert_input;
@@ -556,26 +596,7 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
         src.IsInt() && dst.IsInt() &&
         (src.GetBit() < dst.GetBit() || !ir::GetKwargOr<bool>(call->kwargs_, "saturate", true));
     if (args.size() == 2 && (packed_encode || integer_conversion_without_predicate)) {
-      const auto source_type = operand_type(args[0]);
-      auto carrier_type = source_type;
-      auto input = GetExprAsCode(args[0]);
-      if (packed_encode) {
-        // Apply each BF16 source predicate before pairing, preserving its bits.
-        carrier_type = "!pto.vmi.vreg<" + std::to_string(source->GetShape()) + "xui16>";
-        auto carrier = NewNamedTemp("convert_carrier");
-        Emit(carrier + " = pto.vmi.vinterpret_cast " + input + " : " + source_type + " -> " + carrier_type);
-        input = carrier;
-      }
-      auto masked = NewNamedTemp("convert_masked_carrier");
-      Emit(masked + " = pto.vmi.vor " + input + ", " + input + ", " + GetExprAsCode(args[1]) +
-           " {pmode = \"zero\"} : " + carrier_type + ", " + carrier_type + ", " + operand_type(args[1]) +
-           " -> " + carrier_type);
-      masked_convert_input = masked;
-      if (packed_encode) {
-        masked_convert_input = NewNamedTemp("convert_masked_input");
-        Emit(masked_convert_input + " = pto.vmi.vinterpret_cast " + masked + " : " + carrier_type + " -> " +
-             source_type);
-      }
+      masked_convert_input = zero_inactive(GetExprAsCode(args[0]), source, args[1], "convert");
     }
   }
   auto emit_full_mask = [this](const ir::ExprPtr& vector, const std::string& name_hint) {
@@ -733,7 +754,13 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
     operands = NewNamedTemp("convert_bf16_pair");
     Emit(operands + " = pto.vmi.vinterpret_cast " + input + " : " + operand_type(args[0]) + " -> " + types);
   }
-  const size_t operand_count = masked_convert_input.empty() ? args.size() : 1;
+  // VMI broadcast and predicate logic take no governing mask. Apply it to
+  // their result below, after the ordinary unpredicated operation.
+  const bool masked_broadcast = ir::IsOp(call, "reg.broadcast") && args.size() == 2;
+  const bool controlled_logic = (ir::IsOp(call, "reg.mask_not") && args.size() == 2) ||
+                                (ir::IsOp(call, "reg.mask_or") && args.size() == 3);
+  size_t operand_count = masked_convert_input.empty() ? args.size() : 1;
+  if (masked_broadcast || controlled_logic) --operand_count;
   for (size_t i = 0; !packed_encode && i < operand_count; ++i) {
     const auto& arg = args[copy ? 2 - i : i];
     if (!operands.empty()) {
@@ -846,6 +873,7 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
 
   // Only schemas with a pmode attribute may emit it. Carry operations have
   // a mandatory governing mask but no pmode, unlike ordinary arithmetic.
+  // PTOAS accepts only zero here, so merging XOR selects its lhs below.
   for (const auto& kwarg : call->kwargs_) {
     if (kwarg.first == "pmode") attrs = " {pmode = \"zero\"}";
   }
@@ -896,6 +924,19 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   } else {
     Emit(name + " = " + spec->emitter + " " + operands + attrs + " : " +
          (types.empty() ? type : types + " -> " + type));
+  }
+  if (masked_broadcast) {
+    name = zero_inactive(name, result_reg, args.back(), "broadcast");
+  } else if (controlled_logic) {
+    auto controlled = NewNamedTemp("controlled_mask");
+    Emit(controlled + " = pto.vmi.vand " + name + ", " + GetExprAsCode(args.back()) + " : " + type + ", " +
+         type + " -> " + type);
+    name = controlled;
+  } else if (IsMergingXor(call)) {
+    auto merged = NewNamedTemp("xor_merged");
+    Emit(merged + " = pto.vmi.vsel " + GetExprAsCode(args[2]) + ", " + name + ", " + GetExprAsCode(args[0]) +
+         " : " + operand_type(args[2]) + ", " + type + ", " + type + " -> " + type);
+    name = merged;
   }
   if (bitwise_reg) {
     auto restored = NewNamedTemp("reg_result_bits");
