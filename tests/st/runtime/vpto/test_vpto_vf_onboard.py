@@ -262,6 +262,10 @@ def _acceptance(output: Path, device_id: int, prepare=_prepare) -> None:
     )
 
 
+@pytest.mark.ci_unscheduled(
+    tier="manual",
+    reason="host-only compiler cache preflight; covered on hardware by test_persistent_vpto_onboard",
+)
 def test_production_build_cache_relocation() -> None:
     if os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1":
         pytest.skip("Opt in with PYPTO_RUN_VPTO_VF_VALIDATION=1")
