@@ -654,9 +654,11 @@ mask 或 prefix mask。squeeze 结果的尾部未定义，因此 mask 只能选�
 Tile。每次 `step` 必须消费当前循环携带的 UReg 值并返回后继值；循环通过 `init_values`
 和 `pl.yield_` 携带它。循环外消费 `pl.yield_` 绑定的循环结果（上例为 `final_ureg`），
 循环结束后恰好调用一次 `flush`。
-后端将状态链降低为一次 alignment 初始化、循环携带的 `!pto.align`、每轮
-`vstur "POST_UPDATE"` 和最后一次 `vstar`。`flush` 返回目标 Tile 的 alias，不会
-清零未写容量。调用方负责保证输出容量，并只读取已写入的前缀。
+PyPTO 在初始化时只加一次视图起点和初始偏移。每次 `step` 生成一条偏移为零的
+`pto.vmi.compress_store`，将返回的 UB 指针传给下一次追加。循环携带这个指针。
+最后一个指针没有后续使用者，PTOAS 0.82 据此为整条流生成一次对齐初始化、
+每次追加的 `vstur "POST_UPDATE"` 和最后一次 `vstar`。
+`flush` 返回目标 Tile 的别名，保留未写入区域的内容。调用方负责保证输出容量，并只读取已写入的前缀。
 
 输入可能没有任何数据块，例如某个批次没有候选元素。循环执行零次时，初始状态原样
 传给循环结果。已经初始化的链仍然需要恰好一次 flush，即使一次 step 都没有执行；
@@ -671,19 +673,11 @@ with pl.reg_scope():
 这样，运行时数据块数量为零或非零都使用同一套 init/step/flush 契约，用户无需另写
 条件分支。编译器可以删除已经证明为空的循环，同时转发其初始状态。
 
-PTOAS 0.77 仍将 stored 形式的 VSQZ 标为纯操作，但该指令会推入供 VSTUR
-消费的 SQZN 计数。在 PTOAS 完成副作用建模前，验证器拒绝 value 和 mask 都是
-循环不变量的写入：至少一个输入必须在当前循环内加载或由循环变量推导。
-输入也可以来自循环携带的寄存器，由 `pl.yield_` 用这样的值更新。
-同一 RegScope 内多个 step 也不能复用等价的 value/mask 生产者，以免
-公共子表达式消除删掉必需的 SQZN 生产者。这包括对同一 value 使用等价的 full mask
-或 prefix mask 重复写出，即使这些 mask 分别构造。这是保守的后端限制，追加语义保持不变。
-
-在 A5 上使用 PTOAS 0.77 时，避免在同一 RegScope 内用相同 mask 追加两次从同一未修改地址
-加载的值。PTOAS 可能合并这两个 stored VSQZ，导致其中一个 VSTUR 缺少 SQZN 计数。
-也应避免在同一 RegScope 内关闭后重新开启流，因为 PTOAS 可能把第二次 AR 重置调度到
-第一次 VSTAR flush 之前。受影响用例及后续验证见
-[PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779)。
+PyPTO 保留了为 [PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779)
+引入的保守检查。每条用于写出的 VSQZ 都要向 VSTUR 提供一次计数。
+为避免优化时丢失计数，追加的数据和掩码中至少有一项须在循环内生成，
+也可以来自循环中更新的寄存器。同一 RegScope 的多个追加位置不能重复使用
+等价的数据和掩码组合，即使分别创建了等价的全选掩码或前缀掩码。
 
 目标必须是静态一维 Vec Tile，或可以按行优先顺序无复制展平的二维 Vec Tile；
 dtype 与输入一致且为 UINT16/UINT32。默认连续布局和显式连续 stride 都可以：
@@ -699,22 +693,20 @@ offset 包含 Tile View 起点；入口检查静态容量边界。
 并在退出区域前恰好 flush 一次。状态不能通过函数返回或容器逃逸。活动链期间不得
 读写、重绑定目标或其别名。流的开启点只能被顺序 for 循环包围，通过 `init_values` 和
 `pl.yield_` 显式携带状态，最多嵌套四层。活动链要求直线控制流或顺序 for 循环，
-通过 lane mask 筛选。
+通过 lane mask 筛选。同一条流的所有追加操作须位于初始化所在的顺序代码块中，
+或位于其直接嵌套的同一个顺序循环中。PTOAS 0.82 可能在不同代码块间重置字节计数，
+因此循环结束后如需继续追加，请先结束当前流再开启新流。
 
-当前基于 AR 的 lowering 同时支持一条**活动**追加链。IR 支持 flush 后开启下一条链，
-实际执行受上述 PTOAS 0.77 调度限制。Ascend C 分别规定 load 和 store 非对齐寄存器上限为四个。
+当前基于 AR 的 lowering 同时支持一条**活动**追加链。如果需要读取写入字节数，
+请在 flush 后、开启下一条流之前读取。Ascend C 分别规定 load 和 store 非对齐寄存器上限为四个。
 squeeze-store 还使用共享 AR 状态。支持多条同时活动的 squeeze 链需要独立管理游标与计数，并验证后端；
 仅增加资源数量限制不能提供这一能力。参见[寄存器数量限制](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/register_data_types/UnalignRegForLoad-UnalignRegForStore.md)
 和 [squeeze-store 的 AR 语义](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html)。
 
-squeeze-store 的对齐状态使用物理 micro 指令，含流的整个 register scope
-使用物理寄存器 codegen。支持连续 load/store、标量广播、索引生成、位重解释、
-比较、选择、squeeze，以及 mask 生成、逻辑运算与前缀计数。流处于活动状态时，
-同一作用域内也可使用 `add`、`adds`、`bitwise_xor`、`duplicate_highest` 和 `gather`。
-每个向量占用完整的 256 字节寄存器，掩码含 64、128 或 256 个 lane。
-流本身仍仅支持追加 UINT16 或 UINT32。索引读取时，标量基址偏移与视图起点
-只对 UB 指针生效一次。对流的目标或其别名做 gather 前，必须先 flush。
+含 squeeze-store 的作用域与普通寄存器作用域使用相同的 VMI 降低逻辑。
+例如，`add` 或 `index_gen` 的结果可直接传给 `step`，无需借助临时 Tile 存取。
+每次追加的数据仍须为占满 256 字节的 UINT16 或 UINT32 向量。
+其他操作沿用各自的 lane 数和数据类型规则。对流的目标或其别名做 gather 前，必须先 flush。
 
-在此路径中，`duplicate_highest` 生成带 `position = "HIGHEST"` 的 `pto.vdup`。
-不含流的 scope 使用 VMI，先用 `vbrc` 广播最后一个 lane 的索引，
+`duplicate_highest` 先用 `vbrc` 广播最后一个 lane 的索引，
 再用 `vselr` 读取该 lane。可选掩码决定保留哪些结果。

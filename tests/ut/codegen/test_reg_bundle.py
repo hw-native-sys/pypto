@@ -1345,8 +1345,10 @@ def test_load_store_load_aliases_share_one_readwrite_capture(tmp_path):
     assert helper.parameter_types == ["!pto.ptr<f32, ub>"]
     assert helper.parameter_effects == ["readwrite"]
     assert bundle.caller_source.count("pto.tile_buf_addr") == 1
-    assert helper.source.count("pto.vmi.vload %arg0[") == 2
-    assert "pto.vmi.vstore" in helper.source
+    # The local UB alignment proof applies to both versions of this Tile.
+    assert helper.source.count("pto.assume_divisible %arg0, 32") == 1
+    assert helper.source.count("pto.vmi.vload %aligned_capture[") == 2
+    assert "pto.vmi.vstore %first, %aligned_capture[" in helper.source
 
 
 def test_bundle_rejects_dynamic_register_offset():

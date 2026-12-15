@@ -70,7 +70,7 @@ class ScopeOperands : public IRVisitor {
  public:
   // Access sites whose Tile operands need an external UB pointer.
   std::vector<CallPtr> memory;
-  bool micro = false;
+  bool block_broadcast = false;
   // Store/control-flow result -> source view. Stores change bytes, not Tile
   // ownership; branch aliases additionally require both sources to agree.
   std::map<const Var*, VarPtr> aliases;
@@ -96,7 +96,7 @@ class ScopeOperands : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init") || IsBlockBroadcastLoad(call);
+    block_broadcast |= IsBlockBroadcastLoad(call);
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
     }
@@ -151,8 +151,7 @@ void RegScopeEmitter::Reset() {
   inside_reg_scope_ = false;
   micro_reg_scope_ = false;
   squeeze_destination_.reset();
-  squeeze_cursor_.clear();
-  squeeze_pointer_type_.clear();
+  squeeze_has_step_ = false;
 }
 
 void RegScopeEmitter::EnterHelperScope(bool micro) {
@@ -187,8 +186,11 @@ std::string RegScopeEmitter::GetRegTypeString(const ir::RegTypePtr& type) const 
   const auto* reg = cg_.backend_->GetExtension<backend::AscendRegSpec>();
   CHECK(type && reg && reg->SupportsRegType(*type)) << "Unsupported A5 register type";
   if (type->GetRegKind() == ir::RegKind::UReg) {
-    CHECK(micro_reg_scope_) << "UReg requires squeeze-store micro lowering";
-    return "!pto.align";
+    // UReg is opaque in PyPTO. Its loop carry is the next UB position,
+    // typed by the one destination live across this loop.
+    CHECK(squeeze_destination_) << "UReg requires an active squeeze stream";
+    auto tile = ir::As<ir::TileType>(squeeze_destination_->GetType());
+    return "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
   }
   if (micro_reg_scope_) {
     if (type->GetRegKind() == ir::RegKind::MaskReg) {
@@ -291,7 +293,7 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
     }
     BindAddress(target.get(), it->second);
   }
-  EnterHelperScope(operands.micro);
+  EnterHelperScope(operands.block_broadcast);
   cg_.EmitStructural("pto.vecscope {");
   cg_.IncreaseIndent();
   cg_.VisitStmt(scope->body_);
@@ -304,6 +306,44 @@ void RegScopeEmitter::EmitScope(const ir::RegScopeStmtPtr& scope) {
   squeeze_status_addresses_.clear();
   reg_tuple_values_.clear();
   for (const auto& local : operands.locals) cg_.fs_->core.var_to_mlir.erase(local.get());
+}
+
+void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
+  if (!reg_emitter_->InsideRegScope()) return ir::IRVisitor::VisitStmt_(op);
+
+  // PTOAS 0.82 treats a standalone compress as a writer of the same
+  // alignment state as compress_store. Keep it ahead of any pending appends.
+  // The verifier guarantees that a register read cannot alias the live
+  // destination and that only the next step or flush can consume the UReg.
+  // Never move appends across stores, barriers, state aliases or control flow.
+  const ir::Stmt* last_squeeze = nullptr;
+  for (const auto& stmt : op->stmts_) {
+    auto assign = ir::As<ir::AssignStmt>(stmt);
+    auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+    if (call && ir::IsOp(call, "reg.squeeze")) last_squeeze = stmt.get();
+  }
+  if (!last_squeeze) return ir::IRVisitor::VisitStmt_(op);
+
+  std::vector<ir::StmtPtr> pending;
+  auto emit_pending = [&]() {
+    for (const auto& step : pending) VisitStmt(step);
+    pending.clear();
+  };
+  for (const auto& stmt : op->stmts_) {
+    auto assign = ir::As<ir::AssignStmt>(stmt);
+    auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+    if (last_squeeze && call && ir::IsOp(call, "reg.squeeze_store_step")) {
+      pending.push_back(stmt);
+      continue;
+    }
+    auto type = assign ? ir::As<ir::RegType>(assign->var_->GetType()) : nullptr;
+    if (!call || !type || type->GetRegKind() == ir::RegKind::UReg) emit_pending();
+    VisitStmt(stmt);
+    if (stmt.get() == last_squeeze) {
+      emit_pending();
+      last_squeeze = nullptr;
+    }
+  }
 }
 
 bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {
@@ -343,48 +383,6 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
     return base;
   };
 
-  if (IsOp(call, "reg.squeeze_store_status")) {
-    const auto base = pointer(args[1], cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX));
-    squeeze_status_addresses_[result.get()] = base;
-    const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT32);
-    cg_.Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
-    cg_.BindVarToMlir(result, value(args[1]));
-    return true;
-  }
-  if (IsOp(call, "reg.squeeze_store_init")) {
-    CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
-    squeeze_cursor_ = pointer(args[0], value(args[1]));
-    auto tile = As<TileType>(args[0]->GetType());
-    squeeze_pointer_type_ = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
-    squeeze_destination_ = args[0];
-    cg_.Emit("pto.sprclr \"AR\"");
-    cg_.Emit(name + " = pto.init_align : !pto.align");
-    bind();
-    return true;
-  }
-  if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush")) {
-    CHECK_SPAN(squeeze_destination_ && squeeze_destination_ == args[1], call->span_)
-        << "Squeeze-store state must use its original destination";
-    if (IsOp(call, "reg.squeeze_store_step")) {
-      // Keep vsqz directly connected to vstur: PTOAS chooses SQZ MODE_STORED
-      // from this use, and pushes the SQZN count needed by the corresponding store.
-      auto packed = cg_.NewNamedTemp("squeeze_packed");
-      cg_.Emit(packed + " = pto.vsqz " + value(args[2]) + ", " + value(args[3]) + " : " + type(args[2]) +
-               ", " + type(args[3]) + " -> " + type(args[2]));
-      cg_.Emit(name + " = pto.vstur " + value(args[0]) + ", " + packed + ", " + squeeze_cursor_ +
-               ", \"POST_UPDATE\" : !pto.align, " + type(args[2]) + ", " + squeeze_pointer_type_ +
-               " -> !pto.align");
-      bind();
-    } else {
-      cg_.Emit("pto.vstar " + value(args[0]) + ", " + squeeze_cursor_ + " : !pto.align, " +
-               squeeze_pointer_type_);
-      cg_.BindVarToMlir(result, value(args[1]));
-      squeeze_destination_.reset();
-      squeeze_cursor_.clear();
-      squeeze_pointer_type_.clear();
-    }
-    return true;
-  }
   if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
     CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
         << "Register micro lowering does not support block_stride";
@@ -570,6 +568,68 @@ bool RegScopeEmitter::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::Var
   return true;
 }
 
+void RegScopeEmitter::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result) {
+  const auto& args = call->args_;
+  auto pointer = [&](const ir::ExprPtr& target, std::string index) {
+    auto var = ir::AsVarLike(target);
+    auto address = reg_addresses_.find(var.get());
+    INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
+        << "Internal error: missing squeeze-store memory capture";
+    auto tile = ir::As<ir::TileType>(target->GetType());
+    const auto element = RegisterElement(tile->dtype_);
+    if (tile->tile_view_ && tile->tile_view_->start_offset) {
+      const auto origin = cg_.EmitArithOperand(tile->tile_view_->start_offset, "index");
+      const auto adjusted = cg_.NewNamedTemp("squeeze_view_offset");
+      cg_.Emit(adjusted + " = arith.addi " + index + ", " + origin + " : index");
+      index = adjusted;
+    }
+    const auto base = cg_.NewNamedTemp("squeeze_base");
+    cg_.Emit(base + " = pto.addptr " + address->second + ", " + index + " : <" + element +
+             ", ub>, index -> <" + element + ", ub>");
+    return base;
+  };
+
+  if (ir::IsOp(call, "reg.squeeze_store_status")) {
+    const auto base = pointer(args[1], cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX));
+    squeeze_status_addresses_[result.get()] = base;
+    const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INT32);
+    cg_.Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
+    cg_.BindVarToMlir(result, cg_.GetExprAsCode(args[1]));
+    return;
+  }
+  if (ir::IsOp(call, "reg.squeeze_store_init")) {
+    CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
+    squeeze_destination_ = args[0];
+    squeeze_has_step_ = false;
+    cg_.BindVarToMlir(result, pointer(args[0], cg_.GetExprAsCode(args[1])));
+    return;
+  }
+
+  CHECK_SPAN(squeeze_destination_ && squeeze_destination_ == args[1], call->span_)
+      << "Squeeze-store state must use its original destination";
+  if (ir::IsOp(call, "reg.squeeze_store_flush")) {
+    // The final pointer must stay unused for PTOAS to fuse dynamic appends.
+    // If simplification removed every append, no store remains to reset AR.
+    if (!squeeze_has_step_) cg_.Emit("pto.sprclr \"AR\"");
+    cg_.BindVarToMlir(result, cg_.GetExprAsCode(args[1]));
+    squeeze_destination_.reset();
+    return;
+  }
+
+  // Apply the view origin and initial offset only at init. Each continuation
+  // uses zero offset so PTOAS can share alignment state and flush once.
+  const auto position = GetRegTypeString(ir::As<ir::RegType>(args[0]->GetType()));
+  const auto data = GetRegTypeString(ir::As<ir::RegType>(args[2]->GetType()));
+  const auto mask = GetRegTypeString(ir::As<ir::RegType>(args[3]->GetType()));
+  const auto zero = cg_.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+  const auto next = cg_.NewNamedTemp(result->name_hint_);
+  cg_.Emit(next + " = pto.vmi.compress_store " + cg_.GetExprAsCode(args[2]) + ", " +
+           cg_.GetExprAsCode(args[0]) + "[" + zero + "], " + cg_.GetExprAsCode(args[3]) + " : " + data +
+           ", " + position + ", index, " + mask + ", " + position);
+  cg_.BindVarToMlir(result, next);
+  squeeze_has_step_ = true;
+}
+
 bool RegScopeEmitter::TryEmitSqueezeStatusRead(const ir::CallPtr& call, const ir::VarPtr& result) {
   INTERNAL_CHECK_SPAN(call->args_.size() == 2, call->span_) << "tile.read requires a Tile and indices";
   auto tile = ir::AsVarLike(call->args_[0]);
@@ -613,6 +673,13 @@ bool RegScopeEmitter::TryEmitCall(const ir::CallPtr& call, const ir::VarPtr& res
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   const auto& args = call->args_;
+  if (ir::IsOp(call, "reg.squeeze_store_init") || ir::IsOp(call, "reg.squeeze_store_step") ||
+      ir::IsOp(call, "reg.squeeze_store_flush") || ir::IsOp(call, "reg.squeeze_store_status")) {
+    CHECK_SPAN(!micro_reg_scope_, call->span_)
+        << "Use separate RegScopes for repeat_block loads and VMI squeeze stores";
+    EmitSqueezeStore(validated, result);
+    return true;
+  }
   if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);

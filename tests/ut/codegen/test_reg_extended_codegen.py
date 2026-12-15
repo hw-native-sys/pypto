@@ -643,20 +643,25 @@ def kernel():
         out = pl.reg.store(dst, 0, selected)
 """)
     source = codegen.PTOCodegen().generate_bundle(lower(function), emit_source_loc=False).helpers[0].source
-    assert "pto.vmi." not in source
-    assert 'position = "HIGHEST"' in source
-    assert source.index("pto.init_align") < source.index("pto.vdup ") < source.index("pto.vsqz ")
-    assert source.index("pto.vstar ") < source.index('pto.sprsts "AR"') < source.index("pto.vgather2 ")
-    active = next(line.split(",")[0].strip() for line in source.splitlines() if f"pto.plt_b{bits} " in line)
-    for opcode in ("vdup", "vadd", "vadds", "vxor"):
-        line = next(line for line in source.splitlines() if f"pto.{opcode} " in line)
-        predicate = line.split(", ")[1 if opcode == "vdup" else 2].split()[0]
+    assert "pto.vmi.vselr " in source
+    assert ("pto.vmi.vsel " in source) == masked
+    assert (
+        source.index("pto.vmi.vadd ")
+        < source.index("pto.vmi.compress_store ")
+        < source.index('pto.sprsts "AR"')
+        < source.index("pto.vmi.vgather ")
+    )
+    active = next(
+        line.split(" = ")[0].strip() for line in source.splitlines() if "pto.vmi.create_mask " in line
+    )
+    for opcode in ("vadd", "vadds", "vxor"):
+        line = next(line for line in source.splitlines() if f"pto.vmi.{opcode} " in line)
         if masked or opcode == "vadds":
-            assert predicate == active
+            assert f", {active} " in line
         else:
-            assert f'{predicate} = pto.pset_b{bits} "PAT_ALL"' in source
+            assert "!pto.vmi.mask" not in line
     llvm = _compile_reg_helper(source, tmp_path)
-    for opcode in ("vdupm", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
+    for opcode in ("vselr", "vadd", "vadds", "vxor", "vgather2", "vstur", "vstar"):
         assert f"@llvm.hivm.{opcode}." in llvm or f"@llvm.hivm.{opcode}(" in llvm
 
 

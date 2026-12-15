@@ -472,6 +472,7 @@ class SqueezeStreamChecker : public IRVisitor {
       state_ = stmt->var_;
       destination_ = call->args_[0];
       init_depth_ = depth_;
+      append_loop_.reset();
       return;
     }
     if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush")) {
@@ -489,6 +490,15 @@ class SqueezeStreamChecker : public IRVisitor {
         state_.reset();
         destination_.reset();
       } else {
+        // PTOAS 0.82 fuses a straight-line chain or one loop with a dead
+        // final cursor. Splitting a chain across blocks can reset AR between
+        // appends and make squeeze_store_status report only the last block.
+        const auto* loop = depth_ == init_depth_ ? nullptr : loops_.back();
+        if (depth_ > init_depth_ + 1 || (append_loop_ && *append_loop_ != loop)) {
+          Error("Keep squeeze-store steps in one straight-line block or one sequential loop per stream",
+                stmt->span_);
+        }
+        append_loop_ = loop;
         if (!loops_.empty()) {
           RecordDependencies(stmt->var_.get(), call->args_[2]);
           RecordDependencies(stmt->var_.get(), call->args_[3]);
@@ -619,18 +629,6 @@ class SqueezeStreamChecker : public IRVisitor {
 
   void VisitExpr_(const CallPtr& call) override {
     if (!inside_region_) return;
-    // A stream selects physical instructions throughout the scope, including
-    // operations before init and after flush. The schemas already match operand
-    // shapes and masks to the result (including byte gathers widened to B16).
-    if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor") ||
-        IsOp(call, "reg.gather")) {
-      auto result = As<RegType>(call->GetType());
-      const auto bytes = result ? result->GetDType().GetByte() : 0;
-      if (!bytes || result->GetShape() != static_cast<int64_t>(256 / bytes)) {
-        Error(call->op_->name_ + " requires one full 256-byte register in a RegScope with squeeze-store",
-              call->span_);
-      }
-    }
     if (IsOp(call, "reg.squeeze_store_status")) {
       Error("Assign squeeze_store_status to a Tile variable before using it", call->span_);
     }
@@ -722,6 +720,7 @@ class SqueezeStreamChecker : public IRVisitor {
   ExprPtr destination_;
   int depth_ = 0;
   int init_depth_ = 0;
+  std::optional<const ForStmt*> append_loop_;  // A null loop denotes steps at the opening depth.
 };
 }  // namespace
 
