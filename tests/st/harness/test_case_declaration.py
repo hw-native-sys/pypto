@@ -1484,5 +1484,615 @@ class TestInlineCaseGuard:
         assert conf.marker_skip_reason(quarantine_item) == "ci_unscheduled (quarantine): flaky"
 
 
+class TestExtendedCompileMarkersAndDistributedDeclarations:
+    """Extended ``@pytest.mark.compile`` kwargs, zero-arg factories, and L3/L4+ declarations."""
+
+    @staticmethod
+    def _conftest() -> Any:
+        return TestPlatformMatrixCollection._conftest()
+
+    def test_extended_compile_marker_validation_and_cache_keys(self):
+        from harness.core import test_runner as tr  # noqa: PLC0415
+
+        conf = self._conftest()
+        mk = TestInlineCaseGuard._marker
+        mk_item = TestInlineCaseGuard._item
+
+        invalid_markers = [
+            mk("compile", codegen_only=1),
+            mk("compile", codegen_only="true"),
+            mk("compile", sync_strategy="invalid"),
+            mk("compile", sync_strategy=123),
+            mk("compile", enable_software_pipeline="yes"),
+            mk("compile", enable_software_pipeline=1),
+            mk("compile", runtime="unknown_runtime"),
+            mk("compile", runtime=123),
+            mk("compile", num_sub_workers=-1),
+            mk("compile", num_sub_workers=True),
+            mk("compile", aicpu_thread_num=-1),
+            mk("compile", aicpu_thread_num=1),
+            mk("compile", aicpu_thread_num=True),
+        ]
+        for bad in invalid_markers:
+            with pytest.raises(pytest.UsageError):
+                conf._validate_st_item_markers(mk_item("t.py::test_bad_ext_compile", [bad]))
+
+        valid_markers = [
+            mk("compile", codegen_only=True),
+            mk("compile", codegen_only=False),
+            mk("compile", sync_strategy="event"),
+            mk("compile", sync_strategy="BUFID"),
+            mk("compile", sync_strategy=_passes.AutoSyncStrategy.BUFID),
+            mk("compile", sync_strategy=None),
+            mk("compile", enable_software_pipeline=True),
+            mk("compile", enable_software_pipeline=False),
+            mk("compile", enable_software_pipeline=None),
+            mk("compile", runtime="tensormap_and_ringbuffer"),
+            mk("compile", runtime="HOST_BUILD_GRAPH"),
+            mk("compile", runtime=_passes.RuntimeKind.HOST_BUILD_GRAPH),
+            mk("compile", runtime=None),
+            mk("compile", num_sub_workers=0, aicpu_thread_num=0),
+            mk("compile", num_sub_workers=2, aicpu_thread_num=4),
+            mk("compile", dump_passes=True),
+            mk("compile", dump_passes=False),
+        ]
+        for ok in valid_markers:
+            conf._validate_st_item_markers(mk_item("t.py::test_ok_ext_compile", [ok]))
+
+        # enable_software_pipeline=True auto-disables enable_buffer_ir unless explicitly specified.
+        sw_item = mk_item(
+            "t.py::test_sw_pipe",
+            [
+                mk(
+                    "compile",
+                    codegen_only=True,
+                    dump_passes=True,
+                    sync_strategy="bufid",
+                    enable_software_pipeline=True,
+                    runtime="host_build_graph",
+                    num_sub_workers=3,
+                    aicpu_thread_num=4,
+                )
+            ],
+        )
+        resolved = conf._resolve_item_compile(sw_item)
+        assert resolved.codegen_only is True
+        assert resolved.dump_passes is True
+        assert resolved.sync_strategy == _passes.AutoSyncStrategy.BUFID
+        assert resolved.enable_software_pipeline is True
+        assert resolved.enable_buffer_ir is False
+        assert "enable_buffer_ir" not in resolved.explicit_keys
+        assert resolved.runtime == _passes.RuntimeKind.HOST_BUILD_GRAPH
+        assert resolved.num_sub_workers == 3
+        assert resolved.aicpu_thread_num == 4
+
+        base_case = _jit_case(name="ext_compile_key")
+        plain_bound = base_case.bind_item("a5")
+        assert tr._cache_key(plain_bound) == "ext_compile_key@a5@default@buffer_ir"
+
+        bound_sw = conf._bind_declared_case_for_item(base_case, sw_item, "a5")
+        assert bound_sw.get_codegen_only() is True
+        assert bound_sw.get_dump_passes() is True
+        assert bound_sw.get_sync_strategy() == _passes.AutoSyncStrategy.BUFID
+        assert bound_sw.get_enable_software_pipeline() is True
+        assert bound_sw.get_enable_buffer_ir() is False
+        assert bound_sw.get_runtime() == _passes.RuntimeKind.HOST_BUILD_GRAPH
+        assert bound_sw.get_num_sub_workers() == 3
+        assert bound_sw.get_aicpu_thread_num() == 4
+
+        bound_mc = bound_sw.bind_item("a5", multi_card=4)
+        assert bound_mc.get_multi_card() == 4
+        key_mc = tr._cache_key(bound_mc)
+        assert key_mc == (
+            "ext_compile_key@a5@default@cgonly@dumppasses@sync_bufid@swpipe1@rt_host_build_graph@subw3@aicpu4@mc4"
+        )
+        assert (
+            len(
+                {
+                    tr._cache_key(plain_bound),
+                    tr._cache_key(plain_bound.bind_item("a5", codegen_only=True)),
+                    tr._cache_key(plain_bound.bind_item("a5", dump_passes=True)),
+                    tr._cache_key(plain_bound.bind_item("a5", sync_strategy=_passes.AutoSyncStrategy.BUFID)),
+                    tr._cache_key(plain_bound.bind_item("a5", enable_software_pipeline=True)),
+                    tr._cache_key(plain_bound.bind_item("a5", runtime=_passes.RuntimeKind.HOST_BUILD_GRAPH)),
+                    tr._cache_key(plain_bound.bind_item("a5", num_sub_workers=2)),
+                    tr._cache_key(plain_bound.bind_item("a5", aicpu_thread_num=4)),
+                    tr._cache_key(plain_bound.bind_item("a5", multi_card=2)),
+                    tr._cache_key(plain_bound.bind_item("a5", multi_card=4)),
+                }
+            )
+            == 10
+        )
+
+        # Case.bind_item rejects bad types/values directly as well.
+        with pytest.raises(TypeError, match="codegen_only"):
+            base_case.bind_item("a2a3", codegen_only=1)
+        with pytest.raises(TypeError, match="dump_passes"):
+            base_case.bind_item("a2a3", dump_passes=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="sync_strategy"):
+            base_case.bind_item("a2a3", sync_strategy="event")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="enable_software_pipeline"):
+            base_case.bind_item("a2a3", enable_software_pipeline=1)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="runtime"):
+            base_case.bind_item("a2a3", runtime="host_build_graph")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="num_sub_workers"):
+            base_case.bind_item("a2a3", num_sub_workers=-1)
+        with pytest.raises(ValueError, match="aicpu_thread_num"):
+            base_case.bind_item("a2a3", aicpu_thread_num=1)
+        with pytest.raises(ValueError, match="multi_card"):
+            base_case.bind_item("a2a3", multi_card=1)
+
+    def test_test_config_propagates_extended_compile_overrides_and_pass_context(self):
+        conf = self._conftest()
+        compile_mark = pytest.mark.compile(
+            codegen_only=True,
+            sync_strategy="bufid",
+            enable_software_pipeline=True,
+            runtime="host_build_graph",
+            aicpu_thread_num=4,
+        ).mark
+        shared_case = _jit_case(name="abs_ext_cfg")
+        item = TestPlatformMatrixCollection._unexpanded_item(
+            shared_case,
+            marks=[compile_mark, pytest.mark.platforms("a5", reason="bufid requires a5").mark],
+        )[0]
+        cfg_a5 = TestPlatformMatrixCollection._config("a5")
+        prior_ctx = _passes.PassContext.current()
+        gen = conf.test_config.__wrapped__(SimpleNamespace(node=item, config=cfg_a5), RunConfig())
+        resolved_cfg = next(gen)
+        active_ctx = _passes.PassContext.current()
+        try:
+            assert active_ctx is not None and active_ctx is not prior_ctx
+            assert active_ctx.get_runtime() == _passes.RuntimeKind.HOST_BUILD_GRAPH
+            assert active_ctx.get_enable_software_pipeline() is True
+            assert active_ctx.get_enable_buffer_ir() is False
+            assert active_ctx.get_sync_strategy() == _passes.AutoSyncStrategy.BUFID
+            assert resolved_cfg.codegen_only is True
+            assert resolved_cfg.sync_strategy == _passes.AutoSyncStrategy.BUFID
+            assert resolved_cfg.enable_software_pipeline is True
+            assert resolved_cfg.aicpu_thread_num == 4
+        finally:
+            with contextlib.suppress(StopIteration):
+                next(gen)
+        assert _passes.PassContext.current() is prior_ctx
+
+    def test_zero_arg_factory_supports_program_and_jit_without_collection_invocation(self):
+        conf = self._conftest()
+        prog_calls = 0
+        jit_calls = 0
+
+        def _make_program():
+            nonlocal prog_calls
+            prog_calls += 1
+            return AbsProgram
+
+        def _make_jit():
+            nonlocal jit_calls
+            jit_calls += 1
+
+            @jit.incore
+            def _inner(a: pl.Tensor[[M, N], pl.FP32], out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+                return pl.store(pl.tile.abs(pl.load(a, [0, 0], [M, N])), [0, 0], out)
+
+            @jit
+            def _entry(a: pl.Tensor[[M, N], pl.FP32], out: pl.Out[pl.Tensor[[M, N], pl.FP32]]):
+                return _inner(a, out)
+
+            return _entry
+
+        with conf._CollectionTorchGuard(Path(__file__)):
+            c_prog = st.case(
+                _make_program,
+                inputs={"a": st.randn((M, N), pl.FP32, seed=0)},
+                golden=lambda t: torch.abs(t["a"]),
+            )
+            c_jit_1 = st.case(
+                _make_jit,
+                inputs={"a": st.randn((M, N), pl.FP32, seed=0), "out": st.zeros((M, N), pl.FP32)},
+                golden=lambda t: torch.abs(t["a"]),
+            )
+            c_jit_2 = st.case(
+                _make_jit,
+                inputs={"a": st.randn((M, N), pl.FP32, seed=1), "out": st.zeros((M, N), pl.FP32)},
+                golden=lambda t: torch.abs(t["a"]),
+            )
+            st.cases(c_jit_1, c_jit_2)
+
+        # Factories must never execute during collection.
+        assert prog_calls == 0 and jit_calls == 0
+        assert c_jit_1.name != c_jit_2.name
+
+        assert c_prog.get_program() is AbsProgram
+        assert prog_calls == 1
+        assert [(s.name, s.shape, s.is_output) for s in c_jit_1.tensor_specs] == [
+            ("a", [M, N], False),
+            ("out", [M, N], True),
+        ]
+        assert jit_calls == 1
+
+    def test_l3_and_l4_max_linqu_level_slot_extraction_and_tuple_golden(self):
+        from harness.core.case import top_distributed_orchestrator  # noqa: PLC0415
+
+        nr = pl.dynamic("NR")
+
+        def _make_l3_jit_host():
+            @pl.jit.incore
+            def _add_step(
+                x: pl.Tensor[[1, N], pl.FP32],
+                y0: pl.Out[pl.Tensor[[1, N], pl.FP32]],
+                y1: pl.Out[pl.Tensor[[1, N], pl.FP32]],
+            ):
+                tx = pl.load(x, [0, 0], [1, N])
+                r0 = pl.store(tx, [0, 0], y0)
+                r1 = pl.store(tx, [0, 0], y1)
+                return r0, r1
+
+            @pl.jit
+            def _chip_step(
+                x: pl.Tensor[[1, N], pl.FP32],
+                y0: pl.Out[pl.Tensor[[1, N], pl.FP32]],
+                y1: pl.Out[pl.Tensor[[1, N], pl.FP32]],
+            ):
+                return _add_step(x, y0, y1)
+
+            @pl.jit.host
+            def _host_entry(
+                x: pl.Tensor[[nr, 1, N], pl.FP32],
+                y0: pl.Out[pl.Tensor[[nr, 1, N], pl.FP32]],
+                y1: pl.Out[pl.Tensor[[nr, 1, N], pl.FP32]],
+            ):
+                for r in pl.range(2):
+                    _chip_step(x[r], y0[r], y1[r], worker=r)
+                return y0, y1
+
+            return _host_entry
+
+        l3_case = st.case(
+            _make_l3_jit_host,
+            inputs={
+                "x": st.randn((2, 1, N), pl.FP32, seed=3),
+                "y0": st.zeros((2, 1, N), pl.FP32),
+                "y1": st.zeros((2, 1, N), pl.FP32),
+            },
+            golden=lambda t: (t["x"] + 1.0, t["x"] - 1.0),
+        )
+        assert [(s.name, s.shape, s.is_output) for s in l3_case.tensor_specs] == [
+            ("x", [2, 1, N], False),
+            ("y0", [2, 1, N], True),
+            ("y1", [2, 1, N], True),
+        ]
+        sample = {
+            "x": torch.full((2, 1, N), 4.0),
+            "y0": torch.zeros((2, 1, N)),
+            "y1": torch.zeros((2, 1, N)),
+        }
+        l3_case.compute_expected(sample)
+        assert torch.equal(sample["y0"], torch.full((2, 1, N), 5.0))
+        assert torch.equal(sample["y1"], torch.full((2, 1, N), 3.0))
+
+        with pytest.raises(ValueError, match="2 outputs"):
+            bad_tuple_len = st.case(
+                _make_l3_jit_host,
+                inputs={"x": st.ones((2, 1, N), pl.FP32)},
+                golden=lambda t: (t["x"],),
+            )
+            bad_tuple_len.compute_expected(
+                {"x": torch.ones((2, 1, N)), "y0": torch.zeros((2, 1, N)), "y1": torch.zeros((2, 1, N))}
+            )
+
+        # L4/L5 forward-compatibility: select Orchestrator with maximum linqu_level, not dict order.
+        span = _ir.Span("<test>", 1, 1)
+        t_l3 = _ir.TensorType([2, 16], pl.FP32)
+        t_l4 = _ir.TensorType([4, 16], pl.FP32)
+        higher_level = next(
+            lvl
+            for attr in ("POD", "CLUSTER_0", "CLOS1", "CLUSTER_1")
+            if (lvl := getattr(_ir.Level, attr, None)) is not None and _ir.level_to_linqu_level(lvl) > 3
+        )
+
+        def _build_l4_prog(first_is_l3: bool) -> Any:
+            b = _ir.IRBuilder()
+            b.begin_program("l4_prog", span)
+            names = ("host_l3", "pod_l4") if first_is_l3 else ("pod_l4", "host_l3")
+            for fn_name in names:
+                b.declare_function(fn_name)
+            for fn_name in names:
+                is_l3 = fn_name == "host_l3"
+                tt = t_l3 if is_l3 else t_l4
+                lvl = _ir.Level.HOST if is_l3 else higher_level
+                in_name, out_name = ("h_in", "h_out") if is_l3 else ("p_in", "p_out")
+                b.begin_function(fn_name, span, level=lvl, role=_ir.Role.Orchestrator)
+                b.func_arg(in_name, tt, span, _ir.ParamDirection.In)
+                out_var = b.func_arg(out_name, tt, span, _ir.ParamDirection.Out)
+                b.return_type(tt)
+                b.return_([out_var], span)
+                b.add_function(b.end_function(span))
+            return b.end_program(span)
+
+        for first_l3 in (True, False):
+            prog_l4 = _build_l4_prog(first_l3)
+            top = top_distributed_orchestrator(prog_l4)
+            assert top is not None and top.name == "pod_l4"
+            l4_case = st.case(prog_l4, name=f"l4_hierarchy_case_{int(first_l3)}")
+            assert [(s.name, s.shape, s.is_output) for s in l4_case.tensor_specs] == [
+                ("p_in", [4, 16], False),
+                ("p_out", [4, 16], True),
+            ]
+
+    def test_multi_card_skip_rules_across_onboard_sim_codegen_and_prepare_only(self):
+        conf = self._conftest()
+        mc2 = TestInlineCaseGuard._marker("multi_card", 2)
+        cg_mark = TestInlineCaseGuard._marker("compile", codegen_only=True)
+
+        def _make_item(opts: dict[str, Any], marks: list[Any], collectonly: bool = False) -> Any:
+            item = TestInlineCaseGuard._item("t.py::test_mc", marks)
+            item.config = SimpleNamespace(
+                option=SimpleNamespace(collectonly=collectonly),
+                getoption=lambda n, default=None: opts.get(n, default),
+            )
+            return item
+
+        # Onboard with 1 device skips.
+        assert "needs 2 devices" in (
+            conf.marker_skip_reason(_make_item({"--platform": "a2a3", "--device": "0"}, [mc2])) or ""
+        )
+        # Onboard with 2 devices runs.
+        assert conf.marker_skip_reason(_make_item({"--platform": "a2a3", "--device": "0,1"}, [mc2])) is None
+        # Simulator with default --device=0 runs without physical cards.
+        assert conf.marker_skip_reason(_make_item({"--platform": "a2a3sim", "--device": "0"}, [mc2])) is None
+        # Per-item @pytest.mark.compile(codegen_only=True) runs without physical cards.
+        assert (
+            conf.marker_skip_reason(_make_item({"--platform": "a2a3", "--device": "0"}, [mc2, cg_mark]))
+            is None
+        )
+        # Stage 1 prepare-only (--collect-only --prepared-cases=...) discovers multi_card cases card-free.
+        assert (
+            conf.marker_skip_reason(
+                _make_item(
+                    {"--platform": "a2a3", "--device": "0", "--prepared-cases": Path("/tmp/prep")},
+                    [mc2],
+                    collectonly=True,
+                )
+            )
+            is None
+        )
+
+    def test_stages_marker_atomic_stamping_mark_filtering_and_worker_lease(self, monkeypatch):
+        from _pytest.mark import deselect_by_mark  # noqa: PLC0415
+
+        from harness import worker_lease as wl  # noqa: PLC0415
+        from harness.core import test_runner as tr  # noqa: PLC0415
+
+        conf = self._conftest()
+        mk = TestInlineCaseGuard._marker
+        mk_item = TestInlineCaseGuard._item
+
+        # Surface stays minimal: unified case_run + cases + precompile (no case_compiled / case_exec).
+        assert hasattr(st, "case_run") and hasattr(st, "precompile")
+        assert not hasattr(st, "case_compiled") and not hasattr(st, "case_exec")
+
+        # Registered markers include stages and the 3 atomic stage_* markers.
+        reg_lines: list[str] = []
+        conf.pytest_configure(
+            SimpleNamespace(
+                addinivalue_line=lambda _k, val: reg_lines.append(val),
+                pluginmanager=SimpleNamespace(hasplugin=lambda _n: True, register=lambda *_a, **_k: None),
+                getoption=lambda _n: None,
+            )
+        )
+        registered = {line.split(":", 1)[0].split("(", 1)[0].strip() for line in reg_lines}
+        assert {"stages", "stage_compile", "stage_execute", "stage_validate", "_st_precompile"} <= registered
+
+        # @st.precompile validation
+        case_a = _jit_case(name="pre_case_a")
+        case_b = _jit_case(name="pre_case_b")
+        case_dup = _jit_case(name="pre_case_a")
+        with pytest.raises(ValueError, match="at least one case"):
+            st.precompile()
+        with pytest.raises(TypeError, match="expected Case instances"):
+            st.precompile("not_a_case")  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="duplicate case name"):
+            st.precompile(case_a, case_dup)
+        pre_mark = st.precompile(case_a, case_b).mark
+        assert pre_mark.name == "_st_precompile" and pre_mark.args == (case_a, case_b)
+
+        for bad_mark in (
+            mk("_st_precompile"),
+            mk("_st_precompile", "bad"),
+            mk("_st_precompile", case_a, case_dup),
+            mk("_st_precompile", case_a, extra=True),
+            mk("stages"),
+            mk("stages", stage="compile"),
+            mk("stages", "unknown"),
+            mk("stages", 123),
+            mk("stages", "compile", "compile"),
+            mk("stages", "execute"),
+            mk("stages", "validate"),
+            mk("stages", "compile", "validate"),
+            mk("stages", "execute", "compile"),
+            mk("stages", "compile", "validate", "execute"),
+        ):
+            with pytest.raises(pytest.UsageError):
+                conf._validate_st_item_markers(mk_item("t.py::test_bad_stage", [bad_mark]))
+
+        # Precedence: pytest.param(..., marks=...) > function > class > module; defaults honor codegen_only.
+        mod_s = mk("stages", "compile", "execute", "validate")
+        cls_s = mk("stages", "compile", "execute")
+        fn_s = mk("stages", "compile")
+        param_s = mk("stages", "compile", "execute")
+        layered = mk_item("t.py::test_layered_stages", [fn_s, param_s, cls_s, mod_s])
+        layered.callspec = SimpleNamespace(params={}, marks=[param_s])
+        assert conf._resolve_item_stages(layered) == ("compile", "execute")
+
+        default_item = mk_item("t.py::test_default_stages", [])
+        assert conf._resolve_item_stages(default_item) == ("compile", "execute", "validate")
+        cg_item = mk_item("t.py::test_cg_stages", [mk("compile", codegen_only=True)])
+        assert conf._resolve_item_stages(cg_item) == ("compile",)
+
+        # Atomic stage_* stamping in pytest_collection_modifyitems + real pytest -m deselect_by_mark.
+        def _make_filterable_item(
+            name: str,
+            fixtures: tuple[str, ...],
+            *,
+            declared: Any = None,
+            marks: list[Any] | None = None,
+        ) -> Any:
+            own_marks = list(marks or [])
+
+            class _FilterableItem:
+                nodeid = f"tests/st/test_stages.py::{name}"
+                module = None
+                path = Path(__file__)
+                fixturenames = fixtures
+                keywords: dict[str, Any]
+
+                def __init__(self) -> None:
+                    self.name = name
+                    self.own_markers = own_marks
+                    self.keywords = {m.name: True for m in own_marks}
+                    self.callspec = SimpleNamespace(
+                        params={"_st_case": declared} if declared is not None else {},
+                        marks=[],
+                    )
+                    self.config = SimpleNamespace(
+                        option=SimpleNamespace(collectonly=False),
+                        getoption=lambda n, default=None: {
+                            "--platform": "a2a3sim",
+                            "--device": "0",
+                        }.get(n, default),
+                    )
+
+                def iter_markers(self, name: str | None = None) -> Any:
+                    return iter([m for m in self.own_markers if name is None or m.name == name])
+
+                def get_closest_marker(self, name: str) -> Any:
+                    return next((m for m in self.own_markers if m.name == name), None)
+
+                def add_marker(self, marker: Any) -> None:
+                    raw = getattr(marker, "mark", marker)
+                    self.own_markers.append(raw)
+                    self.keywords[raw.name] = True
+
+            return _FilterableItem()
+
+        raw_s1 = _jit_case(name="only_stage1_compiled")
+        raw_cg = _jit_case(name="implicit_stage1_cgonly")
+        raw_shared = _jit_case(name="shared_stage1_and_run")
+        raw_s12 = st.case(
+            orchestrator,
+            inputs={"a": st.ones((M, N), pl.FP32), "out": st.zeros((M, N), pl.FP32)},
+            name="only_stage2_exec",
+        )
+
+        it_s1 = _make_filterable_item(
+            "test_s1", ("case_run",), declared=raw_s1, marks=[pytest.mark.stages("compile").mark]
+        )
+        it_cg = _make_filterable_item(
+            "test_cg", ("case_run",), declared=raw_cg, marks=[pytest.mark.compile(codegen_only=True).mark]
+        )
+        it_s12 = _make_filterable_item(
+            "test_s12",
+            ("case_run",),
+            declared=raw_s12,
+            marks=[pytest.mark.stages("compile", "execute").mark],
+        )
+        compile_m = pytest.mark.compile(memory_planner="ptoas").mark
+        mc_m = pytest.mark.multi_card(2).mark
+        it_pre = _make_filterable_item(
+            "test_pre",
+            ("test_runner",),
+            marks=[
+                st.precompile(case_a, raw_shared).mark,
+                pytest.mark.stages("compile").mark,
+                compile_m,
+                mc_m,
+            ],
+        )
+        it_s123 = _make_filterable_item(
+            "test_s123", ("case_run",), declared=raw_shared, marks=[compile_m, mc_m]
+        )
+        all_items = [it_s1, it_cg, it_s12, it_pre, it_s123]
+        conf.pytest_collection_modifyitems(TestPlatformMatrixCollection._config("a2a3sim"), all_items)
+
+        def _select_by_mark_expr(expr: str) -> list[str]:
+            remaining = list(all_items)
+            cfg = SimpleNamespace(
+                option=SimpleNamespace(markexpr=expr),
+                hook=SimpleNamespace(pytest_deselected=lambda items: None),
+            )
+            deselect_by_mark(remaining, cfg)  # type: ignore[arg-type]
+            return [it.name for it in remaining]
+
+        assert _select_by_mark_expr("stage_compile and not stage_execute") == [
+            "test_s1",
+            "test_cg",
+            "test_pre",
+        ]
+        assert _select_by_mark_expr("stage_execute and not stage_validate") == ["test_s12"]
+        assert _select_by_mark_expr("stage_validate") == ["test_s123"]
+
+        # Discovery marks Stage-1-only and @st.precompile cases _stage1_only=True, omits Stage 1 / Stage 1+2
+        # from eager validate=True exec_runs, upgrades shared Stage-3 cases to _stage1_only=False, and keeps
+        # module-level Case objects unmutated.
+        seen: dict[str, Any] = {}
+        exec_runs: list[tuple[Any, DfxOptions]] = []
+        monkeypatch.setattr(conf, "_undiscovered_items", [])
+        session = SimpleNamespace(
+            items=list(all_items),
+            config=SimpleNamespace(
+                option=SimpleNamespace(collectonly=False),
+                getoption=lambda n, default=None: (
+                    True
+                    if n == "--strict-case-discovery"
+                    else {"--platform": "a2a3sim", "--device": "0"}.get(n, default)
+                ),
+            ),
+        )
+        conf._discover_cases(session, seen, None, "a2a3sim", exec_runs)
+        assert conf._undiscovered_items == []
+        assert case_a.get_platform() is None and case_a.get_multi_card() is None
+        assert raw_shared.get_platform() is None
+
+        key_s1 = tr._cache_key(raw_s1.bind_item("a2a3sim"))
+        key_pre_a = tr._cache_key(
+            case_a.bind_item("a2a3sim", memory_planner=MemoryPlanner.PTOAS, multi_card=2)
+        )
+        key_shared = tr._cache_key(
+            raw_shared.bind_item("a2a3sim", memory_planner=MemoryPlanner.PTOAS, multi_card=2)
+        )
+        key_s12 = tr._cache_key(raw_s12.bind_item("a2a3sim"))
+        assert seen[key_s1]._stage1_only is True
+        assert seen[key_pre_a]._stage1_only is True
+        assert seen[key_shared]._stage1_only is False
+        assert seen[key_s12]._stage1_only is False
+        assert [tc.get_name() for tc, _ in exec_runs] == ["shared_stage1_and_run"]
+
+        # worker_lease evicts resident ChipWorker when execute is absent from stages or under @st.precompile.
+        lease_flags: list[bool] = []
+        monkeypatch.setattr(
+            wl, "prepare_item_worker_lease", lambda *, suppress_lease: lease_flags.append(suppress_lease)
+        )
+        onboard_opts = {"--platform": "a2a3", "--device": "0", "--codegen-only": False}
+        for stage_item in (
+            _make_filterable_item(
+                "test_onboard_s1", ("case_run",), declared=raw_s1, marks=[pytest.mark.stages("compile").mark]
+            ),
+            _make_filterable_item("test_onboard_pre", ("test_runner",), marks=[st.precompile(case_a).mark]),
+            _make_filterable_item(
+                "test_onboard_s12",
+                ("case_run",),
+                declared=raw_s12,
+                marks=[pytest.mark.stages("compile", "execute").mark],
+            ),
+        ):
+            stage_item.config = SimpleNamespace(
+                option=SimpleNamespace(collectonly=False),
+                getoption=lambda n, default=None: onboard_opts.get(n, default),
+            )
+            conf.pytest_runtest_setup(stage_item)
+            conf.pytest_runtest_teardown(stage_item)
+        assert lease_flags == [True, True, False]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

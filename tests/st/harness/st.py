@@ -170,7 +170,7 @@ def case(  # noqa: PLR0913 -- 7-parameter pure workload, golden, and validation 
             raise ValueError("st.case(ir.Program) needs an explicit name= -- a Program carries none")
         source = IRKernel(kernel, name=prog_name)
     else:
-        source = ProgramKernel(kernel, name=name)
+        source = ProgramKernel(kernel, name=name, inputs=inputs)
 
     return Case(
         kernel=source,
@@ -214,6 +214,23 @@ def cases(*entries: Any) -> Any:
     return pytest.mark.parametrize("_st_case", list(entries), ids=[i for _, i in unwrapped])
 
 
+def precompile(*entries: Case) -> Any:
+    """Register one or more :class:`Case` objects for card-free Stage 1 precompilation."""
+    if not entries:
+        raise ValueError("st.precompile() needs at least one case")
+    for entry in entries:
+        if not isinstance(entry, Case):
+            raise TypeError(f"st.precompile(): expected Case instances, got {type(entry).__name__}")
+    names = [entry.name for entry in entries]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise ValueError(
+            f"st.precompile(): duplicate case name(s) {duplicates}; names must be unique within a run"
+        )
+    mark = pytest.Mark("_st_precompile", entries, {}, _ispytest=True)
+    return pytest.MarkDecorator(mark, _ispytest=True)
+
+
 def rel_err_under(limit: float) -> Any:
     """A :func:`case` ``compare=`` that bounds the Frobenius relative error."""
 
@@ -231,10 +248,21 @@ class CaseRun:
 
     __test__ = False  # not a pytest test class
 
-    def __init__(self, case: Case, result: RunResult, config: RunConfig | None = None) -> None:
+    def __init__(
+        self,
+        case: Case,
+        result: RunResult,
+        config: RunConfig | None = None,
+        *,
+        stages: tuple[str, ...] = ("compile", "execute", "validate"),
+        runner: Any | None = None,
+    ) -> None:
         self.case = case
         self.result = result
         self.config = config
+        self._stages = stages
+        self._runner = runner
+        self._compiled_program: Any | None = None
 
     @property
     def passed(self) -> bool:
@@ -245,22 +273,51 @@ class CaseRun:
         return self.result.error
 
     @property
-    def work_dir(self) -> Path | None:
-        """The compiled artifact directory, or ``None`` if it was not cached."""
+    def compiled(self) -> Any:
+        """Ready-to-dispatch ``CompiledProgram`` or ``DistributedCompiledProgram`` for Stage-1-only runs."""
+        if "execute" in self._stages:
+            raise AssertionError(
+                "case_run.compiled is only available under @pytest.mark.stages('compile'); "
+                "Stage 2 already executed automatically."
+            )
+        if not self.passed:
+            raise AssertionError(f"{self.case.name} failed: {self.error}")
+        if self._compiled_program is None:
+            if self._runner is None:
+                raise AssertionError(f"{self.case.name}: CaseRun has no TestRunner bound for Stage 1 compile")
+            self._compiled_program = self._runner.compile(self.case)
+        return self._compiled_program
+
+    @property
+    def work_dir(self) -> Path:
+        """The compiled/execution artifact directory for this case run."""
         from harness.core.test_runner import artifact_work_dir  # noqa: PLC0415
 
-        return artifact_work_dir(self.case)
+        if "execute" not in self._stages:
+            result_dir = getattr(self.result, "_work_dir", None)
+            if isinstance(result_dir, Path):
+                return result_dir
+        resolved = artifact_work_dir(self.case)
+        if resolved is not None:
+            return resolved
+        result_dir = getattr(self.result, "_work_dir", None)
+        if isinstance(result_dir, Path):
+            return result_dir
+        raise AssertionError(
+            f"{self.case.name}: no artifact directory available after running the case. "
+            "Run the case through CaseRun / TestRunner.run() before reading case_run.work_dir."
+        )
 
     def dfx(self, relpath: str) -> Path:
         """Path to one file this run's DFX collection wrote, asserted to exist."""
-        assert self.work_dir is not None, (
-            f"{self.case.name}: no artifact directory -- the case was not pre-compiled, "
-            "so its DFX output cannot be located. Declare it with @st.cases(...)."
-        )
         from pypto.runtime.runner import _dfx_file  # noqa: PLC0415
 
         prefix = self.work_dir / "dfx_outputs"
         path = _dfx_file(prefix, relpath)
+        if path is None:
+            parts = Path(relpath).parts
+            if len(parts) >= 3 and (prefix / parts[0] / parts[1]).is_dir():
+                path = _dfx_file(prefix / parts[0] / parts[1], str(Path(*parts[2:])))
         assert path is not None, (
             f"{self.case.name}: expected DFX output at {prefix / relpath}. "
             "Mark the test with @pytest.mark.dfx(...) (or pass --enable-chip-swimlane / --dump-args) "
@@ -284,8 +341,35 @@ class CaseRun:
 
 @pytest.fixture
 def case_run(_st_case: Case, test_runner: Any, test_config: RunConfig) -> CaseRun:
-    """Run the item's case and return its result."""
-    return CaseRun(_st_case, test_runner.run(_st_case), config=test_config)
+    """Run the item's selected stages (compile -> execute -> validate) and return its :class:`CaseRun`."""
+    from harness.core.test_runner import get_current_item_stages  # noqa: PLC0415
+
+    stages: tuple[str, ...] = (
+        getattr(test_config, "_stages", None)
+        or get_current_item_stages()
+        or (("compile",) if test_config.codegen_only else ("compile", "execute", "validate"))
+    )
+    if stages == ("compile",):
+        return CaseRun(
+            _st_case,
+            test_runner.compile_stage1(_st_case),
+            config=test_config,
+            stages=stages,
+            runner=test_runner,
+        )
+    if stages == ("compile", "execute"):
+        return CaseRun(
+            _st_case,
+            test_runner.run(_st_case, validate=False),
+            config=test_config,
+            stages=stages,
+        )
+    return CaseRun(
+        _st_case,
+        test_runner.run(_st_case, validate=True),
+        config=test_config,
+        stages=stages,
+    )
 
 
 __all__ = [
@@ -300,6 +384,7 @@ __all__ = [
     "from_legacy",
     "full",
     "ones",
+    "precompile",
     "rand",
     "randint",
     "randn",
