@@ -39,8 +39,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 SIZE = 64  # matches COUNT_PER_RANK in simpler broadcast_kernel.cpp
 NR = pl.dynamic("NR")
@@ -49,7 +48,10 @@ NR = pl.dynamic("NR")
 def _expected_broadcast(inputs: torch.Tensor) -> torch.Tensor:
     """Root row replicated on every rank."""
     root_row = inputs[0, 0]
-    return torch.stack([root_row] * inputs.shape[0]).unsqueeze(1)
+    expected = torch.stack([root_row] * inputs.shape[0]).unsqueeze(1)
+    for r in range(1, inputs.shape[0]):
+        assert not torch.allclose(expected[r], inputs[r]), f"non-root rank {r} input matches root"
+    return expected
 
 
 def _make_rank_inputs(n_ranks: int) -> torch.Tensor:
@@ -144,36 +146,30 @@ class BroadcastMesh:
         return outputs
 
 
-class TestL3Broadcast:
-    """L3 distributed runtime: N-rank broadcast via root stage-in + notify/wait + remote_load."""
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_broadcast(self, test_config, device_ids, n_ranks):
-        """Compile and run mesh broadcast for P=2 or P=4; skip when devices are scarce."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"broadcast P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        compiled = ir.compile(
-            BroadcastMesh,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                BroadcastMesh,
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, SIZE),
+                        pl.FP32,
+                        init=lambda r=n_ranks: _make_rank_inputs(r),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, SIZE), pl.FP32),
+                },
+                name=f"l3_mesh_broadcast_p{n_ranks}",
+                golden=lambda t: _expected_broadcast(t["inputs"]),
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, SIZE), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = _expected_broadcast(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"broadcast P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-        # Non-root inputs must not leak into outputs.
-        for r in range(1, n_ranks):
-            assert not torch.allclose(outputs[r], inputs[r]), f"non-root rank {r} input leaked into output"
+        for n_ranks in (2, 4)
+    ]
+)
+def test_broadcast(case_run):
+    """L3 distributed runtime: N-rank broadcast via root stage-in + notify/wait + remote_load."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

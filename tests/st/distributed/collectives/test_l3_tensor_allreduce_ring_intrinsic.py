@@ -33,8 +33,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 STAGE_CHUNK = 8192
 
@@ -190,102 +189,94 @@ def _build_ring_allreduce_program(
     return RingAllReduceIntrinsicNRank
 
 
-class TestL3TensorRingAllReduceIntrinsic:
-    """L3 distributed runtime: ring allreduce via the composite intrinsic.
-
-    Validates that the lowered ring composite produces the expected on-board
-    reduction for arbitrary static lengths.
-    """
-
-    @pytest.mark.parametrize("size", [1, 17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_ring_allreduce_intrinsic(self, test_config, device_ids, n_ranks, size):
-        """Run non-divisible and larger-than-UB ring allreduce at P=2/P=4."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_ring_allreduce_program(n_ranks, size)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks, s=size: _build_ring_allreduce_program(r, s),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+                },
+                name=f"l3_tensor_ring_allreduce_intrinsic_p{n_ranks}_n{size}",
+                golden=lambda t: _expected_allreduce(t["inputs"]),
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
+        for size in (1, 17, 4097, 65537)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_ring_allreduce_intrinsic(case_run):
+    """Run non-divisible and larger-than-UB ring allreduce at P=2/P=4."""
+    case_run.assert_passed()
 
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
 
-        compiled(inputs, outputs)
-
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"ring allreduce intrinsic P={n_ranks} mismatch: "
-            f"max diff = {(outputs - expected).abs().max().item()}"
+@pytest.mark.multi_card(2)
+@st.cases(
+    *[
+        st.case(
+            lambda op=reduce_op: _build_ring_allreduce_program(2, 17, reduce_op=op),
+            inputs={
+                "inputs": st.tensor(
+                    (2, 1, 17),
+                    pl.FP32,
+                    init=lambda on=op_name: _make_rank_inputs(2, 17, op_name=on),
+                ),
+                "outputs": st.zeros((2, 1, 17), pl.FP32),
+            },
+            name=f"l3_tensor_ring_allreduce_intrinsic_op_{op_name}_p2_n17",
+            golden=lambda t, on=op_name: _expected_allreduce(t["inputs"], on),
         )
-
-    @pytest.mark.parametrize(
-        ("reduce_op", "op_name"),
-        [
+        for reduce_op, op_name in (
             (pld.ReduceOp.Sum, "sum"),
             (pld.ReduceOp.Max, "max"),
             (pld.ReduceOp.Min, "min"),
             (pld.ReduceOp.Prod, "prod"),
-        ],
-    )
-    def test_ring_allreduce_reduce_ops(self, test_config, device_ids, reduce_op, op_name):
-        """Exercise every public reduction operator through the real ring pipeline."""
-        n_ranks = 2
-        size = 17
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        )
+    ]
+)
+def test_ring_allreduce_reduce_ops(case_run):
+    """Exercise every public reduction operator through the real ring pipeline."""
+    case_run.assert_passed()
 
-        program = _build_ring_allreduce_program(n_ranks, size, reduce_op=reduce_op)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
+
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                lambda r=n_ranks, s=size: _build_ring_allreduce_program(
+                    r,
+                    s,
+                    dtype=pl.FP16,
+                    dtype_bytes=2,
+                ),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, size),
+                        pl.FP16,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s, torch_dtype=torch.float16),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, size), pl.FP16),
+                },
+                name=f"l3_tensor_ring_allreduce_intrinsic_fp16_p{n_ranks}_n{size}",
+                golden=lambda t: _expected_allreduce(t["inputs"]),
+                rtol=2e-2,
+                atol=2e-2,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        inputs = _make_rank_inputs(n_ranks, size, op_name=op_name)
-        outputs = torch.zeros_like(inputs)
-        compiled(inputs, outputs)
-        expected = _expected_allreduce(inputs, op_name)
-        assert torch.allclose(outputs, expected), (
-            f"ring {op_name} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("size", [1, 17, 8193, 32769])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_ring_allreduce_fp16_arbitrary_lengths(self, test_config, device_ids, size, n_ranks):
-        """Validate short, odd-tail, and multi-UB-chunk FP16 ring inputs."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"ring allreduce P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_ring_allreduce_program(
-            n_ranks,
-            size,
-            dtype=pl.FP16,
-            dtype_bytes=2,
-        )
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-        inputs = _make_rank_inputs(n_ranks, size, torch_dtype=torch.float16)
-        outputs = torch.zeros_like(inputs)
-        compiled(inputs, outputs)
-        expected = _expected_allreduce(inputs)
-        assert torch.allclose(outputs, expected, rtol=2e-2, atol=2e-2), (
-            f"ring FP16 length={size} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+        for size in (1, 17, 8193, 32769)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_ring_allreduce_fp16_arbitrary_lengths(case_run):
+    """Validate short, odd-tail, and multi-UB-chunk FP16 ring inputs."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
