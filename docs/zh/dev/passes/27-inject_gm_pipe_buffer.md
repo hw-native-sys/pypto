@@ -65,52 +65,86 @@ program = inject_pass(program)
 @pl.program
 class Before:
     @pl.function(type=pl.FunctionType.AIC)
-    def compute_aic(self, x, y, out_0):
-        # ... aic_initialize_pipe(...) 和 Cube ops ...
+    def compute_aic(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ):
+        peer = pl.import_peer_buffer(name="c2v", peer_func="compute_aiv")
+        pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
 
     @pl.function(type=pl.FunctionType.AIV)
-    def compute_aiv(self, x, y, out_0):
-        # ... aiv_initialize_pipe(...) 和 Vector ops ...
+    def compute_aiv(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
         return out_0
 
     @pl.function(type=pl.FunctionType.Group)
-    def compute(self, x, y, out_0):
+    def compute(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
         self.compute_aic(x, y, out_0)
-        return self.compute_aiv(x, y, out_0)
+        updated = self.compute_aiv(x, y, out_0)
+        return updated
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x, y):
-        out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-        return self.compute(x, y, out_0)
+    def main(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        updated = self.compute(x, y, out_0)
+        return updated
 ```
 
 **After**：
+
+示例用 `scratch` 表示编译器生成的 `__gm_pipe_buffer`，省略了计算操作。
 
 ```python
 @pl.program
 class After:
     @pl.function(type=pl.FunctionType.AIC)
-    def compute_aic(self, x, y, out_0, __gm_pipe_buffer):
-        # ... aic_initialize_pipe(...) 引用 __gm_pipe_buffer ...
+    def compute_aic(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ):
+        peer = pl.import_peer_buffer(name="c2v", peer_func="compute_aiv")
+        pl.aic_initialize_pipe(peer, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
 
     @pl.function(type=pl.FunctionType.AIV)
-    def compute_aiv(self, x, y, out_0, __gm_pipe_buffer):
-        # ... aiv_initialize_pipe(...) 引用 __gm_pipe_buffer ...
-        return out_0, __gm_pipe_buffer
+    def compute_aiv(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+        return out_0, scratch
 
     @pl.function(type=pl.FunctionType.Group)
-    def compute(self, x, y, out_0, __gm_pipe_buffer):
-        self.compute_aic(x, y, out_0, __gm_pipe_buffer)
-        results = self.compute_aiv(x, y, out_0, __gm_pipe_buffer)
-        return results[0], __gm_pipe_buffer
+    def compute(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]],
+    ) -> tuple[pl.Tensor[[16, 128], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        self.compute_aic(x, y, out_0, scratch)
+        results = self.compute_aiv(x, y, out_0, scratch)
+        updated = results[0]
+        return updated, scratch
 
     @pl.function(type=pl.FunctionType.Orchestration)
-    def main(self, x, y):
-        out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
-        # 由本 Pass 注入的占位 tensor.create；最终分配形状由 codegen 生成。
-        __gm_pipe_buffer = pl.create_tensor([1], dtype=pl.FP32)
-        results = self.compute(x, y, out_0, __gm_pipe_buffer)
-        return results[0]
+    def main(
+        self, x: pl.Tensor[[16, 128], pl.FP32], y: pl.Tensor[[16, 128], pl.FP32],
+        out_0: pl.Out[pl.Tensor[[16, 128], pl.FP32]],
+    ) -> pl.Tensor[[16, 128], pl.FP32]:
+        scratch = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+        results = self.compute(x, y, out_0, scratch)
+        updated = results[0]
+        return updated
 ```
 
 ## 实现

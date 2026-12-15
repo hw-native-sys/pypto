@@ -201,7 +201,16 @@ def test_dynamic_mixed_submit_keeps_completion_after_workspace():
     props.insert(passes.IRProperty.UseAfterDef)
     passes.verify_properties(props, result, "LegalizeSpmdLaunches")
     assert code.index("if (") < code.index("gm_pipe_buffer_") < code.index("rt_submit_task(mixed_")
-    assert "spmd_empty_tid" in code
+    # Both branches must feed the completion handle used by the downstream fence.
+    completion = re.search(r"\b(\w+) = spmd_empty_tid;", code)
+    assert completion, code
+    tid = completion[1]
+    assert re.search(rf"TaskId (\w+) = \w+\.task_id\(\);\s+{tid} = \1;", code[: completion.start()])
+    fence = re.search(rf"(\w+)_deps\[\1_deps_count\+\+\] = {tid};", code)
+    assert fence, code
+    params = fence[1]
+    assert f"{params}.set_dependencies({params}_deps, {params}_deps_count);" in code
+    assert f"rt_submit_dummy_task({params})" in code
     assert code.count("rt_submit_dummy_task(") == 2
 
 

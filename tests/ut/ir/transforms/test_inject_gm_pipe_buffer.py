@@ -144,6 +144,85 @@ class Expected:
     ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
 
 
+def test_workspace_only_writeback_preserves_empty_payload():
+    """A packed empty tuple has no data slots, even when returned through a variable."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tuple[()]:
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+            empty = ()
+            return empty
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            result = self.kernel(x)
+            _alias = result
+            with pl.manual_scope():
+                launch = pl.submit(self.kernel, x)
+                _payload = launch[0]
+                done = launch[1]
+                _fence = pl.system.task_dummy(deps=[done])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self, x: pl.Tensor[[1], pl.FP32], scratch: pl.Out[pl.Tensor[[1], pl.FP32]]
+        ) -> pl.Tensor[[1], pl.FP32]:
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+            _empty = ()
+            return scratch
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            buf0 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+            _result = self.kernel(x, buf0)
+            _alias = ()
+            with pl.manual_scope():
+                buf1 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+                launch = pl.submit(self.kernel, x, buf1)
+                _payload = ()
+                done = launch[1]
+                _fence = pl.system.task_dummy(deps=[done])
+
+    ir.assert_structural_equal(_run_inject(Before), passes.convert_to_ssa()(Expected))
+
+
+def test_empty_launch_directions_allow_inference_after_workspace_injection():
+    """The low-level constructors accept explicit empty lists that the DSL normally omits."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[1], pl.FP32]):
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            self.kernel(x)
+            with pl.manual_scope():
+                _done = pl.submit(self.kernel, x)
+
+    class EmptyDirections(ir.IRMutator):
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                return ir.Call(op.op, op.args, op.kwargs, {"arg_directions": []}, op.type, op.span)
+            return super().visit_call(op)
+
+        def visit_submit(self, op):
+            return ir.Submit(op.op, op.args, op.deps, op.kwargs, {"arg_directions": []}, op.type, op.span)
+
+    ssa = passes.convert_to_ssa()(Before)
+    after = passes.inject_gm_pipe_buffer()(EmptyDirections().visit_program(ssa))
+    derive = passes.derive_call_directions()
+    ir.assert_structural_equal(derive(after), derive(passes.inject_gm_pipe_buffer()(ssa)))
+
+
 def test_gm_pipe_injection_handles_submit_launched_group():
     """Submit projects the original output and skips the workspace before the task ID."""
 

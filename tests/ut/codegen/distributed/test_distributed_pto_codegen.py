@@ -2560,23 +2560,35 @@ def test_scatter_scratch_preserves_explicit_submit_output(tmp_path):
     class P:
         @pl.function(type=pl.FunctionType.InCore)
         def fetch(
-            self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[32], pl.FP32]]
-        ) -> pl.Tensor[[32], pl.FP32]:
+            self, src: pld.DistributedTensor[[1, 32], pl.FP32], dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]]
+        ) -> pl.Tensor[[1, 32], pl.FP32]:
             session = pld.system.make_session(pld.get_comm_ctx(src))
             result, event = pld.tile.get_async(dst, 1, src, session)
             pld.system.defer_wait_event(event)
             return result
 
+        @pl.function(type=pl.FunctionType.InCore)
+        def consume(
+            self, x: pl.Tensor[[1, 32], pl.FP32], out: pl.Out[pl.Tensor[[1, 32], pl.FP32]]
+        ) -> pl.Tensor[[1, 32], pl.FP32]:
+            tile = pl.load(x, [0, 0], [1, 32])
+            return pl.store(tile, [0, 0], out)
+
         @pl.function(type=pl.FunctionType.Orchestration)
-        def chip(self, src: pld.DistributedTensor[[32], pl.FP32], dst: pl.Out[pl.Tensor[[32], pl.FP32]]):
+        def chip(
+            self,
+            src: pld.DistributedTensor[[1, 32], pl.FP32],
+            dst: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+            out: pl.Out[pl.Tensor[[1, 32], pl.FP32]],
+        ):
             with pl.manual_scope():
-                result, _tid = pl.submit(self.fetch, src, dst)
+                result, tid = pl.submit(self.fetch, src, dst)
+                _copy, _tid = pl.submit(self.consume, result, out, deps=[tid])
 
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
     program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
-    # Scratch is the last writable tensor. Keep the implicit CommCtx suffix
-    # and make sure the caller still reads dst before the new scratch slot.
+    # Scratch is the last writable tensor, before the implicit CommCtx suffix.
     props = passes.IRPropertySet()
     props.insert(passes.IRProperty.SignatureContractValid)
     passes.verify_properties(props, program, "URMA scratch injection")
@@ -2590,6 +2602,7 @@ def test_scatter_scratch_preserves_explicit_submit_output(tmp_path):
     assert "add_output(urma_scatter_scratch_" in orch
     assert "add_output(ext_dst)" in orch, orch
     assert orch.index("add_output(ext_dst)") < orch.index("add_output(urma_scatter_scratch_")
+    assert "add_input(ext_dst)" in orch, orch
 
 
 def test_urma_scatter_get_mix_members_share_scratch_payload(tmp_path):

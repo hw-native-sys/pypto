@@ -211,10 +211,10 @@ class ScratchRewriter : public IRMutator {
       if (tuple) {
         // Rewrite existing projections directly. No binding is needed for
         // the unused workspace, and Submit's task ID moves one slot right.
-        const auto physical = As<TupleType>(value->GetType());
         const bool submit = As<Submit>(value) != nullptr;
-        const int data_slots = static_cast<int>(physical->types_.size()) - (submit ? 2 : 1);
-        widened_[var.get()] = {result, data_slots, submit && As<TupleType>(tuple->types_.front())};
+        const auto packed = submit ? As<TupleType>(tuple->types_.front()) : nullptr;
+        const auto data_slots = packed ? packed->types_.size() : tuple->types_.size() - (submit ? 1 : 0);
+        widened_[var.get()] = {result, static_cast<int>(data_slots), packed != nullptr};
         return SeqStmts::Flatten(std::move(prefix), op->span_);
       }
       // A former single tensor result keeps its original SSA identity.
@@ -266,8 +266,8 @@ class ScratchRewriter : public IRMutator {
     if (!writeback_ && stmt == op) return stmt;
     auto updated = MutableCopy(As<ReturnStmt>(stmt));
     auto& values = updated->value_;
-    // Wrappers can forward a whole tuple as a single return expression.
-    if (flat_returns_ && values.size() == 1) {
+    // Flatten even an empty packed return when the workspace is the only writeback.
+    if ((writeback_ || flat_returns_) && values.size() == 1) {
       if (auto tuple = As<MakeTuple>(values.front())) {
         values = tuple->elements_;
       } else if (auto type = As<TupleType>(values.front()->GetType())) {
@@ -329,15 +329,23 @@ class ScratchRewriter : public IRMutator {
     INTERNAL_CHECK_SPAN(binding.position <= static_cast<std::ptrdiff_t>(args.size()), span)
         << "Missing arguments for workspace injection into " << gv->name_;
     args.insert(args.begin() + binding.position, workspace);
-    for (auto& [key, attr] : attrs) {
+    for (auto iter = attrs.begin(); iter != attrs.end();) {
+      auto& [key, attr] = *iter;
       if (key == kAttrArgDirections) {
         auto& dirs = std::any_cast<std::vector<ArgDirection>&>(attr);
+        // An explicit empty list requests inference. DeriveCallDirections
+        // only infers directions when the attribute is absent.
+        if (dirs.empty()) {
+          iter = attrs.erase(iter);
+          continue;
+        }
         dirs.insert(dirs.begin() + binding.position, ArgDirection::OutputExisting);
       } else if (key == kAttrArgDirectionOverrides) {
         for (auto& index : std::any_cast<std::vector<int32_t>&>(attr)) {
           if (index >= binding.position) ++index;
         }
       }
+      ++iter;
     }
 
     auto type = value->GetType();
@@ -346,15 +354,14 @@ class ScratchRewriter : public IRMutator {
       auto tuple = As<TupleType>(type);
       auto types = tuple ? tuple->types_ : std::vector<TypePtr>{type};
       INTERNAL_CHECK_SPAN(!submit || types.size() >= 2, span) << "Missing Submit writeback or task ID";
-      if (submit && types.size() == 2) {
-        if (auto packed = As<TupleType>(types.front())) {
-          auto tid = types.back();
-          types = packed->types_;
-          types.push_back(tid);
+      if (submit) {
+        types.pop_back();  // MakeCallResultType appends the task ID after all writebacks.
+        if (types.size() == 1) {
+          if (auto packed = As<TupleType>(types.front())) types = packed->types_;
         }
       }
-      types.insert(types.end() - (submit ? 1 : 0), workspace->GetType());
-      type = std::make_shared<TupleType>(std::move(types));
+      types.push_back(workspace->GetType());
+      type = MakeCallResultType(types, submit != nullptr);
     }
     if (submit) {
       return std::make_shared<Submit>(submit->op_, std::move(args), submit->deps_, submit->kwargs_,
