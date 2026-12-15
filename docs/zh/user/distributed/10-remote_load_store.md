@@ -90,6 +90,50 @@ barrier 也为 store 排序。
 输入/输出。规则是结构性的：任何你想共享的内容都必须流经 window buffer 的
 `pld.DistributedTensor` 视图。
 
+## A5 上的环序对端拉取
+
+每个 rank 先用 `pl.tile.store` 写入自己的窗口切片，再用
+`pld.system.notify` 将对端的就绪计数器加一，参数为
+`op=pld.NotifyOp.AtomicAdd` 和 `value=1`。在每个接收方的窗口中，每个
+发送方各用一个计数器。原子加法允许不同发送方的计数器共享标量缓存行。
+计数器初始化为零，轮次从一开始计数。编译器在窗口写入后插入 GM 发布栅栏，
+确保接收方看到信号时数据已经可见。通过
+`cache=store_cache` 选择存储策略，例如 `pl.CachePolicy.DEFAULT` 或
+`pl.CachePolicy.NOT_ALLOC_CLEAN`。
+
+对应的 `pld.system.wait` 返回后，`pld.tile.peer_pull` 将对端窗口直接
+读入本地 tile。默认策略 `pl.CachePolicy.NOT_ALLOC_KEEP` 在 L2 未命中时
+不分配新缓存行。所有接收方完成读取前，发布方须保持窗口数据不变。例如，
+收到读取确认后再在下一轮复用窗口。就绪和确认计数器应使用独立槽位，每个
+槽位仅由一个发送方写入。
+
+`pld.ring_peer(rank, step, nranks)` 返回 `(rank + step) % nranks`。
+第 0 步指向本地 rank。同一步中，每个 rank 选择不同的数据源，第 1 步到
+第 `nranks - 1` 步恰好遍历每个对端一次。各 rank 同步推进时，读取请求
+便能分散到不同来源。请从数据窗口的 `CommCtx` 获取 `rank` 和 `nranks`，
+信号窗口须沿用相同的 rank 编号。
+
+为了得到确定性的 FP32 求和结果，按**源端的逻辑 rank** 暂存各 tile，
+再依次累加 rank 0 到 rank `nranks - 1` 的数据。这样每个 rank 都会以
+相同顺序执行 FP32 加法。以下 InCore 片段假定每个 rank 已发布一个 tile，
+INT32 就绪信号为每个发送方分配一行 32 字节的槽位，本地 FP32 暂存张量
+`staged` 的形状为 `[nranks, SIZE]`。
+
+```python
+staged = pl.store(local, [rank, 0], staged)
+for step in pl.range(1, nranks):
+    peer = pld.ring_peer(rank, step, nranks)
+    pld.system.wait(ready, [peer, 0], generation, cmp=pld.WaitCmp.Ge)
+    part = pld.tile.peer_pull(window, peer, [0, 0], [1, SIZE])
+    staged = pl.store(part, [peer, 0], staged)
+
+pl.system.fence()
+total = pl.load(staged, [0, 0], [1, SIZE])
+for logical_rank in pl.range(1, nranks):
+    part = pl.load(staged, [logical_rank, 0], [1, SIZE])
+    total = pl.add(total, part)
+```
+
 ## 从 tensor 级 kernel 推送计算值
 
 上面的示例是 `@pl.jit.incore`（tile 级）kernel，因此 `pl.load` 产生 `Tile`，

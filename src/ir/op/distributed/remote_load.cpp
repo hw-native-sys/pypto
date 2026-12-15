@@ -21,7 +21,7 @@
  *
  * IR signature::
  *
- *     pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+ *     pld.tile.remote_load(target, peer, offsets, shape[, valid_shape], *, cache)
  *         -> TileType(shape, target.dtype)
  *
  * The DSL surface (``pld.tile.remote_load`` in
@@ -110,11 +110,18 @@ TypePtr DeduceRemoteLoadType(const std::vector<ExprPtr>& args,
   CHECK_SPAN(!dist_type->tensor_view_ || !IsMxTensorLayout(dist_type->tensor_view_->layout), args[0]->span_)
       << "pld.tile.remote_load does not support MX-layout tensors";
 
-  // peer must be a scalar (integer rank index). Allow any ScalarType — dtype
-  // narrowing to integer is handled at codegen time when emitting the
-  // peer-offset scalar arithmetic.
-  CHECK(IsA<ScalarType>(args[1]->GetType()))
-      << "pld.tile.remote_load peer must be a scalar (rank index), got " << args[1]->GetType()->TypeName();
+  const auto peer_type = As<ScalarType>(args[1]->GetType());
+  CHECK(peer_type && (peer_type->dtype_.IsInt() || peer_type->dtype_ == DataType::INDEX))
+      << "pld.tile.remote_load peer must be a scalar with integer or index dtype";
+  const auto peer_const = As<ConstInt>(args[1]);
+  CHECK(!peer_const || peer_const->value_ >= 0) << "pld.tile.remote_load peer rank must be nonnegative";
+
+  const int cache = GetKwargOr<int>(kwargs, "cache", static_cast<int>(CachePolicy::kDefault));
+  // BYPASS can require a driver-managed uncached alias of the source on A2/A3.
+  // Peer windows are addressed through CommCtx and have no such alias contract.
+  CHECK(IsTileCachePolicy(cache) && cache != static_cast<int>(CachePolicy::kBypass))
+      << "pld.tile.remote_load requires DEFAULT or an A5 DMA cache hint; "
+         "BYPASS and DCACHE_BYPASS are not supported for peer windows";
 
   auto offsets_tuple = As<MakeTuple>(args[2]);
   CHECK(offsets_tuple) << "pld.tile.remote_load offsets must be a tuple (MakeTuple of scalars), got "
@@ -269,6 +276,7 @@ REGISTER_OP("pld.tile.remote_load")
     .add_argument("shape", "Tile shape per dimension (MakeTuple of scalars)")
     .add_argument("valid_shape", "Optional valid tile extent for ragged tails (MakeTuple of scalars)")
     .set_attr<bool>("allow_physical_tail_padding")
+    .set_attr<int>("cache")
     .no_memory_spec()
     // Pulls a peer's window into a fresh SSA tile: every operand is a read.
     .no_arg_writes()

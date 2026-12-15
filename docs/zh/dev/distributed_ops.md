@@ -229,7 +229,7 @@ rank 分叉的控制流会死锁，由 `TWAIT` 的自旋计数断言暴露。
 ### `pld.tile.remote_load`（TLOAD）
 
 ```text
-pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+pld.tile.remote_load(target, peer, offsets, shape[, valid_shape], *, cache=None)
     -> TileType(shape, target.dtype)
 ```
 
@@ -253,6 +253,13 @@ rank 索引；`offsets` / `shape` / 可选 `valid_shape` 必须各为 `MakeTuple
 
 DSL（`python/pypto/language/distributed/op/tile_ops.py`）接受位置或关键字参数；
 IR 算子保持位置参数，与 `tile.load` 一致。
+
+DSL 的 `pld.tile.peer_pull` 构造同一个 IR 算子，默认显式设置
+`CachePolicy.NOT_ALLOC_KEEP`。普通 `remote_load` 省略 `cache` 时采用
+目标平台的默认策略。A5 的 DMA 缓存提示经 `pto.tload` 的 `l2_hint`
+属性传递。对端窗口不支持 `BYPASS` 和 `DCACHE_BYPASS`。
+`pld.ring_peer` 展开为整数索引运算。通信上下文物化和通信栅栏阶段继续
+处理相同的窗口操作数、本地写入、通知和等待。
 
 ### `pld.tile.remote_store` / `pld.tensor.remote_store`（TSTORE）
 

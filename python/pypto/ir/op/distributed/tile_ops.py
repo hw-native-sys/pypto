@@ -17,7 +17,7 @@ from collections.abc import Sequence
 
 from pypto.pypto_core import DataType
 from pypto.pypto_core import ir as _ir_core
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, Span, UrmaCqePolicy
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, CachePolicy, Call, Expr, Span, UrmaCqePolicy
 
 from ...utils import _get_span_or_capture, _normalize_expr, _to_make_tuple
 from ..system_ops import _check_enum
@@ -92,11 +92,12 @@ def get_async(
 
 def remote_load(
     target: Expr,
-    peer: Expr,
+    peer: int | Expr,
     offsets: Sequence[int | Expr] | _ir_core.MakeTuple,
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None = None,
     *,
+    cache: CachePolicy | None = None,
     span: Span | None = None,
 ) -> Call:
     """Build a ``pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])`` Call.
@@ -104,7 +105,7 @@ def remote_load(
     Args:
         target: A :class:`ir.Expr` with type :class:`ir.DistributedTensorType`
             (the verifier rejects plain :class:`ir.TensorType`).
-        peer: Scalar peer rank index (:class:`ir.Expr` of :class:`ir.ScalarType`).
+        peer: Integer or integer scalar expression giving the peer rank.
         offsets: Per-dimension offsets into ``target``'s coordinate space —
             sequence of ints/:class:`ir.Expr`, or an existing :class:`ir.MakeTuple`.
         shape: Per-dimension tile shape — same shape conventions as ``offsets``.
@@ -114,22 +115,24 @@ def remote_load(
             must be runtime-bound by a kernel scalar, loop variable, or physical
             tensor-shape parameter; a type-metadata-only symbol is rejected
             during PTO codegen.
+        cache: Optional remote DMA load cache policy. Omit for the target default.
         span: Optional source span (auto-captured if absent).
 
     Returns:
         :class:`ir.Call` with result type :class:`ir.TileType` (shape =
         ``shape``, dtype = ``target.dtype``).
     """
-    return _build_remote_load(target, peer, offsets, shape, valid_shape, span=span)
+    return _build_remote_load(target, peer, offsets, shape, valid_shape, cache=cache, span=span)
 
 
 def _remote_load_with_physical_tail_padding(
     target: Expr,
-    peer: Expr,
+    peer: int | Expr,
     offsets: Sequence[int | Expr] | _ir_core.MakeTuple,
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     *,
+    cache: CachePolicy | None = None,
     span: Span | None = None,
 ) -> Call:
     """Build the lowering-only FP16 remote-load tail variant."""
@@ -139,6 +142,7 @@ def _remote_load_with_physical_tail_padding(
         offsets,
         shape,
         valid_shape,
+        cache=cache,
         allow_physical_tail_padding=True,
         span=span,
     )
@@ -146,11 +150,12 @@ def _remote_load_with_physical_tail_padding(
 
 def _build_remote_load(
     target: Expr,
-    peer: Expr,
+    peer: int | Expr,
     offsets: Sequence[int | Expr] | _ir_core.MakeTuple,
     shape: Sequence[int | Expr] | _ir_core.MakeTuple,
     valid_shape: Sequence[int | Expr] | _ir_core.MakeTuple | None,
     *,
+    cache: CachePolicy | None = None,
     allow_physical_tail_padding: bool = False,
     span: Span | None = None,
 ) -> Call:
@@ -158,10 +163,15 @@ def _build_remote_load(
     actual_span = _get_span_or_capture(span, frame_offset=2)
     offsets_tuple = _to_make_tuple(offsets, actual_span)
     shape_tuple = _to_make_tuple(shape, actual_span)
-    args: list[Expr] = [target, peer, offsets_tuple, shape_tuple]
+    if isinstance(peer, bool):
+        raise TypeError("pld.tile.remote_load peer must be an integer scalar")
+    peer_expr = _normalize_expr(peer, actual_span, int_dtype=DataType.INT32)
+    args: list[Expr] = [target, peer_expr, offsets_tuple, shape_tuple]
     if valid_shape is not None:
         args.append(_to_make_tuple(valid_shape, actual_span))
-    kwargs: dict[str, bool] = {}
+    kwargs: dict[str, int | bool] = {}
+    if cache is not None:
+        kwargs["cache"] = int(_check_enum(cache, CachePolicy, "cache", "pld.tile.remote_load"))
     if allow_physical_tail_padding:
         kwargs["allow_physical_tail_padding"] = True
     return _ir_core.create_op_call(

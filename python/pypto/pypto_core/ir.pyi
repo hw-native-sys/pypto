@@ -448,6 +448,9 @@ class CachePolicy(enum.IntEnum):
     DEFAULT/BYPASS retain IDs 0/1. The six A5 tile modes use semantic IDs,
     not raw ISA encodings. KEEP and DROP are load-only. DCACHE_BYPASS applies
     to A5 scalar GM reads and writes.
+
+    `pld.tile.peer_pull` defaults to NOT_ALLOC_KEEP on A5. Pass a store policy
+    to `pl.tile.store` when publishing the local window slice.
     """
 
     DEFAULT = 0

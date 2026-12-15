@@ -95,6 +95,55 @@ rank just wrote. The same barrier that orders loads also orders stores.
 structural: anything you want to share must flow through a
 `pld.DistributedTensor` view of a window buffer.
 
+## Ring-ordered peer pull on A5
+
+Publish each rank's tile to its own window slice with `pl.tile.store`.
+Then increment each peer's ready counter using `pld.system.notify` with
+`op=pld.NotifyOp.AtomicAdd` and `value=1`. Each sender owns one counter in
+each receiver's window. Atomic increments let nearby counters share a
+scalar cache line across senders. Initialize the counters to zero and
+number generations starting at one.
+The compiler emits a GM release fence after the window store, so the ready
+signal can only be observed after the payload is visible. Choose the store
+policy with `cache=store_cache`, for example `pl.CachePolicy.DEFAULT`
+or `pl.CachePolicy.NOT_ALLOC_CLEAN`.
+
+After a matching `pld.system.wait`, `pld.tile.peer_pull` reads the peer's
+window directly into a local tile. Its default `pl.CachePolicy.NOT_ALLOC_KEEP`
+avoids allocating a new L2 line on a miss. Keep the published bytes unchanged
+until all readers have finished. For example, acknowledge the reads before
+reusing the window in the next generation. Keep ready and acknowledgement
+counters in separate slots, with one writer per slot.
+
+`pld.ring_peer(rank, step, nranks)` selects `(rank + step) % nranks`. Step
+zero is the local rank. For a given step, every rank selects a different
+source, and steps 1 through `nranks - 1` visit every remote rank once. This
+spreads the demand when ranks advance together. Obtain `rank` and `nranks`
+from the payload window's `CommCtx`, and use the same rank numbering for
+the signal window.
+
+For deterministic FP32 sums, store each tile at its **logical source rank**,
+then accumulate the staged rows from rank 0 through rank `nranks - 1`.
+This gives every rank the same sequence of FP32 additions. The following
+InCore fragment assumes one published tile per rank, an INT32 ready signal
+with a 32-byte row per sender, and local FP32 scratch
+`staged` of shape `[nranks, SIZE]`.
+
+```python
+staged = pl.store(local, [rank, 0], staged)
+for step in pl.range(1, nranks):
+    peer = pld.ring_peer(rank, step, nranks)
+    pld.system.wait(ready, [peer, 0], generation, cmp=pld.WaitCmp.Ge)
+    part = pld.tile.peer_pull(window, peer, [0, 0], [1, SIZE])
+    staged = pl.store(part, [peer, 0], staged)
+
+pl.system.fence()
+total = pl.load(staged, [0, 0], [1, SIZE])
+for logical_rank in pl.range(1, nranks):
+    part = pl.load(staged, [logical_rank, 0], [1, SIZE])
+    total = pl.add(total, part)
+```
+
 ## Pushing a computed value from a tensor-level kernel
 
 The example above is a `@pl.jit.incore` (tile-level) kernel, so `pl.load`

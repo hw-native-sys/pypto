@@ -26,10 +26,12 @@
 #include <utility>
 #include <vector>
 
+#include "pypto/backend/ascend/ascend_capabilities.h"
 #include "pypto/backend/ascend/ascend_cross_core_plan.h"
 #include "pypto/backend/ascend/ascend_fixpipe_spec.h"
 #include "pypto/backend/ascend/ascend_target_spec.h"
 #include "pypto/backend/common/backend.h"
+#include "pypto/backend/common/op_rules.h"
 #include "pypto/backend/common/pto_native_ops.h"
 #include "pypto/codegen/codegen_base.h"
 #include "pypto/codegen/pto/pto_codegen.h"
@@ -109,6 +111,40 @@ const PtoNativeOpSpec& GetPtoNativeOpSpec(std::string_view logical_op) {
 }
 
 namespace pto_ops_detail {
+
+// Select native PTO enum spellings from the semantic frontend policy after
+// choosing the target. PTOAS owns encodings, target/path checks and ISA emission.
+std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend& backend, bool store) {
+  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
+  const auto support = CheckAscendCachePolicySupport(backend, policy, store);
+  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
+  if (policy == ir::CachePolicy::kDefault ||
+      !backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
+    return std::nullopt;
+  }
+  // PTOAS owns the direction-specific encodings and checks the target/path.
+  // Symbolic attributes keep an explicit NormalFirstVictim distinct from omission.
+  switch (policy) {
+    case ir::CachePolicy::kNormalFirstVictim:
+      return "normal_first_victim";
+    case ir::CachePolicy::kNormalLastVictim:
+      return "normal_last_victim";
+    case ir::CachePolicy::kNormalPersistent:
+      return "normal_persistent";
+    case ir::CachePolicy::kBypass:
+      // Preserve existing A5 BYPASS reads without using the A2/A3 offset path.
+    case ir::CachePolicy::kNotAllocKeep:
+      return "not_alloc_keep";
+    case ir::CachePolicy::kNotAllocClean:
+      return "not_alloc_clean";
+    case ir::CachePolicy::kNotAllocDrop:
+      return "not_alloc_drop";
+    case ir::CachePolicy::kDefault:
+    case ir::CachePolicy::kDCacheBypass:
+      break;
+  }
+  INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
+}
 
 // Validate that a string is a safe MLIR identifier (alphanumeric + underscores).
 // Prevents injection of arbitrary MLIR via crafted buffer/function names.

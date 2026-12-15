@@ -20,7 +20,7 @@ from pypto.ir.op.distributed import tile_ops as _ir_tile
 from pypto.language.typing import AsyncEvent, AsyncSession, IntLike, Tile
 from pypto.language.typing.tensor import Tensor, TensorT
 from pypto.pypto_core import ir as _ir
-from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, Call, Expr, UrmaCqePolicy
+from pypto.pypto_core.ir import AsyncSubmitMode, AtomicType, CachePolicy, Call, Expr, UrmaCqePolicy
 
 from ..typing.distributed_tensor import DistributedTensor
 from ._utils import _normalize_intlike, _unwrap, _unwrap_distributed_tensors, _wrap_async_transfer_result
@@ -112,6 +112,8 @@ def remote_load(
     offsets: Sequence[IntLike],
     shape: Sequence[IntLike],
     valid_shape: Sequence[IntLike] | None = None,
+    *,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Load a region of ``peer`` rank's slice of a DistributedTensor into a local tile.
 
@@ -127,7 +129,7 @@ def remote_load(
            data, peer=peer, offsets=[0, 0], shape=[1, SIZE]
        )
 
-    All arguments are positional-or-keyword (mirroring :func:`pl.tile.load`),
+    The operands are positional-or-keyword (mirroring :func:`pl.tile.load`),
     so the printed IR — which emits them positionally — round-trips through
     the parser. Callers may still pass them by keyword for readability.
 
@@ -146,6 +148,7 @@ def remote_load(
             inference must be runtime-bound by a kernel scalar, loop variable,
             or physical tensor-shape parameter; a type-metadata-only symbol is
             rejected during PTO codegen.
+        cache: Optional DMA load cache policy. None uses the target default.
     Returns:
         A local :class:`pl.Tile` of the requested shape, dtype equal to
         ``target.dtype``.
@@ -166,8 +169,40 @@ def remote_load(
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         normalized_valid_shape,
+        cache=cache,
     )
     return Tile(expr=call)
+
+
+def peer_pull(
+    target: DistributedTensor,
+    peer: IntLike,
+    offsets: Sequence[IntLike],
+    shape: Sequence[IntLike],
+    valid_shape: Sequence[IntLike] | None = None,
+    *,
+    cache: CachePolicy = CachePolicy.NOT_ALLOC_KEEP,
+) -> Tile:
+    """Pull a published peer's window region directly into a local tile.
+
+    Publish each rank's local window with a local tile store and notify, then
+    wait for the peer's ready signal before pulling. The window region must
+    stay alive and immutable until all readers finish. Use :func:`pld.ring_peer`
+    to choose peers and index any reduction staging by logical rank.
+
+    Args:
+        target: Window-bound distributed source tensor.
+        peer: Logical rank in the source tensor's communication domain.
+        offsets: Per-dimension offsets within the peer's window.
+        shape: Physical result tile shape.
+        valid_shape: Optional valid extent for a ragged tile.
+        cache: DMA load cache policy. The default requires A5.
+
+    Returns:
+        A local tile with the requested shape and the source dtype.
+    """
+    # Share remote_load's address translation, type inference, and pass handling.
+    return remote_load(target, peer, offsets, shape, valid_shape, cache=cache)
 
 
 # Reparse target for the printer's ``pld.tile._remote_load_with_physical_tail_padding``
@@ -180,6 +215,8 @@ def _remote_load_with_physical_tail_padding(  # pyright: ignore[reportUnusedFunc
     offsets: Sequence[IntLike],
     shape: Sequence[IntLike],
     valid_shape: Sequence[IntLike],
+    *,
+    cache: CachePolicy | None = None,
 ) -> Tile:
     """Reparse a compiler-generated aligned FP16 remote-load tail."""
     target_expr = _unwrap(target)
@@ -197,6 +234,7 @@ def _remote_load_with_physical_tail_padding(  # pyright: ignore[reportUnusedFunc
         _normalize_intlike(offsets),
         _normalize_intlike(shape),
         _normalize_intlike(valid_shape),
+        cache=cache,
     )
     return Tile(expr=call)
 
@@ -379,4 +417,4 @@ def get(
     return _ir_tile.get(dst_expr, _unwrap(peer), src_expr, stage_expr, stage2=stage2_expr)
 
 
-__all__ = ["get", "get_async", "put_async", "remote_load", "remote_store", "put"]
+__all__ = ["get", "get_async", "peer_pull", "put_async", "remote_load", "remote_store", "put"]

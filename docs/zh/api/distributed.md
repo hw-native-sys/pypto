@@ -28,6 +28,7 @@
         - rank
         - remote_load
         - remote_store
+        - ring_peer
         - window
         - world_size
 

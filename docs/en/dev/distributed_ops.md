@@ -259,7 +259,7 @@ management is not modeled.
 ### `pld.tile.remote_load` (TLOAD)
 
 ```text
-pld.tile.remote_load(target, peer, offsets, shape[, valid_shape])
+pld.tile.remote_load(target, peer, offsets, shape[, valid_shape], *, cache=None)
     -> TileType(shape, target.dtype)
 ```
 
@@ -287,6 +287,14 @@ be a `MakeTuple` whose rank equals `target.shape.size()`.
 
 DSL (`python/pypto/language/distributed/op/tile_ops.py`) accepts positional or
 keyword arguments; the IR op keeps them positional, matching `tile.load`.
+
+The DSL `pld.tile.peer_pull` builds this same IR op with an explicit
+`CachePolicy.NOT_ALLOC_KEEP` by default. Ordinary `remote_load` retains the
+target's default when the `cache` keyword is omitted. A5 DMA hints become
+`l2_hint` on `pto.tload`. `BYPASS` and `DCACHE_BYPASS` are outside the peer
+window contract. `pld.ring_peer` expands to integer index arithmetic. The
+existing context materialization and communication fence passes therefore
+see the same window operands, local store, notify and wait as before.
 
 ### `pld.tile.remote_store` / `pld.tensor.remote_store` (TSTORE)
 

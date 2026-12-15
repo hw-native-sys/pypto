@@ -79,6 +79,7 @@ using pto_ops_detail::EmitPartitionViewPTO;
 using pto_ops_detail::EndNonEmptyRegion;
 using pto_ops_detail::GetDimStrings;
 using pto_ops_detail::GetIndexOffsetCodes;
+using pto_ops_detail::GetPtoL2Hint;
 using pto_ops_detail::GetSizeCodes;
 using pto_ops_detail::MakePartitionTensorViewType;
 
@@ -92,40 +93,6 @@ static std::string MakeStoreFPCodegenPTO(const std::string& pto_op_name, const C
   std::string mem = codegen.GetExprAsCode(op->args_[2]);
   codegen.Emit(pto_op_name + " ins(" + src + ", " + fp + ") outs(" + mem + ")");
   return "";
-}
-
-// Select native PTO enum spellings from the semantic frontend policy after
-// choosing the target. PTOAS owns encodings, target/path checks and ISA emission.
-static std::optional<std::string> GetPtoL2Hint(const CallPtr& op, const Backend& backend, bool store) {
-  const auto policy = static_cast<ir::CachePolicy>(op->GetKwarg<int>("cache", 0));
-  const auto support = CheckAscendCachePolicySupport(backend, policy, store);
-  CHECK_SPAN(support.status == OpSupportStatus::Supported, op->span_) << support.reason;
-  if (policy == ir::CachePolicy::kDefault ||
-      !backend.RequireExtension<AscendTargetSpec>().supports_extended_cache_policy) {
-    return std::nullopt;
-  }
-  // PTOAS owns the direction-specific encodings and checks the target/path.
-  // Symbolic attributes keep an explicit NormalFirstVictim distinct from omission.
-  switch (policy) {
-    case ir::CachePolicy::kNormalFirstVictim:
-      return "normal_first_victim";
-    case ir::CachePolicy::kNormalLastVictim:
-      return "normal_last_victim";
-    case ir::CachePolicy::kNormalPersistent:
-      return "normal_persistent";
-    case ir::CachePolicy::kBypass:
-      // Preserve existing A5 BYPASS reads without using the A2/A3 offset path.
-    case ir::CachePolicy::kNotAllocKeep:
-      return "not_alloc_keep";
-    case ir::CachePolicy::kNotAllocClean:
-      return "not_alloc_clean";
-    case ir::CachePolicy::kNotAllocDrop:
-      return "not_alloc_drop";
-    case ir::CachePolicy::kDefault:
-    case ir::CachePolicy::kDCacheBypass:
-      break;
-  }
-  INTERNAL_UNREACHABLE_SPAN(op->span_) << "Internal error: invalid cache policy";
 }
 
 // Once empty transfers have been guarded, a [1,1] tile has one live address in

@@ -36,6 +36,7 @@ from .unified_ops import (
     rank,
     remote_load,
     remote_store,
+    ring_peer,
     window,
     world_size,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "rank",
     "remote_load",
     "remote_store",
+    "ring_peer",
     "system",
     "tensor",
     "tile",

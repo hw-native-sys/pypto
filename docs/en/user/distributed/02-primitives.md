@@ -245,8 +245,12 @@ collectives; most users call `pld.tensor.*` collectives instead.
 
 | Name | Signature | Description |
 | ---- | --------- | ----------- |
-| `remote_load` | `(target: DT, peer: IntLike, offsets: Sequence[IntLike], shape: Sequence[IntLike], valid_shape=None) -> Tile` | Load a region of peer rank's `DT` into a local tile. `shape` defines the tile dimensions. `valid_shape` keeps the physical tile fixed-size while a ragged tail reads only real data. Offsets must match what the peer stored — a 1-element misalignment causes silent corruption. |
+| `remote_load` | `(target: DT, peer: IntLike, offsets: Sequence[IntLike], shape: Sequence[IntLike], valid_shape=None, *, cache=None) -> Tile` | Load a region of peer rank's `DT` into a local tile. `shape` defines the tile dimensions. `valid_shape` keeps the physical tile fixed-size while a ragged tail reads only real data. Offsets must match what the peer stored — a 1-element misalignment causes silent corruption. |
+| `peer_pull` | Same arguments as `remote_load` | Pull a published tile directly from the peer. The default cache policy is `NOT_ALLOC_KEEP` on A5. |
 | `remote_store` | `(src_tile: Tile, target: DT, peer: IntLike, offsets: Sequence[IntLike], *, atomic=AtomicType.None_) -> Call` | Write a local tile into peer rank's `DT`. Side-effect-only. `atomic=Add` accumulates into the peer's region instead of overwriting. The pushed region must fit inside `target` at `offsets`. |
+
+See [Ring-ordered peer pull on A5](10-remote_load_store.md#ring-ordered-peer-pull-on-a5)
+for ready signals, the ring schedule, and deterministic reduction.
 
 `remote_store` also exists one IR level up as **`pld.tensor.remote_store`**
 `(src: Tensor, target: DT, peer: IntLike, offsets, *, atomic=...)`, for pushing a

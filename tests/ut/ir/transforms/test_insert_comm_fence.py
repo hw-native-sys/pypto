@@ -1743,6 +1743,22 @@ def test_entry_stops_at_first_effect_or_control_flow(ascend_backend):
     _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
 
 
+@pytest.mark.parametrize("notify_op", [pld.NotifyOp.Set, pld.NotifyOp.AtomicAdd])
+def test_syncall_does_not_release_an_already_published_signal(notify_op):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def f(
+            self,
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            peer: pl.Scalar[pl.INT32],
+        ):
+            pld.system.notify(signal, peer, [0, 0], 1, op=notify_op)
+            pl.system.syncall(core_type=pl.KernelType.AIV)
+
+    ir.assert_structural_equal(_apply(Before), Before)
+
+
 def test_syncall_scalar_publication_and_partial_write_acquire():
     @pl.program
     class Before:

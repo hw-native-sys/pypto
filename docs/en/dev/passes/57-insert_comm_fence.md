@@ -86,7 +86,8 @@ The same rules apply to AIV-only, AIC-only and mixed participants.
 The pass joins the strongest outstanding requirement across branches, loop back
 edges and exits. An untagged whole-GM invalidate cleans pending scalar writes.
 A GM fence then completes publication. A region invalidate or an elidable acquire
-cannot establish that all dirty lines have been cleaned.
+cannot establish that all dirty lines have been cleaned. TNOTIFY completes its
+own signal store, so it contributes no pending release.
 
 After the barrier, the first cached payload access on each path requires an
 untagged whole-GM invalidate. This includes a partial scalar write, which can

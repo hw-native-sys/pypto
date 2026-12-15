@@ -990,9 +990,10 @@ class GmWrites : public OperandVisitor {
       if (!ResolveVFCall(call, program_)) writes = PendingPublish::kCleanAndFence;
       return;
     }
-    // syncall's private counter is maintained by the barrier itself.
-    // Async distributed transfers complete at wait_event, not at a GM fence.
-    if (IsOp(call, "system.syncall") || IsOp(call, "pld.tile.get_async") ||
+    // TNOTIFY completes its own signal store before returning. Previous
+    // payload writes still need their own release, and readers still acquire.
+    // syncall maintains its private counter and async transfers complete at wait_event.
+    if (IsOp(call, "system.syncall") || IsOp(call, "pld.system.notify") || IsOp(call, "pld.tile.get_async") ||
         IsOp(call, "pld.tensor.get_async") || IsOp(call, "pld.tile.put_async") ||
         IsOp(call, "pld.tensor.put_async")) {
       return;

@@ -61,6 +61,7 @@ using pto_ops_detail::AsPto;
 using pto_ops_detail::EmitPartitionViewPTO;
 using pto_ops_detail::GetDimStrings;
 using pto_ops_detail::GetIndexOffsetCodes;
+using pto_ops_detail::GetPtoL2Hint;
 using pto_ops_detail::GetSizeCodes;
 using pto_ops_detail::MakePartitionTensorViewType;
 
@@ -360,6 +361,9 @@ static std::string MakeRemoteLoadCodegenPTO(const CallPtr& op, codegen::CodegenB
   std::ostringstream tload;
   tload << "pto.tload ins(" << partition_view << " : " << partition_type << ") outs(" << tile_buf << " : "
         << tile_buf_type << ")";
+  if (const auto hint = GetPtoL2Hint(op, codegen.GetBackend(), false)) {
+    tload << " {l2_hint = #pto.load_l2_hint<" << *hint << ">}";
+  }
   codegen.Emit(tload.str());
   return "";
 }
@@ -1584,9 +1588,16 @@ void RegisterDistributedOps(Backend& backend, AscendPtoTarget,
   // in the caller satisfies PTOAS memory-consistency and addptr-consumer
   // checks. Byte-offset literals are pinned to ``comm_layout::k*`` constants
   // (PyPTO compile-time static_asserts catch any CommContext ABI drift).
-  reg("pld.tile.remote_load", [](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
-    return MakeRemoteLoadCodegenPTO(op, codegen);
-  });
+  if (ShouldRegister(exclude_ops, "pld.tile.remote_load")) {
+    backend.RegisterOp("pld.tile.remote_load")
+        .f_check_support([&backend](const CallPtr& call) {
+          return CheckAscendCachePolicySupport(
+              backend, static_cast<ir::CachePolicy>(call->GetKwarg<int>("cache", 0)), false);
+        })
+        .f_codegen([](const ir::CallPtr& op, codegen::CodegenBase& codegen) {
+          return MakeRemoteLoadCodegenPTO(op, codegen);
+        });
+  }
   if (ShouldRegister(exclude_ops, "pld.tile.remote_store")) {
     backend.RegisterOp("pld.tile.remote_store")
         .f_check_support(
