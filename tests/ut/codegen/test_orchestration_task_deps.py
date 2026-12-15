@@ -53,16 +53,45 @@ class TestDeferredLaunchRuntime:
         explicit = codegen.generate_orchestration(program, main, runtime=hbg).code
         with passes.PassContext([], runtime=hbg):
             inherited = codegen.generate_orchestration(program, main).code
-            assert "set_may_defer" not in codegen.generate_orchestration(program, main, runtime=tmr).code
+            tmr_cpp = codegen.generate_orchestration(program, main, runtime=tmr).code
+            assert "set_may_defer" not in tmr_cpp
+            assert "set_phase_anchor" not in tmr_cpp
 
         for cpp in (explicit, inherited):
             assert cpp.count("set_may_defer") == 1
+            assert cpp.count("set_phase_anchor") == 1
             assert (
                 cpp.index("// Task 0: waiter")
                 < cpp.index("params_t0.launch_spec.set_may_defer(true);")
+                < cpp.index("params_t0.launch_spec.set_phase_anchor(true);")
                 < cpp.index("rt_submit_aiv_task(0, params_t0)")
                 < cpp.index("// Task 1: consumer")
             )
+
+
+@pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
+def test_hbg_synchronous_peer_wait_anchors_each_launch(ascend_backend):
+    # The local DAG cannot show the peer that releases this wait. Even a
+    # repeated launch of the same synchronous kernel needs its own anchor.
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.AIV)
+        def wait_peer(self, signal: pld.DistributedTensor[[16], pl.INT32]):
+            pld.system.wait(signal, offsets=[0], expected=1, cmp=pld.WaitCmp.Ge)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, signal: pld.DistributedTensor[[16], pl.INT32]):
+            self.wait_peer(signal)
+            self.wait_peer(signal)
+
+    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
+        cpp = _generate_orch_code(passes.materialize_dist_tensor_ctx()(Program))
+    assert "set_may_defer" not in cpp
+    assert cpp.count("set_phase_anchor") == 2
+    for task in ("params_t0", "params_t1"):
+        assert cpp.index(f"{task}.launch_spec.set_phase_anchor(true);") < cpp.index(
+            f"rt_submit_aiv_task(0, {task})"
+        )
 
 
 @pytest.mark.parametrize(

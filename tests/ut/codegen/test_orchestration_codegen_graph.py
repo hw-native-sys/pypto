@@ -264,9 +264,13 @@ def test_graph_deferred_waiter_marks_only_its_recorded_launch(tmp_path, ascend_b
     cpp.write_text(source)
     body = _graph_body(source)
     assert source.count("set_may_defer") == 1
+    # A plain read of the same distributed signal has no peer wait. Only the
+    # waiter gets an anchor, on its recorded CoreTaskArgs inside the Graph.
+    assert source.count("set_phase_anchor") == 1
     assert (
         body.index("// Task 0: waiter")
         < body.index("g0_params_t0.launch_spec.set_may_defer(true);")
+        < body.index("g0_params_t0.launch_spec.set_phase_anchor(true);")
         < body.index("rt_submit_aiv_task(0, g0_params_t0)")
         < body.index("// Task 1: consumer")
     )
@@ -1528,6 +1532,11 @@ def test_graph_distributed_context_is_replay_linked(tmp_path):
 
     orch = _compile_orch(Prog)
     body = orch[orch.index("static void pypto_graph_publish") : orch.index("aicpu_orchestration_entry")]
+    # A synchronous publisher must preserve peer ordering even with no
+    # completion condition of its own.
+    assert orch.count("set_phase_anchor") == 1
+    assert body.index(".launch_spec.set_phase_anchor(true);") < body.index("rt_submit_aiv_task(")
+    assert "set_may_defer" not in orch
     assert "const auto signal_ctx = args.scalar(0);" in body
     assert re.search(r"\.add_scalar\(signal_ctx\)", body)
     # Encoding the pointer as a construction value would make every window

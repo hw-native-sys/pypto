@@ -45,6 +45,7 @@ void submit_allreduce_ring_kernel(const ChipTaskArgs &orch_args) {
   params.add_scalar(orch_args.scalar(2));  // Signal context
   params.launch_spec.{{launch_core_count_method}}(core_num);
   params.launch_spec.set_require_sync_start(true);
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 

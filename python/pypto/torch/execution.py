@@ -20,6 +20,7 @@ def init(  # noqa: PLR0913
     platform: str = "a2a3",
     runtime: str = "tensormap_and_ringbuffer",
     aicpu_thread_num: int = 0,
+    calendar_pgo_mode: int | str = 0,
     enable_chip_swimlane: int | bool = 0,
     enable_dump_args: int | bool | str = 0,
     enable_pmu: int = 0,
@@ -35,6 +36,9 @@ def init(  # noqa: PLR0913
 
     The default A2/A3 platform accepts both runtimes. For A5, pass
     ``platform="a5", runtime="host_build_graph"`` explicitly.
+
+    On A5 HBG, ``calendar_pgo_mode`` sets Calendar caching and PGO for all eager
+    calls. It accepts the same names or integers as ``RunConfig.calendar_pgo_mode``.
 
     Repeating the same effective configuration is idempotent. The current NPU
     device must match ``device``; this function never switches it. Kernel and
@@ -69,6 +73,7 @@ def init(  # noqa: PLR0913
         runtime,
         0 if device is None else device,
         aicpu_thread_num=aicpu_thread_num,
+        calendar_pgo_mode=calendar_pgo_mode,
         enable_chip_swimlane=enable_chip_swimlane,
         enable_dump_args=enable_dump_args,
         enable_pmu=enable_pmu,

@@ -864,8 +864,8 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
             (``scope_stats/scope_stats.jsonl``). Mirrors
             ``--enable-scope-stats``.
         config: Optional per-dispatch :class:`pypto.runtime.RunConfig`.
-            Its ``ring_task_window``, ``ring_heap``, and ``ring_dep_pool``
-            overrides are copied to ``CallConfig.runtime_env`` before worker
+            Its Calendar PGO mode and ring-sizing overrides
+            are copied to ``CallConfig`` before worker
             prewarm and dispatch. Existing explicit arguments above retain
             their current behavior and precedence.
         runtime_env: Optional per-example environment variable overrides.
@@ -932,9 +932,9 @@ def _execute_on_device(  # pyright: ignore[reportUnusedFunction]  # noqa: PLR091
     if output_prefix:
         cfg.output_prefix = output_prefix
     if config is not None:
-        from .runner import _apply_ring_overrides  # noqa: PLC0415
+        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
 
-        _apply_ring_overrides(cfg, config)
+        _apply_dispatch_overrides(cfg, config)
 
     env = runtime_env or {}
     active = _PyptoWorker.current(

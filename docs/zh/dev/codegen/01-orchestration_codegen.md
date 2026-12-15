@@ -569,6 +569,13 @@ orch_code = files["orchestration/orch_func_name.cpp"]
 `tensormap_and_ringbuffer`。在 `host_build_graph` 下，带有 `deferred_completion_waiter` 属性的内核在提交时设置
 `may_defer`，Graph 函数体内的提交也遵循此规则。
 
+对发布或等待对端信号的任务，HBG 还会设置 `launch_spec.set_phase_anchor(true)`。
+代码生成器检查各个实际调度的内核是否调用 `pld.system.notify`、`pld.system.wait` 或
+`pld.system.defer_wait`，也会检查 SPMD 和混合核组内的内核。托管的 AIV 集合通信内核和
+CCU allgather 在原生模板中包含跨卡屏障，因此也会设置此标志。本地 DAG 无法表达这些跨
+rank 的依赖。A5 Calendar 调度器会保持任务相对 Graph 边界的提交顺序，并避免在同一阶段的
+独立分支之间添加可选等待。录制的 Graph 内部也遵循这一规则。
+
 编排文件在生成的文件映射中命名为 `orchestration/<func_name>.cpp`。
 
 `OrchestrationResult.ccu_modules` 按顺序返回当前 callable 使用的 native CCU
