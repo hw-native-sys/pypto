@@ -86,6 +86,9 @@
 #include "src/codegen/pto/pto_scalar_floor_div_mod_plan.h"
 #include "src/codegen/pto/pto_tensor_view_plan.h"
 #include "src/codegen/pto/pto_tile_storage_plan.h"
+#include "src/codegen/pto/reg_emitter.h"
+#include "src/codegen/pto/simt_emitter.h"
+#include "src/codegen/pto/vf_emitter.h"
 
 namespace pypto {
 namespace codegen {
@@ -766,12 +769,21 @@ std::vector<VarPtr> CollectTensorShapeDynVars(const FunctionPtr& func) {
 // Constructors
 // ========================================================================
 
-PTOCodegen::PTOCodegen() : fs_(std::make_unique<FunctionState>()), backend_(backend::GetBackend()) {
+PTOCodegen::PTOCodegen()
+    : fs_(std::make_unique<FunctionState>()),
+      reg_emitter_(std::make_unique<RegScopeEmitter>(*this)),
+      vf_emitter_(std::make_unique<VFEmitter>(*this)),
+      simt_emitter_(std::make_unique<SimtEmitter>(*this)),
+      backend_(backend::GetBackend()) {
   CHECK(backend_ != nullptr) << "PTOCodegen requires a configured backend";
 }
 
 PTOCodegen::PTOCodegen(const backend::Backend* backend)
-    : fs_(std::make_unique<FunctionState>()), backend_(backend) {
+    : fs_(std::make_unique<FunctionState>()),
+      reg_emitter_(std::make_unique<RegScopeEmitter>(*this)),
+      vf_emitter_(std::make_unique<VFEmitter>(*this)),
+      simt_emitter_(std::make_unique<SimtEmitter>(*this)),
+      backend_(backend) {
   CHECK(backend != nullptr) << "Backend cannot be null";
 }
 
@@ -780,7 +792,7 @@ PTOCodegen::~PTOCodegen() = default;
 ir::scalar_offset_facts::ScalarOffsetFacts PTOCodegen::GetScalarOffsetFacts() {
   if (!scalar_offset_facts_) {
     scalar_offset_facts_ = std::make_shared<ir::scalar_offset_facts::ScalarOffsetFactStore>(
-        scalar_offset_program_ ? scalar_offset_program_ : vf_program_);
+        scalar_offset_program_ ? scalar_offset_program_ : vf_emitter_->Program());
   }
   return scalar_offset_facts_->Facts();
 }
@@ -814,37 +826,25 @@ void PTOCodegen::WarnIfHighPrecisionIgnored(const std::string& op_name, const st
 // ========================================================================
 
 std::string PTOCodegen::Generate(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
-  bundle_output_ = false;
-  separate_vf_ = false;
+  vf_emitter_->ConfigureBundle(false, false);
   return GenerateImpl(program, emit_tile_addr, emit_source_loc);
 }
 
 PTOCodegenBundle PTOCodegen::GenerateBundle(const ProgramPtr& program, bool emit_tile_addr,
                                             bool emit_source_loc, bool diagnostic_only) {
-  bundle_output_ = true;
-  separate_vf_ = !diagnostic_only;
+  vf_emitter_->ConfigureBundle(true, !diagnostic_only);
   auto caller = GenerateImpl(program, emit_tile_addr, emit_source_loc);
-  return {std::move(caller), vf_helpers_, entry_helpers_};
-}
-
-void PTOCodegen::RecordEntryHelperUse(const std::string& symbol) {
-  INTERNAL_CHECK(fs_->core.current_function) << "Internal error: helper use requires a current entry";
-  const auto& function = fs_->core.current_function;
-  const auto entry = entry_helpers_.find(function->name_);
-  INTERNAL_CHECK_SPAN(entry != entry_helpers_.end(), function->span_)
-      << "Internal error: helper use requires an emitted InCore entry: " << function->name_;
-  if (entry_helper_uses_.emplace(function->name_, symbol).second) {
-    entry->second.push_back(symbol);
-  }
+  return {std::move(caller), vf_emitter_->Helpers(), vf_emitter_->EntryHelpers()};
 }
 
 std::string PTOCodegen::RegisterScalarAccess(const std::string& bits, bool load) {
-  CHECK(bundle_output_) << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
+  CHECK(vf_emitter_->IsBundleOutput())
+      << "Mixed scalar device accesses require generate_bundle for separate PTO modules";
   const bool cube = IsAICFunction();
   const std::string core = cube ? "aic" : "aiv";
   const std::string name = std::string("__pypto_") + (load ? "ld_dev_" : "st_dev_") + bits + "_" + core;
   const auto symbol = name + "_mix_" + core;
-  RecordEntryHelperUse(name);
+  vf_emitter_->RecordEntryHelperUse(name);
   if (scalar_access_declarations_.count(symbol)) return symbol;
 
   const auto ptr = "!pto.ptr<" + bits + ">";
@@ -867,16 +867,14 @@ std::string PTOCodegen::RegisterScalarAccess(const std::string& bits, bool load)
   }
   source << "\n  }\n}\n";
   helper.source = source.str();
-  vf_helpers_.push_back(std::move(helper));
+  vf_emitter_->AddHelper(std::move(helper));
   return symbol;
 }
 
 std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc) {
   ir::return_lineage::ScopedTraceCache lineage_cache;
-  vf_helpers_.clear();
+  vf_emitter_->ResetForProgram(program);
   scalar_access_declarations_.clear();
-  c2v_release_symbols_.clear();
-  vf_program_ = program;
   // A separately emitted unit shares Function/Var identities with its full
   // program. Discard a configured context if the generator receives another unit.
   if (scalar_offset_program_) {
@@ -888,20 +886,8 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     }
   }
   if (!scalar_offset_program_) scalar_offset_facts_.reset();
-  bound_vf_regions_.clear();
-  entry_helpers_.clear();
-  entry_helper_uses_.clear();
-  simt_functions_.clear();
-  simt_effects_.clear();
-  simt_artifacts_.clear();
-  used_simt_functions_.clear();
-  reg_addresses_.clear();
-  reg_tuple_values_.clear();
-  inside_reg_scope_ = false;
-  micro_reg_scope_ = false;
-  squeeze_destination_.reset();
-  squeeze_cursor_.clear();
-  squeeze_pointer_type_.clear();
+  simt_emitter_->Reset();
+  reg_emitter_->Reset();
   size_t incore_count = 0, aic_count = 0, aiv_count = 0;
   for (const auto& [_, function] : program->functions_) {
     incore_count += ir::IsInCoreType(function->func_type_);
@@ -910,7 +896,8 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   }
   // A mixed Group has one AIC function and one AIV function, even when both
   // vector lanes execute the AIV. Broader multi-entry VF execution is unqualified.
-  supported_vf_entries_ = incore_count == 1 || (incore_count == 2 && aic_count == 1 && aiv_count == 1);
+  vf_emitter_->SetSupportedVFEntries(incore_count == 1 ||
+                                     (incore_count == 2 && aic_count == 1 && aiv_count == 1));
   VerifyVFInfrastructureCodegenPreconditions(program);
   emit_tile_addr_ = emit_tile_addr;
   emit_source_loc_ = emit_source_loc;
@@ -926,7 +913,9 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   urma_adapter_signatures_.clear();
   reported_precision_sites_.clear();
   for (const auto& [_, function] : program->functions_) {
-    if (function->func_type_ == ir::FunctionType::SIMT) simt_functions_.emplace(function->name_, function);
+    if (function->func_type_ == ir::FunctionType::SIMT) {
+      simt_emitter_->RegisterFunction(function);
+    }
   }
   PrepareGMSlotBufferLayout(program);
 
@@ -949,9 +938,13 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   detector.VisitProgram(program);
   // A manual RegScope carries its own PTOAS synchronization option, so even
   // a diagnostic bundle needs the individual helper modules in this case.
-  separate_vf_ |= bundle_output_ && detector.manual_sync;
+  if (vf_emitter_->IsBundleOutput() && detector.manual_sync) {
+    vf_emitter_->EnableSeparateVF();
+  }
   stream_ << "module attributes {pto.target_arch = \"" << target_arch << "\"";
-  if (detector.found && !separate_vf_) stream_ << ", pto.backend = \"vpto\"";
+  if (detector.found && !vf_emitter_->IsSeparateVF()) {
+    stream_ << ", pto.backend = \"vpto\"";
+  }
   stream_ << "} {\n";
 
   for (const auto& [gvar, func] : program->functions_) {
@@ -959,13 +952,11 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     INTERNAL_CHECK_SPAN(ir::IsInCoreType(func->func_type_), func->span_)
         << "PTO backend only supports InCore-variant functions (InCore, AIC, AIV), but function '"
         << func->name_ << "' has type " << ir::FunctionTypeToString(func->func_type_);
-    // Keep empty entries as well, so consumers can distinguish an emitted
-    // function with no helper dependencies from a missing ownership record.
-    entry_helpers_.try_emplace(func->name_);
+    vf_emitter_->RegisterEntry(func->name_);
     GenerateFunction(func);
   }
-  if (!separate_vf_) {
-    for (const auto& name : used_simt_functions_) stream_ << GenerateSimtFunction(simt_functions_.at(name));
+  if (!vf_emitter_->IsSeparateVF()) {
+    simt_emitter_->EmitInlineFunctions();
   }
 
   if (needs_deferred_completion_adapter_) {
@@ -983,26 +974,13 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
     }
   }
 
-  for (const auto& [type, symbol] : c2v_release_symbols_) {
-    for (const auto& [gvar, func] : program->functions_) {
-      CHECK_SPAN(func->name_ != symbol, func->span_) << "Reserved C2V release symbol: " << symbol;
-    }
-    stream_ << "  func.func private @" << symbol << "(%tile: " << type << ") attributes "
-            << "{pto.ptodsl.subkernel_helper = \"simd\", pto.tileop.effects = [\"readwrite\"]} {\n"
-               "    return\n  }\n";
-  }
+  vf_emitter_->EmitC2VReleaseDeclarations();
   EmitDeferredCompletionAdapterDeclaration();
   EmitUrmaTransferAdapterDeclarations();
   for (const auto& [symbol, signature] : scalar_access_declarations_) {
     stream_ << "  func.func private @" << symbol << signature << "\n";
   }
-  for (const auto& helper : vf_helpers_) {
-    for (const auto& [gvar, func] : program->functions_) {
-      CHECK_SPAN(func->name_ != helper.symbol && func->name_ != helper.adapter_symbol, func->span_)
-          << "Reserved VF helper/adapter symbol: " << func->name_;
-    }
-    if (helper.kind != "scalar") EmitVFAdapter(helper);
-  }
+  vf_emitter_->EmitAdapters();
 
   stream_ << "}\n";
   return stream_.str();
@@ -1168,7 +1146,7 @@ void PTOCodegen::EmitUrmaTransferAdapterDeclarations() {
 }
 
 void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
-  if (!simt_functions_.empty() || func->func_type_ == ir::FunctionType::AIC) {
+  if (simt_emitter_->HasFunctions() || func->func_type_ == ir::FunctionType::AIC) {
     TileProvenanceChecker().Check(func->body_);
   }
   if (UsesBufferIR(func)) {
@@ -1561,7 +1539,7 @@ void PTOCodegen::GenerateFunction(const FunctionPtr& func) {
   // separate AssignStmts — so an emitter has to look them up. Resolving each
   // call by rescanning the body would be O(body) per call.
   {
-    TupleConsumerCollector collector(vf_program_);
+    TupleConsumerCollector collector(vf_emitter_->Program());
     collector.VisitStmt(func->body_);
     fs_->tile.tuple_element_index = collector.Take();
   }
@@ -2923,10 +2901,12 @@ std::optional<bool> PTOCodegen::GetStaticTileWindowEmptiness(
   return empty;
 }
 
+void PTOCodegen::EmitVFC2VRelease(const ir::ExprPtr& tile) { vf_emitter_->EmitC2VRelease(tile); }
+
 void PTOCodegen::RegisterTpopTileName(const std::string& ssa_name, int c2v_pipe) {
   fs_->tile.tpop_tile_names.insert(ssa_name);
   auto type = fs_->tile.ssa_to_tile_type.find(ssa_name);
-  if (c2v_pipe >= 0 && separate_vf_ && type != fs_->tile.ssa_to_tile_type.end()) {
+  if (c2v_pipe >= 0 && vf_emitter_->IsSeparateVF() && type != fs_->tile.ssa_to_tile_type.end()) {
     const auto layout = ir::tile_view_semantics::GetEffectiveTileView(*type->second);
     if (layout.blayout == ir::TileLayout::row_major && layout.slayout == ir::TileLayout::none_box &&
         layout.compact == ir::CompactMode::null) {
@@ -3493,14 +3473,23 @@ void PTOCodegen::VisitStmt(const ir::StmtPtr& stmt) {
   if (region_boundary) fs_->multi_buffer.slot_index_ssa.clear();
 }
 
+void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& op) { reg_emitter_->EmitScope(op); }
+
+void PTOCodegen::VisitStmt_(const ir::SimtScopeStmtPtr& op) { simt_emitter_->EmitScope(op); }
+
+void PTOCodegen::VisitStmt_(const ir::SimtLaunchStmtPtr& op) { simt_emitter_->EmitLaunch(op); }
+
+void PTOCodegen::VisitExpr_(const ir::TupleGetItemExprPtr& op) {
+  if (!simt_emitter_->TryEmitTupleGetItem(op)) {
+    ir::IRVisitor::VisitExpr_(op);
+  }
+}
+
 void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
-  if (inside_reg_scope_) {
-    if (auto rhs = AsVarLike(op->value_); rhs && As<ir::TupleType>(op->var_->GetType())) {
-      auto it = reg_tuple_values_.find(rhs.get());
-      if (it != reg_tuple_values_.end()) {
-        reg_tuple_values_[op->var_.get()] = it->second;
-        return;
-      }
+  if (reg_emitter_->InsideRegScope()) {
+    if (auto rhs = AsVarLike(op->value_);
+        rhs && As<ir::TupleType>(op->var_->GetType()) && reg_emitter_->TryAliasTuple(op->var_, rhs)) {
+      return;
     }
     if ((ir::IsVecRegType(op->var_->GetType()) || ir::IsMaskRegType(op->var_->GetType())) &&
         As<ir::TupleGetItemExpr>(op->value_)) {
@@ -3513,7 +3502,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
     BindVarToMlir(op->var_, GetExprAsCode(call));
     return;
   }
-  if (TryEmitVFCall(call, op->var_)) return;
+  if (vf_emitter_->TryEmitCall(call, op->var_)) {
+    return;
+  }
   auto rhs_var = AsVarLike(op->value_);
   if (rhs_var && As<ir::TupleType>(op->var_->GetType())) {
     auto it = fs_->tile.tuple_result_aliases.find(rhs_var.get());
@@ -3541,7 +3532,9 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
       }
     }
   }
-  if (TryEmitRegCall(call, op->var_)) return;
+  if (reg_emitter_->TryEmitCall(call, op->var_)) {
+    return;
+  }
   if (fs_->core.buffer_ir && TryEmitBufferCall(call, op->var_)) return;
   const bool is_set_validshape = ir::IsOp(call, "tile.set_validshape");
   const auto* entry =
@@ -3773,9 +3766,15 @@ void PTOCodegen::VisitStmt_(const AssignStmtPtr& op) {
 // ========================================================================
 
 void PTOCodegen::VisitExpr_(const CallPtr& op) {
-  if (TryEmitVFCall(op)) return;
-  if (TryEmitSimtCall(op)) return;
-  if (TryEmitRegCall(op, nullptr)) return;
+  if (vf_emitter_->TryEmitCall(op)) {
+    return;
+  }
+  if (simt_emitter_->TryEmitCall(op)) {
+    return;
+  }
+  if (reg_emitter_->TryEmitCall(op, nullptr)) {
+    return;
+  }
   if (fs_->core.buffer_ir && TryEmitBufferCall(op)) return;
   const std::string& op_name = op->op_->name_;
 
@@ -3915,13 +3914,7 @@ void PTOCodegen::SetCurrentExprValue(std::string value) { fs_->core.current_expr
 std::string PTOCodegen::GetExprAsCode(const ExprPtr& expr) {
   if (auto item = As<ir::TupleGetItemExpr>(expr);
       item && (ir::IsVecRegType(item->GetType()) || ir::IsMaskRegType(item->GetType()))) {
-    auto tuple = AsVarLike(item->tuple_);
-    auto it = reg_tuple_values_.find(tuple.get());
-    CHECK_SPAN(inside_reg_scope_ && it != reg_tuple_values_.end() && item->index_ >= 0 &&
-                   static_cast<size_t>(item->index_) < it->second.size(),
-               expr->span_)
-        << "Register tuple projection requires a bound result inside RegScope";
-    return it->second[item->index_];
+    return reg_emitter_->LookupTupleElement(AsVarLike(item->tuple_), item->index_, expr->span_);
   }
   if (auto var = As<ir::Var>(expr)) {
     return GetVarName(var);

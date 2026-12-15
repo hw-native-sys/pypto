@@ -45,6 +45,9 @@ struct ScalarOffsetFacts;
 
 namespace codegen {
 
+class RegScopeEmitter;
+class VFEmitter;
+class SimtEmitter;
 struct TensorParameterView;
 struct TileAllocSpec;
 
@@ -942,58 +945,10 @@ class PTOCodegen : public CodegenBase {
   void VisitStmt_(const ir::SimtScopeStmtPtr& op) override;
   void VisitStmt_(const ir::SimtLaunchStmtPtr& op) override;
 
-  /// Emit a registered RegOp as typed VMI SSA; return false for ordinary calls
-  /// so assignment emission can fall back to the normal Tile/scalar path.
-  /// RegOps require a named result inside their owning RegScope.
-  bool TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
-  /// Validate backend support and spell a vector or predicate-mask VMI type.
-  std::string GetRegTypeString(const ir::RegTypePtr& type) const;
-  /// Accessed Tile variable -> UB pointer SSA hoisted before pto.vecscope.
-  /// Store-result aliases may share one pointer; cleared after each RegScope.
-  std::map<const ir::Var*, std::string> reg_addresses_;
-  /// Tuple SSA values have no aggregate MLIR representation. Keep each result
-  /// independently addressable, including when only one projection is consumed.
-  std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;
-  /// Lexical emission guard for RegOps and nested scopes, not memory ownership.
-  bool inside_reg_scope_ = false;
-  // VMI cannot consume/produce physical VPTO values. A streaming scope uses
-  // one physical register lowering path for its entire producer chain.
-  bool micro_reg_scope_ = false;
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
-  ir::ExprPtr squeeze_destination_;
-  std::string squeeze_cursor_;
-  std::string squeeze_pointer_type_;
   std::map<std::string, std::string> scalar_access_declarations_;
-  bool bundle_output_ = false;
-  bool separate_vf_ = false;
-  bool supported_vf_entries_ = false;
-  std::vector<VFHelper> vf_helpers_;
-  /// Caller-local release marker definitions, deduplicated by Tile descriptor type.
-  std::map<std::string, std::string> c2v_release_symbols_;
-  std::map<std::string, std::vector<std::string>> entry_helpers_;
-  /// Separate membership index preserves first-use order without linear scans.
-  std::set<std::pair<std::string, std::string>> entry_helper_uses_;
-  void RecordEntryHelperUse(const std::string& symbol);
   std::string GenerateImpl(const ir::ProgramPtr& program, bool emit_tile_addr, bool emit_source_loc);
-  // Retained for the generation call: owns original Vars used as alias keys.
-  ir::ProgramPtr vf_program_;
   ir::ProgramPtr scalar_offset_program_;
   std::shared_ptr<ir::scalar_offset_facts::ScalarOffsetFactStore> scalar_offset_facts_;
-  // Bound regions own cloned Vars referenced by emission state until the next GenerateImpl.
-  std::vector<ir::RegScopeStmtPtr> bound_vf_regions_;
-  bool TryEmitVFCall(const ir::CallPtr& call, const ir::VarPtr& result = nullptr);
-  void EmitVFHelperCall(const ir::RegScopeStmtPtr& scope);
-  void EmitVFAdapter(const VFHelper& helper);
-  /// SIMT functions borrow storage through a pointer ABI, never Tile values.
-  bool inside_simt_function_ = false;
-  std::map<std::string, ir::FunctionPtr> simt_functions_;
-  std::map<std::string, std::vector<std::string>> simt_effects_;
-  std::map<std::pair<std::string, std::vector<std::string>>, size_t> simt_artifacts_;
-  std::set<std::string> used_simt_functions_;
-  std::string GenerateSimtFunction(const ir::FunctionPtr& function);
-  std::string SimtParameterType(const ir::TypePtr& type);
-  bool TryEmitSimtCall(const ir::CallPtr& call);
-  std::string SimtElementOffset(const ir::ExprPtr& storage, const ir::MakeTuplePtr& indices);
 
   // Override visitor methods for code generation - Expressions
   void VisitExpr_(const ir::CallPtr& op) override;
@@ -1037,6 +992,10 @@ class PTOCodegen : public CodegenBase {
   void VisitExpr_(const ir::BitNotPtr& op) override;
 
  private:
+  friend class RegScopeEmitter;
+  friend class VFEmitter;
+  friend class SimtEmitter;
+
   /// Shared implementation for `EmitCastToI32` / `EmitCastToI64`.
   std::string EmitCastToInt(const ir::ExprPtr& expr, const std::string& mlir_name, unsigned target_bits,
                             const char* api_name);
@@ -1203,6 +1162,9 @@ class PTOCodegen : public CodegenBase {
 
   /// Function-level state shared by the Tile and Buffer emitters.
   std::unique_ptr<FunctionState> fs_;
+  std::unique_ptr<RegScopeEmitter> reg_emitter_;
+  std::unique_ptr<VFEmitter> vf_emitter_;
+  std::unique_ptr<SimtEmitter> simt_emitter_;
 
   // Module-level output stream (persists across functions)
   std::ostringstream stream_;
