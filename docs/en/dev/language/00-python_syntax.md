@@ -453,6 +453,14 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
+Within a `pl.Level.CORE_GROUP`, use the peer's definition name or its call alias in
+`pl.system.import_peer_buffer(..., peer_func=...)`. The JIT binds it to the peer in
+that group. When two groups select different specializations of one peer, the JIT also
+specializes the other core and any inline helpers that depend on the import.
+This applies to constexpr variants and to tensor signature variants in graphs
+with external kernels. Calls with the same pair reuse the specialization. A name that refers to
+both members of one group is ambiguous.
+
 `pl.system.barrier(*, pipe, core_type=None)` requires a `pl.PipeType` member; every
 member is accepted. `core_type` (`pl.KernelType.AIC` / `.AIV`) pins the barrier to one
 lane when a mixed InCore function is expanded into an AIC and an AIV kernel — the two

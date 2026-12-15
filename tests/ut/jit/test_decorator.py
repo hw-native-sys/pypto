@@ -102,6 +102,34 @@ def _peer_import_names(function: ir.Function) -> list[str]:
     return imports.peers
 
 
+def _called_functions(program: ir.Program, caller: ir.Function) -> list[ir.Function]:
+    """Follow the actual launches so a swapped import cannot pass by matching suffixes."""
+    functions = {f.name: f for f in program.functions.values()}
+
+    class Calls(ir.IRVisitor):
+        def __init__(self):
+            super().__init__()
+            self.callees: list[ir.Function] = []
+
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                self.callees.append(functions[op.op.name])
+            super().visit_call(op)
+
+    visitor = Calls()
+    visitor.visit_stmt(caller.body)
+    return visitor.callees
+
+
+def _group_members(program: ir.Program) -> list[tuple[ir.Function, ir.Function]]:
+    pairs = []
+    for group in program.functions.values():
+        if group.func_type == ir.FunctionType.Group:
+            cube, vector = _called_functions(program, group)
+            pairs.append((cube, vector))
+    return pairs
+
+
 class TestJitDecoration:
     def test_separate_core_wrappers_of_same_callable_remain_distinct(self, peer_entry_preparation):
         def shared(out: pl.Out[pl.Tensor[[64, 128], pl.BF16]]):
@@ -411,7 +439,7 @@ class TestJitDecoration:
             assert _peer_import_names(function) == [function.name.replace("producer", "consumer", 1)]
 
     @pytest.mark.parametrize("imports_peer", [False, True])
-    def test_shared_inline_helper_checks_peer_group_ambiguity(self, imports_peer):
+    def test_shared_inline_helper_specializes_only_for_peer_imports(self, imports_peer):
         @jit.inline(auto_scope=False)
         def initialize_peer(out: pl.Tensor[[64, 128], pl.BF16]):
             pl.import_peer_buffer(name="scores", peer_func="consumer")
@@ -452,14 +480,136 @@ class TestJitDecoration:
                 second(b)
             return a, b
 
-        if imports_peer:
-            with pytest.raises(ValueError, match="peer_func='consumer' is ambiguous across groups"):
-                entry.specialize()
-        else:
-            program = passes.inline_functions()(entry.specialize())
-            producers = [f for f in program.functions.values() if f.func_type == ir.FunctionType.AIC]
-            assert len(producers) == 2
-            assert all(not _peer_import_names(function) for function in producers)
+        specialized = entry.specialize()
+        helpers = [f for f in specialized.functions.values() if f.func_type == ir.FunctionType.Inline]
+        assert len(helpers) == (2 if imports_peer else 1)
+        pairs = _group_members(passes.inline_functions()(specialized))
+        assert len(pairs) == 2
+        for cube, vector in pairs:
+            assert _peer_import_names(cube) == ([vector.name] if imports_peer else [])
+
+    def test_asymmetric_peer_signatures_bind_both_directions(self, tmp_path):
+        # An external dependency selects the signature planner. The vector
+        # shape changes between launches while the Cube has only a scalar.
+        native = tmp_path / "prepare.cpp"
+        native.write_text('extern "C" void kernel_entry(long long* args) { (void)args; }\n')
+
+        @jit.extern(core_type="aiv", source=native)
+        def prepare(x: pl.Tensor) -> None: ...
+
+        @jit.incore(level=pl.Level.AIC)
+        def cube(n: pl.Scalar[pl.INT32]):
+            pl.system.reserve_buffer(name="kv", size=1024)
+            pl.system.import_peer_buffer(name="scores", peer_func="reader")
+
+        @jit.incore(level=pl.Level.AIV)
+        def vector(x: pl.Tensor):
+            pl.system.reserve_buffer(name="scores", size=1024)
+            pl.system.import_peer_buffer(name="kv", peer_func="cube")
+
+        reader = vector
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def group(x: pl.Tensor, n: pl.Scalar[pl.INT32]):
+            cube(n)
+            reader(x)
+
+        @jit(auto_scope=False)
+        def entry(x: pl.Tensor[[16, 16], pl.BF16], y: pl.Tensor[[16, 32], pl.BF16], n: pl.Scalar[pl.INT32]):
+            with pl.spmd(1):
+                prepare(x)
+            with pl.spmd(1):
+                group(x, n)
+            with pl.spmd(1):
+                group(y, n)
+            with pl.spmd(1):
+                group(x, n)
+
+        program = entry.specialize()
+        host = next(f for f in program.functions.values() if f.name == "entry")
+        calls = [f.name for f in _called_functions(program, host) if f.func_type == ir.FunctionType.Group]
+        assert len(calls) == 3 and calls[0] == calls[2] != calls[1]
+        pairs = _group_members(program)
+        assert len(pairs) == 2
+        assert len({c.name for c, _ in pairs}) == len({v.name for _, v in pairs}) == 2
+        for cube_fn, vector_fn in pairs:
+            assert _peer_import_names(cube_fn) == [vector_fn.name]
+            assert _peer_import_names(vector_fn) == [cube_fn.name]
+
+    def test_shared_core_and_inline_paths_follow_constexpr_peer(self, peer_entry_preparation):
+        @jit.inline(auto_scope=False)
+        def setup(x: pl.Tensor):
+            pl.system.import_peer_buffer(name="scores", peer_func="consumer")
+            return x
+
+        @jit.incore(level=pl.Level.AIC)
+        def producer(x: pl.Tensor):
+            setup(x)
+
+        @jit.inline(auto_scope=False)
+        def launch(x: pl.Tensor):
+            producer(x)
+
+        @jit.incore(level=pl.Level.AIV)
+        def consumer(x: pl.Out[pl.Tensor], size: pl.constexpr):
+            pl.system.reserve_buffer(name="scores", size=size)
+            return x
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def group(x: pl.Out[pl.Tensor], size: pl.constexpr):
+            launch(x)
+            if size == 1024:
+                return consumer(x, 1024)
+            else:
+                return consumer(x, 2048)
+
+        @jit
+        def entry(a: pl.Out[pl.Tensor[[64, 128], pl.BF16]], b: pl.Out[pl.Tensor[[64, 128], pl.BF16]]):
+            a = peer_entry_preparation(a)
+            with pl.spmd(1, sync_start=True):
+                group(a, 1024)
+            with pl.spmd(1, sync_start=True):
+                group(b, 2048)
+            return a, b
+
+        pairs = _group_members(passes.inline_functions()(entry.specialize()))
+        assert len(pairs) == 2
+        assert len({c.name for c, _ in pairs}) == len({v.name for _, v in pairs}) == 2
+        for cube, vector in pairs:
+            assert _peer_import_names(cube) == [vector.name]
+
+    def test_unknown_peer_cannot_bind_to_another_group(self):
+        @jit.incore(level=pl.Level.AIC)
+        def cube(x: pl.Tensor):
+            pl.system.import_peer_buffer(name="scores", peer_func="first_vector")
+
+        @jit.incore(level=pl.Level.AIV)
+        def first_vector(x: pl.Tensor):
+            pl.system.reserve_buffer(name="scores", size=1024)
+
+        @jit.incore(level=pl.Level.AIV)
+        def second_vector(x: pl.Tensor):
+            pl.system.reserve_buffer(name="scores", size=1024)
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def first(x: pl.Tensor):
+            cube(x)
+            first_vector(x)
+
+        @jit.incore(level=pl.Level.CORE_GROUP)
+        def second(x: pl.Tensor):
+            cube(x)
+            second_vector(x)
+
+        @jit(auto_scope=False)
+        def entry(x: pl.Tensor[[16, 16], pl.BF16]):
+            with pl.spmd(1):
+                first(x)
+            with pl.spmd(1):
+                second(x)
+
+        with pytest.raises(ValueError, match="peer_func='first_vector' does not name a member"):
+            entry.specialize()
 
     @pytest.mark.parametrize("group_count", [1, 2])
     @pytest.mark.parametrize("peer_name", ["consumer", "reader"])
@@ -557,7 +707,7 @@ class TestJitDecoration:
                 second(b)
             return a, b
 
-        with pytest.raises(ValueError, match="peer_func='reader' is ambiguous across groups"):
+        with pytest.raises(ValueError, match="peer_func='reader' is ambiguous within this group"):
             entry.specialize()
 
     def test_inline_peer_helper_shared_by_groups_with_same_peers(self):

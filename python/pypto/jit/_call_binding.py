@@ -172,11 +172,11 @@ def extract_call_args_for_dep(
 def _dep_call_nodes(caller_func: Any, dep_call_name: str) -> list[ast.Call]:
     """Every call to ``dep_call_name`` in ``caller_func``'s body, in source order."""
     definition = _ast_analysis.get_func_def(caller_func)
-    return list(_calls_in_definition(definition).get(dep_call_name, ()))
+    return list(calls_in_definition(definition).get(dep_call_name, ()))
 
 
 @lru_cache(maxsize=512)
-def _calls_in_definition(definition: ast.FunctionDef) -> dict[str, tuple[ast.Call, ...]]:
+def calls_in_definition(definition: ast.FunctionDef) -> dict[str, tuple[ast.Call, ...]]:
     """Index dependency call sites once per read-only definition."""
     calls: dict[str, list[ast.Call]] = {}
     for node in ast.walk(definition):

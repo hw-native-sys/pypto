@@ -420,6 +420,12 @@ pl.aiv_initialize_pipe(pl.const(0, pl.INT32), peer, dir_mask=2, slot_size=512, i
 pl.aic_initialize_pipe(pl.const(0, pl.INT32), buf, dir_mask=2, slot_size=512, slot_num=16, local_slot_num=4)
 ```
 
+在 `pl.Level.CORE_GROUP` 中，`pl.system.import_peer_buffer(..., peer_func=...)`
+可以使用对端函数的定义名或调用别名。JIT 在当前组内解析该名称。如果两个组选择了同一对端函数的不同特化，JIT
+会同时特化依赖该导入的另一侧函数和内联辅助函数。这适用于 constexpr 特化，
+也适用于含外部内核的图中的张量签名特化。相同的函数对复用已有特化。同一组中若某个名称同时指向两个成员，
+JIT 会报告歧义。
+
 `pl.system.barrier(*, pipe, core_type=None)` 要求传入 `pl.PipeType` 成员，全部成员均被接受。
 `core_type`（`pl.KernelType.AIC` / `.AIV`）用于在混合 InCore 函数被展开成 AIC 与 AIV 两个
 kernel 时，把屏障钉到单个 lane —— 两个 lane 拥有不同的流水，而无操作数的屏障默认会被复制到
