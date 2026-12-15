@@ -537,10 +537,11 @@ class DistributedCompiledProgram:
                 _load_orch_entry,
                 _load_required_callbacks,
                 _load_sub_worker_fns,
+                _requires_sdma,
             )
 
             host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
-            chips, runtime_name, enable_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
+            chips, runtime_name, chip_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
             params, _, _ = self._get_metadata()
             required = _load_required_callbacks(self.output_dir)
             sub_workers = _load_sub_worker_fns(self.output_dir)
@@ -555,7 +556,7 @@ class DistributedCompiledProgram:
                 sub_workers=sub_workers,
                 required_callbacks=frozenset(required),
                 runtime_name=runtime_name,
-                enable_sdma=enable_sdma,
+                enable_sdma=_requires_sdma(host_entry, chip_sdma),
                 _host_tensor_indices=chips.host_tensor_indices,
             )
 

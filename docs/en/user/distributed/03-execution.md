@@ -13,8 +13,10 @@ to combine them with callbacks that accept one Simpler `MappedArgs` argument.
 Missing callbacks, unknown names, and incompatible signatures are rejected
 before Worker initialization. See `examples/runtime/distributed_callback.py`.
 
-Create a Simpler Worker using the exported runtime, register the CHIP and
-SubWorker callables, and initialize the Worker. Bind the caller's tensors and
+Create a Simpler Worker with `runtime=exported.runtime_name` and
+`enable_sdma=exported.enable_sdma`. The flag covers both CHIP prefetch and
+compiler-owned HOST domains that need SDMA for peer access. Register the CHIP
+and SubWorker callables, then initialize the Worker. Bind the caller's tensors and
 registration handles with `exported.bind(...)` and pass the returned
 orchestration to `worker.run(...)`. Run the optional intermediate allocator
 before initialization when using fork-inherited shared host tensors.

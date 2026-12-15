@@ -24,7 +24,9 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 缺少必需回调、名称未知或签名不兼容时，绑定会在 Worker 初始化前报错。
 完整示例见 `examples/runtime/distributed_callback.py`。
 
-调用方按导出的 runtime 创建 Simpler Worker，注册 CHIP 和 SubWorker，再初始化 Worker。
+创建 Simpler Worker 时传入 `runtime=exported.runtime_name` 和
+`enable_sdma=exported.enable_sdma`。该标记同时涵盖 CHIP 预取需求和编译器创建的
+HOST 通信域访问远端窗口时的 SDMA 需求。注册 CHIP 和 SubWorker 后再初始化 Worker。
 用 `exported.bind(...)` 绑定张量和注册句柄，将返回的编排回调交给 `worker.run(...)`。
 使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
 选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
