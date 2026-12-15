@@ -550,7 +550,9 @@ def add_chip_tensor_arg(
 
 def _assemble_chip_callables(
     compiled: DistributedCompiledProgram,
-) -> tuple[dict[str, Any], str, bool]:
+    *,
+    prefer_prebuilt: bool = False,
+) -> tuple[_ChipCallables, str, bool]:
     """Build a ChipCallable for each chip-level task under ``next_levels/{name}/``.
 
     Driven entirely by the on-disk layout — each ``next_levels/{name}/`` that
@@ -562,9 +564,8 @@ def _assemble_chip_callables(
     artifact_runtime = vars(compiled).get("_artifact_runtime")
     from ._prebuilt import BINARY_MANIFEST, BuildKind, load_prebuilt  # noqa: PLC0415
 
-    ready_entry = (
-        any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
-        and (compiled.output_dir / BINARY_MANIFEST).is_file()
+    ready_entry = (compiled.output_dir / BINARY_MANIFEST).is_file() and (
+        prefer_prebuilt or any(p.is_distributed for p in (vars(compiled).get("_param_infos") or ()))
     )
     if artifact_runtime is not None or ready_entry:
         chips = (
@@ -889,7 +890,7 @@ def _bind_sub_workers(
 ) -> dict[str, Any]:
     """Bind user callbacks onto the codegen-loaded SubWorker set (by name).
 
-    Each callback replaces the generated module for an existing SubWorker.
+    Each callback implements an abstract SubWorker or overrides a concrete one.
 
     - Unknown names are rejected: binding a name the program does not declare
       would register an unused callable while the orchestrator kept calling the
@@ -899,11 +900,12 @@ def _bind_sub_workers(
       prepare time, rather than at dispatch.
     """
     callbacks = callbacks or {}
-    unknown = sorted(set(callbacks) - set(loaded))
+    declared = loaded.keys() | required
+    unknown = sorted(callbacks.keys() - declared)
     if unknown:
         raise ValueError(
             f"callbacks names {unknown} are not sub-workers of this program. "
-            f"Available sub-workers: {sorted(loaded)}."
+            f"Available sub-workers: {sorted(declared)}."
         )
     missing = sorted(required - set(callbacks))
     if missing:
@@ -1701,7 +1703,7 @@ def _make_dispatch_orchestration(
     # binds ``pld.system.world_size()`` to this kwarg uniformly across comm
     # and comm-less paths.
 
-    def orch_fn(orch: Any, args: Any, _unused_cfg: Any) -> None:
+    def orch_fn(orch: Any, args: Any, cfg: Any) -> None:
         # Install the per-card DFX dispatch counter. On a prepared or persistent
         # worker the child survives across runs, so ``dfx_dispatch_idx`` is the
         # worker-owned dict and its numbering continues (the child's
@@ -1720,7 +1722,7 @@ def _make_dispatch_orchestration(
         entry_fn(
             orch,
             args,
-            call_config,
+            cfg if call_config is None else call_config,
             tensors=tensors,
             callables=chip_cids,
             sub_ids=sub_ids,

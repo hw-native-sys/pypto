@@ -13,6 +13,32 @@ fork chip 进程、组装 kernel——分摊到可复用的 `DistributedWorker` 
 `pld.num_workers()` 返回直属 worker 数量。HOST 代码仍可使用
 `device=` 和 `pld.world_size()`。
 
+## 向 Simpler 导出 HOST 编排
+
+对分布式程序调用 `compiled.get_simpler_callable()`，可以取得编译生成的 HOST 入口、可选的
+`alloc_intermediates` 函数，以及具名的 CHIP 和 SubWorker callable。`parameter_names`
+按签名顺序列出参数绑定键，`required_callbacks` 列出由调用方提供实现的 SubWorker。
+`sub_workers` 仅包含已有实现。注册前调用
+`exported.bind_sub_workers(callbacks={"inspect_result": inspect_result})`，
+将已有实现和接收一个 Simpler `MappedArgs` 参数的回调合并。
+缺少必需回调、名称未知或签名不兼容时，绑定会在 Worker 初始化前报错。
+完整示例见 `examples/runtime/distributed_callback.py`。
+
+调用方按导出的 runtime 创建 Simpler Worker，注册 CHIP 和 SubWorker，再初始化 Worker。
+用 `exported.bind(...)` 绑定张量和注册句柄，将返回的编排回调交给 `worker.run(...)`。
+使用由 fork 继承的共享 HOST 张量时，在初始化前调用可选的中间张量分配函数。
+选卡、Buffer、通信域和回收由调用方负责。可在 A3 模拟器运行完整示例
+`python examples/runtime/export_host_orchestration.py`。
+
+## 向 Simpler 导出 CHIP callable
+
+`compiled.get_simpler_callable("chip_entry")` 返回具名的 `ChipCallable`、
+runtime 名称和原生签名中记录的参数方向。单 CHIP 的 `CompiledProgram` 可直接调用
+`get_simpler_callable()`，省略入口名。
+
+调用方将导出结果的 `callable` 注册到 Simpler Worker，在初始化后绑定任务参数和通信域，
+完成派发与回收。导出操作不会执行编译生成的 HOST 入口。
+
 ## DistributedWorker
 
 通过 `compiled.prepare()` 获得。设置（fork、通信引导、kernel 组装）仅执行一次；
