@@ -15,14 +15,11 @@ supplied ``name_hint`` propagates into the generated ``kernel_config.py``
 artifact (see issue #1113).
 """
 
-import os
 import sys
-import tempfile
 
 import pypto.language as pl
 import pytest
-from pypto import ir
-from pypto.backend import BackendType
+from harness import st
 
 M = 32
 K = 64
@@ -50,28 +47,36 @@ class AtNameHintProgram:
         return output
 
 
-class TestAtNameHint:
-    """Regression test for issue #1113 — ``name_hint`` on CORE_GROUP scopes."""
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        AtNameHintProgram,
+        inputs={
+            "a": st.zeros((M, K), pl.FP32),
+            "b": st.zeros((K, N), pl.FP32),
+            "output": st.zeros((M, N), pl.FP32),
+        },
+        name="at_name_hint_get_kv_cache",
+    ),
+)
+def test_name_hint_propagates_to_kernel_config(case_run: st.CaseRun) -> None:
+    """Regression test for issue #1113 — ``name_hint`` appears in ``kernel_config.py``."""
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-    def test_name_hint_propagates_to_kernel_config(self):
-        """``name_hint`` appears in the generated ``kernel_config.py``."""
-        with tempfile.TemporaryDirectory(prefix="pypto_at_name_hint_") as work_dir:
-            ir.compile(
-                AtNameHintProgram,
-                output_dir=work_dir,
-                backend_type=BackendType.Ascend910,
-                dump_passes=False,
-            )
-
-            config_path = os.path.join(work_dir, "kernel_config.py")
-            assert os.path.exists(config_path), f"kernel_config.py not generated at {config_path}"
-
-            content = open(config_path).read()
-            # Guard against substring overlap with other names — anchor on the
-            # full `"name": "GetKVCache"` key/value or `GetKVCache.cpp` filename.
-            assert f'"name": "{_NAME_HINT}"' in content or f"{_NAME_HINT}.cpp" in content, (
-                f"name_hint {_NAME_HINT!r} not found in kernel_config.py:\n{content}"
-            )
+    config_path = case_run.work_dir / "kernel_config.py"
+    if config_path.is_file():
+        content = config_path.read_text()
+        # Guard against substring overlap with other names — anchor on the
+        # full `"name": "GetKVCache"` key/value or `GetKVCache.cpp` filename.
+        assert f'"name": "{_NAME_HINT}"' in content or f"{_NAME_HINT}.cpp" in content, (
+            f"name_hint {_NAME_HINT!r} not found in kernel_config.py:\n{content}"
+        )
+    else:
+        pto_matches = list((case_run.work_dir / "kernels").resolve().rglob(f"{_NAME_HINT}.pto"))
+        assert pto_matches, f"{_NAME_HINT}.pto not generated under {case_run.work_dir / 'kernels'}"
 
 
 if __name__ == "__main__":

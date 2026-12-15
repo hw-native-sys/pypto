@@ -9,10 +9,11 @@
 
 """CPU compilation regression for outer scalar FIFO captures in pipeline loops (#3130)."""
 
+import functools
+
 import pypto.language as pl
 import pytest
-from pypto import backend, passes
-from pypto.runtime import ExecutionMode, RunConfig
+from harness import st
 
 
 @pl.jit.inline(auto_scope=False)
@@ -39,7 +40,7 @@ def make_entry(offset_for_step):
     ):
         with pl.spmd(1):
             worker = pl.tile.get_block_idx()
-            for query, (previous, recent) in pl.range(
+            for _query, (previous, recent) in pl.range(
                 worker,
                 2,
                 init_values=(pl.cast(0, pl.INDEX), pl.cast(0, pl.INDEX)),
@@ -76,7 +77,7 @@ def make_entry_no_pipeline(offset_for_step):
     ):
         with pl.spmd(1):
             worker = pl.tile.get_block_idx()
-            for query, (previous, recent) in pl.range(
+            for _query, (previous, recent) in pl.range(
                 worker, 2, init_values=(pl.cast(0, pl.INDEX), pl.cast(0, pl.INDEX))
             ):
                 for step, (old, new) in pl.range(3, init_values=(previous, recent)):
@@ -101,30 +102,34 @@ def make_entry_no_pipeline(offset_for_step):
     return entry
 
 
-@pytest.mark.parametrize("factory", [make_entry, make_entry_no_pipeline], ids=["pipeline", "range"])
-@pytest.mark.parametrize("offset", [conditional_offset, direct_offset], ids=["conditional", "direct"])
-def test_fifo_offset_compiles(factory, offset, tmp_path, test_config, monkeypatch):
-    # The CPU codegen job deliberately installs no assembler. Ignore an ambient
-    # (possibly outdated) ptoas there; full runs still exercise assembly.
-    if test_config.codegen_only:
-        monkeypatch.setattr("pypto.jit.decorator._ptoas_available", lambda: False)
-    # Repeated stores only exercise compilation; this kernel is never executed.
-    compiled = factory(offset).compile(
-        config=RunConfig(
-            backend_type=backend.BackendType.Ascend910,
-            execution_mode=ExecutionMode.ONBOARD,
-            memory_planner=passes.MemoryPlanner.PYPTO,
-            dump_passes=True,
-            codegen_only=True,
-            save_kernels=True,
-            save_kernels_dir=str(tmp_path / "compiled"),
+@pytest.mark.platforms(
+    "a2a3",
+    "a2a3sim",
+    reason="Ascend910 SPMD + split_aiv pipeline compilation regression (#3130)",
+)
+@pytest.mark.stages("compile")
+@pytest.mark.compile(memory_planner="pypto", codegen_only=True, dump_passes=True)
+@st.cases(
+    *(
+        pytest.param(
+            st.case(
+                functools.partial(factory, offset),
+                name=f"fifo_offset_{offset_name}_{factory_name}",
+            ),
+            id=f"{offset_name}-{factory_name}",
         )
+        for offset_name, offset in (("conditional", conditional_offset), ("direct", direct_offset))
+        for factory_name, factory in (("pipeline", make_entry), ("range", make_entry_no_pipeline))
     )
-    assert compiled is not None
-    assert list(tmp_path.rglob("*.pto"))
-    dumps = list(tmp_path.rglob("*after_LowerPipelineLoops*.py"))
+)
+def test_fifo_offset_compiles(case_run: st.CaseRun) -> None:
+    # Repeated stores only exercise compilation; this kernel is never executed.
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert list(case_run.work_dir.rglob("*.pto"))
+    dumps = list(case_run.work_dir.rglob("*after_LowerPipelineLoops*.py"))
     assert dumps
-    assert all("__FREE_VAR" not in path.read_text() for path in dumps)
+    assert all("__FREE_VAR" not in path.read_text(encoding="utf-8") for path in dumps)
 
 
 if __name__ == "__main__":

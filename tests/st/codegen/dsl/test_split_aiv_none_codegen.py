@@ -24,14 +24,10 @@ codegen (``RunConfig(codegen_only=True)``, no device) and assert:
 """
 
 import re
-from pathlib import Path
 
+import pypto.language as pl
 import pytest
-
-torch = pytest.importorskip("torch")
-
-import pypto.language as pl  # noqa: E402
-from pypto.runtime import RunConfig  # noqa: E402
+from harness import st
 
 T, N = 128, 128
 
@@ -54,44 +50,33 @@ def split_aiv_none_pipe(
     return c
 
 
-@pytest.fixture(scope="module")
-def compiled(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Exception | None]:
-    """Compile the kernel once per worker (codegen only); return (dump_dir, late_error).
-
-    The dump directory comes from ``tmp_path_factory`` so concurrent pytest-xdist
-    workers never share (or delete) one another's output.
-
-    PTO codegen writes its artifacts before the downstream kernel-compilation step
-    (simpler_setup), which is absent in the codegen-only CI env. Capture any such
-    post-codegen failure — the guards below are on the emitted files, which
-    materialize first.
-    """
-    dump_dir = tmp_path_factory.mktemp("split_aiv_none_codegen")
-
-    cfg = RunConfig(
-        platform="a2a3",
-        codegen_only=True,
-        save_kernels=True,
-        save_kernels_dir=str(dump_dir),
-    )
-    try:
-        split_aiv_none_pipe.compile(torch.randn(T, N), torch.empty(T, N), config=cfg)
-    except Exception as e:  # noqa: BLE001 - see docstring
-        return dump_dir, e
-    return dump_dir, None
+_SPLIT_AIV_NONE_CASE = st.case(
+    split_aiv_none_pipe,
+    inputs={
+        "a": st.randn((T, N), pl.FP32, seed=0),
+        "c": st.empty((T, N), pl.FP32),
+    },
+    name="split_aiv_none_pipe",
+)
 
 
-def test_none_region_in_pipeline_compiles_to_pto(compiled: tuple[Path, Exception | None]):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_SPLIT_AIV_NONE_CASE)
+def test_none_region_in_pipeline_compiles_to_pto(case_run: st.CaseRun) -> None:
     """The nested NONE region compiles through PTO codegen and emits a .pto."""
-    dump_dir, err = compiled
-    ptos = sorted(dump_dir.rglob("*.pto"))
-    assert ptos, (
-        f"codegen emitted no .pto under {dump_dir} for a NONE split_aiv region; "
-        f"compile raised before .pto materialized: {err!r}"
-    )
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
+    assert ptos, f"codegen emitted no .pto under {case_run.work_dir} for a NONE split_aiv region"
 
 
-def test_none_region_dispatches_both_aiv_lanes(compiled: tuple[Path, Exception | None]):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_SPLIT_AIV_NONE_CASE)
+def test_none_region_dispatches_both_aiv_lanes(case_run: st.CaseRun) -> None:
     """The orchestration must launch the kernel on BOTH AIV lanes.
 
     A NONE region is task-parallel: each lane runs the full body on the disjoint
@@ -102,12 +87,10 @@ def test_none_region_dispatches_both_aiv_lanes(compiled: tuple[Path, Exception |
     (issue #2006). The submit must be a two-lane ``MixedKernels`` (AIV0 + AIV1, no
     AIC), which the runtime schedules as a full cluster with sub_block_id 0 / 1.
     """
-    dump_dir, err = compiled
-    orch = sorted(dump_dir.rglob("orchestration/*.cpp"))
-    assert orch, (
-        f"codegen emitted no orchestration .cpp under {dump_dir}; "
-        f"compile raised before it materialized: {err!r}"
-    )
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    orch = sorted(case_run.work_dir.rglob("orchestration/*.cpp"))
+    assert orch, f"codegen emitted no orchestration .cpp under {case_run.work_dir}"
     code = orch[0].read_text()
 
     mixed = re.search(r"MixedKernels \w+ = \{INVALID_KERNEL_ID, (\d+), \1\};", code)

@@ -25,8 +25,16 @@ from typing import Any
 import torch
 from pypto.ir.param_info import _extract_func_param_infos
 from pypto.ir.pass_manager import OptimizationStrategy
-from pypto.pypto_core.ir import Function, FunctionType, ParamDirection, Program, ShapedType
-from pypto.pypto_core.passes import MemoryPlanner
+from pypto.pypto_core.ir import (
+    Function,
+    FunctionType,
+    ParamDirection,
+    Program,
+    Role,
+    ShapedType,
+    level_to_linqu_level,
+)
+from pypto.pypto_core.passes import AutoSyncStrategy, MemoryPlanner, RuntimeKind
 from pypto.runtime.runner import DfxOptions, RunConfig
 from pypto.runtime.tensor_spec import ScalarSpec
 
@@ -79,16 +87,34 @@ class _SlotCache:
         self.resolved: tuple[list[TensorSpec], list[ScalarSpec]] | None = None
 
 
-def _entry_ir_function(program: Program, case_name: str) -> Function:
+def top_distributed_orchestrator(program: Program) -> Function | None:
+    """Return the highest-level L3+ ``Role.Orchestrator`` function in *program*, or ``None``."""
+    candidates = [
+        func
+        for func in program.functions.values()
+        if func.level is not None
+        and level_to_linqu_level(func.level) >= 3
+        and func.role is not None
+        and func.role == Role.Orchestrator
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda func: level_to_linqu_level(func.level))
+
+
+def _entry_ir_function(program: Program, case_name: str) -> tuple[Function, bool]:
+    top_dist = top_distributed_orchestrator(program)
+    if top_dist is not None:
+        return top_dist, True
     orch_func = next(
         (f for f in program.functions.values() if f.func_type == FunctionType.Orchestration),
         None,
     )
     if orch_func is not None:
-        return orch_func
+        return orch_func, False
     funcs = list(program.functions.values())
     if len(funcs) == 1:
-        return funcs[0]
+        return funcs[0], False
     raise ValueError(
         f"Case '{case_name}': program has no Orchestration function and {len(funcs)} functions. "
         "Add an explicit Orchestration function to define the entry signature."
@@ -446,17 +472,22 @@ def _derive_slots_from_ir(
             f"Case '{case_name}': kernel.build_program() must return an ir.Program, "
             f"got {type(program).__name__}"
         )
-    orch_func = _entry_ir_function(program, case_name)
-    param_infos, _, _ = _extract_func_param_infos(orch_func)
+    orch_func, is_host_entry = _entry_ir_function(program, case_name)
+    param_infos, _, _ = _extract_func_param_infos(orch_func, host_entry=is_host_entry)
     raw_dim_map = {
         param.name_hint: list(param.type.shape) if isinstance(param.type, ShapedType) else []
         for param in orch_func.params
     }
 
     ir_param_names = [p.name for p in param_infos]
-    if isinstance(kernel, JitKernel):
-        constexpr_set = set(constexpr_params(kernel.entry._func))
-        sig: inspect.Signature | None = inspect.signature(kernel.entry._func)
+    jit_source = (
+        kernel
+        if isinstance(kernel, JitKernel)
+        else (kernel.resolved_jit if isinstance(kernel, ProgramKernel) else None)
+    )
+    if jit_source is not None:
+        constexpr_set = set(constexpr_params(jit_source.entry._func))
+        sig: inspect.Signature | None = inspect.signature(jit_source.entry._func)
     else:
         constexpr_set = set()
         sig = None
@@ -487,6 +518,75 @@ def _derive_slots_from_ir(
             "or pl.InOut[...] so it is derived from the IR signature."
         )
     return tensor_specs, scalar_specs
+
+
+def _require_opt_type(
+    case_name: str,
+    field: str,
+    val: Any,
+    expected_type: type,
+    *,
+    allow_none: bool,
+) -> None:
+    if allow_none and val is None:
+        return
+    ok = (type(val) is int) if expected_type is int else isinstance(val, expected_type)
+    if not ok:
+        suffix = " or None" if allow_none else ""
+        article = "an" if expected_type.__name__[0].lower() in "aeiou" else "a"
+        raise TypeError(
+            f"Case '{case_name}': {field} must be {article} {expected_type.__name__}{suffix}, "
+            f"got {type(val).__name__}"
+        )
+
+
+def _apply_extended_bind_knobs(  # noqa: PLR0913
+    bound: "Case",
+    case_name: str,
+    *,
+    codegen_only: Any,
+    dump_passes: Any,
+    sync_strategy: Any,
+    enable_software_pipeline: Any,
+    runtime: Any,
+    num_sub_workers: Any,
+    aicpu_thread_num: Any,
+    multi_card: Any,
+) -> None:
+    if codegen_only is not _UNSET:
+        _require_opt_type(case_name, "codegen_only", codegen_only, bool, allow_none=False)
+        bound._bound_codegen_only = codegen_only
+    if dump_passes is not _UNSET:
+        _require_opt_type(case_name, "dump_passes", dump_passes, bool, allow_none=False)
+        bound._bound_dump_passes = dump_passes
+    if sync_strategy is not _UNSET:
+        _require_opt_type(case_name, "sync_strategy", sync_strategy, AutoSyncStrategy, allow_none=True)
+        bound._bound_sync_strategy = sync_strategy
+    if enable_software_pipeline is not _UNSET:
+        _require_opt_type(
+            case_name, "enable_software_pipeline", enable_software_pipeline, bool, allow_none=True
+        )
+        bound._bound_enable_software_pipeline = enable_software_pipeline
+    if runtime is not _UNSET:
+        _require_opt_type(case_name, "runtime", runtime, RuntimeKind, allow_none=True)
+        bound._bound_runtime = runtime
+    if num_sub_workers is not _UNSET:
+        _require_opt_type(case_name, "num_sub_workers", num_sub_workers, int, allow_none=False)
+        if num_sub_workers < 0:
+            raise ValueError(f"Case '{case_name}': num_sub_workers must be >= 0, got {num_sub_workers}")
+        bound._bound_num_sub_workers = num_sub_workers
+    if aicpu_thread_num is not _UNSET:
+        _require_opt_type(case_name, "aicpu_thread_num", aicpu_thread_num, int, allow_none=False)
+        if aicpu_thread_num < 0 or aicpu_thread_num == 1:
+            raise ValueError(
+                f"Case '{case_name}': aicpu_thread_num must be 0 or >= 2, got {aicpu_thread_num}"
+            )
+        bound._bound_aicpu_thread_num = aicpu_thread_num
+    if multi_card is not _UNSET:
+        _require_opt_type(case_name, "multi_card", multi_card, int, allow_none=True)
+        if multi_card is not None and multi_card < 2:
+            raise ValueError(f"Case '{case_name}': multi_card must be >= 2, got {multi_card}")
+        bound._bound_multi_card = multi_card
 
 
 @dataclass(eq=False)
@@ -522,6 +622,17 @@ class Case:
     _bound_memory_planner_explicit: bool = field(default=False, init=False, repr=False)
     _bound_l0c_double_buffer: bool | None = field(default=None, init=False, repr=False)
     _bound_enable_buffer_ir: bool = field(default=True, init=False, repr=False)
+    _bound_enable_buffer_ir_explicit: bool = field(default=False, init=False, repr=False)
+    _bound_codegen_only: bool = field(default=False, init=False, repr=False)
+    _bound_dump_passes: bool = field(default=False, init=False, repr=False)
+    _bound_sync_strategy: AutoSyncStrategy | None = field(default=None, init=False, repr=False)
+    _bound_enable_software_pipeline: bool | None = field(default=None, init=False, repr=False)
+    _bound_runtime: RuntimeKind | None = field(default=None, init=False, repr=False)
+    _bound_num_sub_workers: int = field(default=0, init=False, repr=False)
+    _bound_aicpu_thread_num: int = field(default=0, init=False, repr=False)
+    _bound_multi_card: int | None = field(default=None, init=False, repr=False)
+    _stage1_only: bool = field(default=False, init=False, repr=False)
+    _needs_golden: bool = field(default=True, init=False, repr=False)
     _is_legacy: bool = field(default=False, init=False, repr=False)
     _legacy_slots_fn: Any = field(default=None, init=False, repr=False)
     _slot_cache: _SlotCache = field(default_factory=_SlotCache, init=False, repr=False)
@@ -539,11 +650,15 @@ class Case:
                 f"Case '{self.name}': compare must be callable as compare(actual, expected), "
                 f"got {type(self.compare).__name__}"
             )
-        kernel_inputs = self.kernel.inputs if isinstance(self.kernel, JitKernel) else None
+        kernel_inputs = self.kernel.inputs if isinstance(self.kernel, (JitKernel, ProgramKernel)) else None
         effective_inputs = self.inputs if self.inputs is not None else kernel_inputs
         self.inputs = effective_inputs
         if isinstance(self.kernel, JitKernel) and self.kernel.inputs is not effective_inputs:
             self.kernel = JitKernel(self.kernel.entry, inputs=effective_inputs)
+        elif isinstance(self.kernel, ProgramKernel) and self.kernel.inputs is not effective_inputs:
+            self.kernel = ProgramKernel(
+                self.kernel.program, name=self.kernel._explicit_name, inputs=effective_inputs
+            )
         _validate_collection_inputs_shape(self.kernel, self.inputs, self.name)
         self.config = RunConfig(rtol=self.rtol, atol=self.atol)
 
@@ -593,7 +708,33 @@ class Case:
         return self._bound_l0c_double_buffer
 
     def get_enable_buffer_ir(self) -> bool:
+        if self._bound_enable_software_pipeline is True and not self._bound_enable_buffer_ir_explicit:
+            return False
         return self._bound_enable_buffer_ir
+
+    def get_codegen_only(self) -> bool:
+        return self._bound_codegen_only
+
+    def get_dump_passes(self) -> bool:
+        return self._bound_dump_passes
+
+    def get_sync_strategy(self) -> AutoSyncStrategy | None:
+        return self._bound_sync_strategy
+
+    def get_enable_software_pipeline(self) -> bool | None:
+        return self._bound_enable_software_pipeline
+
+    def get_runtime(self) -> RuntimeKind | None:
+        return self._bound_runtime
+
+    def get_num_sub_workers(self) -> int:
+        return self._bound_num_sub_workers
+
+    def get_aicpu_thread_num(self) -> int:
+        return self._bound_aicpu_thread_num
+
+    def get_multi_card(self) -> int | None:
+        return self._bound_multi_card
 
     def get_platform(self) -> str | None:
         return self._bound_platform
@@ -613,6 +754,16 @@ class Case:
         bound._bound_memory_planner_explicit = self._bound_memory_planner_explicit
         bound._bound_l0c_double_buffer = self._bound_l0c_double_buffer
         bound._bound_enable_buffer_ir = self._bound_enable_buffer_ir
+        bound._bound_enable_buffer_ir_explicit = self._bound_enable_buffer_ir_explicit
+        bound._bound_codegen_only = self._bound_codegen_only
+        bound._bound_dump_passes = self._bound_dump_passes
+        bound._bound_sync_strategy = self._bound_sync_strategy
+        bound._bound_enable_software_pipeline = self._bound_enable_software_pipeline
+        bound._bound_runtime = self._bound_runtime
+        bound._bound_num_sub_workers = self._bound_num_sub_workers
+        bound._bound_aicpu_thread_num = self._bound_aicpu_thread_num
+        bound._bound_multi_card = self._bound_multi_card
+        bound._stage1_only = self._stage1_only
         bound._is_legacy = self._is_legacy
         bound._legacy_slots_fn = self._legacy_slots_fn
         bound._slot_cache = self._slot_cache
@@ -626,7 +777,7 @@ class Case:
         bound._bound_platform = platform
         return bound
 
-    def bind_item(
+    def bind_item(  # noqa: PLR0913
         self,
         platform: str,
         *,
@@ -634,6 +785,14 @@ class Case:
         memory_planner: MemoryPlanner | None | Any = _UNSET,
         enable_pypto_l0c_double_buffer: bool | None | Any = _UNSET,
         enable_buffer_ir: bool | Any = _UNSET,
+        codegen_only: bool | Any = _UNSET,
+        dump_passes: bool | Any = _UNSET,
+        sync_strategy: AutoSyncStrategy | None | Any = _UNSET,
+        enable_software_pipeline: bool | None | Any = _UNSET,
+        runtime: RuntimeKind | None | Any = _UNSET,
+        num_sub_workers: int | Any = _UNSET,
+        aicpu_thread_num: int | Any = _UNSET,
+        multi_card: int | None | Any = _UNSET,
     ) -> "Case":
         """Return a clone bound to an item's resolved platform and ``@pytest.mark.compile`` knobs."""
         if platform not in ALL_PLATFORM_IDS:
@@ -651,29 +810,34 @@ class Case:
                     f"got {type(strategy).__name__}"
                 )
         if memory_planner is not _UNSET:
-            if memory_planner is not None and not isinstance(memory_planner, MemoryPlanner):
-                raise TypeError(
-                    f"Case '{self.name}': memory_planner must be a MemoryPlanner or None, "
-                    f"got {type(memory_planner).__name__}"
-                )
+            _require_opt_type(self.name, "memory_planner", memory_planner, MemoryPlanner, allow_none=True)
             bound._bound_memory_planner = memory_planner
             bound._bound_memory_planner_explicit = True
         if enable_pypto_l0c_double_buffer is not _UNSET:
-            if enable_pypto_l0c_double_buffer is not None and not isinstance(
-                enable_pypto_l0c_double_buffer, bool
-            ):
-                raise TypeError(
-                    f"Case '{self.name}': enable_pypto_l0c_double_buffer must be a bool or None, "
-                    f"got {type(enable_pypto_l0c_double_buffer).__name__}"
-                )
+            _require_opt_type(
+                self.name,
+                "enable_pypto_l0c_double_buffer",
+                enable_pypto_l0c_double_buffer,
+                bool,
+                allow_none=True,
+            )
             bound._bound_l0c_double_buffer = enable_pypto_l0c_double_buffer
         if enable_buffer_ir is not _UNSET:
-            if not isinstance(enable_buffer_ir, bool):
-                raise TypeError(
-                    f"Case '{self.name}': enable_buffer_ir must be a bool, "
-                    f"got {type(enable_buffer_ir).__name__}"
-                )
+            _require_opt_type(self.name, "enable_buffer_ir", enable_buffer_ir, bool, allow_none=False)
             bound._bound_enable_buffer_ir = enable_buffer_ir
+            bound._bound_enable_buffer_ir_explicit = True
+        _apply_extended_bind_knobs(
+            bound,
+            self.name,
+            codegen_only=codegen_only,
+            dump_passes=dump_passes,
+            sync_strategy=sync_strategy,
+            enable_software_pipeline=enable_software_pipeline,
+            runtime=runtime,
+            num_sub_workers=num_sub_workers,
+            aicpu_thread_num=aicpu_thread_num,
+            multi_card=multi_card,
+        )
         return bound
 
     # -- golden -------------------------------------------------------------
@@ -699,6 +863,20 @@ class Case:
                     f"{len(output_names)} outputs {output_names}. Return a dict keyed by output name."
                 )
             tensors[output_names[0]][:] = coerce_carrier_tensor(produced, tensors[output_names[0]].dtype)
+            return
+        if isinstance(produced, (tuple, list)):
+            if not all(isinstance(item, torch.Tensor) for item in produced):
+                raise TypeError(
+                    f"Case '{self.name}': golden returned a {type(produced).__name__} containing non-tensor "
+                    "elements; expected torch.Tensor elements."
+                )
+            if len(produced) != len(output_names):
+                raise ValueError(
+                    f"Case '{self.name}': golden returned {len(produced)} tensor(s) but the kernel has "
+                    f"{len(output_names)} outputs {output_names}."
+                )
+            for out_name, value in zip(output_names, produced, strict=True):
+                tensors[out_name][:] = coerce_carrier_tensor(value, tensors[out_name].dtype)
             return
         if isinstance(produced, dict):
             unknown = sorted(set(produced) - set(output_names))
@@ -770,4 +948,4 @@ def from_legacy(test_case: PTOTestCase) -> Case:
     return wrapped
 
 
-__all__ = ["Case", "from_legacy"]
+__all__ = ["Case", "from_legacy", "top_distributed_orchestrator"]

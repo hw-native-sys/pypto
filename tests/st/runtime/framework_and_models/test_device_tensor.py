@@ -19,17 +19,19 @@ package; the ``check_hardware_availability`` fixture in this directory's
 ``conftest.py`` skips them on hosts without a device when only an
 onboard platform is requested.
 
-The kernel under test is the migrated @pl.jit function ``tile_add_128``.  We
-trigger specialization on first call with plain torch tensors, then reach
-into the JIT cache for the underlying ``CompiledProgram`` and re-invoke it
-with a Worker-resident DeviceTensor as the second argument.  The JIT-level
+The kernel under test is the migrated @pl.jit function ``tile_add_128``,
+precompiled in Stage 1 via ``@pytest.mark.stages("compile")`` + ``case_run``
+and re-invoked
+with a Worker-resident DeviceTensor as the second argument. The JIT-level
 ``_bind_args`` only accepts torch tensors, so the direct ``CompiledProgram``
 call is the supported way to mix host + device tensor inputs.
 """
 
+import pypto.language as pl
 import pytest
 import torch
 from examples.basics.elementwise import tile_add_128
+from harness import st
 from pypto.runtime import ChipWorker, RunConfig
 
 
@@ -45,22 +47,23 @@ def _worker_config(test_config: RunConfig) -> RunConfig:
     return RunConfig(platform=test_config.platform, device_id=test_config.device_id)
 
 
-def _specialize_and_get_compiled(test_config: RunConfig):
-    """Specialize tile_add_128 for [128,128]/fp32 and return the cached CompiledProgram."""
-    tile_add_128._cache.clear()
-    a = torch.full((128, 128), 1.0, dtype=torch.float32)
-    b = torch.full((128, 128), 1.0, dtype=torch.float32)
-    c = torch.zeros((128, 128), dtype=torch.float32)
-    compiled = tile_add_128.compile(a, b, c, config=test_config)
-    compiled(a, b, c, config=test_config)
-    assert len(tile_add_128._cache) == 1, "tile_add_128 should have one cache entry"
-    return next(iter(tile_add_128._cache.values()))
+_TILE_ADD_128_CASE = st.case(
+    tile_add_128,
+    inputs={
+        "a": st.ones((128, 128), pl.FP32),
+        "b": st.ones((128, 128), pl.FP32),
+        "c": st.zeros((128, 128), pl.FP32),
+    },
+    name="device_tensor_tile_add_128",
+)
 
 
 class TestDeviceTensorEndToEnd:
     """End-to-end DeviceTensor execution on hardware/simulator."""
 
-    def test_device_tensor_input_skips_h2d_per_call(self, test_config):
+    @pytest.mark.stages("compile")
+    @st.cases(_TILE_ADD_128_CASE)
+    def test_device_tensor_input_skips_h2d_per_call(self, case_run, test_config):
         """``compiled(host_a, weight_dev, host_out)`` produces ``a + b``.
 
         ``b`` is uploaded once to a worker-resident DeviceTensor; subsequent
@@ -73,8 +76,7 @@ class TestDeviceTensorEndToEnd:
         3. The handle survives across multiple kernel invocations bound to
            the same Worker.
         """
-        compiled = _specialize_and_get_compiled(test_config)
-
+        compiled = case_run.compiled
         host_a1 = torch.full((128, 128), 2.0, dtype=torch.float32)
         host_a2 = torch.full((128, 128), 7.0, dtype=torch.float32)
         host_b = torch.full((128, 128), 3.0, dtype=torch.float32)
@@ -108,6 +110,11 @@ class TestDeviceTensorEndToEnd:
         ``copy_from`` reads them back correctly.  A failure here would
         manifest as garbage data in the DeviceTensor consumed by kernels.
         """
+        if test_config.codegen_only:
+            pytest.skip(
+                "ChipWorker buffer roundtrip requires runtime execution; skipping under --codegen-only"
+            )
+
         host_in = torch.arange(256, dtype=torch.float32).view(16, 16)
         host_out = torch.zeros_like(host_in)
 
