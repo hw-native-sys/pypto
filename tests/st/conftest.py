@@ -254,6 +254,7 @@ def pytest_addoption(parser):
             "PTOTestCase takes precedence (default: default)."
         ),
     )
+    parser.addoption("--lanes", nargs="+", type=int, help="Explicit VPTO interleave lane counts")
     parser.addoption(
         "--kernels-dir",
         action="store",

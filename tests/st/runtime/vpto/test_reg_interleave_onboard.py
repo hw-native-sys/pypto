@@ -137,7 +137,7 @@ def _check_emitted_vpto(work_dir: Path) -> None:
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """Choose the requested lane counts before Stage 1 case discovery."""
-    selected = metafunc.config.getoption("--lanes")
+    selected = metafunc.config.getoption("--lanes", default=None)
     cases = []
     for dtype in DTYPES:
         _, storage = _storage(dtype)

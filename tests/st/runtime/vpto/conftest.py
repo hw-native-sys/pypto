@@ -21,10 +21,6 @@ from pypto.runtime import ChipWorker
 _VPTO_DIR = Path(__file__).resolve().parent
 
 
-def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--lanes", nargs="+", type=int, help="Explicit VPTO interleave lane counts")
-
-
 def _has_explicit_cli_device(config: pytest.Config) -> bool:
     raw_args = tuple(getattr(getattr(config, "invocation_params", None), "args", ()) or ())
     return any(arg == "--device" or arg.startswith("--device=") for arg in raw_args)
