@@ -479,10 +479,7 @@ def test_runtime_core_num_launch_width_is_the_admitted_width(tmp_path):
     # LegalizeSpmdLaunches owns the non-positive case; it emits the comparison
     # with the constant on the left.
     assert re.search(rf"if \(\(?0 < {re.escape(blocks)}\)", source), source
-    # The lowered return references the writeback param directly
-    # (ReturnParamsExplicit), so the empty path has nothing to rebind.
     assert source.count("rt_submit_aiv_task(") == 1, source
-    assert "a2av_result_" not in source, source
     assert "rt_available_aiv_count" not in source, source
 
 

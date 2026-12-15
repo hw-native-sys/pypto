@@ -35,7 +35,9 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
 
-The pass requires `NoNestedCalls`, established by `FlattenCallExpr`, and `ReturnParamsExplicit`.
+Run `FlattenCallExpr` and then `NormalizeReturnOrder` before this pass. They lift calls out of
+return expressions and make tensor writebacks explicit, establishing
+`NoNestedCalls` and `ReturnParamsExplicit`.
 
 The position is load-bearing. The emitted call must reach
 [`DeriveCallDirections`](46-derive_call_directions.md) and

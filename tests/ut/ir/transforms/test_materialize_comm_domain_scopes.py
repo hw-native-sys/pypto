@@ -228,7 +228,8 @@ def test_uncalled_collective_does_not_provision_domains(
             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[8, 16], pl.FP32]:
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=2)
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=2)
+            return data
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def unused_ccu(
@@ -322,7 +323,9 @@ def test_ccu_and_transfer_require_dedicated_domains(ascend_backend, mode, transf
 class P:
     @pl.function(type=pl.FunctionType.InCore)
     def put(self, dst: pld.DistributedTensor[[1, 64], pl.BF16], src: pld.DistributedTensor[[1, 64], pl.BF16]):
-        peer = 1 - pld.rank(pld.get_comm_ctx(dst))
+        ctx = pld.get_comm_ctx(dst)
+        rank = pld.rank(ctx)
+        peer = 1 - rank
         pld.tensor.{transfer}(dst, peer, src)
 
     @pl.function(type=pl.FunctionType.Orchestration)

@@ -281,36 +281,6 @@ class ForwardCounts:
     assert all(arg is not recv_ctx for arg in exchange.args)
 
 
-def test_collective_embedded_in_a_return_is_lowered():
-    """``return pld.tensor.all_to_all_v(...)`` — no intermediate binding.
-
-    The window-as-result shape makes this the shortest way to write a pipeline
-    that is only the exchange, so the collective reaches the ReturnStmt without
-    ever being bound to a Var.
-    """
-
-    @pl.program
-    class ReturnedExchange:
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def chip_pipeline(
-            self,
-            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
-            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
-            signal: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv)
-
-    result = passes.lower_l2_tensor_collectives()(ReturnedExchange)
-
-    pipeline = _get_func(result, "chip_pipeline")
-    assert pipeline is not None
-    assert _callee_names(pipeline) == [_KERNEL_NAME]
-    assert _get_func(result, _KERNEL_NAME) is not None
-    ir.assert_structural_equal(result, passes.lower_l2_tensor_collectives()(result))
-
-
 def test_incore_collective_is_left_alone():
     """Only orchestration bodies are this rail's business."""
 
@@ -423,7 +393,8 @@ class P:
         recv: pl.InOut[pld.DistributedTensor[[{NR}, 1], pl.INT32]],
     ) -> pld.DistributedTensor[[{TOTAL}, {SIZE}], pl.FP32]:
 {body}
-        return pld.tensor.all_to_all_v(x, data, signal, counts, recv)
+        pld.tensor.all_to_all_v(x, data, signal, counts, recv)
+        return data
 """)
 
 
@@ -850,8 +821,9 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
             data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP16]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
         ) -> pld.DistributedTensor[[SIZE], pl.FP16]:
-            data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Max, core_num=2)
-            return pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Max, core_num=4)
+            first = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Max, core_num=2)
+            pld.tensor.allreduce(first, signal, op=pld.ReduceOp.Max, core_num=4)
+            return data
 
     @pl.program
     class Expected:
@@ -879,10 +851,10 @@ def test_chip_allreduce_reuses_kernel_across_launch_widths():
             first = self.__builtin_allreduce__max__fp16(
                 data, signal, attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True}
             )
-            data = first[0]
+            target = first[0]
             next_signal = first[1]
             self.__builtin_allreduce__max__fp16(
-                data, next_signal, attrs={"core_num": pl.const(4, pl.INDEX), "sync_start": True}
+                target, next_signal, attrs={"core_num": pl.const(4, pl.INDEX), "sync_start": True}
             )
             return data
 
@@ -1022,36 +994,11 @@ def test_core_num_above_int32_is_rejected(requested):
         passes.lower_l2_tensor_collectives()(_build_exchange(NR, 1, requested))
 
 
-def test_runtime_width_and_param_returns():
-    """Compute B using NR, keep the five kernel operands, and preserve scalar and tuple returns."""
+def test_runtime_width_on_assigned_exchange():
+    """Compute the launch width for an assigned exchange and return the target parameter."""
 
     @pl.program
     class Before:
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def inner(
-            self,
-            n: pl.Scalar[pl.INDEX],
-            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
-        ) -> tuple[pl.Scalar[pl.INDEX], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]]:
-            return n, data
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def forward(
-            self,
-            n: pl.Scalar[pl.INDEX],
-            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
-        ) -> tuple[pl.Scalar[pl.INDEX], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]]:
-            result = self.inner(n, data)
-            return result
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def scalar_alias(
-            self,
-            n: pl.Scalar[pl.INDEX],
-        ) -> pl.Scalar[pl.INDEX]:
-            alias = n
-            return alias
-
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self,
@@ -1062,7 +1009,8 @@ def test_runtime_width_and_param_returns():
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
+            _result = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
+            return data
 
     @pl.program
     class Expected:
@@ -1070,11 +1018,15 @@ def test_runtime_width_and_param_returns():
         def __builtin_all_to_all_v__fp32(
             self,
             input: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv_counts: pl.InOut[pl.Tensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            pld.DistributedTensor[[NR, 4], pl.INT32],
+            pl.Tensor[[NR, 1], pl.INT32],
+        ]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all_v",
@@ -1082,32 +1034,7 @@ def test_runtime_width_and_param_returns():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def inner(
-            self,
-            n: pl.Scalar[pl.INDEX],
-            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
-        ) -> tuple[pl.Scalar[pl.INDEX], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]]:
-            return n, data
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def forward(
-            self,
-            n: pl.Scalar[pl.INDEX],
-            data: pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
-        ) -> tuple[pl.Scalar[pl.INDEX], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]]:
-            result = self.inner(n, data)
-            return result
-
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def scalar_alias(
-            self,
-            n: pl.Scalar[pl.INDEX],
-        ) -> pl.Scalar[pl.INDEX]:
-            alias = n
-            return alias
+            return target, signal, recv_counts
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -1121,12 +1048,12 @@ def test_runtime_width_and_param_returns():
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
             groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
             blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
-            _result = self.__builtin_all_to_all_v__fp32(
-                stage, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
+            results = self.__builtin_all_to_all_v__fp32(
+                stage, counts, data, signal, recv, attrs={"core_num": blocks, "sync_start": True}
             )
+            _result = results[0]
             return data
 
-    Before = passes.normalize_return_order()(passes.flatten_call_expr()(Before))
     After = passes.lower_l2_tensor_collectives()(Before)
     ir.assert_structural_equal(After, Expected)
 
@@ -1143,20 +1070,23 @@ class Before:
              signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
              counts: pld.DistributedTensor[[2, 1], pl.INT32],
              recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], n: pl.Scalar[pl.INDEX]):
-        return view, pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
+        result = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=n)
+        return view, data
 """)
     Expected = pl.parse_program("""
 @pl.program
 class Expected:
     @pl.function(type=pl.FunctionType.AIV)
     def __builtin_all_to_all_v__fp32(self, input: pl.Tensor[[8, 64], pl.FP32],
+             send_counts: pld.DistributedTensor[[2, 1], pl.INT32],
              target: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
              signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
-             send_counts: pld.DistributedTensor[[2, 1], pl.INT32],
-             recv_counts: pl.InOut[pl.Tensor[[2, 1], pl.INT32]]) -> pld.DistributedTensor[[8, 64], pl.FP32]:
+             recv_counts: pl.InOut[pl.Tensor[[2, 1], pl.INT32]]) -> tuple[
+                 pld.DistributedTensor[[8, 64], pl.FP32], pld.DistributedTensor[[2, 4], pl.INT32],
+                 pl.Tensor[[2, 1], pl.INT32]]:
         pl.func_attr({"builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all_v",
                       "builtin_template_vars": "dtype_cpp=float", "require_contiguous_operands": True})
-        return target
+        return target, signal, recv_counts
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, stage: pl.Tensor[[8, 64], pl.FP32],
@@ -1167,11 +1097,11 @@ class Expected:
              recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], n: pl.Scalar[pl.INDEX]):
         groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
         blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
-        result = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv,
+        results = self.__builtin_all_to_all_v__fp32(stage, counts, data, signal, recv,
                                                   attrs={"core_num": blocks, "sync_start": True})
+        result = results[0]
         return view, data
 """)
-    Before = passes.normalize_return_order()(passes.flatten_call_expr()(Before))
     After = passes.lower_l2_tensor_collectives()(Before)
     ir.assert_structural_equal(After, Expected)
 
@@ -1196,10 +1126,9 @@ def test_literal_then_runtime_width():
         ) -> tuple[
             pld.DistributedTensor[[TOTAL, SIZE], pl.FP32], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]
         ]:
-            return (
-                pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=2),
-                pld.tensor.all_to_all_v(stage, data2, signal2, counts, recv2, core_num=n),
-            )
+            _first = pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=2)
+            _second = pld.tensor.all_to_all_v(stage, data2, signal2, counts, recv2, core_num=n)
+            return data, data2
 
     @pl.program
     class Expected:
@@ -1207,11 +1136,15 @@ def test_literal_then_runtime_width():
         def __builtin_all_to_all_v__fp32(
             self,
             input: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv_counts: pl.InOut[pl.Tensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            pld.DistributedTensor[[NR, 4], pl.INT32],
+            pl.Tensor[[NR, 1], pl.INT32],
+        ]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all_v",
@@ -1219,7 +1152,7 @@ def test_literal_then_runtime_width():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
+            return target, signal, recv_counts
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -1236,22 +1169,23 @@ def test_literal_then_runtime_width():
         ) -> tuple[
             pld.DistributedTensor[[TOTAL, SIZE], pl.FP32], pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]
         ]:
-            _first = self.__builtin_all_to_all_v__fp32(
+            first_results = self.__builtin_all_to_all_v__fp32(
                 stage,
+                counts,
                 data,
                 signal,
-                counts,
                 recv,
                 attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True},
             )
+            _first = first_results[0]
             groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
             blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
-            _second = self.__builtin_all_to_all_v__fp32(
-                stage, data2, signal2, counts, recv2, attrs={"core_num": blocks, "sync_start": True}
+            second_results = self.__builtin_all_to_all_v__fp32(
+                stage, counts, data2, signal2, recv2, attrs={"core_num": blocks, "sync_start": True}
             )
+            _second = second_results[0]
             return data, data2
 
-    Before = passes.normalize_return_order()(passes.flatten_call_expr()(Before))
     After = passes.lower_l2_tensor_collectives()(Before)
     ir.assert_structural_equal(After, Expected)
 
@@ -1280,14 +1214,11 @@ def test_flattened_operands_and_width():
             scratch: pl.InOut[pl.Tensor[[TOTAL, SIZE], pl.FP32]],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            pld.tensor.all_to_all_v(
-                self.prepare(stage, scratch)[0],
-                data,
-                signal,
-                counts,
-                recv,
-                core_num=n + pl.system.available_aiv_count(),
-            )
+            pair = self.prepare(stage, scratch)
+            staged = pair[0]
+            available = pl.system.available_aiv_count()
+            width = n + available
+            pld.tensor.all_to_all_v(staged, data, signal, counts, recv, core_num=width)
             return data
 
     @pl.program
@@ -1296,11 +1227,15 @@ def test_flattened_operands_and_width():
         def __builtin_all_to_all_v__fp32(
             self,
             input: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv_counts: pl.InOut[pl.Tensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            pld.DistributedTensor[[NR, 4], pl.INT32],
+            pl.Tensor[[NR, 1], pl.INT32],
+        ]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all_v",
@@ -1308,7 +1243,7 @@ def test_flattened_operands_and_width():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
+            return target, signal, recv_counts
 
         @pl.function(type=pl.FunctionType.InCore)
         def prepare(
@@ -1336,16 +1271,16 @@ def test_flattened_operands_and_width():
             groups = pl.max(width, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
             blocks = pl.min(width, groups * pl.const(2, pl.INDEX))
             self.__builtin_all_to_all_v__fp32(
-                staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
+                staged, counts, data, signal, recv, attrs={"core_num": blocks, "sync_start": True}
             )
             return data
 
-    After = passes.lower_l2_tensor_collectives()(passes.flatten_call_expr()(Before))
+    After = passes.lower_l2_tensor_collectives()(Before)
     ir.assert_structural_equal(After, Expected)
 
 
 def test_indexed_runtime_width():
-    """Guard the indexed launch with the requested width and return the target on both paths."""
+    """Use the requested width directly for the indexed launch."""
 
     @pl.program
     class Before:
@@ -1360,7 +1295,8 @@ def test_indexed_runtime_width():
             index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.indexed_all_to_all_v(stage, data, signal, counts, recv, index, core_num=n)
+            pld.tensor.indexed_all_to_all_v(stage, data, signal, counts, recv, index, core_num=n)
+            return data
 
     @pl.program
     class Expected:
@@ -1368,12 +1304,16 @@ def test_indexed_runtime_width():
         def __builtin_indexed_all_to_all_v__fp32(
             self,
             input: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
+            index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv_counts: pl.InOut[pl.Tensor[[NR, 1], pl.INT32]],
-            index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            pld.DistributedTensor[[NR, 4], pl.INT32],
+            pl.Tensor[[NR, 1], pl.INT32],
+        ]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.indexed_all_to_all_v",
@@ -1381,7 +1321,7 @@ def test_indexed_runtime_width():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
+            return target, signal, recv_counts
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -1394,15 +1334,12 @@ def test_indexed_runtime_width():
             index: pl.Tensor[[NR, MAX_RECV], pl.INT32],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            if n > 0:
-                self.__builtin_indexed_all_to_all_v__fp32(
-                    stage, data, signal, counts, recv, index, attrs={"core_num": n, "sync_start": True}
-                )
+            self.__builtin_indexed_all_to_all_v__fp32(
+                stage, counts, index, data, signal, recv, attrs={"core_num": n, "sync_start": True}
+            )
             return data
 
-    Before = passes.normalize_return_order()(passes.flatten_call_expr()(Before))
-    lowered = passes.lower_l2_tensor_collectives()(Before)
-    After = passes.legalize_spmd_launches()(lowered)
+    After = passes.lower_l2_tensor_collectives()(Before)
     ir.assert_structural_equal(After, Expected)
 
 
@@ -1446,11 +1383,15 @@ def test_manual_scope_predicated_submit_before_exchange():
         def __builtin_all_to_all_v__fp32(
             self,
             input: pl.Tensor[[TOTAL, SIZE], pl.FP32],
+            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             target: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]],
             signal: pl.InOut[pld.DistributedTensor[[NR, 4], pl.INT32]],
-            send_counts: pld.DistributedTensor[[NR, 1], pl.INT32],
             recv_counts: pl.InOut[pl.Tensor[[NR, 1], pl.INT32]],
-        ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
+        ) -> tuple[
+            pld.DistributedTensor[[TOTAL, SIZE], pl.FP32],
+            pld.DistributedTensor[[NR, 4], pl.INT32],
+            pl.Tensor[[NR, 1], pl.INT32],
+        ]:
             pl.func_attr(
                 {
                     "builtin_template_dir": ":pypto.runtime.builtins.collectives.all_to_all_v",
@@ -1458,7 +1399,7 @@ def test_manual_scope_predicated_submit_before_exchange():
                     "require_contiguous_operands": True,
                 }
             )
-            return target
+            return target, signal, recv_counts
 
         @pl.function(type=pl.FunctionType.InCore)
         def copy_stage(
@@ -1489,7 +1430,7 @@ def test_manual_scope_predicated_submit_before_exchange():
                 groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
                 blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
                 self.__builtin_all_to_all_v__fp32(
-                    staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
+                    staged, counts, data, signal, recv, attrs={"core_num": blocks, "sync_start": True}
                 )
             return data
 
@@ -1534,7 +1475,8 @@ def _build_indexed_program(*, incore=False, cores=NR):
             signal: pl.InOut[pld.DistributedTensor[[NR, cores], pl.INT32]],
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=cores)
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=cores)
+            return data
 
     if incore:
         return pl.parse_program(
@@ -1635,7 +1577,8 @@ def test_indexed_strided_index_is_rejected():
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
             wide = pl.create_tensor([NR, 2 * MAX_RECV], dtype=pl.INT32)
             index = pl.slice(wide, [NR, MAX_RECV], [0, 0])
-            return pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+            pld.tensor.indexed_all_to_all_v(inp, data, signal, counts, recv, index, core_num=NR)
+            return data
 
     with pytest.raises(ValueError, match=_NOT_ROW_MAJOR.format(role="index", op="tensor.slice")):
         passes.lower_l2_tensor_collectives()(StridedIndex)

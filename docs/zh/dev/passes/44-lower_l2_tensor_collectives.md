@@ -32,7 +32,7 @@ L3 -> L2  consume task                             └── consume       (AIV 
 ... -> FuseCreateAssembleToSlice -> LowerL2TensorCollectives -> LegalizeSpmdLaunches -> DeriveCallDirections -> AutoDeriveTaskDependencies -> ...
 ```
 
-该 Pass 要求输入满足 `FlattenCallExpr` 建立的 `NoNestedCalls` 属性，以及 `ReturnParamsExplicit`。
+在该 Pass 之前依次运行 `FlattenCallExpr` 和 `NormalizeReturnOrder`。前者将调用从返回表达式中提取出来，后者将张量写回显式表示为返回参数，分别建立 `NoNestedCalls` 和 `ReturnParamsExplicit` 属性。
 
 这个位置是必要条件而非偏好。改写后的调用必须像任何其他 kernel 调用一样经过
 [`DeriveCallDirections`](46-derive_call_directions.md) 和
