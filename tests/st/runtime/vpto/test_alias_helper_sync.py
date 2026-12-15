@@ -16,7 +16,6 @@ the planner while the adapter retains the separate Tile effects.
 import json
 import os
 import re
-import runpy
 import subprocess
 import sys
 import tempfile
@@ -31,7 +30,6 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.backend.pto_backend import _check_ptoas_version
 from pypto.runtime import ExecutionMode, RunConfig, _vpto
 from test_tile_helper_sync import _record_compilation
-from test_vpto_vf_onboard import FIXTURE
 
 _ST_DIR = Path(__file__).resolve().parents[2]
 if str(_ST_DIR) not in sys.path:
@@ -52,8 +50,6 @@ COMPLEX_CASES = (
     + [("ww", offset, False, True) for offset in (0, 32, 64)]
 )
 EXTENDED_CASES = [("ww", 32, True, True), ("triangle", 32, False, False), ("triangle", 64, False, False)]
-_MASKED_SUBCASES = tuple((repeat, n) for repeat in range(3) for n in MASK_LENGTHS)
-_NUM_MASKED_SUBCASES = len(_MASKED_SUBCASES)
 
 
 def _available_ptoas() -> str | None:
@@ -65,24 +61,6 @@ def _available_ptoas() -> str | None:
     except RuntimeError:
         return None
     return ptoas
-
-
-def _available_objdump() -> Path | None:
-    ascend_home = os.environ.get("ASCEND_HOME_PATH")
-    if not ascend_home:
-        return None
-    objdump = Path(ascend_home) / "bin/llvm-objdump"
-    return objdump if objdump.is_file() else None
-
-
-def _diagnostic_llvm(evidence: Path) -> str:
-    """Export IR for barrier assertions from the retained production helper source."""
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
-    source = evidence / "helper-0.pto"
-    llvm = evidence / "diagnostic.ll"
-    flags = _vpto.ptoas_flags_for_source(source.read_text(), emit_llvm=True)
-    support["run"](evidence, "diagnostic-llvm", [support["require_ptoas"](), source, *flags, "-o", llvm])
-    return llvm.read_text()
 
 
 def _export_helper_llvm(ptoas: str, helper_source: Path) -> str:
@@ -129,20 +107,20 @@ def _check_static_disassembly(disassembly: str, kind: str, offset: int, filename
     return barriers
 
 
-def _audit_machine_code(evidence: Path, kind: str, offset: int) -> dict[str, list[str]]:
-    """Check the helper object and linked image, allowing observed dead-code elimination."""
-    support = runpy.run_path(str(FIXTURE / "test_validation.py"))
+def _alias_disassembly(work_dir: Path, source: Path, *, no_raw: bool = False) -> tuple[str, str]:
+    """Check the unlinked helper as well as the exact image used for dispatch."""
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
     objdump = Path(os.environ["ASCEND_HOME_PATH"]) / "bin/llvm-objdump"
-    results = {}
-    for filename in ("vpto_0.o", "kernel.elf"):
-        disassembly = support["run"](
-            evidence,
-            f"{filename}-disassembly",
-            [objdump, "-d", "-r", "--no-show-raw-insn", evidence / filename],
+    (image,) = (work_dir / "cache").glob("incore_*.bin")
+    # Stage 1 retains the linked image but discards the temporary helper object.
+    compiler = KernelCompiler("a5")
+    with tempfile.TemporaryDirectory() as tmp:
+        (obj,) = compiler._compile_vpto_helpers((str(source),), Path(tmp))
+        return (
+            _disassemble_elf(objdump, obj, no_raw=no_raw),
+            _disassemble_elf(objdump, image, no_raw=no_raw),
         )
-        results[filename] = _check_static_disassembly(disassembly, kind, offset, filename)
-    assert results["vpto_0.o"] == results["kernel.elf"], (kind, offset, results)
-    return results
 
 
 def _static_body(kind: str, offset: int):
@@ -210,7 +188,7 @@ def _static_body(kind: str, offset: int):
     return body
 
 
-def _prepare(directory: Path, kind: str, offset: int):
+def _static_program(kind: str, offset: int):
     body = _static_body(kind, offset)
 
     @pl.jit
@@ -224,14 +202,7 @@ def _prepare(directory: Path, kind: str, offset: int):
         out = pl.assemble(out, result, [0, 32])
         return out
 
-    return dispatch.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(directory),
-        )
-    )
+    return dispatch
 
 
 def _triangle_body(left_offset: int, right_offset: int):
@@ -398,7 +369,7 @@ def _complex_body(kind: str, offset: int, reverse: bool, split: bool):
     return body
 
 
-def _prepare_complex(directory: Path, kind: str, offset: int, reverse: bool, split: bool):
+def _masked_program(kind: str, offset: int, reverse: bool, split: bool):
     body = _complex_body(kind, offset, reverse, split)
 
     @pl.jit
@@ -413,15 +384,7 @@ def _prepare_complex(directory: Path, kind: str, offset: int, reverse: bool, spl
         out = pl.assemble(out, updated, [0, 32])
         return out
 
-    return dispatch.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(directory),
-            dump_passes=True,
-        )
-    )
+    return dispatch
 
 
 def _complex_expected(out, kind, offset, reverse, split, first, second, n):
@@ -462,67 +425,6 @@ def _complex_expected(out, kind, offset, reverse, split, first, second, n):
     return expected
 
 
-def _make_static_alias_case(kind: str, offset: int) -> st.Case:
-    body = _static_body(kind, offset)
-
-    @pl.jit
-    def sweep(
-        firsts: pl.Tensor[[_STATIC_REPEATS], pl.FP32],
-        seconds: pl.Tensor[[_STATIC_REPEATS], pl.FP32],
-        out: pl.InOut[pl.Tensor[[_STATIC_REPEATS, 384], pl.FP32]],
-    ) -> pl.Tensor[[_STATIC_REPEATS, 384], pl.FP32]:
-        for step in pl.range(_STATIC_REPEATS):
-            first = pl.tensor.read(firsts, [step])
-            second = pl.tensor.read(seconds, [step])
-            view = pl.slice(out, [1, 320], [step, 32])
-            updated = body(view, first, second)
-            out = pl.assemble(out, updated, [step, 32])
-        return out
-
-    def make_firsts() -> torch.Tensor:
-        return torch.tensor([float(1000 + r) for r in range(_STATIC_REPEATS)], dtype=torch.float32)
-
-    def make_seconds() -> torch.Tensor:
-        return torch.tensor([float(-2000 - r) for r in range(_STATIC_REPEATS)], dtype=torch.float32)
-
-    def make_out() -> torch.Tensor:
-        base = torch.arange(384, dtype=torch.float32)
-        rows = torch.stack([base + r * 100.0 for r in range(_STATIC_REPEATS)], dim=0)
-        rows[:, :32] = -777.0
-        rows[:, 352:] = -888.0
-        return rows
-
-    def golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-        expected = tensors["out"].clone()
-        for repeat in range(_STATIC_REPEATS):
-            view = expected[repeat : repeat + 1, 32:352]
-            first, second = float(1000 + repeat), float(-2000 - repeat)
-            if kind == "wr":
-                view[:, :64] = first
-                view[:, 256:320] = view[:, offset : offset + 64].clone()
-            elif kind == "rw":
-                old = view[:, :64].clone()
-                view[:, offset : offset + 64] = first
-                view[:, 256:320] = old
-            else:
-                view[:, :64] = first
-                view[:, offset : offset + 64] = second
-        return expected
-
-    return st.case(
-        sweep,
-        inputs={
-            "firsts": st.tensor((_STATIC_REPEATS,), pl.FP32, init=make_firsts),
-            "seconds": st.tensor((_STATIC_REPEATS,), pl.FP32, init=make_seconds),
-            "out": st.tensor((_STATIC_REPEATS, 384), pl.FP32, init=make_out),
-        },
-        name=f"static_alias_{kind}_{offset}",
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
 def _audit_static_alias_artifact(work_dir: Path, kind: str, offset: int, *, codegen_only: bool) -> None:
     manifest = json.loads((work_dir / "vpto/body/manifest.json").read_text())
     helper = manifest["helpers"][0]
@@ -533,79 +435,19 @@ def _audit_static_alias_artifact(work_dir: Path, kind: str, offset: int, *, code
     assert len([e for e in helper["parameter_effects"] if e != "none"]) == len(expected_offsets)
 
     ptoas = _available_ptoas()
-    if ptoas is not None:
-        helper_path = work_dir / "vpto/body" / helper["source"]
-        llvm = _export_helper_llvm(ptoas, helper_path)
-        barriers = [line.strip() for line in llvm.splitlines() if "call " in line and "mem.bar" in line]
-        assert len(barriers) == (1 if offset < 64 else 0), (kind, offset, barriers)
+    if ptoas is None:
+        assert codegen_only, "A5 alias validation requires PTOAS"
+        return
+    helper_path = work_dir / "vpto/body" / helper["source"]
+    llvm = _export_helper_llvm(ptoas, helper_path)
+    barriers = [line.strip() for line in llvm.splitlines() if "call " in line and "mem.bar" in line]
+    assert len(barriers) == (1 if offset < 64 else 0), (kind, offset, barriers)
 
     if not codegen_only:
-        objdump = _available_objdump()
-        binaries = sorted((work_dir / "cache").glob("incore_*.bin"))
-        if objdump is not None and binaries:
-            disassembly = _disassemble_elf(objdump, binaries[0], no_raw=True)
-            _check_static_disassembly(disassembly, kind, offset, binaries[0].name)
-
-
-def _make_masked_alias_case(prefix: str, kind: str, offset: int, reverse: bool, split: bool) -> st.Case:
-    body = _complex_body(kind, offset, reverse, split)
-    case_name = f"{prefix}_{kind}_{offset}_rev{int(reverse)}_split{int(split)}"
-
-    @pl.jit
-    def sweep(
-        firsts: pl.Tensor[[_NUM_MASKED_SUBCASES], pl.FP32],
-        seconds: pl.Tensor[[_NUM_MASKED_SUBCASES], pl.FP32],
-        ns: pl.Tensor[[_NUM_MASKED_SUBCASES], pl.INT32],
-        out: pl.InOut[pl.Tensor[[_NUM_MASKED_SUBCASES, 704], pl.FP32]],
-    ) -> pl.Tensor[[_NUM_MASKED_SUBCASES, 704], pl.FP32]:
-        for step in pl.range(_NUM_MASKED_SUBCASES):
-            first = pl.tensor.read(firsts, [step])
-            second = pl.tensor.read(seconds, [step])
-            n_val = pl.tensor.read(ns, [step])
-            view = pl.slice(out, [1, 640], [step, 32])
-            updated = body(view, first, second, n_val)
-            out = pl.assemble(out, updated, [step, 32])
-        return out
-
-    def make_firsts() -> torch.Tensor:
-        return torch.tensor([float(1000 + r) for r, _ in _MASKED_SUBCASES], dtype=torch.float32)
-
-    def make_seconds() -> torch.Tensor:
-        return torch.tensor([float(-2000 - r) for r, _ in _MASKED_SUBCASES], dtype=torch.float32)
-
-    def make_ns() -> torch.Tensor:
-        return torch.tensor([n for _, n in _MASKED_SUBCASES], dtype=torch.int32)
-
-    def make_out() -> torch.Tensor:
-        base = torch.arange(704, dtype=torch.float32)
-        rows = torch.stack([base + r * 100.0 for r, _ in _MASKED_SUBCASES], dim=0)
-        rows[:, :32] = -777.0
-        rows[:, 672:] = -888.0
-        return rows
-
-    def golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-        src_out = tensors["out"]
-        rows = []
-        for step, (repeat, n) in enumerate(_MASKED_SUBCASES):
-            first, second = float(1000 + repeat), float(-2000 - repeat)
-            rows.append(
-                _complex_expected(src_out[step : step + 1], kind, offset, reverse, split, first, second, n)
-            )
-        return torch.cat(rows, dim=0)
-
-    return st.case(
-        sweep,
-        inputs={
-            "firsts": st.tensor((_NUM_MASKED_SUBCASES,), pl.FP32, init=make_firsts),
-            "seconds": st.tensor((_NUM_MASKED_SUBCASES,), pl.FP32, init=make_seconds),
-            "ns": st.tensor((_NUM_MASKED_SUBCASES,), pl.INT32, init=make_ns),
-            "out": st.tensor((_NUM_MASKED_SUBCASES, 704), pl.FP32, init=make_out),
-        },
-        name=case_name,
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
+        obj, image = _alias_disassembly(work_dir, helper_path, no_raw=True)
+        assert _check_static_disassembly(obj, kind, offset, "vpto_0.o") == _check_static_disassembly(
+            image, kind, offset, "kernel.elf"
+        )
 
 
 def _audit_masked_alias_artifact(
@@ -628,33 +470,26 @@ def _audit_masked_alias_artifact(
     assert set(memory_offsets) == expected_offsets, (name, memory_offsets)
 
     ptoas = _available_ptoas()
-    barriers: list[str] | None = None
-    if ptoas is not None:
-        helper_path = work_dir / "vpto/body" / helper["source"]
-        llvm = _export_helper_llvm(ptoas, helper_path)
-        barriers = re.findall(r"call void @llvm\.hivm\.mem\.bar\.([a-z.]+)\(\)", llvm)
-        if kind not in ("chain", "triangle"):
-            assert len(barriers) == (1 if offset < 64 else 0), (name, barriers)
-        else:
-            expected = ["vld.vst", "vst.vld", "vld.vst"]
-            if offset < 64:
-                expected = ["vld.vst", "vst.vld", *expected]
-            assert barriers == expected, (name, barriers)
+    if ptoas is None:
+        assert codegen_only, "A5 alias validation requires PTOAS"
+        return
+    helper_path = work_dir / "vpto/body" / helper["source"]
+    llvm = _export_helper_llvm(ptoas, helper_path)
+    barriers = re.findall(r"call void @llvm\.hivm\.mem\.bar\.([a-z.]+)\(\)", llvm)
+    if kind not in ("chain", "triangle"):
+        assert len(barriers) == (1 if offset < 64 else 0), (name, barriers)
+    else:
+        expected = ["vld.vst", "vst.vld", "vld.vst"]
+        if offset < 64:
+            expected = ["vld.vst", "vst.vld", *expected]
+        assert barriers == expected, (name, barriers)
 
     if not codegen_only:
-        objdump = _available_objdump()
-        binaries = sorted((work_dir / "cache").glob("incore_*.bin"))
-        if objdump is not None and binaries:
-            disassembly = _disassemble_elf(objdump, binaries[0])
+        for disassembly in _alias_disassembly(work_dir, helper_path):
             observed = re.findall(r"\bSMEM_BAR\.([A-Z_]+)", disassembly)
             if kind not in ("chain", "triangle") and offset >= 64:
                 assert not observed, (name, observed)
-            if barriers is not None:
-                assert observed == [bar.upper().replace(".", "_") for bar in barriers], (
-                    name,
-                    observed,
-                    barriers,
-                )
+            assert observed == [bar.upper().replace(".", "_") for bar in barriers], (name, observed, barriers)
 
 
 _STATIC_CASE_SPECS = {f"static_alias_{kind}_{offset}": (kind, offset) for kind, offset in STATIC_CASES}
@@ -668,45 +503,64 @@ _EXTENDED_CASE_SPECS = {
 }
 
 
-@st.cases(*[_make_static_alias_case(kind, offset) for kind, offset in STATIC_CASES])
-def test_static_alias_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        kind, offset = _STATIC_CASE_SPECS[case_run.case.name]
-        codegen_only = bool(case_run.config and case_run.config.codegen_only)
-        _audit_static_alias_artifact(case_run.work_dir, kind, offset, codegen_only=codegen_only)
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_static_program(*spec), name=name) for name, spec in _STATIC_CASE_SPECS.items()])
+def test_static_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    kind, offset = _STATIC_CASE_SPECS[case_run.case.name]
+    _audit_static_alias_artifact(case_run.work_dir, kind, offset, codegen_only=vpto_worker is None)
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    for repeat in range(_STATIC_REPEATS):
+        out = torch.arange(384, dtype=torch.float32).reshape(1, 384) + repeat * 100
+        out[:, :32] = -777
+        out[:, 352:] = -888
+        expected = out.clone()
+        view = expected[:, 32:352]
+        first, second = float(1000 + repeat), float(-2000 - repeat)
+        if kind == "wr":
+            view[:, :64] = first
+            view[:, 256:320] = view[:, offset : offset + 64].clone()
+        elif kind == "rw":
+            old = view[:, :64].clone()
+            view[:, offset : offset + 64] = first
+            view[:, 256:320] = old
+        else:
+            view[:, :64] = first
+            view[:, offset : offset + 64] = second
+        handle(out, first, second)
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-@st.cases(
-    *[
-        _make_masked_alias_case("complex_alias", kind, offset, reverse, split)
-        for kind, offset, reverse, split in COMPLEX_CASES
-    ]
-)
-def test_complex_masked_alias_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        kind, offset, _, _ = _COMPLEX_CASE_SPECS[case_run.case.name]
-        codegen_only = bool(case_run.config and case_run.config.codegen_only)
-        _audit_masked_alias_artifact(
-            case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=codegen_only
-        )
+def _run_masked_alias(case_run: st.CaseRun, worker, spec: tuple[str, int, bool, bool]) -> None:
+    kind, offset, reverse, split = spec
+    _audit_masked_alias_artifact(
+        case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=worker is None
+    )
+    if worker is None:
+        return
+    handle = worker.register(case_run.compiled)
+    for repeat in range(3):
+        for n in MASK_LENGTHS:
+            out = torch.arange(704, dtype=torch.float32).reshape(1, 704) + repeat * 100
+            out[:, :32] = -777
+            out[:, 672:] = -888
+            first, second = float(1000 + repeat), float(-2000 - repeat)
+            expected = _complex_expected(out, kind, offset, reverse, split, first, second, n)
+            handle(out, first, second, n)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
-@st.cases(
-    *[
-        _make_masked_alias_case("extended_alias", kind, offset, reverse, split)
-        for kind, offset, reverse, split in EXTENDED_CASES
-    ]
-)
-def test_extended_masked_alias_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        kind, offset, _, _ = _EXTENDED_CASE_SPECS[case_run.case.name]
-        codegen_only = bool(case_run.config and case_run.config.codegen_only)
-        _audit_masked_alias_artifact(
-            case_run.work_dir, kind, offset, name=case_run.case.name, codegen_only=codegen_only
-        )
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _COMPLEX_CASE_SPECS.items()])
+def test_complex_masked_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    _run_masked_alias(case_run, vpto_worker, _COMPLEX_CASE_SPECS[case_run.case.name])
+
+
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_masked_program(*spec), name=name) for name, spec in _EXTENDED_CASE_SPECS.items()])
+def test_extended_masked_alias_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    _run_masked_alias(case_run, vpto_worker, _EXTENDED_CASE_SPECS[case_run.case.name])
 
 
 @pytest.mark.ci_unscheduled(
@@ -729,7 +583,15 @@ def test_extended_masked_alias_onboard(case_run: st.CaseRun) -> None:
 )
 def test_complex_masked_alias_compilation(case: tuple[str, int, bool, bool]) -> None:
     output = Path(os.environ["PYPTO_VPTO_ALIAS_OUTPUT"]) / ("preflight-" + "-".join(map(str, case)))
-    compiled = _prepare_complex(output / "artifact", *case)
+    compiled = _masked_program(*case).compile(
+        config=RunConfig(
+            backend_type=BackendType.Ascend950,
+            execution_mode=ExecutionMode.ONBOARD,
+            cache_config=CacheConfig(enabled=False),
+            save_kernels_dir=str(output / "artifact"),
+            dump_passes=True,
+        )
+    )
     with _record_compilation(output / "objects") as calls:
         compiled.load()
         assert len(calls) == 1

@@ -20,11 +20,10 @@ from pathlib import Path
 
 import pypto.language as pl
 import pytest
-import torch
 from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
-from test_vpto_vf_onboard import LENGTHS, _acceptance, _build_variants
+from test_vpto_vf_onboard import _acceptance, _build_variants, _numerics
 
 _ST_DIR = Path(__file__).resolve().parents[2]
 if str(_ST_DIR) not in sys.path:
@@ -33,9 +32,6 @@ if str(_ST_DIR) not in sys.path:
 from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="VPTO helpers require the A5 AIV backend")
-
-_SUBCASES = tuple((repeat, n) for repeat in range(3) for n in LENGTHS)
-_NUM_SUBCASES = len(_SUBCASES)
 
 
 @pl.jit.incore
@@ -112,65 +108,12 @@ def _prepare(directory: Path):
     return compiled
 
 
-@pl.jit
-def reg_scope_sweep(
-    lhs: pl.Tensor[[_NUM_SUBCASES, 1088], pl.FP32],
-    rhs: pl.Tensor[[_NUM_SUBCASES, 1088], pl.FP32],
-    ns: pl.Tensor[[_NUM_SUBCASES], pl.INT32],
-    out: pl.InOut[pl.Tensor[[_NUM_SUBCASES, 1088], pl.FP32]],
-) -> pl.Tensor[[_NUM_SUBCASES, 1088], pl.FP32]:
-    for step in pl.range(_NUM_SUBCASES):
-        n_val = pl.tensor.read(ns, [step])
-        a = pl.slice(lhs, [1, 1024], [step, 32])
-        b = pl.slice(rhs, [1, 1024], [step, 32])
-        c = pl.slice(out, [1, 1024], [step, 32])
-        result = body(a, b, c, n_val)
-        out = pl.assemble(out, result, [step, 32])
-    return out
-
-
-def _make_lhs() -> torch.Tensor:
-    indices = torch.arange(1088, dtype=torch.float32)
-    return torch.stack([indices.remainder(31) * 0.25 - 4.0 + repeat for repeat, _ in _SUBCASES], dim=0)
-
-
-def _make_rhs() -> torch.Tensor:
-    indices = torch.arange(1088, dtype=torch.float32)
-    return torch.stack([indices.remainder(17) * 0.5 + 2.0 - 2.0 * repeat for repeat, _ in _SUBCASES], dim=0)
-
-
-def _make_ns() -> torch.Tensor:
-    return torch.tensor([n for _, n in _SUBCASES], dtype=torch.int32)
-
-
-def _reg_scope_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-    lhs = tensors["lhs"]
-    rhs = tensors["rhs"]
-    expected = tensors["out"].clone()
-    for step, (_, n) in enumerate(_SUBCASES):
-        expected[step, 32 : 32 + n] = (lhs[step] + rhs[step])[32 : 32 + n]
-    return expected
-
-
-@st.cases(
-    st.case(
-        reg_scope_sweep,
-        inputs={
-            "lhs": st.tensor((_NUM_SUBCASES, 1088), pl.FP32, init=_make_lhs),
-            "rhs": st.tensor((_NUM_SUBCASES, 1088), pl.FP32, init=_make_rhs),
-            "ns": st.tensor((_NUM_SUBCASES,), pl.INT32, init=_make_ns),
-            "out": st.full((_NUM_SUBCASES, 1088), -777.0, pl.FP32),
-        },
-        name="reg_scope_add_all_lengths",
-        golden=_reg_scope_golden,
-        rtol=0.0,
-        atol=0.0,
-    ),
-)
-def test_reg_scope_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        _check_reg_scope_codegen(case_run.work_dir)
+@pytest.mark.stages("compile")
+@st.cases(st.case(dispatch, name="reg_scope_add_all_lengths"))
+def test_reg_scope_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    _check_reg_scope_codegen(case_run.work_dir)
+    if vpto_worker is not None:
+        _numerics(vpto_worker, case_run.compiled, subtract=False, stage="prepared")
 
 
 def test_reg_scope_persistent_cache_relocation(tmp_path: Path, test_config: RunConfig) -> None:

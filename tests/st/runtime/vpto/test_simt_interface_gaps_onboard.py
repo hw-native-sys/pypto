@@ -216,37 +216,6 @@ def remainder_entry(
     return remainder_kernel(lhs, rhs, output)
 
 
-@pl.jit
-def _remainder_sweep_entry(
-    lhs: pl.Tensor[[2, 32], pl.FP32],
-    rhs: pl.Tensor[[2, 32], pl.FP32],
-    output: pl.InOut[pl.Tensor[[2, 32], pl.FP32]],
-):
-    for row in pl.range(2):
-        lhs_s = pl.slice(lhs, [1, 32], [row, 0])
-        rhs_s = pl.slice(rhs, [1, 32], [row, 0])
-        out_s = pl.slice(output, [1, 32], [row, 0])
-        out_s = remainder_kernel(lhs_s, rhs_s, out_s)
-        output = pl.assemble(output, out_s, [row, 0])
-    return output
-
-
-def _remainder_operands() -> tuple[torch.Tensor, torch.Tensor]:
-    lhs_rows = []
-    rhs_rows = []
-    for divisor_sign in (0, 0x80000000):
-        signed_pairs = [
-            (x | sign, y | divisor_sign) for sign in (0, 0x80000000) for x, y, _ in _REMAINDER_PAIRS
-        ]
-        lhs, rhs = (
-            torch.tensor(bits, dtype=torch.int64).to(torch.int32).view(torch.float32).reshape(1, 32)
-            for bits in zip(*signed_pairs, strict=True)
-        )
-        lhs_rows.append(lhs)
-        rhs_rows.append(rhs)
-    return torch.cat(lhs_rows, dim=0), torch.cat(rhs_rows, dim=0)
-
-
 def check_remainders(handle):
     """Divergent lanes cover exponent extremes, signed zero and invalid inputs."""
     # Use IEEE-754 bits for the oracle: CPU torch.fmod can produce NaN for
@@ -388,18 +357,6 @@ def _extended_golden(_tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tenso
     }
 
 
-def _remainder_compare(actual: dict[str, torch.Tensor], _expected: dict[str, torch.Tensor]) -> None:
-    row_index = 0
-
-    def replay_handle(_lhs: torch.Tensor, _rhs: torch.Tensor, out: torch.Tensor) -> None:
-        nonlocal row_index
-        out.view(torch.int32).copy_(actual["output"][row_index : row_index + 1].view(torch.int32))
-        row_index += 1
-
-    check_remainders(replay_handle)
-    assert row_index == 2
-
-
 def _interface_case() -> st.Case:
     return st.case(
         interface_entry,
@@ -459,23 +416,16 @@ def _extended_case() -> st.Case:
     )
 
 
-def _remainder_case() -> st.Case:
-    return st.case(
-        _remainder_sweep_entry,
-        inputs={
-            "lhs": st.tensor((2, 32), pl.FP32, init=lambda: _remainder_operands()[0]),
-            "rhs": st.tensor((2, 32), pl.FP32, init=lambda: _remainder_operands()[1]),
-            "output": st.zeros((2, 32), pl.FP32),
-        },
-        name="simt_interface_remainder",
-        golden=lambda _tensors: None,
-        compare=_remainder_compare,
-    )
-
-
-@st.cases(_interface_case(), _subtraction_case(), _extended_case(), _remainder_case())
+@st.cases(_interface_case(), _subtraction_case(), _extended_case())
 def test_simt_interface_gaps_onboard(case_run: st.CaseRun) -> None:
     case_run.assert_passed()
+
+
+@pytest.mark.stages("compile")
+@st.cases(st.case(remainder_entry, name="simt_interface_remainder"))
+def test_simt_remainder_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    if vpto_worker is not None:
+        check_remainders(vpto_worker.register(case_run.compiled))
 
 
 if __name__ == "__main__":

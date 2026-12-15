@@ -112,40 +112,6 @@ def atomic_entry(
     return atomic_kernel(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
 
 
-@pl.jit
-def _atomic_sweep_entry(
-    integers: pl.InOut[pl.Tensor[[TRIALS * 6, 32], pl.INT32]],
-    floats: pl.InOut[pl.Tensor[[TRIALS * 6, 32], pl.FP32]],
-    old_i: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.INT32]],
-    old_f: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.FP32]],
-    old_ub: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.INT32]],
-    old_ubf: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.FP32]],
-    ub_out: pl.Out[pl.Tensor[[TRIALS * 6, 32], pl.INT32]],
-    ubf_out: pl.Out[pl.Tensor[[TRIALS * 6, 32], pl.FP32]],
-):
-    for t in pl.range(TRIALS):
-        int_s = pl.slice(integers, [6, 32], [t * 6, 0])
-        flt_s = pl.slice(floats, [6, 32], [t * 6, 0])
-        oi_s = pl.slice(old_i, [5, 32], [t * 5, 0])
-        of_s = pl.slice(old_f, [5, 32], [t * 5, 0])
-        oub_s = pl.slice(old_ub, [5, 32], [t * 5, 0])
-        oubf_s = pl.slice(old_ubf, [5, 32], [t * 5, 0])
-        uo_s = pl.slice(ub_out, [6, 32], [t * 6, 0])
-        ufo_s = pl.slice(ubf_out, [6, 32], [t * 6, 0])
-        int_s, flt_s, oi_s, of_s, oub_s, oubf_s, uo_s, ufo_s = atomic_kernel(
-            int_s, flt_s, oi_s, of_s, oub_s, oubf_s, uo_s, ufo_s
-        )
-        integers = pl.assemble(integers, int_s, [t * 6, 0])
-        floats = pl.assemble(floats, flt_s, [t * 6, 0])
-        old_i = pl.assemble(old_i, oi_s, [t * 5, 0])
-        old_f = pl.assemble(old_f, of_s, [t * 5, 0])
-        old_ub = pl.assemble(old_ub, oub_s, [t * 5, 0])
-        old_ubf = pl.assemble(old_ubf, oubf_s, [t * 5, 0])
-        ub_out = pl.assemble(ub_out, uo_s, [t * 6, 0])
-        ubf_out = pl.assemble(ubf_out, ufo_s, [t * 6, 0])
-    return integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out
-
-
 @pl.jit.aiv
 def barrier_kernel(
     src: pl.Tensor[[1, 128], pl.INT32],
@@ -179,25 +145,6 @@ def barrier_entry(
     copied: pl.Out[pl.Tensor[[1, 128], pl.INT32]],
 ):
     return barrier_kernel(src, dst, published, copied)
-
-
-@pl.jit
-def _barrier_sweep_entry(
-    src: pl.Tensor[[TRIALS, 128], pl.INT32],
-    dst: pl.InOut[pl.Tensor[[TRIALS, 128], pl.INT32]],
-    published: pl.InOut[pl.Tensor[[TRIALS, 128], pl.INT32]],
-    copied: pl.Out[pl.Tensor[[TRIALS, 128], pl.INT32]],
-):
-    for t in pl.range(TRIALS):
-        src_s = pl.slice(src, [1, 128], [t, 0])
-        dst_s = pl.slice(dst, [1, 128], [t, 0])
-        pub_s = pl.slice(published, [1, 128], [t, 0])
-        cop_s = pl.slice(copied, [1, 128], [t, 0])
-        dst_s, pub_s, cop_s = barrier_kernel(src_s, dst_s, pub_s, cop_s)
-        dst = pl.assemble(dst, dst_s, [t, 0])
-        published = pl.assemble(published, pub_s, [t, 0])
-        copied = pl.assemble(copied, cop_s, [t, 0])
-    return dst, published, copied
 
 
 def compile_case(directory: Path, *, entry=atomic_entry):
@@ -234,75 +181,39 @@ def check_atomics(state: torch.Tensor, old: torch.Tensor) -> None:
     assert bool((state[:, 1:] == -777).all())
 
 
-def _make_initial_state(dtype: torch.dtype) -> torch.Tensor:
-    state = torch.full((TRIALS, 6, 32), -777, dtype=dtype)
-    seed = torch.tensor([0, 100, -100, -1, 0, 0], dtype=dtype)
-    state[:, :, 0] = seed
-    return state.reshape(TRIALS * 6, 32)
-
-
-def _compare_atomics(actual: dict[str, torch.Tensor], _expected: dict[str, torch.Tensor]) -> None:
-    for t in range(TRIALS):
-        s_rows = slice(t * 6, (t + 1) * 6)
-        o_rows = slice(t * 5, (t + 1) * 5)
-        for state, old in (
-            (actual["integers"][s_rows], actual["old_i"][o_rows]),
-            (actual["floats"][s_rows], actual["old_f"][o_rows]),
-            (actual["ub_out"][s_rows], actual["old_ub"][o_rows]),
-            (actual["ubf_out"][s_rows], actual["old_ubf"][o_rows]),
-        ):
+@pytest.mark.stages("compile")
+@st.cases(st.case(atomic_entry, name="simt_atomics_contention"))
+def test_simt_atomics_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    if vpto_worker is None:
+        return
+    atomic = vpto_worker.register(case_run.compiled)
+    for _ in range(TRIALS):
+        integers = torch.full((6, 32), -777, dtype=torch.int32)
+        integers[:, 0] = torch.tensor([0, 100, -100, -1, 0, 0])
+        floats = integers.float()
+        old_i = torch.full((5, 32), -777, dtype=torch.int32)
+        old_f = old_i.float()
+        old_ub = old_i.clone()
+        ub_out = torch.empty_like(integers)
+        old_ubf, ubf_out = old_f.clone(), floats.clone()
+        atomic(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
+        for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
             check_atomics(state, old)
 
 
-def _atomic_case() -> st.Case:
-    return st.case(
-        _atomic_sweep_entry,
-        inputs={
-            "integers": st.tensor((TRIALS * 6, 32), pl.INT32, init=lambda: _make_initial_state(torch.int32)),
-            "floats": st.tensor((TRIALS * 6, 32), pl.FP32, init=lambda: _make_initial_state(torch.float32)),
-            "old_i": st.full((TRIALS * 5, 32), -777, pl.INT32),
-            "old_f": st.full((TRIALS * 5, 32), -777.0, pl.FP32),
-            "old_ub": st.full((TRIALS * 5, 32), -777, pl.INT32),
-            "old_ubf": st.full((TRIALS * 5, 32), -777.0, pl.FP32),
-            "ub_out": st.empty((TRIALS * 6, 32), pl.INT32),
-            "ubf_out": st.empty((TRIALS * 6, 32), pl.FP32),
-        },
-        name="simt_atomics_contention",
-        golden=lambda _tensors: None,
-        compare=_compare_atomics,
-    )
-
-
-def _barrier_golden(_tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    lanes = torch.arange(128, dtype=torch.int32)
-    neighbor_sum = (2 * ((lanes + 32) % 128)).unsqueeze(0).repeat(TRIALS, 1)
-    direct = lanes.unsqueeze(0).repeat(TRIALS, 1)
-    return {
-        "dst": neighbor_sum,
-        "published": direct,
-        "copied": direct,
-    }
-
-
-def _barrier_case() -> st.Case:
-    return st.case(
-        _barrier_sweep_entry,
-        inputs={
-            "src": st.full((TRIALS, 128), -777, pl.INT32),
-            "dst": st.full((TRIALS, 128), -777, pl.INT32),
-            "published": st.full((TRIALS, 128), -777, pl.INT32),
-            "copied": st.full((TRIALS, 128), -777, pl.INT32),
-        },
-        name="simt_atomics_barrier",
-        golden=_barrier_golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-@st.cases(_atomic_case(), _barrier_case())
-def test_simt_atomics_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
+@pytest.mark.stages("compile")
+@st.cases(st.case(barrier_entry, name="simt_atomics_barrier"))
+def test_simt_barrier_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    if vpto_worker is None:
+        return
+    sync = vpto_worker.register(case_run.compiled)
+    for _ in range(TRIALS):
+        src = torch.full((1, 128), -777, dtype=torch.int32)
+        dst, copied = src.clone(), src.clone()
+        published = src.clone()
+        sync(src, dst, published, copied)
+        torch.testing.assert_close(dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128))
+        torch.testing.assert_close(copied.flatten(), torch.arange(128, dtype=torch.int32))
 
 
 if __name__ == "__main__":

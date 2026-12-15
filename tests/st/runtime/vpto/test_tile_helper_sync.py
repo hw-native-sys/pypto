@@ -19,9 +19,6 @@ from pathlib import Path
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig
-from pypto.backend import BackendType
-from pypto.runtime import ExecutionMode, RunConfig
 from pypto.runtime._device_image import device_object_exports
 from test_vpto_vf_onboard import FIXTURE, ROOT
 
@@ -34,8 +31,6 @@ from harness import st  # noqa: E402
 pytestmark = pytest.mark.platforms("a5", reason="VPTO helpers require the A5 AIV backend")
 
 LENGTHS = (0, 1, 63, 64, 65, 127, 128, 1023, 1024)
-_MULTI_SUBCASES = tuple((repeat, n) for repeat in range(3) for n in LENGTHS)
-_NUM_MULTI_SUBCASES = len(_MULTI_SUBCASES)
 # Workers run from evidence directories; examples is not an installed package.
 _record_compilation = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
 
@@ -99,72 +94,19 @@ def body(
     return out
 
 
-def _prepare_multiple(directory: Path):
-    @pl.jit
-    def dispatch(
-        lhs: pl.Tensor[[1, 1088], pl.FP32],
-        rhs: pl.Tensor[[1, 1088], pl.FP32],
-        out: pl.InOut[pl.Tensor[[1, 1088], pl.FP32]],
-        n: pl.Scalar[pl.INT32],
-    ) -> pl.Tensor[[1, 1088], pl.FP32]:
-        a = pl.slice(lhs, [1, 1024], [0, 32])
-        b = pl.slice(rhs, [1, 1024], [0, 32])
-        c = pl.slice(out, [1, 1024], [0, 32])
-        result = body(a, b, c, n)
-        out = pl.assemble(out, result, [0, 32])
-        return out
-
-    return dispatch.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            cache_config=CacheConfig(enabled=False),
-            save_kernels_dir=str(directory),
-            dump_passes=True,
-        )
-    )
-
-
 @pl.jit
-def multi_helper_sweep(
-    lhs: pl.Tensor[[_NUM_MULTI_SUBCASES, 1088], pl.FP32],
-    rhs: pl.Tensor[[_NUM_MULTI_SUBCASES, 1088], pl.FP32],
-    ns: pl.Tensor[[_NUM_MULTI_SUBCASES], pl.INT32],
-    out: pl.InOut[pl.Tensor[[_NUM_MULTI_SUBCASES, 1088], pl.FP32]],
-) -> pl.Tensor[[_NUM_MULTI_SUBCASES, 1088], pl.FP32]:
-    for step in pl.range(_NUM_MULTI_SUBCASES):
-        n_val = pl.tensor.read(ns, [step])
-        a = pl.slice(lhs, [1, 1024], [step, 32])
-        b = pl.slice(rhs, [1, 1024], [step, 32])
-        c = pl.slice(out, [1, 1024], [step, 32])
-        result = body(a, b, c, n_val)
-        out = pl.assemble(out, result, [step, 32])
+def dispatch(
+    lhs: pl.Tensor[[1, 1088], pl.FP32],
+    rhs: pl.Tensor[[1, 1088], pl.FP32],
+    out: pl.InOut[pl.Tensor[[1, 1088], pl.FP32]],
+    n: pl.Scalar[pl.INT32],
+) -> pl.Tensor[[1, 1088], pl.FP32]:
+    a = pl.slice(lhs, [1, 1024], [0, 32])
+    b = pl.slice(rhs, [1, 1024], [0, 32])
+    c = pl.slice(out, [1, 1024], [0, 32])
+    result = body(a, b, c, n)
+    out = pl.assemble(out, result, [0, 32])
     return out
-
-
-def _make_multi_lhs() -> torch.Tensor:
-    indices = torch.arange(1088, dtype=torch.float32)
-    return torch.stack([indices.remainder(31) * 0.25 - 4.0 + repeat for repeat, _ in _MULTI_SUBCASES], dim=0)
-
-
-def _make_multi_rhs() -> torch.Tensor:
-    indices = torch.arange(1088, dtype=torch.float32)
-    return torch.stack(
-        [indices.remainder(17) * 0.5 + 2.0 - 2.0 * repeat for repeat, _ in _MULTI_SUBCASES], dim=0
-    )
-
-
-def _make_multi_ns() -> torch.Tensor:
-    return torch.tensor([n for _, n in _MULTI_SUBCASES], dtype=torch.int32)
-
-
-def _multi_helper_golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-    lhs = tensors["lhs"]
-    rhs = tensors["rhs"]
-    expected = tensors["out"].clone()
-    for step, (_, n) in enumerate(_MULTI_SUBCASES):
-        expected[step, 32 : 32 + n] = (2.0 * lhs[step] + rhs[step])[32 : 32 + n]
-    return expected
 
 
 def _check_multiple_helpers_codegen(directory: Path) -> None:
@@ -181,25 +123,23 @@ def _check_multiple_helpers_codegen(directory: Path) -> None:
     assert caller.index("pto.tadd") < caller.index(f"func.call @{second['adapter_symbol']}")
 
 
-@st.cases(
-    st.case(
-        multi_helper_sweep,
-        inputs={
-            "lhs": st.tensor((_NUM_MULTI_SUBCASES, 1088), pl.FP32, init=_make_multi_lhs),
-            "rhs": st.tensor((_NUM_MULTI_SUBCASES, 1088), pl.FP32, init=_make_multi_rhs),
-            "ns": st.tensor((_NUM_MULTI_SUBCASES,), pl.INT32, init=_make_multi_ns),
-            "out": st.full((_NUM_MULTI_SUBCASES, 1088), -777.0, pl.FP32),
-        },
-        name="multiple_helpers_and_tile_operation",
-        golden=_multi_helper_golden,
-        rtol=0.0,
-        atol=0.0,
-    ),
-)
-def test_multiple_helpers_and_tile_operation_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        _check_multiple_helpers_codegen(case_run.work_dir)
+@pytest.mark.stages("compile")
+@st.cases(st.case(dispatch, name="multiple_helpers_and_tile_operation"))
+def test_multiple_helpers_and_tile_operation_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    _check_multiple_helpers_codegen(case_run.work_dir)
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    indices = torch.arange(1088, dtype=torch.float32).reshape(1, 1088)
+    for repeat in range(3):
+        lhs = indices.remainder(31) * 0.25 - 4 + repeat
+        rhs = indices.remainder(17) * 0.5 + 2 - 2 * repeat
+        for n in LENGTHS:
+            out = torch.full_like(lhs, -777)
+            expected = out.clone()
+            expected[:, 32 : 32 + n] = (2 * lhs + rhs)[:, 32 : 32 + n]
+            handle(lhs, rhs, out, n)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 # Cold, warm, mutated and relocated runs each check three inputs at 9 add or 16 overlap lengths.

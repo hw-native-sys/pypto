@@ -42,13 +42,6 @@ ROW_VALIDS = (0, 1, 31, 32, 33, 63, 64)
 STRIDED_DIMS = [(n, 1, 1) for n in (1, 256, 257, 512, 513, 1024, 1025, 2048)] + [(8, 4, 8)]
 STRIDED_LENGTHS = (0, 1, 255, 256, 257, 2047, 2048)
 
-_IR_SUBCASES = tuple((repeat, n) for repeat in range(3) for n in LENGTHS)
-_NUM_IR_SUBCASES = len(_IR_SUBCASES)
-_ROW_SUBCASES = tuple((repeat, valid) for repeat in range(3) for valid in ROW_VALIDS)
-_NUM_ROW_SUBCASES = len(_ROW_SUBCASES)
-_STRIDED_SUBCASES = tuple((repeat, valid) for repeat in range(2) for valid in STRIDED_LENGTHS)
-_NUM_STRIDED_SUBCASES = len(_STRIDED_SUBCASES)
-
 _ROW_EXAMPLE: dict[str, Any] | None = None
 _STRIDED_EXAMPLE: dict[str, Any] | None = None
 
@@ -232,306 +225,70 @@ def _variants(output: Path, case: str):
         yield "relocated", moved
 
 
-@pl.jit
-def copy_sweep(
-    src: pl.Tensor[[_NUM_IR_SUBCASES, 192], pl.FP32],
-    ns: pl.Tensor[[_NUM_IR_SUBCASES], pl.INT32],
-    dst: pl.InOut[pl.Tensor[[_NUM_IR_SUBCASES, 192], pl.FP32]],
-    snapshot: pl.InOut[pl.Tensor[[_NUM_IR_SUBCASES, 192], pl.FP32]],
-):
-    for step in pl.range(_NUM_IR_SUBCASES):
-        n_val = pl.tensor.read(ns, [step])
-        a = pl.slice(src, [1, 128], [step, 32])
-        b = pl.slice(dst, [1, 128], [step, 32])
-        c = pl.slice(snapshot, [1, 128], [step, 32])
-        updated, copied = copy_kernel(a, b, c, n_val)
-        dst = pl.assemble(dst, updated, [step, 32])
-        snapshot = pl.assemble(snapshot, copied, [step, 32])
-    return dst, snapshot
+@pytest.mark.stages("compile")
+@st.cases(st.case(copy_entry, name="simt_ir_gm"), st.case(gather_entry, name="simt_ir_ub"))
+def test_simt_ir_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    case_kind = "gm" if case_run.case.name == "simt_ir_gm" else "ub"
+    _check_simt_ir_codegen(case_run.work_dir, case_kind)
+    if vpto_worker is not None:
+        _numerics(vpto_worker, case_run.compiled, case_kind)
 
 
-@pl.jit
-def gather_sweep(
-    src: pl.Tensor[[_NUM_IR_SUBCASES * 4, 32], pl.FP32],
-    indices: pl.Tensor[[_NUM_IR_SUBCASES * 4, 32], pl.INT32],
-    old: pl.Tensor[[_NUM_IR_SUBCASES * 4, 32], pl.FP32],
-    ns: pl.Tensor[[_NUM_IR_SUBCASES], pl.INT32],
-    dst: pl.InOut[pl.Tensor[[_NUM_IR_SUBCASES * 4, 32], pl.FP32]],
-    snapshot: pl.InOut[pl.Tensor[[_NUM_IR_SUBCASES * 4, 32], pl.FP32]],
-):
-    for step in pl.range(_NUM_IR_SUBCASES):
-        n_val = pl.tensor.read(ns, [step])
-        s_blk = pl.slice(src, [4, 32], [step * 4, 0])
-        i_blk = pl.slice(indices, [4, 32], [step * 4, 0])
-        o_blk = pl.slice(old, [4, 32], [step * 4, 0])
-        d_blk = pl.slice(dst, [4, 32], [step * 4, 0])
-        sn_blk = pl.slice(snapshot, [4, 32], [step * 4, 0])
-        d_blk, sn_blk = gather_kernel(s_blk, i_blk, o_blk, d_blk, sn_blk, n_val)
-        dst = pl.assemble(dst, d_blk, [step * 4, 0])
-        snapshot = pl.assemble(snapshot, sn_blk, [step * 4, 0])
-    return dst, snapshot
+@pytest.mark.stages("compile")
+@st.cases(
+    st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": True}, name="simt_row_update_simt"),
+    st.case(_get_row_example()["row_update"], inputs={"USE_SIMT": False}, name="simt_row_update_simd"),
+)
+def test_simt_row_update_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    for repeat in range(3):
+        for valid in ROW_VALIDS:
+            args = row_inputs(repeat)
+            inputs = [arg.clone() for arg in args[:3]]
+            handle(*args, valid)
+            check_row_update(args, valid)
+            for actual, original in zip(args[:3], inputs, strict=True):
+                torch.testing.assert_close(actual, original, rtol=0, atol=0)
 
 
-def _make_gm_case() -> st.Case:
-    def make_src() -> torch.Tensor:
-        base = torch.arange(192, dtype=torch.float32) * 0.25
-        return torch.stack([base + repeat for repeat, _ in _IR_SUBCASES], dim=0)
-
-    def make_ns() -> torch.Tensor:
-        return torch.tensor([n for _, n in _IR_SUBCASES], dtype=torch.int32)
-
-    def make_dst() -> torch.Tensor:
-        return torch.stack(
-            [torch.full((192,), -777.0 - repeat, dtype=torch.float32) for repeat, _ in _IR_SUBCASES], dim=0
+@pytest.mark.stages("compile")
+@st.cases(
+    *[
+        st.case(
+            _get_strided_example()["strided_copy"],
+            inputs={"X": x, "Y": y, "Z": z},
+            name=f"simt_strided_{x}x{y}x{z}",
         )
+        for x, y, z in STRIDED_DIMS
+    ]
+)
+def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path, vpto_worker) -> None:
+    helpers = list((case_run.work_dir / "vpto").rglob("*.pto"))
+    assert len(helpers) == 1
+    target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
+    assert len(target) == 1
+    if vpto_worker is None:
+        return
+    cache_dir = case_run.work_dir / "cache"
+    (binary,) = cache_dir.glob("incore_*.bin")
+    (tmp_path / "kernel.elf").write_bytes(binary.read_bytes())
+    validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
+    validation["check_simt_launch_size"](tmp_path, target[0])
 
-    def golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        src = tensors["src"]
-        expected = tensors["dst"].clone()
-        saved = tensors["snapshot"].clone()
-        for step, (_, n) in enumerate(_IR_SUBCASES):
-            expected[step, 32 : 32 + n] = src[step, 32 : 32 + n]
-            saved[step, 32:160] = expected[step, 32:160]
-        return {"dst": expected, "snapshot": saved}
-
-    return st.case(
-        copy_sweep,
-        inputs={
-            "src": st.tensor((_NUM_IR_SUBCASES, 192), pl.FP32, init=make_src),
-            "ns": st.tensor((_NUM_IR_SUBCASES,), pl.INT32, init=make_ns),
-            "dst": st.tensor((_NUM_IR_SUBCASES, 192), pl.FP32, init=make_dst),
-            "snapshot": st.full((_NUM_IR_SUBCASES, 192), -999.0, pl.FP32),
-        },
-        name="simt_ir_gm",
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-def _make_ub_case() -> st.Case:
-    def make_src() -> torch.Tensor:
-        base = torch.arange(128, dtype=torch.float32).reshape(4, 32) * 0.25
-        return torch.cat([base + repeat for repeat, _ in _IR_SUBCASES], dim=0)
-
-    def make_indices() -> torch.Tensor:
-        base = torch.arange(128, dtype=torch.int32)
-        return torch.cat([((base * 37 + repeat) % 128).reshape(4, 32) for repeat, _ in _IR_SUBCASES], dim=0)
-
-    def make_old() -> torch.Tensor:
-        return torch.cat(
-            [torch.full((4, 32), -777.0 - repeat, dtype=torch.float32) for repeat, _ in _IR_SUBCASES], dim=0
-        )
-
-    def make_ns() -> torch.Tensor:
-        return torch.tensor([n for _, n in _IR_SUBCASES], dtype=torch.int32)
-
-    def golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        src = tensors["src"]
-        indices = tensors["indices"]
-        old = tensors["old"]
-        expected = old.clone()
-        saved = old.clone()
-        for step, (_, n) in enumerate(_IR_SUBCASES):
-            s_blk = src[step * 4 : (step + 1) * 4]
-            i_blk = indices[step * 4 : (step + 1) * 4]
-            e_blk = expected[step * 4 : (step + 1) * 4]
-            e_blk.view(-1)[:n] = s_blk.view(-1)[i_blk.view(-1)[:n].long()] + 1.0
-        return {"dst": expected, "snapshot": saved}
-
-    return st.case(
-        gather_sweep,
-        inputs={
-            "src": st.tensor((_NUM_IR_SUBCASES * 4, 32), pl.FP32, init=make_src),
-            "indices": st.tensor((_NUM_IR_SUBCASES * 4, 32), pl.INT32, init=make_indices),
-            "old": st.tensor((_NUM_IR_SUBCASES * 4, 32), pl.FP32, init=make_old),
-            "ns": st.tensor((_NUM_IR_SUBCASES,), pl.INT32, init=make_ns),
-            "dst": st.zeros((_NUM_IR_SUBCASES * 4, 32), pl.FP32),
-            "snapshot": st.zeros((_NUM_IR_SUBCASES * 4, 32), pl.FP32),
-        },
-        name="simt_ir_ub",
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-def _make_row_update_case(use_simt: bool) -> st.Case:
-    row_update_kernel = _get_row_example()["row_update_kernel"]
-
-    @pl.jit
-    def row_sweep(
-        src: pl.Tensor[[_NUM_ROW_SUBCASES * 8, 64], pl.FP32],
-        scales: pl.Tensor[[_NUM_ROW_SUBCASES, 8], pl.FP32],
-        seed: pl.Tensor[[_NUM_ROW_SUBCASES * 8, 64], pl.FP32],
-        valids: pl.Tensor[[_NUM_ROW_SUBCASES], pl.INT32],
-        dst: pl.InOut[pl.Tensor[[_NUM_ROW_SUBCASES * 8, 64], pl.FP32]],
-        snapshot: pl.InOut[pl.Tensor[[_NUM_ROW_SUBCASES * 8, 64], pl.FP32]],
-        USE_SIMT: pl.constexpr,
-    ):
-        for step in pl.range(_NUM_ROW_SUBCASES):
-            valid_val = pl.tensor.read(valids, [step])
-            s_blk = pl.slice(src, [8, 64], [step * 8, 0])
-            sc_row = pl.slice(scales, [1, 8], [step, 0])
-            sd_blk = pl.slice(seed, [8, 64], [step * 8, 0])
-            d_blk = pl.slice(dst, [8, 64], [step * 8, 0])
-            sn_blk = pl.slice(snapshot, [8, 64], [step * 8, 0])
-            d_blk, sn_blk = row_update_kernel(s_blk, sc_row, sd_blk, d_blk, sn_blk, valid_val, USE_SIMT)
-            dst = pl.assemble(dst, d_blk, [step * 8, 0])
-            snapshot = pl.assemble(snapshot, sn_blk, [step * 8, 0])
-        return dst, snapshot
-
-    def make_src() -> torch.Tensor:
-        return torch.cat([row_inputs(repeat)[0] for repeat, _ in _ROW_SUBCASES], dim=0)
-
-    def make_scales() -> torch.Tensor:
-        return torch.cat([row_inputs(repeat)[1] for repeat, _ in _ROW_SUBCASES], dim=0)
-
-    def make_seed() -> torch.Tensor:
-        return torch.cat([row_inputs(repeat)[2] for repeat, _ in _ROW_SUBCASES], dim=0)
-
-    def make_valids() -> torch.Tensor:
-        return torch.tensor([valid for _, valid in _ROW_SUBCASES], dtype=torch.int32)
-
-    def golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        src = tensors["src"]
-        scales = tensors["scales"]
-        seed = tensors["seed"]
-        expected_dst = torch.empty_like(seed)
-        for step, (_, valid) in enumerate(_ROW_SUBCASES):
-            s_blk = src[step * 8 : (step + 1) * 8]
-            sc_row = scales[step : step + 1]
-            sd_blk = seed[step * 8 : (step + 1) * 8]
-            exp = sd_blk.clone()
-            exp[:, :valid] = ((s_blk + 1.0) * sc_row.reshape(8, 1))[:, :valid]
-            expected_dst[step * 8 : (step + 1) * 8] = exp + 2.0
-        return {"dst": expected_dst, "snapshot": seed.clone()}
-
-    label = "simt" if use_simt else "simd"
-    return st.case(
-        row_sweep,
-        inputs={
-            "src": st.tensor((_NUM_ROW_SUBCASES * 8, 64), pl.FP32, init=make_src),
-            "scales": st.tensor((_NUM_ROW_SUBCASES, 8), pl.FP32, init=make_scales),
-            "seed": st.tensor((_NUM_ROW_SUBCASES * 8, 64), pl.FP32, init=make_seed),
-            "valids": st.tensor((_NUM_ROW_SUBCASES,), pl.INT32, init=make_valids),
-            "dst": st.zeros((_NUM_ROW_SUBCASES * 8, 64), pl.FP32),
-            "snapshot": st.zeros((_NUM_ROW_SUBCASES * 8, 64), pl.FP32),
-            "USE_SIMT": use_simt,
-        },
-        name=f"simt_row_update_{label}",
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-def _make_strided_case(dims: tuple[int, int, int]) -> st.Case:
     example = _get_strided_example()
-    strided_copy_kernel = example["strided_copy_kernel"]
-    dim_label = "x".join(str(d) for d in dims)
-
-    @pl.jit
-    def strided_sweep(
-        src: pl.Tensor[[_NUM_STRIDED_SUBCASES * 10, 288], pl.FP32],
-        valids: pl.Tensor[[_NUM_STRIDED_SUBCASES], pl.INT32],
-        dst: pl.InOut[pl.Tensor[[_NUM_STRIDED_SUBCASES * 12, 320], pl.FP32]],
-        tags: pl.InOut[pl.Tensor[[_NUM_STRIDED_SUBCASES * 10, 352], pl.INT32]],
-        X: pl.constexpr,
-        Y: pl.constexpr,
-        Z: pl.constexpr,
-    ):
-        for step in pl.range(_NUM_STRIDED_SUBCASES):
-            valid_val = pl.tensor.read(valids, [step])
-            source = pl.slice(src, [8, 256], [step * 10 + 1, 7])
-            destination = pl.slice(dst, [8, 256], [step * 12 + 2, 11])
-            thread_tags = pl.slice(tags, [8, 256], [step * 10 + 1, 13])
-            updated, written_tags = strided_copy_kernel(source, destination, thread_tags, valid_val, X, Y, Z)
-            dst = pl.assemble(dst, updated, [step * 12 + 2, 11])
-            tags = pl.assemble(tags, written_tags, [step * 10 + 1, 13])
-        return dst, tags
-
-    def make_src() -> torch.Tensor:
-        return torch.cat([example["inputs"](repeat)[0] for repeat, _ in _STRIDED_SUBCASES], dim=0)
-
-    def make_valids() -> torch.Tensor:
-        return torch.tensor([valid for _, valid in _STRIDED_SUBCASES], dtype=torch.int32)
-
-    def make_dst() -> torch.Tensor:
-        return torch.cat([example["inputs"](repeat)[1] for repeat, _ in _STRIDED_SUBCASES], dim=0)
-
-    def make_tags() -> torch.Tensor:
-        return torch.cat([example["inputs"](repeat)[2] for repeat, _ in _STRIDED_SUBCASES], dim=0)
-
-    def golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        src = tensors["src"]
-        dst = tensors["dst"]
-        tags = tensors["tags"]
-        expected_dst_blocks = []
-        expected_tag_blocks = []
-        for step, (_, valid) in enumerate(_STRIDED_SUBCASES):
-            s_blk = src[step * 10 : (step + 1) * 10]
-            d_blk = dst[step * 12 : (step + 1) * 12]
-            t_blk = tags[step * 10 : (step + 1) * 10]
-            exp_d, exp_t = example["expected_outputs"](s_blk, d_blk, t_blk, valid, dims)
-            expected_dst_blocks.append(exp_d)
-            expected_tag_blocks.append(exp_t)
-        return {
-            "dst": torch.cat(expected_dst_blocks, dim=0),
-            "tags": torch.cat(expected_tag_blocks, dim=0),
-        }
-
-    return st.case(
-        strided_sweep,
-        inputs={
-            "src": st.tensor((_NUM_STRIDED_SUBCASES * 10, 288), pl.FP32, init=make_src),
-            "valids": st.tensor((_NUM_STRIDED_SUBCASES,), pl.INT32, init=make_valids),
-            "dst": st.tensor((_NUM_STRIDED_SUBCASES * 12, 320), pl.FP32, init=make_dst),
-            "tags": st.tensor((_NUM_STRIDED_SUBCASES * 10, 352), pl.INT32, init=make_tags),
-            "X": dims[0],
-            "Y": dims[1],
-            "Z": dims[2],
-        },
-        name=f"simt_strided_{dim_label}",
-        golden=golden,
-        rtol=0.0,
-        atol=0.0,
-    )
-
-
-@st.cases(_make_gm_case(), _make_ub_case())
-def test_simt_ir_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        case_kind = "gm" if case_run.case.name == "simt_ir_gm" else "ub"
-        _check_simt_ir_codegen(case_run.work_dir, case_kind)
-
-
-@st.cases(_make_row_update_case(True), _make_row_update_case(False))
-def test_simt_row_update_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-
-
-@st.cases(*[_make_strided_case(dims) for dims in STRIDED_DIMS])
-def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        vpto_dir = (
-            (case_run.work_dir / "vpto").resolve()
-            if (case_run.work_dir / "vpto").exists()
-            else case_run.work_dir.resolve()
-        )
-        helpers = list(vpto_dir.rglob("*.pto"))
-        assert len(helpers) == 1
-        target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
-        assert len(target) == 1
-        if not (case_run.config is not None and case_run.config.codegen_only):
-            cache_dir = (case_run.work_dir / "cache").resolve()
-            binaries = sorted(cache_dir.glob("incore_*.bin"))
-            assert len(binaries) == 1, f"Expected compiled A5 kernel ELF under {cache_dir}, got {binaries}"
-            (tmp_path / "kernel.elf").write_bytes(binaries[0].read_bytes())
-            validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
-            validation["check_simt_launch_size"](tmp_path, target[0])
+    dims = tuple(case_run.case.inputs[axis] for axis in ("X", "Y", "Z"))
+    handle = vpto_worker.register(case_run.compiled)
+    for repeat in range(2):
+        for valid in STRIDED_LENGTHS:
+            src, dst, tags = example["inputs"](repeat)
+            original = src.clone()
+            expected, expected_tags = example["expected_outputs"](src, dst, tags, valid, dims)
+            handle(src, dst, tags, valid)
+            torch.testing.assert_close(src, original, rtol=0, atol=0)
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+            torch.testing.assert_close(tags, expected_tags, rtol=0, atol=0)
 
 
 def _numerics(worker: ChipWorker, compiled: CompiledProgram, case: str) -> int:

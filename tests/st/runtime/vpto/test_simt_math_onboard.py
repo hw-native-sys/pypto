@@ -30,7 +30,6 @@ from harness import st  # noqa: E402
 pytestmark = pytest.mark.platforms("a5", reason="SIMT math requires A5")
 ROOT = Path(__file__).resolve().parents[4]
 VALID_LENGTHS = (0, 1, 17, 31, 32, 33, 63, 64)
-NUM_VALIDS = len(VALID_LENGTHS)
 
 
 @pl.jit.aiv
@@ -114,24 +113,6 @@ def math_entry(
     valid: pl.Scalar[pl.INT32],
 ):
     return math_kernel(src, bits, floats, integers, valid)
-
-
-@pl.jit
-def _math_sweep_entry(
-    src: pl.Tensor[[64], pl.FP32],
-    bits: pl.Tensor[[64], pl.INT32],
-    valids: pl.Tensor[[NUM_VALIDS], pl.INT32],
-    floats: pl.InOut[pl.Tensor[[NUM_VALIDS * 25, 64], pl.FP32]],
-    integers: pl.InOut[pl.Tensor[[NUM_VALIDS * 16, 64], pl.INT32]],
-):
-    for step in pl.range(NUM_VALIDS):
-        valid = pl.tensor.read(valids, [step])
-        f_slot = pl.slice(floats, [25, 64], [step * 25, 0])
-        i_slot = pl.slice(integers, [16, 64], [step * 16, 0])
-        f_slot, i_slot = math_kernel(src, bits, f_slot, i_slot, valid)
-        floats = pl.assemble(floats, f_slot, [step * 25, 0])
-        integers = pl.assemble(integers, i_slot, [step * 16, 0])
-    return floats, integers
 
 
 def compile_math(directory: Path):
@@ -301,51 +282,18 @@ def _make_bits() -> torch.Tensor:
     return torch.tensor((bit_values * 7)[:64], dtype=torch.int32)
 
 
-def _math_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    src = tensors["src"]
-    bits = tensors["bits"]
-    expected_f_slots = []
-    expected_i_slots = []
+@pytest.mark.stages("compile")
+@st.cases(st.case(math_entry, name="simt_math_all_valids"))
+def test_simt_math_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    src, bits = _make_src(), _make_bits()
     for valid in VALID_LENGTHS:
-        ef, ei = _compute_expected_slot(src, bits, valid)
-        expected_f_slots.append(ef)
-        expected_i_slots.append(ei)
-    return {
-        "floats": torch.cat(expected_f_slots, dim=0),
-        "integers": torch.cat(expected_i_slots, dim=0),
-    }
-
-
-def _math_compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
-    for step, valid in enumerate(VALID_LENGTHS):
-        f_act = actual["floats"][step * 25 : (step + 1) * 25]
-        f_exp = expected["floats"][step * 25 : (step + 1) * 25]
-        i_act = actual["integers"][step * 16 : (step + 1) * 16]
-        i_exp = expected["integers"][step * 16 : (step + 1) * 16]
-        _assert_slot_close(f_act, i_act, f_exp, i_exp, valid)
-
-
-def _math_case() -> st.Case:
-    return st.case(
-        _math_sweep_entry,
-        inputs={
-            "src": st.tensor((64,), pl.FP32, init=_make_src),
-            "bits": st.tensor((64,), pl.INT32, init=_make_bits),
-            "valids": st.tensor(
-                (NUM_VALIDS,), pl.INT32, init=lambda: torch.tensor(VALID_LENGTHS, dtype=torch.int32)
-            ),
-            "floats": st.full((NUM_VALIDS * 25, 64), -777.0, pl.FP32),
-            "integers": st.full((NUM_VALIDS * 16, 64), -777, pl.INT32),
-        },
-        name="simt_math_all_valids",
-        golden=_math_golden,
-        compare=_math_compare,
-    )
-
-
-@st.cases(_math_case())
-def test_simt_math_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
+        floats = torch.full((25, 64), -777, dtype=torch.float32)
+        integers = torch.full((16, 64), -777, dtype=torch.int32)
+        handle(src, bits, floats, integers, valid)
+        check_results(src, bits, floats, integers, valid)
 
 
 if __name__ == "__main__":

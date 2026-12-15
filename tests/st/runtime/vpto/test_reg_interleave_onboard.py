@@ -10,7 +10,7 @@
 """Check native masked and omitted-mask interleave on A5.
 
 Both outputs are stored without the governing mask so ignored masks cannot hide
-behind masked stores. Default lengths cover physical registers and larger vectors.
+behind masked stores. Pass --lanes 8 to opt into short-vector qualification.
 """
 
 import sys
@@ -34,12 +34,6 @@ DTYPES = ("INT8", "UINT8", "INT16", "UINT16", "INT32", "UINT32", "FP16", "BF16",
 VECTOR_LENGTHS = (8, 64, 128, 256)
 MODES = ("masked", "omitted")
 OFFSETS = (256, 640, 1024, 1408)
-
-_STORAGE_TO_CARRIER: dict[str, torch.dtype] = {
-    "uint8": torch.uint8,
-    "uint16": torch.int16,
-    "uint32": torch.int32,
-}
 
 
 def _storage(dtype: str) -> tuple[Any, np.dtype]:
@@ -128,16 +122,6 @@ def _golden(data: np.ndarray, lanes: int, active: int) -> np.ndarray:
     return expected
 
 
-def _np_to_carrier(arr: np.ndarray, np_storage: np.dtype) -> torch.Tensor:
-    carrier = _STORAGE_TO_CARRIER[np_storage.name]
-    raw = np.ascontiguousarray(arr).view(np.uint8)
-    return torch.from_numpy(raw.copy()).view(carrier).reshape(arr.shape)
-
-
-def _carrier_to_np(tensor: torch.Tensor, np_storage: np.dtype) -> np.ndarray:
-    return tensor.detach().contiguous().view(torch.uint8).numpy().view(np_storage).reshape(tensor.shape)
-
-
 def _check_emitted_vpto(work_dir: Path) -> None:
     helpers = sorted((work_dir / "vpto").rglob("*.pto"))
     assert len(helpers) == 1
@@ -151,94 +135,58 @@ def _check_emitted_vpto(work_dir: Path) -> None:
     assert source.count("pto.vmi.vinterpret_cast ") == 6
 
 
-def _make_interleave_case(dtype_name: str, lanes: int, mode: str) -> st.Case:
-    ir_storage, np_storage = _storage(dtype_name)
-    omitted = mode == "omitted"
-    body = _interleave_body(dtype_name, lanes, omitted)
-    counts = (lanes,) if omitted else (0, 1, lanes // 2, lanes - 1, lanes)
-    subcases = tuple((repeat, active) for repeat in range(2) for active in counts)
-    num_subcases = len(subcases)
-    case_label = f"{dtype_name.lower()}_{lanes}_{mode}"
-
-    @pl.jit
-    def sweep(
-        src: pl.Tensor[[num_subcases, 1024], ir_storage],
-        actives: pl.Tensor[[num_subcases], pl.INT32],
-        out: pl.InOut[pl.Tensor[[num_subcases, 2048], ir_storage]],
-    ) -> pl.Tensor[[num_subcases, 2048], ir_storage]:
-        for step in pl.range(num_subcases):
-            active_val = pl.tensor.read(actives, [step])
-            s_row = pl.slice(src, [1, 1024], [step, 0])
-            o_row = pl.slice(out, [1, 2048], [step, 0])
-            o_row = body(s_row, o_row, active_val)
-            out = pl.assemble(out, o_row, [step, 0])
-        return out
-
-    def make_src() -> torch.Tensor:
-        by_repeat = {repeat: _inputs(dtype_name, repeat) for repeat in range(2)}
-        stacked = np.stack([by_repeat[repeat] for repeat, _ in subcases], axis=0)
-        return _np_to_carrier(stacked, np_storage)
-
-    def make_actives() -> torch.Tensor:
-        return torch.tensor([active for _, active in subcases], dtype=torch.int32)
-
-    def make_out() -> torch.Tensor:
-        stacked = np.full((num_subcases, 2048), 0x5A, dtype=np_storage)
-        return _np_to_carrier(stacked, np_storage)
-
-    def golden(_tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-        by_repeat = {repeat: _inputs(dtype_name, repeat) for repeat in range(2)}
-        stacked = np.stack([_golden(by_repeat[repeat], lanes, active) for repeat, active in subcases], axis=0)
-        return _np_to_carrier(stacked, np_storage)
-
-    def compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
-        act_np = _carrier_to_np(actual["out"], np_storage)
-        exp_np = _carrier_to_np(expected["out"], np_storage)
-        guard = np.ones(2048, dtype=bool)
-        for start in OFFSETS:
-            guard[start : start + lanes] = False
-        for step, (repeat, active) in enumerate(subcases):
-            observed = act_np[step]
-            ref = exp_np[step]
-            for label, start in zip(("low", "high", "even", "odd"), OFFSETS, strict=True):
-                np.testing.assert_array_equal(
-                    observed[start : start + lanes],
-                    ref[start : start + lanes],
-                    err_msg=f"{case_label}, repeat={repeat}, active={active}, output={label}",
-                )
-            assert np.array_equal(observed[guard], ref[guard]), f"{case_label} guard mismatch"
-
-    return st.case(
-        sweep,
-        inputs={
-            "src": st.tensor((num_subcases, 1024), ir_storage, init=make_src),
-            "actives": st.tensor((num_subcases,), pl.INT32, init=make_actives),
-            "out": st.tensor((num_subcases, 2048), ir_storage, init=make_out),
-        },
-        name=f"reg_interleave_{case_label}",
-        golden=golden,
-        compare=compare,
-    )
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Choose the requested lane counts before Stage 1 case discovery."""
+    selected = metafunc.config.getoption("--lanes")
+    cases = []
+    for dtype in DTYPES:
+        _, storage = _storage(dtype)
+        lengths = selected or [n for n in VECTOR_LENGTHS if n >= 256 // storage.itemsize]
+        for lanes in lengths:
+            for mode in MODES:
+                name = f"reg_interleave_{dtype.lower()}_{lanes}_{mode}"
+                case = st.case(_program(dtype, lanes, mode == "omitted"), name=name)
+                cases.append(pytest.param(case, dtype, lanes, mode, id=name))
+    metafunc.parametrize(("_st_case", "dtype", "lanes", "mode"), cases)
 
 
-def _all_interleave_cases() -> list[st.Case]:
-    cases: list[st.Case] = []
-    for dtype_name in DTYPES:
-        _, np_storage = _storage(dtype_name)
-        min_lanes = 256 // np_storage.itemsize
-        for lanes in VECTOR_LENGTHS:
-            if lanes >= min_lanes:
-                for mode in MODES:
-                    cases.append(_make_interleave_case(dtype_name, lanes, mode))
-    return cases
+@pytest.fixture(autouse=True)
+def _require_prepared_binary(case_run: st.CaseRun, test_config, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Guard the first load in vpto_worker without blocking other Stage 1 compilations."""
+    if test_config.codegen_only:
+        return
+    from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compile_incore = KernelCompiler.compile_incore
+    work_dir = case_run.work_dir.resolve()
+
+    def guard(self, source_path, *args, **kwargs):
+        if Path(source_path).resolve().is_relative_to(work_dir):
+            raise AssertionError("Device execution must reuse prepared binaries")
+        return compile_incore(self, source_path, *args, **kwargs)
+
+    monkeypatch.setattr(KernelCompiler, "compile_incore", guard)
 
 
-@st.cases(*_all_interleave_cases())
-def test_reg_interleave_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        _check_emitted_vpto(case_run.work_dir)
+@pytest.mark.stages("compile")
+def test_reg_interleave_onboard(case_run: st.CaseRun, vpto_worker, dtype: str, lanes: int, mode: str) -> None:
+    _check_emitted_vpto(case_run.work_dir)
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    counts = (lanes,) if mode == "omitted" else (0, 1, lanes // 2, lanes - 1, lanes)
+    for repeat in range(2):
+        data = _inputs(dtype, repeat)
+        src = torch.from_numpy(data.reshape(1, 1024).copy())
+        for active in counts:
+            expected = _golden(data, lanes, active)
+            actual = torch.from_numpy(np.full((1, 2048), 0x5A, dtype=data.dtype))
+            handle(src, actual, active)
+            # Compare raw bits across all four results and the untouched guard regions.
+            np.testing.assert_array_equal(
+                actual.numpy().reshape(-1), expected, err_msg=f"repeat={repeat}, active={active}"
+            )
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    pytest.main([__file__, "-v", *sys.argv[1:]])

@@ -76,16 +76,6 @@ _CASE_SRC_DTYPES: dict[str, Any] = {
     "block_stride256": pl.UINT16,
 }
 
-_IR_TO_CARRIER_TORCH: dict[str, torch.dtype] = {
-    "fp32": torch.float32,
-    "fp16": torch.float16,
-    "bfloat16": torch.bfloat16,
-    "int32": torch.int32,
-    "uint32": torch.int32,
-    "uint16": torch.int16,
-    "uint8": torch.uint8,
-}
-
 
 def _mask_prefix_sum_body():
     @pl.jit.incore
@@ -759,93 +749,30 @@ def _case_lengths(case: str) -> tuple[int, ...]:
     return LENGTHS
 
 
-def _np_to_carrier(arr: np.ndarray, ir_dtype: Any) -> torch.Tensor:
-    carrier = _IR_TO_CARRIER_TORCH[str(ir_dtype)]
-    raw = np.ascontiguousarray(arr).view(np.uint8)
-    return torch.from_numpy(raw.copy()).view(carrier).reshape(arr.shape)
-
-
-def _carrier_to_np(tensor: torch.Tensor, np_dtype: np.dtype) -> np.ndarray:
-    return tensor.detach().contiguous().view(torch.uint8).numpy().view(np_dtype).reshape(tensor.shape)
-
-
-def _make_reg_extended_case(case: str) -> st.Case:
-    src_dtype, out_dtype, out_cols, body = _case_types_and_body(case)
-    lengths = _case_lengths(case)
-    subcases = tuple((repeat, n) for repeat in range(2) for n in lengths)
-    num_subcases = len(subcases)
-
-    @pl.jit
-    def sweep(
-        src: pl.Tensor[[num_subcases, 256], src_dtype],
-        ns: pl.Tensor[[num_subcases], pl.INT32],
-        out: pl.InOut[pl.Tensor[[num_subcases, out_cols], out_dtype]],
-    ) -> pl.Tensor[[num_subcases, out_cols], out_dtype]:
-        for step in pl.range(num_subcases):
-            n_val = pl.tensor.read(ns, [step])
-            s_row = pl.slice(src, [1, 256], [step, 0])
-            o_row = pl.slice(out, [1, out_cols], [step, 0])
-            o_row = body(s_row, o_row, n_val)
-            out = pl.assemble(out, o_row, [step, 0])
-        return out
-
-    def make_src() -> torch.Tensor:
-        by_repeat = {repeat: _inputs(case, repeat) for repeat in range(2)}
-        stacked = np.stack([by_repeat[repeat] for repeat, _ in subcases], axis=0)
-        return _np_to_carrier(stacked, src_dtype)
-
-    def make_out() -> torch.Tensor:
-        by_repeat = {repeat: _inputs(case, repeat) for repeat in range(2)}
-        stacked = np.stack([_initial(case, by_repeat[repeat]) for repeat, _ in subcases], axis=0)
-        return _np_to_carrier(stacked, out_dtype)
-
-    def make_ns() -> torch.Tensor:
-        return torch.tensor([n for _, n in subcases], dtype=torch.int32)
-
-    def golden(_tensors: dict[str, torch.Tensor]) -> torch.Tensor:
-        by_repeat = {repeat: _inputs(case, repeat) for repeat in range(2)}
-        stacked = np.stack([_golden(case, by_repeat[repeat], n) for repeat, n in subcases], axis=0)
-        return _np_to_carrier(stacked, out_dtype)
-
-    def compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
-        sample_init = _initial(case, _inputs(case, 0))
-        act_np = _carrier_to_np(actual["out"], sample_init.dtype)
-        exp_np = _carrier_to_np(expected["out"], sample_init.dtype)
-        for step, (repeat, n) in enumerate(subcases):
+@pytest.mark.stages("compile")
+@st.cases(*[st.case(_program(c), name=f"reg_extended_{c}") for c in CASES])
+def test_reg_extended_onboard(case_run: st.CaseRun, vpto_worker) -> None:
+    case = case_run.case.name.removeprefix("reg_extended_")
+    _check_emitted_vpto(case, case_run.work_dir)
+    if vpto_worker is None:
+        return
+    handle = vpto_worker.register(case_run.compiled)
+    strided = case.startswith("block_stride")
+    for repeat in range(2):
+        data = _inputs(case, repeat)
+        src = torch.from_numpy(data.reshape(1, 256).copy())
+        for n in _case_lengths(case):
+            expected = _golden(case, data, n)
+            actual = torch.from_numpy(_initial(case, data).reshape(1, -1))
+            if strided:
+                actual = actual.view(torch.bfloat16)
+            handle(src, actual, n)
+            observed = actual.view(torch.uint16).numpy()[0] if strided else actual.numpy()[0]
+            label = f"{case}, repeat={repeat}, n={n}"
             if case == "float32":
-                np.testing.assert_allclose(
-                    act_np[step],
-                    exp_np[step],
-                    rtol=3e-5,
-                    atol=2e-6,
-                    err_msg=f"{case}, repeat={repeat}, n={n}",
-                )
+                np.testing.assert_allclose(observed, expected, rtol=3e-5, atol=2e-6, err_msg=label)
             else:
-                np.testing.assert_array_equal(
-                    act_np[step],
-                    exp_np[step],
-                    err_msg=f"{case}, repeat={repeat}, n={n}",
-                )
-
-    return st.case(
-        sweep,
-        inputs={
-            "src": st.tensor((num_subcases, 256), src_dtype, init=make_src),
-            "ns": st.tensor((num_subcases,), pl.INT32, init=make_ns),
-            "out": st.tensor((num_subcases, out_cols), out_dtype, init=make_out),
-        },
-        name=f"reg_extended_{case}",
-        golden=golden,
-        compare=compare,
-    )
-
-
-@st.cases(*[_make_reg_extended_case(c) for c in CASES])
-def test_reg_extended_onboard(case_run: st.CaseRun) -> None:
-    case_run.assert_passed()
-    if case_run.work_dir is not None:
-        case_name = case_run.case.name.removeprefix("reg_extended_")
-        _check_emitted_vpto(case_name, case_run.work_dir)
+                np.testing.assert_array_equal(observed, expected, err_msg=label)
 
 
 if __name__ == "__main__":
