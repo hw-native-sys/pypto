@@ -1267,7 +1267,8 @@ def all_to_all_v(
             exchange).
         target: :class:`pld.DistributedTensor` [NR*MAX_RECV, SIZE] —
             flat 2D staging window (InOut); returned as the result.
-        signal: :class:`pld.DistributedTensor` [NR, 1] INT32 barrier (InOut).
+        signal: INT32 barrier view [P, S] (InOut). P must equal the number of ranks in
+            the target communication domain. Provide at least one column per launched block.
         send_counts: INT32 [NR] or [NR, 1] rows-per-destination counts (Input).
             A plain :class:`pl.Tensor` or a window-bound
             :class:`pld.DistributedTensor` (e.g. counts published by a
@@ -1282,9 +1283,12 @@ def all_to_all_v(
         core_num: Requested AIV block *limit* ``L`` for the managed CHIP/L2 or
             HOST rail — a maximum, not a promise: the admitted block count
             ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may be
-            less than ``L``. Accepts a compile-time :class:`int` or a runtime
+            less than ``L``. For each exchange, all participating ranks must pass
+            the same positive value of ``L``. Accepts a compile-time :class:`int` or a runtime
             :class:`pld.Scalar`/:class:`ir.Expr` (``Scalar[INDEX]``) — a
             dynamic value is type-checked but not evaluated at compile time.
+            In a recorded Graph, a runtime limit must be available at the Graph boundary.
+            The derived block count is part of the Graph configuration.
             Called from an InCore function, the composite rail expands the
             exchange into point-to-point primitives and requires
             ``core_num=1`` (compile-time only).  On the HOST and managed CHIP
