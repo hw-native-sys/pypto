@@ -442,14 +442,20 @@ TypePtr Unary(const Args& args, const Kwargs& kwargs, const std::string& name) {
   return x;
 }
 
-TypePtr IntegerBinary(const Args& args, const Kwargs& kwargs) {
+TypePtr IntegerBinary(const Args& args, const Kwargs& kwargs, bool allow_merge) {
   CHECK(args.size() == 2 || args.size() == 3) << "Binary VF expects two vectors and optional mask";
   auto x = Vec(args[0]);
   auto y = Vec(args[1]);
   CHECK(Integer(x->GetDType())) << "Bitwise and shift operations require integer dtype";
   Match(x, y);
   if (args.size() == 3) Mask(args[2], x);
-  Pmode(kwargs);
+  if (allow_merge) {
+    auto mode = GetStringKwarg(kwargs, "pmode", "zero");
+    CHECK(mode == "zero" || mode == "merge") << "reg.bitwise_xor pmode must be zero or merge";
+    CHECK(mode != "merge" || args.size() == 3) << "reg.bitwise_xor pmode=merge requires a mask";
+  } else {
+    Pmode(kwargs);
+  }
   return x;
 }
 
@@ -804,10 +810,12 @@ static bool RegisterGenerators() {
     } else {
       e.add_argument("value", "Scalar input");
     }
+    if (op == "broadcast") e.add_argument("mask", "Optional destination MaskReg");
     if (op == "broadcast" || op == "index_gen") e.set_attr<DataType>("dtype");
     if (op == "index_gen") e.set_attr<std::string>("order");
     e.f_deduce_type([op](const Args& a, const Kwargs& k) -> TypePtr {
-      CHECK(a.size() == (op == "full_mask" ? 0 : 1)) << "Invalid generator operand count";
+      CHECK(a.size() == (op == "full_mask" ? 0 : 1) || (op == "broadcast" && a.size() == 2))
+          << "Invalid generator operand count";
       int n = Lanes(k);
       bool mask = op == "full_mask" || op == "active_mask";
       auto dtype = mask ? DataType::BOOL : GetRequiredKwarg<DataType>(k, "dtype", "reg");
@@ -839,7 +847,9 @@ static bool RegisterGenerators() {
         CHECK(order == "ascending" || order == "descending")
             << "reg.index_gen order must be ascending or descending";
       }
-      return std::make_shared<RegType>(n, dtype, mask ? RegKind::MaskReg : RegKind::VecReg);
+      auto result = std::make_shared<RegType>(n, dtype, mask ? RegKind::MaskReg : RegKind::VecReg);
+      if (op == "broadcast" && a.size() == 2) Mask(a[1], result);
+      return result;
     });
   }
   return true;
@@ -948,10 +958,14 @@ static bool RegisterMaskLogic() {
         .add_argument("lhs", "MaskReg")
         .no_arg_writes();
     if (op != "not") e.add_argument("rhs", "MaskReg");
-    e.f_deduce_type([op](const Args& a, const Kwargs&) -> TypePtr {
-      CHECK(a.size() == (op == "not" ? 1 : 2)) << "Invalid mask operand count";
+    const bool accepts_control = op == "not" || op == "or";
+    if (accepts_control) e.add_argument("control_mask", "Optional governing MaskReg");
+    e.f_deduce_type([op, accepts_control](const Args& a, const Kwargs&) -> TypePtr {
+      const size_t inputs = op == "not" ? 1 : 2;
+      CHECK(a.size() == inputs || (accepts_control && a.size() == inputs + 1))
+          << "Invalid mask operand count";
       auto m = Register(a[0], RegKind::MaskReg);
-      if (a.size() == 2) Match(m, Register(a[1], RegKind::MaskReg));
+      for (size_t i = 1; i < a.size(); ++i) Match(m, Register(a[i], RegKind::MaskReg));
       return m;
     });
   }
@@ -997,7 +1011,9 @@ static bool RegisterComputeFamilies() {
         .add_argument("mask", "Optional MaskReg")
         .set_attr<std::string>("pmode")
         .no_arg_writes()
-        .f_deduce_type(IntegerBinary);
+        .f_deduce_type([allow_merge = name == "bitwise_xor"](const Args& args, const Kwargs& kwargs) {
+          return IntegerBinary(args, kwargs, allow_merge);
+        });
   }
   for (const auto& [name, opcode] :
        std::vector<std::pair<std::string, std::string>>{{"adds", "vadds"},
@@ -1163,9 +1179,10 @@ REGISTER_OP("reg.squeeze")
     .f_deduce_type([](const Args& a, const Kwargs&) -> TypePtr {
       CHECK(a.size() == 2) << "reg.squeeze expects value and mask";
       auto value = Register(a[0], RegKind::VecReg);
-      CHECK(value->GetDType() == DataType::UINT16 || value->GetDType() == DataType::UINT32)
-          << "reg.squeeze requires UINT16/UINT32";
-      CHECK(value->GetShape() == 256 / value->GetDType().GetByte())
+      const auto dtype = value->GetDType();
+      CHECK(dtype == DataType::UINT16 || dtype == DataType::UINT32) << "reg.squeeze requires UINT16/UINT32";
+      const auto bytes = dtype.GetByte();
+      CHECK(bytes > 0 && value->GetShape() == 256 / bytes)
           << "reg.squeeze requires one full 256-byte register";
       CHECK(Register(a[1], RegKind::MaskReg)->GetShape() == value->GetShape())
           << "Squeeze mask lane mismatch";

@@ -215,12 +215,12 @@ and supported types. [Developer reference](../../dev/language/06-register-operat
 | Parameter | Meaning |
 | --------- | ------- |
 | `value`, `lhs`, `rhs` | Input VecRegs. Binary vector operands have identical dtype, signedness and lane count. |
-| `mask` | Governing BOOL MaskReg with the same lanes as the input vector. Optional only where the signature has `mask=None`. |
+| `mask` | Governing BOOL MaskReg with the same lane count as the vector. For `broadcast`, it matches the destination. |
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | A Scalar or numeric literal. A Scalar must have the required dtype. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
 | `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
-| `pmode` | Inactive-result policy. Only `"zero"` is accepted, so inactive vector lanes become zero. |
+| `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
 all lanes participate. Element-wise arithmetic usually preserves the input vector dtype and lane count.
@@ -314,11 +314,15 @@ The caller maintains bounds and initialization for the active addresses.
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |
+
+An A5 VF can capture runtime scalars of integer, FP32 and INDEX types.
+For FP16 or BF16 `broadcast`, use a numeric literal with the requested
+`dtype` or a matching one-lane VecReg in VMI.
 
 #### Vector arithmetic
 
@@ -398,10 +402,15 @@ Use an INT16 Scalar for a scalar shift amount.
 | `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `gather_lanes(value, indices)` | Lane `i` is `value[indices[i]]`. `indices` is an integer vector with the same storage width and lanes as `value`; runtime indices must be within source lanes. | VecReg | `F + I`, with lane restrictions below |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | Boolean OR of same-lane masks. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Count true mask lanes strictly before each lane of a 64-lane predicate | INT32 VecReg, 64 lanes | BOOL |
+
+For example, `pl.reg.bitwise_xor(digit, flip, selected, pmode="merge")` flips
+only the selected bytes and leaves all other bytes of `digit` intact.
+With the same mask, `pl.reg.broadcast(1, selected, lanes=256, dtype=pl.UINT8)`
+produces a byte vector of ones and zeros. Both accept a mask computed at runtime.
 
 `mask_prefix_sum` writes a count for every lane, including false lanes. A
 mask starting with `[true, false, true, true]` produces `[0, 1, 1, 2]` in

@@ -165,12 +165,12 @@ with pl.reg_scope(auto_sync=False):
 | 参数 | 含义 |
 | ---- | ---- |
 | `value`、`lhs`、`rhs` | 输入 VecReg。二元向量输入的 dtype、signedness 和 lane 数必须相同。 |
-| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与输入向量一致。只有签名带 `mask=None` 时才可省略。 |
+| `mask` | 控制操作生效 lane 的 BOOL MaskReg，lane 数与向量一致。`broadcast` 的掩码与目标向量的 lane 数一致。 |
 | `seed` | 比较操作必需的控制掩码。seed 为 false 的 lane，其比较结果为 false。 |
 | `scalar` | Scalar 或数值字面量。Scalar 的 dtype 必须满足操作要求。 |
 | `dtype` | 如 `pl.FP32` 的 dtype 常量，指定生成器输出或转换目标类型。 |
 | `lanes` | 静态正整数逻辑元素数。load 和生成器通过关键字传入。 |
-| `pmode` | 非激活结果 lane 的处理策略。仅接受 `"zero"`，即非激活向量 lane 清零。 |
+| `pmode` | 默认值 `"zero"` 将非激活 lane 清零。仅 `bitwise_xor` 还支持 `"merge"`，此时必须显式传入掩码，非激活 lane 保留 `lhs` 的原值。 |
 
 签名中的 `*` 表示之后的参数只能按关键字传入。省略可选 mask 时所有 lane 参与。
 逐元素算术通常保留输入向量的 dtype 和 lane 数。输出类型或宽度有变化时，见各操作的约束。DSL 数值字面量会归一化为要求的 scalar dtype。整数参数不接受 Python
@@ -255,11 +255,15 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 
 | API 签名 | 参数与行为 | 返回值 | Dtype |
 | -------- | ---------- | ------ | ----- |
-| `broadcast(scalar, *, lanes, dtype)` | 将标量或单 lane VecReg 广播到所有 lane。输入 dtype 必须等于 `dtype`。 | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | 将指定 dtype 的标量或单 lane VecReg 广播到激活 lane，其余 lane 清零。含 squeeze-store 流的作用域仅支持标量输入。 | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | 广播完整 256 字节 VecReg 的最后一个 lane。掩码仅控制目标，未激活的 lane 置零。 | 同型 VecReg | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base` 为标量起始值；第 `i` 个 lane 在 `"ascending"` 时为 `base + i`，在 `"descending"` 时为 `base - i`。base dtype 必须等于 `dtype`。 | VecReg | `F + I`；类型推导时即拒绝 BF16，不进入 codegen |
 | `full_mask(*, lanes)` | 激活所有逻辑 lane。 | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | 使用静态或运行时 INDEX 数量激活前缀 `[0, active_lanes)`。常量检查范围 `[0, lanes]`。运行时数量由调用者保证在该范围内。零产生全 false 掩码，输入数量保持不变。 | BOOL MaskReg | BOOL |
+
+A5 VF 仅能捕获整数、FP32 和 INDEX 类型的运行时标量。
+使用 FP16 或 BF16 的 `broadcast` 时，可传入数值字面量并指定 `dtype`，
+也可在 VMI 中传入同类型的单 lane VecReg。
 
 #### 向量算术
 
@@ -336,10 +340,15 @@ NZ 面板的同一行。静态 offset 必须按 32 字节对齐，且不得指�
 | `copy_mask(src_mask, control_mask)` | 复制同 lane 数的控制 mask 选中的源谓词，并清零其他位。 | BOOL MaskReg | BOOL |
 | `gather_lanes(value, indices)` | 第 `i` 个结果为 `value[indices[i]]`。`indices` 必须是与输入等存储位宽、等 lane 的整数向量。运行时索引必须位于源 lane 范围内。 | VecReg | `F + I`，另有下表的 lane 限制 |
 | `mask_and(lhs, rhs)` | 同 lane 掩码的布尔 AND | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | 同 lane 掩码的布尔 OR | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | 对 lane 数相同的掩码做布尔 OR。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | 同 lane 掩码的布尔 XOR | BOOL MaskReg | BOOL |
-| `mask_not(value)` | 掩码布尔取反 | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | 掩码布尔取反。可选控制掩码的 lane 数须与输入相同，未选中的 lane 为 false。 | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | 对 64-lane 谓词，统计每个 lane 之前为真的 lane 数 | INT32 VecReg，64 lane | BOOL |
+
+例如，`pl.reg.bitwise_xor(digit, flip, selected, pmode="merge")` 仅对选中的字节执行异或，
+其余字节保留 `digit` 的原值。使用同一掩码时，
+`pl.reg.broadcast(1, selected, lanes=256, dtype=pl.UINT8)` 在选中的位置写入 1，
+其余位置写入 0。两者都支持运行时计算的掩码。
 
 `mask_prefix_sum` 为每个 lane 计算计数，包括掩码为假的 lane。掩码前四位
 为 `[true, false, true, true]` 时，结果前四个 lane 为 `[0, 1, 1, 2]`。

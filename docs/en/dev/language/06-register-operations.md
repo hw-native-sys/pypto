@@ -98,12 +98,12 @@ described in [VF execution](../codegen/03-vpto-vf-integration.md#required-hardwa
 | Parameter | Meaning |
 | --------- | ------- |
 | `value`, `lhs`, `rhs` | Input VecRegs. Binary vector operands have identical dtype, signedness and lane count. |
-| `mask` | Governing BOOL MaskReg with the same lanes as the input vector. Optional only where the signature has `mask=None`. |
+| `mask` | Governing BOOL MaskReg with the same lane count as the vector. For `broadcast`, it matches the destination. |
 | `seed` | Required governing MaskReg for comparison; inactive seed lanes produce false result lanes. |
 | `scalar` | Scalar SSA value or numeric literal. Existing SSA dtype must match the required scalar dtype; there is no implicit cast. |
 | `dtype` | A dtype constant such as `pl.FP32`; specifies generator output or conversion destination dtype. |
 | `lanes` | Static positive logical element count, supplied by keyword for generators and loads. |
-| `pmode` | Inactive-result policy. Only `"zero"` is accepted, so inactive vector lanes become zero. |
+| `pmode` | The default `"zero"` clears inactive lanes. Only `bitwise_xor` also accepts `"merge"`, which requires an explicit mask and preserves `lhs` on inactive lanes. |
 
 `*` in a signature starts keyword-only parameters. Omitted optional masks mean
 all lanes participate. Except for conversion, reinterpretation, histograms,
@@ -362,11 +362,15 @@ Scopes without streams use VMI, where `vbrc` repeats the last lane index and
 
 | API signature | Parameters and behavior | Result | Dtypes |
 | ------------- | ----------------------- | ------ | ------ |
-| `broadcast(scalar, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg into every lane. Input dtype must equal `dtype`. | VecReg | `T` |
+| `broadcast(scalar, mask=None, *, lanes, dtype)` | Repeat a scalar or one-lane VecReg of the requested dtype into active lanes. Inactive lanes become zero. A squeeze-store scope requires a scalar input. | VecReg | `T` |
 | `duplicate_highest(value, mask=None)` | Broadcast the last lane of a full 256-byte VecReg. The mask controls the destination only. Inactive lanes become zero. | Same VecReg type | `T` |
 | `index_gen(base, *, lanes, dtype, order="ascending")` | `base`: scalar start value; result lane `i` is `base + i` for `"ascending"` or `base - i` for `"descending"`. Base dtype must equal `dtype`. | VecReg | `F + I`; BF16 is rejected during type deduction, before codegen |
 | `full_mask(*, lanes)` | Activate every logical lane. | BOOL MaskReg | BOOL |
 | `active_mask(active_lanes, *, lanes)` | Activate the prefix `[0, active_lanes)` using a static or runtime INDEX count. Constants are checked against `[0, lanes]`; callers must keep runtime counts in that range. Zero creates an all-false mask; the input count is unchanged. | BOOL MaskReg | BOOL |
+
+An A5 VF can capture runtime scalars of integer, FP32 and INDEX types.
+For FP16 or BF16 `broadcast`, use a numeric literal with the requested
+`dtype` or a matching one-lane VecReg in VMI.
 
 ## Vector arithmetic
 
@@ -447,10 +451,19 @@ Existing INT32 SSA shift amounts are rejected instead of being silently narrowed
 | `copy(dst, src, mask)` | Select `src` on active lanes and `dst` on inactive lanes. Vectors have the same dtype and lane count, and the mask matches that count. | VecReg | `T` |
 | `copy_mask(src_mask, control_mask)` | Copy source predicate bits selected by a same-lane control mask and clear other bits. | BOOL MaskReg | BOOL |
 | `mask_and(lhs, rhs)` | Boolean AND of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_or(lhs, rhs)` | Boolean OR of same-lane masks | BOOL MaskReg | BOOL |
+| `mask_or(lhs, rhs, control_mask=None)` | Boolean OR of same-lane masks. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_xor(lhs, rhs)` | Boolean XOR of same-lane masks | BOOL MaskReg | BOOL |
-| `mask_not(value)` | Boolean inversion of a mask | BOOL MaskReg | BOOL |
+| `mask_not(value, control_mask=None)` | Invert the mask. Lanes outside the optional same-lane control mask become false. | BOOL MaskReg | BOOL |
 | `mask_prefix_sum(mask)` | Exclusive count of true lanes before each lane of a 64-lane MaskReg | INT32 VecReg, 64 lanes | BOOL |
+
+PTOAS 0.80 supports only zeroing for VMI XOR. For `pmode="merge"`, codegen
+emits `vxor` followed by `vsel` to recover inactive lanes from `lhs`.
+Masked `broadcast` uses `vbrc` followed by a zeroing `vor` with two identical
+operands. Floating-point values pass through same-width integer registers to
+preserve signed zero and NaN payloads. Controlled `mask_not` and `mask_or` apply
+`vand` with the control mask to the result. These sequences can lower to
+multiple instructions. In squeeze-store scopes, physical `vdup`, `pnot` and
+`por` take the governing mask directly, and merging XOR still uses `vsel`.
 
 `mask_prefix_sum` computes a count for every lane, including false lanes. For a
 mask starting with `[true, false, true, true]`, the result starts with
