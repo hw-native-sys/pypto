@@ -9,10 +9,15 @@
 
 """Direct gather placement at a DSA-RP branch join."""
 
+from textwrap import indent
+
 import pypto.language as pl
 import pytest
 from pypto import ir, passes
+from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 
+_ADD = ir.get_op("tile.add").name
+_LOAD = ir.get_op("tile.load").name
 _MGATHER = ir.get_op("tile.mgather").name
 _MOVE = ir.get_op("tile.move").name
 _STORE = ir.get_op("tile.store").name
@@ -260,6 +265,94 @@ class Before:
         for value in (carry.initValue, carry, loop.body.yield_values[0], loop.return_vars[0]):
             assert ir.MemRef.same_allocation(_memref(value), joined)
             assert ir.structural_equal(_memref(value).byte_offset_, joined.byte_offset_)
+
+
+@pytest.mark.parametrize("source", ["direct", "nested_if", "forwarding_loop"])
+@pytest.mark.parametrize("compute", [False, True], ids=["store", "update_loop"])
+def test_gather_preserves_incoming_storage(source, compute, ascend_backend):
+    """All writes on either path must preserve the independently stored input."""
+    selection = {
+        "direct": "result = pl.yield_(target)",
+        "nested_if": """if flag > i + 1:
+    selected = pl.yield_(target)
+else:
+    selected = pl.yield_(target)
+result = pl.yield_(selected)""",
+        "forwarding_loop": """for k, (value,) in pl.range(2, init_values=(target,)):
+    selected = pl.yield_(value)
+result = pl.yield_(selected)""",
+    }[source]
+    update = """for j, (carry,) in pl.range(2, init_values=(result,)):
+    next_val = pl.tile.add(carry, one)
+    forwarded = pl.yield_(next_val)"""
+    before = pl.parse_program(f"""@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.InCore)
+    def main(self, table: pl.Tensor[[8,8],pl.INT32], flag: pl.Scalar[pl.INDEX],
+             out: pl.Out[pl.Tensor[[3,8],pl.INT32]]) -> pl.Tensor[[3,8],pl.INT32]:
+        for i in pl.range(2):
+            target = pl.load(table, [0,0], [1,8], target_memory=pl.Mem.Vec)
+            {"one = pl.tile.full([1,8], dtype=pl.INT32, value=1)" if compute else ""}
+            if flag > i:
+{indent(selection, " " * 16)}
+            else:
+                index_tile = pl.load(table, [2,0], [1,8], target_memory=pl.Mem.Vec)
+                gathered = pl.tile.mgather(table, index_tile, coalesce="elem")
+                result = pl.yield_(gathered)
+{indent(update, " " * 12) if compute else ""}
+            _out = pl.store({"forwarded" if compute else "result"}, [0,0], out)
+            _old = pl.store(target, [2,0], out)
+        return out
+""")
+    with passes.PassContext([], memory_planner=passes.MemoryPlanner.DSA_RP, enable_buffer_ir=False):
+        program = PassManager(OptimizationStrategy.Default).run_passes(before)
+
+    statements = _main_loop(program).body.stmts.stmts
+    stores = [
+        stmt.value
+        for stmt in statements
+        if isinstance(stmt, ir.AssignStmt)
+        and isinstance(stmt.value, ir.Call)
+        and stmt.value.op.name == _STORE
+    ]
+    assert len(stores) == 2
+    old = _memref(stores[1].args[0])
+    original = next(
+        stmt.var
+        for stmt in statements
+        if isinstance(stmt, ir.AssignStmt) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == _LOAD
+    )
+    # The allocator is free to choose offsets. Compare the preserved SSA
+    # reference directly and check the physical intervals independently.
+    ir.assert_structural_equal(stores[1].args[0], original)
+    branch, _, _ = _gather_branch(program)
+    assert branch.else_body is not None
+    writes = [
+        branch.return_vars[0],
+        branch.then_body.yield_values[0],
+        branch.else_body.yield_values[0],
+        stores[0].args[0],
+    ]
+    if compute:
+        loop = next(stmt for stmt in statements if isinstance(stmt, ir.ForStmt))
+        producer = next(
+            stmt.var
+            for stmt in loop.body.stmts.stmts
+            if isinstance(stmt, ir.AssignStmt)
+            and isinstance(stmt.value, ir.Call)
+            and stmt.value.op.name == _ADD
+        )
+        # Checking only the yield would miss an add that overwrites the input
+        # before a compensating move into the correct loop result.
+        writes.extend([producer, loop.iter_args[0], loop.body.yield_values[0], loop.return_vars[0]])
+    for value in writes:
+        output = _memref(value)
+        assert not ir.MemRef.same_allocation(old, output)
+        assert isinstance(old.byte_offset_, ir.ConstInt) and isinstance(output.byte_offset_, ir.ConstInt)
+        assert (
+            old.byte_offset_.value + old.size_ <= output.byte_offset_.value
+            or output.byte_offset_.value + output.size_ <= old.byte_offset_.value
+        )
 
 
 if __name__ == "__main__":

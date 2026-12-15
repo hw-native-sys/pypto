@@ -309,9 +309,13 @@ physical address for ptoas `PlanMemory`. See
   A compiler-owned result initially inherits the then arm's window. If the
   then value is read independently after the join, the result uses separate
   storage, including when the incoming tile has a declared allocation. The
-  incoming tile retains its binding. With automatic synchronization, a private
-  compatible gather allocation can serve as the result, with a copy in the then
-  arm. With manual synchronization, both arms copy into a fresh result.
+  incoming tile retains its binding. This check follows the inherited storage
+  through nested conditionals and forwarding loops. When a loop updates the
+  join result and an older handle is still read afterward, the pass isolates
+  the loop input before assigning a destination to the loop body producer.
+  With automatic synchronization, a compatible private gather allocation can
+  serve as the result, with a copy in the then arm. With manual synchronization,
+  both arms copy into a fresh result.
 - On the legacy `PTOAS` path, if both branches yield the same tile byte window
   (allocation, offset, size, slot count, and slot index), and both yields and the
   result have the same known memory space, the merged result retains that window
