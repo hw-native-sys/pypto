@@ -209,7 +209,9 @@ the hoisted view, the view takes the parent's parameter and return slots.
 The caller still constructs the view from the parent. Its argument direction,
 the other result indices and the trailing Submit task ID stay unchanged.
 Projecting the parent at any call site or using the whole tuple keeps the
-original parent on the boundary.
+original parent on the boundary. A dimension appearing only in the discarded
+parent's return type does not keep the parent live. A dimension used by the
+remaining Graph body still needs a provider.
 
 Three exceptions preserve a dead tensor parameter:
 

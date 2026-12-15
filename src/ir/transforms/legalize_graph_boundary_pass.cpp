@@ -2100,20 +2100,27 @@ class GraphResultUses : public IRVisitor {
   // A direct parameter return may just fill an unused ABI slot. Keep all
   // other returns live, including any whole-tuple use by another caller.
   std::unordered_map<const Var*, size_t> unused_slots;
-  if (auto ret = surviving.returned) {
+  if (auto ret = surviving.returned; ret && ret->value_.size() == func->return_types_.size()) {
     for (size_t i = 0; i < ret->value_.size(); ++i) {
       const auto& value = ret->value_[i];
       auto var = AsVarLike(value);
       auto dir = param_direction.find(var.get());
       if (dir != param_direction.end() && dir->second != ParamDirection::In &&
-          ret->value_.size() == func->return_types_.size() && result_uses.CanReplace(func->name_, i) &&
-          unused_slots.emplace(var.get(), i).second) {
+          result_uses.CanReplace(func->name_, i) && unused_slots.emplace(var.get(), i).second) {
+        // A discarded parent type must not make its own dynamic extents
+        // live. Kept parameters and hoisted views contribute their types below.
         continue;
       }
       surviving.VisitExpr(value);
+      surviving.VisitTypeExtents(func->return_types_[i]);
     }
+  } else {
+    // A packed return has no direct correspondence with signature slots.
+    if (ret) {
+      for (const auto& value : ret->value_) surviving.VisitExpr(value);
+    }
+    for (const auto& type : func->return_types_) surviving.VisitTypeExtents(type);
   }
-  for (const auto& ret_type : func->return_types_) surviving.VisitTypeExtents(ret_type);
   // Resolve pure bare tensor aliases backwards: keep live aliases (and mark
   // their targets and type extents used), and erase dead ones so they do not
   // keep dead parent tensors alive.
@@ -2239,7 +2246,8 @@ class GraphResultUses : public IRVisitor {
   // Collect scalar uses from the types of all kept tensor parameters before
   // deciding scalar liveness.
   for (size_t i = 0; i < func->params_.size(); ++i) {
-    if (plan.keep_original_param[i] && !IsBoundaryScalarType(func->params_[i]->GetType())) {
+    if (plan.keep_original_param[i] && !plan.writeback_views.count(i) &&
+        !IsBoundaryScalarType(func->params_[i]->GetType())) {
       surviving.VisitTypeExtents(func->params_[i]->GetType());
     }
   }

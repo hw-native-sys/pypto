@@ -2203,8 +2203,10 @@ def test_direct_codegen_rejects_graph_hints_before_wrapper_dispatch(kind, hint, 
         _generate_orch_code(pl.parse_program(source))
 
 
-def test_hoisted_writeback_omits_unobserved_parent_from_graph_task_args():
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_hoisted_writeback_omits_unobserved_parent_from_graph_task_args(dynamic):
     """A varying offset between bank and view would split the Graph replay key."""
+    rows = pl.dynamic("rows") if dynamic else 512
 
     @pl.program
     class PerLayerWrite:
@@ -2220,9 +2222,9 @@ def test_hoisted_writeback_omits_unobserved_parent_from_graph_task_args():
         def main(
             self,
             x: pl.Tensor[[128, 128], pl.FP32],
-            bank: pl.InOut[pl.Tensor[[512, 128], pl.FP32]],
+            bank: pl.InOut[pl.Tensor[[rows, 128], pl.FP32]],
             out: pl.InOut[pl.Tensor[[128, 128], pl.FP32]],
-        ) -> tuple[pl.Tensor[[512, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
+        ) -> tuple[pl.Tensor[[rows, 128], pl.FP32], pl.Tensor[[128, 128], pl.FP32]]:
             for i in pl.range(4):
                 with pl.graph("layer"):
                     view = pl.slice(bank, [128, 128], [i * 128, 0])
