@@ -373,10 +373,9 @@ def test_terminal_register_region_scalar_tuple_unpacking():
 
 
 @pytest.mark.parametrize("used_after", [False, True], ids=["unused-alias", "used-alias"])
-def test_register_region_exports_only_live_tile_output(used_after):
+def test_register_region_keeps_tile_output_inside_kernel(used_after):
     # reg.store mutates the captured Tile even when its result alias is unused.
-    # Export that alias only for a real outer use; Reg values stay local in both
-    # cases. The old fallback exported the dead alias as well.
+    # A live Tile cannot escape through the tensor-only kernel ABI.
     tile_type = ir.TileType([64], DataType.FP32, memory_space=ir.MemorySpace.Vec)
     tile = ir.Var("tile", tile_type, SPAN)
     value = ir.Var("value", ir.RegType(64, DataType.FP32, ir.RegKind.VecReg), SPAN)
@@ -387,13 +386,14 @@ def test_register_region_exports_only_live_tile_output(used_after):
     outer_use = out if used_after else integer(0)
     body = sequence(ir.InCoreScopeStmt(body=local_body, span=SPAN), ir.EvalStmt(outer_use, SPAN))
     function = ir.Function("kernel", [tile], [], body, SPAN, type=ir.FunctionType.Orchestration)
-    outlined = passes.outline_incore_scopes()(ir.Program([function], "RegTest", SPAN))
-    kernel = next(f for f in outlined.functions.values() if f.func_type == ir.FunctionType.InCore)
+    program = ir.Program([function], "RegTest", SPAN)
     if used_after:
-        assert len(kernel.return_types) == 1
-        assert isinstance(kernel.return_types[0], ir.TileType)
-    else:
-        assert kernel.return_types == []
+        with pytest.raises(ValueError, match="Cannot export 'out'.*Tile"):
+            passes.outline_incore_scopes()(program)
+        return
+    outlined = passes.outline_incore_scopes()(program)
+    kernel = next(f for f in outlined.functions.values() if f.func_type == ir.FunctionType.InCore)
+    assert kernel.return_types == []
     # Dropping a dead return must preserve the write and its captured buffer.
     assert kernel.param_directions == [ir.ParamDirection.InOut]
     kernel_body = kernel.body

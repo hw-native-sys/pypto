@@ -103,16 +103,20 @@ def test_nested_scope_propagates_external_use():
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.InCore)
-        def kernel(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def kernel(
+            self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             y = pl.add(x, x)
-            return y
+            _y_stored = pl.assemble(y_out, y, [0])
+            return y_out
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
             self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
         ) -> pl.Tensor[[64], pl.FP32]:
             with pl.cluster():
-                y = self.kernel(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y = self.kernel(x, y_out)
             return pl.assemble(destination, y, [0])
 
     after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
@@ -230,6 +234,114 @@ def test_live_write_alias_remains_an_output():
 
     after = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
     ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+
+
+@pytest.mark.parametrize("submit", [False, True], ids=["call", "submit"])
+def test_multiple_names_share_one_writeback_slot(submit):
+    """Two escaping names of the same storage use a single returned tensor."""
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function
+    def main(
+        self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
+        other: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="write"){" as done" if submit else ""}:
+            result = pl.assemble(out, x, [0])
+            alias = result
+        other = pl.assemble(other, alias, [0])
+        return result, other
+""")
+    launch = "result, done = pl.submit(self.write, x, out)" if submit else "result = self.write(x, out)"
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.InCore)
+    def write(
+        self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]]
+    ) -> pl.Tensor[[8], pl.FP32]:
+        result = pl.assemble(out, x, [0])
+        alias = result
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, x: pl.Tensor[[8], pl.FP32], out: pl.Out[pl.Tensor[[8], pl.FP32]],
+        other: pl.Out[pl.Tensor[[8], pl.FP32]],
+    ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+        {launch}
+        alias = result
+        other = pl.assemble(other, alias, [0])
+        return result, other
+""")
+    after = passes.outline_incore_scopes()(passes.convert_to_ssa()(before))
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+
+
+def test_cluster_forwards_internal_storage_without_an_extra_copy():
+    """The second kernel reads a fresh first result. Only the final result escapes."""
+
+    @pl.program
+    class Before:
+        @pl.function
+        def main(
+            self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            with pl.cluster(name_hint="group"):
+                with pl.at(level=pl.Level.CORE_GROUP, name_hint="producer"):
+                    fresh = pl.add(x, x)
+                with pl.at(level=pl.Level.CORE_GROUP, name_hint="consumer"):
+                    value = pl.add(fresh, fresh)
+                    dst = pl.assemble(dst, value, [0])
+            return dst
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.InCore)
+        def producer(
+            self, x: pl.Tensor[[8], pl.FP32], buf: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            fresh = pl.add(x, x)
+            _stored = pl.assemble(buf, fresh, [0])
+            return buf
+
+        @pl.function(type=pl.FunctionType.InCore)
+        def consumer(
+            self, fresh: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            value = pl.add(fresh, fresh)
+            _written = pl.assemble(dst, value, [0])
+            return dst
+
+        @pl.function(type=pl.FunctionType.Group)
+        def group(
+            self,
+            x: pl.Tensor[[8], pl.FP32],
+            dst: pl.Out[pl.Tensor[[8], pl.FP32]],
+            buf: pl.Out[pl.Tensor[[8], pl.FP32]],
+        ) -> tuple[pl.Tensor[[8], pl.FP32], pl.Tensor[[8], pl.FP32]]:
+            fresh = self.producer(x, buf)
+            _written = self.consumer(fresh, dst)
+            return dst, buf
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self, x: pl.Tensor[[8], pl.FP32], dst: pl.Out[pl.Tensor[[8], pl.FP32]]
+        ) -> pl.Tensor[[8], pl.FP32]:
+            buf = pl.create_tensor([8], dtype=pl.FP32)
+            results = self.group(x, dst, buf)
+            updated = results[0]
+            return updated
+
+    incore = passes.outline_incore_scopes()(passes.convert_to_ssa()(Before))
+    after = passes.outline_cluster_scopes()(incore)
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(Expected))
+    properties = passes.IRPropertySet()
+    properties.insert(passes.IRProperty.SignatureContractValid)
+    properties.insert(passes.IRProperty.SSAForm)
+    for program in (incore, after, passes.convert_tensor_to_tile_ops()(after)):
+        passes.verify_properties(properties, program, "scope output propagation")
 
 
 if __name__ == "__main__":

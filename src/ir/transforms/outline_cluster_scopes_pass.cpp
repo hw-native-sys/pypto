@@ -396,7 +396,7 @@ Pass OutlineClusterScopes() {
           func->name_, type_collector.var_types, type_collector.var_objects, type_collector.known_names,
           type_collector.runtime_bindings, ScopeKind::Cluster, FunctionType::Group, "_cluster_", program,
           reserved_func_names);
-      auto body_after_cluster = cluster_outliner.VisitStmt(dispatch_body);
+      auto body_after_cluster = cluster_outliner.OutlineBody(dispatch_body);
 
       // Unwrap a ``pl.spmd`` nested inside each freshly outlined Group and move
       // its launch spec onto the dispatch the outliner just synthesised in THIS
@@ -450,7 +450,7 @@ Pass OutlineClusterScopes() {
           func->name_, refreshed_collector.var_types, refreshed_collector.var_objects,
           refreshed_collector.known_names, refreshed_collector.runtime_bindings, ScopeKind::Spmd,
           FunctionType::Spmd, "_spmd_", lookup_program, reserved_func_names);
-      auto body_after_spmd = spmd_outliner.VisitStmt(body_after_cluster);
+      auto body_after_spmd = spmd_outliner.OutlineBody(body_after_cluster);
 
       const auto& spmd_outlined = spmd_outliner.GetOutlinedFunctions();
       all_outlined_functions.insert(all_outlined_functions.end(), spmd_outlined.begin(), spmd_outlined.end());

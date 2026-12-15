@@ -178,15 +178,19 @@ class TestOutlineGraphScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Graph)
-            def layer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def layer(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.layer(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.layer(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -222,16 +226,20 @@ class TestOutlineGraphScopes:
         @pl.program
         class DecoratorForm:
             @pl.function(type=pl.FunctionType.Graph)
-            def layer(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def layer(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.layer(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.layer(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         outlined = passes.outline_graph_scopes()(passes.convert_to_ssa()(ScopeForm))
@@ -968,7 +976,7 @@ class TestGraphArrayEscapeGuard:
             graphs = _graph_funcs(outlined)
             assert len(graphs) == 1
             lowered = passes.outline_incore_scopes()(outlined)
-            with pytest.raises(ValueError, match="returns a value it computed"):
+            with pytest.raises(ValueError, match="writes an external TaskId array"):
                 passes.legalize_graph_boundary()(passes.normalize_return_order()(lowered))
 
 

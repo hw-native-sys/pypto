@@ -50,15 +50,19 @@ class TestOutlineClusterScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_cluster_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -83,16 +87,20 @@ class TestOutlineClusterScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_cluster_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 with pl.at(level=pl.Level.CORE_GROUP):
                     y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                    _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -118,21 +126,29 @@ class TestOutlineClusterScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_cluster_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_1(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def main_cluster_1(
+                self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return z_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
-                z: pl.Tensor[[64], pl.FP32] = self.main_cluster_1(y)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x, y_out)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                z: pl.Tensor[[64], pl.FP32] = self.main_cluster_1(y, z_out)
                 return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -271,16 +287,18 @@ class TestOutlineClusterScopes:
                 return pl.assemble(out, y, [0])
 
             @pl.function(type=pl.FunctionType.Group)
-            def main_cluster_0(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
-                compute_out = pl.create_tensor([64], dtype=pl.FP32)
-                y: pl.Tensor[[64], pl.FP32] = self.compute(x, compute_out)
-                return y
+            def main_cluster_0(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
+                y: pl.Tensor[[64], pl.FP32] = self.compute(x, y_out)
+                return y_out
 
             @pl.function(type=pl.FunctionType.Orchestration)
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.main_cluster_0(x, y_out)
                 return pl.assemble(destination, y, [0])
 
         Before = passes.convert_to_ssa()(Before)
@@ -359,17 +377,24 @@ class TestOutlineClusterScopes:
             # Group function returns a 2-tuple.
             @pl.function(type=pl.FunctionType.Group)
             def main_cluster_0(
-                self, x: pl.Tensor[[64], pl.FP32]
+                self,
+                x: pl.Tensor[[64], pl.FP32],
+                y_out: pl.Out[pl.Tensor[[64], pl.FP32]],
+                z_out: pl.Out[pl.Tensor[[64], pl.FP32]],
             ) -> tuple[pl.Tensor[[64], pl.FP32], pl.Tensor[[64], pl.FP32]]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
+                _y_stored = pl.assemble(y_out, y, [0])
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(x, x)
-                return y, z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return y_out, z_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y, z = self.main_cluster_0(x)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                y, z = self.main_cluster_0(x, y_out, z_out)
                 w: pl.Tensor[[64], pl.FP32] = pl.add(y, z)
                 return pl.assemble(destination, w, [0])
 
@@ -1136,22 +1161,30 @@ class TestOutlineClusterScopes:
         @pl.program
         class Expected:
             @pl.function(type=pl.FunctionType.Group)
-            def grp(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def grp(
+                self, x: pl.Tensor[[64], pl.FP32], y_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 y: pl.Tensor[[64], pl.FP32] = pl.add(x, x)
-                return y
+                _y_stored = pl.assemble(y_out, y, [0])
+                return y_out
 
             # Second "grp" collides -> deduplicated to "grp_0".
             @pl.function(type=pl.FunctionType.Group)
-            def grp_0(self, y: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+            def grp_0(
+                self, y: pl.Tensor[[64], pl.FP32], z_out: pl.Out[pl.Tensor[[64], pl.FP32]]
+            ) -> pl.Tensor[[64], pl.FP32]:
                 z: pl.Tensor[[64], pl.FP32] = pl.mul(y, y)
-                return z
+                _z_stored = pl.assemble(z_out, z, [0])
+                return z_out
 
             @pl.function
             def main(
                 self, x: pl.Tensor[[64], pl.FP32], destination: pl.Out[pl.Tensor[[64], pl.FP32]]
             ) -> pl.Tensor[[64], pl.FP32]:
-                y: pl.Tensor[[64], pl.FP32] = self.grp(x)
-                z: pl.Tensor[[64], pl.FP32] = self.grp_0(y)
+                y_out = pl.create_tensor([64], dtype=pl.FP32)
+                y: pl.Tensor[[64], pl.FP32] = self.grp(x, y_out)
+                z_out = pl.create_tensor([64], dtype=pl.FP32)
+                z: pl.Tensor[[64], pl.FP32] = self.grp_0(y, z_out)
                 return pl.assemble(destination, z, [0])
 
         Before = passes.convert_to_ssa()(Before)

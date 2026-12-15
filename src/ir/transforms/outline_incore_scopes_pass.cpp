@@ -203,9 +203,9 @@ Pass OutlineIncoreScopes() {
       // Outline InCore scopes in this function
       outline_utils::ScopeOutliner outliner(func->name_, type_collector.var_types, type_collector.var_objects,
                                             type_collector.known_names, type_collector.runtime_bindings,
-                                            ScopeKind::InCore, FunctionType::InCore, "_incore_",
-                                            /*program=*/nullptr, reserved_func_names);
-      auto new_body = outliner.VisitStmt(source_body);
+                                            ScopeKind::InCore, FunctionType::InCore, "_incore_", program,
+                                            reserved_func_names);
+      auto new_body = outliner.OutlineBody(source_body);
 
       // Create new function with transformed body.
       // If any InCore scopes were outlined, promote Opaque -> Orchestration.

@@ -174,6 +174,9 @@ class ScopeOutliner : public IRMutator {
                 FunctionType outlined_func_type, std::string name_suffix, ProgramPtr program = nullptr,
                 std::shared_ptr<std::unordered_set<std::string>> reserved_func_names = nullptr);
 
+  /// Outline a complete function with dead tile carries removed before export analysis.
+  StmtPtr OutlineBody(const StmtPtr& body);
+
   [[nodiscard]] const std::vector<FunctionPtr>& GetOutlinedFunctions() const { return outlined_functions_; }
 
  protected:

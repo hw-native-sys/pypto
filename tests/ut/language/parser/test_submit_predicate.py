@@ -1033,12 +1033,15 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
     @pl.program
     class Expected:
         @pl.function(type=pl.FunctionType.Graph)
-        def recording(self, x: pl.Tensor[[64], pl.FP32]) -> pl.Tensor[[64], pl.FP32]:
+        def recording(
+            self, x: pl.Tensor[[64], pl.FP32], dst: pl.Out[pl.Tensor[[64], pl.FP32]]
+        ) -> pl.Tensor[[64], pl.FP32]:
             result = pl.add(x, x)
+            _stored = pl.assemble(dst, result, [0])
             inner = pl.system.task_dummy(deps=[])
             recorded_ready = inner
             pl.system.task_dummy(deps=[recorded_ready])
-            return result
+            return dst
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -1046,7 +1049,8 @@ def test_plain_graph_local_task_id_assignment_does_not_export_a_task_id():
         ) -> pl.Tensor[[64], pl.FP32]:
             with pl.manual_scope():
                 outer_ready = pl.system.task_dummy(deps=[])
-                submission = pl.submit(self.recording, x)
+                dst = pl.create_tensor([64], dtype=pl.FP32)
+                submission = pl.submit(self.recording, x, dst)
                 result = submission[0]
                 completed = submission[1]
                 pl.system.task_dummy(deps=[outer_ready, completed])
