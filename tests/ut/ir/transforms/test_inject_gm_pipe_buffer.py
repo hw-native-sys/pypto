@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Unit tests for the InjectGMPipeBuffer pass (Ascend910-gated)."""
+"""Workspace injection and writeback contracts for cross-core pipes."""
 
 import pypto.language as pl
 import pytest
@@ -25,28 +25,16 @@ def _setup_backend():
 
 
 def _run_inject(program: ir.Program) -> ir.Program:
-    """Run convert_to_ssa + inject_gm_pipe_buffer on already-split AIC/AIV input.
-
-    These tests exercise InjectGMPipeBuffer in isolation: Before programs are
-    written with explicit AIC/AIV/Group functions plus existing pipe setup,
-    so ExpandMixedKernel is not in the loop and does not contribute to the
-    Expected output.
-    """
-    return passes.inject_gm_pipe_buffer()(passes.convert_to_ssa()(program))
+    """Run injection on explicit, already split AIC/AIV programs and check the resulting ABI."""
+    after = passes.inject_gm_pipe_buffer()(passes.convert_to_ssa()(program))
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, after, "InjectGMPipeBuffer")
+    return after
 
 
 def test_inject_gm_pipe_buffer_is_no_op_on_non_gm_backend():
-    """The pass is gated on AscendCrossCoreSpec::requires_gm_pipe_buffer.
-
-    Ascend950 has a direct cross-core fabric (RequiresGMPipeBuffer() == false),
-    so InjectGMPipeBuffer must leave the IR untouched: no __gm_pipe_buffer
-    parameter on the pipe functions, no tensor.create in the orchestration.
-    Source: inject_gm_pipe_buffer_pass.cpp:435-438 returns `program` unchanged
-    when the backend does not require a GM pipe buffer; doc 22 lines 19, 24.
-
-    The "after" must be structurally identical to the SSA-converted "before"
-    (the pass did nothing), which is the precise semantic of a gated no-op.
-    """
+    """Ascend950 uses direct cross-core transport, so the pipe needs no GM parameter or allocation."""
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
 
@@ -81,22 +69,162 @@ def test_inject_gm_pipe_buffer_is_no_op_on_non_gm_backend():
     ir.assert_structural_equal(after, ssa)
 
 
+@pytest.mark.parametrize("packed", [False, True], ids=["flat", "packed"])
+def test_workspace_writeback_through_tuple_wrapper(packed):
+    """A Group forwards two same-type outputs. A dependent Submit consumes the original task ID."""
+    pair = "pl.Tuple" if packed else "tuple"
+    before = pl.parse_program(f"""
+@pl.program
+class Before:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+        return state, out
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> {pair}[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        result = self.kernel(state, out)
+        return result
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        with pl.manual_scope():
+            first = pl.submit(self.group, state, out)
+            done = first[{1 if packed else 2}]
+            second = pl.submit(self.group, state, out, deps=[done])
+            {"pair = second[0]" if packed else ""}
+            a = {"pair" if packed else "second"}[0]
+            b = {"pair" if packed else "second"}[1]
+        return a, b
+""")
+    after = _run_inject(before)
+    ir.assert_structural_equal(passes.inject_gm_pipe_buffer()(after), after)
+    expected = pl.parse_program(f"""
+@pl.program
+class Expected:
+    @pl.function(type=pl.FunctionType.AIV)
+    def kernel(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+        pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+        return state, out, scratch
+
+    @pl.function(type=pl.FunctionType.Group)
+    def group(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]],
+        scratch: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        result = self.kernel(state, out, scratch)
+        return result[0], result[1], scratch
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self, state: pl.InOut[pl.Tensor[[1], pl.FP32]], out: pl.Out[pl.Tensor[[1], pl.FP32]]
+    ) -> tuple[pl.Tensor[[1], pl.FP32], pl.Tensor[[1], pl.FP32]]:
+        with pl.manual_scope():
+            buf0 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+            first = pl.submit(self.group, state, out, buf0)
+            done = first[3]
+            buf1 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+            second = pl.submit(self.group, state, out, buf1, deps=[done])
+            {"pair = (second[0], second[1])" if packed else ""}
+            a = {"pair" if packed else "second"}[0]
+            b = {"pair" if packed else "second"}[1]
+        return a, b
+""")
+    ir.assert_structural_equal(after, passes.convert_to_ssa()(expected))
+
+
+def test_workspace_only_writeback_preserves_empty_payload():
+    """A packed empty tuple has no data slots, even when returned through a variable."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[1], pl.FP32]) -> pl.Tuple[()]:
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+            empty = ()
+            return empty
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            result = self.kernel(x)
+            _alias = result
+            with pl.manual_scope():
+                launch = pl.submit(self.kernel, x)
+                _payload = launch[0]
+                done = launch[1]
+                _fence = pl.system.task_dummy(deps=[done])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(
+            self, x: pl.Tensor[[1], pl.FP32], scratch: pl.Out[pl.Tensor[[1], pl.FP32]]
+        ) -> pl.Tensor[[1], pl.FP32]:
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+            _empty = ()
+            return scratch
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            buf0 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+            _result = self.kernel(x, buf0)
+            _alias = ()
+            with pl.manual_scope():
+                buf1 = pl.tensor.create([1], dtype=pl.FP32, layout=pl.TensorLayout.ND, manual_dep=True)
+                launch = pl.submit(self.kernel, x, buf1)
+                _payload = ()
+                done = launch[1]
+                _fence = pl.system.task_dummy(deps=[done])
+
+    ir.assert_structural_equal(_run_inject(Before), passes.convert_to_ssa()(Expected))
+
+
+def test_empty_launch_directions_allow_inference_after_workspace_injection():
+    """The low-level constructors accept explicit empty lists that the DSL normally omits."""
+
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def kernel(self, x: pl.Tensor[[1], pl.FP32]):
+            buf = pl.reserve_buffer(name="c2v", size=4096, base=0x1000)
+            pl.aiv_initialize_pipe(buf, pl.const(0, pl.INT32), dir_mask=1, slot_size=512)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(self, x: pl.Tensor[[1], pl.FP32]):
+            self.kernel(x)
+            with pl.manual_scope():
+                _done = pl.submit(self.kernel, x)
+
+    class EmptyDirections(ir.IRMutator):
+        def visit_call(self, op):
+            if isinstance(op.op, ir.GlobalVar):
+                return ir.Call(op.op, op.args, op.kwargs, {"arg_directions": []}, op.type, op.span)
+            return super().visit_call(op)
+
+        def visit_submit(self, op):
+            return ir.Submit(op.op, op.args, op.deps, op.kwargs, {"arg_directions": []}, op.type, op.span)
+
+    ssa = passes.convert_to_ssa()(Before)
+    after = passes.inject_gm_pipe_buffer()(EmptyDirections().visit_program(ssa))
+    derive = passes.derive_call_directions()
+    ir.assert_structural_equal(derive(after), derive(passes.inject_gm_pipe_buffer()(ssa)))
+
+
 def test_gm_pipe_injection_handles_submit_launched_group():
-    """A Group launched via pl.submit from a manual_scope must be wired too.
-
-    Submit is a first-class call-like IR kind (pass-submit-awareness.md). On
-    910, an Orchestration that launches a pipe-using Group via
-    `result, tid = pl.submit(self.group_func, ...)` must, per doc 22 lines
-    11-12 and Phase 3 (lines 61-65), receive a per-call-site placeholder
-    `tensor.create` and forward that workspace as an extra Submit argument —
-    exactly as it would for a plain `self.group_func(...)` Call.
-
-    The pass walks call sites through transform_utils::GetCallFromStmt
-    (inject_gm_pipe_buffer_pass.cpp:75,106,159,167,262,272), which is
-    As<Call> exact-kind matching and therefore skips Submit nodes. The
-    Expected below encodes the CORRECT behavior; if the pass diverges, this
-    test confirms the dispatch bug (xfail).
-    """
+    """Submit projects the original output and skips the workspace before the task ID."""
 
     @pl.program
     class Before:
@@ -152,13 +280,13 @@ def test_gm_pipe_injection_handles_submit_launched_group():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -178,10 +306,11 @@ def test_gm_pipe_injection_handles_submit_launched_group():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -196,7 +325,9 @@ def test_gm_pipe_injection_handles_submit_launched_group():
                     layout=pl.TensorLayout.ND,
                     manual_dep=True,
                 )
-                updated, _tid = pl.submit(self.group_func, a, out, gm_pipe_buffer_0)
+                updated_results = pl.submit(self.group_func, a, out, gm_pipe_buffer_0)
+                updated = updated_results[0]
+                _tid = updated_results[2]
             return updated
 
     After = _run_inject(Before)
@@ -257,13 +388,13 @@ def test_gm_pipe_injection_preserves_split_mode_for_a2a3_cross_core_functions():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -283,10 +414,11 @@ def test_gm_pipe_injection_preserves_split_mode_for_a2a3_cross_core_functions():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -300,7 +432,8 @@ def test_gm_pipe_injection_preserves_split_mode_for_a2a3_cross_core_functions():
                 layout=pl.TensorLayout.ND,
                 manual_dep=True,
             )
-            updated = self.group_func(a, out, gm_pipe_buffer_0)
+            updated_results = self.group_func(a, out, gm_pipe_buffer_0)
+            updated = updated_results[0]
             return updated
 
     After = _run_inject(Before)
@@ -426,14 +559,14 @@ def test_gm_pipe_injection_handles_nested_initialize_pipe_ops():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             if True:
                 pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -454,10 +587,11 @@ def test_gm_pipe_injection_handles_nested_initialize_pipe_ops():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -471,7 +605,8 @@ def test_gm_pipe_injection_handles_nested_initialize_pipe_ops():
                 layout=pl.TensorLayout.ND,
                 manual_dep=True,
             )
-            updated = self.group_func(a, out, gm_pipe_buffer_0)
+            updated_results = self.group_func(a, out, gm_pipe_buffer_0)
+            updated = updated_results[0]
             return updated
 
     # NOTE: This Before intentionally places aic/aiv_initialize_pipe inside an
@@ -485,13 +620,7 @@ def test_gm_pipe_injection_handles_nested_initialize_pipe_ops():
 
 
 def test_gm_pipe_buffer_per_call_allocation():
-    """Each cross-core Group call gets its own gm_pipe_buffer tensor.create.
-
-    When an orchestration function calls multiple Group functions that use
-    cross-core pipes, each call must independently allocate its own
-    gm_pipe_buffer via a separate tensor.create.  Sharing a single buffer
-    causes scope escape and synchronization conflicts.
-    """
+    """Independent calls must not share a GM buffer across scopes or concurrent launches."""
 
     @pl.program
     class Before:
@@ -547,13 +676,13 @@ def test_gm_pipe_buffer_per_call_allocation():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -573,10 +702,11 @@ def test_gm_pipe_buffer_per_call_allocation():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -590,14 +720,16 @@ def test_gm_pipe_buffer_per_call_allocation():
                 layout=pl.TensorLayout.ND,
                 manual_dep=True,
             )
-            out_1: pl.Tensor[[16, 16], pl.FP16] = self.group_func(a, out, gm_pipe_buffer_0)
+            out_1_results = self.group_func(a, out, gm_pipe_buffer_0)
+            out_1 = out_1_results[0]
             gm_pipe_buffer_1: pl.Tensor[[1], pl.FP32] = pl.tensor.create(
                 [1],
                 dtype=pl.FP32,
                 layout=pl.TensorLayout.ND,
                 manual_dep=True,
             )
-            out_2: pl.Tensor[[16, 16], pl.FP16] = self.group_func(a, out_1, gm_pipe_buffer_1)
+            out_2_results = self.group_func(a, out_1, gm_pipe_buffer_1)
+            out_2 = out_2_results[0]
             return out_2
 
     After = _run_inject(Before)
@@ -661,13 +793,13 @@ def test_gm_pipe_buffer_per_call_inside_for_loop():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -687,10 +819,11 @@ def test_gm_pipe_buffer_per_call_inside_for_loop():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -705,7 +838,8 @@ def test_gm_pipe_buffer_per_call_inside_for_loop():
                     layout=pl.TensorLayout.ND,
                     manual_dep=True,
                 )
-                out_new: pl.Tensor[[16, 16], pl.FP16] = self.group_func(a, out_iter, gm_pipe_buffer_0)
+                out_new_results = self.group_func(a, out_iter, gm_pipe_buffer_0)
+                out_new = out_new_results[0]
                 out_yield: pl.Tensor[[16, 16], pl.FP16] = pl.yield_(out_new)
             return out_yield
 
@@ -770,13 +904,13 @@ def test_gm_pipe_buffer_per_submit_inside_manual_scope():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -796,10 +930,11 @@ def test_gm_pipe_buffer_per_submit_inside_manual_scope():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -814,7 +949,9 @@ def test_gm_pipe_buffer_per_submit_inside_manual_scope():
                     layout=pl.TensorLayout.ND,
                     manual_dep=True,
                 )
-                out__ssa_v1, _tid = pl.submit(self.group_func, a, out__ssa_v0, gm_pipe_buffer_0)
+                out__ssa_v1_results = pl.submit(self.group_func, a, out__ssa_v0, gm_pipe_buffer_0)
+                out__ssa_v1 = out__ssa_v1_results[0]
+                _tid = out__ssa_v1_results[2]
             return out__ssa_v1
 
     After = _run_inject(Before)
@@ -822,12 +959,7 @@ def test_gm_pipe_buffer_per_submit_inside_manual_scope():
 
 
 def test_gm_pipe_buffer_param_direction_is_out():
-    """The gm_pipe_buffer parameter must have Out direction.
-
-    Verified structurally by declaring `gm_pipe_buffer: pl.Out[...]` in the
-    Expected functions, which makes assert_structural_equal check the
-    parameter direction.
-    """
+    """Structural comparison checks that every injected parameter is Out."""
 
     @pl.program
     class Before:
@@ -882,13 +1014,13 @@ def test_gm_pipe_buffer_param_direction_is_out():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
             pipe_buf = pl.reserve_buffer(name="v2c_slot_buffer", size=4096, base=0x1000)
             pl.aic_initialize_pipe(pl.const(0, pl.INT32), pipe_buf, dir_mask=2, slot_size=512)
             received: pl.Tile[[16, 16], pl.FP16, pl.MemorySpace.Mat] = pl.tpop_from_aiv(split=0)
             pl.tfree_to_aiv(received)
             updated: pl.Tensor[[16, 16], pl.FP16] = pl.store(received, [0, 0], out)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.AIV, attrs={"split": pl.SplitMode.UP_DOWN})
         def vector_producer(
@@ -908,10 +1040,11 @@ def test_gm_pipe_buffer_param_direction_is_out():
             a: pl.Tensor[[16, 16], pl.FP16],
             out: pl.Out[pl.Tensor[[16, 16], pl.FP16]],
             gm_pipe_buffer: pl.Out[pl.Tensor[[1], pl.FP32]],
-        ) -> pl.Tensor[[16, 16], pl.FP16]:
-            updated = self.cube_consumer(a, out, gm_pipe_buffer)
+        ) -> tuple[pl.Tensor[[16, 16], pl.FP16], pl.Tensor[[1], pl.FP32]]:
+            updated_results = self.cube_consumer(a, out, gm_pipe_buffer)
+            updated = updated_results[0]
             self.vector_producer(a, out, gm_pipe_buffer)
-            return updated
+            return updated, gm_pipe_buffer
 
         @pl.function(type=pl.FunctionType.Orchestration)
         def main(
@@ -925,7 +1058,8 @@ def test_gm_pipe_buffer_param_direction_is_out():
                 layout=pl.TensorLayout.ND,
                 manual_dep=True,
             )
-            updated = self.group_func(a, out, gm_pipe_buffer_0)
+            updated_results = self.group_func(a, out, gm_pipe_buffer_0)
+            updated = updated_results[0]
             return updated
 
     After = _run_inject(Before)

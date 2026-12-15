@@ -106,6 +106,7 @@ class BufferKernelSupport : public IRVisitor {
   bool has_load = false;
   bool has_fill = false;
   bool has_peer = false;
+  const Var* workspace = nullptr;
   bool has_flag = false;
   bool has_lane_return = false;
   bool has_pop = false;
@@ -423,8 +424,13 @@ class BufferKernelSupport : public IRVisitor {
         supported = false;
         return;
       }
+      // The pipe address has no tensor view. Check its identity and result
+      // type above, but do not apply the rank-two transfer rules to it.
+      if (value.get() != workspace) {
+        CheckType(return_types_[i]);
+        VisitExpr(value);
+      }
     }
-    IRVisitor::VisitStmt_(ret);
   }
 
   void VisitStmt_(const IfStmtPtr& branch) override {
@@ -1034,11 +1040,10 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
   const auto* buffer_ir = backend ? backend->GetExtension<backend::AscendBufferIrSpec>() : nullptr;
   support.supported = !device_helper && (!context || context->GetEnableBufferIR()) && buffer_ir != nullptr &&
                       buffer_ir->supports_selection;
-  bool has_workspace = false;
   for (size_t i = 0; i < function->params_.size(); ++i) {
     const auto& param = function->params_[i];
     if (cross_core_pipe::IsGMPipeWorkspaceParameter(*function, i)) {
-      has_workspace = true;
+      support.workspace = param.get();
       continue;
     }
     // Device Tile parameters still require a separate helper ABI.
@@ -1047,7 +1052,6 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
   }
   for (const auto& type : function->return_types_) {
     if (!As<TensorType>(type)) support.supported = false;
-    support.CheckType(type);
   }
   support.VisitStmt(function->body_);
   if (support.supported && support.HasSlotFamilies()) {
@@ -1057,7 +1061,7 @@ FunctionPtr SelectBufferFunction(const FunctionPtr& function, bool device_helper
     support.supported = slots.unsupported_bases.empty() && support.HasAlignedSlotBases();
   }
   if (support.supported) support.supported = BufferValidAnalysis(function->body_).supported();
-  support.supported &= !support.HasOutstandingPops() && has_workspace == support.has_peer &&
+  support.supported &= !support.HasOutstandingPops() && (support.workspace != nullptr) == support.has_peer &&
                        (!(support.has_flag || support.has_lane_return) || support.has_peer);
   if (support.has_peer) {
     const auto* cross_core = backend ? backend->GetExtension<backend::AscendCrossCoreSpec>() : nullptr;
