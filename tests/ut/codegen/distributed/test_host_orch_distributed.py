@@ -1439,6 +1439,11 @@ def test_every_next_level_reports_the_selected_runtime(tmp_path, ascend_backend,
     for path, text in configs.items():
         assert f'"runtime": "{name}"' in text, f"{path} does not report runtime {name!r}"
 
+    base = "next_levels/builtin.tensor.allreduce__sum__fp32"
+    entry = files[f"{base}/orchestration/builtin_tensor_allreduce__sum__fp32.cpp"]
+    assert "{{" not in entry
+    assert entry.count("params.launch_spec.set_phase_anchor(true);") == int(name == "host_build_graph")
+
 
 @pytest.mark.parametrize("ascend_backend", [BackendType.Ascend950], indirect=True)
 def test_backend_950_materializes_allreduce_with_block_num_launch(tmp_path, ascend_backend):

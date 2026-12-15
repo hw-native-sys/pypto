@@ -946,8 +946,8 @@ def _make_call_config(
 
     Args:
         dc: The program's distributed configuration (baseline).
-        run_config: Optional per-dispatch :class:`RunConfig` whose ``ring_*`` and
-            DFX overrides are applied. ``None`` means no override.
+        run_config: Optional per-dispatch :class:`RunConfig` whose Calendar PGO mode,
+            ring sizing and DFX overrides are applied. ``None`` means no override.
         dfx_base: Directory under which DFX artifacts are written
             (``<output_dir>/dfx_outputs``). Required whenever *run_config*
             enables a DFX flag; created if missing.
@@ -968,9 +968,9 @@ def _make_call_config(
     call_config = CallConfig()
     call_config.aicpu_thread_num = dc.aicpu_thread_num
     if run_config is not None:
-        from .runner import _apply_ring_overrides  # noqa: PLC0415
+        from .runner import _apply_dispatch_overrides  # noqa: PLC0415
 
-        _apply_ring_overrides(call_config, run_config)
+        _apply_dispatch_overrides(call_config, run_config)
 
         dfx = run_config.dfx_options()
         if dfx.any():

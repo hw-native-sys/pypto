@@ -79,6 +79,8 @@ def test_public_init_is_idempotent_and_binds_current_device(kernel_env, framewor
         ({"platform": "a5sim", "runtime": "host_build_graph"}, ValueError),
         ({"runtime": "missing"}, ValueError),
         ({"aicpu_thread_num": 1}, ValueError),
+        ({"calendar_pgo_mode": True}, TypeError),
+        ({"calendar_pgo_mode": "other"}, ValueError),
         ({"enable_dep_gen": 1}, TypeError),
         ({"enable_dump_args": -1}, ValueError),
         ({"enable_dump_args": 4}, ValueError),
@@ -115,6 +117,17 @@ def test_each_family_requires_output_dir(kernel_env, framework, options):
     with pytest.raises(ValueError, match="DFX requires output_dir"):
         init(**options)
     assert not kernel_env.calls.workers
+
+
+def test_calendar_pgo_configuration_identity(kernel_env, framework):
+    init(platform="a5", runtime="host_build_graph", calendar_pgo_mode="disabled")
+    init(platform="a5", runtime="host_build_graph", calendar_pgo_mode=2)
+    assert len(kernel_env.calls.inits) == 1
+    config = kernel_env.state.require_config()
+    assert session.make_call_config(config, session.require_runtime().CallConfig).calendar_pgo_mode == 2
+    with pytest.raises(ValueError, match="configuration conflict"):
+        init(platform="a5", runtime="host_build_graph")
+    kernel_env.state.close()
 
 
 @pytest.mark.parametrize("value,level", [(True, 1), ("hybrid", 2), (3, 3)])

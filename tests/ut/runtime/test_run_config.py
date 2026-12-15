@@ -558,6 +558,40 @@ def _make_dist_call_config_with_fake(dc, run_config, monkeypatch, *, dfx_base=No
     return _make_call_config(dc, run_config, dfx_base=dfx_base)
 
 
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [("default", 0), ("graph_only", 1), ("disabled", 2), (0, 0), (1, 1), (2, 2)],
+)
+def test_calendar_pgo_is_dispatch_only(mode, expected, monkeypatch):
+    from pypto.ir import DistributedConfig  # noqa: PLC0415
+
+    config = RunConfig(backend_type=BackendType.Ascend950, calendar_pgo_mode=mode)
+    assert config.run_options().calendar_pgo_mode == expected
+    assert config.compile_kwargs() == RunConfig(backend_type=BackendType.Ascend950).compile_kwargs()
+    assert not config.any_dfx_enabled()
+    assert _build_with_fake_callconfig(config, monkeypatch).calendar_pgo_mode == expected
+    assert (
+        _make_dist_call_config_with_fake(DistributedConfig(), config, monkeypatch).calendar_pgo_mode
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "error"),
+    [
+        (True, TypeError),
+        (False, TypeError),
+        (1.0, TypeError),
+        (-1, ValueError),
+        (3, ValueError),
+        ("1", ValueError),
+    ],
+)
+def test_invalid_calendar_pgo_mode(mode, error):
+    with pytest.raises(error, match="calendar_pgo_mode"):
+        RunConfig(calendar_pgo_mode=mode)
+
+
 class TestMakeCallConfigRing:
     """Verify L3 ``_make_call_config`` overlays per-dispatch ring sizing.
 
@@ -776,7 +810,7 @@ class TestRunConfigCompileForwarding:
         assert execute_call.kwargs["aicpu_thread_num"] is None
         assert execute_call.kwargs["config"] is config
 
-    def test_execute_compiled_serializes_ring_config_for_dep_capture(
+    def test_execute_compiled_serializes_dispatch_config_for_dep_capture(
         self, tmp_path, monkeypatch, stub_device_runner
     ):
         captured: dict = {}
@@ -793,6 +827,7 @@ class TestRunConfigCompileForwarding:
 
         config = RunConfig(
             platform="a2a3",
+            calendar_pgo_mode="graph_only",
             ring_task_window=[16, 32, 64, 128],
             ring_heap=512 * 1024 * 1024,
             ring_dep_pool=[64, 0, 0, 256],
@@ -807,6 +842,7 @@ class TestRunConfigCompileForwarding:
         )
 
         assert stub_device_runner._execute_on_device.call_args.kwargs["config"] is config
+        assert captured["spec"]["calendar_pgo_mode"] == 1
         assert captured["spec"]["ring_overrides"] == {
             "ring_task_window": [16, 32, 64, 128],
             "ring_heap": 512 * 1024 * 1024,
@@ -1179,6 +1215,22 @@ class TestExecuteOnDeviceDfxValidation:
             assert worker.init.called
             assert worker.run.called
             assert worker.close.called
+            assert worker.run.call_args.args[2].calendar_pgo_mode == 0
+
+    def test_calendar_pgo_reaches_prewarm_and_dispatch_without_dfx(self):
+        from pypto.runtime import device_runner  # noqa: PLC0415
+
+        config = RunConfig(backend_type=BackendType.Ascend950, calendar_pgo_mode="graph_only")
+        with (
+            patch.object(device_runner, "Worker") as worker_cls,
+            patch("pypto.runtime.worker.ChipWorker.current", return_value=None),
+        ):
+            device_runner._execute_on_device(
+                MagicMock(), MagicMock(), config.platform, "host_build_graph", 0, config=config
+            )
+        worker = worker_cls.return_value
+        assert worker.init.call_args.kwargs["prewarm_config"].calendar_pgo_mode == 1
+        assert worker.run.call_args.args[2].calendar_pgo_mode == 1
 
     @pytest.mark.parametrize("value,error", _INVALID_DUMP_LEVELS)
     def test_rejects_invalid_dump_args_before_prefix_check(self, value, error):

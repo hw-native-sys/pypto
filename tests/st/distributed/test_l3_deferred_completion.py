@@ -378,11 +378,17 @@ def test_hbg_deferred_completion(test_config, device_ids, tmp_path, in_graph, _s
         body = entry
         assert "rt_submit_graph(" not in entry
     assert source.count("set_may_defer") == 1
-    waiter = re.search(
-        r"// Task \d+: waiter\w*\s+CoreTaskArgs (\w+);(.*?)rt_submit_aiv_task\(\d+, \1\)", body, re.S
-    )
-    assert waiter is not None, body
-    assert f"{waiter[1]}.launch_spec.set_may_defer(true);" in waiter[2]
+    # Both ends participate in peer ordering. Only the waiter defers its
+    # completion, and the local gate and consumer must stay unanchored.
+    assert source.count("set_phase_anchor") == 2
+    for name in ("waiter", "publisher"):
+        task = re.search(
+            rf"// Task \d+: {name}\w*\s+CoreTaskArgs (\w+);(.*?)rt_submit_aiv_task\(\d+, \1\)", body, re.S
+        )
+        assert task is not None, body
+        assert f"{task[1]}.launch_spec.set_phase_anchor(true);" in task[2]
+        if name == "waiter":
+            assert f"{task[1]}.launch_spec.set_may_defer(true);" in task[2]
     assert ".launch_spec.set_require_sync_start(true);" in body
     if test_config.codegen_only:
         return

@@ -150,6 +150,12 @@ handle 受 CANN 自身约束。
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX 采集（[性能](../performance/00-swimlane.md)） |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | 运行时环的尺寸（[内存](../performance/05-memory.md)） |
 | `aicpu_thread_num` | AICPU 线程数覆盖 |
+| `calendar_pgo_mode` | 本次调度的 A5 Host Build Graph（HBG）Calendar 缓存与性能反馈优化（PGO）策略 |
+
+当 Graph 阶段重复执行、外围任务经常变化时，可使用 `RunConfig(calendar_pgo_mode="graph_only")`。
+默认值（`"default"` 或 `0`）对所有阶段启用缓存和训练。`"graph_only"`（`1`）只对 Graph 阶段启用缓存和训练。
+`"disabled"`（`2`）跳过缓存、采样和训练，仍校验 Graph 配置。
+该选项不影响编译和其他运行时。使用即时执行模式时，在 `pypto.torch.init()` 中设置一次即可。
 
 **`RunConfig` 里有些字段属于 harness，不属于派发。** `rtol` / `atol`、`golden_data_dir`、`save_kernels` 与 `codegen_only` 是由系统测试 harness 读取的 —— 那条路径会编译、生成 golden 并比对。走 `compiled(...)`、`worker.run(...)` 或注册句柄时，它们不起作用；**尤其是 `codegen_only=True` 在这条路径上并不会阻止派发**，别指望用它来避免一次 launch。（`save_kernels_dir` 是例外：`RunConfig.compile_kwargs()` 会把它作为 `ir.compile` 的 `output_dir` 转发。）
 

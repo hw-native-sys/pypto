@@ -50,6 +50,7 @@ class KernelConfig:
     enable_dump_args: int | bool | str = 0
     enable_pmu: int = 0
     enable_scope_stats: bool = False
+    calendar_pgo_mode: int | str = 0
 
     def enabled_dfx_families(self) -> tuple[str, ...]:
         return tuple(
@@ -89,6 +90,8 @@ class KernelConfig:
             raise TypeError(f"enable_dep_gen must be bool, got {self.enable_dep_gen!r}")
 
     def __post_init__(self) -> None:
+        from pypto.runtime.runner import _normalize_calendar_pgo_mode  # noqa: PLC0415
+
         if (self.platform, self.runtime) not in (
             ("a2a3", "tensormap_and_ringbuffer"),
             ("a2a3", "host_build_graph"),
@@ -97,6 +100,7 @@ class KernelConfig:
             raise ValueError(
                 f"Kernel initialization supports a2a3 TMR/HBG and a5 HBG, got {self.platform}/{self.runtime}"
             )
+        object.__setattr__(self, "calendar_pgo_mode", _normalize_calendar_pgo_mode(self.calendar_pgo_mode))
         self._normalize_dfx()
         if self.output_dir is not None:
             object.__setattr__(self, "output_dir", Path(self.output_dir).expanduser().resolve())
@@ -183,6 +187,7 @@ def make_call_config(config: KernelConfig, factory: Any, *, output_prefix: str |
     """Validate the shared runtime config before native initialization claims a mode."""
     cfg = factory()
     cfg.aicpu_thread_num = config.aicpu_thread_num
+    cfg.calendar_pgo_mode = config.calendar_pgo_mode
     cfg.enable_chip_swimlane = config.enable_chip_swimlane
     cfg.enable_dump_args = config.enable_dump_args
     cfg.enable_pmu = config.enable_pmu

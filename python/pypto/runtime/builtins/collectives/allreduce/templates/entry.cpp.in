@@ -47,6 +47,7 @@ void submit_allreduce_kernel(const ChipTaskArgs &orch_args) {
   const auto core_num = orch_args.scalar<int16_t>(3);
   params.launch_spec.{{launch_core_count_method}}(core_num);
   params.launch_spec.set_require_sync_start(true);
+  {{phase_anchor}}
   rt_submit_aiv_task(0, params);
 }
 
