@@ -992,6 +992,10 @@ std::string PTOCodegen::GetOrEmitConstant(double value, DataType dt) {
   return name;
 }
 
+bool PTOCodegen::UsesSoftwarePipelineViewType(const ir::TileTypePtr& tile) const {
+  return tile_storage_emitter_->UsesSoftwarePipelineViewType(tile);
+}
+
 bool PTOCodegen::IsParameterBackedTile(const std::shared_ptr<const ir::TileType>& tile_type) const {
   return tile_storage_emitter_->IsParameterBackedTile(tile_type);
 }

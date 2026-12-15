@@ -56,7 +56,6 @@
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
 #include "src/backend/ascend/pto_ops_internal.h"
-#include "src/ir/op/quant_mx_workspace.h"
 
 namespace pypto {
 namespace backend {
@@ -1401,23 +1400,29 @@ static StaticValidTileView EmitStaticValidTileView(codegen::PTOCodegen& codegen,
 // TQUANT addresses its write-only scratch by a flat group index (axis1) or
 // by the source row pitch (axis0). Describe those same bytes to PTOAS.
 static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, const ir::ExprPtr& operand,
-                                               const ir::MxWorkspaceShape& shape, const std::string& name) {
+                                               int64_t pitch, int64_t valid_rows, int64_t valid_cols,
+                                               const std::string& name) {
   const auto tile = As<ir::TileType>(operand->GetType());
   const auto rows = As<ir::ConstInt>(tile->shape_[0])->value_;
   const auto cols = As<ir::ConstInt>(tile->shape_[1])->value_;
   const int64_t elements = rows * cols;
-  INTERNAL_CHECK_SPAN(elements >= shape.Elements(), operand->span_)
-      << "Internal error: TQUANT workspace descriptor exceeds its backing tile";
+  // A partial final pitch may contain the tail of the last vector load.
+  // TQUANT derives its pitch from the source, so expose all available bytes.
+  if (pitch == 0 || elements % pitch != 0) {
+    pitch = elements;
+    valid_cols *= valid_rows;
+    valid_rows = 1;
+  }
   auto dim = [&](int64_t value) -> ExprPtr {
     return std::make_shared<ir::ConstInt>(value, DataType::INDEX, operand->span_);
   };
   ir::TileView view;
-  view.valid_shape = {dim(shape.valid_rows), dim(shape.valid_cols)};
+  view.valid_shape = {dim(valid_rows), dim(valid_cols)};
   auto descriptor = [&](int64_t r, int64_t c, const ir::TileView& valid) {
     return codegen.GetViewTileBufTypeStringFromTileType(std::make_shared<ir::TileType>(
         std::vector<ExprPtr>{dim(r), dim(c)}, tile->dtype_, std::nullopt, valid, ir::MemorySpace::Vec));
   };
-  const auto target_type = descriptor(shape.rows, shape.cols, view);
+  const auto target_type = descriptor(elements / pitch, pitch, view);
   auto value = codegen.GetExprAsCode(operand);
   auto type = GetViewSourceType(codegen, operand);
   for (const auto* window = codegen.FindSubviewAncestor(value); window;
@@ -1438,29 +1443,22 @@ static StaticValidTileView EmitMxWorkspaceView(codegen::PTOCodegen& codegen, con
   if (type == target_type) return {value, type};
   const auto target = codegen.NewNamedTemp(name);
   if (ir::tile_view_semantics::GetEffectiveTileView(*tile).slayout == ir::TileLayout::none_box) {
-    if (elements > shape.Elements()) {
-      const auto flat_type = descriptor(1, elements, {});
-      const auto flat = codegen.NewNamedTemp(name + "_flat");
-      codegen.Emit(flat + " = pto.treshape " + value + " : " + type + " -> " + flat_type);
-      const int64_t prefix = shape.Elements();
-      type = descriptor(1, prefix, {});
-      value = codegen.NewNamedTemp(name + "_prefix");
-      const auto zero = codegen.GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-      codegen.Emit(value + " = pto.subview " + flat + "[" + zero + ", " + zero + "] sizes [1, " +
-                   std::to_string(prefix) + "] : " + flat_type + " -> " + type);
-    }
     codegen.Emit(target + " = pto.treshape " + value + " : " + type + " -> " + target_type);
   } else {
-    // PTOAS cannot reshape a boxed tile to ND. The actual tile handle includes
-    // any subview offset and selected buffer slot.
+    // Rebinding a boxed tile through tile_buf_addr/castptr loses the base
+    // alignment required by TQUANT. Only use a proven static local address.
     CHECK_SPAN(codegen.EmitTileAddr(), operand->span_)
-        << "PTOAS v0.79 level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or "
-           "DSA_RP planner";
-    const auto pointer_type = "!pto.ptr<" + codegen.GetTypeString(tile->dtype_) + ", ub>";
-    const auto pointer = codegen.NewNamedTemp(name + "_ptr");
-    const auto address = codegen.NewNamedTemp(name + "_addr");
-    codegen.Emit(pointer + " = pto.tile_buf_addr " + value + " : " + type + " -> " + pointer_type);
-    codegen.Emit(address + " = pto.castptr " + pointer + " : " + pointer_type + " -> i64");
+        << "PTOAS level2 cannot rebind boxed TQUANT scratch; use unboxed scratch or the PYPTO or DSA_RP "
+           "planner";
+    const auto memref = ir::GetDefinedMemRef(tile);
+    const auto offset = memref ? As<ir::ConstInt>(memref->byte_offset_) : nullptr;
+    const auto* window = codegen.FindSubviewAncestor(value);
+    CHECK_SPAN(offset && offset->value_ >= 0 && offset->value_ % 32 == 0 &&
+                   !codegen.IsParameterBackedTile(tile) && !codegen.UsesSoftwarePipelineViewType(tile) &&
+                   (!window || (window->const_offset && !codegen.IsTileViewName(window->source_ssa))),
+               operand->span_)
+        << "Boxed TQUANT scratch requires a static 32-byte aligned local allocation or direct subview";
+    const auto address = codegen.GetOrEmitConstant(offset->value_, DataType::INT64);
     codegen.Emit(target + " = pto.alloc_tile addr = " + address + " : " + target_type);
   }
   return {target, target_type};
@@ -1489,11 +1487,16 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
   auto src_view = EmitStaticValidTileView(codegen, op->args_[0], "tquant_src_static");
   const int group_axis = op->GetKwarg<int>("group_axis", 1);
   const auto source = As<ir::TileType>(op->args_[0]->GetType());
-  const auto algorithm = op->GetKwarg<std::string>("quant_scale_alg", "ocp");
-  const auto geometry = ir::GetMxQuantGeometry(source, group_axis, algorithm,
-                                               op->GetKwarg<bool>("canonical_axis1", false), op->span_);
-  auto max_view = EmitMxWorkspaceView(codegen, op->args_[1], geometry.amax, "tquant_max_static");
-  auto scaling_view = EmitMxWorkspaceView(codegen, op->args_[2], geometry.scaling, "tquant_scaling_static");
+  const auto valid = ir::GetValidShape(source);
+  const int64_t rows = As<ir::ConstInt>(valid[0])->value_;
+  const int64_t cols = As<ir::ConstInt>(valid[1])->value_;
+  const int64_t pitch = group_axis == 0 ? As<ir::ConstInt>(source->shape_[1])->value_ : 0;
+  const int64_t scratch_rows = group_axis == 0 ? rows / 32 : 1;
+  const int64_t scratch_cols = group_axis == 0 ? cols : rows * (cols / 32);
+  auto max_view =
+      EmitMxWorkspaceView(codegen, op->args_[1], pitch, scratch_rows, scratch_cols, "tquant_max_static");
+  auto scaling_view =
+      EmitMxWorkspaceView(codegen, op->args_[2], pitch, scratch_rows, scratch_cols, "tquant_scaling_static");
   auto dst_view = EmitStaticValidTileView(codegen, outs[0].var, "tquant_dst_static");
   auto scale_view = EmitStaticValidTileView(codegen, outs[1].var, "tquant_exp_static");
 
@@ -1506,7 +1509,7 @@ static std::string MakeTQuantMxCodegenPTO(const CallPtr& op, codegen::CodegenBas
       << ", " << scaling_view.type << ") {quant_type = #pto<quant_type "
       << (dtype == DataType::FP4E2M1X2 ? "MXFP4_E2M1" : "MXFP8") << ">, grpAxis = #pto<mx_group_axis axis"
       << group_axis << ">";
-  if (algorithm == "nv") {
+  if (op->GetKwarg<std::string>("quant_scale_alg", "ocp") == "nv") {
     oss << ", quantScaleAlg = #pto<quant_scale_alg nv>";
   }
   if (op->GetKwarg<bool>("interleave", false)) oss << ", interleave = true";
