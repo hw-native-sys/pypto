@@ -89,6 +89,9 @@ ir::TileView BuildAscendCrossCoreTransferView(const AscendCrossCoreSpec& /*spec*
     case ir::MemorySpace::Mat:
       // A2/A3 GM->Mat loads require NZ. A5 V2C inserts Vec tiles into the Mat FIFO with
       // TINSERT_IMPL<TInsertMode::NZ>; Mat->Right converts to ZN later on the AIC.
+      // Compact L0 pitch belongs to the final Mat -> Left/Right move. The
+      // intermediate Vec carrier and Mat FIFO use the full physical box.
+      if (result.compact == ir::CompactMode::normal) result.compact = ir::CompactMode::null;
       result.blayout = ir::TileLayout::col_major;
       result.slayout = ir::TileLayout::row_major;
       return result;

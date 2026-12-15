@@ -134,6 +134,7 @@ class TestMakeCacheKey:
         runtime=passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER,
         enable_buffer_ir=False,
         enable_software_pipeline=False,
+        enable_fixpipe_store_cast=False,
     ):
         return make_cache_key(
             source_hash=source_hash,
@@ -152,6 +153,7 @@ class TestMakeCacheKey:
             runtime=runtime,
             enable_buffer_ir=enable_buffer_ir,
             enable_software_pipeline=enable_software_pipeline,
+            enable_fixpipe_store_cast=enable_fixpipe_store_cast,
         )
 
     def test_basic_key_structure(self):
@@ -528,6 +530,18 @@ class TestMakeCacheKey:
         )
         assert current != legacy
         assert _specialization_digest(current) != _specialization_digest(legacy)
+
+    def test_fixpipe_store_cast_splits_key(self):
+        off = self._make_key(platform="a5")
+        on = self._make_key(platform="a5", enable_fixpipe_store_cast=True)
+        assert off != on
+        assert _specialization_digest(off) != _specialization_digest(on)
+
+    def test_fixpipe_preserves_legacy_positional_spill_option(self):
+        args = ("hash", [], {}, {}, set(), "a5", None, None, False, True, None, False, None, ())
+        runtime = passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER
+        legacy = make_cache_key(*args, runtime, True, False, False)
+        assert legacy == make_cache_key("hash", [], {}, {}, set(), platform="a5", allow_reg_spill=False)
 
     def test_software_pipeline_splits_key(self):
         assert self._make_key() != self._make_key(enable_software_pipeline=True)

@@ -44,6 +44,7 @@
 #include "pypto/ir/transforms/utils/tensor_view_semantics.h"
 #include "pypto/ir/type.h"
 #include "pypto/ir/type_inference.h"
+#include "src/ir/op/tile_ops/cube_operand_view.h"
 
 namespace pypto {
 namespace ir {
@@ -933,7 +934,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
   // destination buffer's boxing granularity; the Vec-to-Vec MX-scale reorder
   // below is the one exception because it must keep the 32-byte scale boxes.
   // See
-  // docs/en/dev/ir/05-operators.md "Result view of tile.move".
+  // docs/en/dev/ir/05-tensor-tile-ops.md "Result view of tile.move".
   const auto dst_layout = tile_view_semantics::GetImplicitTileLayout(input_shape, space);
   const bool destination_dictates_layout =
       dst_layout != tile_view_semantics::GetImplicitTileLayout(input_shape, std::nullopt);
@@ -1102,6 +1103,7 @@ TypePtr DeduceTileMoveType(const std::vector<ExprPtr>& args,
     }
   }
 
+  StampCubeOperandCompact(tile_view, space, output_shape);
   // Stamp memory_space_ for every destination so the view is canonicalized once,
   // against the space it is actually a view of (same contract as tile.load).
   return std::make_shared<TileType>(output_shape, out_dtype, std::nullopt, tile_view, space);
@@ -1205,8 +1207,8 @@ TypePtr DeduceTileCreateTileType(const std::vector<ExprPtr>& args,
       << "The operator " << op_name
       << " supports flat_layout=true only for target_memory=Mat (L1) without transpose";
   // Compact is a fractal-pitch property of an accumulator. Left/Right get theirs
-  // from the partial `tile.extract` that fills them, so `tile.create` only ever
-  // needs to declare it for L0C.
+  // from the transfer that fills them, so `tile.create` only needs to declare
+  // it for L0C.
   CHECK(!compact_layout || target_memory_opt == MemorySpace::Acc)
       << "The operator " << op_name
       << " supports compact=true only for target_memory=Acc (L0C), which is the only space whose "

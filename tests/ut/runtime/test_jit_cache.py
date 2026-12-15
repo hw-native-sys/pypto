@@ -356,9 +356,15 @@ class TestResolveCompileRequestEnvPolicy:
 
 @pytest.mark.parametrize("allow_reg_spill", [False, True])
 @pytest.mark.parametrize("sync_strategy", [passes.AutoSyncStrategy.EVENT, passes.AutoSyncStrategy.BUFID])
-def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy):
+@pytest.mark.parametrize("fold_store", [False, True])
+def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy, fold_store):
     """The shared boundary retains newer A5 options and physical runtime identity."""
-    with passes.PassContext([], runtime=RuntimeKind.HOST_BUILD_GRAPH, sync_strategy=sync_strategy):
+    with passes.PassContext(
+        [],
+        runtime=RuntimeKind.HOST_BUILD_GRAPH,
+        sync_strategy=sync_strategy,
+        enable_fixpipe_store_cast=fold_store,
+    ):
         config = RunConfig(platform="a5sim", allow_reg_spill=allow_reg_spill)
         identity = run_config_compile_identity(config)
         key = make_cache_key(
@@ -374,6 +380,7 @@ def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy)
             emit_source_loc=resolve_compile_request(config)[0]["emit_source_loc"],
             allow_reg_spill=allow_reg_spill,
             sync_strategy=sync_strategy,
+            enable_fixpipe_store_cast=fold_store,
         )
     assert key.compile_opts is not None
     ast_shared = tuple(
@@ -385,6 +392,7 @@ def test_modern_compile_dimensions_match_ast_key(allow_reg_spill, sync_strategy)
     assert ("gather_compare_scratch_version", 2) in identity
     assert ("allow_reg_spill", allow_reg_spill) in identity
     assert ("sync_strategy", sync_strategy.name.lower()) in identity
+    assert (("enable_fixpipe_store_cast", True) in identity) == fold_store
 
 
 def test_shared_identity_rejects_the_same_context_conflict_as_compilation():

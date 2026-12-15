@@ -12,7 +12,8 @@ the conditions under which optional or backend-dependent passes run.
 - `00` is the pass manager overview.
 - `01`–`89` are reserved for pipeline pass pages, ordered by the default pipeline.
   Optional passes are identified in their entries and individual pages. The
-  passes in the initial lowering group share label `01`.
+  passes in the initial lowering group share label `01`. Slice canonicalization
+  and the optional store fold share label `21`.
 - `90` and above are reserved for utility passes and infrastructure. Utility
   passes that run at multiple positions are documented together rather than
   receiving a page number for every invocation.
@@ -57,6 +58,7 @@ Keep the English and Chinese documentation synchronized.
 | 19 | [LegalizeTileCast](19-legalize_tile_cast.md) | Expands `tile.cast` pairs the ISA cannot emit as one instruction into the shortest native chain |
 | 20 | [AutoTileMatmulL0](20-auto_tile_matmul_l0.md) | Picks an L0 tile shape `(m, n, k)` from the backend's L0 capacities and tiles matmuls to it |
 | 21 | [CanonicalizeTileSlice](21-canonicalize_tile_slice.md) | Lowers `tile.slice` into the canonical `tile.extract` form |
+| 21 | [FoldFixpipeStoreCast](21-fold_fixpipe_store_cast.md) | Optionally fold terminal BF16 casts into Ascend950 Acc stores |
 | 22 | [InferTileMemorySpace](22-infer_tile_memory_space.md) | Infers the on-chip `MemorySpace` of every tile and inserts `tile.move` to legalize mismatches |
 | 23 | [InsertMxScaleAddr](23-insert_mx_scale_addr.md) | Inserts `tile.tget_scale_addr` before MX matmul consumers after memory spaces are resolved |
 | 24 | [ResolveBackendOpLayouts](24-resolve_backend_op_layouts.md) | Repairs backend-required tile layouts for elementwise ops |

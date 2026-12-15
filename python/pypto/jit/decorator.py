@@ -89,6 +89,9 @@ from pypto.runtime.jit_cache import (
     resolve_enable_buffer_ir as _resolve_enable_buffer_ir,
 )
 from pypto.runtime.jit_cache import (
+    resolve_enable_fixpipe_store_cast as _resolve_enable_fixpipe_store_cast,
+)
+from pypto.runtime.jit_cache import (
     resolve_enable_pypto_l0c_double_buffer as _resolve_enable_pypto_l0c_double_buffer,
 )
 from pypto.runtime.jit_cache import (
@@ -1240,6 +1243,7 @@ class JITFunction:
             emit_source_loc=compile_kwargs["emit_source_loc"],
             memory_planner=compile_kwargs.get("memory_planner", _resolve_memory_planner(None)),
             enable_pypto_l0c_double_buffer=_resolve_enable_pypto_l0c_double_buffer(),
+            enable_fixpipe_store_cast=_resolve_enable_fixpipe_store_cast(),
             enable_buffer_ir=_resolve_enable_buffer_ir(compile_kwargs.get("enable_software_pipeline")),
             enable_software_pipeline=_resolve_enable_software_pipeline(
                 compile_kwargs.get("enable_software_pipeline")

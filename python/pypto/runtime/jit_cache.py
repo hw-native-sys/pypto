@@ -119,6 +119,12 @@ def resolve_enable_software_pipeline(explicit: bool | None = None) -> bool:
     return ctx.get_enable_software_pipeline() if ctx is not None else False
 
 
+def resolve_enable_fixpipe_store_cast() -> bool:
+    """Mirror the active pass context when identifying compiled artifacts."""
+    ctx = _passes.PassContext.current()
+    return ctx.get_enable_fixpipe_store_cast() if ctx is not None else False
+
+
 def resolve_enable_pypto_l0c_double_buffer() -> bool:
     """Resolve the stored legacy dbC flag for the compatibility cache key.
 
@@ -205,7 +211,7 @@ def resolve_compile_request(run_config: "RunConfig | CompileOptions | None") -> 
     return kwargs, bypass
 
 
-def compile_option_identity(
+def compile_option_identity(  # noqa: PLR0913 — one field per compilation option
     *,
     analyze_auto_scopes_for_deps: bool,
     memory_planner: _passes.MemoryPlanner | None,
@@ -217,6 +223,7 @@ def compile_option_identity(
     platform: str | None = None,
     allow_reg_spill: bool = True,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
+    enable_fixpipe_store_cast: bool = False,
 ) -> tuple[Any, ...]:
     """Name the resolved options that change a compiled artifact.
 
@@ -242,6 +249,8 @@ def compile_option_identity(
         ("gather_compare_scratch_version", 2),
         ("enable_software_pipeline", enable_software_pipeline),
         ("allow_reg_spill", allow_reg_spill),
+        # Preserve existing keys for the default pipeline.
+        *((("enable_fixpipe_store_cast", True),) if enable_fixpipe_store_cast else ()),
     )
 
 
@@ -274,6 +283,7 @@ def run_config_compile_identity(run_config: "RunConfig | CompileOptions | None")
             platform=platform,
             allow_reg_spill=kwargs["allow_reg_spill"],
             sync_strategy=sync_strategy,
+            enable_fixpipe_store_cast=resolve_enable_fixpipe_store_cast(),
         ),
     )
 
@@ -285,6 +295,7 @@ __all__ = [
     "freeze_config_value",
     "resolve_compile_request",
     "resolve_enable_buffer_ir",
+    "resolve_enable_fixpipe_store_cast",
     "resolve_enable_pypto_l0c_double_buffer",
     "resolve_enable_software_pipeline",
     "resolve_memory_planner",

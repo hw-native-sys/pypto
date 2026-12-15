@@ -6806,6 +6806,28 @@ class TestTileMoveOp:
         return ir.Var("t_src", ir.TileType([16, 64], DataType.FP32, None, None, space), ir.Span.unknown())
 
     @pytest.mark.parametrize(
+        ("destination", "valid", "compact"),
+        [
+            (ir.MemorySpace.Left, [17, 96], True),
+            (ir.MemorySpace.Right, [80, 33], True),
+            (ir.MemorySpace.Left, [80, 96], False),
+            (ir.MemorySpace.Right, [80, 96], False),
+            (ir.MemorySpace.Vec, [17, 96], False),
+        ],
+    )
+    def test_move_infers_operand_pitch(self, destination, valid, compact):
+        source = ir.TileType(
+            [80, 96], DataType.BF16, tile_view=ir.TileView(valid_shape=valid), memory_space=ir.MemorySpace.Mat
+        )
+        x = ir.Var("x", source, ir.Span.unknown())
+        result = tile.move(x, target_memory=destination).type
+        assert isinstance(result, ir.TileType)
+        assert _valid_of(result) == valid
+        assert result.get_effective_tile_view().compact == (
+            ir.CompactMode.normal if compact else ir.CompactMode.null
+        )
+
+    @pytest.mark.parametrize(
         ("space", "expected_fractal"),
         [
             (ir.MemorySpace.Vec, 512),

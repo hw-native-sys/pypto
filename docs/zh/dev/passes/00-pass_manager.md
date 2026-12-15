@@ -134,6 +134,7 @@ struct PassProperties {
 | LegalizeTileCast | — | — | — |
 | AutoTileMatmulL0 | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | CanonicalizeTileSlice | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
+| FoldFixpipeStoreCast | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | SSAForm, SplitIncoreOrch, IncoreTileOps, TileOps2D, NormalizedStmtStructure | — |
 | InferTileMemorySpace | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure | SSAForm, TileMemoryInferred, NormalizedStmtStructure, AivSplitValid, AccToGmStoreValid | AivSplitValid |
 | InsertMxScaleAddr | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | SSAForm, IncoreTileOps, SplitIncoreOrch, NormalizedStmtStructure, TileMemoryInferred | — |
 | ResolveBackendOpLayouts | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D | SSAForm, IncoreTileOps, SplitIncoreOrch, TileOps2D, NormalizedStmtStructure | — |
@@ -504,7 +505,7 @@ TMR 的 Graph 函数体随后交给 `InlineFunctions`，HBG 的 Graph 保留给�
 4. [`LegalizeMxScaleTensorViews`](18-block_mx_scale_tensor_views.md)
 5. [`LegalizeTileCast`](19-legalize_tile_cast.md)（把目标 ISA 无法用单条 `pto.tcvt` 表达的 `tile.cast` 展开为原生 cast 链）
 6. [`AutoTileMatmulL0`](20-auto_tile_matmul_l0.md)
-7. [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)
+7. [`CanonicalizeTileSlice`](21-canonicalize_tile_slice.md)，启用 `PassContext([], enable_fixpipe_store_cast=True)` 时随后运行 [`FoldFixpipeStoreCast`](21-fold_fixpipe_store_cast.md)（仅对 Ascend950 生效）
 8. `InferTileMemorySpace`
 9. [`InsertMxScaleAddr`](23-insert_mx_scale_addr.md)（Ascend950 MX 路径；在内存空间解析后插入内部 scale 地址绑定）
 10. [`ResolveBackendOpLayouts`](24-resolve_backend_op_layouts.md)（pass 内部已自动归一化语句结构）

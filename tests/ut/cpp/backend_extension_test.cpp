@@ -222,6 +222,13 @@ void TestCrossCore(const pypto::backend::Backend& backend, bool is_910) {
     assert(view.slayout == (space == MemorySpace::Vec ? original.slayout : TileLayout::row_major));
     assert(view.fractal == original.fractal);
   }
+  // The L0 pitch is local to the operand, even for a partial V2C transfer.
+  original.compact = pypto::ir::CompactMode::normal;
+  for (const auto space : {MemorySpace::Left, MemorySpace::Right}) {
+    const auto carrier = pypto::backend::BuildAscendCrossCoreTransferView(cc, space, original);
+    assert(carrier.compact == pypto::ir::CompactMode::null);
+    assert(original.compact == pypto::ir::CompactMode::normal);
+  }
 }
 
 void TestOptionalExtensions(const pypto::backend::Backend& backend, bool is_910) {

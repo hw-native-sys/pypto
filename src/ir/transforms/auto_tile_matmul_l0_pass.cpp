@@ -2110,22 +2110,7 @@ bool CastFoldableToFixpipeMat(const CallPtr& cast, const TileTypePtr& src_ty, Da
   if (!cast || !src_ty) return false;
   if (src_ty->dtype_ != DataType::FP32) return false;
   if (dst_dtype != DataType::BF16 && dst_dtype != DataType::FP16) return false;
-  // ``tile.cast`` "mode" (see src/ir/op/tile_ops/unary.cpp): NONE(0), RINT(1),
-  // ROUND(2), FLOOR(3), CEIL(4), TRUNC(5), ODD(6).  FIXPIPE's fixed narrowing is
-  // round-half-to-even == RINT; only that mode matches.  A missing "mode" defaults
-  // to the frontend's ROUND (ties away) — not foldable.
-  constexpr int kRoundRint = 1;
-  constexpr int kRoundRound = 2;
-  const int mode = cast->GetKwarg<int>("mode", kRoundRound);
-  if (mode != kRoundRint) return false;
-  // `pto.tinsert` carries no `satmode` either, so FIXPIPE cannot reproduce a cast
-  // that asked for a specific destination saturation: folding one would make
-  // `saturation_mode="on"` and `"off"` compile to the same instruction even though
-  // the API defines different finite-overflow results for them. A float
-  // destination has no default saturation, so an *absent* effective mode is the
-  // "did not ask" case and stays foldable; anything else keeps the Vector
-  // `pto.tcvt`, which is the only path that honors the request.
-  return !GetSaturationMode(cast).has_value();
+  return IsImplicitSaturationRintCast(cast);
 }
 
 /// Scope-local consumer facts shared by selection and rewriting. Classify

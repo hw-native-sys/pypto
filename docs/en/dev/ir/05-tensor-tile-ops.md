@@ -269,6 +269,7 @@ The deduced result `TileView` splits by field:
 | `blayout` / `slayout` | The **destination** space's implicit layout wherever it has one of its own (`Mat`, `Acc`, `Left`, `Right`, `LeftScale`, `RightScale`); for the flat spaces (`Vec`, `Bias`, …) the source tile's effective layout carries over. A `blayout` / `slayout` kwarg overrides either |
 | `fractal` | The **destination** space's boxing granularity: `Acc` (L0C, NZ-boxed) is 1024, MX scale tiles are 32, everything else 512. A byte-valued MX-scale Vec-to-Vec reorder or Vec-to-Mat cross-core staging move is the narrow exception: it preserves the source's 32-byte scale boxes |
 | `valid_shape` / `pad` | Carried over from the source |
+| `compact` | A partial transfer to `Left` or `Right` uses `normal` so the operand pitch matches the valid matrix extent. This is the same rule as `tile.extract`. Full operands and the intermediate Vec and Mat transfer tiles retain the default pitch. |
 | `stride` / `start_offset` | Dropped — the destination is a dense buffer |
 
 The layout comes from the destination because it describes how that buffer is

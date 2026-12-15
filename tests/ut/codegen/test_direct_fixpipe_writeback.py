@@ -9,6 +9,7 @@
 import subprocess
 from textwrap import indent
 
+import numpy as np
 import pypto
 import pypto.language as pl
 import pytest
@@ -17,6 +18,9 @@ from pypto.backend._ptoas_locate import find_ptoas_binary
 from pypto.ir.pass_manager import OptimizationStrategy, PassManager
 from pypto.language.diagnostics import InvalidOperationError
 from pypto.pypto_core import passes
+
+from tests.benchmarks import a5_fixpipe_store_cast as probe
+from tests.benchmarks import a5_fixpipe_valid_rows as masked
 
 
 @pytest.fixture(autouse=True)
@@ -54,6 +58,173 @@ def compile_native(tmp_path, mlir, *, output_name="writeback.cpp", planner=passe
         text=True,
     )
     return output
+
+
+@pytest.mark.parametrize("arm", probe.ARMS)
+def test_two_window_store_cast_routes(tmp_path, arm):
+    with passes.PassContext([], enable_fixpipe_store_cast=arm == "fold"):
+        ir.compile(
+            probe.program(arm),
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = (tmp_path / "kernels").rglob("windows.pto")
+    text = pto.read_text()
+    stores = [line for line in text.splitlines() if "pto.tstore " in line]
+    assert len(stores) == 2
+    destination = "f32" if arm == "fp32" else "bf16"
+    for store in stores:
+        source, output = store.split("outs(")
+        assert ("loc=vec, dtype=bf16" if arm == "vector" else "loc=acc, dtype=f32") in source
+        assert f"16x32x{destination}" in output
+    count = 2 if arm == "vector" else 0
+    assert text.count("pto.tpush_to_aiv(") == text.count("pto.tcvt ") == count
+    assert text.count("round_mode RINT") == text.count("saturation_mode OFF") == count
+
+
+@pytest.mark.parametrize("case", masked.CASES)
+@pytest.mark.parametrize("arm", masked.ARMS)
+def test_valid_rows_apply_to_stored_tile(tmp_path, case, arm):
+    with passes.PassContext([], enable_fixpipe_store_cast=arm == "fold"):
+        ir.compile(
+            masked.program(case),
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = (tmp_path / "kernels").rglob("valid_rows.pto")
+    text = pto.read_text()
+    masked.check_writeback(text, arm)
+    for space in ("left", "acc"):
+        (alloc,) = (
+            line for line in text.splitlines() if "pto.alloc_tile " in line and f"loc={space}," in line
+        )
+        assert ("compact=1" in alloc) == (case == "compact")
+
+
+def test_store_cast_keeps_vector_when_store_result_is_read(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.InCore)
+        def readback(
+            self,
+            a: pl.Tensor[[32, 64], pl.BF16],
+            b: pl.Tensor[[64, 64], pl.BF16],
+            y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+            z: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+        ):
+            lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+            rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+            product = pl.tile.matmul(lhs, rhs)
+            value = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+            written = pl.tile.store(value, [0, 0], y)
+            data = pl.tile.load(written, [0, 0], [32, 64], target_memory=pl.Mem.Vec)
+            doubled = pl.tile.add(data, data)
+            _ = pl.tile.store(doubled, [0, 0], z)
+
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        ir.compile(
+            Program,
+            output_dir=str(tmp_path),
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = (tmp_path / "kernels").rglob("readback.pto")
+    assert "pto.tcvt " in pto.read_text()
+
+
+@pytest.mark.parametrize(
+    ("index_source", "setup", "source", "offset"),
+    [
+        ("vec", "", "value", "row"),
+        ("acc", "", "value", "row"),
+        ("vec", "position = row * 2", "value", "position"),
+        ("vec", "valid = pl.tile.set_validshape(value, count, 64)", "valid", "0"),
+    ],
+)
+def test_store_cast_keeps_vector_for_vector_scalar_inputs(tmp_path, index_source, setup, source, offset):
+    # A tile.read on an Acc result becomes a Vector read during memory inference.
+    index_args = "idx: pl.Tensor[[1, 16], pl.INT32]"
+    indices = "indices = pl.tile.load(idx, [0, 0], [1, 16], target_memory=pl.Mem.Vec)"
+    if index_source == "acc":
+        index_args = "qx: pl.Tensor[[32, 64], pl.INT8], qy: pl.Tensor[[64, 64], pl.INT8]"
+        indices = """left = pl.tile.load(qx, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        right = pl.tile.load(qy, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        indices = pl.tile.matmul(left, right)"""
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def position_store(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+                       {index_args}, y: pl.Out[pl.Tensor[[64, 64], pl.BF16]]
+                       ) -> pl.Tensor[[64, 64], pl.BF16]:
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        {indices}
+        row = pl.tile.read(indices, [0, 0])
+        count = pl.cast(row, pl.INDEX)
+        value = pl.tile.cast(acc, target_type=pl.BF16, mode="rint")
+        {setup}
+        result = pl.tile.store({source}, [{offset}, 0], y)
+        return result
+""")
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        ir.compile(
+            program,
+            output_dir=str(tmp_path),
+            strategy=OptimizationStrategy.Default,
+            backend_type=backend.BackendType.Ascend950,
+            skip_ptoas=True,
+            dump_passes=False,
+        )
+    (pto,) = (tmp_path / "kernels").rglob("position_store.pto")
+    assert "pto.tcvt " in pto.read_text()
+
+
+def test_store_cast_reference_and_negative_controls(tmp_path):
+    probe.freeze(tmp_path)
+    with np.load(tmp_path / "fixture.npz") as data:
+        ideal, expected = data["ideal"], data["expected"]
+    assert ideal[0, :6].tolist() == [0x3F807FFF, 0x3F808000, 0x3F808001, 0x3F817FFF, 0x3F818000, 0x3F818001]
+    assert expected[0, :6].tolist() == [0x3F80, 0x3F80, 0x3F81, 0x3F81, 0x3F82, 0x3F82]
+    assert expected[0, 7:11].tolist() == [0x7F7F, 0x7F80, 0x7F80, 0x7F80]
+    assert expected[0, 11:16].tolist() == [0, 0, 0, 1, 0x80]
+    assert expected[0, 32:51].tolist() == (expected[0, :19] | 0x8000).tolist()
+    for arm in probe.ARMS:
+        outputs = probe.initial(arm)
+        outputs[:, probe.GUARD : -probe.GUARD] = np.split(ideal if arm == "fp32" else expected, 2, axis=1)
+        np.save(tmp_path / f"{arm}.npy", outputs)
+    probe.check(tmp_path)
+
+    # Keep the guards in place to prove that payload comparison catches a window swap.
+    path = tmp_path / "store.npy"
+    original = np.load(path)
+    for fault in ("swap", "guard", "last_row"):
+        corrupt = original.copy()
+        if fault == "swap":
+            corrupt[:, probe.GUARD : -probe.GUARD] = original[::-1, probe.GUARD : -probe.GUARD]
+        elif fault == "guard":
+            corrupt[1, -1, 0] ^= 1
+        else:
+            corrupt[0, -probe.GUARD - 1, 0] ^= 1
+        np.save(path, corrupt)
+        with pytest.raises(AssertionError):
+            probe.check(tmp_path)
+
+    # A shared error can satisfy route equality and the captured FP32 oracle.
+    np.save(path, original)
+    for arm in probe.ARMS:
+        path = tmp_path / f"{arm}.npy"
+        corrupt = np.load(path)
+        corrupt[0, probe.GUARD, 11] = 0x3F800000 if arm == "fp32" else 0x3F80
+        np.save(path, corrupt)
+    with pytest.raises(AssertionError):
+        probe.check(tmp_path)
 
 
 def test_direct_pv_writeback(tmp_path):

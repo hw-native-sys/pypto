@@ -1,0 +1,347 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Legality and placement of the opt-in Ascend950 GM writeback fold."""
+
+import pypto.language as pl
+import pytest
+from pypto import backend, ir, passes
+
+from tests.benchmarks import a5_fixpipe_store_cast as probe
+from tests.benchmarks import a5_fixpipe_valid_rows as masked
+
+
+@pytest.fixture(autouse=True)
+def target(request):
+    backend.reset_for_testing()
+    backend.set_backend_type(getattr(request, "param", backend.BackendType.Ascend950))
+    yield
+    backend.reset_for_testing()
+
+
+def _canonical(arm):
+    return _before_fold(probe.program(arm))
+
+
+def _before_fold(program):
+    for step in ir.PassManager.get_strategy().passes:
+        program = step(program)
+        if step.get_name() == "CanonicalizeTileSlice":
+            return program
+    pytest.fail("Missing slice canonicalization")
+
+
+def _statements(program: ir.Program, name: str):
+    func = program.get_function(name)
+    assert func is not None and isinstance(func.body, ir.SeqStmts)
+    return func.body.stmts
+
+
+def test_fold_two_windows_and_preserve_properties():
+    before = _canonical("vector")
+    expected = _canonical("store")
+    fold = passes.fold_fixpipe_store_cast()
+    assert fold.get_required_properties() == passes.canonicalize_tile_slice().get_produced_properties()
+    assert fold.get_required_properties() == fold.get_produced_properties()
+    assert fold.get_invalidated_properties().empty()
+    after = fold(before)
+    ir.assert_structural_equal(after, expected)
+    ir.assert_structural_equal(fold(after), after)
+    old_body = _statements(before, "windows")
+    new_body = _statements(after, "windows")
+    for old, new in zip(old_body[-5::3], new_body[-4::2], strict=True):
+        assert isinstance(old, ir.AssignStmt) and isinstance(new, ir.AssignStmt)
+        assert isinstance(old.value, ir.Call) and isinstance(new.value, ir.Call)
+        assert new.var is old.var
+        assert new.value.args[1] is old.value.args[1]
+        assert new.value.args[2] is old.value.args[2]
+        assert new.span is old.span or str(new.span) == str(old.span)
+
+
+def test_scoped_pipeline():
+    baseline = ir.PassManager.get_strategy().pass_names
+    assert "FoldFixpipeStoreCast" not in baseline
+    with passes.PassContext([], enable_fixpipe_store_cast=True):
+        manager = ir.PassManager.get_strategy()
+        pos = baseline.index("InferTileMemorySpace")
+        assert baseline[pos - 1] == "CanonicalizeTileSlice"
+        assert manager.pass_names == baseline[:pos] + ["FoldFixpipeStoreCast"] + baseline[pos:]
+        with passes.PassContext([]):
+            assert ir.PassManager.get_strategy().pass_names == baseline
+    with pytest.raises(RuntimeError, match="enable_fixpipe_store_cast"):
+        manager.run_passes(probe.program("vector"))
+
+
+@pytest.mark.parametrize("target", [backend.BackendType.Ascend910], indirect=True)
+def test_a2a3_keeps_vector():
+    before = _canonical("vector")
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+def _epilogue(
+    *,
+    cast=', mode="rint"',
+    store="",
+    window="",
+    col=16,
+    extra="",
+    rows=32,
+    second="v",
+    layout="",
+    row=0,
+    destination="y",
+):
+    # Keep the first site fixed while varying a second store in the same block.
+    return pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               x: pl.Out[pl.Tensor[[32, 16], pl.BF16]], y: pl.Out[pl.Tensor[[{rows}, 16], pl.BF16{layout}]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        first = pl.tile.slice(acc, [32, 16], [0, 0])
+        u = pl.tile.cast(first, target_type=pl.BF16, mode="rint")
+        out1 = pl.tile.store(u, [0, 0], x)
+        last = pl.tile.slice(acc, [32, 16], [0, {col}]{window})
+        v = pl.tile.cast(last, target_type=pl.BF16{cast})
+        {extra}
+        out2 = pl.tile.store({second}, [{row}, 0], {destination}{store})
+""")
+
+
+def test_other_geometry():
+    before = _epilogue(store=', attrs={"test": 1}')
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert ir.python_print(after).count("tile.cast(") == 0
+    assert ir.python_print(after).count("tile.store(") == 2
+    last = _statements(after, "kernel")[-1]
+    assert isinstance(last, ir.AssignStmt) and isinstance(last.value, ir.Call)
+    assert last.value.attrs["test"] == 1
+
+
+def test_store_origin_and_unused_rows_do_not_affect_legality():
+    before = _epilogue(rows=47, row=1)
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert "tile.cast(" not in ir.python_print(after)
+    old = _statements(before, "kernel")[-1]
+    new = _statements(after, "kernel")[-1]
+    assert isinstance(old, ir.AssignStmt) and isinstance(new, ir.AssignStmt)
+    assert isinstance(old.value, ir.Call) and isinstance(new.value, ir.Call)
+    assert old.value.args[1] is new.value.args[1]
+
+
+@pytest.mark.parametrize(("m", "n"), [(16, 256), (32, 48), (80, 32)])
+def test_whole_loop_product_with_dynamic_rows_and_column_offset(m, n):
+    rows = pl.dynamic("rows")
+
+    @pl.jit
+    def projection(
+        a: pl.Tensor[[rows, 256], pl.BF16],
+        b: pl.Tensor[[256, 2 * n], pl.BF16],
+        y: pl.Out[pl.Tensor[[rows, 2 * n], pl.BF16]],
+    ):
+        for block in pl.spmd(pl.tensor.dim(a, 0) // m * 2, name_hint="projection_block"):
+            row = block // 2 * m
+            col = block % 2 * n
+            acc = pl.create_tensor([m, n], dtype=pl.FP32)
+            for k in pl.pipeline(2, stage=2):
+                start = k * 128
+                acc = pl.matmul_acc(
+                    acc,
+                    a[row : row + m, start : start + 128],
+                    b[start : start + 128, col : col + n],
+                    init_cond=(k == 0),
+                )
+            y[row : row + m, col : col + n] = pl.cast(acc, pl.BF16, mode="rint")
+        return y
+
+    before = _before_fold(projection.specialize())
+    fold = passes.fold_fixpipe_store_cast()
+    after = fold(before)
+    assert ir.python_print(before).count("tile.cast(") == 1
+    assert "tile.cast(" not in ir.python_print(after)
+    ir.assert_structural_equal(fold(after), after)
+    ir.verify_structural_bindings(after)
+    old = _statements(before, "projection_block")
+    new = _statements(after, "projection_block")
+    store = next(
+        s
+        for s in new
+        if isinstance(s, ir.AssignStmt)
+        and isinstance(s.value, ir.Call)
+        and s.value.op.name == ir.get_op("tile.store").name
+    )
+    previous = next(s for s in old if isinstance(s, ir.AssignStmt) and s.var is store.var)
+    assert isinstance(previous.value, ir.Call) and isinstance(store.value, ir.Call)
+    assert store.value.args[1] is previous.value.args[1]
+    assert store.value.args[2] is previous.value.args[2]
+    inferred = passes.infer_tile_memory_space()(after)
+    assert "pl.Mem.Vec" not in ir.python_print(inferred)
+    ir.verify_structural_bindings(inferred)
+
+
+@pytest.mark.parametrize(("width", "col", "folded"), [(96, 32, True), (80, 16, True), (65, 0, False)])
+def test_whole_product_respects_nd_width(width, col, folded):
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[32, {width}], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        v = pl.tile.cast(acc, target_type=pl.BF16, mode="rint")
+        out = pl.tile.store(v, [0, {col}], y)
+""")
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert ("tile.cast(" not in ir.python_print(after)) == folded
+    if not folded:
+        ir.assert_structural_equal(after, before)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"cast": ""},
+        {"cast": ', mode="floor"'},
+        {"cast": ', mode="rint", saturation_mode="off"'},
+        {"cast": ', mode="rint", saturation_mode="on"'},
+        {"window": ", valid_shape=[31, 16]"},
+        {"col": 1},
+        {"layout": ", pl.NZ"},
+        {"layout": ", pl.TensorView(stride=[32, 1])"},
+        {"store": ", cache=pl.CachePolicy.NORMAL_FIRST_VICTIM"},
+        {"store": ", atomic=pl.AtomicType.Add"},
+        {"extra": "other = pl.tile.add(v, v)"},
+        {"extra": "alias = pl.tile.set_validshape(acc, 16, 64)"},
+        {"extra": "vv = pl.tile.set_validshape(v, 31, 16)", "second": "vv"},
+        {"extra": "sent = pl.tile.move(last, target_memory=pl.Mem.Vec)"},
+    ],
+)
+def test_ineligible_store_does_not_block_an_independent_output(kwargs):
+    before = _epilogue(**kwargs)
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert ir.python_print(after).count("tile.cast(") == 1
+    assert _statements(before, "kernel")[-1] is _statements(after, "kernel")[-1]
+    ir.verify_structural_bindings(after)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"second": "u"},
+        {"destination": "out1", "cast": ', mode="floor"'},
+        {"destination": "x", "store": ", cache=pl.CachePolicy.NORMAL_FIRST_VICTIM"},
+    ],
+)
+def test_preserve_shared_values_and_ordered_writes(kwargs):
+    before = _epilogue(**kwargs)
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+def test_metadata_retains_its_operand_but_allows_other_fold():
+    before = _epilogue(store=', attrs={"dumps": [u]}')
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert ir.python_print(after).count("tile.cast(") == 1
+    body = _statements(after, "kernel")
+    first_cast, last_store = body[4], body[-1]
+    assert isinstance(first_cast, ir.AssignStmt) and isinstance(last_store, ir.AssignStmt)
+    assert isinstance(last_store.value, ir.Call)
+    assert last_store.value.attrs["dumps"][0] is first_cast.var
+    ir.verify_structural_bindings(after)
+
+
+@pytest.mark.parametrize("other_use", ["", "keep = pl.tile.add(acc, acc)"])
+def test_only_change_private_validity(other_use):
+    before = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[32, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[32, 64], pl.BF16]], rows: pl.Scalar[pl.INDEX]):
+        lhs = pl.tile.load(a, [0, 0], [32, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        {other_use}
+        product = acc
+        value = pl.tile.cast(product, target_type=pl.BF16, mode="rint")
+        alias = value
+        count = rows + 1
+        valid = pl.tile.set_validshape(alias, count, 64)
+        out = pl.tile.store(valid, [0, 0], y)
+""")
+    after = passes.fold_fixpipe_store_cast()(before)
+    if other_use:
+        ir.assert_structural_equal(after, before)
+    else:
+        assert "tile.cast(" not in ir.python_print(after)
+        assert "tile.set_validshape(" in ir.python_print(after)
+    ir.verify_structural_bindings(after)
+
+
+@pytest.mark.parametrize("case", masked.CASES)
+def test_validity_follows_accumulator_for_all_operand_types(case):
+    before = _before_fold(masked.program(case))
+    fold = passes.fold_fixpipe_store_cast()
+    after = fold(before)
+    assert ir.python_print(before).count("tile.cast(") == 1
+    assert "tile.cast(" not in ir.python_print(after)
+    assert ir.python_print(after).count("tile.set_validshape(") == int(case != "compact")
+    ir.verify_structural_bindings(after)
+    ir.assert_structural_equal(after, fold(after))
+    inferred = passes.infer_tile_memory_space()(after)
+    assert "pl.Mem.Vec" not in ir.python_print(inferred)
+    ir.verify_structural_bindings(inferred)
+
+
+def test_changing_compact_pitch_keeps_vector_cast():
+    before = pl.parse_program("""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.InCore)
+    def kernel(self, a: pl.Tensor[[64, 64], pl.BF16], b: pl.Tensor[[64, 64], pl.BF16],
+               y: pl.Out[pl.Tensor[[64, 64], pl.BF16]]):
+        lhs = pl.tile.load(a, [0, 0], [64, 64], valid_shape=[33, 64], target_memory=pl.Mem.Mat)
+        rhs = pl.tile.load(b, [0, 0], [64, 64], target_memory=pl.Mem.Mat)
+        acc = pl.tile.matmul(lhs, rhs)
+        value = pl.tile.cast(acc, target_type=pl.BF16, mode="rint")
+        valid = pl.tile.set_validshape(value, 16, 64)
+        out = pl.tile.store(valid, [0, 0], y)
+""")
+    ir.assert_structural_equal(passes.fold_fixpipe_store_cast()(before), before)
+
+
+def test_dynamic_in_place_reduction():
+    @pl.jit
+    def reduce_blocks(
+        a: pl.Tensor[[32, 64], pl.FP16],
+        b: pl.Tensor[[64, 64], pl.FP16],
+        y: pl.Out[pl.Tensor[[32, 64], pl.BF16]],
+        steps: pl.Scalar[pl.INDEX],
+    ):
+        for block in pl.spmd(1, name_hint="dynamic_reduction"):
+            acc = pl.create_tensor([32, 64], dtype=pl.FP32)
+            for k in pl.range(steps):
+                acc = pl.matmul_acc(acc, a[block : block + 32, :], b[:, :], init_cond=(k == 0))
+            y[:, :] = pl.cast(acc, pl.BF16, mode="rint")
+        return y
+
+    before = _before_fold(reduce_blocks.specialize())
+    after = passes.fold_fixpipe_store_cast()(before)
+    assert ir.python_print(before).count("tile.cast(") == 1
+    assert "tile.cast(" not in ir.python_print(after)
+    ir.verify_structural_bindings(after)
+    ir.verify_structural_bindings(passes.infer_tile_memory_space()(after))
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v"])

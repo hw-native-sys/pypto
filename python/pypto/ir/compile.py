@@ -321,6 +321,7 @@ def _run_pass_pipeline(  # noqa: PLR0913
         buffer_ir,
         software_pipeline,
         sync_strategy=sync,
+        enable_fixpipe_store_cast=outer.get_enable_fixpipe_store_cast() if outer else False,
     )
 
     if mplan == _passes.MemoryPlanner.PTOAS:

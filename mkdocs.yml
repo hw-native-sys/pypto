@@ -334,6 +334,7 @@ nav:
           - en/dev/passes/19-legalize_tile_cast.md
           - en/dev/passes/20-auto_tile_matmul_l0.md
           - en/dev/passes/21-canonicalize_tile_slice.md
+          - en/dev/passes/21-fold_fixpipe_store_cast.md
           - en/dev/passes/22-infer_tile_memory_space.md
           - en/dev/passes/23-insert_mx_scale_addr.md
           - en/dev/passes/24-resolve_backend_op_layouts.md
