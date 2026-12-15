@@ -214,13 +214,6 @@ void EmitBuiltinWindowCollectiveDispatch(DistributedCodegen& codegen, const Call
 
 }  // namespace
 
-REGISTER_DISTRIBUTED_OP(pld_system_nranks, "pld.system.nranks") {
-  auto& dist_codegen = dynamic_cast<DistributedCodegen&>(codegen);
-  std::vector<size_t> external_args;
-  return dist_codegen.ResolveCommCtxArg(op->args_.at(0), dist_codegen.ResolveRankExpr(op), op->span_,
-                                        external_args, /*rank_count=*/true);
-}
-
 REGISTER_DISTRIBUTED_OP(pld_system_register_ccu, "pld.system.register_ccu") {
   auto& dist_codegen = dynamic_cast<DistributedCodegen&>(codegen);
   const auto callable = op->GetKwarg<std::string>("chip_callee");

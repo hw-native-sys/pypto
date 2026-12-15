@@ -2234,8 +2234,8 @@ std::string DistributedCodegen::ResolveRankExpr(const ir::CallPtr& call) const {
 }
 
 std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const std::string& rank_expr,
-                                                  const ir::Span& span, std::vector<size_t>& external_args,
-                                                  bool rank_count) const {
+                                                  const ir::Span& span,
+                                                  std::vector<size_t>& external_args) const {
   ir::ExprPtr cur = arg;
   std::unordered_set<const ir::Var*> visited;
   while (auto var = ir::As<ir::Var>(cur)) {
@@ -2253,10 +2253,8 @@ std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const 
         CHECK_SPAN(!rank_expr.empty(), span)
             << "Dispatching an external communication context requires device=";
         external_args.push_back(it->second);
-        if (rank_count) return "__domain_" + std::to_string(it->second) + "[" + rank_expr + "].domain_size";
         return "__domain_" + std::to_string(it->second) + ".device_context(" + rank_expr + ")";
       }
-      CHECK_SPAN(!rank_count, span) << "nranks requires a context bound to a communication domain";
       return SanitizeName(var->name_hint_);
     }
   }
@@ -2274,7 +2272,6 @@ std::string DistributedCodegen::ResolveCommCtxArg(const ir::ExprPtr& arg, const 
   INTERNAL_CHECK_SPAN(window_buffer.has_value(), get_ctx->span_)
       << "pld.system.get_comm_ctx host lowering requires a window-bound DistributedTensor";
   const std::string handle_var = HandleVarForScope(ScopeForWindowBuffer(*window_buffer));
-  if (rank_count) return handle_var + "[" + rank_expr + "].domain_size";
   if ((*window_buffer)->memory_source_ == "host") {
     // Use the engines provisioned on the domain; this accessor also tracks
     // scalar-only context use for the Host mapping lifetime.

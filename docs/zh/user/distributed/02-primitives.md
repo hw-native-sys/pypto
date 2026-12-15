@@ -29,9 +29,9 @@
 | ---- | ---- | ---- |
 | `world_size` | `() -> Scalar` | 分布式执行中的 rank 数量，返回 `INT64`。可在 HOST 或 CLUSTER_0 编排中调用。 |
 | `num_workers` | `() -> Scalar` | 直属 worker 数量，返回 `INT64`。可在 HOST 或 CLUSTER_0 编排中调用；完整名称为 `pld.system.num_workers`。 |
-| `get_comm_ctx` | `(dist_tensor: DT) -> Ctx` | 提升为 `CommCtx` 句柄。HOST、CHIP 编排器和 InCore 代码均可用。 |
+| `get_comm_ctx` | `(dist_tensor: DT) -> Ctx` | 提升为 `CommCtx` 句柄。host 编排器和 InCore 代码均可用。 |
 | `rank` | `(ctx: Ctx) -> Scalar` | **仅限 InCore。** 本地 rank 索引。 |
-| `nranks` | `(ctx: Ctx) -> Scalar` | CHIP 和 InCore 均可用。返回通信组的 rank 数（`CommContext::rankNum`，`INT32`）。 |
+| `nranks` | `(ctx: Ctx) -> Scalar` | **仅限 InCore。** 通信组中 rank 数量。 |
 | `notify` | `(target, peer, offsets, value, *, op) -> Call` | **仅限 InCore。** 跨 rank 信号投递。仅副作用。 |
 | `wait` | `(signal, offsets, expected, *, cmp) -> Call` | **仅限 InCore。** 跨 rank 等待。仅副作用。 |
 | `defer_wait` | `(signal, offsets, expected, *, cmp) -> Call` | **仅限专用的顶层 `pl.at(CORE_GROUP)` waiter。** 注册 `signal[offsets] >= expected` 完成条件并返回，不让 AIV 自旋；条件满足前，所在任务的 TaskId 保持未完成。 |

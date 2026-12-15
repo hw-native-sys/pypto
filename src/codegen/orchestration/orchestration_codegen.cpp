@@ -192,13 +192,11 @@ const char* ParamDirectionToRuntimeName(ParamDirection dir) {
 // Template / boilerplate generation helpers
 // ---------------------------------------------------------------------------
 
-std::string GenerateIncludes(bool include_optional, bool include_vector, bool include_graph,
-                             bool include_comm_context) {
+std::string GenerateIncludes(bool include_optional, bool include_vector, bool include_graph) {
   std::ostringstream oss;
   oss << "#include <stddef.h>\n";
   oss << "#include <stdint.h>\n";
   oss << "#include <stdio.h>\n";
-  if (include_comm_context) oss << "#include \"platform_comm/comm_context.h\"\n";
   if (include_vector) {
     oss << "#include <vector>\n";
   }
@@ -680,8 +678,7 @@ OrchestrationResult GenerateOrchestration(const ir::ProgramPtr& program, const i
   stmt_codegen.SetGraphConfigs(std::move(graph_configs));
   stmt_codegen.VisitStmt(func->body_);
 
-  oss << GenerateIncludes(false, stmt_codegen.NeedsVectorInclude(), !graph_functions.empty(),
-                          stmt_codegen.NeedsCommContextInclude());
+  oss << GenerateIncludes(false, stmt_codegen.NeedsVectorInclude(), !graph_functions.empty());
   // Bridge guards are template definitions, so emit outside the C linkage block.
   // Keep the owned source in generated orchestration, not in a temporary header.
   std::map<std::string, std::string> external_checks;

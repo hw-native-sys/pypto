@@ -119,7 +119,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   std::string ReserveSyntheticEmitName(const std::string& base_name);
 
   void SetEffectiveUses(std::unordered_set<const ir::Var*> uses);
-  [[nodiscard]] bool NeedsCommContextInclude() const { return needs_comm_context_include_; }
   [[nodiscard]] bool NeedsVectorInclude() const;
 
   void PrepareCrossScopeTaskIdHoists(const ir::StmtPtr& body);
@@ -671,7 +670,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   };
   std::unordered_map<const ir::Var*, ArrayPhiBinding> pending_array_phis_;
   std::unordered_map<const ir::Var*, DynamicTaskIdCollection> dynamic_task_id_collections_;
-  bool needs_comm_context_include_ = false;
   bool needs_vector_include_ = false;
   /// Names of mutable Tensor values declared in each generated C++ block.
   /// Tuple-output alias emission must avoid redeclaring names already declared

@@ -87,9 +87,7 @@ def _l2_kernel_of(name: str) -> str:
     return f"__builtin_all_to_all_v__{name}.cpp"
 
 
-def _build_chip_rail_program(
-    dtype_name: str = "fp32", core_num: int = 1, signal_stride: int = 1, *, nr: int = NR
-):
+def _build_chip_rail_program(dtype_name: str = "fp32", core_num: int = 1, signal_stride: int = 1):
     """CHIP/L2 rail: the collective written in a CHIP orchestration body.
 
     Identical to the HOST program below except for *where* the collective is
@@ -97,24 +95,23 @@ def _build_chip_rail_program(
     one difference is the whole point of the comparison.
 
     ``core_num`` / ``signal_stride`` choose the requested block limit and the
-    signal's per-block lane count ``S`` (the signal is ``[nr, S]``).
+    signal's per-block lane count ``S`` (the signal is ``[NR, S]``).
     """
     dtype = _dtype_of(dtype_name)
-    total = nr * MAX_RECV
-    payload_bytes = total * SIZE * dtype.get_byte()
-    i32_bytes = nr * pl.INT32.get_byte()
-    signal_bytes = nr * signal_stride * pl.INT32.get_byte()
+    payload_bytes = TOTAL * SIZE * dtype.get_byte()
+    i32_bytes = NR * pl.INT32.get_byte()
+    signal_bytes = NR * signal_stride * pl.INT32.get_byte()
 
     @pl.program
     class ChipRail:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
-            stage: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
-            data: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
-            signal: pl.InOut[pld.DistributedTensor[[nr, signal_stride], pl.INT32]],
-            counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, signal_stride], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
         ):
             pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
 
@@ -127,38 +124,37 @@ def _build_chip_rail_program(
             recv_buf = pld.alloc_window_buffer(i32_bytes)
 
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf, [total, SIZE], dtype=dtype)
-                data = pld.window(data_buf, [total, SIZE], dtype=dtype)
-                sig = pld.window(signal_buf, [nr, signal_stride], dtype=pl.INT32)
-                counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
-                recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
+                stage = pld.window(stage_buf, [TOTAL, SIZE], dtype=dtype)
+                data = pld.window(data_buf, [TOTAL, SIZE], dtype=dtype)
+                sig = pld.window(signal_buf, [NR, signal_stride], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
                 self.chip_pipeline(stage, data, sig, counts, recv, device=r)
 
     return ChipRail
 
 
-def _build_runtime_core_num_program(signal_stride: int = 8, *, nr: int = NR):
+def _build_runtime_core_num_program(signal_stride: int = 8):
     """CHIP rail with ``core_num`` as a runtime scalar rather than a literal.
 
     Same five windows as ``_build_chip_rail_program``; the only difference is
     that the block limit arrives at run time, which is what RFC #2521 O2 adds.
     """
     dtype = pl.FP32
-    total = nr * MAX_RECV
-    payload_bytes = total * SIZE * dtype.get_byte()
-    i32_bytes = nr * pl.INT32.get_byte()
-    signal_bytes = nr * signal_stride * pl.INT32.get_byte()
+    payload_bytes = TOTAL * SIZE * dtype.get_byte()
+    i32_bytes = NR * pl.INT32.get_byte()
+    signal_bytes = NR * signal_stride * pl.INT32.get_byte()
 
     @pl.program
     class RuntimeCoreNum:
         @pl.function(type=pl.FunctionType.Orchestration)
         def chip_pipeline(
             self,
-            stage: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
-            data: pl.InOut[pld.DistributedTensor[[total, SIZE], dtype]],
-            signal: pl.InOut[pld.DistributedTensor[[nr, signal_stride], pl.INT32]],
-            counts: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[nr, 1], pl.INT32]],
+            stage: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
+            data: pl.InOut[pld.DistributedTensor[[TOTAL, SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[NR, signal_stride], pl.INT32]],
+            counts: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             core_num: pl.Scalar[pl.INDEX],
         ):
             pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=core_num)
@@ -172,11 +168,11 @@ def _build_runtime_core_num_program(signal_stride: int = 8, *, nr: int = NR):
             recv_buf = pld.alloc_window_buffer(i32_bytes)
 
             for r in pl.range(pld.world_size()):
-                stage = pld.window(stage_buf, [total, SIZE], dtype=dtype)
-                data = pld.window(data_buf, [total, SIZE], dtype=dtype)
-                sig = pld.window(signal_buf, [nr, signal_stride], dtype=pl.INT32)
-                counts = pld.window(counts_buf, [nr, 1], dtype=pl.INT32)
-                recv = pld.window(recv_buf, [nr, 1], dtype=pl.INT32)
+                stage = pld.window(stage_buf, [TOTAL, SIZE], dtype=dtype)
+                data = pld.window(data_buf, [TOTAL, SIZE], dtype=dtype)
+                sig = pld.window(signal_buf, [NR, signal_stride], dtype=pl.INT32)
+                counts = pld.window(counts_buf, [NR, 1], dtype=pl.INT32)
+                recv = pld.window(recv_buf, [NR, 1], dtype=pl.INT32)
                 self.chip_pipeline(stage, data, sig, counts, recv, core_num, device=r)
 
     return RuntimeCoreNum

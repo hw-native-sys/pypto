@@ -38,7 +38,6 @@
 #include "pypto/ir/program.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/stmt.h"
-#include "pypto/ir/transforms/pass_context.h"
 #include "pypto/ir/transforms/utils/auto_name_utils.h"
 #include "pypto/ir/transforms/utils/graph_replay_invariant.h"
 #include "pypto/ir/type.h"
@@ -321,15 +320,6 @@ void OrchestrationStmtCodegen::VisitStmt_(const AssignStmtPtr& assign) {
     // ``RenderLaunchCoreNum``).
     if (IsOp(call, "system.available_cluster_count") || IsOp(call, "system.available_aiv_count")) {
       EmitIndentedLine("int32_t " + var_name + " = " + RenderAvailableCoreCount(call) + ";");
-      return;
-    }
-    if (IsOp(call, "pld.system.nranks")) {
-      const auto* ctx = PassContext::Current();
-      CHECK_SPAN(!ctx || ctx->GetRuntime() != RuntimeKind::HostBuildGraph, call->span_)
-          << "Host-side nranks requires the destination domain count from MaterializeDistTensorCtx";
-      needs_comm_context_include_ = true;
-      EmitIndentedLine("int32_t " + var_name + " = reinterpret_cast<const CommContext*>(" +
-                       GenerateExprString(call->args_.at(0)) + ")->rankNum;");
       return;
     }
     if (IsOp(call, "pld.system.get_comm_ctx")) {

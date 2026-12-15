@@ -161,8 +161,8 @@ def rank(ctx: CommCtx) -> Scalar:
 def nranks(ctx: CommCtx) -> Scalar:
     """Return the rank count of the comm group as an ``INT32`` :class:`Scalar`.
 
-    Device code reads ``CommContext::rankNum``. Host-built CHIP orchestration
-    receives the same rank count from the owning domain.
+    Codegen lowers each call site to an ``i32`` load of the runtime
+    ``CommContext::rankNum`` field.
 
     Args:
         ctx: A :class:`pld.CommCtx` handle from :func:`get_comm_ctx`.
