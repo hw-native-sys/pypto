@@ -720,6 +720,7 @@ class TestDfxExecutionIsolationAndParity:
 
         monkeypatch.setattr(tr, "_pipeline_ctx", {})
         monkeypatch.setattr(tr, "_compile_futures", {})
+        monkeypatch.setattr(tr, "_prepared_executed", set())
         monkeypatch.setattr(tr, "_inline_exec_dirs", {})
         monkeypatch.setattr(tr, "_temp_inline_dirs", [])
         monkeypatch.setattr(tr, "_current_item_dfx", {"value": DfxOptions(enable_dump_args=1)})
@@ -906,6 +907,7 @@ class TestThreeStageRunnerAndDistributedL3:
 
         monkeypatch.setattr(tr, "_pipeline_ctx", {})
         monkeypatch.setattr(tr, "_compile_futures", {})
+        monkeypatch.setattr(tr, "_prepared_executed", set())
         monkeypatch.setattr(tr, "_inline_exec_dirs", {})
         monkeypatch.setattr(tr, "_temp_inline_dirs", [])
         monkeypatch.setattr(dev_runner_mod, "_compile_and_assemble", lambda *_a: (Mock(), "sim", {}))
@@ -1234,6 +1236,7 @@ class TestThreeStageRunnerAndDistributedL3:
 
         monkeypatch.setattr(tr, "_pipeline_ctx", {})
         monkeypatch.setattr(tr, "_compile_futures", {})
+        monkeypatch.setattr(tr, "_prepared_executed", set())
         monkeypatch.setattr(tr, "_inline_exec_dirs", {})
         monkeypatch.setattr(tr, "_temp_inline_dirs", [])
         monkeypatch.setattr(tr, "_current_item_platform", {"value": None})
@@ -1489,6 +1492,12 @@ class TestThreeStageRunnerAndDistributedL3:
         import harness.core.test_runner as tr  # noqa: PLC0415
         import harness.worker_lease as wl  # noqa: PLC0415
 
+        monkeypatch.setattr(tr, "_pipeline_ctx", {})
+        monkeypatch.setattr(tr, "_compile_futures", {})
+        monkeypatch.setattr(tr, "_prepared_executed", set())
+        monkeypatch.setattr(tr, "_inline_exec_dirs", {})
+        monkeypatch.setattr(tr, "_temp_inline_dirs", [])
+
         # 1) Shared cache key: golden=None first writes golden.py + data/.no_golden + zero data/out;
         # a subsequent golden-bearing Case upgrades data/out both on compiled_dir and DFX runs/<tag>/.
         shared_no_golden = st.case(
@@ -1594,8 +1603,8 @@ class TestThreeStageRunnerAndDistributedL3:
         assert calls["init"] == 1  # reloaded from persisted data/in, not re-initialized!
 
         # 4) Failed _compile_inline_stage1 does not publish _inline_exec_dirs, allowing clean retry.
-        monkeypatch.setattr(tr, "_pipeline_ctx", {})
-        monkeypatch.setattr(tr, "_inline_exec_dirs", {})
+        tr._pipeline_ctx.clear()
+        tr._inline_exec_dirs.clear()
         flaky_case = st.case(_abs_entry, inputs=_ABS_INPUTS, name="flaky_inline_stage1").for_platform(
             "a2a3sim"
         )
@@ -1615,6 +1624,7 @@ class TestThreeStageRunnerAndDistributedL3:
         assert not sim_runner.compile_stage1(flaky_case).passed
         assert tr._inline_exec_dirs == {}
         assert sim_runner.compile_stage1(flaky_case).passed
+        tr.cleanup_inline_exec_dirs()
 
 
 if __name__ == "__main__":
