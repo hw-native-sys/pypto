@@ -270,6 +270,24 @@ ready = pld.system.wait_event(final)
 
 Consume both destinations after `pld.system.wait_event` succeeds. The caller is responsible for publishing and completing every NoCqe prefix. To hand a GET to the task instead, omit all three controls and consume its event with `pld.system.defer_wait_event` in the same branch and loop iteration.
 
+### Asynchronous PUT on A5
+
+`pld.tile.put_async` is the PUT mirror of the GET above: it pushes a dense local GM view into a
+remote window on the same kind of ISA session, and returns the written window alongside its
+completion event.
+
+```python
+session = pld.system.make_session(pld.system.get_comm_ctx(window))
+dst = pl.tensor.view(window, [1, SIZE], offsets=[1, 0])
+_after, event = pld.tile.put_async(dst, peer, src, session)
+pld.system.defer_wait_event(event, session)
+```
+
+Unlike the GET it takes **no** `cqe_policy`, `submit_mode` or `batch_size`: Simpler registers the
+PUT's completion internally, so the event must be consumed with `pld.system.defer_wait_event` and
+handed to the enclosing task rather than waited on in core. The op needs a backend emitter — query
+it with `pl.capabilities.is_supported("pld.tile.put_async", backend)` before relying on it.
+
 ## Put and Get (`pld.tensor.*`)
 
 One-sided bulk transfer — rank A writes to or reads from rank B's window
@@ -292,6 +310,22 @@ get(dst, peer=B, src, ...)   this rank: dst (Out) <--read---  peer B: src (In)
 | Name | Signature | Mutation | Description |
 | ---- | --------- | -------- | ----------- |
 | `get` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, chunk_rows=0, chunk_cols=0, pipeline=False) -> Call` | `dst: Out`, `src: In` | Read peer rank's `src` into local `dst`. `src` **must** be window-bound; `dst` may be plain `Tensor`. |
+
+### Asynchronous Put and Get
+
+The tensor-level async forms submit the transfer and return without waiting, so the caller can
+overlap it with local compute. They take the same offsets/shape arguments as `put`/`get` and
+select the transport with `engine=` (`pld.CommEngine.URMA` by default).
+
+| Name | Signature | Description |
+| ---- | --------- | ----------- |
+| `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | Write local `src` into peer rank's `dst` without blocking. Completion is owned by the enclosing task; there is no event to wait on. |
+| `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | Read peer rank's `src` into local `dst` without blocking, with completion owned by the enclosing task. |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | As `get_async`, but returns the completion event so the caller can order consumption explicitly. Dense full-view transfer only — it takes no offsets or shape. |
+
+Consume the destination of `put_async`/`get_async` only after the task that owns the transfer has
+completed. `get_async_event`'s second result is the same `AsyncEvent` the tile-level forms return,
+so it pairs with `pld.system.wait_event` or `pld.system.defer_wait_event`.
 
 ### Chunking and Pipelining Constraints
 

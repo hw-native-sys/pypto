@@ -129,15 +129,11 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
 # put_async/get_async: V1 ops, lowered, but their V2 successors are in flight.
 #
 # Tile PUT and tensor event GET still await backend lowering.
-_ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
-_ASYNC_V2 = "pld V2 session/event surface -- deferred until the V2 backend batch lands its lowering"
-DEFERRED: dict[str, str] = {
-    "pld.tensor.put_async": _ASYNC_V1,
-    "pld.tensor.get_async": _ASYNC_V1,
-    # V2 session/event surface (merged in #3540).
-    "pld.tensor.get_async_event": _ASYNC_V2,
-    "pld.tile.put_async": _ASYNC_V2,
-}
+# Both deferral batches are spent: the V1 async ops and the V2 session/event
+# surface are documented under docs/en/user/distributed/. Keep the map rather
+# than deleting it -- the next partially-landed surface needs the same escape
+# hatch, and an empty dict states the policy more clearly than its absence.
+DEFERRED: dict[str, str] = {}
 
 # pld.tensor names that are permanent language abstractions, not catalog
 # operators: they create/view the window a real operator then acts on.

@@ -106,6 +106,30 @@ API and consumed by its completion calls; a kernel holds them, it does not const
 | `AsyncEvent` | An in-flight prefetch completion event |
 | `AsyncSession` | The session an `AsyncEvent` belongs to |
 
+## Distributed (`pld`)
+
+The distributed namespace is reached as `pld`, beside `pl`. Which rail a collective lowers to
+depends on where it is written, not on a flag.
+
+| Rail | Written in | What it emits |
+| ---- | ---------- | ------------- |
+| InCore composite | an `@pl.jit.incore` kernel | expanded into point-to-point primitives in the caller's own kernel |
+| CHIP / L2 | a CHIP orchestration body | one synthesized AIV task, dispatched in the caller's pipeline |
+| HOST builtin | a HOST orchestrator | a prebuilt builtin collective kernel, dispatched from the host |
+
+| Surface | Entry points |
+| ------- | ------------ |
+| Collectives | `pld.tensor.allreduce`, `allgather`, `reduce_scatter`, `broadcast`, `barrier`, `all_to_all`, `all_to_all_v`, `indexed_all_to_all_v` |
+| One-sided transfer | `pld.tensor.put` / `get`, `pld.tile.put` / `get`, `remote_load` / `remote_store` |
+| Asynchronous transfer | `pld.tensor.put_async` / `get_async` / `get_async_event`, `pld.tile.put_async` / `get_async` |
+| Sessions and events | `pld.system.make_session`, `wait_event`, `defer_wait_event`, `get_comm_ctx` |
+| Windows | `pld.tensor.window`, `alloc_window_buffer`, `pld.DistributedTensor` |
+
+`pld.UrmaCqePolicy`, `pld.AsyncSubmitMode` and `pld.CommEngine` select the per-call completion
+and transport policies; see [Primitives](../distributed/02-primitives.md) for which forms accept
+them. The full per-operator capability table — modes, reduce ops, dtypes — is the
+[operator catalog](../ops/01-catalog.md).
+
 ## See Also
 
 - [Compiling](../execution/00-compile.md) — where `backend_type`, `memory_planner` and `verification_level` are set.
