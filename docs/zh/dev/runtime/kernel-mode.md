@@ -208,12 +208,16 @@ INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
 
 对于固定的 A5 `host_build_graph` 调用，Torch 内部适配器可用
 `pypto.torch.launch.bind_eager(artifact, frame, config)` 绑定校验过的调用帧、
-输入租约、类型化标量和 TaskArgs。两次调用之间只允许更新张量内容。每次 `submit()`
-都会检查原设备、流、视图和 SHMEM 所有者，申请新的原生提交并返回原始输出别名。
+输入租约、类型化标量和 TaskArgs。绑定时按产物的 `comm_context_bindings` 逐项核对
+生成的通信标量，确认其指向对应张量所在 SHMEM 窗口的预留上下文槽。两次调用之间
+只允许更新张量内容。每次 `submit()` 都会检查原设备、流、视图、实际 Torch 数据类型
+（含 FP4 的存储类型）和 SHMEM 所有者，申请新的原生提交并返回原始输出别名。
 上次提交仍在途时拒绝复用。图捕获和诊断场景继续使用常规提交路径。
 
 丢弃绑定前调用 `close()`。它会停止接收新提交，若该绑定仍有在途任务，则排空 Worker。
-关闭失败后须重试，确认释放成功后才能复用存储。Worker 退出时也会在任务完成后释放剩余绑定。
+若注册或排空操作与录图冲突，请在录图结束后重试绑定或关闭。关闭失败后绑定仍拒绝新提交，
+须重试关闭并确认释放成功后才能复用存储。任务退役且租约释放成功后，显式关闭和 Worker
+退出都会清除绑定持有的张量和窗口引用，即使适配器仍保留该句柄。
 跨卡调用方须在进入集合通信内核前确认各卡输入均有效，绑定接口只负责本地提交。
 
 Python pending ticket 在准备和 `RunOpApiV2` 入队前持有 BorrowedArguments、Torch stream、

@@ -24,6 +24,7 @@ from typing import Any, cast
 import torch
 from torch._subclasses.fake_tensor import FakeTensor
 
+from pypto.ir._artifact_metadata import ArtifactMetadata
 from pypto.ir.param_info import (
     _DATATYPE_TO_CTYPE,
     ParamInfo,
@@ -46,6 +47,7 @@ class TensorMetadata:
     param_index: int
     direction: ParamDirection
     dtype: DataType
+    torch_dtype: torch.dtype
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     device_index: int
@@ -244,6 +246,7 @@ def _describe_tensor(
         index,
         info.direction,
         info.dtype,
+        tensor.dtype,
         tuple(tensor.shape),
         tuple(tensor.stride()),
         device,
@@ -258,12 +261,21 @@ def _describe_tensor(
 
 
 def _bind_window_check(window: Any) -> Callable[[], None]:
-    from pypto.runtime.shmem_gloo import COMM_CTX_SLOT  # noqa: PLC0415
+    from pypto.runtime.shmem_gloo import COMM_CONTEXT_SIZE, COMM_CTX_SLOT  # noqa: PLC0415
 
     base, handle = window.tensor, window.handle
     address, size = window.local_base, window.window_bytes
-    offset = window.offsets[COMM_CTX_SLOT]
+    offset = window.offsets.get(COMM_CTX_SLOT)
     context, pointer = window.device_ctx_tensor, window.device_ctx_ptr
+    if (
+        offset is None
+        or not 0 <= offset <= size - COMM_CONTEXT_SIZE
+        or pointer != address + offset
+        or context is None
+        or context.untyped_storage() is not base.untyped_storage()
+        or context.nbytes != COMM_CONTEXT_SIZE
+    ):
+        raise ValueError("Bound eager SHMEM context must occupy the reserved slot in its window")
 
     def verify() -> None:
         if (
@@ -274,7 +286,6 @@ def _bind_window_check(window: Any) -> Callable[[], None]:
             or window.offsets.get(COMM_CTX_SLOT) != offset
             or window.device_ctx_tensor is not context
             or window.device_ctx_ptr != pointer
-            or context is None
             or context.data_ptr() != pointer
             or base.data_ptr() != address
         ):
@@ -283,7 +294,29 @@ def _bind_window_check(window: Any) -> Callable[[], None]:
     return verify
 
 
-def bind_view_check(frame: CallFrame) -> Callable[[], None]:
+def _check_context_slots(frame: CallFrame, metadata: ArtifactMetadata, windows: tuple[Any, ...]) -> None:
+    bindings = metadata.comm_context_bindings
+    if not bindings:
+        return
+    # TaskArgs copies two independent pools in tuple order. A missing ordinary
+    # scalar would shift every generated context, even with correct pointers.
+    tensor_slots = tuple(i for i, p in enumerate(metadata.parameters) if p.shape is not None)
+    scalar_slots = tuple(i for i, p in enumerate(metadata.parameters) if p.shape is None)
+    if (
+        tuple(arg.metadata.param_index for arg in frame.tensors) != tensor_slots
+        or tuple(arg.param_index for arg in frame.scalars) != scalar_slots
+    ):
+        raise ValueError("Bound eager SHMEM argument order must match the kernel signature")
+    by_tensor = dict(zip(tensor_slots, windows, strict=True))
+    by_scalar = dict(zip(scalar_slots, frame.scalars, strict=True))
+    for slot, index in bindings:
+        window = by_tensor[index]
+        scalar = by_scalar[slot]
+        if window is None or scalar.dtype != DataType.UINT64 or scalar.value != window.device_ctx_ptr:
+            raise ValueError(f"Bound eager SHMEM context slot {slot} must match tensor {index}'s window")
+
+
+def bind_view_check(frame: CallFrame, metadata: ArtifactMetadata) -> Callable[[], None]:
     """Retain the mappings that supplied lowered context pointers and check every fixed view."""
     from pypto.runtime.shmem_gloo import require_shmem_window  # noqa: PLC0415
 
@@ -291,6 +324,7 @@ def bind_view_check(frame: CallFrame) -> Callable[[], None]:
     windows = tuple(getattr(arg.tensor, "_pypto_shmem_window", None) for arg in frame.tensors)
     if {id(w) for w in windows if w is not None} != {id(w) for w in frame.owners}:
         raise ValueError("Bound eager frame requires its original SHMEM owners")
+    _check_context_slots(frame, metadata, windows)
     checks = tuple(_bind_window_check(window) for window in frame.owners)
 
     def verify() -> None:
@@ -307,7 +341,7 @@ def bind_view_check(frame: CallFrame) -> Callable[[], None]:
             if (
                 tensor.device.type != "npu"
                 or tensor.device.index != meta.device_index
-                or not _matches_torch_dtype(meta.dtype, tensor.dtype)
+                or tensor.dtype != meta.torch_dtype
                 or tensor.layout != torch.strided
                 or not tensor.is_contiguous()
                 or tensor.is_conj()

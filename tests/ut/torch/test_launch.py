@@ -343,6 +343,85 @@ def test_bound_eager_refuses_capture_at_bind(eager_env, tmp_path):
     assert not eager_env.buffers and not eager_env.queue
 
 
+def test_bound_eager_requires_retained_stream_query(eager_env, tmp_path, monkeypatch):
+    args = _a5_frame(eager_env, tmp_path)
+    monkeypatch.delattr(eager_env.native, "recording_on_stream")
+    with pytest.raises(NotImplementedError, match="recording_on_stream"):
+        launch.bind_eager(*args)
+    assert not eager_env.buffers and "register" not in eager_env.events
+
+
+@pytest.mark.parametrize("operation", ["cold_bind", "cached_bind", "close"])
+def test_bound_eager_defers_cleanup_during_capture(eager_env, tmp_path, monkeypatch, operation):
+    env = eager_env
+    artifact, frame, config = _a5_frame(env, tmp_path)
+    target = _a5_frame(env, tmp_path / "other")[0] if operation == "cold_bind" else artifact
+    binding = launch.bind_eager(artifact, frame, config)
+    binding.submit()
+    env.state.drain()
+    env.capture = 21
+    launch.invoke(artifact, frame, config)
+    env.run_queue()
+    env.capture = False
+    binding.submit()
+    env.framework.npu.synchronize(0)
+    # A destroyed graph awaits device-wide reclamation. Recording another graph
+    # polls the completed eager run but deliberately leaves its ticket live.
+    env.models[21].destroyed = True
+    env.capture = 22
+    launch.invoke(artifact, frame, config)
+    env.events.clear()
+    other_frame = frame
+    if operation == "close":
+        with pytest.raises(RuntimeError, match="capture"):
+            binding.close()
+    else:
+        # A queued join is not yet visible on the second stream.
+        env.stream_id += 1
+        env.rts_stream += 1
+        monkeypatch.setattr(env.native, "check_call", lambda stream, device: False)
+        other_frame = replace(frame, stream=env.framework.npu.current_stream(0))
+        with pytest.raises(ValueError, match="single NPU stream"):
+            launch.bind_eager(target, other_frame, config)
+    assert env.state.state is KernelState.READY
+    assert "device.synchronize" not in env.events and "register" not in env.events
+    assert "wait" not in env.events and not any(buffer.closed for buffer in env.buffers)
+    env.run_queue()
+    env.capture = False
+    env.models[22].destroyed = True
+    if operation != "close":
+        launch.bind_eager(target, other_frame, config).close()
+    binding.close()
+    env.state.close()
+    assert all(buffer.closed for buffer in env.buffers)
+
+
+@pytest.mark.parametrize("recording", ["current", "bound"])
+def test_bound_eager_close_refuses_untracked_capture(eager_env, tmp_path, monkeypatch, recording):
+    env = eager_env
+    binding = launch.bind_eager(*_a5_frame(env, tmp_path))
+    binding.submit()
+    bound_stream = env.rts_stream
+    env.stream_id += 1
+    env.rts_stream += 1
+    env.capture = 21  # No PyPTO node has been recorded yet.
+    monkeypatch.setattr(
+        env.native, "check_call", lambda stream, device: env.capture and recording == "current"
+    )
+    monkeypatch.setattr(
+        env.native,
+        "recording_on_stream",
+        lambda stream: env.capture and recording == "bound" and stream == bound_stream,
+    )
+    with pytest.raises(RuntimeError, match="capture"):
+        binding.close()
+    assert "synchronize" not in env.events and env.state.state is KernelState.READY
+    assert not any(buffer.closed for buffer in env.buffers)
+    env.capture = False
+    binding.close()
+    assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
+
+
 def test_bound_eager_refuses_diagnostics(eager_env, tmp_path):
     frame = _a5_frame(eager_env, tmp_path, enable_scope_stats=True, output_dir=tmp_path)
     with pytest.raises(ValueError, match="diagnostics disabled"):
@@ -389,10 +468,7 @@ def test_bound_eager_failed_release_blocks_reuse_and_can_retry(eager_env, tmp_pa
     assert all(buffer.closed for buffer in env.buffers)
 
 
-@pytest.mark.parametrize("change", ["handle", "pointer", "owner", "context", "bounds"])
-def test_bound_eager_validates_shmem_owners(eager_env, tmp_path, change):
-    env = eager_env
-    artifact, _, config = _a5_frame(env, tmp_path)
+def _a5_window(env):
     offset = align_up(COMM_CONTEXT_SIZE)
     base = env.tensor((offset + 1024,), torch.uint8)
     window = ShmemWindow(
@@ -405,7 +481,14 @@ def test_bound_eager_validates_shmem_owners(eager_env, tmp_path, change):
         device_ctx_tensor=base[:COMM_CONTEXT_SIZE],
         device_ctx_ptr=base.data_ptr(),
     )
-    x = window.as_torch_tensor("data", (16, 16), torch.float32)
+    return window, window.as_torch_tensor("data", (16, 16), torch.float32)
+
+
+@pytest.mark.parametrize("change", ["handle", "pointer", "owner", "context", "bounds"])
+def test_bound_eager_validates_shmem_owners(eager_env, tmp_path, change):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    window, x = _a5_window(env)
     assert artifact.metadata is not None
     frame = interop.describe_kernel_call(
         artifact.metadata.parameters, (2,), (x, -2, env.tensor()), platform="a5", device_index=0
@@ -418,12 +501,158 @@ def test_bound_eager_validates_shmem_owners(eager_env, tmp_path, change):
     elif change == "owner":
         x.__dict__["_pypto_shmem_window"] = replace(window)
     elif change == "context":
-        window.device_ctx_tensor = base[:COMM_CONTEXT_SIZE]
+        window.device_ctx_tensor = window.tensor[:COMM_CONTEXT_SIZE]
     else:
         window.window_bytes -= 1
     with pytest.raises(ValueError, match="SHMEM"):
         binding.submit()
     assert not env.queue and "prepare" not in env.events
+    binding.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "private",
+        "zero",
+        "swapped",
+        "stale",
+        "outside_slot",
+        "missing",
+        "reordered",
+        "missing_prefix",
+        "reordered_tensors",
+    ],
+)
+def test_bound_eager_checks_context_slots(eager_env, tmp_path, case):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    meta = artifact.metadata
+    assert meta is not None
+    # Two contexts and an ordinary UINT64. Only the generated suffix is a pointer.
+    params = (
+        meta.parameters[0],
+        replace(meta.parameters[1], dtype=DataType.UINT64),
+        meta.parameters[2],
+        ParamInfo("x_ctx", ParamDirection.In, None, DataType.UINT64),
+        ParamInfo("out_ctx", ParamDirection.In, None, DataType.UINT64),
+    )
+    artifact.metadata = replace(
+        meta, parameters=params, lowered_parameters=params, comm_context_bindings=((3, 0), (4, 2))
+    )
+    first, x = _a5_window(env)
+    second, out = _a5_window(env)
+    if case == "outside_slot":
+        first.device_ctx_tensor = first.tensor[1 : 1 + COMM_CONTEXT_SIZE]
+        first.device_ctx_ptr = first.device_ctx_tensor.data_ptr()
+    args = (x, 17, out)
+    lower = case not in ("private", "zero", "swapped")
+    if not lower:
+        pointers = (first.device_ctx_ptr, second.device_ctx_ptr)
+        if case == "private":
+            args = (env.tensor(), 17, out)
+        elif case == "zero":
+            pointers = (0, second.device_ctx_ptr)
+        else:
+            pointers = pointers[::-1]
+        args = (*args, *pointers)
+    frame = interop.describe_kernel_call(
+        params,
+        (2,),
+        args,
+        platform="a5",
+        device_index=0,
+        distributed_indices=(0, 2) if lower else (),
+        append_contexts=lower,
+    )
+    if case == "stale":
+        first.device_ctx_tensor = first.tensor[1 : 1 + COMM_CONTEXT_SIZE]
+        first.device_ctx_ptr = first.device_ctx_tensor.data_ptr()
+    elif case == "missing":
+        frame = replace(frame, scalars=frame.scalars[:1])
+    elif case == "reordered":
+        frame = replace(frame, scalars=(frame.scalars[0], frame.scalars[2], frame.scalars[1]))
+    elif case == "missing_prefix":
+        frame = replace(frame, scalars=frame.scalars[1:])
+    elif case == "reordered_tensors":
+        frame = replace(frame, tensors=frame.tensors[::-1])
+    if case != "valid":
+        with pytest.raises(ValueError, match="SHMEM"):
+            launch.bind_eager(artifact, frame, config)
+        assert not env.buffers and not env.queue and "prepare" not in env.events
+        assert "register" not in env.events
+        return
+    binding = launch.bind_eager(artifact, frame, config)
+    assert binding.submit() is out
+    binding.close()
+    submitted = next(e[2] for e in env.events if isinstance(e, tuple) and e[0] == "submit")
+    assert [s.value for s in submitted.scalars] == [17, first.device_ctx_ptr, second.device_ctx_ptr]
+
+
+def test_bound_eager_returns_alias_if_shutdown_follows_enqueue(eager_env, tmp_path, monkeypatch):
+    env = eager_env
+    artifact, frame, config = _a5_frame(env, tmp_path)
+    binding = launch.bind_eager(artifact, frame, config)
+    submit = env.state.submit
+
+    def submit_then_close(*args, **kwargs):
+        submit(*args, **kwargs)
+        # Force shutdown after the submission lock is released, before the adapter returns.
+        env.state.close()
+
+    monkeypatch.setattr(env.state, "submit", submit_then_close)
+    assert binding.submit() is frame.return_tensors[0]
+    assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
+    binding.close()
+
+
+@pytest.mark.parametrize("fail_once", [False, True])
+def test_bound_eager_shutdown_drops_frame_owners(eager_env, tmp_path, fail_once):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    window, x = _a5_window(env)
+    assert artifact.metadata is not None
+    frame = interop.describe_kernel_call(
+        artifact.metadata.parameters, (2,), (x, -2, env.tensor()), platform="a5", device_index=0
+    )
+    owners = weakref.ref(window), weakref.ref(x), weakref.ref(frame)
+    binding = launch.bind_eager(artifact, frame, config)
+    binding.submit()
+    del window, x, frame
+    if fail_once:
+        env.buffers[0].close_error = RuntimeError("source still busy")
+        with pytest.raises(RuntimeError, match="source still busy"):
+            env.state.close()
+        gc.collect()
+        assert all(owner() is not None for owner in owners)
+        env.buffers[0].close_error = None
+    env.state.close()
+    gc.collect()
+    assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
+    assert all(owner() is None for owner in owners)
+    binding.close()
+
+
+@pytest.mark.skipif(not hasattr(torch, "float4_e2m1fn_x2"), reason="Torch lacks a native FP4 carrier")
+def test_bound_eager_rejects_fp4_carrier_change(eager_env, tmp_path):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    meta = artifact.metadata
+    assert meta is not None
+    params = (replace(meta.parameters[0], dtype=DataType.FP4E2M1X2), *meta.parameters[1:])
+    artifact.metadata = replace(meta, parameters=params, lowered_parameters=params)
+    x = env.tensor(dtype=torch.uint8)
+    frame = interop.CallSignature(params, return_aliases=(2,), platform="a5").describe_call(
+        (x, -2, env.tensor())
+    )
+    binding = launch.bind_eager(artifact, frame, config)
+    x.data = x.view(getattr(torch, "float4_e2m1fn_x2"))
+    with pytest.raises(ValueError, match="changed for 'x'"):
+        binding.submit()
+    assert "prepare" not in env.events and not env.queue
+    x.data = x.view(torch.uint8)
+    assert binding.submit() is frame.return_tensors[0]
     binding.close()
 
 

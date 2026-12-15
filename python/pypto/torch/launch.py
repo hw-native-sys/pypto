@@ -193,10 +193,14 @@ class BoundEager:
         if check_frame(frame, config):
             raise RuntimeError("Cannot bind eager inputs during graph capture")
         self._native = _submission_adapter()
+        if not callable(getattr(self._native, "recording_on_stream", None)):
+            raise NotImplementedError("Bound eager cleanup requires recording_on_stream; rebuild the adapter")
         self._config = config
         self._frame: CallFrame | None = frame
         self._stream = self._current_stream(frame)
-        self._verify: Callable[[], None] | None = bind_view_check(frame)
+        if artifact.metadata is None:
+            raise ValueError("Bound eager calls require kernel artifact metadata")
+        self._verify: Callable[[], None] | None = bind_view_check(frame, artifact.metadata)
         self._state = get_process_kernel_state()
         self._registration = self._state.ensure_callable(artifact, config)
         session = self._state.bound_worker(config)
@@ -205,7 +209,9 @@ class BoundEager:
         self._ticket: PendingTicket | None = None
         self._lock = threading.Lock()
         self._closed = False
-        self._inputs: BorrowedArguments | None = self._state.bind_eager_inputs(self._registration, frame)
+        self._inputs: BorrowedArguments | None = self._state.bind_eager_inputs(
+            self._registration, frame, self._drop_owners
+        )
 
     def _current_stream(self, frame: "CallFrame") -> int:
         from .interop import _load_torch_npu  # noqa: PLC0415
@@ -263,29 +269,33 @@ class BoundEager:
         """Enqueue once outside capture and return the original output aliases."""
         self._state.require_registration(self._registration)
         with self._lock:
-            if self._closed or self._frame is None:
+            # Shutdown may revoke the binding as soon as state.submit releases
+            # the submission lock. Preserve the admitted call's output aliases.
+            frame = self._frame
+            if self._closed or frame is None:
                 raise RuntimeError("Bound eager call is closed")
-            if self._current_stream(self._frame) != self._stream:
+            if self._current_stream(frame) != self._stream:
                 raise RuntimeError("Bound eager RTS stream changed")
-            if _check_capture(self._frame.stream.stream_id, self._frame.device_index, self._config):
+            if _check_capture(frame.stream.stream_id, frame.device_index, self._config):
                 raise RuntimeError("Cannot submit bound eager inputs during graph capture")
             self._state.submit(self._registration, self._prepare, capturing=False)
-            return self._frame.alias_result()
+            return frame.alias_result()
+
+    def _drop_owners(self) -> None:
+        # Called under the submission lock after successful retirement and
+        # lease release. Never take the binding lock in this direction.
+        self._inputs = self._frame = self._verify = self._ticket = None
+        self._tensors.clear()
 
     def close(self) -> None:
         """Stop reuse and release the persistent inputs after safe retirement. Cleanup is retryable."""
         self._state._check_pid()
         with self._lock:
-            if self._inputs is None:
+            inputs = self._inputs
+            if inputs is None:
                 return
             self._closed = True
-            if self._ticket is not None and not self._ticket.retired:
-                self._state.drain()
-            self._state.release_eager_inputs(self._inputs)
-            # An adapter may keep a closed handle around. Drop its tensors and
-            # external mapping owners only after release has succeeded.
-            self._inputs = self._frame = self._verify = self._ticket = None
-            self._tensors.clear()
+            self._state.release_eager_inputs(inputs, self._ticket, self._stream)
 
 
 def bind_eager(artifact: Any, frame: "CallFrame", config: "KernelConfig") -> BoundEager:

@@ -25,6 +25,7 @@ from pypto.runtime._execution_mode import claim_kernel_mode
 from .arguments import BorrowedArguments
 from .callable import KernelRegistration, artifact_identity
 from .capture import CaptureInUseError
+from .pending import PendingTicket
 from .session import KernelConfig, _BorrowedWorkerSession
 
 
@@ -66,7 +67,7 @@ class _ProcessKernelState:
         # growing list of recorded nodes or changing their retirement order.
         self._warmup_submissions: list[Any] = []
         self._submission_lock = threading.Lock()
-        self._bound_inputs: set[BorrowedArguments] = set()
+        self._bound_inputs: dict[BorrowedArguments, Callable[[], None]] = {}
 
     def _check_pid(self) -> None:
         if self.pid != os.getpid():
@@ -182,11 +183,7 @@ class _ProcessKernelState:
             # runs retire. Serialize fresh registration with submission. The
             # hit path above remains asynchronous and live graph owners survive.
             with self._submission_lock:
-                try:
-                    self._wait_submissions(allow_live_captures=True)
-                except BaseException as exc:
-                    self._fail_admission(exc)
-                    raise
+                self._drain_eager_locked()
                 handle = worker.prepare(callable_)
             registration = KernelRegistration(
                 identity, self.pid, self.generation, handle, self, callable_, artifact
@@ -262,7 +259,9 @@ class _ProcessKernelState:
             if self.state is not KernelState.CLOSING:
                 self.state = KernelState.FAILED
 
-    def bind_eager_inputs(self, registration: KernelRegistration, frame: Any) -> BorrowedArguments:
+    def bind_eager_inputs(
+        self, registration: KernelRegistration, frame: Any, drop_owners: Callable[[], None]
+    ) -> BorrowedArguments:
         """Acquire persistent sources under the same lock as admission and shutdown."""
         self._check_pid()
         with self._submission_lock:
@@ -270,17 +269,27 @@ class _ProcessKernelState:
             self._worker.check_context()
             self._worker.check_eager_admission()
             inputs = BorrowedArguments(frame, self._worker.sources, self._worker.device_location)
-            self._bound_inputs.add(inputs)
+            self._bound_inputs[inputs] = drop_owners
             return inputs
 
-    def release_eager_inputs(self, inputs: BorrowedArguments) -> None:
-        """Release a drained binding once, including after explicit Worker shutdown."""
+    def _release_inputs_locked(self, inputs: BorrowedArguments) -> None:
+        # A failed release keeps the entry and every external owner for retry.
+        inputs.release()
+        drop_owners = self._bound_inputs.pop(inputs)
+        drop_owners()
+
+    def release_eager_inputs(
+        self, inputs: BorrowedArguments, ticket: PendingTicket | None, stream: int
+    ) -> None:
+        """Drain and revoke a binding once, serialized with admission and shutdown."""
         self._check_pid()
         with self._submission_lock:
             if inputs in self._bound_inputs:
                 self._worker.check_context()
-                inputs.release()
-                self._bound_inputs.remove(inputs)
+                if ticket is not None and not ticket.retired:
+                    self._worker.check_drain_stream(stream)
+                    self._drain_eager_locked()
+                self._release_inputs_locked(inputs)
 
     def check_eager_admission(self, config: KernelConfig) -> None:
         with self._submission_lock:
@@ -358,17 +367,23 @@ class _ProcessKernelState:
         if error is not None:
             raise error
 
+    def _drain_eager_locked(self) -> None:
+        # A queued stream join can hide capture from the caller. Refuse before
+        # touching any ticket, outside the terminal retirement error handler.
+        self._worker.check_eager_admission()
+        try:
+            self._wait_submissions(allow_live_captures=True)
+        except BaseException as exc:
+            self._fail_admission(exc)
+            raise
+
     def drain(self) -> None:
         """Wait eager work and reclaim destroyed graphs, retaining live graph owners."""
         self._check_pid()
         with self._submission_lock:
             if self._worker is not None:
                 self._worker.check_context()
-            try:
-                self._wait_submissions(allow_live_captures=True)
-            except BaseException as exc:
-                self._fail_admission(exc)
-                raise
+                self._drain_eager_locked()
 
     def close(self) -> None:
         """Stop admission, join in-flight operations and finalize on the native owner."""
@@ -407,8 +422,7 @@ class _ProcessKernelState:
                     # Outstanding tickets have retired. Revoke persistent inputs
                     # before finalizing the session, even if their owner forgot close().
                     for inputs in tuple(self._bound_inputs):
-                        inputs.release()
-                        self._bound_inputs.remove(inputs)
+                        self._release_inputs_locked(inputs)
                     self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:
