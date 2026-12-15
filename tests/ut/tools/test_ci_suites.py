@@ -50,6 +50,7 @@ def test_registered_suites_reference_existing_paths_and_preserve_isolation_bound
     )
     assert dict(SUITES["st-a2a3-torch-npu"].extra_env)["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
     assert SUITES["ut-ptoas-sim"].prebuild_hooks == ("verify_sim_toolchain",)
+    assert SUITES["st-a5-onboard"].prebuild_hooks == ()
     with pytest.raises(KeyError, match="Unknown CI suite"):
         get_suite("nonexistent-suite")
 
@@ -76,7 +77,8 @@ def test_suite_runner_list_dry_run_end_to_end_bundle_and_xml_sanitization(
         run_suite.main(["--suite", "st-a5-onboard", "--output-dir", str(tmp_path / "a5"), "--dry-run"]) == 0
     )
     plan = json.loads(capsys.readouterr().out)
-    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+    assert [step["stage"] for step in plan["commands"]] == ["prepare", "execute"]
+    assert plan["env"]["PYPTO_VPTO_RUNTIME_OUTPUT"] == str((tmp_path / "a5").resolve() / "vf")
 
     sample_test = tmp_path / "pkg" / "test_mini.py"
     _write(sample_test, "def test_one():\n    assert 1 + 1 == 2\n")
@@ -206,24 +208,8 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     sim_plan = run_suite.build_suite_plan(SUITES["ut-ptoas-sim"], tmp_path / "sim-out")
     assert [step["stage"] for step in sim_plan["commands"]] == ["prebuild", "execute"]
     assert sim_plan["commands"][0]["name"] == "verify_sim_toolchain"
-
-    # Prebuild vpto_reg_extended writes its full transcript to reg/build.log.
-    reg_cwd = tmp_path / "reg-cwd"
-    _write(
-        reg_cwd / "tests/st/runtime/vpto/test_reg_extended_onboard.py",
-        'print("extended-reg build line 1")\nprint("extended-reg build line 2")\n',
-    )
-    _write(reg_cwd / "test_dummy.py", "def test_ok(): pass\n")
-    reg_spec = SuiteSpec(
-        name="test-reg-log",
-        tier="pr",
-        platform="host",
-        targets=("test_dummy.py",),
-        prebuild_hooks=("vpto_reg_extended",),
-    )
-    reg_out = tmp_path / "reg-out"
-    assert run_suite.execute_suite(reg_spec, reg_out, cwd=reg_cwd) == 0
-    assert "extended-reg build line 2" in (reg_out / "reg" / "build.log").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown prebuild hook"):
+        run_suite._prebuild_hook_command("vpto_reg_extended", tmp_path, sys.executable)
 
     dist_plan = run_suite.build_suite_plan(SUITES["st-a5-dist-optin"], tmp_path / "dist-out")
     assert dist_plan["env"]["ASCEND_PROCESS_LOG_PATH"] == str((tmp_path / "dist-out").resolve() / "ascend")

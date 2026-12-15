@@ -9,10 +9,7 @@
 
 """Scalar SIMT math, bit operations and conversion through public JIT and A5."""
 
-import json
 import math
-import os
-import runpy
 import sys
 from pathlib import Path
 
@@ -20,12 +17,20 @@ import numpy as np
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig, runtime
+from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
 
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
+
 pytestmark = pytest.mark.platforms("a5", reason="SIMT math requires A5")
 ROOT = Path(__file__).resolve().parents[4]
+VALID_LENGTHS = (0, 1, 17, 31, 32, 33, 63, 64)
+NUM_VALIDS = len(VALID_LENGTHS)
 
 
 @pl.jit.aiv
@@ -111,6 +116,24 @@ def math_entry(
     return math_kernel(src, bits, floats, integers, valid)
 
 
+@pl.jit
+def _math_sweep_entry(
+    src: pl.Tensor[[64], pl.FP32],
+    bits: pl.Tensor[[64], pl.INT32],
+    valids: pl.Tensor[[NUM_VALIDS], pl.INT32],
+    floats: pl.InOut[pl.Tensor[[NUM_VALIDS * 25, 64], pl.FP32]],
+    integers: pl.InOut[pl.Tensor[[NUM_VALIDS * 16, 64], pl.INT32]],
+):
+    for step in pl.range(NUM_VALIDS):
+        valid = pl.tensor.read(valids, [step])
+        f_slot = pl.slice(floats, [25, 64], [step * 25, 0])
+        i_slot = pl.slice(integers, [16, 64], [step * 16, 0])
+        f_slot, i_slot = math_kernel(src, bits, f_slot, i_slot, valid)
+        floats = pl.assemble(floats, f_slot, [step * 25, 0])
+        integers = pl.assemble(integers, i_slot, [step * 16, 0])
+    return floats, integers
+
+
 def compile_math(directory: Path):
     return math_entry.compile(
         config=RunConfig(
@@ -151,10 +174,14 @@ def integer_to_float(value: int, mode: str) -> float:
     return float(near)
 
 
-def check_results(src, bits, floats, integers, valid):
+def _compute_expected_slot(
+    src: torch.Tensor,
+    bits: torch.Tensor,
+    valid: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
     x = src[:valid]
-    expected_f = torch.full_like(floats, -777)
-    expected_i = torch.full_like(integers, -777)
+    expected_f = torch.full((25, 64), -777.0, dtype=torch.float32)
+    expected_i = torch.full((16, 64), -777, dtype=torch.int32)
     zero = torch.zeros_like(x)
     angles = torch.arange(valid, dtype=torch.float32) * 0.125 - 4.0
     # Double precision makes the selected fma reference exact before FP32 rounding.
@@ -202,6 +229,16 @@ def check_results(src, bits, floats, integers, valid):
         expected_i[13, tid] = carrier // 3
         expected_i[14, tid] = carrier % 3
         expected_i[15, tid] = -19088744
+    return expected_f, expected_i
+
+
+def _assert_slot_close(
+    floats: torch.Tensor,
+    integers: torch.Tensor,
+    expected_f: torch.Tensor,
+    expected_i: torch.Tensor,
+    valid: int,
+) -> None:
     torch.testing.assert_close(
         integers,
         expected_i,
@@ -228,63 +265,88 @@ def check_results(src, bits, floats, integers, valid):
     torch.testing.assert_close(floats[24], expected_f[24], rtol=3e-5, atol=2e-6, equal_nan=True)
 
 
-def acceptance(output: Path, device: int | None):
-    compiled = compile_math(output)
-    compiled.load()
-    checks = 0
-    if device is not None:
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            handle = worker.register(compiled)
-            specials = [
-                -math.inf,
-                -2147483904.0,
-                -2147483648.0,
-                -16777216.0,
-                -2.5,
-                -1.5,
-                -0.5,
-                -0.0,
-                0.0,
-                0.5,
-                1.5,
-                2.5,
-                1.0000001192092896,
-                2147483520.0,
-                2147483648.0,
-                4294967296.0,
-                math.inf,
-                math.nan,
-            ]
-            src = torch.tensor(specials + [float(i - 20) / 8 for i in range(64 - len(specials))])
-            bit_values = [-2147483648, 2147483647, -1, 0, 1, 16777217, -16777217, 0x12345678, -7, 7]
-            bits = torch.tensor((bit_values * 7)[:64], dtype=torch.int32)
-            for valid in (0, 1, 17, 31, 32, 33, 63, 64):
-                floats = torch.full((25, 64), -777, dtype=torch.float32)
-                integers = torch.full((16, 64), -777, dtype=torch.int32)
-                handle(src, bits, floats, integers, valid)
-                check_results(src, bits, floats, integers, valid)
-                checks += 1
-    (output / "result.json").write_text(json.dumps({"checks": checks}))
+def check_results(src, bits, floats, integers, valid):
+    expected_f, expected_i = _compute_expected_slot(src, bits, valid)
+    _assert_slot_close(floats, integers, expected_f, expected_i, valid)
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_math(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    command = [sys.executable, Path(__file__).resolve(), "--worker", tmp_path]
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    support["run"](tmp_path, "math", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600")))
-    assert json.loads((tmp_path / "result.json").read_text())["checks"] == (8 if onboard else 0)
+def _make_src() -> torch.Tensor:
+    specials = [
+        -math.inf,
+        -2147483904.0,
+        -2147483648.0,
+        -16777216.0,
+        -2.5,
+        -1.5,
+        -0.5,
+        -0.0,
+        0.0,
+        0.5,
+        1.5,
+        2.5,
+        1.0000001192092896,
+        2147483520.0,
+        2147483648.0,
+        4294967296.0,
+        math.inf,
+        math.nan,
+    ]
+    return torch.tensor(
+        specials + [float(i - 20) / 8 for i in range(64 - len(specials))], dtype=torch.float32
+    )
+
+
+def _make_bits() -> torch.Tensor:
+    bit_values = [-2147483648, 2147483647, -1, 0, 1, 16777217, -16777217, 0x12345678, -7, 7]
+    return torch.tensor((bit_values * 7)[:64], dtype=torch.int32)
+
+
+def _math_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    src = tensors["src"]
+    bits = tensors["bits"]
+    expected_f_slots = []
+    expected_i_slots = []
+    for valid in VALID_LENGTHS:
+        ef, ei = _compute_expected_slot(src, bits, valid)
+        expected_f_slots.append(ef)
+        expected_i_slots.append(ei)
+    return {
+        "floats": torch.cat(expected_f_slots, dim=0),
+        "integers": torch.cat(expected_i_slots, dim=0),
+    }
+
+
+def _math_compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+    for step, valid in enumerate(VALID_LENGTHS):
+        f_act = actual["floats"][step * 25 : (step + 1) * 25]
+        f_exp = expected["floats"][step * 25 : (step + 1) * 25]
+        i_act = actual["integers"][step * 16 : (step + 1) * 16]
+        i_exp = expected["integers"][step * 16 : (step + 1) * 16]
+        _assert_slot_close(f_act, i_act, f_exp, i_exp, valid)
+
+
+def _math_case() -> st.Case:
+    return st.case(
+        _math_sweep_entry,
+        inputs={
+            "src": st.tensor((64,), pl.FP32, init=_make_src),
+            "bits": st.tensor((64,), pl.INT32, init=_make_bits),
+            "valids": st.tensor(
+                (NUM_VALIDS,), pl.INT32, init=lambda: torch.tensor(VALID_LENGTHS, dtype=torch.int32)
+            ),
+            "floats": st.full((NUM_VALIDS * 25, 64), -777.0, pl.FP32),
+            "integers": st.full((NUM_VALIDS * 16, 64), -777, pl.INT32),
+        },
+        name="simt_math_all_valids",
+        golden=_math_golden,
+        compare=_math_compare,
+    )
+
+
+@st.cases(_math_case())
+def test_simt_math_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
-        acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

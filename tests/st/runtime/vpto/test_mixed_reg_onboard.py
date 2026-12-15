@@ -10,8 +10,7 @@
 """Production mixed Group VF packaging, native cache and persistent A5 execution.
 
 The BF16 kernels exercise planned UB. The FP32 kernels update consecutive
-C2V slots in place, including masked lanes and an asynchronous store. Run through
-task-submit with PYPTO_RUN_VPTO_ONBOARD=1, or use --build for compiler evidence.
+C2V slots in place, including masked lanes and an asynchronous store.
 """
 
 import json
@@ -31,8 +30,14 @@ from pypto.backend import BackendType
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit._artifact_manifest import BuildKind
 from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
-from pypto.runtime._artifact_sources import read_kernel_config, validate_generated_sources
+from pypto.runtime._artifact_sources import validate_generated_sources
 from pypto.runtime.runtime_pin import check_runtime_pin
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[4]
 SUPPORT = ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"
@@ -132,6 +137,38 @@ def _fifo_kernel(dual: bool):
     return fifo
 
 
+def _check_mixed_reg_codegen(directory: Path, *, dual: bool, fifo: bool) -> list[str]:
+    aic_wrappers = sorted((directory / "kernels/aic").glob("*.cpp"))
+    aiv_wrappers = sorted((directory / "kernels/aiv").glob("*.cpp"))
+    assert len(aic_wrappers) == 1 and len(aiv_wrappers) == 1
+    cube_name = aic_wrappers[0].stem
+    vector_name = aiv_wrappers[0].stem
+    config_text = (directory / "kernel_config.py").read_text()
+    assert config_text.count("core_type") == 2
+    assert config_text.count("vpto_sources") == 1
+    manifests = sorted((directory / "vpto").glob("*/manifest.json"))
+    assert len(manifests) == 1
+    manifest_path = manifests[0]
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["schema_version"] == 5
+    assert manifest["entry_helpers"][cube_name] == []
+    helper_stems = manifest["entry_helpers"][vector_name]
+    assert len(helper_stems) == (2 if dual or fifo else 1)
+    helpers = [str(manifest_path.parent / f"{stem}.pto") for stem in helper_stems]
+    assert all(Path(p).is_file() for p in helpers)
+    if fifo:
+        assert manifest["helpers"][0]["capture_base_indices"] == [0, 1]
+        caller = aiv_wrappers[0].read_text()
+        body = caller[caller.index("TPOP<") :]
+        assert "4096, 2," in body[: body.index(">(")]
+        wait = re.search(
+            r"wait_flag\(PIPE_MTE3, PIPE_V, (EVENT_ID\d+)\)",
+            body[body.index("TSTORE(") : body.index("TFREE<")],
+        )
+        assert wait, "The store must finish reading the slot before TFREE returns its credit"
+    return helpers
+
+
 def _build_variants(output: Path, dual: bool, fifo: bool = False):
     from pypto.runtime import device_runner  # noqa: PLC0415
     from pypto.runtime.kernel_compiler import KernelCompiler  # noqa: PLC0415
@@ -152,27 +189,7 @@ def _build_variants(output: Path, dual: bool, fifo: bool = False):
             dump_passes=True,
         )
     )
-    config = read_kernel_config(directory / "kernel_config.py")
-    assert len(config.KERNELS) == 2
-    cube = next(k for k in config.KERNELS if k["core_type"] == "aic")
-    vector = next(k for k in config.KERNELS if k["core_type"] == "aiv")
-    assert not cube.get("vpto_sources")
-    helpers = vector["vpto_sources"]
-    assert len(helpers) == (2 if dual or fifo else 1)
-    manifest = json.loads(Path(helpers[0]).with_name("manifest.json").read_text())
-    assert manifest["schema_version"] == 5
-    assert manifest["entry_helpers"][cube["code_name"]] == []
-    assert manifest["entry_helpers"][vector["code_name"]] == [Path(p).stem for p in helpers]
-    if fifo:
-        assert manifest["helpers"][0]["capture_base_indices"] == [0, 1]
-        caller = (directory / "kernels" / "aiv" / f"{vector['code_name']}.cpp").read_text()
-        body = caller[caller.index("TPOP<") :]
-        assert "4096, 2," in body[: body.index(">(")]
-        wait = re.search(
-            r"wait_flag\(PIPE_MTE3, PIPE_V, (EVENT_ID\d+)\)",
-            body[body.index("TSTORE(") : body.index("TFREE<")],
-        )
-        assert wait, "The store must finish reading the slot before TFREE returns its credit"
+    helpers = _check_mixed_reg_codegen(directory, dual=dual, fifo=fifo)
     support = runpy.run_path(str(SUPPORT))
     original_compile = KernelCompiler.compile_incore
     calls = []
@@ -201,8 +218,7 @@ def _build_variants(output: Path, dual: bool, fifo: bool = False):
         warm.load()
         assert len(calls) == 2, "Warm load must reuse both native binaries"
         yield "warm", warm
-        # Deliberate cache-invalidation probe only. Cold/warm execute the
-        # original compiler output. The reference below checks the changed arithmetic.
+        # Deliberate cache-invalidation probe only.
         helper = Path(helpers[0])
         source = helper.read_text()
         assert source.count("pto.vmi.vadd") == 1
@@ -222,22 +238,103 @@ def _build_variants(output: Path, dual: bool, fifo: bool = False):
     (output / "build-result.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
-def _acceptance(output: Path, device: int, dual: bool, fifo: bool = False) -> None:
+def _make_base_a(repeat: int = 1) -> torch.Tensor:
+    index = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
+    return ((index.remainder(7) - 3 + repeat % 3) * 0.125).to(torch.bfloat16)
+
+
+def _make_base_b(repeat: int = 1) -> torch.Tensor:
+    index = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
+    return ((index.remainder(11) - 5 - repeat % 2) * 0.0625).to(torch.bfloat16)
+
+
+def _make_mixed_bf16_case(dual: bool) -> st.Case:
+    kernel = mixed_bf16_dual if dual else mixed_bf16
+    label = "dual" if dual else "single"
+
+    def golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+        expected = (tensors["a"].float() @ tensors["b"].float()).to(torch.bfloat16)
+        chunks = expected.reshape(2 if dual else 1, -1)
+        chunks[:, :64] = chunks[:, :64] * 2
+        if dual:
+            chunks[:, 64:128] = chunks[:, 64:128] * chunks[:, 64:128]
+        return expected
+
+    return st.case(
+        kernel,
+        inputs={
+            "a": st.tensor((32, 32), pl.BF16, init=_make_base_a),
+            "b": st.tensor((32, 32), pl.BF16, init=_make_base_b),
+            "dst": st.full((32, 32), -123.0, pl.BF16),
+        },
+        name=f"mixed_reg_{label}",
+        golden=golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+def _make_fifo_case(dual: bool) -> st.Case:
+    kernel = _fifo_kernel(dual)
+    label = "dual" if dual else "single"
+
+    def make_fifo_a() -> torch.Tensor:
+        base_a = _make_base_a()
+        return torch.cat([base_a + step for step in range(7)], dim=0)
+
+    def golden(tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+        expected = tensors["a"].float() @ tensors["b"].float()
+        chunks = expected.reshape(7, 2 if dual else 1, -1)
+        chunks[:, :, :17] += 3.0
+        chunks[:, :, 64:128] = chunks[:, :, :64] * 2.0
+        return expected
+
+    return st.case(
+        kernel,
+        inputs={
+            "a": st.tensor((224, 32), pl.BF16, init=make_fifo_a),
+            "b": st.tensor((32, 32), pl.BF16, init=_make_base_b),
+            "dst": st.full((224, 32), -123.0, pl.FP32),
+        },
+        name=f"fifo_vf_{label}",
+        golden=golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+@st.cases(_make_mixed_bf16_case(False), _make_mixed_bf16_case(True))
+def test_mixed_reg_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
+    if case_run.work_dir is not None:
+        _check_mixed_reg_codegen(case_run.work_dir, dual=case_run.case.name.endswith("_dual"), fifo=False)
+
+
+@st.cases(_make_fifo_case(False), _make_fifo_case(True))
+def test_fifo_vf_ring_wrap_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
+    if case_run.work_dir is not None:
+        _check_mixed_reg_codegen(case_run.work_dir, dual=case_run.case.name.endswith("_dual"), fifo=True)
+
+
+def _execute_mixed_reg_variants(output: Path, device: int, dual: bool, fifo: bool) -> None:
     config = RunConfig(
         backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
     )
     variants = _build_variants(output, dual, fifo)
     first = next(variants)
     index = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
-    checks = []
+    stages: list[str] = []
+    checks = 0
 
-    def check(worker, stage, compiled):
+    def check(worker: ChipWorker, stage: str, compiled: CompiledProgram) -> None:
+        nonlocal checks
+        stages.append(stage)
         handle = worker.register(compiled)
         for repeat in range(8):
             a = ((index.remainder(7) - 3 + repeat % 3) * 0.125).to(torch.bfloat16)
             b = ((index.remainder(11) - 5 - repeat % 2) * 0.0625).to(torch.bfloat16)
             if fifo:
-                # Distinguish every payload and output band within *one* dispatch.
                 a = torch.cat([a + step for step in range(7)])
                 expected = a.float() @ b.float()
                 chunks = expected.reshape(7, 2 if dual else 1, -1)
@@ -251,56 +348,37 @@ def _acceptance(output: Path, device: int, dual: bool, fifo: bool = False) -> No
                     chunks[:, 64:128] = chunks[:, 64:128] * chunks[:, 64:128]
             actual = torch.full_like(expected, -123)
             handle(a, b, actual)
-            # Check every element, including masked-off lanes and the untouched suffix.
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            checks.append({"stage": stage, "repeat": repeat, "elements": actual.numel()})
+            checks += 1
 
     with ChipWorker(config=config, runtime=first[1].runtime_name) as worker:
         check(worker, *first)
         for stage, compiled in variants:
             check(worker, stage, compiled)
-    assert len(checks) == 32
-    (output / "result.json").write_text(
-        json.dumps({"device_id": device, "dual": dual, "hardware_executed": True, "checks": checks}, indent=2)
-        + "\n"
-    )
+    assert stages == ["cold", "warm", "changed", "relocated"]
+    assert checks == 32
 
 
-def _run_onboard(dual, fifo):
-    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
-        pytest.skip("Opt in through task-submit with PYPTO_RUN_VPTO_ONBOARD=1")
-    device = int(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    timeout = int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
-    output = Path(os.environ["PYPTO_VPTO_RUNTIME_OUTPUT"]).resolve()
-    if fifo:
-        output = output / ("fifo-dual" if dual else "fifo-single")
-    output.mkdir(parents=True, exist_ok=True)
-    runpy.run_path(str(SUPPORT))["run"](
-        output,
-        "mixed-persistent-runtime",
-        [sys.executable, Path(__file__).resolve(), "--worker", output, device, int(dual), int(fifo)],
-        timeout=timeout,
-    )
-    assert len(json.loads((output / "result.json").read_text())["checks"]) == 32
-
-
-@pytest.mark.parametrize("dual", [False, True], ids=["single-lane", "dual-lane"])
-def test_mixed_reg_persistent_onboard(dual):
-    _run_onboard(dual, fifo=False)
-
-
-@pytest.mark.parametrize("dual", [False, True], ids=["single-lane", "dual-lane"])
-def test_fifo_vf_ring_wrap_onboard(dual):
-    _run_onboard(dual, fifo=True)
+@pytest.mark.parametrize(
+    "dual,fifo",
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["mixed-single", "mixed-dual", "fifo-single", "fifo-dual"],
+)
+def test_mixed_reg_persistent_cache_relocation(
+    dual: bool, fifo: bool, tmp_path: Path, test_config: RunConfig
+) -> None:
+    if test_config.codegen_only:
+        pytest.skip("--codegen-only skips binary cache invalidation and relocation check")
+    run_onboard = os.environ.get("PYPTO_RUN_VPTO_ONBOARD") == "1"
+    run_validation = os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") == "1"
+    if not run_onboard and not run_validation:
+        pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
+    if run_onboard:
+        _execute_mixed_reg_variants(tmp_path, test_config.device_id, dual, fifo)
+    else:
+        stages = [stage for stage, _ in _build_variants(tmp_path, dual, fifo)]
+        assert stages == ["cold", "warm", "changed", "relocated"]
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (5, 6) and sys.argv[1] == "--worker":
-        fifo = len(sys.argv) == 6 and bool(int(sys.argv[5]))
-        _acceptance(Path(sys.argv[2]), int(sys.argv[3]), bool(int(sys.argv[4])), fifo)
-    elif len(sys.argv) in (4, 5) and sys.argv[1] == "--build":
-        fifo = len(sys.argv) == 5 and bool(int(sys.argv[4]))
-        for stage, _ in _build_variants(Path(sys.argv[2]), bool(int(sys.argv[3])), fifo):
-            print(f"PASS grouped VF native build: {stage}", flush=True)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

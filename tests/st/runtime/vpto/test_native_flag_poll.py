@@ -9,20 +9,30 @@
 
 """Cross-core release/acquire handshake through the persistent A5 task ABI."""
 
-import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto.backend import BackendType
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="Native scalar GM accesses require A5")
 
+PAYLOADS = (42, -1234567, 7654321)
+_NUM_PAYLOADS = len(PAYLOADS)
+# Keep each per-step GM slice 32-byte aligned (8 x INT32 = 32 bytes).
+_SLOT_STRIDE = 8
+_TOTAL_ELEMS = _NUM_PAYLOADS * _SLOT_STRIDE
 
-def _compile_poll(core, directory):
+
+def _make_poll_kernel(core: Any):
     @pl.jit.incore(level=core)
     def poll(
         flags: pl.InOut[pl.Tensor[[3], pl.INT32]],
@@ -58,49 +68,60 @@ def _compile_poll(core, directory):
         return flags, result
 
     @pl.jit
-    def main(
-        flags: pl.InOut[pl.Tensor[[3], pl.INT32]],
-        result: pl.Out[pl.Tensor[[2], pl.INT32]],
-        payload: pl.Scalar[pl.INT32],
-    ) -> tuple[pl.Tensor[[3], pl.INT32], pl.Tensor[[2], pl.INT32]]:
-        with pl.spmd(2, sync_start=True):
-            flags, result = poll(flags, result, payload)
+    def sweep(
+        payloads: pl.Tensor[[_NUM_PAYLOADS], pl.INT32],
+        flags: pl.InOut[pl.Tensor[[_TOTAL_ELEMS], pl.INT32]],
+        result: pl.InOut[pl.Tensor[[_TOTAL_ELEMS], pl.INT32]],
+    ) -> tuple[pl.Tensor[[_TOTAL_ELEMS], pl.INT32], pl.Tensor[[_TOTAL_ELEMS], pl.INT32]]:
+        for step in pl.range(_NUM_PAYLOADS):
+            payload = pl.tensor.read(payloads, [step])
+            f_slot = pl.slice(flags, [3], [step * _SLOT_STRIDE])
+            r_slot = pl.slice(result, [2], [step * _SLOT_STRIDE])
+            with pl.spmd(2, sync_start=True):
+                f_slot, r_slot = poll(f_slot, r_slot, payload)
+            flags = pl.assemble(flags, f_slot, [step * _SLOT_STRIDE])
+            result = pl.assemble(result, r_slot, [step * _SLOT_STRIDE])
         return flags, result
 
-    return main.compile(
-        config=RunConfig(
-            backend_type=BackendType.Ascend950,
-            execution_mode=ExecutionMode.ONBOARD,
-            save_kernels_dir=str(directory),
-        )
+    return sweep
+
+
+def _make_payloads() -> torch.Tensor:
+    return torch.tensor(PAYLOADS, dtype=torch.int32)
+
+
+def _flag_poll_golden(_tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    expected_flags = torch.zeros(_TOTAL_ELEMS, dtype=torch.int32)
+    expected_result = torch.full((_TOTAL_ELEMS,), -99, dtype=torch.int32)
+    for step, payload in enumerate(PAYLOADS):
+        base = step * _SLOT_STRIDE
+        expected_flags[base : base + 3] = torch.tensor([1, payload, 1], dtype=torch.int32)
+        expected_result[base : base + 2] = torch.tensor([0, payload], dtype=torch.int32)
+    return {"flags": expected_flags, "result": expected_result}
+
+
+def _make_flag_poll_case(core: Any) -> st.Case:
+    return st.case(
+        _make_poll_kernel(core),
+        inputs={
+            "payloads": st.tensor((_NUM_PAYLOADS,), pl.INT32, init=_make_payloads),
+            "flags": st.zeros((_TOTAL_ELEMS,), pl.INT32),
+            "result": st.full((_TOTAL_ELEMS,), -99, pl.INT32),
+        },
+        name=f"scalar_flag_poll_{core.name.lower()}",
+        golden=_flag_poll_golden,
+        rtol=0.0,
+        atol=0.0,
     )
 
 
-@pytest.mark.parametrize("core", [pl.Level.AIC, pl.Level.AIV])
-def test_persistent_scalar_flag_poll(core, tmp_path):
-    if os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1":
-        pytest.skip("Set PYPTO_RUN_VPTO_ONBOARD=1 and PYPTO_VPTO_DEVICE_ID to run on A5")
-    directory = Path(tmp_path) / core.name
-    compiled = _compile_poll(core, directory)
-    compiled.load()
-    _run_handshake(compiled, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
-
-
-def _run_handshake(compiled, device_id):
-    config = RunConfig(
-        backend_type=BackendType.Ascend950,
-        execution_mode=ExecutionMode.ONBOARD,
-        device_id=device_id,
-    )
-    with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-        handle = worker.register(compiled)
-        for payload in (42, -1234567, 7654321):
-            flags = torch.zeros(3, dtype=torch.int32)
-            result = torch.full((2,), -99, dtype=torch.int32)
-            handle(flags, result, payload)
-            assert result.tolist() == [0, payload]
-            assert flags.tolist() == [1, payload, 1]
+@st.cases(
+    _make_flag_poll_case(pl.Level.AIC),
+    _make_flag_poll_case(pl.Level.AIV),
+)
+def test_persistent_scalar_flag_poll(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

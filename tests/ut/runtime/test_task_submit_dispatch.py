@@ -603,7 +603,7 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     base_spec = SUITES["st-a5-onboard"]
     assert base_spec.forked is False
     plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
-    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+    assert [step["stage"] for step in plan["commands"]] == ["prepare", "execute"]
 
     # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
     # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
