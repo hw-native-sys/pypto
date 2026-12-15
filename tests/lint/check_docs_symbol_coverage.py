@@ -121,13 +121,8 @@ def namespace_exports(prefix: str, names: list[str]) -> list[str]:
     return [n for n in names if n not in excluded]
 
 
-# Destination-only tensor GET still needs its own user reference and catalog
-# row. The documented session/event APIs state their A3 RDMA restrictions;
-# URMA's native wait is described separately from RDMA's defer-only contract.
-_ASYNC_V1 = "pld async ops -- not documented while runtime support is being completed"
-DEFERRED: dict[str, str] = {
-    "pld.tensor.get_async": _ASYNC_V1,
-}
+# Map a fully qualified symbol to the reason its documentation is deferred.
+DEFERRED: dict[str, str] = {}
 
 # pld.tensor names that are permanent language abstractions, not catalog
 # operators: they create/view the window a real operator then acts on.

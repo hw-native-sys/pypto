@@ -15,7 +15,7 @@
 | `WaitCmp` | `Eq`, `Ge` | 等待谓词。`Eq`：等于时解除阻塞。`Ge`：大于等于时解除阻塞。 |
 | `ReduceOp` | `Sum`, `Max`, `Min`, `Prod` | 集合通信的规约算子。支持情况按操作而定：`allreduce` 支持全部四种；`reduce_scatter` 在 InCore 通道支持全部四种（HOST builtin 通道目前仅 lower `Sum`）。 |
 | `AtomicType` | `None_`, `Add` | 远程存储合并模式。`None_`：普通存储。`Add`：原子累加——要求目标为 `fp32`/`bf16`/`fp16`/`int32`/`int16`/`int8`，其中 `bf16` 目标仅支持 Ascend910（A2/A3）。 |
-| `pld.CommEngine` | `URMA` | 异步传输算子 `engine=` 参数的编译期引擎选择。目前仅 `URMA` 一种取值。这两个算子本章暂未覆盖——现状见 [Distributed Operators](../../dev/distributed_ops.md)。 |
+| `pld.CommEngine` | `URMA` | Tensor 异步传输使用 A5 URMA。显式 Tile session 也支持延迟完成的 A3 RDMA。 |
 | `DistributedTensor` | — | 绑定到通信域 window buffer 的 tensor 视图。 |
 | `pld.CommCtx` | — | 通信上下文句柄。 |
 
@@ -307,6 +307,21 @@ pld.tensor.put(dst, peer=1, src=local_chunk, atomic=pld.AtomicType.Add)
 # src 必须为 window-bound
 pld.tensor.get(dst, peer=1, src=peer_data)
 ```
+
+### 异步 Put 和 Get
+
+tensor 级的异步形式提交传输后立即返回，调用方可以用本地计算与之重叠。它们接受与 `put`/`get`
+相同的 offsets/shape 参数，并用 `engine=` 选择传输通道（默认 `pld.CommEngine.URMA`）。
+
+| 名称 | 签名 | 说明 |
+| ---- | ---- | ---- |
+| `put_async` | `(dst: DT, peer: IntLike, src: DT \| Tensor, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT` | 非阻塞地把本地 `src` 写入对端 rank 的 `dst`。完成由所在 task 负责，没有可等待的事件。 |
+| `get_async` | `(dst: DT \| Tensor, peer: IntLike, src: DT, dst_offsets=None, src_offsets=None, shape=None, *, engine=CommEngine.URMA) -> DT \| Tensor` | 非阻塞地把对端 rank 的 `src` 读入本地 `dst`，完成同样由所在 task 负责。 |
+| `get_async_event` | `(dst: DT \| Tensor, peer: IntLike, src: DT, *, engine=CommEngine.URMA) -> (dst, AsyncEvent)` | 与 `get_async` 相同，但返回完成事件，便于调用方显式安排消费顺序。仅支持整视图的连续传输，不接受 offsets 或 shape。 |
+
+`put_async`/`get_async` 的目的地只能在拥有该传输的 task 完成之后消费。`get_async_event` 的第二个
+返回值就是 tile 级形式返回的同一个 `AsyncEvent`，因此可与 `pld.system.wait_event` 或
+`pld.system.defer_wait_event` 配合使用。
 
 ### 分块与流水线约束
 

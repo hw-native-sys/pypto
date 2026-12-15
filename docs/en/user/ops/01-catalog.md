@@ -254,6 +254,7 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 | Put | [`pld.tensor.put`][pypto.language.distributed.op.tensor_ops.put] | — | — | `None_` / `Add` | All GM dtypes | `dst` must be window-bound. Supports chunked + pipelined staging. |
 | Get | [`pld.tensor.get`][pypto.language.distributed.op.tensor_ops.get] | — | — | — | All GM dtypes | `src` must be window-bound. Supports chunked + pipelined staging. |
 | Async PUT | `pld.tensor.put_async` | A5 URMA, InCore | — | — | Matching GM dtypes | Returns the destination alias; the producer task owns completion. The remote destination is window-bound; the local source may be ordinary GM. |
+| Async GET | [`pld.tensor.get_async`][pypto.language.distributed.op.tensor_ops.get_async] | A5 URMA, InCore | — | — | Matching GM dtypes | Reads a remote window into local GM. The result aliases the destination and the producer task owns completion. |
 | URMA GET Event | `pld.tensor.get_async_event` | A5 URMA, InCore | — | — | Matching GM dtypes | Returns `(dst_alias, event)`; pair with `pld.system.defer_wait_event`. Tensor RDMA is follow-up scope. |
 | Notify | [`pld.system.notify`][pypto.language.distributed.op.system_ops.notify] | `AtomicAdd` / `Set` | — | — | — | Side-effect-only signal deposit. |
 | Wait | [`pld.system.wait`][pypto.language.distributed.op.system_ops.wait] | `Eq` / `Ge` | — | — | — | Side-effect-only signal block. |
