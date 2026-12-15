@@ -22,7 +22,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard
+from typing import TYPE_CHECKING, Any, BinaryIO, TypeGuard, overload
 
 import torch
 
@@ -48,6 +48,7 @@ from ._artifact_metadata import (
 )
 from .compiled_program import (
     CallArg,
+    SimplerCallable,
     _default_platform,
     _extract_func_param_infos,
     _extract_param_infos,
@@ -68,9 +69,81 @@ _META_SCHEMA = 3
 _EXTERNAL_META_SCHEMA = 4
 
 if TYPE_CHECKING:
+    from _task_interface import ChipCallable
+    from simpler.worker import CallableHandle
+
     from pypto.runtime._artifact_runtime import ArtifactRuntime
     from pypto.runtime.distributed_runner import DistributedWorker, ReadOnlyHostTensor
     from pypto.runtime.runner import RunConfig
+
+
+@dataclass(frozen=True)
+class SimplerHostCallable:
+    """Generated HOST entry and the dependencies needed by a Simpler caller."""
+
+    entry: Callable[..., None]
+    alloc_intermediates: Callable[..., None] | None
+    parameter_names: tuple[str, ...]
+    chip_callables: Mapping[str, "ChipCallable"]
+    sub_workers: Mapping[str, Callable[..., None]]
+    required_callbacks: frozenset[str]
+    runtime_name: str
+    enable_sdma: bool
+    _host_tensor_indices: Mapping[str, frozenset[int]] = field(repr=False)
+
+    def bind_sub_workers(
+        self, callbacks: Mapping[str, Callable[..., None]] | None = None
+    ) -> dict[str, Callable[..., None]]:
+        """Resolve abstract SubWorkers and optional overrides before registration.
+
+        Each callback receives one Simpler MappedArgs argument. Register the
+        returned functions and pass their handles to `bind` as `sub_ids`.
+        """
+        from pypto.runtime.distributed_runner import _bind_sub_workers  # noqa: PLC0415
+
+        return _bind_sub_workers(dict(self.sub_workers), dict(callbacks or {}), set(self.required_callbacks))
+
+    def bind(
+        self,
+        *,
+        tensors: dict[str, Any],
+        callables: Mapping[str, "CallableHandle"],
+        sub_ids: Mapping[str, "CallableHandle"],
+        keepalive: list[Any],
+        world_size: int,
+        window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+    ) -> Callable[..., None]:
+        """Bind caller-owned arguments to an orchestration callback for `Worker.run()`.
+
+        Supply the handles returned by the caller's Worker registration. The
+        binding preserves the generated tensor transfer contracts and logical
+        dispatch order. Keep tensors and temporary arguments live through completion.
+        """
+        from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
+            _ChipCallables,
+            _make_dispatch_orchestration,
+        )
+
+        missing_chips = self.chip_callables.keys() - callables.keys()
+        missing_subs = (self.sub_workers.keys() | self.required_callbacks) - sub_ids.keys()
+        if missing_chips or missing_subs:
+            raise ValueError(
+                f"Missing registered CHIP handles {sorted(missing_chips)} or "
+                f"SubWorker handles {sorted(missing_subs)}"
+            )
+        chip_cids = _ChipCallables()
+        chip_cids.update(callables)
+        chip_cids.host_tensor_indices.update(self._host_tensor_indices)
+        return _make_dispatch_orchestration(
+            self.entry,
+            tensors,
+            chip_cids,
+            dict(sub_ids),
+            None,
+            world_size,
+            keepalive,
+            window_sources=window_sources,
+        )
 
 
 def _host_entry_digest(entry: Path, params: list[_ParamInfo]) -> str:
@@ -443,6 +516,70 @@ class DistributedCompiledProgram:
     def execution_capabilities(self) -> ExecutionCapabilities:
         """Artifact consumers declared at compilation, without initializing workers."""
         return self._execution_capabilities
+
+    @overload
+    def get_simpler_callable(self, entry: None = None) -> SimplerHostCallable: ...
+
+    @overload
+    def get_simpler_callable(self, entry: str) -> SimplerCallable: ...
+
+    def get_simpler_callable(self, entry: str | None = None) -> SimplerHostCallable | SimplerCallable:
+        """Export the generated HOST entry or a named CHIP entry for Simpler.
+
+        Omitting the name loads the HOST entry, its optional intermediate
+        allocator, the CHIP callables, and the SubWorker dependencies. Passing
+        a name exports the CHIP callable and its native signature. The caller
+        owns Worker construction, registration, arguments, and execution.
+        """
+        if entry is None:
+            from pypto.runtime.distributed_runner import (  # noqa: PLC0415 -- optional runtime
+                _assemble_chip_callables,
+                _load_orch_entry,
+                _load_required_callbacks,
+                _load_sub_worker_fns,
+            )
+
+            host_entry, alloc_intermediates = _load_orch_entry(self.output_dir)
+            chips, runtime_name, enable_sdma = _assemble_chip_callables(self, prefer_prebuilt=True)
+            params, _, _ = self._get_metadata()
+            required = _load_required_callbacks(self.output_dir)
+            sub_workers = _load_sub_worker_fns(self.output_dir)
+            # Abstract SubWorker modules contain only a raising guard.
+            for name in required:
+                sub_workers.pop(name, None)
+            return SimplerHostCallable(
+                entry=host_entry,
+                alloc_intermediates=alloc_intermediates,
+                parameter_names=tuple(param.name for param in params),
+                chip_callables=chips,
+                sub_workers=sub_workers,
+                required_callbacks=frozenset(required),
+                runtime_name=runtime_name,
+                enable_sdma=enable_sdma,
+                _host_tensor_indices=chips.host_tensor_indices,
+            )
+
+        from pypto.runtime._prebuilt import (  # noqa: PLC0415 -- optional runtime
+            BINARY_MANIFEST,
+            BuildKind,
+            chip_directories,
+            load_prebuilt,
+        )
+
+        kind = BuildKind.DISTRIBUTED
+        chips = chip_directories(self.output_dir, kind)
+        if entry not in chips:
+            raise KeyError(f"Unknown CHIP entry {entry!r}; available entries: {', '.join(chips)}")
+
+        if self._artifact_runtime is not None:
+            chip, runtime, _ = self._artifact_runtime.load()[entry]
+        elif (self.output_dir / BINARY_MANIFEST).is_file():
+            chip, runtime, _ = load_prebuilt(self.output_dir, self.platform, kind)[entry]
+        else:
+            from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
+
+            chip, runtime, _ = _compile_and_assemble(chips[entry], self.platform)
+        return SimplerCallable(chip, runtime)
 
     @property
     def output_dir(self) -> Path:

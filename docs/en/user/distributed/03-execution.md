@@ -1,5 +1,50 @@
 # Execution
 
+## Export HOST orchestration to Simpler
+
+Call `compiled.get_simpler_callable()` on a distributed program to get the
+generated HOST entry, its optional `alloc_intermediates` function, and its
+named CHIP and SubWorker callables. `parameter_names` lists the binding keys
+in signature order, and `required_callbacks` names the SubWorkers that need
+a caller-supplied implementation. `sub_workers` contains only concrete
+implementations. Before registration, call
+`exported.bind_sub_workers(callbacks={"inspect_result": inspect_result})`
+to combine them with callbacks that accept one Simpler `MappedArgs` argument.
+Missing callbacks, unknown names, and incompatible signatures are rejected
+before Worker initialization. See `examples/runtime/distributed_callback.py`.
+
+Create a Simpler Worker using the exported runtime, register the CHIP and
+SubWorker callables, and initialize the Worker. Bind the caller's tensors and
+registration handles with `exported.bind(...)` and pass the returned
+orchestration to `worker.run(...)`. Run the optional intermediate allocator
+before initialization when using fork-inherited shared host tensors.
+The caller owns placement, buffers, communication domains, and cleanup.
+Run the complete example with
+`python examples/runtime/export_host_orchestration.py` on the A3 simulator.
+
+## Export a CHIP callable to Simpler
+
+`compiled.get_simpler_callable("chip_entry")` returns the named
+`ChipCallable`, its runtime name, and the argument directions recorded in the
+native signature. A single-chip `CompiledProgram` uses
+`get_simpler_callable()` without an entry name.
+
+```python
+from pypto.ir import DistributedCompiledProgram
+from simpler.worker import Worker
+
+program = DistributedCompiledProgram.from_dir(artifact_dir)
+exported = program.get_simpler_callable("chip_entry")
+with Worker(level=3, platform="a2a3", runtime=exported.runtime_name, device_ids=[0]) as worker:
+    handle = worker.register(exported.callable)
+    worker.init()
+    # Submit the caller's orchestration with this registered handle.
+```
+
+The caller initializes and closes the Worker, binds any communication domains,
+and submits `TaskArgs` through Simpler. Exporting a callable does not run the
+generated HOST entry.
+
 > **Legacy Python API examples:** `platform=` calls on this page are retained for
 > compatibility. They emit `DeprecationWarning`; new code should use
 > `backend_type` and `execution_mode`. See the [target mapping](../../dev/08-entry-points.md#legacy-platform-examples).

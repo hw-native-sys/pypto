@@ -194,6 +194,118 @@ def test_single_chip_restore_rejects_distributed_config(tmp_path):
         restore_artifact(store, handle, tmp_path / "runs", distributed_config=DistributedConfig())
 
 
+def test_export_named_ready_chip_without_loading_host_entry(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    entry = tmp_path / "orchestration" / "host_orch.py"
+    entry.write_text("raise AssertionError('HOST entry loaded during CHIP export')\n")
+    right = tmp_path / "next_levels" / "right" / "kernel_config.py"
+    right.write_text(right.read_text().replace("function_name='entry'", "function_name='right_entry'"))
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    fake_runtime.interface.ChipCallable.build.side_effect = lambda **args: SimpleNamespace(
+        **args, sig_count=len(args["signature"]), sig=args["signature"].__getitem__
+    )
+    monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    compiled = DistributedCompiledProgram.from_dir(tmp_path)
+    with pytest.raises(KeyError, match="Unknown CHIP entry 'other'"):
+        compiled.get_simpler_callable("other")
+    exported = compiled.get_simpler_callable("right")
+
+    assert exported.callable.func_name == "right_entry"
+    assert exported.runtime_name == "test_runtime"
+    assert exported.abi == (Direction.INOUT,)
+
+
+def test_export_generated_chip_builds_only_the_selected_entry(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    chip = SimpleNamespace(sig_count=0)
+    fake_runtime.runner._compile_and_assemble.side_effect = None
+    fake_runtime.runner._compile_and_assemble.return_value = (chip, "test_runtime", {})
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable("right")
+
+    assert exported.callable is chip
+    assert exported.abi == ()
+    fake_runtime.runner._compile_and_assemble.assert_called_once_with(
+        tmp_path / "next_levels/right", "a2a3sim"
+    )
+
+
+def test_export_ready_host_and_bind_registered_dependencies(tmp_path, fake_runtime, monkeypatch):
+    _generated(tmp_path, BuildKind.DISTRIBUTED)
+    _write(
+        tmp_path / "orchestration/host_orch.py",
+        "def _alloc_intermediates(tensors, world_size=1): tensors['scratch'] = [0] * world_size\n"
+        "def entry(orch, args, config, *, tensors, callables, sub_ids, _keep, world_size):\n"
+        "    orch.record(args, config, tensors, callables, sub_ids, _keep, world_size)\n"
+        "entry._pypto_distributed_entry = True\n",
+    )
+    _write(tmp_path / "sub_workers/inspect.py", "def inspect(args): raise RuntimeError('unbound')\n")
+    _write(tmp_path / "sub_workers/record.py", "def record(args): return args\n")
+    _write(tmp_path / "sub_workers/__required__.json", '["inspect"]')
+    kernel_config = tmp_path / "next_levels/right/kernel_config.py"
+    kernel_config.write_text(
+        kernel_config.read_text().replace("enable_sdma=True", "host_tensor_indices=[0], enable_sdma=True")
+    )
+    _prebuilt.prepare_prebuilt(tmp_path, "a2a3sim", BuildKind.DISTRIBUTED)
+    monkeypatch.setitem(sys.modules, "pypto.runtime.device_runner", None)
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = DistributedCompiledProgram.from_dir(tmp_path).get_simpler_callable()
+    assert exported.entry.__name__ == "entry"
+    assert exported.runtime_name == "test_runtime"
+    assert exported.enable_sdma
+    assert set(exported.chip_callables) == {"left", "right"}
+    assert exported.required_callbacks == {"inspect"}
+    assert set(exported.sub_workers) == {"record"}
+    with pytest.raises(ValueError, match="inspect.*must be supplied"):
+        exported.bind_sub_workers()
+    with pytest.raises(ValueError, match="typo"):
+        exported.bind_sub_workers({"typo": lambda args: None})
+    with pytest.raises(TypeError, match="inspect.*single positional"):
+        exported.bind_sub_workers({"inspect": lambda: None})
+    callback = Mock()
+    bound = exported.bind_sub_workers({"inspect": callback})
+    assert bound == {"record": exported.sub_workers["record"], "inspect": callback}
+    assert exported.alloc_intermediates is not None
+    tensors: dict[str, Any] = {}
+    exported.alloc_intermediates(tensors, world_size=2)
+    assert tensors == {"scratch": [0, 0]}
+
+    chips: dict[str, Any] = {"left": object(), "right": object()}
+    subs: dict[str, Any] = {name: object() for name in bound}
+    keepalive: list[Any] = []
+    with pytest.raises(ValueError, match="SubWorker handles.*inspect"):
+        exported.bind(
+            tensors=tensors,
+            callables=chips,
+            sub_ids={"record": subs["record"]},
+            keepalive=keepalive,
+            world_size=2,
+        )
+    run = exported.bind(tensors=tensors, callables=chips, sub_ids=subs, keepalive=keepalive, world_size=2)
+    orch = SimpleNamespace(record=Mock())
+    args, config = object(), object()
+    run(orch, args, config)
+    orch.record.assert_called_once_with(args, config, tensors, chips, subs, keepalive, 2)
+    assert orch.record.call_args.args[3].host_tensor_indices["right"] == {0}
+    assert (orch._pypto_chip_count, orch._pypto_commless_seq) == (2, 0)
+
+
+def test_export_single_chip_reuses_loaded_callable(tmp_path, fake_runtime, monkeypatch):
+    store, generated = _publish(tmp_path, BuildKind.SINGLE_CHIP)
+    compiled = restore_artifact(store, generated, tmp_path / "runs")
+    monkeypatch.setitem(sys.modules, "simpler.worker", None)
+
+    exported = compiled.get_simpler_callable()
+
+    assert exported.callable is compiled.chip_callable
+    assert exported.runtime_name == "test_runtime"
+    fake_runtime.runner._compile_and_assemble.assert_called_once()
+
+
 @pytest.mark.parametrize("kind", list(BuildKind))
 def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monkeypatch, kind):
     store, generated = _publish(tmp_path, kind)
@@ -217,6 +329,8 @@ def test_promote_all_children_and_restore_readonly(tmp_path, fake_runtime, monke
     restored = restore_artifact(readonly, runtime.handle, tmp_path / "readonly-runs")
     assert restored.program is None
     assert restored._artifact_runtime.load() == chips
+    if isinstance(restored, DistributedCompiledProgram):
+        assert restored.get_simpler_callable("right").callable == chips["right"][0]
     assert not list(store.root.rglob("__pycache__"))
     assert not (tmp_path / "readonly-runs").exists()
 

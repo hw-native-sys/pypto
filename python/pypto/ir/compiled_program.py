@@ -36,7 +36,7 @@ writer reads back — that cycle is gone: it lives in the ``param_info`` leaf no
 import ctypes
 import os
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
@@ -114,7 +114,22 @@ _ResidentTensorArg: TypeAlias = DeviceTensor | MpiDeviceTensor | StackedDeviceTe
 CallArg: TypeAlias = "torch.Tensor | _ResidentTensorArg | int | float | bool | ctypes._SimpleCData[Any]"
 
 if TYPE_CHECKING:
+    from _task_interface import ArgDirection, ChipCallable
+
     from pypto.runtime._artifact_runtime import ArtifactRuntime
+
+
+@dataclass(frozen=True)
+class SimplerCallable:
+    """A compiled CHIP callable and the runtime ABI needed to register it."""
+
+    callable: "ChipCallable"
+    runtime_name: str
+
+    @property
+    def abi(self) -> tuple["ArgDirection", ...]:
+        """Directions in the order recorded by the native CHIP signature."""
+        return tuple(self.callable.sig(index) for index in range(self.callable.sig_count))
 
 
 def _validate_fp4_carrier_shape(shape: Sequence[int], info: "_ParamInfo") -> None:
@@ -586,6 +601,10 @@ class _RuntimeFacade:
         self._ensure_runtime_loaded()
         assert self._runtime_name is not None
         return self._runtime_name
+
+    def get_simpler_callable(self) -> SimplerCallable:
+        """Export the CHIP artifact without creating or initializing a Worker."""
+        return SimplerCallable(self.chip_callable, self.runtime_name)
 
     def _host_tensor_indices(self) -> tuple[int, ...] | list[int]:
         """Read argument transfers without compiling binaries or opening a worker."""
