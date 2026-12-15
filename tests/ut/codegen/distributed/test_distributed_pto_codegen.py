@@ -2575,10 +2575,21 @@ def test_scatter_scratch_preserves_explicit_submit_output(tmp_path):
     backend.reset_for_testing()
     backend.set_backend_type(BackendType.Ascend950)
     program = PassManager.get_strategy(OptimizationStrategy.Default).run_passes(P)
+    # Scratch is the last writable tensor. Keep the implicit CommCtx suffix
+    # and make sure the caller still reads dst before the new scratch slot.
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SignatureContractValid)
+    passes.verify_properties(props, program, "URMA scratch injection")
+    fetch = program.get_function("fetch")
+    assert fetch is not None
+    assert fetch.params[-2].name_hint == "__urma_scatter_scratch"
+    assert isinstance(fetch.params[-1].type, ir.CommCtxType)
+    assert len(fetch.return_types) == 2
     files = generate(program, str(tmp_path), skip_ptoas=True)
     orch = files["orchestration/chip.cpp"]
     assert "add_output(urma_scatter_scratch_" in orch
     assert "add_output(ext_dst)" in orch, orch
+    assert orch.index("add_output(ext_dst)") < orch.index("add_output(urma_scatter_scratch_")
 
 
 def test_urma_scatter_get_mix_members_share_scratch_payload(tmp_path):

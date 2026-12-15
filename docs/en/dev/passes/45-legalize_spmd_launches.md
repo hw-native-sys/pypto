@@ -65,7 +65,10 @@ Explicit manual scopes retain their authored dependencies.
 
 Compiler-injected GM pipe scratch used by a single launch moves into its
 positive branch so allocation sizing stays adjacent to dispatch. User output
-allocations stay outside the guard. Shared compiler scratch is rejected.
+allocations stay outside the guard. The launch still returns scratch, but
+the guard omits that unused slot from both yields because the empty branch
+has no allocation. Task ID projections keep their launch indices.
+Shared compiler scratch is rejected.
 Dynamic launches inside Graph functions remain subject to Graph validation.
 
 ## API and properties

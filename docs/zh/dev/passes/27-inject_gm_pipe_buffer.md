@@ -9,14 +9,19 @@
 1. 找出每个函数体中包含 `aic_initialize_pipe` 或 `aiv_initialize_pipe` 的函数。
 2. 给上述每个函数追加一个新的 Out-tensor 参数 `__gm_pipe_buffer`。
 3. 沿调用图向上传播参数：调用了已新增参数函数的调用者，也会拿到该参数（让工作区从 Orchestration 一路下沉到 AIC/AIV）。
-4. 在 Orchestration 函数停止——它**不会**收到该参数，而是改为在每个调用点注入占位 `tensor.create`，由 codegen 后续计算真实大小并在主机侧物化。
+4. 在 Orchestration 或 Graph 边界停止传播。每个调用点通过占位 `tensor.create` 分配独立的工作区，由 codegen 计算实际大小。
 
 本 Pass 只在 IR 中连通 `__gm_pipe_buffer` 参数。GM 缓冲区 footprint 和槽位分配由
 codegen 负责：双向 `dir_mask=3` pipe 按一个共享双向工作区计量；其他显式 pipe
 按 `(pipe id, direction)` 分配互不重叠的 GM 区域，从而让 PTO codegen 可以独立映射
 每条 frontend pipe。
 
-在 Ascend950 上，`pld.tile.get_async` 与 `pld.tile.put_async` 通过相同的参数传递与调用点分配机制获得 `__urma_scatter_scratch`。每个 task 为每个物理 AIV 分配一条缓存行，两个方向共用：Scatter 与 Gather 的描述符对均为 64 字节，因此同时使用两个方向的 kernel 仍只需一个 `Out` 参数。Simpler 在提交时读取这两个描述符。
+在 Ascend950 上，`pld.tile.get_async` 和 `pld.tile.put_async` 共用一个 `__urma_scatter_scratch` 参数。
+每个任务为每个物理 AIV 预留 64 字节。Gather PUT 在此写入源描述符。连续 GET 沿用相同的调用约定。
+
+两种工作区都作为最后一个 `Out` 参数插入，位于末尾的通信上下文之前。非 void 函数在原有返回值之后
+返回工作区参数本身。调用者只提取原先使用的结果。例如，`Submit` 的结果从 `(out, tid)` 变为
+`(out, scratch, tid)`，调用者读取第 0 和第 2 项。void 函数保持原状。
 
 **前置要求**：
 
@@ -45,22 +50,11 @@ program = inject_pass(program)
 ## 算法
 
 ```text
-阶段 1 — 发现种子函数：
-  遍历每个函数。如果（递归扁平化后的）函数体中包含 aic_initialize_pipe
-  或 aiv_initialize_pipe 操作，则将其加入种子集合。
-
-阶段 2 — 给种子函数追加参数并向上传播：
-  使用工作队列，初始包含所有种子函数。每次弹出函数 F：
-    - 给 F 的参数列表追加 __gm_pipe_buffer（Out-tensor）。
-    - 对于程序中调用 F 的每个调用者 C：
-        - 若 C 是 Orchestration：记入 orch_needs_tensor_create。
-        - 否则：改写 C 中的调用点，将 C 自身的 __gm_pipe_buffer 参数转发，
-          并且如果 C 还未被改写过，则将 C 加入工作队列。
-
-阶段 3 — 在 Orchestration 调用点注入 tensor.create：
-  对 orch_needs_tensor_create 中的每个 Orchestration 函数，prepend 一条
-  占位 tensor.create，并改写相关调用以传递该工作区。codegen 根据
-  initialize_pipe 元数据计算最终分配形状。
+1. 查找初始化跨核 pipe 或提交 URMA 传输的函数。
+2. 沿调用图向上传播工作区需求，保持同一 Group 各成员的参数布局一致。
+   遇到 Orchestration 或 Graph 时停止，记录需要分配工作区的调用者。
+3. 在改写函数体前确定所有参数位置和返回槽。更新 Call 和 Submit 的实参、
+   结果类型和投影索引。在边界内转发工作区，在边界上逐次分配。
 ```
 
 ## 示例
@@ -77,6 +71,7 @@ class Before:
     @pl.function(type=pl.FunctionType.AIV)
     def compute_aiv(self, x, y, out_0):
         # ... aiv_initialize_pipe(...) 和 Vector ops ...
+        return out_0
 
     @pl.function(type=pl.FunctionType.Group)
     def compute(self, x, y, out_0):
@@ -101,18 +96,21 @@ class After:
     @pl.function(type=pl.FunctionType.AIV)
     def compute_aiv(self, x, y, out_0, __gm_pipe_buffer):
         # ... aiv_initialize_pipe(...) 引用 __gm_pipe_buffer ...
+        return out_0, __gm_pipe_buffer
 
     @pl.function(type=pl.FunctionType.Group)
     def compute(self, x, y, out_0, __gm_pipe_buffer):
         self.compute_aic(x, y, out_0, __gm_pipe_buffer)
-        return self.compute_aiv(x, y, out_0, __gm_pipe_buffer)
+        results = self.compute_aiv(x, y, out_0, __gm_pipe_buffer)
+        return results[0], __gm_pipe_buffer
 
     @pl.function(type=pl.FunctionType.Orchestration)
     def main(self, x, y):
         out_0 = pl.create_tensor([16, 128], dtype=pl.FP32)
         # 由本 Pass 注入的占位 tensor.create；最终分配形状由 codegen 生成。
         __gm_pipe_buffer = pl.create_tensor([1], dtype=pl.FP32)
-        return self.compute(x, y, out_0, __gm_pipe_buffer)
+        results = self.compute(x, y, out_0, __gm_pipe_buffer)
+        return results[0]
 ```
 
 ## 实现
@@ -125,11 +123,9 @@ Pass InjectGMPipeBuffer();
 
 **实现**：`src/ir/transforms/inject_gm_pipe_buffer_pass.cpp`
 
-- `ScratchUseFinder` —— 递归扫描 `aic_initialize_pipe` / `aiv_initialize_pipe`（通过 `op_predicates::IsInitializePipe`）
-- `AddScratchParam` —— 追加 Out-tensor 参数
-- `RewriteCallsForGMBuffer` —— 改写调用者的调用点
-- `CreateScratchTensor` —— 构造 Orchestration 侧的占位 `tensor.create`
-- `RewriteCallsWithPerCallGMBuffer` —— 驱动 Orchestration 侧的改写：插入占位并按调用点转发工作区
+- `ScratchUseFinder` 扫描需要工作区的操作。
+- `AddScratchParam` 插入参数并更新非 void 函数的返回类型。
+- `ScratchRewriter` 改写返回语句、调用和结果投影，并通过 `CreateScratchTensor` 生成调用点分配。
 
 **Python 绑定**：`python/bindings/modules/passes.cpp`
 
@@ -138,7 +134,7 @@ passes.def("inject_gm_pipe_buffer", &pass::InjectGMPipeBuffer,
            "Inject __gm_pipe_buffer workspace parameter for GM-routed cross-core pipes");
 ```
 
-**测试**：通过 `tests/ut/ir/transforms/test_expand_mixed_kernel_a2a3.py`（Ascend910 流水线）传递性覆盖。
+**测试**：`tests/ut/ir/transforms/test_inject_gm_pipe_buffer.py` 和 `tests/ut/codegen/distributed/test_distributed_pto_codegen.py`。
 
 ## Pass 属性
 
@@ -157,5 +153,5 @@ passes.def("inject_gm_pipe_buffer", &pass::InjectGMPipeBuffer,
 | 与 `ExpandMixedKernel` 解耦 | 让原 Pass 专注于 AIC/AIV 函数体构建，并把 GM 工作区这一关注点收敛到一个可单独禁用的 Pass |
 | 通过 `AscendCrossCoreSpec::requires_gm_pipe_buffer` 进行后端门控 | 后端可按需启用，无需在 Pass 代码中散落 `if (backend == "910")` 之类的分支（参见 `pass-context-config.md`） |
 | 通过 `initialize_pipe` 操作识别种子，而非按函数名匹配 | 对函数重命名不敏感，也避免误改不需要 setup 的函数 |
-| 在 Orchestration 停止传播 | Orchestration 是主机侧调度层，由它来物化工作区并下发给设备侧被调函数最为自然 |
+| 在 Orchestration 和 Graph 停止传播 | 每次调用分配独立工作区 |
 | IR 分配保持为占位 | 让该 IR Pass 聚焦于参数连线，由 codegen 处理后端 footprint 和每条 pipe 的 GM offset |

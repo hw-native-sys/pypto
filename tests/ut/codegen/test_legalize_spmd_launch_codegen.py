@@ -174,6 +174,37 @@ def test_mixed_dynamic_launch_keeps_gm_pipe_allocation_inside_guard():
     assert "rt_submit_task(mixed_" in code
 
 
+def test_dynamic_mixed_submit_keeps_completion_after_workspace():
+    """The empty path has a completion handle but no GM pipe allocation."""
+
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            a: pl.Tensor[[128, 64], pl.FP32],
+            b: pl.Tensor[[64, 16], pl.FP32],
+            out: pl.Out[pl.Tensor[[128, 16], pl.FP32]],
+            n: pl.Scalar[pl.INDEX],
+        ) -> pl.Tensor[[128, 16], pl.FP32]:
+            with pl.spmd(n) as tid:
+                row = pl.tile.get_block_idx() * 16
+                shifted = pl.add(pl.slice(a, [16, 64], [row, 0]), 1.0)
+                product = pl.matmul(shifted, b)
+                out = pl.assemble(out, pl.add(product, 1.0), [row, 0])
+            _fence = pl.system.task_dummy(deps=[tid])
+            return out
+
+    result, code = _compile(Program, False)
+    props = passes.IRPropertySet()
+    props.insert(passes.IRProperty.SSAForm)
+    props.insert(passes.IRProperty.UseAfterDef)
+    passes.verify_properties(props, result, "LegalizeSpmdLaunches")
+    assert code.index("if (") < code.index("gm_pipe_buffer_") < code.index("rt_submit_task(mixed_")
+    assert "spmd_empty_tid" in code
+    assert code.count("rt_submit_dummy_task(") == 2
+
+
 def test_codegen_rejects_dynamic_launch_when_legalization_was_omitted():
     @pl.program
     class Program:

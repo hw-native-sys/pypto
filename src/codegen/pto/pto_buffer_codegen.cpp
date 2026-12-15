@@ -344,7 +344,9 @@ class BufferEmissionPreflight : public ir::IRVisitor {
           << "Direct Buffer IR return values must match the declared GM tensor results";
       for (size_t i = 0; i < ret->value_.size(); ++i) {
         auto value = ir::AsVarLike(ret->value_[i]);
-        CHECK_SPAN(value && tensor_parameters_.count(value.get()) != 0 &&
+        // A pipe workspace is a raw pointer for transport, but it is still a
+        // writable tensor parameter in the function's return contract.
+        CHECK_SPAN(value && (value.get() == workspace || tensor_parameters_.count(value.get()) != 0) &&
                        ir::structural_equal(ir::CloneTypeWithoutMemRef(value->GetType()),
                                             ir::CloneTypeWithoutMemRef(function_->return_types_[i])),
                    ret->span_)
