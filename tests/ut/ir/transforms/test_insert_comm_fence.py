@@ -2469,6 +2469,113 @@ def test_syncall_acquire_before_branch_yield():
     _assert_comm_equal(Before, Expected)
 
 
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_conditional_wait_covers_only_its_edge_of_syncall_acquire(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.FP32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            first: pl.Scalar[pl.BOOL],
+            peer: pl.Scalar[pl.INDEX],
+        ):
+            pl.system.syncall()
+            if first:
+                pld.system.wait(signal, [0, 0], 1, cmp=pld.WaitCmp.Eq)
+            offset = peer - peer
+            _tile = pld.tile.remote_load(payload, peer, [offset, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def intervening_wait(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.FP32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            first: pl.Scalar[pl.BOOL],
+            second: pl.Scalar[pl.BOOL],
+        ):
+            pl.system.syncall()
+            if first:
+                pld.system.wait(signal, [0, 0], 1, cmp=pld.WaitCmp.Eq)
+            if second:
+                pld.system.wait(signal, [0, 0], 2, cmp=pld.WaitCmp.Eq)
+            _tile = pld.tile.remote_load(payload, 0, [0, 0], [1, 64])
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.FP32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            first: pl.Scalar[pl.BOOL],
+            peer: pl.Scalar[pl.INDEX],
+        ):
+            pl.system.cacheinvalid()
+            pl.system.syncall()
+            if first:
+                pld.system.wait(signal, [0, 0], 1, cmp=pld.WaitCmp.Eq)
+                pl.system.cacheinvalid()
+            else:
+                pl.system.cacheinvalid()
+            offset = peer - peer
+            _tile = pld.tile.remote_load(payload, peer, [offset, 0], [1, 64])
+
+        @pl.function(type=pl.FunctionType.AIV)
+        def intervening_wait(
+            self,
+            payload: pld.DistributedTensor[[1, 64], pl.FP32],
+            signal: pld.DistributedTensor[[1, 1], pl.INT32],
+            first: pl.Scalar[pl.BOOL],
+            second: pl.Scalar[pl.BOOL],
+        ):
+            pl.system.cacheinvalid()
+            pl.system.syncall()
+            if first:
+                pld.system.wait(signal, [0, 0], 1, cmp=pld.WaitCmp.Eq)
+                pl.system.cacheinvalid()
+            if second:
+                pld.system.wait(signal, [0, 0], 2, cmp=pld.WaitCmp.Eq)
+                pl.system.cacheinvalid()
+            else:
+                pl.system.cacheinvalid()
+            _tile = pld.tile.remote_load(payload, 0, [0, 0], [1, 64])
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
+@pytest.mark.parametrize("ascend_backend", [backend.BackendType.Ascend950], indirect=True)
+def test_signal_wait_loop_batches_acquires_after_scalar_index_calculations(ascend_backend):
+    @pl.program
+    class Before:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            signal: pld.DistributedTensor[[4, 32], pl.INT32],
+            rank: pl.Scalar[pl.INDEX],
+        ):
+            for step in pl.range(1, 4):
+                sender = (rank + step) % 4
+                pld.system.wait(signal, [sender, 0], 1, cmp=pld.WaitCmp.Eq)
+
+    @pl.program
+    class Expected:
+        @pl.function(type=pl.FunctionType.AIV)
+        def main(
+            self,
+            signal: pld.DistributedTensor[[4, 32], pl.INT32],
+            rank: pl.Scalar[pl.INDEX],
+        ):
+            pl.system.cacheinvalid()
+            for step in pl.range(1, 4):
+                sender = (rank + step) % 4
+                pld.system.wait(signal, [sender, 0], 1, cmp=pld.WaitCmp.Eq)
+            pl.system.cacheinvalid()
+
+    _assert_comm_equal(Before, Expected, runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+
+
 def test_syncall_publishes_distributed_dma_once():
     @pl.program
     class Before:

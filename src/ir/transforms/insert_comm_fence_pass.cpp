@@ -41,7 +41,7 @@
  *     at task entry after dependency completion and before the first scalar access. PTOAS may omit a tagged
  *     acquire when scalar GM cache maintenance is unnecessary. Batched:
  *     a *pure wait-loop* (a for/while whose body contains only waits through
- *     seq/if nesting, with memory-inert control expressions) and a run of
+ *     seq/if nesting and memory-inert address calculations) and a run of
  *     consecutive waits each share ONE whole-GM cacheinvalid after the loop/run
  *     instead of one after every wait — nothing memory-touching happens between
  *     the waits, so after the last is equivalent to after every wait.
@@ -50,7 +50,9 @@
  *     can share it, including across intervening submissions and DMA.
  *   - before a cross-core syncall: release pending GM writes (a fence for DMA,
  *     a whole-cache clean and fence for scalar/opaque writes). After syncall,
- *     defer the acquire to the next cached payload access.
+ *     defer the acquire to the next cached payload access. A conditional wait
+ *     with a mandatory acquire covers its taken edge, so a generated deferred
+ *     acquire can move to the empty edge across memory-inert statements.
  *   - **notify**: nothing.
  *
  * Example sequences:
@@ -606,6 +608,54 @@ class StmtOnlyMutator : public IRMutator {
   }
 };
 
+// Scalar arithmetic, casts, constants and tuples are native expression nodes.
+// For calls require positive evidence: a zero-copy descriptor or a functional
+// tile computation whose operands and result are all local. In particular,
+// arange is tile.ci, while tile.load takes a GM Tensor even before placement.
+bool IsLocalValueType(const TypePtr& type) {
+  if (auto tile = As<TileType>(type)) return tile->memory_space_ != MemorySpace::DDR;
+  if (auto tuple = As<TupleType>(type)) {
+    return std::all_of(tuple->types_.begin(), tuple->types_.end(), IsLocalValueType);
+  }
+  return IsA<ScalarType>(type);
+}
+
+bool IsPurePreambleCall(const CallPtr& call) {
+  const auto* entry = LookupOpEntry(call->op_);
+  if (!entry) return false;
+  const auto& category = entry->GetOpCategory();
+  const auto evidence = entry->GetExecutionMemoryAccessEvidence();
+  if (category == "TensorOp") {
+    return evidence == ExecutionMemoryAccessEvidence::NoAccess || IsOp(call, "tensor.get_block_idx") ||
+           IsOp(call, "tensor.get_block_num") || IsOp(call, "tensor.get_subblock_idx") ||
+           IsOp(call, "tensor.set_validshape");
+  }
+  if (category != "TileOp" && category != "BufferOp") return false;
+  if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return true;
+  return category == "TileOp" && evidence == ExecutionMemoryAccessEvidence::Functional &&
+         IsLocalValueType(call->GetType()) &&
+         std::all_of(call->args_.begin(), call->args_.end(),
+                     [](const ExprPtr& arg) { return IsLocalValueType(arg->GetType()); });
+}
+
+class EntryPreamble : public OperandVisitor {
+ public:
+  static bool IsPureEntryPreambleStmt(const StmtPtr& stmt) {
+    if (!IsA<AssignStmt>(stmt) && !IsA<EvalStmt>(stmt)) return false;
+    EntryPreamble preamble;
+    preamble.InspectOperands(stmt);
+    return preamble.pure_;
+  }
+
+ private:
+  void VisitExpr_(const SubmitPtr&) override { pure_ = false; }
+  void VisitExpr_(const CallPtr& call) override {
+    pure_ &= IsPurePreambleCall(call);
+    if (pure_) IRVisitor::VisitExpr_(call);
+  }
+  bool pure_ = true;
+};
+
 // A completed GET or cross-core barrier can leave stale payload in the local D-cache.
 // Coalesce pending whole-cache acquires across barriers and GET destinations. A cached payload access
 // consumes it. No work is due on task return: a later kernel owns its own entry acquire.
@@ -641,7 +691,6 @@ class InsertPayloadAcquires : public StmtOnlyMutator {
   WRAP_ACQUIRE(ReturnStmt)
   WRAP_ACQUIRE(ContinueStmt)
   WRAP_ACQUIRE(IfStmt)
-  WRAP_ACQUIRE(SeqStmts)
   WRAP_ACQUIRE(InCoreScopeStmt)
   WRAP_ACQUIRE(ClusterScopeStmt)
   WRAP_ACQUIRE(HierarchyScopeStmt)
@@ -656,11 +705,49 @@ class InsertPayloadAcquires : public StmtOnlyMutator {
   WRAP_ACQUIRE(InlineStmt)
 #undef WRAP_ACQUIRE
 
+  StmtPtr VisitStmt_(const SeqStmtsPtr& op) override {
+    auto rewritten = StmtOnlyMutator::VisitStmt_(op);
+    auto seq = As<SeqStmts>(rewritten);
+    if (!seq) return Wrap(op, rewritten);
+
+    // A conditional wait already performs a required acquire on its taken
+    // edge. Sink an inserted join acquire to the empty edge when the only
+    // intervening statements are memory- and control-inert.
+    std::vector<StmtPtr> out;
+    out.reserve(seq->stmts_.size());
+    std::optional<size_t> wait_branch;
+    for (const auto& stmt : seq->stmts_) {
+      if (wait_branch && inserted_before_.count(stmt.get()) != 0) {
+        auto branch = MutableCopy(As<IfStmt>(out[*wait_branch]));
+        branch->else_body_ = std::make_shared<ControlFlowBody>(std::vector<StmtPtr>{stmt},
+                                                               std::vector<ExprPtr>{}, stmt->span_);
+        out[*wait_branch] = std::move(branch);
+        wait_branch.reset();
+        continue;
+      }
+      if (!EntryPreamble::IsPureEntryPreambleStmt(stmt)) {
+        wait_branch.reset();
+        if (IsConditionalWaitAcquire(stmt)) wait_branch = out.size();
+      }
+      out.push_back(stmt);
+    }
+    if (out.size() == seq->stmts_.size()) return Wrap(op, rewritten);
+    return Wrap(op, SeqStmts::Flatten(std::move(out), seq->span_));
+  }
+
+  static bool IsConditionalWaitAcquire(const StmtPtr& stmt) {
+    const auto branch = As<IfStmt>(stmt);
+    if (!branch || branch->HasElse() || !branch->then_body_->yield_values_.empty()) return false;
+    const auto& body = branch->then_body_->stmts_->stmts_;
+    return body.size() == 2 && IsLeafOp(body[0], "pld.system.wait") && IsCacheInvalidAll(body[1]) &&
+           !GetCallFromStmt(body[1])->GetKwarg<bool>("comm_acquire");
+  }
+
   StmtPtr VisitLoopStmt_(const LoopStmtPtr& op) override {
     return Wrap(op, StmtOnlyMutator::VisitLoopStmt_(op));
   }
 
-  StmtPtr Wrap(const StmtPtr& stmt, const StmtPtr& body) const {
+  StmtPtr Wrap(const StmtPtr& stmt, const StmtPtr& body) {
     const bool before = before_.count(stmt.get()) != 0;
     const bool after = after_.count(stmt.get()) != 0;
     const bool untag = untag_.count(stmt.get()) != 0;
@@ -674,6 +761,7 @@ class InsertPayloadAcquires : public StmtOnlyMutator {
     std::vector<StmtPtr> out;
     if (before) {
       out.push_back(MakeCacheInvalidAll(stmt->span_));
+      inserted_before_.insert(out.back().get());
     }
     out.push_back(std::move(current));
     if (after) {
@@ -968,6 +1056,7 @@ class InsertPayloadAcquires : public StmtOnlyMutator {
   std::unordered_map<const Stmt*, std::array<std::optional<bool>, 8>> backward_memo_;
   std::unordered_map<const Stmt*, LoopUse> loop_uses_;
   std::unordered_set<const Stmt*> before_;
+  std::unordered_set<const Stmt*> inserted_before_;
   std::unordered_set<const Stmt*> after_;
   std::unordered_set<const Stmt*> candidate_untags_;
   std::unordered_set<const Stmt*> untag_;
@@ -1193,54 +1282,6 @@ class InsertSyncAllPublishes : public StmtOnlyMutator {
   std::unordered_map<const Stmt*, State> releases_;
 };
 
-// Scalar arithmetic, casts, constants and tuples are native expression nodes.
-// For calls require positive evidence: a zero-copy descriptor or a functional
-// tile computation whose operands and result are all local. In particular,
-// arange is tile.ci, while tile.load takes a GM Tensor even before placement.
-bool IsLocalValueType(const TypePtr& type) {
-  if (auto tile = As<TileType>(type)) return tile->memory_space_ != MemorySpace::DDR;
-  if (auto tuple = As<TupleType>(type)) {
-    return std::all_of(tuple->types_.begin(), tuple->types_.end(), IsLocalValueType);
-  }
-  return IsA<ScalarType>(type);
-}
-
-bool IsPurePreambleCall(const CallPtr& call) {
-  const auto* entry = LookupOpEntry(call->op_);
-  if (!entry) return false;
-  const auto& category = entry->GetOpCategory();
-  const auto evidence = entry->GetExecutionMemoryAccessEvidence();
-  if (category == "TensorOp") {
-    return evidence == ExecutionMemoryAccessEvidence::NoAccess || IsOp(call, "tensor.get_block_idx") ||
-           IsOp(call, "tensor.get_block_num") || IsOp(call, "tensor.get_subblock_idx") ||
-           IsOp(call, "tensor.set_validshape");
-  }
-  if (category != "TileOp" && category != "BufferOp") return false;
-  if (evidence == ExecutionMemoryAccessEvidence::NoAccess) return true;
-  return category == "TileOp" && evidence == ExecutionMemoryAccessEvidence::Functional &&
-         IsLocalValueType(call->GetType()) &&
-         std::all_of(call->args_.begin(), call->args_.end(),
-                     [](const ExprPtr& arg) { return IsLocalValueType(arg->GetType()); });
-}
-
-class EntryPreamble : public OperandVisitor {
- public:
-  static bool IsPureEntryPreambleStmt(const StmtPtr& stmt) {
-    if (!IsA<AssignStmt>(stmt) && !IsA<EvalStmt>(stmt)) return false;
-    EntryPreamble preamble;
-    preamble.InspectOperands(stmt);
-    return preamble.pure_;
-  }
-
- private:
-  void VisitExpr_(const SubmitPtr&) override { pure_ = false; }
-  void VisitExpr_(const CallPtr& call) override {
-    pure_ &= IsPurePreambleCall(call);
-    if (pure_) IRVisitor::VisitExpr_(call);
-  }
-  bool pure_ = true;
-};
-
 // Insert release markers at publishing writes and acquire markers at waits.
 // Consecutive waits with memory-inert operands can share an acquire.
 class InsertCommMarkers : public StmtOnlyMutator {
@@ -1405,7 +1446,7 @@ class InsertCommMarkers : public StmtOnlyMutator {
     return IsA<LoopStmt>(stmt) && ClassifyWaitPurity(stmt) == WaitPurity::kPureWithAcquire;
   }
 
-  // Empty paths and PUT-only waits can participate in a wait run or loop
+  // Memory-inert address calculations can participate in a pure wait loop
   // without introducing a local acquire of their own.
   enum class WaitPurity { kNotPure, kPureWithoutAcquire, kPureWithAcquire };
 
@@ -1460,6 +1501,7 @@ class InsertCommMarkers : public StmtOnlyMutator {
       header.InspectOperands(loop);
       return header.may_access ? WaitPurity::kNotPure : ClassifyWaitPurity(loop->body_);
     }
+    if (EntryPreamble::IsPureEntryPreambleStmt(stmt)) return WaitPurity::kPureWithoutAcquire;
     return ClassifyWaitLeaf(GetCallFromStmt(stmt));
   }
 

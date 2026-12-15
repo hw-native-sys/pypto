@@ -97,6 +97,12 @@ its private counter with atomics on A5 and with device loads and single-line
 maintenance on A2/A3. Evaluating a scalar operand such as `used_cores` can still
 consume an earlier acquire.
 
+When an immediately preceding conditional signal wait already acquires on its
+taken edge, the pass moves the generated join acquire to the empty edge. The
+fold requires a mandatory whole-GM acquire at the end of the wait branch and
+allows only memory-inert statements between the branch and the generated
+acquire. It leaves entry and publication markers in place.
+
 ## Gather PUT source publication
 
 Before an A5 `pld.tile.put_async` reads a local GM source, including a window-backed source, the pass checks for preceding writes in its straight-line block. A GM fence drains pending Vec-to-GM MTE3 Tile stores. It covers later PUTs until another potentially aliasing write. Read-only sources at kernel entry need no payload release. The pass keeps one pending-write state per straight-line block rather than one per source buffer. Scoping the release to the buffer a PUT reads would require the written buffer and the source to be provably disjoint, and PyPTO has no runtime `noalias` contract: distinct SSA variables, MemRefs, or tensor parameters may all name one allocation, so a store to any of them may be the write this PUT has to publish. A write whose target cannot be named at all — an opaque or unregistered callee, or a Submit — is covered by the same state. A write whose target buffer cannot be named — an opaque or unregistered callee, or a Submit — is treated as affecting every source. Across control-flow boundaries or for unknown or Scalar writes, the pass conservatively uses a whole-GM clean and a GM fence when it cannot prove the source is already published. Descriptor publication still uses the Gather adapter's own cache-line clean and DDR barrier.
@@ -118,7 +124,7 @@ The structural part of the pass places the following publication and signal mark
 - **after each signal wait** — a **whole-GM** `system.cacheinvalid` (the consume-side
   invalidate before the next cacheable read). **Batched**: a run of consecutive
   waits, or a *pure wait-loop* (a `for`/`while` whose body — through `if`/`seq`
-  nesting — contains only waits **and at least one**, e.g. the mesh composite's
+  nesting — contains at least one wait and only waits and memory-inert calculations, e.g. the mesh composite's
   `for src: if src != me: wait(...)`), performs no memory access between the
   waits, so ONE whole-GM `cacheinvalid` is emitted after the run/loop instead
   of one per wait — `(P-1)` whole-cache flushes become 1 per barrier generation.
