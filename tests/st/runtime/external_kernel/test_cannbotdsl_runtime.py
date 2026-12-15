@@ -7,24 +7,30 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Direct A5 AIC/AIV/MIX chains: strict compilation, ordered submission and repeated visibility.
+"""A5 AIC/AIV/MIX chains through the direct bridge and ordinary JIT discovery.
 
 Run with --platform=a5; --codegen-only builds both device and orchestration
 binaries and constructs callables without starting a Worker. Both modes require
 the pinned Simpler package and CANN toolchain: KernelCompiler uses simpler_setup.
 Both modes also require CANNBotDSL with public device export; the tests skip otherwise.
-This tests the direct bridge under the external-kernel test policy exception,
-independently of automatic PyPTO JIT provider discovery.
+Only the direct bridge cases use handwritten orchestration to test the native ABI.
 """
+
+import re
+from pathlib import Path
+from types import ModuleType
 
 import pypto.language as pl
 import pytest
-from pypto import DataType, passes
+from pypto import CacheConfig, DataType, cache_stats, passes
 from pypto.backend.cannbotdsl_runtime import build_submitter, compile_task
 from pypto.backend.external_bridge import RuntimeTarget
 from pypto.backend.tmr_bridge import TMRBridge
+from pypto.jit._artifact_manifest import BuildKind
 from pypto.jit.external.contracts import CompileTarget, KernelRequest, ParameterSpec, TensorSpec
 from pypto.jit.external.providers.cannbotdsl import CANNBotDSLProvider
+from pypto.runtime._prebuilt import read_prebuilt
+from pypto.runtime.runtime_base import allocate_simpler_buffer, release_simpler_buffer
 
 
 def _runtime_target(prepared):
@@ -156,7 +162,7 @@ void cann_chain(const ChipTaskArgs& args) {{
         worker.init()
         # Different shapes on successive dynamic runs also check fresh bindings.
         for count in (96, 17, 192) if dynamic else (96, 96, 96):
-            buffers = [worker.malloc(count * 4) for _ in range(4)]
+            buffers = [allocate_simpler_buffer(worker, count * 4) for _ in range(4)]
             args = TaskArgs()
             for i, buffer in enumerate(buffers):
                 args.add_tensor(
@@ -179,11 +185,11 @@ void cann_chain(const ChipTaskArgs& args) {{
                     worker.copy_from(actual, buffer)
                     torch.testing.assert_close(actual, x + i, rtol=0, atol=0)
             for buffer in buffers:
-                worker.free(buffer)
+                release_simpler_buffer(worker, buffer)
             buffers = []
     finally:
         for buffer in buffers:
-            worker.free(buffer)
+            release_simpler_buffer(worker, buffer)
         worker.close()
 
 
@@ -383,7 +389,8 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
             count = 1
             for extent in spec.shape:
                 count *= extent
-            buffers.append(worker.malloc(count * (2 if spec.dtype == DataType.FP16 else 4)))
+            nbytes = count * (2 if spec.dtype == DataType.FP16 else 4)
+            buffers.append(allocate_simpler_buffer(worker, nbytes))
         args = TaskArgs()
         for slot, (buffer, spec) in enumerate(zip(buffers, specs)):
             args.add_tensor(
@@ -421,7 +428,7 @@ def test_cannbotdsl_compute(tmp_path, test_config, kind):
                 torch.testing.assert_close(actual, golden, rtol=0, atol=0)
     finally:
         for buffer in buffers:
-            worker.free(buffer)
+            release_simpler_buffer(worker, buffer)
         worker.close()
 
 
@@ -617,8 +624,17 @@ def test_cannbotdsl_graph_producer_consumer_chain_rebinds(tmp_path, test_config)
     torch.testing.assert_close(out1, (p1 + p1) * p1, rtol=0, atol=0)
 
 
+def _assert_binding_rejected(capfd, pattern, fn):
+    """HBG may report the binding assertion on C++ stderr and only a status code in Python."""
+    capfd.readouterr()
+    with pytest.raises(RuntimeError) as exc_info:
+        fn()
+    combined = str(exc_info.value) + "\n" + capfd.readouterr().err
+    assert re.search(pattern, combined), combined
+
+
 @pytest.mark.platforms("a5", reason="CANNBotDSL BF16 view replay requires the A5 host_build_graph runtime")
-def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config):
+def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config, capfd):
     from dataclasses import replace  # noqa: PLC0415
 
     import torch  # noqa: PLC0415
@@ -659,24 +675,15 @@ def test_cannbotdsl_graph_checks_derived_bf16_view(tmp_path, test_config):
     compiled(x, out, 32, config=config)
     torch.testing.assert_close(out, x[32:96], rtol=0, atol=0)
     # First invocation is aligned. The same graph's next view starts two bytes later.
-    with pytest.raises(RuntimeError, match="alignment"):
-        compiled(x, out, 1, config=config)
-    with pytest.raises(RuntimeError, match="storage bounds|view_offsets|buffer_elems"):
-        compiled(x, out, 65, config=config)
+    _assert_binding_rejected(capfd, "alignment", lambda: compiled(x, out, 1, config=config))
+    _assert_binding_rejected(
+        capfd,
+        "dimension 0|storage bounds|view_offsets|buffer_elems",
+        lambda: compiled(x, out, 65, config=config),
+    )
 
 
-@pytest.mark.platforms(
-    "a5", reason="CANNBotDSL BF16 cache-hit replay requires the A5 host_build_graph runtime"
-)
-def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path, test_config):
-    from dataclasses import replace  # noqa: PLC0415
-
-    import torch  # noqa: PLC0415
-
-    cb = pytest.importorskip("cannbotdsl")
-    if not hasattr(cb, "export_device"):
-        pytest.skip("installed CANNBotDSL lacks public device export")
-
+def _bf16_view_graph(cb: ModuleType):
     @cb.kernel
     def copy_tile(x, out):
         tile = cb.Buffer(cb.MemLoc.UB, cb.dtypes.bfloat16, cb.make_layout((64,)))
@@ -697,6 +704,21 @@ def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path,
         view = pl.tensor.slice(x, [64], [offset])
         return stage(view, out)
 
+    return entry
+
+
+@pytest.mark.platforms(
+    "a5", reason="CANNBotDSL BF16 cache-hit replay requires the A5 host_build_graph runtime"
+)
+def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path, test_config, capfd):
+    from dataclasses import replace  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    cb = pytest.importorskip("cannbotdsl")
+    if not hasattr(cb, "export_device"):
+        pytest.skip("installed CANNBotDSL lacks public device export")
+    entry = _bf16_view_graph(cb)
     x = torch.arange(128, dtype=torch.float32).bfloat16()
     out = torch.empty(64, dtype=torch.bfloat16)
     config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
@@ -709,8 +731,84 @@ def test_cannbotdsl_graph_cache_hit_replay_checks_standalone_bf16_view(tmp_path,
     torch.testing.assert_close(out, x[:64], rtol=0, atol=0)
     compiled(x, out, 32, config=config)
     torch.testing.assert_close(out, x[32:96], rtol=0, atol=0)
-    with pytest.raises(RuntimeError, match="alignment"):
-        compiled(x, out, 1, config=config)
+    _assert_binding_rejected(capfd, "alignment", lambda: compiled(x, out, 1, config=config))
+
+
+def _persistent_ready_pair(chain, args, config, runtime):
+    before = cache_stats()
+    with passes.PassContext([], runtime=runtime):
+        compiled = chain.compile(*args, config=config)
+    compiled.load()
+    cold = cache_stats()
+    assert cold.generation_builds == before.generation_builds + 1
+    assert cold.binary_builds == before.binary_builds + 1
+
+    chain._artifact_objects.clear()
+    with passes.PassContext([], runtime=runtime):
+        restored = chain.compile(*args, config=config)
+    assert cache_stats().ready_hits == cold.ready_hits + 1
+    assert cache_stats().generation_builds == cold.generation_builds
+    assert restored.program is None
+    manifest = read_prebuilt(Path(restored.output_dir), "a5", BuildKind.SINGLE_CHIP)
+    # Only the native AIV callback needs text-only admission in a mixed-source chain.
+    (native,) = [f for f in compiled.program.functions.values() if "external_source" in f.attrs]
+    policies = {k["name"]: k.get("binary_policy") for k in manifest["."]["kernels"]}
+    assert policies[native.name] == "a5-text-only"
+    restored.load()
+    assert cache_stats().binary_builds == cold.binary_builds
+    return compiled, restored
+
+
+@pytest.mark.platforms("a5", reason="CANNBotDSL persistent READY reuse requires A5 text-only callbacks")
+@pytest.mark.parametrize(
+    "runtime", [passes.RuntimeKind.TENSORMAP_AND_RINGBUFFER, passes.RuntimeKind.HOST_BUILD_GRAPH]
+)
+def test_cannbotdsl_jit_persistent_ready_reuse(tmp_path, test_config, runtime, monkeypatch, capfd):
+    from dataclasses import replace  # noqa: PLC0415
+
+    import torch  # noqa: PLC0415
+
+    for name in (
+        "CANNBOTDSL_EXPORT_CACHE_DISABLE",
+        "CANNBOTDSL_CACHE_MEM_DISABLE",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_ENTRIES",
+        "CANNBOTDSL_EXPORT_CACHE_MAX_BYTES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    cb = pytest.importorskip("cannbotdsl")
+    if not all(callable(getattr(cb, name, None)) for name in ("export_device", "device_export_cache_info")):
+        pytest.skip("requires cannbot-dsl 0.8.5 device export and cache statistics")
+    config = replace(
+        test_config,
+        cache_config=CacheConfig(True, tmp_path / "cache"),
+        save_kernels=False,
+        save_kernels_dir=None,
+        dump_passes=False,
+    )
+    a = torch.zeros((16, 32), dtype=torch.float16)
+    b = torch.zeros((32, 16), dtype=torch.float16)
+    x = (torch.arange(256, dtype=torch.float32) % 11).reshape(16, 16)
+    y = torch.ones_like(x)
+    out = torch.empty_like(x)
+    args = (a, b, x, y, out)
+    programs = _persistent_ready_pair(_jit_compute_chain(cb, "aiv"), args, config, runtime)
+    if not config.codegen_only:
+        for program in programs:
+            x.add_(1)
+            y.add_(2)
+            out.fill_(float("nan"))
+            program(*args, config=config)
+            vector = (x + y + 2) * (x + 1)
+            torch.testing.assert_close(out, (vector + vector) * vector, rtol=0, atol=0)
+
+    if runtime == passes.RuntimeKind.HOST_BUILD_GRAPH:
+        parent = torch.arange(128, dtype=torch.float32).bfloat16()
+        tile = torch.full((64,), float("nan"), dtype=torch.bfloat16)
+        _, restored = _persistent_ready_pair(_bf16_view_graph(cb), (parent, tile, 0), config, runtime)
+        if not config.codegen_only:
+            restored(parent, tile, 32, config=config)
+            torch.testing.assert_close(tile, parent[32:96], rtol=0, atol=0)
+            _assert_binding_rejected(capfd, "alignment", lambda: restored(parent, tile, 1, config=config))
 
 
 @pytest.mark.platforms("a5", reason="CANNBotDSL JIT requires A5 text-only callbacks")

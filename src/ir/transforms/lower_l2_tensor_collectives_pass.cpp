@@ -35,10 +35,8 @@
  *     results = __builtin_all_to_all_v__fp32(input, send_counts, target, signal, recv_counts)
  *     target = results[0]
  *
- * ``L`` must be a compile-time constant. The pass folds the admitted block count
- * ``B = CalAllToAllVBlocks(P, L)`` (``P`` is the signal's static ``NR``) and, for
- * ``B > 1``, attaches it to the call as the ``core_num`` / ``sync_start`` launch
- * spec — call attrs, not kernel parameters, so the ABI below is unchanged.
+ * The launch spec carries B = CalAllToAllVBlocks(signal.shape[0], L).
+ * Literal limits fold during lowering. Dynamic limits are evaluated before submit.
  *
  * The result is one ``rt_submit_aiv_task`` inside the caller's own pipeline —
  * no nested L2 -> L2 dispatch — and the collective participates in the normal
@@ -59,8 +57,7 @@
  *                 Each remote operand keeps its own communication domain.
  *
  * The rank count comes from ``CommContext::rankNum``, not from a scalar
- * argument: the CHIP orchestration cannot compute it (``pld.system.nranks``
- * has no orchestration codegen), and the context is derived per comm domain,
+ * argument: the context is derived per comm domain,
  * so its ``rankNum`` is exactly the ``domain_size`` the HOST dispatch used to
  * pass. The HOST rail therefore drops that scalar too, and the two argument
  * layouts coincide.
@@ -130,16 +127,6 @@ constexpr const char* kAllToAllV = "pld.tensor.all_to_all_v";
   return func && IsOrchestrationLike(func->func_type_) && func->level_.has_value() &&
          *func->level_ == Level::CHIP;
 }
-
-/// The admitted block count ``B`` for a requested limit ``L`` over ``P`` ranks
-/// (RFC #2521 frozen item #3): ``L`` while ``L < P``, otherwise the largest
-/// multiple of ``P`` not exceeding ``L``. Payload size never enters.
-///
-/// This is the compiler-side copy of the formula. The HOST rail evaluates it in
-/// its generated entry (``entry.cpp.in``), which is compiled standalone and cannot
-/// link against this file, so the two sites are kept in step by tests that run
-/// the RFC's worked-example table through both.
-[[nodiscard]] int64_t CalAllToAllVBlocks(int64_t p, int64_t l) { return l < p ? l : (l / p) * p; }
 
 /// Variant suffix and C++ element type the builtin kernel template is
 /// instantiated with.
@@ -431,63 +418,49 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
         << "LowerL2TensorCollectives: " << call->op_->name_
         << " has an unexpected operand count: " << call->args_.size();
 
-    // core_num (the final operand) is the requested block limit L, carried as a
-    // Scalar[INDEX] argument. It is consumed here and then dropped from the
-    // kernel call — it never reaches the kernel, whose argument layout must stay
-    // identical to the HOST rail's. What it becomes instead is the launch spec on
-    // the call (see the end of this function).
-    //
-    // Only a compile-time L is accepted. A runtime L would need the block count
-    // computed in the emitted orchestration, plus a runtime `signal stride >= B`
-    // check, and orchestration has no surface for raising that fatal today; the
-    // HOST rail takes a runtime L because its entry runs on the host.
-    auto core_num_const = As<ConstInt>(call->args_.back());
-    CHECK_SPAN(core_num_const != nullptr, call->span_)
-        << "CHIP pld.tensor.all_to_all_v: a runtime core_num is not supported on this rail yet; pass a "
-           "compile-time core_num (the HOST rail accepts a runtime value)";
-    const int64_t requested_blocks = core_num_const->value_;
+    // The trailing argument (``args_[5]``, or ``args_[6]`` for the indexed
+    // variant) is the requested block limit ``L`` as Scalar[INDEX]. It becomes
+    // the launch spec and is dropped from the kernel call, so the kernel ABI
+    // stays identical to the HOST rail's.
+    const ExprPtr& core_num_expr = call->args_.back();
+    auto core_num_scalar = As<ScalarType>(core_num_expr->GetType());
+    INTERNAL_CHECK_SPAN(core_num_scalar != nullptr, call->span_)
+        << "Internal error: pld.tensor.all_to_all_v core_num must have a ScalarType, got "
+        << core_num_expr->GetType()->TypeName();
+    const DataType core_num_dtype = core_num_scalar->dtype_;
+    auto core_num_const = As<ConstInt>(core_num_expr);
+    // Only meaningful on the literal path; the runtime path never reads it.
+    const int64_t requested_blocks = core_num_const ? core_num_const->value_ : 0;
     // The launch width is a 32-bit count, and the HOST entry bounds `core_num` to
     // the same [1, INT32_MAX] at runtime; a static request outside it can never
     // be honoured, so say so here instead of folding it into an overflowing B.
-    CHECK_SPAN(requested_blocks >= 1 && requested_blocks <= std::numeric_limits<int32_t>::max(), call->span_)
-        << "CHIP pld.tensor.all_to_all_v: core_num must be in [1, " << std::numeric_limits<int32_t>::max()
-        << "], got " << requested_blocks;
+    // A runtime request is not diagnosed here; its validity is the caller's.
+    if (core_num_const) {
+      CHECK_SPAN(requested_blocks >= 1 && requested_blocks <= std::numeric_limits<int32_t>::max(),
+                 call->span_)
+          << "CHIP pld.tensor.all_to_all_v: core_num must be in [1, " << std::numeric_limits<int32_t>::max()
+          << "], got " << requested_blocks;
+    }
 
     auto target_type = As<DistributedTensorType>(call->args_[1]->GetType());
     INTERNAL_CHECK_SPAN(target_type, call->span_)
         << "LowerL2TensorCollectives: pld.tensor.all_to_all_v target must be DistributedTensorType";
 
-    // The rank count P is a compile-time constant on this rail: the deducer
-    // requires `signal` to be [NR, S] with static NR and S, and the program is
-    // built once per rank count. That is what lets the compiler fold
-    // B = CalAllToAllVBlocks(P, L) here instead of in a generated entry. The
-    // kernel itself still reads the rank count from the CommContext, so NR must
-    // equal the runtime domain size — an invariant this rail already relies on
-    // for correctness (every counts address derives from NR), now also for width.
-    auto signal_type = As<DistributedTensorType>(call->args_[2]->GetType());
-    INTERNAL_CHECK_SPAN(signal_type && signal_type->shape_.size() == 2, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal must be a 2D DistributedTensor";
-    auto nranks_const = As<ConstInt>(signal_type->shape_[0]);
-    auto stride_const = As<ConstInt>(signal_type->shape_[1]);
-    INTERNAL_CHECK_SPAN(nranks_const && stride_const, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal must have a static [NR, S] shape "
-           "(deducer-enforced)";
-    const int64_t nranks = nranks_const->value_;
-    const int64_t signal_stride = stride_const->value_;
-    // Deducer-enforced positive; stated here because CalAllToAllVBlocks divides by P.
-    INTERNAL_CHECK_SPAN(nranks >= 1 && signal_stride >= 1, call->span_)
-        << "LowerL2TensorCollectives: pld.tensor.all_to_all_v signal [NR, S] must be positive, got ["
-        << nranks << ", " << signal_stride << "]";
-    const int64_t launched_blocks = indexed ? requested_blocks : CalAllToAllVBlocks(nranks, requested_blocks);
-
-    // A stride narrower than the launched gang is a defect, not something the
-    // kernel should clamp its way past (RFC #2521 §13.3). Compare against the
-    // folded B, never the raw L: L=10, P=8 launches 8 blocks, so S=8 is enough.
-    // Same condition and wording as the HOST rail's entry.
-    CHECK_SPAN(signal_stride >= launched_blocks, call->span_)
-        << "CHIP pld.tensor.all_to_all_v: signal stride (" << signal_stride
-        << ") is smaller than the admitted block count (" << launched_blocks
-        << ") for core_num=" << requested_blocks << ", nranks=" << nranks;
+    // The signal view has one row per rank in the target communicator.
+    const auto signal = As<DistributedTensorType>(call->args_[2]->GetType());
+    INTERNAL_CHECK_SPAN(signal && signal->shape_.size() == 2, call->span_) << "Expected a 2D signal";
+    const auto ranks = As<ConstInt>(signal->shape_[0]);
+    const auto stride = As<ConstInt>(signal->shape_[1]);
+    INTERNAL_CHECK_SPAN(ranks && ranks->value_ > 0 && stride, call->span_) << "Expected static signal [P, S]";
+    const int64_t nranks = ranks->value_;
+    const int64_t launched_blocks =
+        indexed || requested_blocks < nranks ? requested_blocks : (requested_blocks / nranks) * nranks;
+    if (core_num_const) {
+      CHECK_SPAN(stride->value_ >= launched_blocks, call->span_)
+          << "CHIP pld.tensor.all_to_all_v: signal stride (" << stride->value_
+          << ") is smaller than the admitted block count (" << launched_blocks
+          << ") for core_num=" << requested_blocks << ", nranks=" << nranks;
+    }
 
     // send_counts is read REMOTELY by every peer (the hand-written kernel
     // resolves each peer's copy through CommRemotePtr for the counts pull), so
@@ -502,8 +475,10 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
            "composite path) is not supported on this rail";
 
     auto spec = MakeAllToAllVKernelSpec(call, target_type->dtype_, indexed);
-    const auto dtype = As<ScalarType>(core_num_const->GetType())->dtype_;
-    return EmitKernelCall(call, spec, std::make_shared<ConstInt>(launched_blocks, dtype, call->span_));
+    const ExprPtr width = core_num_const
+                              ? std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_)
+                              : EmitRuntimeLaunchWidth(call, indexed, core_num_expr, nranks);
+    return EmitKernelCall(call, spec, width);
   }
 
   [[nodiscard]] CallPtr EmitKernelCall(const CallPtr& call, const BuiltinKernelSpec& spec,
@@ -540,6 +515,24 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
     return std::make_shared<Call>(kernel_callee, std::move(kernel_args),
                                   std::vector<std::pair<std::string, std::any>>{}, std::move(launch_attrs),
                                   result_type, call->span_);
+  }
+
+  /// Round max(L, P) down to a whole group of P. Below P this gives P,
+  /// so taking the minimum with L preserves small and non-positive limits.
+  /// These integer operations can also be evaluated for a recorded Graph.
+  [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, ExprPtr width,
+                                               int64_t nranks) {
+    const auto& span = call->span_;
+    if (!AsVarLike(width) && !As<ConstInt>(width)) width = BindPrefix("a2av_width_", width, span);
+    if (indexed) return width;
+
+    // Keep the rank count representable even for a narrow integer request.
+    if (As<ScalarType>(width->GetType())->dtype_ != DataType::INDEX) {
+      width = BindPrefix("a2av_width_", MakeCast(width, DataType::INDEX, span), span);
+    }
+    auto p = std::make_shared<ConstInt>(nranks, DataType::INDEX, span);
+    auto groups = BindPrefix("a2av_groups_", MakeFloorDiv(MakeMax(width, p, span), p, span), span);
+    return BindPrefix("a2av_blocks_", MakeMin(width, MakeMul(groups, p, span), span), span);
   }
 
   /// Require an operand to be row-major by construction, decided at compile time.

@@ -9,14 +9,11 @@
 
 """User-facing handle to worker-resident device memory.
 
-A :class:`DeviceTensor` exposes an opaque ``(data_ptr, shape, dtype)`` triple
-bound to a specific :class:`~pypto.runtime.Worker`'s address space. Tensors
-allocated by a Worker also retain simpler's owning ``Buffer`` handle; the
-address-free distributed wire ABI derives its ``Tensor`` descriptor from that
-handle instead of transporting the process-local pointer. Pass it to
-:class:`~pypto.ir.compiled_program.CompiledProgram` in place of a
-``torch.Tensor`` to skip the host→device copy on entry and the device→host
-copy on exit. Public L2 and distributed dispatch both derive an address-free
+A :class:`DeviceTensor` holds the shape, dtype and backing of a worker-resident
+tensor. A pointer-backed tensor exposes its device address. A Direct MPI
+tensor retains the owning Simpler ``Buffer`` and logical worker ID. Pass the
+tensor to its owning Worker to skip the host→device copy on entry and the
+device→host copy on exit. Public L2 and distributed dispatch derive an address-free
 wire ``Tensor`` from the retained owner ``Buffer``. The direct ``ChipTensor``
 adapter remains available only as a low-level compatibility helper.
 
@@ -41,14 +38,23 @@ from typing import Any
 import torch
 
 
-@dataclass(frozen=True)
-class DeviceTensor:
+class _MpiOwnership:
+    """Keep Worker state out of the pointer dataclass's constructor and serialized fields."""
+
+    _worker_id: int | None = None
+    _owner: object | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class DeviceTensor(_MpiOwnership):
     """Handle to a buffer already resident on a Worker.
 
     Attributes:
-        data_ptr: Device pointer of the first element this handle addresses.
-            For a borrowed view this is ``buffer.base + byte_offset``, not the
-            allocation base.
+        data_ptr: Device pointer for an addressable tensor. For a borrowed
+            view this is ``buffer.base + byte_offset``. Access raises
+            ``AttributeError`` for a Direct MPI tensor.
+        is_mpi: Whether the tensor uses a Direct MPI buffer handle.
+        worker_id: Owning logical rank for a Direct MPI tensor.
         shape: Logical tensor shape (all dimensions positive).
         dtype: Element ``torch.dtype``.
         byte_offset: Distance in bytes from the owning allocation's base to
@@ -121,40 +127,68 @@ class DeviceTensor:
         object.__setattr__(self, "buffer", buffer)
         object.__setattr__(self, "byte_offset", byte_offset)
 
+    @classmethod
+    def _from_mpi(
+        cls,
+        shape: tuple[int, ...],
+        dtype: torch.dtype,
+        buffer: Any,
+        worker_id: int,
+        owner: object,
+    ) -> DeviceTensor:
+        """Wrap a validated allocation made by the owning DistributedWorker.
+
+        The Buffer identifies the allocation even when its base is zero.
+        Leave ``data_ptr`` unset because the address belongs to the L2 process.
+        The Worker checks its ``_owner`` token and the exact registered handle.
+        Release removes the registry entry while the frozen fields stay intact.
+        Equality and hashing use handle identity and do not indicate liveness.
+        """
+        tensor = cls.__new__(cls)
+        object.__setattr__(tensor, "shape", shape)
+        object.__setattr__(tensor, "dtype", dtype)
+        object.__setattr__(tensor, "buffer", buffer)
+        object.__setattr__(tensor, "_worker_id", worker_id)
+        object.__setattr__(tensor, "_owner", owner)
+        return tensor
+
+    @property
+    def is_mpi(self) -> bool:
+        """Return whether this tensor is backed by a Direct MPI buffer."""
+        return self._worker_id is not None
+
+    @property
+    def worker_id(self) -> int:
+        """Return the logical owner of a Direct MPI tensor."""
+        if self._worker_id is None:
+            raise AttributeError("Pointer-backed DeviceTensor has no logical MPI worker ID")
+        return self._worker_id
+
     @property
     def nbytes(self) -> int:
         """Total bytes referenced by this handle."""
-        elem = torch.tensor([], dtype=self.dtype).element_size()
-        n = 1
-        for d in self.shape:
-            n *= d
-        return n * elem
+        return math.prod(self.shape) * torch.empty((), dtype=self.dtype).element_size()
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, DeviceTensor) or type(self) is not type(other):
+            return NotImplemented
+        if self.is_mpi or other.is_mpi:
+            return self is other
+        return (self.data_ptr, self.shape, self.dtype, self.byte_offset) == (
+            other.data_ptr,
+            other.shape,
+            other.dtype,
+            other.byte_offset,
+        )
+
+    def __hash__(self) -> int:
+        if self.is_mpi:
+            return object.__hash__(self)
+        return hash((self.data_ptr, self.shape, self.dtype, self.byte_offset))
 
     def __repr__(self) -> str:
-        return f"DeviceTensor(data_ptr=0x{self.data_ptr:x}, shape={self.shape}, dtype={self.dtype})"
-
-
-@dataclass(frozen=True, eq=False)
-class MpiDeviceTensor:
-    """A device allocation on a Direct MPI L2.
-
-    The Buffer identifies the allocation even when its ``base`` is zero.
-    ``worker_id`` is the logical rank that the allocating DistributedWorker
-    maps to the target L2, and ``_owner`` is that worker's ownership token.
-    Only the original object registered by that worker can be used. Release
-    removes its registry entry while the frozen fields retain their values.
-    """
-
-    shape: tuple[int, ...]
-    dtype: torch.dtype
-    buffer: Any = field(repr=False)
-    worker_id: int
-    _owner: object = field(repr=False)
-
-    @property
-    def nbytes(self) -> int:
-        """Logical byte length of the allocation."""
-        return math.prod(self.shape) * torch.empty((), dtype=self.dtype).element_size()
+        location = f"worker_id={self.worker_id}" if self.is_mpi else f"data_ptr=0x{self.data_ptr:x}"
+        return f"DeviceTensor({location}, shape={self.shape}, dtype={self.dtype})"
 
 
 @dataclass(frozen=True)
@@ -186,13 +220,13 @@ class StackedDeviceTensor:
         worker_ids: ``worker_ids[i]`` is the worker holding ``shards[i]``.
     """
 
-    shards: tuple[DeviceTensor | MpiDeviceTensor, ...]
+    shards: tuple[DeviceTensor, ...]
     full_shape: tuple[int, ...]
     worker_ids: tuple[int, ...]
 
     def __init__(
         self,
-        shards: Sequence[DeviceTensor | MpiDeviceTensor],
+        shards: Sequence[DeviceTensor],
         full_shape: Sequence[int],
         worker_ids: Sequence[int],
     ) -> None:
@@ -218,7 +252,7 @@ class StackedDeviceTensor:
         if len(set(workers_t)) != len(workers_t):
             raise ValueError(f"StackedDeviceTensor.worker_ids must be distinct, got {workers_t}")
         for i, shard in enumerate(shards_t):
-            if type(shard) not in (DeviceTensor, MpiDeviceTensor):
+            if type(shard) is not DeviceTensor:
                 raise TypeError(f"shard {i} must be a resident device tensor, got {type(shard).__name__}")
             if shard.shape != tail:
                 raise ValueError(
@@ -243,9 +277,7 @@ class StackedDeviceTensor:
         """Logical stacked shape, matching the ``DeviceTensor`` interface."""
         return self.full_shape
 
-    def __getitem__(
-        self, idx: int | slice | tuple[int | slice | EllipsisType, ...]
-    ) -> DeviceTensor | MpiDeviceTensor:
+    def __getitem__(self, idx: int | slice | tuple[int | slice | EllipsisType, ...]) -> DeviceTensor:
         """Return shard ``i`` for a leading-index ``i`` or ``(i, <full slices>)``.
 
         The generated ``host_orch`` emits either ``x[r]`` or ``x[r, 0:N, 0:M]``,

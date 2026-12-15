@@ -48,7 +48,8 @@ def alloc_window_buffer(
         size: Per-rank allocation size in bytes (``int`` or scalar
             :class:`ir.Expr`).
         name: Unique buffer identifier, kwarg-only.
-        memory_source: Physical backing, "device" or "host". Host requires URMA resources.
+        memory_source: Physical backing, "device" or "host". The compiler infers
+            workspace requirements from the target and the window's uses.
         init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
             contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
         span: Optional source span (auto-captured if absent).
@@ -663,7 +664,8 @@ def all_to_all_v(
 
     5-arg window-as-result intrinsic: 2D Tensor or DistributedTensor
     [NR*MAX_RECV, SIZE] input, DistributedTensor [NR*MAX_RECV, SIZE] target
-    (staging window / result), INT32 barrier signal [NR, 1], INT32
+    (staging window / result), INT32 barrier signal [NR, S] with one row per rank in the
+    target communication domain and at least one column per launched block, INT32
     ``send_counts`` [NR] / [NR, 1] holding the number of rows to send to each
     destination, and window-bound INT32 ``recv_counts`` [NR, 1] that receives
     per-source valid-row counts after the barrier. The hand-written builtin
@@ -702,11 +704,16 @@ def all_to_all_v(
     CHIP/L2 or HOST rail (``LowerL2TensorCollectives`` /
     ``LowerHostTensorCollectives``) — a maximum, not a promise: the admitted
     block count ``B`` is computed at the entry (``CalAllToAllVBlocks``) and may
-    be less than ``L``. Accepts a compile-time positive ``int`` or a genuine
+    be less than ``L``. For each exchange, all participating ranks must pass the
+    same positive value of ``L``. Accepts a compile-time positive ``int`` or a genuine
     ``Scalar[INDEX]`` ``Expr`` — a dynamic value is type-checked here but not
-    evaluated at compile time; its positivity is validated at the runtime
-    entry instead. The InCore composite rail requires a compile-time
-    ``core_num == 1`` and is rejected otherwise by ``LowerCompositeOps``.
+    evaluated at compile time; its validity — including positivity — is the
+    caller's responsibility, and only compile-time values are diagnosed here.
+    A recorded Graph keys its launch on the width derived from the boundary inputs.
+    Ordinary CHIP orchestration skips a non-positive dynamic width; the HOST entry
+    validates it at runtime. The InCore composite rail requires a
+    compile-time ``core_num == 1`` and is rejected otherwise by
+    ``LowerCompositeOps``.
     """
     if isinstance(core_num, bool):
         raise TypeError("pld.tensor.all_to_all_v core_num must be a positive int, got bool")
