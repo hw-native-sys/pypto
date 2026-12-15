@@ -235,6 +235,52 @@ def test_discarded_exchange_forwards_all_live_writebacks():
         assert last.expr.args[slot + 2] is stmt.var
 
 
+@pytest.mark.parametrize(
+    ("op", "extra"), [("all_to_all_v", ""), ("indexed_all_to_all_v", ", index, core_num=2")]
+)
+def test_receive_counts_keep_their_window_across_local_writeback(op, extra):
+    """A local-only kernel operand can supply a later task's remote window."""
+    program = pl.parse_program(f"""
+@pl.program
+class ForwardCounts:
+    @pl.function(type=pl.FunctionType.InCore)
+    def consume(self, received: pld.DistributedTensor[[2, 1], pl.INT32],
+                out: pl.Out[pl.Tensor[[2, 1], pl.INT32]]) -> pl.Tensor[[2, 1], pl.INT32]:
+        tile = pl.load(received, [0, 0], [2, 1])
+        out = pl.store(tile, [0, 0], out)
+        return out
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip(self, stage: pl.Tensor[[8, 64], pl.FP32],
+             counts: pld.DistributedTensor[[2, 1], pl.INT32],
+             index: pl.Tensor[[2, 4], pl.INT32],
+             data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+             signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+             recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+             other: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+             out: pl.Out[pl.Tensor[[2, 1], pl.INT32]]):
+        pld.tensor.{op}(stage, data, signal, counts, recv{extra})
+        self.consume(recv, out)
+        pld.tensor.all_to_all_v(stage, data, signal, recv, other)
+""")
+    lowered = passes.lower_l2_tensor_collectives()(program)
+    ir.assert_structural_equal(lowered, pl.parse_program(ir.python_print(lowered, format=False)))
+    result = passes.materialize_dist_tensor_ctx()(passes.derive_call_directions()(lowered))
+    chip = _get_func(result, "chip")
+    assert chip is not None
+    exchange, consume, again = _collect_calls(chip.body)
+    kernel = _get_func(result, exchange.op.name)
+    assert kernel is not None
+    assert not isinstance(kernel.params[-4].type, ir.DistributedTensorType)
+    assert sum(isinstance(p.type, ir.CommCtxType) for p in kernel.params) == 3
+    assert isinstance(consume.args[0].type, ir.DistributedTensorType)
+    assert again.args[1] is consume.args[0]
+    recv_ctx = next(p for p in chip.params if p.name_hint == "recv_ctx")
+    assert consume.args[-1] is recv_ctx
+    assert again.args[-3] is recv_ctx
+    assert all(arg is not recv_ctx for arg in exchange.args)
+
+
 def test_collective_embedded_in_a_return_is_lowered():
     """``return pld.tensor.all_to_all_v(...)`` — no intermediate binding.
 

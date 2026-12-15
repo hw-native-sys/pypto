@@ -207,8 +207,10 @@ the CHIP rail, which cannot compute a rank count at all —
 `MaterializeDistTensorCtx` appends one context per remote operand in canonical
 parameter order (send counts, target, signal). Local input and receive counts
 stay plain `Tensor` in the synthesized signature, even when supplied as window
-views. Each context resolves to that operand's own domain; domains need not be
-equal. The caller ensures compatible participants and rank ordering.
+views. When a caller passes a window for receive counts, its writeback retains
+the window type and context. A later task can use it as send counts without
+adding a fourth context to the exchange kernel. Each context resolves to its
+operand's own domain. The caller ensures compatible participants and rank ordering.
 
 Indexed all-to-all-v inserts its local index tensor at `args[2]`, moving the three
 contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.

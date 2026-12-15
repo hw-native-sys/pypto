@@ -12,7 +12,6 @@
 #ifndef PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 #define PYPTO_IR_TRANSFORMS_UTILS_CCU_COLLECTIVE_UTILS_H_
 
-#include <cstddef>
 #include <map>
 #include <memory>
 #include <sstream>

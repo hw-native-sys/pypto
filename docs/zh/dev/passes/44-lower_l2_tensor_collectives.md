@@ -181,8 +181,9 @@ rank 数，`pld.system.nranks` 只有 InCore 代码生成，没有 orchestration
 
 `MaterializeDistTensorCtx` 按规范化参数顺序追加每个远端操作数的 context：
 send counts、target、signal。本地 input 和 receive counts 在合成签名中始终为
-普通 `Tensor`，即使调用者传入窗口 view。每个 context 解析到该操作数自己的域；
-不要求同域，参与设备和 rank 顺序的兼容性由调用者保证。
+普通 `Tensor`，即使调用者传入窗口 view。接收计数的回写结果保留调用方的窗口类型和
+context，后续任务可以将其用作发送计数，交换内核仍然只需要三个 context。
+每个 context 对应操作数自己的域，调用者需保证参与设备和 rank 顺序兼容。
 
 Indexed all-to-all-v 在 `args[2]` 插入本地 index tensor，将三个 context 移至
 `args[6..8]`。target 使用 URMA，signal 和 send counts 使用 MTE。

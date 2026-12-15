@@ -508,15 +508,15 @@ class LowerL2TensorCollectivesMutator : public lower_l2::CollectiveLowerer {
 
   [[nodiscard]] CallPtr EmitKernelCall(const CallPtr& call, const BuiltinKernelSpec& spec,
                                        const ExprPtr& width) {
-    // A variant can be reused across shapes. Derive the tuple from this call's
-    // actual operands, not the shape of the first caller that created the kernel.
+    // Writebacks alias the caller's descriptors. A receive-count window keeps
+    // its distributed identity even though the kernel only needs its local data.
     std::vector<ExprPtr> kernel_args;
     std::vector<TypePtr> result_types;
     for (const auto& operand : spec.operands) {
       CheckOperandIsRowMajor(operand.value, call->op_->name_, operand.name, call->span_);
       kernel_args.push_back(operand.value);
       if (operand.direction != ParamDirection::In) {
-        result_types.push_back(CanonicalParamType(operand.distributed, operand.value, call->span_));
+        result_types.push_back(operand.value->GetType());
       }
     }
     auto result_type = MakeCallResultType(result_types);
