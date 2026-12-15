@@ -122,7 +122,12 @@ def test_declared_case_runs(case_run, test_config, request):
     # a published artifact directory. ``None`` here means collection did not see
     # the declaration and the case fell back to inline compilation.
     assert case_run.work_dir.is_dir()
-    assert list(case_run.work_dir.rglob("*.pto"))
+    pto_roots = [
+        (case_run.work_dir / sub).resolve()
+        for sub in ("kernels", "ptoas")
+        if (case_run.work_dir / sub).exists()
+    ] or [case_run.work_dir.resolve()]
+    assert [p for root in pto_roots for p in root.rglob("*.pto")]
     assert (case_run.work_dir / "kernel_config.py").is_file()
     if (
         request.config.getoption("--precompile-workers") is not None
@@ -153,7 +158,12 @@ def test_per_item_codegen_only_mark_skips_execution_and_exposes_work_dir(case_ru
     assert test_config.codegen_only is True
     assert case_run.case.get_codegen_only() is True
     assert case_run.work_dir.is_dir()
-    assert list(case_run.work_dir.rglob("*.pto"))
+    pto_roots = [
+        (case_run.work_dir / sub).resolve()
+        for sub in ("kernels", "ptoas")
+        if (case_run.work_dir / sub).exists()
+    ] or [case_run.work_dir.resolve()]
+    assert [p for root in pto_roots for p in root.rglob("*.pto")]
     assert (case_run.work_dir / "kernel_config.py").is_file()
     assert not (case_run.work_dir / "golden.py").exists()
     assert not (case_run.work_dir / "data").exists()
@@ -183,7 +193,12 @@ def test_stage1_mark_stages_compile_exposes_work_dir_without_golden(case_run):
     """@pytest.mark.stages('compile') exposes case_run.work_dir even on 0-card hosts / --codegen-only."""
     case_run.assert_passed()
     assert case_run.work_dir.is_dir()
-    assert list(case_run.work_dir.rglob("*.pto"))
+    pto_roots = [
+        (case_run.work_dir / sub).resolve()
+        for sub in ("kernels", "ptoas")
+        if (case_run.work_dir / sub).exists()
+    ] or [case_run.work_dir.resolve()]
+    assert [p for root in pto_roots for p in root.rglob("*.pto")]
     assert (case_run.work_dir / "kernel_config.py").is_file()
     assert not (case_run.work_dir / "golden.py").exists()
 
@@ -684,7 +699,11 @@ class TestDfxExecutionIsolationAndParity:
         archived = list(exec_calls[-1][0].glob("previous-*/dfx_outputs/recording_1/execution_1/*.json"))
         assert [path.read_text(encoding="utf-8") for path in archived] == ["1"]
 
-    def test_inline_dfx_artifact_work_dir_with_non_default_memory_planner(self, tmp_path, monkeypatch):
+    def test_inline_dfx_artifact_work_dir_with_non_default_memory_planner(
+        self, tmp_path, monkeypatch, request
+    ):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
 
         case = st.case(
@@ -880,7 +899,9 @@ def _build_l3_tuple_program():
 class TestThreeStageRunnerAndDistributedL3:
     """Unit & harness tests for always-on work_dir, compile kwargs, and 2-phase L3 execution."""
 
-    def test_inline_and_prepared_work_dir_retention_and_cleanup(self, tmp_path, monkeypatch):
+    def test_inline_and_prepared_work_dir_retention_and_cleanup(self, tmp_path, monkeypatch, request):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
 
         monkeypatch.setattr(tr, "_pipeline_ctx", {})
@@ -991,7 +1012,25 @@ class TestThreeStageRunnerAndDistributedL3:
         assert dc.runtime == "host_build_graph"
         assert dc.aicpu_thread_num == 4
 
-    def test_recursive_next_levels_leaf_chip_prebuild(self, tmp_path, monkeypatch):
+        # Runner-level RunConfig(enable_software_pipeline=True) also disables default Buffer IR
+        # and keys with @swpipe1 without @buffer_ir.
+        default_case = st.case(_abs_entry, inputs=_ABS_INPUTS, name="swpipe_runner_cfg").for_platform("a2a3")
+        assert "@swpipe1" in tr._cache_key(default_case, "a2a3", session_software_pipeline=True)
+        assert "@buffer_ir" not in tr._cache_key(default_case, "a2a3", session_software_pipeline=True)
+        tr._compile_case_program(
+            default_case,
+            default_case.get_program(),
+            output_dir=str(tmp_path / "spy_swpipe_runner"),
+            backend_type=BackendType.Ascend910,
+            execution_mode=ExecutionMode.ONBOARD,
+            enable_software_pipeline=True,
+        )
+        assert captured["enable_software_pipeline"] is True
+        assert captured["enable_buffer_ir"] is False
+
+    def test_recursive_next_levels_leaf_chip_prebuild(self, tmp_path, monkeypatch, request):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
 
         nested_a = tmp_path / "next_levels" / "host_0" / "next_levels" / "chip_a"
@@ -1012,7 +1051,9 @@ class TestThreeStageRunnerAndDistributedL3:
         tr._prebuild_distributed_chips(tmp_path, "a2a3")
         assert built == [(flat_b, "a2a3"), (nested_a, "a2a3")]
 
-    def test_l3_two_phase_prepare_skip_execute_validate_and_dfx(self, tmp_path, monkeypatch):
+    def test_l3_two_phase_prepare_skip_execute_validate_and_dfx(self, tmp_path, monkeypatch, request):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto import passes as _passes  # noqa: PLC0415
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
         from pypto.runtime import distributed_runner as dist_runner_mod  # noqa: PLC0415
@@ -1143,8 +1184,10 @@ class TestThreeStageRunnerAndDistributedL3:
         assert not bad_res.passed
         assert bad_res.error is not None and "golden validation failed" in bad_res.error
 
-    def test_real_two_rank_l3_simulator_roundtrip(self, tmp_path, monkeypatch):
+    def test_real_two_rank_l3_simulator_roundtrip(self, tmp_path, monkeypatch, request):
         """End-to-end 2-rank L3 Stage 1 compile + Stage 2 a2a3sim execution + Stage 3 validation."""
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         monkeypatch.setattr(tr, "_pipeline_ctx", {})
         monkeypatch.setattr(tr, "_compile_futures", {})
         monkeypatch.setattr(tr, "_prepared_executed", set())
@@ -1179,7 +1222,11 @@ class TestThreeStageRunnerAndDistributedL3:
         sim_view.assert_passed()
         assert sim_view.work_dir == sim_art.work_dir
 
-    def test_stage1_compile_api_across_modes_l2_l3_errors_and_skips(self, tmp_path, monkeypatch):
+    def test_stage1_compile_api_across_modes_l2_l3_errors_and_skips(  # noqa: PLR0915
+        self, tmp_path, monkeypatch, request
+    ):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto import passes as _passes  # noqa: PLC0415
         from pypto.ir.compiled_program import CompiledProgram  # noqa: PLC0415
         from pypto.ir.distributed_compiled_program import DistributedCompiledProgram  # noqa: PLC0415
@@ -1346,7 +1393,9 @@ class TestThreeStageRunnerAndDistributedL3:
         with pytest.raises(AssertionError, match="Stage 2 already executed automatically"):
             _ = exec_view.compiled
 
-    def test_stage2_validate_false_and_compare_without_golden_l2_and_l3(self, tmp_path, monkeypatch):
+    def test_stage2_validate_false_and_compare_without_golden_l2_and_l3(self, tmp_path, monkeypatch, request):
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
         from pypto.runtime import device_runner as dev_runner_mod  # noqa: PLC0415
         from pypto.runtime import distributed_runner as dist_runner_mod  # noqa: PLC0415
 
@@ -1429,6 +1478,143 @@ class TestThreeStageRunnerAndDistributedL3:
         bad_cmp = tr.TestRunner(onboard_cfg).run(l3_cmp_fail, validate=True)
         assert not bad_cmp.passed
         assert bad_cmp.error is not None and "custom l3 reject" in bad_cmp.error
+
+    def test_no_golden_upgrade_and_single_rank_l3_lease_eviction(self, monkeypatch, tmp_path, request):
+        """Cover .no_golden upgrade, persisted input snapshots, L3 lease eviction, and stage1 retry."""
+        if request.config.getoption("--codegen-only"):
+            pytest.skip("runtime execution test skipped under --codegen-only")
+        import pypto.runtime.device_runner as dev_runner_mod  # noqa: PLC0415
+        import pypto.runtime.distributed_runner as dist_runner_mod  # noqa: PLC0415
+
+        import harness.core.test_runner as tr  # noqa: PLC0415
+        import harness.worker_lease as wl  # noqa: PLC0415
+
+        # 1) Shared cache key: golden=None first writes golden.py + data/.no_golden + zero data/out;
+        # a subsequent golden-bearing Case upgrades data/out both on compiled_dir and DFX runs/<tag>/.
+        shared_no_golden = st.case(
+            _abs_kernel,
+            inputs={"a": st.full((M, N), -4.0, pl.FP32), "out": st.zeros((M, N), pl.FP32)},
+            name="shared_upgrade_case",
+            golden=None,
+        )
+        shared_with_golden = st.case(
+            _abs_kernel,
+            inputs={"a": st.full((M, N), -4.0, pl.FP32), "out": st.zeros((M, N), pl.FP32)},
+            name="shared_upgrade_case",
+            golden=lambda t: torch.abs(t["a"]),
+        )
+        base_a = tmp_path / "shared_base_a"
+        tr._write_golden_for_test_case(shared_no_golden, base_a / "golden.py")
+        assert (base_a / "golden.py").is_file()
+        assert (base_a / "data" / ".no_golden").is_file()
+        dfx_exec_a = tr._execution_work_dir(base_a, DfxOptions(enable_dump_args=1))
+        assert (dfx_exec_a / "golden.py").is_file()
+        tr._atomic_save_data_files({"out": torch.full((M, N), 4.0)}, dfx_exec_a / "data" / "actual")
+        res_dfx = tr._validate_after_device_run(shared_with_golden, dfx_exec_a, 0.0)
+        assert res_dfx.passed, res_dfx.error
+        assert not (base_a / "data" / ".no_golden").is_file()
+
+        base_b = tmp_path / "shared_base_b"
+        tr._write_golden_for_test_case(shared_no_golden, base_b / "golden.py")
+        assert (base_b / "data" / ".no_golden").is_file()
+        tr._ensure_base_golden(shared_with_golden, base_b)
+        assert not (base_b / "data" / ".no_golden").is_file()
+        assert torch.equal(
+            torch.load(base_b / "data" / "out" / "out.pt", weights_only=True), torch.full((M, N), 4.0)
+        )
+
+        # 2) Single-rank L3 (n_ranks == 1, no @pytest.mark.multi_card) evicts any leased L2 ChipWorker
+        # before returning from TestRunner.compile() or dispatching inside TestRunner.run().
+        evictions: list[str] = []
+        monkeypatch.setattr(wl, "evict_worker_lease", lambda: evictions.append("evicted"))
+        monkeypatch.setattr(dev_runner_mod, "_compile_and_assemble", lambda *_a: (Mock(), "tmr", {}))
+        monkeypatch.setattr(
+            dist_runner_mod,
+            "_execute_distributed",
+            lambda _c, coerced, _cfg=None: coerced[1].copy_(coerced[0] * 2.0),
+        )
+        l3_one_rank = st.case(
+            _build_l3_per_rank_jit_host,
+            inputs={"x": st.full((1, 1, N), 5.0, pl.FP32), "y": st.zeros((1, 1, N), pl.FP32)},
+            name="l3_single_rank_evict",
+            golden=lambda t: t["x"] * 2.0,
+        ).bind_item("a2a3")
+
+        prep_dir = tmp_path / "prepared_l3_one_rank"
+        prep_dir.mkdir()
+        tr._install_backend(BackendType.Ascend910)
+        art_1r = tr._fused_compile_task(l3_one_rank, prep_dir, "a2a3", False, False, None)
+        assert art_1r.error is None
+        (prep_dir / "prepared.json").write_text(json.dumps([tr._cache_key(l3_one_rank)]), encoding="utf-8")
+        tr.configure_prepared_cases(prep_dir, None, session_id="l3_1r_evict", device_ids=[0])
+
+        onboard_cfg = RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.ONBOARD)
+        compiled_1r = tr.TestRunner(onboard_cfg).compile(l3_one_rank)
+        assert compiled_1r is not None
+        assert len(evictions) == 1
+
+        res_1r = tr.TestRunner(onboard_cfg).run(l3_one_rank)
+        assert res_1r.passed, res_1r.error
+        assert len(evictions) == 2
+
+        # 3) validate=False does not invoke golden; subsequent validate=True upgrades from persisted inputs.
+        calls = {"init": 0, "golden": 0}
+
+        def _non_idempotent_init():
+            calls["init"] += 1
+            return torch.full((1, 1, N), float(calls["init"]))
+
+        def _raising_or_doubling_golden(t):
+            calls["golden"] += 1
+            if calls["golden"] == 1 and fail_golden["active"]:
+                raise RuntimeError("golden must not be called when validate=False")
+            return t["x"] * 2.0
+
+        fail_golden = {"active": True}
+        l3_stateful_init = st.case(
+            _build_l3_per_rank_jit_host,
+            inputs={
+                "x": st.tensor((1, 1, N), pl.FP32, init=_non_idempotent_init),
+                "y": st.zeros((1, 1, N), pl.FP32),
+            },
+            name="l3_persisted_input_snapshot",
+            golden=_raising_or_doubling_golden,
+        ).bind_item("a2a3")
+        art_snap = tr._fused_compile_task(l3_stateful_init, prep_dir, "a2a3", False, False, None)
+        assert art_snap.error is None
+        (prep_dir / "prepared.json").write_text(
+            json.dumps([tr._cache_key(l3_stateful_init)]), encoding="utf-8"
+        )
+        tr.configure_prepared_cases(prep_dir, None, session_id="l3_snap", device_ids=[0])
+        assert tr.TestRunner(onboard_cfg).run(l3_stateful_init, validate=False).passed
+        assert calls == {"init": 1, "golden": 0}
+        fail_golden["active"] = False
+        res_snap_val = tr.TestRunner(onboard_cfg).run(l3_stateful_init, validate=True)
+        assert res_snap_val.passed, res_snap_val.error
+        assert calls["init"] == 1  # reloaded from persisted data/in, not re-initialized!
+
+        # 4) Failed _compile_inline_stage1 does not publish _inline_exec_dirs, allowing clean retry.
+        monkeypatch.setattr(tr, "_pipeline_ctx", {})
+        monkeypatch.setattr(tr, "_inline_exec_dirs", {})
+        flaky_case = st.case(_abs_entry, inputs=_ABS_INPUTS, name="flaky_inline_stage1").for_platform(
+            "a2a3sim"
+        )
+        orig_get_prog = flaky_case.get_program
+        attempt = {"n": 0}
+
+        def _flaky_prog():
+            attempt["n"] += 1
+            if attempt["n"] == 1:
+                raise RuntimeError("transient build failure")
+            return orig_get_prog()
+
+        monkeypatch.setattr(flaky_case, "get_program", _flaky_prog)
+        sim_runner = tr.TestRunner(
+            RunConfig(backend_type=BackendType.Ascend910, execution_mode=ExecutionMode.SIM)
+        )
+        assert not sim_runner.compile_stage1(flaky_case).passed
+        assert tr._inline_exec_dirs == {}
+        assert sim_runner.compile_stage1(flaky_case).passed
 
 
 if __name__ == "__main__":

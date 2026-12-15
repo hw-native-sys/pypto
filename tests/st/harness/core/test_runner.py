@@ -228,6 +228,8 @@ def _cache_key(
     resolved_platform: str | None = None,
     session_memory_planner: MemoryPlanner | None = None,
     compile_overrides: CompileOverrides | None = None,
+    *,
+    session_software_pipeline: bool = False,
 ) -> str:
     """Key the test name, platform, planner and optional Buffer representation.
 
@@ -253,7 +255,11 @@ def _cache_key(
         raise ValueError(f"cannot key an artifact for {tc.get_name()}: no platform resolved or bound")
     planner = _resolve_case_memory_planner(tc, session_memory_planner, compile_overrides)
     planner_tag = planner.name.lower() if planner is not None else "default"
-    representation = "@buffer_ir" if _case_uses_buffer_ir(tc, compile_overrides) else ""
+    sw_pipe = _resolve_case_software_pipeline(tc, compile_overrides)
+    eff_sw = sw_pipe if sw_pipe is not None else (True if session_software_pipeline else None)
+    representation = (
+        "@buffer_ir" if _case_uses_buffer_ir(tc, compile_overrides, enable_software_pipeline=eff_sw) else ""
+    )
     strategy = _resolve_case_strategy(tc, compile_overrides)
     strategy_tag = (
         f"@{strategy.name.lower()}"
@@ -266,8 +272,7 @@ def _cache_key(
     dp_tag = "@dumppasses" if _case_dumps_passes(tc, compile_overrides) else ""
     sync = _resolve_case_sync_strategy(tc, compile_overrides)
     sync_tag = f"@sync_{sync.name.lower()}" if sync is not None else ""
-    sw_pipe = _resolve_case_software_pipeline(tc, compile_overrides)
-    sw_tag = f"@swpipe{int(sw_pipe)}" if sw_pipe is not None else ""
+    sw_tag = f"@swpipe{int(eff_sw)}" if eff_sw is not None else ""
     rt = _resolve_case_runtime(tc, compile_overrides)
     rt_tag = f"@rt_{passes.runtime_kind_to_name(rt)}" if rt is not None else ""
     subw = _resolve_case_num_sub_workers(tc, compile_overrides)
@@ -377,14 +382,22 @@ def _execution_work_dir(compiled_work_dir: Path, dfx: DfxOptions | None) -> Path
     return exec_dir
 
 
-def _case_uses_buffer_ir(test_case: PTOTestCase, compile_overrides: CompileOverrides | None = None) -> bool:
+def _case_uses_buffer_ir(
+    test_case: PTOTestCase,
+    compile_overrides: CompileOverrides | None = None,
+    *,
+    enable_software_pipeline: bool | None = None,
+) -> bool:
     """Keep older duck-typed cases on their existing compile path unless overridden by marker."""
     ovr = _effective_compile_overrides(test_case, compile_overrides)
     if ovr is not None and "enable_buffer_ir" in ovr.explicit_keys:
         return ovr.enable_buffer_ir
-    if _resolve_case_software_pipeline(test_case, compile_overrides) is True and not getattr(
-        test_case, "_bound_enable_buffer_ir_explicit", False
-    ):
+    eff_sw = (
+        enable_software_pipeline
+        if enable_software_pipeline is not None
+        else _resolve_case_software_pipeline(test_case, compile_overrides)
+    )
+    if eff_sw is True and not getattr(test_case, "_bound_enable_buffer_ir_explicit", False):
         return False
     getter = getattr(test_case, "get_enable_buffer_ir", None)
     return getter is not None and getter() is True
@@ -638,7 +651,6 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
     codegen_only = bool(kwargs.pop("codegen_only", False)) or _case_is_codegen_only(
         test_case, compile_overrides
     )
-    enabled = _case_uses_buffer_ir(test_case, compile_overrides)
 
     final_program: ir.Program | None = None
 
@@ -667,6 +679,7 @@ def _compile_case_program(test_case: PTOTestCase, program: ir.Program, **kwargs:
         outer.get_enable_software_pipeline() if outer is not None else None,
         False,
     )
+    enabled = _case_uses_buffer_ir(test_case, compile_overrides, enable_software_pipeline=sw_pipe)
     rt_kind = _coalesce(
         kwargs.pop("runtime", None),
         _resolve_case_runtime(test_case, compile_overrides),
@@ -950,8 +963,15 @@ def _atomic_save_data_files(tensors: dict[str, Any], directory: Path) -> None:
         tmp_pt.replace(directory / f"{name}.pt")
 
 
-def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> None:
+def _write_golden_for_test_case(
+    test_case: PTOTestCase,
+    output_path: Path,
+    *,
+    compute_expected: bool = True,
+) -> None:
     """Materialize input/expected ``.pt`` files and write data-backed ``golden.py`` for *test_case*."""
+    import torch  # noqa: PLC0415
+
     from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -970,24 +990,39 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
         ]
 
         data_dir = output_path.parent / "data"
+        out_dir = data_dir / "out"
+        canonical_data_dir = out_dir.resolve().parent if out_dir.is_symlink() else data_dir
         has_golden = not isinstance(test_case, Case) or test_case.golden is not None
-        no_golden_marker = data_dir / ".no_golden"
-        if not _data_dir_has_files(data_dir, runtime_specs) or (has_golden and no_golden_marker.is_file()):
-            data = _materialize_tensors(runtime_specs)
-            in_data = {
-                s.name: data[s.name] for s in runtime_specs if not s.is_output or s.init_value is not None
-            }
-            _atomic_save_data_files(in_data, data_dir / "in")
+        should_compute = compute_expected and has_golden
+        no_golden_marker = canonical_data_dir / ".no_golden"
+        in_specs = [s for s in runtime_specs if not s.is_output or s.init_value is not None]
+        has_saved_inputs = all((canonical_data_dir / "in" / f"{s.name}.pt").is_file() for s in in_specs)
 
-            if has_golden:
+        if not _data_dir_has_files(canonical_data_dir, runtime_specs) or (
+            should_compute and no_golden_marker.is_file()
+        ):
+            if has_saved_inputs and should_compute and no_golden_marker.is_file():
+                data = {
+                    s.name: torch.load(canonical_data_dir / "in" / f"{s.name}.pt", weights_only=True).clone()
+                    for s in in_specs
+                }
+                missing_specs = [s for s in runtime_specs if s.name not in data]
+                if missing_specs:
+                    data.update(_materialize_tensors(missing_specs))
+            else:
+                data = _materialize_tensors(runtime_specs)
+                in_data = {s.name: data[s.name] for s in in_specs}
+                _atomic_save_data_files(in_data, canonical_data_dir / "in")
+
+            if should_compute:
                 # Compute golden outputs in memory and save to data/out/
                 test_case.compute_expected(data)
                 no_golden_marker.unlink(missing_ok=True)
             else:
-                data_dir.mkdir(parents=True, exist_ok=True)
+                canonical_data_dir.mkdir(parents=True, exist_ok=True)
                 no_golden_marker.touch()
             out_data = {s.name: data[s.name] for s in runtime_specs if s.is_output}
-            _atomic_save_data_files(out_data, data_dir / "out")
+            _atomic_save_data_files(out_data, canonical_data_dir / "out")
 
         write_golden_src = generate_golden_source(
             runtime_specs,
@@ -1003,14 +1038,33 @@ def _write_golden_for_test_case(test_case: PTOTestCase, output_path: Path) -> No
         tmp_golden.replace(output_path)
 
 
-def _ensure_base_golden(test_case: PTOTestCase, base_work_dir: Path) -> None:
+def _ensure_base_golden(
+    test_case: PTOTestCase,
+    base_work_dir: Path,
+    *,
+    compute_expected: bool = True,
+) -> None:
     """Materialize Stage 1 ``golden.py`` and ``data/`` on demand (e.g. post-fork)."""
     from harness.core.case import Case  # noqa: PLC0415 — avoids a module-level cycle
 
     if not isinstance(test_case, (PTOTestCase, Case)):
         return
+    has_golden = not isinstance(test_case, Case) or test_case.golden is not None
+    out_dir = base_work_dir / "data" / "out"
+    canonical_base = out_dir.resolve().parent.parent if out_dir.is_symlink() else base_work_dir
+    if compute_expected and has_golden and (canonical_base / "data" / ".no_golden").is_file():
+        _write_golden_for_test_case(test_case, canonical_base / "golden.py")
     if not (base_work_dir / "golden.py").is_file():
-        _write_golden_for_test_case(test_case, base_work_dir / "golden.py")
+        if compute_expected:
+            _write_golden_for_test_case(test_case, base_work_dir / "golden.py")
+        else:
+            _write_golden_for_test_case(
+                test_case,
+                base_work_dir / "golden.py",
+                compute_expected=False,
+            )
+        if canonical_base != base_work_dir and (base_work_dir / "data" / ".no_golden").is_file():
+            (base_work_dir / "data" / ".no_golden").unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1068,7 +1122,10 @@ def _compile_for_cache(  # noqa: PLR0913
     )
     stage1_only = _case_is_stage1_only(test_case)
     if not effective_codegen_only and not skip_golden and not stage1_only and not is_dist:
-        _write_golden_for_test_case(test_case, work_dir / "golden.py")
+        if getattr(test_case, "_needs_golden", True):
+            _write_golden_for_test_case(test_case, work_dir / "golden.py")
+        else:
+            _write_golden_for_test_case(test_case, work_dir / "golden.py", compute_expected=False)
 
 
 @dataclass
@@ -1725,9 +1782,12 @@ def _schedule_exec_after_golden(
             and not artifact.codegen_only
             and not artifact.is_distributed
         ):
-            _ensure_base_golden(tc, artifact.work_dir)
+            _ensure_base_golden(tc, artifact.work_dir, compute_expected=validate)
             exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
-            _write_golden_for_test_case(tc, exec_dir / "golden.py")
+            if validate:
+                _write_golden_for_test_case(tc, exec_dir / "golden.py")
+            else:
+                _write_golden_for_test_case(tc, exec_dir / "golden.py", compute_expected=False)
             exec_artifact = replace(artifact, work_dir=exec_dir)
         else:
             exec_artifact = artifact
@@ -2485,7 +2545,41 @@ class TestRunner:
             work_dir,
         )
 
-    def _execute_and_validate_distributed(  # noqa: PLR0913
+    @staticmethod
+    def _recompute_distributed_expected_from_snapshot(
+        test_case: PTOTestCase,
+        exec_dir: Path,
+        runtime_specs: list[RuntimeTensorSpec],
+        output_names: list[str],
+    ) -> dict[str, Any]:
+        """Compute expected distributed outputs from persisted ``data/in/*.pt`` inputs."""
+        import torch  # noqa: PLC0415
+
+        in_specs = [s for s in runtime_specs if not s.is_output or s.init_value is not None]
+        has_saved_in = all((exec_dir / "data" / "in" / f"{s.name}.pt").is_file() for s in in_specs)
+        if has_saved_in:
+            recomputed = {
+                s.name: torch.load(exec_dir / "data" / "in" / f"{s.name}.pt", weights_only=True)
+                .cpu()
+                .contiguous()
+                .clone()
+                for s in in_specs
+            }
+            missing = [s for s in runtime_specs if s.name not in recomputed]
+            if missing:
+                recomputed.update({k: v.cpu().contiguous() for k, v in _materialize_tensors(missing).items()})
+        else:
+            recomputed = {
+                name: tensor.cpu().contiguous()
+                for name, tensor in _materialize_tensors(runtime_specs).items()
+            }
+        test_case.compute_expected(recomputed)
+        expected_outputs = {name: recomputed[name] for name in output_names}
+        _atomic_save_data_files(expected_outputs, exec_dir / "data" / "out")
+        (exec_dir / "data" / ".no_golden").unlink(missing_ok=True)
+        return expected_outputs
+
+    def _execute_and_validate_distributed(  # noqa: PLR0912, PLR0913
         self,
         test_case: PTOTestCase,
         compiled_dir: Path,
@@ -2561,14 +2655,9 @@ class TestRunner:
                 for name in output_names
             }
             if has_golden and no_golden_marker.is_file():
-                recomputed = {
-                    name: tensor.cpu().contiguous()
-                    for name, tensor in _materialize_tensors(runtime_specs).items()
-                }
-                test_case.compute_expected(recomputed)
-                expected_outputs = {name: recomputed[name] for name in output_names}
-                _atomic_save_data_files(expected_outputs, exec_dir / "data" / "out")
-                no_golden_marker.unlink(missing_ok=True)
+                expected_outputs = self._recompute_distributed_expected_from_snapshot(
+                    test_case, exec_dir, runtime_specs, output_names
+                )
             else:
                 expected_outputs = {
                     name: torch.load(exec_dir / "data" / "out" / f"{name}.pt", weights_only=True)
@@ -2614,11 +2703,20 @@ class TestRunner:
             enable_dep_gen=eff_dfx.enable_dep_gen,
             enable_scope_stats=eff_dfx.enable_scope_stats,
         )
+        from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+        evict_worker_lease()
         compiled(*ordered_args, config=exec_run_config)
 
+        in_snapshot = {
+            s.name: expected_tensors[s.name]
+            for s in runtime_specs
+            if not s.is_output or s.init_value is not None
+        }
         actual_outputs = {name: actual_tensors[name] for name in output_names}
         if not validate:
             if persist_outputs:
+                _atomic_save_data_files(in_snapshot, exec_dir / "data" / "in")
                 _atomic_save_data_files(actual_outputs, exec_dir / "data" / "actual")
                 _atomic_save_data_files(
                     {name: expected_tensors[name] for name in output_names},
@@ -2639,6 +2737,7 @@ class TestRunner:
             test_case.compute_expected(expected_tensors)
         expected_outputs = {name: expected_tensors[name] for name in output_names}
         if persist_outputs:
+            _atomic_save_data_files(in_snapshot, exec_dir / "data" / "in")
             _atomic_save_data_files(actual_outputs, exec_dir / "data" / "actual")
             _atomic_save_data_files(expected_outputs, exec_dir / "data" / "out")
             if has_golden:
@@ -2756,7 +2855,6 @@ class TestRunner:
         _pipeline_ctx.setdefault("session_platform", resolved_platform)
         if "cache_dir" not in _pipeline_ctx and "prepared_cases" not in _pipeline_ctx:
             _pipeline_ctx.setdefault("memory_planner", self.config.memory_planner)
-        _inline_exec_dirs[cache_k] = work_dir
         if use_temp and work_dir not in _temp_inline_dirs:
             _temp_inline_dirs.append(work_dir)
 
@@ -2802,6 +2900,7 @@ class TestRunner:
                 from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 
                 _compile_and_assemble(work_dir, resolved_platform)
+        _inline_exec_dirs[cache_k] = work_dir
         return work_dir
 
     def _resolve_stage1_work_dir(
@@ -2823,7 +2922,13 @@ class TestRunner:
             _bind_item_platform(test_case, resolved_platform)
             working_case = test_case
 
-        cache_k = _cache_key(working_case, resolved_platform, self.config.memory_planner, ovr)
+        cache_k = _cache_key(
+            working_case,
+            resolved_platform,
+            self.config.memory_planner,
+            ovr,
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
+        )
         per_item_codegen_only = _case_is_codegen_only(working_case, ovr)
         effective_codegen_only = bool(
             self.config.codegen_only or _pipeline_ctx.get("codegen_only") or per_item_codegen_only
@@ -2936,6 +3041,9 @@ class TestRunner:
                 runtime=runtime_str,
                 aicpu_thread_num=_resolve_case_aicpu_thread_num(working_case, ovr),
             )
+            from harness.worker_lease import evict_worker_lease  # noqa: PLC0415
+
+            evict_worker_lease()
             return DistributedCompiledProgram.from_dir(
                 work_dir,
                 backend_type=arch,
@@ -2967,7 +3075,13 @@ class TestRunner:
         resolved_platform = _resolve_platform(self.config.platform, test_case)
         _bind_item_platform(test_case, resolved_platform)
         ovr = self._item_compile_overrides()
-        cache_k = _cache_key(test_case, resolved_platform, self.config.memory_planner, ovr)
+        cache_k = _cache_key(
+            test_case,
+            resolved_platform,
+            self.config.memory_planner,
+            ovr,
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
+        )
         eff_dfx = self._effective_dfx(test_case)
         exec_k = _exec_cache_key(cache_k, eff_dfx)
         per_item_codegen_only = _case_is_codegen_only(test_case, ovr)
@@ -3127,9 +3241,12 @@ class TestRunner:
         exec_k = _exec_cache_key(cache_k, eff_dfx)
         exec_dir = artifact.work_dir
         try:
-            _ensure_base_golden(test_case, artifact.work_dir)
+            _ensure_base_golden(test_case, artifact.work_dir, compute_expected=validate)
             exec_dir = _execution_work_dir(artifact.work_dir, eff_dfx)
-            _write_golden_for_test_case(test_case, exec_dir / "golden.py")
+            if validate:
+                _write_golden_for_test_case(test_case, exec_dir / "golden.py")
+            else:
+                _write_golden_for_test_case(test_case, exec_dir / "golden.py", compute_expected=False)
             if _pipeline_ctx.get("execute_mode") == "task-submit" and not artifact.resolved_platform.endswith(
                 "sim"
             ):
@@ -3234,11 +3351,11 @@ class TestRunner:
                     case, key, compiled_dir, platform, eff_dfx, ovr, validate=validate
                 )
 
+            # Materialize or upgrade golden.py in compiled_dir before building DFX run views.
+            _ensure_base_golden(case, compiled_dir, compute_expected=validate)
             exec_dir = _execution_work_dir(compiled_dir, eff_dfx)
-            # Materialize golden.py on demand for real Case / PTOTestCase items if Stage 1 skipped it.
-            _ensure_base_golden(case, compiled_dir)
             if exec_dir != compiled_dir:
-                _ensure_base_golden(case, exec_dir)
+                _ensure_base_golden(case, exec_dir, compute_expected=validate)
             # Distinct pytest items (and sibling xdist workers in this consumer
             # invocation) can share a (case, dfx), while a subsequent consumer
             # invocation carries a fresh session_id and re-executes on hardware.
@@ -3295,6 +3412,7 @@ class TestRunner:
             resolved_platform,
             self.config.memory_planner,
             self._item_compile_overrides(),
+            session_software_pipeline=bool(self.config.enable_software_pipeline),
         )
         _inline_exec_dirs[_exec_cache_key(cache_k, eff_dfx)] = work_dir
         if use_temp and work_dir not in _temp_inline_dirs:
@@ -3389,8 +3507,11 @@ class TestRunner:
 
             if validate:
                 _require_golden_or_compare(test_case)
-            golden_path = work_dir / "golden.py"
-            _write_golden_for_test_case(test_case, golden_path)
+                golden_path = work_dir / "golden.py"
+                _write_golden_for_test_case(test_case, golden_path)
+            else:
+                golden_path = work_dir / "golden.py"
+                _write_golden_for_test_case(test_case, golden_path, compute_expected=False)
 
             from pypto.runtime.device_runner import _compile_and_assemble  # noqa: PLC0415
 

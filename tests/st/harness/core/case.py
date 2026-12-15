@@ -632,6 +632,7 @@ class Case:
     _bound_aicpu_thread_num: int = field(default=0, init=False, repr=False)
     _bound_multi_card: int | None = field(default=None, init=False, repr=False)
     _stage1_only: bool = field(default=False, init=False, repr=False)
+    _needs_golden: bool = field(default=True, init=False, repr=False)
     _is_legacy: bool = field(default=False, init=False, repr=False)
     _legacy_slots_fn: Any = field(default=None, init=False, repr=False)
     _slot_cache: _SlotCache = field(default_factory=_SlotCache, init=False, repr=False)

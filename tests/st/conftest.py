@@ -2123,8 +2123,12 @@ def _register_discovered_case(
     existing = seen.get(key)
     if existing is None:
         seen[key] = bound
-    elif getattr(existing, "_stage1_only", False) and not bound._stage1_only:
-        object.__setattr__(existing, "_stage1_only", False)
+    else:
+        if getattr(existing, "_stage1_only", False) and not bound._stage1_only:
+            object.__setattr__(existing, "_stage1_only", False)
+        if not getattr(existing, "_needs_golden", True) and getattr(bound, "_needs_golden", True):
+            bound._stage1_only = bool(getattr(existing, "_stage1_only", False) and bound._stage1_only)
+            seen[key] = bound
     if collected is not None:
         collected.append(bound)
 
@@ -2157,6 +2161,9 @@ def _collect_declared_case(
         bound = _bind_declared_case_for_item(declared, item, platform, cfg)
         if item_stages == ("compile",):
             bound._stage1_only = True
+            bound._needs_golden = False
+        elif "validate" not in item_stages:
+            bound._needs_golden = False
         if bound is not declared and callspec is not None:
             callspec.params["_st_case"] = bound
         _register_discovered_case(bound, platform, seen, session_memory_planner, collected)
@@ -2167,6 +2174,7 @@ def _collect_declared_case(
         for pre_case in _validate_precompile_marker(pre_mark, label):
             bound_pre = _bind_declared_case_for_item(pre_case, item, platform, cfg)
             bound_pre._stage1_only = True
+            bound_pre._needs_golden = False
             _register_discovered_case(bound_pre, platform, seen, session_memory_planner, collected)
             found = True
 

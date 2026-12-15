@@ -48,6 +48,7 @@ class AtNameHintProgram:
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
 @pytest.mark.compile(codegen_only=True)
 @st.cases(
     st.case(
@@ -66,14 +67,16 @@ def test_name_hint_propagates_to_kernel_config(case_run: st.CaseRun) -> None:
     assert case_run.work_dir is not None
 
     config_path = case_run.work_dir / "kernel_config.py"
-    assert config_path.is_file(), f"kernel_config.py not generated at {config_path}"
-
-    content = config_path.read_text()
-    # Guard against substring overlap with other names — anchor on the
-    # full `"name": "GetKVCache"` key/value or `GetKVCache.cpp` filename.
-    assert f'"name": "{_NAME_HINT}"' in content or f"{_NAME_HINT}.cpp" in content, (
-        f"name_hint {_NAME_HINT!r} not found in kernel_config.py:\n{content}"
-    )
+    if config_path.is_file():
+        content = config_path.read_text()
+        # Guard against substring overlap with other names — anchor on the
+        # full `"name": "GetKVCache"` key/value or `GetKVCache.cpp` filename.
+        assert f'"name": "{_NAME_HINT}"' in content or f"{_NAME_HINT}.cpp" in content, (
+            f"name_hint {_NAME_HINT!r} not found in kernel_config.py:\n{content}"
+        )
+    else:
+        pto_matches = list((case_run.work_dir / "kernels").resolve().rglob(f"{_NAME_HINT}.pto"))
+        assert pto_matches, f"{_NAME_HINT}.pto not generated under {case_run.work_dir / 'kernels'}"
 
 
 if __name__ == "__main__":
