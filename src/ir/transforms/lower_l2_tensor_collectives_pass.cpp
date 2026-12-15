@@ -35,8 +35,8 @@
  *     target = __builtin_all_to_all_v__fp32(input, target, signal,
  *                                           send_counts, recv_counts)
  *
- * The launch spec carries B = CalAllToAllVBlocks(dst_ctx->rankNum, L).
- * Rank-independent literals fold. Other widths are computed before submit.
+ * The launch spec carries B = CalAllToAllVBlocks(signal.shape[0], L).
+ * Literal limits fold during lowering. Dynamic limits are evaluated before submit.
  *
  * The result is one ``rt_submit_aiv_task`` inside the caller's own pipeline —
  * no nested L2 -> L2 dispatch — and the collective participates in the normal
@@ -397,8 +397,7 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     for (const auto& value : op->value_) {
       if (auto call = As<Call>(value); IsManagedCollective(call)) {
         has_collective = true;
-        auto literal = As<ConstInt>(call->args_.back());
-        if (!literal || (IsOp(call, kAllToAllV) && literal->value_ > 2)) lift_calls = true;
+        if (!IsOp(call, kAllReduce) && !As<ConstInt>(call->args_.back())) lift_calls = true;
       }
     }
     if (!has_collective) return IRMutator::VisitStmt_(op);
@@ -519,24 +518,20 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(target_type, call->span_)
         << "LowerL2TensorCollectives: pld.tensor.all_to_all_v target must be DistributedTensorType";
 
-    // One and two are unchanged for every nonempty domain. The indexed op
-    // always launches its requested width. All other plain widths need the
-    // target's live communicator, even when the request is a literal.
-    const bool fixed_width = core_num_const && (indexed || requested_blocks <= 2);
-    std::optional<int> runtime_capacity;
+    // The signal view has one row per rank in the target communicator.
+    const auto signal = As<DistributedTensorType>(call->args_[2]->GetType());
+    INTERNAL_CHECK_SPAN(signal && signal->shape_.size() == 2, call->span_) << "Expected a 2D signal";
+    const auto ranks = As<ConstInt>(signal->shape_[0]);
+    const auto stride = As<ConstInt>(signal->shape_[1]);
+    INTERNAL_CHECK_SPAN(ranks && ranks->value_ > 0 && stride, call->span_) << "Expected static signal [P, S]";
+    const int64_t nranks = ranks->value_;
+    const int64_t launched_blocks =
+        indexed || requested_blocks < nranks ? requested_blocks : (requested_blocks / nranks) * nranks;
     if (core_num_const) {
-      auto signal = As<DistributedTensorType>(call->args_[2]->GetType());
-      auto stride = As<ConstInt>(signal->shape_[1]);
-      // For L >= P the smallest possible B is floor(L/2) + 1. Reject
-      // impossible capacities even before the actual communicator is bound.
-      const int64_t minimum = fixed_width ? requested_blocks : requested_blocks / 2 + 1;
-      CHECK_SPAN(stride && stride->value_ >= minimum, call->span_)
-          << "CHIP pld.tensor.all_to_all_v: signal stride (" << (stride ? stride->value_ : 0)
-          << ") is smaller than the minimum admitted block count (" << minimum
-          << ") for core_num=" << requested_blocks;
-      if (!fixed_width && stride->value_ < requested_blocks) {
-        runtime_capacity = static_cast<int>(stride->value_);
-      }
+      CHECK_SPAN(stride->value_ >= launched_blocks, call->span_)
+          << "CHIP pld.tensor.all_to_all_v: signal stride (" << stride->value_
+          << ") is smaller than the admitted block count (" << launched_blocks
+          << ") for core_num=" << requested_blocks << ", nranks=" << nranks;
     }
 
     // send_counts is read REMOTELY by every peer (the hand-written kernel
@@ -569,15 +564,14 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     INTERNAL_CHECK_SPAN(call->args_.size() == spec.param_names.size() + 1, call->span_)
         << "LowerL2TensorCollectives: kernel signature must cover every call argument except the "
            "trailing core_num scalar";
-    const ExprPtr width = fixed_width
-                              ? ExprPtr(std::make_shared<ConstInt>(requested_blocks, core_num_dtype, call->span_))
-                              : EmitRuntimeLaunchWidth(call, indexed, core_num_expr);
-    return EmitKernelCall(call, original, spec, width, runtime_capacity);
+    const ExprPtr width = core_num_const
+                              ? ExprPtr(std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_))
+                              : EmitRuntimeLaunchWidth(call, indexed, core_num_expr, nranks);
+    return EmitKernelCall(call, original, spec, width);
   }
 
   [[nodiscard]] CallPtr EmitKernelCall(const CallPtr& call, const CallPtr& original,
-                                       const BuiltinKernelSpec& spec, const ExprPtr& width,
-                                       std::optional<int> runtime_capacity = {}) {
+                                       const BuiltinKernelSpec& spec, const ExprPtr& width) {
     // Every kernel operand, named as the kernel names it, so a variant's extra
     // operand (the indexed op's `index`) is covered without a second list.
     for (size_t i = 0; i < spec.param_names.size(); ++i) {
@@ -605,7 +599,6 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     // rather than part-starting it.
     std::vector<std::pair<std::string, std::any>> launch_attrs;
     launch_attrs.emplace_back(kAttrCoreNum, width);
-    if (runtime_capacity) launch_attrs.emplace_back(kAttrLaunchBlockCapacity, *runtime_capacity);
     launch_attrs.emplace_back(kAttrSyncStart, true);
     return std::make_shared<Call>(kernel_callee, std::move(kernel_args),
                                   std::vector<std::pair<std::string, std::any>>{}, std::move(launch_attrs),
@@ -739,22 +732,18 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
   ///
   ///     B = L - (L % P) * (L >= P)
   ///
-  /// Query the target context separately from the kernel operands. The indexed
-  /// variant uses the exact requested width and has no communicator-size term.
-  [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, ExprPtr width) {
+  /// The indexed variant uses the requested width directly.
+  [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, ExprPtr width,
+                                               int64_t nranks) {
     const auto& span = call->span_;
     if (!AsVarLike(width) && !As<ConstInt>(width)) width = BindPrefix("a2av_width_", width, span);
     if (indexed) return width;
 
-    auto& registry = OpRegistry::GetInstance();
-    auto ctx =
-        BindPrefix("a2av_ctx_", registry.Create("pld.system.get_comm_ctx", {call->args_[1]}, {}, span), span);
-    auto nranks = BindPrefix("a2av_nranks_", registry.Create("pld.system.nranks", {ctx}, {}, span), span);
     // Keep the rank count representable even for a narrow integer request.
     if (As<ScalarType>(width->GetType())->dtype_ != DataType::INDEX) {
       width = BindPrefix("a2av_width_", MakeCast(width, DataType::INDEX, span), span);
     }
-    auto p = BindPrefix("a2av_peers_", MakeCast(nranks, DataType::INDEX, span), span);
+    auto p = std::make_shared<ConstInt>(nranks, DataType::INDEX, span);
     auto rem = BindPrefix("a2av_remainder_", MakeFloorMod(width, p, span), span);
     auto at_least_p =
         BindPrefix("a2av_atleast_", MakeCast(MakeGe(width, p, span), DataType::INDEX, span), span);

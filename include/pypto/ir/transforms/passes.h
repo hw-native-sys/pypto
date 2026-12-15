@@ -315,8 +315,8 @@ Pass LowerHostTensorCollectives();
  * each of ``2*(P-1)+1`` rows for P ranks.
  *
  * ``pld.tensor.all_to_all_v`` is supported with either a compile-time or a
- * runtime ``core_num``. The launch width uses the destination communicator's
- * rank count. Literal limits 1 and 2 are independent of the communicator.
+ * runtime ``core_num``. The first signal dimension must equal the destination
+ * communicator's rank count. Literal limits fold during lowering.
  */
 Pass LowerL2TensorCollectives();
 

@@ -912,7 +912,8 @@ REGISTER_OP("pld.tensor.all_to_all_v")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR*MAX_RECV, SIZE] — staging area for exchange (InOut)")
     .add_argument("signal",
-                  "Window-bound INT32 DistributedTensor [NR, 1] used as a credit-based cross-rank "
+                  "Window-bound INT32 DistributedTensor [NR, S] with one row per rank in the target domain, "
+                  "used as a credit-based cross-rank "
                   "barrier (InOut); reusable across sequential calls and rank-uniform InCore "
                   "for/while loops (zero-initialise once; do not reset). HOST orchestrators reject "
                   "such loops because loop-carried comm-domain window lifetime management is not modeled")
@@ -1469,7 +1470,8 @@ REGISTER_OP("builtin.tensor.all_to_all_v")
     .add_argument("target",
                   "Window-bound DistributedTensor [NR*MAX_RECV, SIZE] result window (TPUT destination)")
     .add_argument("signal",
-                  "Window-bound INT32 DistributedTensor [NR, 1] credit-based barrier — +1/+1 rounds "
+                  "Window-bound INT32 DistributedTensor [NR, S] with one row per rank in the target domain; "
+                  "credit-based barrier — +1/+1 rounds "
                   "with wait thresholds 1 and 2, then AtomicAdd(-2) per slot; zero-init once, never reset")
     .add_argument("send_counts",
                   "Window-bound INT32 DistributedTensor [NR] or [NR, 1] — rows to send to each "

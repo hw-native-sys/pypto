@@ -522,8 +522,8 @@ block 会触发缓存行写回互相覆盖的缺陷类）。屏障、credit 与�
 完成面仍是 `AtomicAdd(-2)` 的自清零 credit 车道。
 
 InCore 复合路径只接受编译期的 `core_num = 1`，其他取值会被直接拒绝，并在诊断
-信息中指明 CHIP 路径。下文的 CHIP/L2 路径两种形式都接受。CHIP 编排按目标通信 context 的 `rankNum` 计算
-`B = CalAllToAllVBlocks(P, L)`。字面量 1 和 2 在任意非空域中都可折叠。详见
+信息中指明 CHIP 路径。下文的 CHIP/L2 路径两种形式都接受。CHIP 编排取 `P = signal.shape[0]` 计算
+`B = CalAllToAllVBlocks(P, L)`，signal 视图行数须等于目标通信域的 rank 数。字面量上限在降级时折叠，动态上限在提交前计算。详见
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md)。
 
 **CHIP builtin**（`LowerL2TensorCollectives`）：同样的调用写在下一层——CHIP

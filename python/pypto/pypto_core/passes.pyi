@@ -903,8 +903,8 @@ def lower_l2_tensor_collectives() -> Pass:
     share local copies between remote submission and CQ waits without sharing
     remote queues.
     ``pld.tensor.all_to_all_v`` accepts either a compile-time or a runtime
-    ``core_num``. The launch width uses the destination communicator's rank
-    count. Literal limits 1 and 2 are independent of the communicator.
+    ``core_num``. The first signal dimension must equal the destination
+    communicator's rank count. Literal limits fold during lowering.
     """
 
 def materialize_dist_tensor_ctx() -> Pass:

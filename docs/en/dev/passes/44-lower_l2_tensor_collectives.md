@@ -11,9 +11,7 @@ It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 Al
 
 It handles `pld.tensor.all_to_all_v` with either a compile-time or a runtime
 `core_num`, indexed all-to-all-v, and the CCU BF16 allgather path described
-below. A recorded Graph requires a replay-invariant launch width. For ordinary
-all-to-all-v, literal limits 1 and 2 fold for every nonempty domain. Larger
-literal limits depend on the live communicator and require ordinary CHIP orchestration.
+below. Use a literal limit in a recorded Graph so the compiler can fold the launch width.
 
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
@@ -204,10 +202,8 @@ Both rails reach the kernel with the same argument layout:
 | `args[5]` | send-count context | same |
 | `args[6..7]` | target and signal contexts | same |
 
-Both AIV kernels read `rankNum` from the target context. Device-side CHIP
-orchestration reads the same field before submission. With `host_build_graph`,
-HOST forwards the rank count from the target's per-worker domain handle, which
-supplies the value used to initialize the device context.
+Both AIV kernels read `rankNum` from the target context. CHIP orchestration uses the signal view's
+static row count for that same value when computing the launch width.
 
 `MaterializeDistTensorCtx` appends one context per remote operand in canonical
 parameter order (send counts, target, signal). Local input and receive counts
@@ -224,21 +220,17 @@ contexts to `args[6..8]`. Its target uses URMA; signal and send counts use MTE.
 
 `core_num` is the requested block limit `L`, and the admitted block count is
 `B = CalAllToAllVBlocks(P, L)`: `L` while `L < P`, otherwise the largest multiple of `P` not exceeding `L`.
-For both literal and runtime limits the rank count belongs to the target domain:
+The caller must provide a signal view with exactly one row per rank in the target communication domain:
 
 ```text
-P = dst_ctx->rankNum
+P = signal.shape[0]
 B = L - (L % P) * (L >= P)
 ```
 
-Literal limits 1 and 2 have the same result for every positive `P` and fold at
-compile time. A one-block literal needs no launch attributes. Other launches
-carry the computed width and request synchronized start. All participating
-ranks must use the same positive `L` and provide enough signal rows for the
-participants and enough columns (`S >= B`) for the block lanes.
-For a literal request, a provably insufficient stride fails during lowering.
-When capacity depends on the communicator, the orchestration checks it before
-submission. Dynamic request validity remains the caller's responsibility.
+Literal limits fold at compile time. For a runtime limit, CHIP orchestration evaluates the formula
+before submitting the kernel. All participating ranks must use the same positive `L` and provide
+`S >= B` columns. Lowering checks the stride for literal limits. For runtime limits, the caller
+must ensure sufficient stride.
 
 The indexed variant (`pld.tensor.indexed_all_to_all_v`) launches exactly its `L` — `B = L`, with no rank
 arithmetic — and accepts the same compile-time or runtime form.
@@ -252,7 +244,7 @@ generated entry.
 | Condition | Diagnostic |
 | --------- | ---------- |
 | compile-time `core_num` outside `[1, INT32_MAX]` | rejected — the same bound the HOST rail's entry enforces at runtime |
-| literal request with `S < B` | rejected at lowering when provable, otherwise before dispatch |
+| literal request with `S < B` | rejected during lowering |
 | runtime `core_num` / signal stride | not diagnosed here — dynamic validity is the caller's responsibility; the runtime still rejects an over-capacity sync-start launch at submit |
 | `dtype != FP32 && dtype != INT8` | rejected — FP32 and INT8 are supported (same allowlist as the HOST rail) |
 | collective left in a non-HOST orchestration body | rejected by the pass's own postcondition check |
@@ -330,7 +322,7 @@ passes earlier, so re-reporting them here would blame the wrong pass.
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` — lowered shape,
   synthesized signature and directions, template attrs, variant sharing,
   InCore pass-through, launch-spec attachment and block-count fold, capacity check, runtime `core_num`
-  width emission and rank-independent literal widths, INT8 variant.
+  width emission and compile-time folding of literal widths, INT8 variant.
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` —
   HOST and CHIP rails render a byte-identical kernel for FP32 and INT8.
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` — the composite rail

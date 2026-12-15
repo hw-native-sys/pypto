@@ -613,8 +613,8 @@ self-clearing credit lanes.
 
 The InCore composite rail rejects any `core_num` other than a compile-time `1`,
 naming the CHIP rail in the diagnostic. The CHIP/L2 rail (below) accepts either
-form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` using the target
-communication context's `rankNum`. Limits 1 and 2 fold for all nonempty domains.
+form. The CHIP orchestration computes `B = CalAllToAllVBlocks(P, L)` with `P = signal.shape[0]`. The signal view must have exactly one row per rank in the target domain.
+Literal limits fold during lowering; dynamic limits are evaluated before submit.
 See
 [`44-lower_l2_tensor_collectives.md`](passes/44-lower_l2_tensor_collectives.md).
 

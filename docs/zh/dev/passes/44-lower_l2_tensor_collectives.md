@@ -8,8 +8,7 @@
 
 目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
-普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制的 Graph 要求启动宽度在重放时保持一致。
-普通交换的字面量 1 和 2 对任何非空通信域都能折叠。更大的字面量取决于当前通信域，应在普通 CHIP 编排中使用。
+普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制的 Graph 使用字面量上限，编译器可在降级时折叠启动宽度。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
 在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
@@ -178,8 +177,7 @@ kernel 走同一条路径，区别只在于文本来自模板而非 ptoas。
 | `args[5]` | send-count context | 相同 |
 | `args[6..7]` | target 和 signal context | 相同 |
 
-两条通路的 AIV kernel 都从目标 context 读取 `rankNum`。设备侧 CHIP 编排在提交前读取同一字段。
-使用 `host_build_graph` 时，HOST 从目标窗口所在域的 worker 句柄传入初始化设备 context 时的 rank 数。
+两条通路的 AIV kernel 都从目标 context 读取 `rankNum`。CHIP 编排使用 signal 视图的静态行数作为相同的 rank 数计算启动宽度。
 
 `MaterializeDistTensorCtx` 按规范化参数顺序追加每个远端操作数的 context：
 send counts、target、signal。本地 input 和 receive counts 在合成签名中始终为
@@ -195,17 +193,16 @@ Indexed all-to-all-v 在 `args[2]` 插入本地 index tensor，将三个 context
 `core_num` 是请求的 block 上限 `L`，准入的 block 数为 `B = CalAllToAllVBlocks(P, L)`：当 `L < P`
 时取 `L`，否则取不超过 `L` 的最大 `P` 的倍数。`B` 在何处计算取决于 `L` 是否为编译期已知。
 
-字面量和运行期请求都按目标通信域计算启动块数：
+调用方须保证 signal 视图的行数等于目标通信域的 rank 数：
 
 ```text
-P = dst_ctx->rankNum
+P = signal.shape[0]
 B = L - (L % P) * (L >= P)
 ```
 
-字面量 1 和 2 在任意非空域中均得到原值，可在编译期折叠。单 block 的字面量无需启动属性；
-其他启动携带计算出的宽度并请求同步启动。各参与 rank 须使用相同的正 `L`，signal 行数须覆盖参与者，
-列数须满足 `S >= B`。对于字面量请求，编译期可证明容量不足时，降级直接报错；
-容量取决于通信域时，编排在提交前校验。动态请求的有效性由调用方保证。
+字面量上限在编译期折叠。对于运行期上限，CHIP 编排在提交 kernel 前计算启动宽度。
+各参与 rank 须使用相同的正 `L`，signal 列数须满足 `S >= B`。字面量上限在降级时检查步长；
+对运行期上限，调用方须保证步长足够。
 
 indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 即 `B = L`，不做 rank 算术 ——
 同样接受编译期或运行期形式。
@@ -218,7 +215,7 @@ indexed 变体（`pld.tensor.indexed_all_to_all_v`）精确启动其 `L` —— 
 | 条件 | 诊断 |
 | ---- | ---- |
 | 编译期 `core_num` 不在 `[1, INT32_MAX]` 内 | 拒绝 —— 与 HOST 通路 entry 在运行期强制的上界相同 |
-| 字面量请求的 signal 步长 `S < B` | 能静态证明时在降级中报错，其余情况在提交前报错 |
+| 字面量请求的 signal 步长 `S < B` | 在降级时报错 |
 | 运行期 `core_num` / signal 步长 | 不在此诊断 —— 动态有效性由调用方负责；runtime 仍会在提交时拒绝超容量的 sync-start 启动 |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
 | 集合通信残留在非 HOST 的 orchestration 函数体中 | 被本 pass 自身的后置条件检查拒绝 |
@@ -279,7 +276,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` —— 改写后的形态、
   合成签名与方向、模板 attrs、variant 共享、InCore 透传、启动规格附加与 block 数折叠、
-  容量检查、运行期 `core_num` 的宽度发射、域大小无关的字面量可静态折叠、INT8 variant。
+  容量检查、运行期 `core_num` 的宽度发射、字面量启动宽度的编译期折叠、INT8 variant。
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` ——
   HOST 与 CHIP 通路对 FP32 / INT8 渲染逐字节相同的 kernel。
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` —— composite 通路把

@@ -453,80 +453,16 @@ def test_allreduce_rejects_width_folded_to_zero(tmp_path):
         ir.compile(Folded, platform="a5sim", output_dir=str(tmp_path), skip_ptoas=True)
 
 
-def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):
-    """``core_num=2`` over two ranks launches a two-block, sync-start gang.
+@pytest.mark.parametrize("limit", [2, 3])
+def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path, limit):
+    """Limits 2 and 3 over two ranks both launch a two-block, sync-start gang.
 
-    The pass folds ``B = CalAllToAllVBlocks(2, 2) = 2`` and the orchestration
-    codegen renders it onto the kernel's task, next to ``require_sync_start``.
+    The four signal columns provide capacity. The two rows determine the rank count.
     """
-    chip = _compile(_build_chip_rail_program(core_num=2, signal_stride=2), tmp_path, "chip_multi")
+    chip = _compile(_build_chip_rail_program(core_num=limit, signal_stride=4), tmp_path, "chip_multi")
     source = _chip_orchestration_sources(chip.output_dir)
     assert re.search(r"\.launch_spec\.\w+\(2\);", source), source
     assert ".launch_spec.set_require_sync_start(true);" in source, source
-
-
-@pytest.mark.parametrize("literal", [False, True])
-def test_launch_width_uses_destination_communicator(tmp_path, literal):
-    """Run the generated arithmetic for different destination contexts with one signal shape."""
-    program = (
-        _build_chip_rail_program(core_num=6, signal_stride=4, nr=8)
-        if literal
-        else _build_runtime_core_num_program(nr=16, signal_stride=16)
-    )
-    chip = _compile(program, tmp_path, "chip_domain_width")
-    source = _chip_orchestration_sources(chip.output_dir)
-    assert "reinterpret_cast<const CommContext*>(data_ctx)->rankNum" in source
-    launch = re.search(r"set_block_num\((\w+)\)", source)
-    assert launch, source
-    width = launch.group(1)
-    if literal:
-        assert f"({width} > 4)" in source
-        assert "launch width exceeds signal stride" in source
-    start = source.index("SIMPLER_SCOPE() {") + len("SIMPLER_SCOPE() {")
-    end = source.index(";", source.index(" " + width + " =", start)) + 1
-    arithmetic = source[start:end]
-    compiler = shutil.which("c++")
-    if compiler is None:
-        pytest.skip("C++ compiler required to run the generated orchestration arithmetic")
-    common = Path(__file__).resolve().parents[4] / "runtime" / "src" / "common"
-    runtime_limits = (
-        ""
-        if literal
-        else """
-    if (width(dst, 1) != 1 || width(dst, 7) != 7 || width(dst, 8) != 8 ||
-        width(dst, 10) != 8 || width(dst, 15) != 8 || width(dst, 16) != 16) return 4;
-    dst.rankNum = 16;
-    if (width(dst, 7) != 7 || width(dst, 16) != 16) return 5;
-"""
-    )
-    harness = f"""
-#include "platform_comm/comm_context.h"
-#include <cstdint>
-int64_t width(const CommContext& dst, int64_t core_num) {{
-    auto data_ctx = reinterpret_cast<uintptr_t>(&dst);
-    {arithmetic}
-    return {width};
-}}
-int main() {{
-    CommContext dst{{}};
-    dst.rankNum = 2;
-    if (width(dst, 6) != 6) return 1;
-    dst.rankNum = 4;
-    if (width(dst, 6) != 4) return 2;
-    dst.rankNum = 8;
-    if (width(dst, 6) != 6) return 3;
-    {runtime_limits}
-    return 0;
-}}
-"""
-    binary = tmp_path / "width"
-    subprocess.run(
-        [compiler, "-std=c++17", "-I", str(common), "-x", "c++", "-", "-o", str(binary)],
-        input=harness,
-        text=True,
-        check=True,
-    )
-    subprocess.run([str(binary)], check=True)
 
 
 def test_runtime_core_num_launch_width_is_the_admitted_width(tmp_path):
@@ -554,8 +490,7 @@ def test_runtime_core_num_launch_width_is_the_admitted_width(tmp_path):
     assert "rt_available_aiv_count" not in source, source
 
 
-def test_host_build_graph_forwards_destination_rank_count(tmp_path):
-    # External windows keep distinct domain references even when their shapes match.
+def test_host_build_graph_dynamic_limit_uses_original_scalar_slot(tmp_path):
     @pl.program
     class ExternalDomains:
         @pl.function(type=pl.FunctionType.Orchestration)
@@ -588,11 +523,46 @@ def test_host_build_graph_forwards_destination_rank_count(tmp_path):
     ):
         chip = _compile(ExternalDomains, tmp_path, "chip_host_domain_width")
     source = _chip_orchestration_sources(chip.output_dir)
-    assert "int32_t data_nranks = orch_args.scalar<int32_t>(0)" in source
+    assert "int64_t limit = orch_args.scalar<int64_t>(0)" in source
     assert "->rankNum" not in source
     host = (chip.output_dir / "orchestration" / "host_orch.py").read_text()
-    assert re.search(r"domain_nranks = __domain_2\[\w+\]\.domain_size", host), host
-    assert ".add_scalar(domain_nranks)" in host
+    assert ".domain_size" not in host
+    assert ".add_scalar(limit" in host
+
+
+def test_standalone_host_build_graph_folds_literal_exchange(tmp_path):
+    @pl.program
+    class Program:
+        @pl.function(type=pl.FunctionType.Graph)
+        def exchange(
+            self,
+            stage: pl.Tensor[[8, 64], pl.FP32],
+            counts: pld.DistributedTensor[[2, 1], pl.INT32],
+            data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=3)
+
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def main(
+            self,
+            stage: pl.Tensor[[8, 64], pl.FP32],
+            counts: pld.DistributedTensor[[2, 1], pl.INT32],
+            data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+            recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        ):
+            self.exchange(stage, counts, data, signal, recv)
+
+    with passes.PassContext(
+        [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
+        runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
+    ):
+        ir.compile(Program, output_dir=str(tmp_path), skip_ptoas=True)
+    source = (tmp_path / "orchestration" / "main.cpp").read_text()
+    assert ".launch_spec.set_block_num(2);" in source
+    assert "_nranks" not in source
 
 
 def test_literal_core_num_emits_no_runtime_prelude(tmp_path):

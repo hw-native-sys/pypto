@@ -663,7 +663,8 @@ def all_to_all_v(
 
     5-arg window-as-result intrinsic: 2D Tensor or DistributedTensor
     [NR*MAX_RECV, SIZE] input, DistributedTensor [NR*MAX_RECV, SIZE] target
-    (staging window / result), INT32 barrier signal [NR, 1], INT32
+    (staging window / result), INT32 barrier signal [NR, S] with one row per rank in the
+    target communication domain and at least one column per launched block, INT32
     ``send_counts`` [NR] / [NR, 1] holding the number of rows to send to each
     destination, and window-bound INT32 ``recv_counts`` [NR, 1] that receives
     per-source valid-row counts after the barrier. The hand-written builtin

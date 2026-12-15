@@ -1006,7 +1006,7 @@ def test_signal_stride_below_the_launched_blocks_is_rejected():
     Same condition, and the same wording, as the HOST rail's entry check.
     """
     with pytest.raises(
-        ValueError, match=r"signal stride \(1\) is smaller than the minimum admitted block count \(2\)"
+        ValueError, match=r"signal stride \(1\) is smaller than the admitted block count \(2\)"
     ):
         passes.lower_l2_tensor_collectives()(_build_exchange(2, 1, 2))
 
@@ -1119,11 +1119,8 @@ def test_runtime_width_and_param_returns():
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            ctx = pld.system.get_comm_ctx(data)
-            nranks = pld.system.nranks(ctx)
-            peers = pl.cast(nranks, pl.INDEX)
-            remainder = n % peers
-            at_least_nr = pl.cast(n >= peers, pl.INDEX)
+            remainder = n % pl.const(2, pl.INDEX)
+            at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
             blocks = n - remainder * at_least_nr
             _result = self.__builtin_all_to_all_v__fp32(
                 stage, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
@@ -1169,11 +1166,8 @@ class Expected:
              signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
              counts: pld.DistributedTensor[[2, 1], pl.INT32],
              recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], n: pl.Scalar[pl.INDEX]):
-        ctx = pld.system.get_comm_ctx(data)
-        nranks = pld.system.nranks(ctx)
-        peers = pl.cast(nranks, pl.INDEX)
-        remainder = n % peers
-        at_least_nr = pl.cast(n >= peers, pl.INDEX)
+        remainder = n % pl.const(2, pl.INDEX)
+        at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
         blocks = n - remainder * at_least_nr
         result = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv,
                                                   attrs={"core_num": blocks, "sync_start": True})
@@ -1252,11 +1246,8 @@ def test_literal_then_runtime_width():
                 recv,
                 attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True},
             )
-            ctx = pld.system.get_comm_ctx(data2)
-            nranks = pld.system.nranks(ctx)
-            peers = pl.cast(nranks, pl.INDEX)
-            remainder = n % peers
-            at_least_nr = pl.cast(n >= peers, pl.INDEX)
+            remainder = n % pl.const(2, pl.INDEX)
+            at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
             blocks = n - remainder * at_least_nr
             _second = self.__builtin_all_to_all_v__fp32(
                 stage, data2, signal2, counts, recv2, attrs={"core_num": blocks, "sync_start": True}
@@ -1345,11 +1336,8 @@ def test_flattened_operands_and_width():
             staged = pair[0]
             available = pl.system.available_aiv_count()
             width = n + available
-            ctx = pld.system.get_comm_ctx(data)
-            nranks = pld.system.nranks(ctx)
-            peers = pl.cast(nranks, pl.INDEX)
-            remainder = width % peers
-            at_least_nr = pl.cast(width >= peers, pl.INDEX)
+            remainder = width % pl.const(2, pl.INDEX)
+            at_least_nr = pl.cast(width >= pl.const(2, pl.INDEX), pl.INDEX)
             blocks = width - remainder * at_least_nr
             self.__builtin_all_to_all_v__fp32(
                 staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
@@ -1502,11 +1490,8 @@ def test_manual_scope_predicated_submit_before_exchange():
                 staged, tid = pl.spmd_submit(
                     self.copy_stage, stage, scratch, core_num=1, predicate=(flag[0, 0] > 0)
                 )
-                ctx = pld.system.get_comm_ctx(data)
-                nranks = pld.system.nranks(ctx)
-                peers = pl.cast(nranks, pl.INDEX)
-                remainder = n % peers
-                at_least_nr = pl.cast(n >= peers, pl.INDEX)
+                remainder = n % pl.const(2, pl.INDEX)
+                at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
                 blocks = n - remainder * at_least_nr
                 self.__builtin_all_to_all_v__fp32(
                     staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}

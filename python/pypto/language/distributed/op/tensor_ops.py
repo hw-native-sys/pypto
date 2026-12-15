@@ -1267,7 +1267,8 @@ def all_to_all_v(
             exchange).
         target: :class:`pld.DistributedTensor` [NR*MAX_RECV, SIZE] —
             flat 2D staging window (InOut); returned as the result.
-        signal: :class:`pld.DistributedTensor` [NR, 1] INT32 barrier (InOut).
+        signal: INT32 barrier view [P, S] (InOut). P must equal the number of ranks in
+            the target communication domain. Provide at least one column per launched block.
         send_counts: INT32 [NR] or [NR, 1] rows-per-destination counts (Input).
             A plain :class:`pl.Tensor` or a window-bound
             :class:`pld.DistributedTensor` (e.g. counts published by a
