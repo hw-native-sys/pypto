@@ -157,13 +157,14 @@ overlap. When one pipeline uses data written by another, the consumer must
 wait until the producer has finished writing it. PyPTO supplies the Tile read
 and write effects of the RegScope call at Tile granularity. PTOAS uses those
 effects and the surrounding Tile operations to identify dependencies and
-insert events.
+insert synchronization.
 
-In the QuickStart, the GM-to-`Vec` load runs on MTE2. The RegScope call runs
-on V and waits on an MTE2 → V event before reading the input. The output
-transfer runs on MTE3 and waits on a V → MTE3 event before reading the result
-Tile. Each event pairs a producer-side `set_flag` with a consumer-side
-`wait_flag`. These dependencies apply with either `auto_sync` setting.
+In the QuickStart, MTE2 loads the input before the RegScope call on V reads
+it. MTE3 waits for V to finish writing the result Tile before storing it.
+PTOAS can enforce these dependencies with paired `set_flag` and `wait_flag`
+events. On A5, v0.82 can also insert a `PIPE_ALL` barrier on each side of an
+adapter call when it cannot analyze the nested helper. These dependencies
+apply with either `auto_sync` setting.
 
 ### Memory accesses within a RegScope
 

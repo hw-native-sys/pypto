@@ -58,7 +58,7 @@ VMI 写入的对齐要求。运行时 FIFO 槽位指针没有此假设。
 
 | 边界 | PyPTO 提供的信息 | PTOAS 完成的工作 |
 | ---- | ---------------- | ---------------- |
-| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 为搬运和调用插入 MTE2 → V、V → MTE3 事件 |
+| Caller | SIMD adapter 上的 Tile 参数与 `pto.tileop.effects` | 通过流水事件或屏障保证搬运和调用的执行顺序 |
 | VF body | 规划的 UB 和 FIFO 指针基址、常量偏移、VMI 内存操作及作用域策略 | 自动模式下为重叠的 WR、RW、WW 访问插入屏障 |
 
 Caller adapter 在依赖分析期间保留 Tile，只有 adapter 函数体才通过
@@ -67,8 +67,9 @@ store 就标记为 `readwrite`；标量标记为 `none`。Effects 覆盖整个�
 Masked store 使用 `readwrite`，表示未激活 lane 的内容需要保留，不表示硬件实际
 读取了这些 lane。
 
-PyPTO 不在调用前后添加固定的 `pipe_barrier(PIPE_ALL)`，正常的 kernel 尾部同步仍
-保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
+PyPTO 将调用方同步交给 PTOAS。在 A5 上，PTOAS v0.82 可能无法分析适配器内部嵌套的
+helper 调用，因而在适配器调用前后各插入一个 `pipe_barrier(PIPE_ALL)`。这可能减少
+流水重叠。正常的 kernel 尾部同步仍保留。调用边界契约依赖 A5 VF 完成语义，因此当前限定为 AIV helper。
 
 默认 `pl.reg_scope(auto_sync=True)` 模式下，PTOAS 负责 VF 依赖分析与屏障
 插入，包括通过 SSA 数据依赖证明的执行顺序。`pl.reg_scope(auto_sync=False)`

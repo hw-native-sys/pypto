@@ -115,11 +115,12 @@ A5 的单个物理向量寄存器容量为 256 字节，
 
 Tile 搬运和寄存器计算可以在不同流水上重叠执行。当一条流水读取另一条流水写入的数据时，
 消费者必须等生产者写入完成。PyPTO 以 Tile 为粒度标记 RegScope 调用的读写效果，
-PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入事件同步。
+PTO 汇编器（PTOAS）结合外层 Tile 操作识别依赖并插入同步指令。
 
-以 QuickStart 为例，GM 到 `Vec` 的搬运在 MTE2 流水上执行。RegScope 调用在 V 流水上执行，
-读取输入前等待 MTE2 → V 事件。结果搬运在 MTE3 流水上执行，读取结果 Tile 前等待 V → MTE3 事件。
-每个事件由生产端的 `set_flag` 和消费端的 `wait_flag` 配对。两种 `auto_sync` 设置下都保留这些依赖。
+以 QuickStart 为例，MTE2 将输入从 GM 搬入 `Vec` 后，V 流水上的 RegScope 才能读取输入。
+MTE3 在 V 写完结果 Tile 后才能将其搬出。PTOAS 可以通过配对的 `set_flag` 和 `wait_flag`
+事件保证上述顺序。在 A5 上，如果无法分析适配器内嵌套的 helper，PTOAS v0.82 也可能在
+适配器调用前后各插入一个 `PIPE_ALL` 屏障。两种 `auto_sync` 设置下都保留这些依赖。
 
 ### RegScope 内的访存
 
