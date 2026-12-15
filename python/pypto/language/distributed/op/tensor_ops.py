@@ -240,8 +240,9 @@ def alloc_window_buffer(  # type: ignore[no-redef]
             and the call normalizes to the canonical byte form.
         dtype: (Convenience form, required) Element data type. Must be
             ``None`` (default) in the canonical byte form.
-        memory_source: Physical backing, "device" (default) or "host". Host domains
-            require A5 TMR and automatically allocate URMA resources for peer access.
+        memory_source: Physical backing, "device" (default) or "host". On A2/A3,
+            peer reads from Host windows automatically request SDMA for the domain
+            and worker. Local reads require no SDMA.
         init: Non-empty runtime source key for a Host window. Bind rank-ordered binary files or
             contiguous CPU tensors through DistributedWorker(window_sources=...) after compilation.
             Sources are copied only when the domain is created, not on reuse.

@@ -224,6 +224,7 @@ def test_ascend_extension_values(is_910):
     assert target.extra_ptoas_flags == ["--pto-arch", "a3" if is_910 else "a5"]
     assert target.honors_high_precision_algorithm != is_910
     assert target.requires_level3_tmp_scratch == is_910
+    assert target.requires_sdma_for_host_peers == is_910
     assert target.supports_packed_fp4_incore != is_910
     assert target.l2_cache_line_bytes == 512
     assert (

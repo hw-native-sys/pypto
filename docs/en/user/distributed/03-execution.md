@@ -439,8 +439,11 @@ windows on their creating worker. For the default `memory_source="device"`,
 omit `window_sources` and populate each window with a CHIP task. Leaving the
 domain's `with` block waits for accepted work and releases its allocations.
 
-On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as
-`pld.tile.remote_load` from an external Host window needs two settings.
+On A2/A3 with `tensormap_and_ringbuffer`, a peer read such as `pld.tile.remote_load`
+from a window declared with `pld.alloc_window_buffer(..., memory_source="host")`
+automatically requests SDMA for the domain and the worker, even without prefetch.
+
+For an external Host window created after worker startup, a peer read needs two settings.
 Pass `enable_sdma=True` to `DistributedWorker` or `compiled.prepare()` to
 reserve SDMA resources at worker startup. Then pass `workspace_engines=("sdma",)`
 to `create_comm_domain()` to map the peer windows. Ordinary local reads with

@@ -390,6 +390,7 @@ void DistributedCodegen::EmitExternalWindowCapacityCheck(size_t i, const ir::Dis
 void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
   window_source_keys_.clear();
   requires_host_domain_ = false;
+  requires_sdma_ = false;
   task_args_counter_ = 0;
   current_func_ = func;
 
@@ -489,6 +490,7 @@ void DistributedCodegen::EmitFunction(const ir::FunctionPtr& func) {
     emitter_.EmitLine(func->name_ + "._window_requirements = _PYPTO_WINDOW_REQUIREMENTS");
   }
   if (requires_host_domain_) emitter_.EmitLine(func->name_ + "._requires_host_domain = True");
+  if (requires_sdma_) emitter_.EmitLine(func->name_ + "._requires_sdma = True");
   // Validate runtime bindings before Worker initialization without opening files
   // during compilation or serializing process-local handles into the artifact.
   if (!window_source_keys_.empty()) {
@@ -859,7 +861,11 @@ void DistributedCodegen::VisitStmt_(const ir::CommDomainScopeStmtPtr& op) {
     engines << "workspace_engines=";
     if (has_ccu) engines << "dict(normalize_workspace_configs(";
     engines << "(";
-    for (const auto& engine : op->engines_) engines << std::quoted(engine) << ",";
+    for (const auto& engine : op->engines_) {
+      // The worker starts before this entry can allocate its Host domains.
+      if (memory_source == "host" && engine == "sdma") requires_sdma_ = true;
+      engines << std::quoted(engine) << ",";
+    }
     engines << ")";
     if (has_ccu) {
       engines << "), ccu=CcuConfig(mode=" << std::quoted(ir::CcuModeName(ir::GetDomainCcuEngine(*op)))

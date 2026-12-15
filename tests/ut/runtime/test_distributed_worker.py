@@ -1971,6 +1971,31 @@ class TestWorkerConstruction:
             assert options["use_direct_mpi"] is False
 
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
+    @pytest.mark.parametrize("peer", [False, True], ids=["local", "mapped-peer"])
+    def test_internal_host_domain_sdma_without_prefetch(self, patched_setup, one_shot, peer):
+        from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+        entry = SimpleNamespace(_requires_host_domain=True)
+        if peer:
+            entry._requires_sdma = True
+        patched_setup["load_entry"].return_value = (entry, None)
+
+        if one_shot:
+            _execute_distributed(compiled, [])
+        else:
+            # Only the second program has a Host domain. Its requirements must
+            # affect the shared worker before the transport is chosen.
+            first = _fake_compiled([], [])
+            first.platform = compiled.platform
+            patched_setup["load_entry"].side_effect = [(SimpleNamespace(), None), (entry, None)]
+            with DistributedWorker([first, compiled]):
+                assert patched_setup["construct"].call_args.kwargs["use_direct_mpi"] is (not peer)
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is peer
+
+    @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 

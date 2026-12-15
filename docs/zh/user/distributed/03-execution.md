@@ -379,8 +379,11 @@ with DistributedWorker([prefill, decode]) as worker:
 默认的 `memory_source="device"` 通过 CHIP 任务填充窗口，无需传入 `window_sources`。
 退出域的 `with` 块时会等待已接受的调用完成并释放分配。
 
-在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，用 `pld.tile.remote_load` 等操作
-读取其他 rank 的外部 Host 窗口需要两项设置。先给 `DistributedWorker` 或
+在 A2/A3 的 `tensormap_and_ringbuffer` 运行时上，如果程序通过
+`pld.alloc_window_buffer(..., memory_source="host")` 声明窗口，并用 `pld.tile.remote_load`
+等操作读取其他 rank 的窗口，即使未使用预取，通信域和 worker 也会自动启用 SDMA。
+
+读取 worker 启动后创建的外部 Host 域中的远端窗口需要两项设置。先给 `DistributedWorker` 或
 `compiled.prepare()` 传入 `enable_sdma=True`，让 worker 在启动时准备好 SDMA 资源。
 再给 `create_comm_domain()` 传入 `workspace_engines=("sdma",)`，映射其他 rank 的窗口。
 仅用 `pl.load` 读取本地 Host 窗口无需这两项设置。使用默认值 `enable_sdma=False` 时，
