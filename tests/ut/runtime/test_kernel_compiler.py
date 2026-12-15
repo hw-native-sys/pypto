@@ -978,6 +978,45 @@ def test_native_entry_check_preserves_block_local_sections(device_elf, kind):
         validate_device_image(image)
 
 
+def test_native_entry_check_rejects_stranded_read_only_data(device_elf):
+    """A .rodata the loader drops is rejected at build time, not at run time.
+
+    Only .text is packaged into the device image, so read-only data the kernel
+    loads survives as a dangling reference: the instruction remains, the bytes
+    do not, and the load returns unrelated memory. pypto#3808 reached hardware
+    exactly this way -- a runtime-indexed ``constexpr`` enum table became a
+    .rodata lookup, and the garbage CQE policy it read surfaced three layers
+    away as ``finalize_native_run failed with code 507018``.
+
+    SHF_ALLOC without SHF_WRITE is the discriminator: writable sections are
+    block-local storage the loader provisions, and stay permitted.
+    """
+    from pypto.runtime._device_image import validate_device_entry  # noqa: PLC0415
+
+    # The discriminator is SHF_ALLOC without SHF_WRITE, not the section name, so
+    # the fixture's own name is enough -- a real image would call this .rodata.
+    image = device_elf(extra_flags=2, extra_kind=1, extra_size=16)
+    with pytest.raises(ValueError, match="would strand section") as error:
+        validate_device_entry(image)
+    assert "only .text is packaged" in str(error.value)
+    assert "3808" in str(error.value)
+
+
+def test_native_entry_check_still_allows_writable_block_local_data(device_elf):
+    """The permission that makes the check above safe: writable data is fine.
+
+    This is the other half of the discriminator. Were it to regress into a
+    blanket allocated-section rejection, ordinary extern builds carrying .data
+    or .bss would stop compiling -- which is why validate_device_entry passes
+    ``self_contained=False`` in the first place.
+    """
+    from pypto.runtime._device_image import validate_device_entry  # noqa: PLC0415
+
+    for flags in (3, 1):
+        image = device_elf(extra_flags=flags, extra_kind=1, extra_size=16)
+        validate_device_entry(image)
+
+
 @pytest.mark.parametrize(
     "damage",
     ["short", "host", "relocatable", "table", "strings", "name", "empty", "nobits", "nonexec", "duplicate"],

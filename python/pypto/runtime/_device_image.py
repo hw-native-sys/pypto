@@ -123,6 +123,31 @@ def _text_section(
                 and section.size % 4 == 0
             ):
                 raise ValueError(f"Device image needs unsupported allocated section {name!r}")
+        elif section.flags & 2 and not section.flags & 5 and section.size:
+            # Read-only allocatable data outside .text, on the path that does not
+            # impose the self-contained contract. Writable sections (.data, .bss,
+            # __CCE_VF_STACK_SIZE) are block-local storage the loader provisions,
+            # and are deliberately permitted here -- see validate_device_entry.
+            # Read-only data is different in kind: the kernel loads it *from the
+            # image*, and the image carries only .text. The referencing
+            # instruction survives the strip while the bytes do not, so the load
+            # returns whatever occupies that address and the kernel misbehaves at
+            # run time instead of failing to build. That is pypto#3808, where a
+            # runtime-indexed `constexpr` table of enums became a .rodata lookup
+            # and a garbage CQE policy surfaced three layers away as
+            # `finalize_native_run failed with code 507018`.
+            #
+            # Executable sections outside .text (.text.cold) are stranded the same
+            # way, but rejecting them here would change behaviour for callers this
+            # issue never implicated; flags & 5 keeps them out of scope.
+            raise ValueError(
+                f"Device image would strand section {name!r} ({section.size} bytes): it holds "
+                "read-only data the kernel loads at run time, but only .text is packaged into "
+                "the image, so the load would silently return unrelated memory.\n"
+                "Fix the kernel source rather than this check. The usual cause is a "
+                "runtime-indexed `constexpr` table -- select with comparisons instead, so each "
+                "arm folds to an immediate in .text (pypto#3808)."
+            )
         if self_contained and section.kind in (4, 9) and section.size:
             raise ValueError("Device image must have no remaining relocations")
     if not text_index:
@@ -228,6 +253,11 @@ def validate_device_entry(data: bytes) -> None:
     builds without VPTO helpers. They may use AscendC block-local sections, so
     this check preserves their data contract. Simulator SOs resolve their
     entry by symbol and must not pass through device-image validation.
+
+    Writable block-local storage is permitted; read-only allocatable data is
+    not. The loader packages only .text, so a .rodata the kernel reads at run
+    time is stranded -- the referencing instruction survives and the bytes do
+    not. Rejecting it at build time is the backstop pypto#3808 asked for.
     """
     entry, sections, strings = _sections(data)
     _text_section(entry, sections, strings, plain_callee=False, self_contained=False)
