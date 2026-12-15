@@ -277,10 +277,11 @@ def _run(output, device):
     assert not manifest["compile_failures"], "Hardware checks cover only the successfully compiled cases"
 
 
-def test_reg_interleave_onboard(vpto_onboard_session):
+def test_reg_interleave_onboard(vpto_onboard_session: Path | None):
     if vpto_onboard_session is None:
         pytest.skip("Build first, then opt in under task-submit with PYPTO_RUN_VPTO_ONBOARD=1")
-    _run(vpto_onboard_session, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
+    artifacts = Path(os.environ.get("PYPTO_REG_INTERLEAVE_ARTIFACTS", vpto_onboard_session))
+    _run(artifacts, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
 
 
 if __name__ == "__main__":

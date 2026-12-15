@@ -1485,16 +1485,20 @@ def _publish_prepared_manifest(
 ) -> None:
     """Drain Stage 1 compiles and publish ``prepared.json`` for ``prepare-only`` mode."""
     allowed_error_keys = xfail_only_keys or frozenset()
+    failures: list[str] = []
     for key in pool_cases:
         artifact = _compile_futures[key].result()
         err_file = artifact.work_dir / _PREPARED_COMPILE_ERROR_FILE
         if artifact.error is not None:
             if key not in allowed_error_keys:
-                raise pytest.UsageError(f"Failed to prepare {key}: {artifact.error}")
+                failures.append(f"Failed to prepare {key}: {artifact.error}")
+                continue
             artifact.work_dir.mkdir(parents=True, exist_ok=True)
             err_file.write_text(artifact.error, encoding="utf-8")
         elif err_file.exists():
             err_file.unlink()
+    if failures:
+        raise pytest.UsageError("\n".join(failures))
     manifest = cache_dir / "prepared.json.tmp"
     manifest.write_text(json.dumps(list(pool_cases)), encoding="utf-8")
     manifest.replace(cache_dir / "prepared.json")

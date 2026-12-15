@@ -603,7 +603,7 @@ def test_a5_workflow_runs_both_suites_in_one_allocation(
     base_spec = SUITES["st-a5-onboard"]
     assert base_spec.forked is False
     plan = run_suite.build_suite_plan(base_spec, tmp_path / "plan-out", task_submit_device="auto")
-    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prebuild", "prepare", "execute"]
 
     # Exercise Stage 2 persistent-xdist task-submit dispatch end to end with a lightweight
     # stand-in derived from SUITES["st-a5-onboard"]: prebuild_hooks and precompile_workers
@@ -768,6 +768,44 @@ def test_prepare_only_persists_xfail_only_compile_error_for_stage2(tmp_path, mon
         assert res.error == "Pre-compilation failed: ValueError: unsupported split"
         assert test_runner.artifact_work_dir(case) is None
         execute.assert_not_called()
+
+    # Multiple non-deferred prepare-only compile errors are all drained and reported together.
+    case_a, case_b = _planner_case(), _planner_case()
+    case_a.get_name = lambda: "bad_case_a"
+    case_b.get_name = lambda: "bad_case_b"
+    for c in (case_a, case_b):
+        c.get_platform = lambda: "a5"
+        c.bind_platform = lambda _platform: None
+    key_a, key_b = test_runner._cache_key(case_a, "a5"), test_runner._cache_key(case_b, "a5")
+    art_map = {
+        key_a: test_runner.CompileArtifact(tmp_path / key_a, "a5", error="first compile error"),
+        key_b: test_runner.CompileArtifact(tmp_path / key_b, "a5", error="second compile error"),
+    }
+    monkeypatch.setattr(test_runner, "_compile_futures", {})
+    with (
+        patch("pypto.runtime.ensure_pto_isa_root"),
+        patch.object(test_runner, "set_backend_type"),
+        patch.object(
+            test_runner,
+            "_fused_compile_task",
+            side_effect=lambda tc, *_args: art_map[test_runner._cache_key(tc, "a5")],
+        ),
+    ):
+        try:
+            with pytest.raises(pytest.UsageError, match="first compile error[\\s\\S]*second compile error"):
+                test_runner.start_pipeline(
+                    test_cases=[case_a, case_b],
+                    cache_dir=tmp_path / "multi-err",
+                    session_platform="a5",
+                    dump_passes=False,
+                    codegen_only=False,
+                    pypto_log_level=test_runner.LogLevel.ERROR,
+                    compile_workers=2,
+                    device_pool=queue.Queue(),
+                    execute_mode="prepare-only",
+                )
+        finally:
+            test_runner.shutdown_pipeline()
 
 
 # ---------------------------------------------------------------------------

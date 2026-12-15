@@ -118,7 +118,14 @@ def test_distributed_job_routes_and_propagates_failure(
         assert "--task-submit-device=auto" in pytest_argv
         assert "python -m tests.ci.run_suite --suite st-a5-dist-optin" in executed
         assert "task-submit --device auto --device-num 2 --timeout 3600 --max-time 1800" in executed
-        assert "tests/st/distributed/test_l3_urma_async.py" in executed
+        for expected_target in (
+            "tests/st/distributed/collectives/test_l3_ccu_bf16_allgather.py",
+            "tests/st/distributed/test_l3_deferred_completion.py",
+            "tests/st/distributed/test_l3_host_comm_domain.py",
+            "tests/st/distributed/test_l3_urma_async.py",
+            "tests/st/distributed/test_shared_domain.py",
+        ):
+            assert expected_target in executed
         assert "test_ci_placeholder.py" not in executed
         assert (checkout / "build/ci/st-a5-dist-optin/ascend").is_dir()
     else:

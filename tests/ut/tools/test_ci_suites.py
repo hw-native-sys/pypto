@@ -76,7 +76,9 @@ def test_suite_runner_list_dry_run_end_to_end_bundle_and_xml_sanitization(
         run_suite.main(["--suite", "st-a5-onboard", "--output-dir", str(tmp_path / "a5"), "--dry-run"]) == 0
     )
     plan = json.loads(capsys.readouterr().out)
-    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prepare", "execute"]
+    assert [step["stage"] for step in plan["commands"]] == ["prebuild", "prebuild", "prepare", "execute"]
+    assert [step["name"] for step in plan["commands"][:2]] == ["vpto_reg_extended", "vpto_reg_interleave"]
+    assert plan["env"]["PYPTO_REG_INTERLEAVE_ARTIFACTS"] == str((tmp_path / "a5").resolve() / "interleave")
 
     sample_test = tmp_path / "pkg" / "test_mini.py"
     _write(sample_test, "def test_one():\n    assert 1 + 1 == 2\n")
@@ -207,11 +209,15 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
     assert [step["stage"] for step in sim_plan["commands"]] == ["prebuild", "execute"]
     assert sim_plan["commands"][0]["name"] == "verify_sim_toolchain"
 
-    # Prebuild vpto_reg_extended writes its full transcript to reg/build.log.
+    # Prebuild vpto_reg_extended and vpto_reg_interleave write transcripts under reg/ and clean stale dirs.
     reg_cwd = tmp_path / "reg-cwd"
     _write(
         reg_cwd / "tests/st/runtime/vpto/test_reg_extended_onboard.py",
         'print("extended-reg build line 1")\nprint("extended-reg build line 2")\n',
+    )
+    _write(
+        reg_cwd / "tests/st/runtime/vpto/test_reg_interleave_onboard.py",
+        'print("interleave-reg build line 1")\nprint("interleave-reg build line 2")\n',
     )
     _write(reg_cwd / "test_dummy.py", "def test_ok(): pass\n")
     reg_spec = SuiteSpec(
@@ -219,11 +225,16 @@ def test_suite_env_isolation_clang_probe_and_composite_action(
         tier="pr",
         platform="host",
         targets=("test_dummy.py",),
-        prebuild_hooks=("vpto_reg_extended",),
+        prebuild_hooks=("vpto_reg_extended", "vpto_reg_interleave"),
     )
     reg_out = tmp_path / "reg-out"
+    _write(reg_out / "interleave" / "stale.txt", "stale\n")
     assert run_suite.execute_suite(reg_spec, reg_out, cwd=reg_cwd) == 0
     assert "extended-reg build line 2" in (reg_out / "reg" / "build.log").read_text(encoding="utf-8")
+    assert "interleave-reg build line 2" in (reg_out / "reg" / "interleave-build.log").read_text(
+        encoding="utf-8"
+    )
+    assert not (reg_out / "interleave" / "stale.txt").exists()
 
     dist_plan = run_suite.build_suite_plan(SUITES["st-a5-dist-optin"], tmp_path / "dist-out")
     assert dist_plan["env"]["ASCEND_PROCESS_LOG_PATH"] == str((tmp_path / "dist-out").resolve() / "ascend")

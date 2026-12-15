@@ -726,6 +726,39 @@ class TestDeclaration:
             == JitKernel(scaled_entry, inputs={"scale": 2.0, "out": out, "a": a}).cache_id()
         )
 
+    def test_cache_id_bounds_long_multi_input_names_below_name_max(self, tmp_path):
+        """Many-input kernels stay below filesystem NAME_MAX while distinguishing tail edits."""
+
+        @pl.jit
+        def many_inputs_entry(
+            t0: pl.Tensor,
+            t1: pl.Tensor,
+            t2: pl.Tensor,
+            t3: pl.Tensor,
+            t4: pl.Tensor,
+            t5: pl.Tensor,
+            out: pl.Out[pl.Tensor],
+        ):
+            return out
+
+        def make_inputs(last_seed: int) -> dict[str, Any]:
+            return {
+                f"t{i}": st.tensor((32, 64), pl.FP32, init=lambda s=i: torch.full((32, 64), float(s)))
+                for i in range(5)
+            } | {
+                "t5": st.randint(-4, 5, (32, 64), pl.INT8, seed=last_seed),
+                "out": st.zeros((32, 64), pl.FP32),
+            }
+
+        cid_a = JitKernel(many_inputs_entry, inputs=make_inputs(17)).cache_id()
+        cid_b = JitKernel(many_inputs_entry, inputs=make_inputs(18)).cache_id()
+        assert cid_a.startswith("many_inputs_entry__")
+        assert len(cid_a.encode("utf-8")) <= 140
+        assert cid_a != cid_b
+        work_dir = tmp_path / f"{cid_a}@a5@default@buffer_ir@aggressive@l0cdb1"
+        work_dir.mkdir()
+        assert work_dir.is_dir()
+
     def test_for_platform_carries_the_declaration_over(self):
         """``for_platform`` preserves tolerances and existing ``_bound_*`` compile bindings."""
         declared = _jit_case(name="abs_carry", rtol=1e-3, atol=1e-2)

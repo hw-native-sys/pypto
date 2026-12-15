@@ -509,6 +509,7 @@ def _make_packed_fp4_dn_tensor_cast(source_dtype, target_dtype):
 
 
 @pytest.mark.platforms("a5")
+@pytest.mark.isolated_process(reason="dense DN packed FP4 encode is sensitive to prior AIV state; run forked")
 @st.cases(
     *[
         st.case(

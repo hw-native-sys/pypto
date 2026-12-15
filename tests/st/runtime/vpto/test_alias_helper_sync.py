@@ -599,6 +599,10 @@ def test_complex_masked_alias_persistent_onboard():
     )
 
 
+@pytest.mark.ci_unscheduled(
+    tier="manual",
+    reason="host compiler preflight; covered on hardware by complex_masked_alias_onboard",
+)
 @pytest.mark.skipif(
     os.environ.get("PYPTO_RUN_VPTO_ALIAS_VALIDATION") != "1", reason="Opt in to A5 compiler validation"
 )
