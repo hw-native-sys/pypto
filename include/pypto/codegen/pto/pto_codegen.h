@@ -934,6 +934,7 @@ class PTOCodegen : public CodegenBase {
   // Override visitor methods for code generation - Statements
   void VisitStmt_(const ir::AssignStmtPtr& op) override;
   void VisitStmt_(const ir::RegScopeStmtPtr& op) override;
+  void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::WhileStmtPtr& op) override;
@@ -956,13 +957,10 @@ class PTOCodegen : public CodegenBase {
   std::map<const ir::Var*, std::vector<std::string>> reg_tuple_values_;
   /// Lexical emission guard for RegOps and nested scopes, not memory ownership.
   bool inside_reg_scope_ = false;
-  // VMI cannot consume/produce physical VPTO values. A streaming scope uses
-  // one physical register lowering path for its entire producer chain.
-  bool micro_reg_scope_ = false;
-  bool TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result);
+  // A linear UReg carries the next UB pointer for one open append stream.
+  void EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result);
   ir::ExprPtr squeeze_destination_;
-  std::string squeeze_cursor_;
-  std::string squeeze_pointer_type_;
+  bool squeeze_has_step_ = false;
   std::map<std::string, std::string> scalar_access_declarations_;
   bool bundle_output_ = false;
   bool separate_vf_ = false;

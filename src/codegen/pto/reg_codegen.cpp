@@ -57,7 +57,6 @@ class ScopeOperands : public IRVisitor {
  public:
   // Access sites whose Tile operands need an external UB pointer.
   std::vector<CallPtr> memory;
-  bool micro = false;
   // Store/control-flow result -> source view. Stores change bytes, not Tile
   // ownership; branch aliases additionally require both sources to agree.
   std::map<const Var*, VarPtr> aliases;
@@ -83,7 +82,6 @@ class ScopeOperands : public IRVisitor {
     IRVisitor::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
     }
@@ -133,18 +131,11 @@ std::string PTOCodegen::GetRegTypeString(const ir::RegTypePtr& type) const {
   const auto* reg = backend_->GetExtension<backend::AscendRegSpec>();
   CHECK(type && reg && reg->SupportsRegType(*type)) << "Unsupported A5 register type";
   if (type->GetRegKind() == ir::RegKind::UReg) {
-    CHECK(micro_reg_scope_) << "UReg requires squeeze-store micro lowering";
-    return "!pto.align";
-  }
-  if (micro_reg_scope_) {
-    if (type->GetRegKind() == ir::RegKind::MaskReg) {
-      CHECK(type->GetShape() == 64 || type->GetShape() == 128 || type->GetShape() == 256)
-          << "Squeeze-store micro lowering requires 64-, 128- or 256-lane masks";
-      return "!pto.mask<b" + std::to_string(2048 / type->GetShape()) + ">";
-    }
-    CHECK(type->GetShape() == static_cast<int64_t>(256 / type->GetDType().GetByte()))
-        << "Squeeze-store micro lowering requires full 256-byte registers";
-    return "!pto.vreg<" + std::to_string(type->GetShape()) + "x" + RegisterElement(type->GetDType()) + ">";
+    // UReg is opaque in PyPTO. Its loop carry is the next UB position,
+    // typed by the one destination live across this loop.
+    CHECK(squeeze_destination_) << "UReg requires an active squeeze stream";
+    auto tile = ir::As<ir::TileType>(squeeze_destination_->GetType());
+    return "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
   }
   if (type->GetRegKind() == ir::RegKind::MaskReg) {
     return "!pto.vmi.mask<" + std::to_string(type->GetShape()) + "xpred>";
@@ -237,7 +228,6 @@ void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& scope) {
     reg_addresses_[target.get()] = it->second;
   }
   inside_reg_scope_ = true;
-  micro_reg_scope_ = operands.micro;
   EmitStructural("pto.vecscope {");
   IncreaseIndent();
   VisitStmt(scope->body_);
@@ -245,36 +235,57 @@ void PTOCodegen::VisitStmt_(const ir::RegScopeStmtPtr& scope) {
   EmitStructural("}");
   CHECK_SPAN(!squeeze_destination_, scope->span_) << "Unflushed squeeze-store state";
   inside_reg_scope_ = false;
-  micro_reg_scope_ = false;
   reg_addresses_.clear();
   reg_tuple_values_.clear();
   for (const auto& local : operands.locals) fs_->core.var_to_mlir.erase(local.get());
 }
 
-bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {
-  using namespace ir;  // NOLINT(build/namespaces)
+void PTOCodegen::VisitStmt_(const ir::SeqStmtsPtr& op) {
+  if (!inside_reg_scope_) return ir::IRVisitor::VisitStmt_(op);
+
+  // PTOAS 0.82 treats a standalone compress as a writer of the same
+  // alignment state as compress_store. Keep it ahead of any pending appends.
+  // The verifier guarantees that a register read cannot alias the live
+  // destination and that only the next step or flush can consume the UReg.
+  // Never move appends across stores, barriers, state aliases or control flow.
+  const ir::Stmt* last_squeeze = nullptr;
+  for (const auto& stmt : op->stmts_) {
+    auto assign = ir::As<ir::AssignStmt>(stmt);
+    auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+    if (call && ir::IsOp(call, "reg.squeeze")) last_squeeze = stmt.get();
+  }
+  if (!last_squeeze) return ir::IRVisitor::VisitStmt_(op);
+
+  std::vector<ir::StmtPtr> pending;
+  auto emit_pending = [&]() {
+    for (const auto& step : pending) VisitStmt(step);
+    pending.clear();
+  };
+  for (const auto& stmt : op->stmts_) {
+    auto assign = ir::As<ir::AssignStmt>(stmt);
+    auto call = assign ? ir::As<ir::Call>(assign->value_) : nullptr;
+    if (last_squeeze && call && ir::IsOp(call, "reg.squeeze_store_step")) {
+      pending.push_back(stmt);
+      continue;
+    }
+    auto type = assign ? ir::As<ir::RegType>(assign->var_->GetType()) : nullptr;
+    if (!call || !type || type->GetRegKind() == ir::RegKind::UReg) emit_pending();
+    VisitStmt(stmt);
+    if (stmt.get() == last_squeeze) {
+      emit_pending();
+      last_squeeze = nullptr;
+    }
+  }
+}
+
+void PTOCodegen::EmitSqueezeStore(const ir::CallPtr& call, const ir::VarPtr& result) {
   const auto& args = call->args_;
-  auto type = [this](const ExprPtr& expr) {
-    if (auto reg = As<RegType>(expr->GetType())) return GetRegTypeString(reg);
-    return GetTypeString(As<ScalarType>(expr->GetType())->dtype_);
-  };
-  auto value = [this](const ExprPtr& expr) { return GetExprAsCode(expr); };
-  const auto name = NewNamedTemp(result->name_hint_);
-  auto bind = [&] { BindVarToMlir(result, name); };
-  auto governing_mask = [&](int64_t lanes, size_t position) {
-    if (position < args.size()) return std::pair{value(args[position]), type(args[position])};
-    const auto mask_type =
-        GetRegTypeString(std::make_shared<RegType>(lanes, DataType::BOOL, RegKind::MaskReg));
-    auto mask = NewNamedTemp("squeeze_all");
-    Emit(mask + " = pto.pset_b" + std::to_string(2048 / lanes) + " \"PAT_ALL\" : " + mask_type);
-    return std::pair{mask, mask_type};
-  };
-  auto pointer = [&](const ExprPtr& target, std::string index) {
-    auto var = AsVarLike(target);
+  auto pointer = [&](const ir::ExprPtr& target, std::string index) {
+    auto var = ir::AsVarLike(target);
     auto address = reg_addresses_.find(var.get());
     INTERNAL_CHECK_SPAN(address != reg_addresses_.end(), call->span_)
         << "Internal error: missing squeeze-store memory capture";
-    auto tile = As<TileType>(target->GetType());
+    auto tile = ir::As<ir::TileType>(target->GetType());
     const auto element = RegisterElement(tile->dtype_);
     if (tile->tile_view_ && tile->tile_view_->start_offset) {
       const auto origin = EmitArithOperand(tile->tile_view_->start_offset, "index");
@@ -288,203 +299,44 @@ bool PTOCodegen::TryEmitMicroRegCall(const ir::CallPtr& call, const ir::VarPtr& 
     return base;
   };
 
-  if (IsOp(call, "reg.squeeze_store_status")) {
+  if (ir::IsOp(call, "reg.squeeze_store_status")) {
     const auto base = pointer(args[1], GetOrEmitConstant(int64_t{0}, DataType::INDEX));
     const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
     Emit("pto.sprsts \"AR\", " + base + "[" + zero + "] : !pto.ptr<ui32, ub>, i32");
-    BindVarToMlir(result, value(args[1]));
-    return true;
+    BindVarToMlir(result, GetExprAsCode(args[1]));
+    return;
   }
-  if (IsOp(call, "reg.squeeze_store_init")) {
+  if (ir::IsOp(call, "reg.squeeze_store_init")) {
     CHECK_SPAN(!squeeze_destination_, call->span_) << "Squeeze streams cannot nest";
-    squeeze_cursor_ = pointer(args[0], value(args[1]));
-    auto tile = As<TileType>(args[0]->GetType());
-    squeeze_pointer_type_ = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
     squeeze_destination_ = args[0];
-    Emit("pto.sprclr \"AR\"");
-    Emit(name + " = pto.init_align : !pto.align");
-    bind();
-    return true;
+    squeeze_has_step_ = false;
+    BindVarToMlir(result, pointer(args[0], GetExprAsCode(args[1])));
+    return;
   }
-  if (IsOp(call, "reg.squeeze_store_step") || IsOp(call, "reg.squeeze_store_flush")) {
-    CHECK_SPAN(squeeze_destination_ && squeeze_destination_ == args[1], call->span_)
-        << "Squeeze-store state must use its original destination";
-    if (IsOp(call, "reg.squeeze_store_step")) {
-      // Keep vsqz directly connected to vstur: PTOAS chooses SQZ MODE_STORED
-      // from this use, and pushes the SQZN count needed by the corresponding store.
-      auto packed = NewNamedTemp("squeeze_packed");
-      Emit(packed + " = pto.vsqz " + value(args[2]) + ", " + value(args[3]) + " : " + type(args[2]) + ", " +
-           type(args[3]) + " -> " + type(args[2]));
-      Emit(name + " = pto.vstur " + value(args[0]) + ", " + packed + ", " + squeeze_cursor_ +
-           ", \"POST_UPDATE\" : !pto.align, " + type(args[2]) + ", " + squeeze_pointer_type_ +
-           " -> !pto.align");
-      bind();
-    } else {
-      Emit("pto.vstar " + value(args[0]) + ", " + squeeze_cursor_ + " : !pto.align, " +
-           squeeze_pointer_type_);
-      BindVarToMlir(result, value(args[1]));
-      squeeze_destination_.reset();
-      squeeze_cursor_.clear();
-      squeeze_pointer_type_.clear();
-    }
-    return true;
+
+  CHECK_SPAN(squeeze_destination_ && squeeze_destination_ == args[1], call->span_)
+      << "Squeeze-store state must use its original destination";
+  if (ir::IsOp(call, "reg.squeeze_store_flush")) {
+    // The final pointer must stay unused for PTOAS to fuse dynamic appends.
+    // If simplification removed every append, no store remains to reset AR.
+    if (!squeeze_has_step_) Emit("pto.sprclr \"AR\"");
+    BindVarToMlir(result, GetExprAsCode(args[1]));
+    squeeze_destination_.reset();
+    return;
   }
-  if (IsOp(call, "reg.load") || IsOp(call, "reg.store")) {
-    CHECK_SPAN(GetKwargOr<int>(call->kwargs_, "block_stride", 0) == 0, call->span_)
-        << "Squeeze-store micro lowering requires contiguous register loads and stores";
-    const auto base = pointer(args[0], value(args[1]));
-    auto tile = As<TileType>(args[0]->GetType());
-    auto ptr_type = "!pto.ptr<" + RegisterElement(tile->dtype_) + ", ub>";
-    auto zero = GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-    if (IsOp(call, "reg.load")) {
-      Emit(name + " = pto.vlds " + base + "[" + zero + "] : " + ptr_type + ", index -> " +
-           GetRegTypeString(As<RegType>(call->GetType())));
-      bind();
-    } else {
-      auto lanes = As<RegType>(args[2]->GetType())->GetShape();
-      auto [mask, mask_type] = governing_mask(lanes, 3);
-      Emit("pto.vsts " + value(args[2]) + ", " + base + "[" + zero + "], " + mask + " : " + type(args[2]) +
-           ", " + ptr_type + ", index, " + mask_type);
-      BindVarToMlir(result, value(args[0]));
-    }
-    return true;
-  }
-  auto result_reg = As<RegType>(call->GetType());
-  CHECK_SPAN(result_reg, call->span_) << "Unsupported result in squeeze-store micro lowering";
-  auto result_type = GetRegTypeString(result_reg);
-  if (IsOp(call, "reg.full_mask")) {
-    Emit(name + " = pto.pset_b" + std::to_string(2048 / result_reg->GetShape()) +
-         " \"PAT_ALL\" : " + result_type);
-  } else if (IsOp(call, "reg.active_mask")) {
-    auto count = NewNamedTemp("squeeze_count");
-    auto unused = NewNamedTemp("squeeze_unused_count");
-    Emit(count + " = arith.index_cast " + value(args[0]) + " : index to i32");
-    Emit(name + ", " + unused + " = pto.plt_b" + std::to_string(2048 / result_reg->GetShape()) + " " + count +
-         " : i32 -> " + result_type + ", i32");
-  } else if (IsOp(call, "reg.compare") || IsOp(call, "reg.compares")) {
-    auto opcode = IsOp(call, "reg.compare") ? "pto.vcmp" : "pto.vcmps";
-    Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + value(args[2]) +
-         ", \"" + GetStringKwarg(call->kwargs_, "predicate", "") + "\" : " + type(args[0]) + ", " +
-         type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.add") || IsOp(call, "reg.adds") || IsOp(call, "reg.bitwise_xor")) {
-    const auto opcode = IsOp(call, "reg.add")    ? "pto.vadd"
-                        : IsOp(call, "reg.adds") ? "pto.vadds"
-                                                 : "pto.vxor";
-    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 2);
-    Emit(name + " = " + opcode + " " + value(args[0]) + ", " + value(args[1]) + ", " + mask + " : " +
-         type(args[0]) + ", " + type(args[1]) + ", " + mask_type + " -> " + result_type);
-  } else if (IsOp(call, "reg.duplicate_highest")) {
-    auto [mask, mask_type] = governing_mask(result_reg->GetShape(), 1);
-    Emit(name + " = pto.vdup " + value(args[0]) + ", " + mask + " {position = \"HIGHEST\"} : " + result_type +
-         ", " + mask_type + " -> " + result_type);
-  } else if (IsOp(call, "reg.gather")) {
-    // Element offsets stay unsigned. Shift the view base once, keeping even
-    // large scalar offsets out of the narrow lane indices.
-    const auto offset = args.size() == 4 ? value(args[3]) : GetOrEmitConstant(int64_t{0}, DataType::INDEX);
-    const auto base = pointer(args[0], offset);
-    const auto element = RegisterElement(As<TileType>(args[0]->GetType())->dtype_);
-    Emit(name + " = pto.vgather2 " + base + ", " + value(args[1]) + ", " + value(args[2]) + " : !pto.ptr<" +
-         element + ", ub>, " + type(args[1]) + ", " + type(args[2]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.mask_prefix_sum")) {
-    // Physical VUSQZ has a tied vector operand. Match VMI lowering's zero seed.
-    auto zero = GetOrEmitConstant(int64_t{0}, DataType::INT32);
-    auto seed = NewNamedTemp("prefix_seed");
-    Emit(seed + " = pto.vbr " + zero + " : i32 -> " + result_type);
-    Emit(name + " = \"pto.vusqz\"(" + seed + ", " + value(args[0]) + ") : (" + result_type + ", " +
-         type(args[0]) + ") -> " + result_type);
-  } else if (IsOp(call, "reg.squeeze")) {
-    Emit(name + " = pto.vsqz " + value(args[0]) + ", " + value(args[1]) + " : " + type(args[0]) + ", " +
-         type(args[1]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.select") || IsOp(call, "reg.copy")) {
-    const bool copy = IsOp(call, "reg.copy");
-    const auto& inactive = args[copy ? 0 : 2];
-    const auto& mask = args[copy ? 2 : 0];
-    Emit(name + " = pto.vsel " + value(args[1]) + ", " + value(inactive) + ", " + value(mask) + " : " +
-         type(args[1]) + ", " + type(inactive) + ", " + type(mask) + " -> " + result_type);
-  } else if (IsOp(call, "reg.bitwise_not")) {
-    const auto lanes = result_reg->GetShape();
-    auto [mask, mask_type] = governing_mask(lanes, 1);
-    auto input = value(args[0]);
-    auto output = name;
-    auto bits_type = result_type;
-    if (result_reg->GetDType().IsFloat()) {
-      auto bits = result_reg->GetDType() == DataType::FP32 ? DataType::UINT32 : DataType::UINT16;
-      bits_type = GetRegTypeString(std::make_shared<RegType>(lanes, bits, RegKind::VecReg));
-      input = NewNamedTemp("squeeze_input_bits");
-      output = NewNamedTemp("squeeze_result_bits");
-      Emit(input + " = pto.vbitcast " + value(args[0]) + " : " + result_type + " -> " + bits_type);
-    }
-    Emit(output + " = pto.vnot " + input + ", " + mask + " : " + bits_type + ", " + mask_type + " -> " +
-         bits_type);
-    if (output != name) {
-      Emit(name + " = pto.vbitcast " + output + " : " + bits_type + " -> " + result_type);
-    }
-  } else if (IsOp(call, "reg.interpret_cast")) {
-    Emit(name + " = pto.vbitcast " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.broadcast")) {
-    CHECK_SPAN(As<ScalarType>(args[0]->GetType()), call->span_)
-        << "Squeeze-store micro broadcast requires a scalar";
-    Emit(name + " = pto.vbr " + value(args[0]) + " : " + type(args[0]) + " -> " + result_type);
-  } else if (IsOp(call, "reg.index_gen")) {
-    auto input = value(args[0]);
-    auto scalar_type = type(args[0]);
-    auto generated_type = result_type;
-    // VCI uses a signless integer ABI. Preserve all unsigned index bits by
-    // reinterpreting the result, rather than converting through floating point.
-    if (result_reg->GetDType().IsUnsignedInt()) {
-      scalar_type = "i" + std::to_string(result_reg->GetDType().GetBit());
-      auto cast = NewNamedTemp("squeeze_index_base");
-      Emit(cast + " = builtin.unrealized_conversion_cast " + input + " : " + type(args[0]) + " to " +
-           scalar_type);
-      input = cast;
-      generated_type = "!pto.vreg<" + std::to_string(result_reg->GetShape()) + "x" + scalar_type + ">";
-    }
-    auto generated = generated_type == result_type ? name : NewNamedTemp("squeeze_indices");
-    if (GetStringKwarg(call->kwargs_, "order", "ascending") == "descending") {
-      // A bare physical DESC ramp ends at base. Subtract an ascending
-      // zero-based ramp to match the logical VMI contract.
-      const auto dtype = result_reg->GetDType();
-      auto zero = dtype.IsFloat() ? GetOrEmitConstant(0.0, dtype) : GetOrEmitConstant(int64_t{0}, dtype);
-      if (dtype.IsUnsignedInt()) {
-        auto cast = NewNamedTemp("squeeze_index_zero");
-        Emit(cast + " = builtin.unrealized_conversion_cast " + zero + " : " + type(args[0]) + " to " +
-             scalar_type);
-        zero = cast;
-      }
-      auto ramp = NewNamedTemp("squeeze_ascending");
-      auto bases = NewNamedTemp("squeeze_index_base");
-      auto lanes = result_reg->GetShape();
-      auto [mask, mask_type] = governing_mask(lanes, args.size());
-      Emit(ramp + " = pto.vci " + zero + " {order = \"ASC\"} : " + scalar_type + " -> " + generated_type);
-      Emit(bases + " = pto.vbr " + input + " : " + scalar_type + " -> " + generated_type);
-      Emit(generated + " = pto.vsub " + bases + ", " + ramp + ", " + mask + " : " + generated_type + ", " +
-           generated_type + ", " + mask_type + " -> " + generated_type);
-    } else {
-      Emit(generated + " = pto.vci " + input + " {order = \"ASC\"} : " + scalar_type + " -> " +
-           generated_type);
-    }
-    if (generated != name) {
-      Emit(name + " = pto.vbitcast " + generated + " : " + generated_type + " -> " + result_type);
-    }
-  } else if (IsOp(call, "reg.mask_and") || IsOp(call, "reg.mask_or") || IsOp(call, "reg.mask_xor") ||
-             IsOp(call, "reg.mask_not") || IsOp(call, "reg.copy_mask")) {
-    auto [all, all_type] = governing_mask(result_reg->GetShape(), args.size());
-    auto opcode = IsOp(call, "reg.copy_mask")
-                      ? "pto.pand"
-                      : "pto.p" + call->op_->name_.substr(std::string("reg.mask_").size());
-    std::string operands = value(args[0]);
-    std::string types = type(args[0]);
-    if (args.size() == 2) {
-      operands += ", " + value(args[1]);
-      types += ", " + type(args[1]);
-    }
-    Emit(name + " = " + opcode + " " + operands + ", " + all + " : " + types + ", " + all_type + " -> " +
-         result_type);
-  } else {
-    CHECK_SPAN(false, call->span_) << call->op_->name_ << " is not supported in squeeze-store micro lowering";
-  }
-  bind();
-  return true;
+
+  // Apply the view origin and initial offset only at init. Each continuation
+  // uses zero offset so PTOAS can share alignment state and flush once.
+  const auto position = GetRegTypeString(ir::As<ir::RegType>(args[0]->GetType()));
+  const auto data = GetRegTypeString(ir::As<ir::RegType>(args[2]->GetType()));
+  const auto mask = GetRegTypeString(ir::As<ir::RegType>(args[3]->GetType()));
+  const auto zero = GetOrEmitConstant(int64_t{0}, DataType::INDEX);
+  const auto next = NewNamedTemp(result->name_hint_);
+  Emit(next + " = pto.vmi.compress_store " + GetExprAsCode(args[2]) + ", " + GetExprAsCode(args[0]) + "[" +
+       zero + "], " + GetExprAsCode(args[3]) + " : " + data + ", " + position + ", index, " + mask + ", " +
+       position);
+  BindVarToMlir(result, next);
+  squeeze_has_step_ = true;
 }
 
 bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& result) {
@@ -501,7 +353,11 @@ bool PTOCodegen::TryEmitRegCall(const ir::CallPtr& call, const ir::VarPtr& resul
   // Revalidate forged/deserialized calls as well as normal Builder output.
   auto validated = registry.Create(call->op_->name_, call->args_, call->kwargs_, call->span_);
   const auto& args = call->args_;
-  if (micro_reg_scope_) return TryEmitMicroRegCall(validated, result);
+  if (ir::IsOp(call, "reg.squeeze_store_init") || ir::IsOp(call, "reg.squeeze_store_step") ||
+      ir::IsOp(call, "reg.squeeze_store_flush") || ir::IsOp(call, "reg.squeeze_store_status")) {
+    EmitSqueezeStore(validated, result);
+    return true;
+  }
   auto operand_type = [this](const ir::ExprPtr& expr) {
     if (auto reg = ir::As<ir::RegType>(expr->GetType())) return GetRegTypeString(reg);
     return GetTypeString(ir::As<ir::ScalarType>(expr->GetType())->dtype_);

@@ -732,9 +732,8 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
 @pytest.mark.parametrize(
     "operation", ["add(x, x)", "adds(x, 7, m)", "bitwise_xor(x, x, m)", "gather(src, x, m)"]
 )
-def test_squeeze_store_rejects_partial_arithmetic_before_stream(operation):
-    with pytest.raises((ParserError, ValueError), match="requires one full 256-byte register"):
-        pl.parse(f"""
+def test_squeeze_store_accepts_partial_arithmetic_before_stream(operation):
+    function = pl.parse(f"""
 @pl.function(type=pl.FunctionType.AIV)
 def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
            dst: pl.Tile[[128], pl.UINT32, pl.MemorySpace.Vec]):
@@ -744,6 +743,29 @@ def kernel(src: pl.Tile[[64], pl.UINT32, pl.MemorySpace.Vec],
         partial = pl.reg.{operation}
         initial = pl.reg.squeeze_store_init(dst)
         written = pl.reg.squeeze_store_flush(initial, dst)
+""")
+    printed = python_print(function, format=False)
+    ir.assert_structural_equal(function, pl.parse(printed), enable_auto_mapping=True)
+
+
+def test_squeeze_store_rejects_append_after_carried_loop():
+    with pytest.raises((ParserError, ValueError), match="one sequential loop per stream"):
+        pl.parse("""
+@pl.function(type=pl.FunctionType.AIV)
+def kernel(src: pl.Tile[[192], pl.UINT32, pl.Mem.Vec],
+           dst: pl.Tile[[192], pl.UINT32, pl.Mem.Vec],
+           status: pl.Tile[[8], pl.UINT32, pl.Mem.Vec]):
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        initial = pl.reg.squeeze_store_init(dst)
+        for i, (current,) in pl.range(0, 2, init_values=(initial,)):
+            value = pl.reg.load(src, offset=i * 64, lanes=64)
+            updated = pl.reg.squeeze_store_step(current, dst, value, full)
+            final = pl.yield_(updated)
+        tail = pl.reg.load(src, offset=128, lanes=64)
+        last = pl.reg.squeeze_store_step(final, dst, tail, full)
+        written = pl.reg.squeeze_store_flush(last, dst)
+        count = pl.reg.squeeze_store_status(written, status)
 """)
 
 

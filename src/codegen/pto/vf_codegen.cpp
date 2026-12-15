@@ -46,7 +46,7 @@ class VFOperands : public var_collectors::VarDefUseCollector {
   std::map<const Var*, VarPtr> aliases;
   std::map<const Var*, VarPtr> references;
   bool has_control_flow = false;
-  bool micro = false;
+  bool has_squeeze_stream = false;
   std::vector<ForStmtPtr> loops;
 
   void VisitStmt(const StmtPtr& stmt) override {
@@ -74,7 +74,7 @@ class VFOperands : public var_collectors::VarDefUseCollector {
     var_collectors::VarDefUseCollector::VisitStmt_(stmt);
   }
   void VisitExpr_(const CallPtr& call) override {
-    micro |= IsOp(call, "reg.squeeze_store_init");
+    has_squeeze_stream |= IsOp(call, "reg.squeeze_store_init");
     if (IsRegMemoryAccess(call)) {
       memory.push_back(call);
       // VMI adds the view origin when materializing an address. Its scalar
@@ -139,7 +139,7 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
     for (const auto& loop : operands.loops) {
       const auto stop_type = ir::As<ir::ScalarType>(loop->stop_->GetType());
       CHECK_SPAN((loop->hardware_loop_policy_ == ir::HardwareLoopPolicy::Require ||
-                  (operands.micro && ir::HasCanonicalHardwareLoopBounds(loop))) &&
+                  (operands.has_squeeze_stream && ir::HasCanonicalHardwareLoopBounds(loop))) &&
                      stop_type && (stop_type->dtype_.IsInt() || stop_type->dtype_ == DataType::INDEX),
                  loop->span_)
           << "VF hardware loop lowering requires canonical integer loops";
@@ -175,7 +175,6 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
   PTOCodegen helper(backend_);
   helper.emit_source_loc_ = emit_source_loc_;
   helper.inside_reg_scope_ = true;
-  helper.micro_reg_scope_ = operands.micro;
   helper.fs_->core.current_function = fs_->core.current_function;
   helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
   helper.fs_->core.constants_indent = "    ";
@@ -342,6 +341,16 @@ void PTOCodegen::EmitVFHelperCall(const ir::RegScopeStmtPtr& scope) {
       helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
                   ", ub>, index -> <" + target + ", ub>");
       address = adjusted;
+    }
+    // Unaligned VMI loads inside an append loop can break PTOAS stream
+    // fusion. Only the planned local allocation has a known UB address.
+    // A FIFO displacement cannot prove the alignment of a runtime slot.
+    constexpr int64_t kBlockBytes = 32;
+    if (capture.received.empty() && capture.offset % kBlockBytes == 0) {
+      const auto aligned = helper.NewNamedTemp("aligned_capture");
+      helper.Emit(aligned + " = pto.assume_divisible " + address + ", " + std::to_string(kBlockBytes) +
+                  " : !pto.ptr<" + target + ", ub>");
+      address = aligned;
     }
     addresses.push_back(address);
   }

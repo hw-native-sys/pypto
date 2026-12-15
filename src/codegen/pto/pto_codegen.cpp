@@ -898,10 +898,8 @@ std::string PTOCodegen::GenerateImpl(const ProgramPtr& program, bool emit_tile_a
   reg_addresses_.clear();
   reg_tuple_values_.clear();
   inside_reg_scope_ = false;
-  micro_reg_scope_ = false;
   squeeze_destination_.reset();
-  squeeze_cursor_.clear();
-  squeeze_pointer_type_.clear();
+  squeeze_has_step_ = false;
   size_t incore_count = 0, aic_count = 0, aiv_count = 0;
   for (const auto& [_, function] : program->functions_) {
     incore_count += ir::IsInCoreType(function->func_type_);
