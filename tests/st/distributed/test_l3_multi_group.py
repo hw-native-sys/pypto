@@ -174,6 +174,7 @@ class TestL3MultiGroup:
                 "outputs_b": st.zeros((3, 1, SIZE), pl.FP32),
             },
             golden=_two_group_golden,
+            atol=1e-8,
             name="l3_two_groups_independent_swap",
         ),
     )

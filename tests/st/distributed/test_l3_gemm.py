@@ -52,6 +52,13 @@ N = 64
 COMM_ANCHOR_COLS = 8
 
 
+def _gemm_inputs() -> tuple[torch.Tensor, torch.Tensor]:
+    generator = torch.Generator().manual_seed(42)
+    a = torch.randn(2, M0, K, dtype=torch.float32, generator=generator)
+    b = torch.randn(K, N, dtype=torch.float32, generator=generator)
+    return a, b
+
+
 def _expected_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """Per-rank golden: ``c[r] = a[r] @ b`` for 2-rank sharded ``A``."""
     return torch.stack([torch.matmul(a[r], b) for r in range(a.shape[0])])
@@ -124,8 +131,7 @@ class TestL3Gemm:
         st.case(
             _build_gemm_program,
             inputs={
-                "a": st.randn((2, M0, K), pl.FP32, seed=42),
-                "b": st.randn((K, N), pl.FP32, seed=43),
+                ("a", "b"): _gemm_inputs,
                 "c": st.zeros((2, M0, N), pl.FP32),
             },
             golden=lambda t: _expected_gemm(t["a"], t["b"]),

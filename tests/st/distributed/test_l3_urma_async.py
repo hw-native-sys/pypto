@@ -55,6 +55,11 @@ from harness import st
 from pypto.ir import DistributedCompiledProgram, DistributedConfig
 from pypto.runtime import RunConfig
 
+pytestmark = pytest.mark.skipif(
+    "config.getoption('--codegen-only')",
+    reason="URMA async hardware acceptance requires device execution",
+)
+
 SIZE = 4096
 REPEATS = 3
 
@@ -1715,20 +1720,20 @@ class TestL3UrmaAsync:
             expected_error="ASYNC_REGISTRATION_FAILED",
         )
 
-    def test_undersized_window_fails_at_compile_time(self, test_config):
+    @pytest.mark.multi_card(2)
+    def test_undersized_window_fails_at_compile_time(self, test_config, device_ids):
         """A window view larger than its backing allocation is rejected before codegen."""
         n_ranks = 2
         inputs = _rank_inputs(n_ranks)
         outputs = torch.zeros((n_ranks, n_ranks, SIZE), dtype=torch.float32)
         host_orch = _build_undersized_window(n_ranks)
         with pytest.raises(ValueError, match="exceeds backing window slot"):
-            host_orch.compile(
+            host_orch.warmup(
                 inputs,
                 outputs,
                 config=RunConfig(
                     platform=test_config.platform,
-                    codegen_only=test_config.codegen_only,
-                    distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
+                    distributed_config=DistributedConfig(device_ids=device_ids[:n_ranks], num_sub_workers=0),
                 ),
             )
 

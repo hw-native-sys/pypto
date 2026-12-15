@@ -189,6 +189,7 @@ class TestL3HostTensorBarrier:
                 "outputs": st.zeros((2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: _expected_peer_swap(t["inputs"]),
+            atol=1e-8,
             name="host_tensor_barrier_p2",
         ),
     )
@@ -212,6 +213,7 @@ class TestL3HostTensorBarrier:
                 "outputs": st.zeros((2, 2, 1, SIZE), pl.FP32),
             },
             golden=lambda t: torch.stack([_expected_peer_swap(t["inputs"][rd]) for rd in range(2)]),
+            atol=1e-8,
             name="host_tensor_barrier_signal_reuse_p2",
         ),
     )
