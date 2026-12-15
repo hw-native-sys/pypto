@@ -48,6 +48,7 @@
 #include "pypto/ir/op_registry.h"
 #include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
+#include "src/ir/op/distributed/comm_op_utils.h"
 
 namespace pypto {
 namespace ir {
@@ -146,12 +147,6 @@ TypePtr DeduceBuiltinTensorAllReduceType(const std::vector<ExprPtr>& args,
   return args[0]->GetType();
 }
 
-// The ring kernel services at most 16 ranks (same limit as
-// lower_host_tensor_collectives_pass.cpp's kMaxSupportedRanks).  Enforcing it
-// here also covers loop-based host collectives, which have no static device
-// list and therefore skip the pass-level check.
-static constexpr int64_t kMaxSupportedRingRanks = 16;
-
 TypePtr DeduceBuiltinTensorAllReduceRingType(const std::vector<ExprPtr>& args,
                                              const std::vector<std::pair<std::string, std::any>>& kwargs) {
   constexpr const char* kOpName = "builtin.tensor.allreduce_ring";
@@ -168,22 +163,9 @@ TypePtr DeduceBuiltinTensorAllReduceRingType(const std::vector<ExprPtr>& args,
                      << args[1]->GetType()->TypeName();
   CHECK(signal_type->dtype_ == DataType::INT32)
       << kOpName << " signal dtype must be INT32, got " << signal_type->dtype_.ToString();
-  CHECK(signal_type->shape_.size() == 2)
-      << kOpName << " signal must be rank-2 [2*(NR-1) + 1, NR], got rank " << signal_type->shape_.size();
-
-  auto sig_shape0_const = As<ConstInt>(signal_type->shape_[0]);
-  auto sig_shape1_const = As<ConstInt>(signal_type->shape_[1]);
-  if (sig_shape1_const && sig_shape1_const->value_ > 0) {
-    CHECK(sig_shape1_const->value_ <= kMaxSupportedRingRanks)
-        << kOpName << " requires " << kMaxSupportedRingRanks
-        << " or fewer ranks (signal shape[1] = " << sig_shape1_const->value_ << ")";
-  }
-  if (sig_shape0_const && sig_shape1_const && sig_shape1_const->value_ > 0) {
-    CHECK(sig_shape0_const->value_ == 2 * (sig_shape1_const->value_ - 1) + 1)
-        << kOpName << " signal shape[0] (" << sig_shape0_const->value_
-        << ") must equal 2*(NR-1) + 1 = " << 2 * (sig_shape1_const->value_ - 1) + 1
-        << " for NR = " << sig_shape1_const->value_;
-  }
+  const int core_num = GetRequiredKwarg<int>(kwargs, "core_num", kOpName);
+  CHECK(core_num > 0) << kOpName << " core_num must be positive, got " << core_num;
+  comm_op::CheckRingAllReduceSignal(signal_type, core_num, args[1]->span_);
 
   // The host builtin ring kernel partitions src into NR balanced, potentially
   // ragged chunks at runtime (chunk r spans [floor(numel*r/NR), floor(numel*(r+1)/NR)))
@@ -223,7 +205,8 @@ REGISTER_OP("builtin.tensor.allreduce_ring")
     .set_op_category("DistributedOp")
     .set_description("Internal chip-dispatch builtin for pld.tensor.allreduce(mode=\"ring\").")
     .add_argument("src", "Window-bound DistributedTensor to reduce in place")
-    .add_argument("signal", "Window-bound INT32 ring signal matrix [2*(NR-1) + 1, NR]")
+    .add_argument("signal", "Window-bound INT32 ring signal matrix [2*NR-1, NR*S]")
+    .set_attr<int>("core_num")
     .set_attr<int>("op")
     .set_attr<DataType>("dtype")
     .no_memory_spec()

@@ -252,6 +252,129 @@ def _chip_orchestration_sources(output_dir) -> str:
     return "\n".join(s.read_text() for s in orchestration)
 
 
+@pytest.mark.parametrize(
+    ("mode", "dtype", "op", "suffix", "instruction"),
+    [
+        ("mesh", dtype, op, suffix, instruction)
+        for dtype in (pl.FP16, pl.FP32)
+        for op, suffix, instruction in (
+            (pld.ReduceOp.Sum, "sum", "TADD"),
+            (pld.ReduceOp.Max, "max", "TMAX"),
+            (pld.ReduceOp.Min, "min", "TMIN"),
+            (pld.ReduceOp.Prod, "prod", "TMUL"),
+        )
+    ]
+    + [("ring", pl.FP32, pld.ReduceOp.Sum, "sum", "TPUT<pto::AtomicType::AtomicAdd>")],
+)
+def test_allreduce_shared_kernel_and_context_order(tmp_path, mode, dtype, op, suffix, instruction):
+    """Compile both paths together and check the exact ABI at the AIV boundary."""
+    width = 3
+    data_bytes = SIZE * dtype.get_byte()
+    rows, cols = (2 * NR - 1, NR * width) if mode == "ring" else (NR, width)
+
+    @pl.program
+    class AllReduce:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], dtype]],
+            signal: pl.InOut[pld.DistributedTensor[[rows, cols], pl.INT32]],
+        ):
+            pld.tensor.allreduce(data, signal, op=op, mode=mode, core_num=width)
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self):
+            data_buf = pld.alloc_window_buffer(data_bytes)
+            signal_buf = pld.alloc_window_buffer(rows * cols * pl.INT32.get_byte())
+            data = pld.window(data_buf, [SIZE], dtype=dtype)
+            signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
+            for r in pl.range(pld.world_size()):
+                rank_data = pld.window(data_buf, [SIZE], dtype=dtype)
+                rank_signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
+                self.chip_pipeline(rank_data, rank_signal, worker=r)
+            pld.tensor.allreduce(data, signal, op=op, mode=mode, core_num=width)
+
+    result = _compile(AllReduce, tmp_path, mode)
+    name = "allreduce_ring" if mode == "ring" else "allreduce"
+    variant = f"{suffix}__{'fp16' if dtype == pl.FP16 else 'fp32'}"
+    root = result.output_dir / "next_levels"
+    chip = root / "chip_pipeline" / "kernels" / "aiv" / f"__builtin_{name}__{variant}.cpp"
+    host = root / f"builtin.tensor.{name}__{variant}"
+    source = chip.read_text()
+    assert source == _sole_file(host / "kernels" / "aiv", "*.cpp").read_text()
+    assert f"{instruction}(" in source
+    assert "comm_ctx = reinterpret_cast<__gm__ CommContext *>(args[2])" in source
+    assert "signal_ctx = reinterpret_cast<__gm__ CommContext *>(args[3])" in source
+    assert "static_cast<int>(comm_ctx->rankNum)" in source
+    entry = _sole_file(host / "orchestration", "*.cpp").read_text()
+    assert "orch_args.scalar<int16_t>(3)" in entry
+    assert ".launch_spec.set_block_num(core_num)" in entry
+    assert ".launch_spec.set_require_sync_start(true)" in entry
+    assert ".expected_arg_count = 6" in entry
+    assert ".add_scalar(3)" in (result.output_dir / "orchestration" / "host_orch.py").read_text()
+    assert re.findall(r"params.add_scalar\(orch_args.scalar\((\d+)\)", entry) == ["1", "2"]
+    orch = _chip_orchestration_sources(result.output_dir)
+    assert orch.count("rt_submit_aiv_task(") == 1
+    assert re.findall(r"\.add_inout\((\w+)\)", orch) == ["ext_data", "ext_signal"]
+    assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
+    assert ".launch_spec.set_block_num(3)" in orch
+    assert ".launch_spec.set_require_sync_start(true)" in orch
+
+
+@pytest.mark.parametrize(("mode", "rows", "cols"), [("mesh", 2, 4), ("ring", 3, 8)])
+def test_dynamic_allreduce_uses_spmd_guard(tmp_path, mode, rows, cols):
+    @pl.program
+    class DynamicLaunch:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip_pipeline(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[rows, cols], pl.INT32]],
+            width: pl.Scalar[pl.INT64],
+        ):
+            data = pld.tensor.allreduce(data, signal, mode=mode, core_num=pl.cast(width + 1, pl.INT16))
+
+        @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+        def host_orch(self, requested: pl.Tensor[[1], pl.INT64]):
+            width = pl.read(requested, [0])
+            data_buf = pld.alloc_window_buffer(SIZE * pl.FP32.get_byte())
+            signal_buf = pld.alloc_window_buffer(rows * cols * pl.INT32.get_byte())
+            for r in pl.range(pld.world_size()):
+                data = pld.window(data_buf, [SIZE], dtype=pl.FP32)
+                signal = pld.window(signal_buf, [rows, cols], dtype=pl.INT32)
+                self.chip_pipeline(data, signal, width, worker=r)
+
+    result = _compile(DynamicLaunch, tmp_path, mode)
+    orch = _chip_orchestration_sources(result.output_dir)
+    # LegalizeSpmdLaunches evaluates a compound width once, then guards
+    # and submits the same SSA value as for an ordinary dynamic SPMD call.
+    assert orch.count("(width + 1)") == 1
+    assert "int16_t spmd_core_num" in orch
+    guard = orch.index("if ((0 < spmd_core_num))")
+    launch = orch.index(".launch_spec.set_block_num(spmd_core_num)")
+    sync = orch.index(".launch_spec.set_require_sync_start(true)")
+    assert guard < launch < sync < orch.index("rt_submit_aiv_task(")
+    assert re.findall(r"\.add_scalar\((\w+)\)", orch) == ["data_ctx", "signal_ctx"]
+
+
+def test_allreduce_rejects_width_folded_to_zero(tmp_path):
+    # Simplify proves that the requested width is a static zero before the
+    # launch guard is built. Only an unknown runtime width can skip a task.
+    @pl.program
+    class Folded:
+        @pl.function(type=pl.FunctionType.Orchestration)
+        def chip(
+            self,
+            data: pl.InOut[pld.DistributedTensor[[SIZE], pl.FP32]],
+            signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
+            w: pl.Scalar[pl.INT16],
+        ):
+            data = pld.tensor.allreduce(data, signal, core_num=w - w)
+
+    with pytest.raises(ValueError, match="CHIP allreduce core_num must be positive, got 0"):
+        ir.compile(Folded, platform="a5sim", output_dir=str(tmp_path), skip_ptoas=True)
+
+
 def test_chip_rail_multi_block_request_emits_the_launch_spec(tmp_path):
     """``core_num=2`` over two ranks launches a two-block, sync-start gang.
 
@@ -1033,6 +1156,54 @@ def test_collective_signal_conflicts_with_urma(tmp_path, kind):
             skip_ptoas=True,
             distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
         )
+
+
+@pytest.mark.parametrize("mode", [None, "mesh", "ring"])
+def test_chip_allreduce_domain_uses_template_identity(tmp_path, mode):
+    # A similar name alone must not turn an ordinary URMA read into an MTE
+    # collective. Only a real CHIP AllReduce conflicts on the signal window.
+    collective = f'data = pld.tensor.allreduce(data, signal, mode="{mode}")' if mode else ""
+    program = pl.parse_program(f"""
+@pl.program
+class Chip:
+    @pl.function(type=pl.FunctionType.InCore)
+    def __builtin_allreduce__read(
+        self, signal: pld.DistributedTensor[[3, 2], pl.INT32], local: pl.InOut[pl.Tensor[[3, 2], pl.INT32]]
+    ) -> pl.Tensor[[3, 2], pl.INT32]:
+        return pld.tensor.get_async(local, 0, signal)
+
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def chip_pipeline(self, data: pl.InOut[pld.DistributedTensor[[64], pl.FP32]],
+                      signal: pl.InOut[pld.DistributedTensor[[3, 2], pl.INT32]],
+                      local: pl.InOut[pl.Tensor[[3, 2], pl.INT32]]):
+        local = self.__builtin_allreduce__read(signal, local)
+        {collective}
+
+    @pl.function(level=pl.Level.HOST, role=pl.Role.Orchestrator)
+    def host(self, local: pl.InOut[pl.Tensor[[2, 3, 2], pl.INT32]]):
+        data_buf = pld.alloc_window_buffer(256)
+        signal_buf = pld.alloc_window_buffer(24)
+        for r in pl.range(2):
+            data = pld.window(data_buf, [64], dtype=pl.FP32)
+            signal = pld.window(signal_buf, [3, 2], dtype=pl.INT32)
+            self.chip_pipeline(data, signal, local[r], worker=r)
+""")
+
+    def compile_chip():
+        return ir.compile(
+            program,
+            output_dir=str(tmp_path / "chip"),
+            platform="a5",
+            skip_ptoas=True,
+            distributed_config=DistributedConfig(device_ids=[0, 1], num_sub_workers=0),
+        )
+
+    if mode is None:
+        source = (compile_chip().output_dir / "orchestration" / "host_orch.py").read_text()
+        assert _buffer_domains(source)["signal_buf"][1]
+    else:
+        with pytest.raises(ValueError, match="cannot combine URMA"):
+            compile_chip()
 
 
 def test_indexed_remote_operands_get_distinct_engine_contexts(tmp_path):

@@ -8,7 +8,6 @@ _ROOT_DIR = Path(__file__).parent
 RUNTIME_CONFIG = {
     "runtime": "{{runtime}}",
     "aicpu_thread_num": 0,
-    "block_dim": 1,
 }
 
 ORCHESTRATION = {

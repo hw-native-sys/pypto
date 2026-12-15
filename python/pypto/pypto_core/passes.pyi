@@ -870,7 +870,7 @@ def materialize_async_sessions() -> Pass:
     """
 
 def lower_host_tensor_collectives() -> Pass:
-    """Lower host-level ``pld.tensor.allreduce`` calls to builtin collective dispatches."""
+    """Lower HOST collectives to per-rank dispatches with static mesh and ring AllReduce widths."""
 
 def legalize_spmd_launches() -> Pass:
     """Guard potentially empty SPMD launches, requiring preallocated outputs."""
@@ -885,6 +885,12 @@ def lower_l2_tensor_collectives() -> Pass:
     kernel backed by the same hand-written builtin template source. The kernel
     joins the caller's own task DAG, so ``compute -> collective -> consume`` is
     ordered by ordinary TensorMap dependencies.
+
+    Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
+    take a positive constant or runtime ``Scalar[INT16]`` width per rank. The
+    kernel checks the signal layout against the bound communication domain.
+    Ring supports FP32 Sum with one group of P signal columns per block in
+    each of ``2*(P-1)+1`` rows for P ranks.
 
     Allgather with ``pld.CommEngine.CCU_SCHED`` or ``pld.CommEngine.CCU_MS`` lowers to a BF16 AIV wrapper
     and native CCU module on Ascend950 (2..64 ranks, straight-line CHIP only), with a local

@@ -312,6 +312,34 @@ def test_tensor_allreduce_rejects_invalid_core_num(core_num, error_type, match):
         dist_tensor_ops.allreduce(src, signal, core_num=core_num, span=span)
 
 
+def test_tensor_allreduce_runtime_core_num_is_an_operand():
+    span = ir.Span.unknown()
+    data = _make_distributed_tensor_var("data", [16], DataType.FP32, span)
+    signal = _make_distributed_tensor_var("signal", [2, 4], DataType.INT32, span)
+    width = ir.Var("width", ir.ScalarType(DataType.INT16), span)
+    call = dist_tensor_ops.allreduce(data, signal, core_num=width, span=span)
+    assert call.args[2] is width
+    assert "core_num" not in call.kwargs
+    with pytest.raises(ValueError, match="received core_num twice"):
+        ir.create_op_call(
+            "pld.tensor.allreduce", [data, signal, width], {"op": 0, "mode": "mesh", "core_num": 1}, span
+        )
+    with pytest.raises(ValueError, match="must be positive"):
+        dist_tensor_ops.allreduce(data, signal, core_num=ir.ConstInt(0, DataType.INT16, span), span=span)
+
+
+@pytest.mark.parametrize(
+    "dtype", [DataType.INT8, DataType.UINT16, DataType.INT32, DataType.INT64, DataType.INDEX, DataType.FP32]
+)
+def test_tensor_allreduce_rejects_implicit_width_conversion(dtype):
+    span = ir.Span.unknown()
+    data = _make_distributed_tensor_var("data", [16], DataType.FP32, span)
+    signal = _make_distributed_tensor_var("signal", [2, 4], DataType.INT32, span)
+    width = ir.Var("width", ir.ScalarType(dtype), span)
+    with pytest.raises(ValueError, match=r"Scalar\[INT16\]"):
+        dist_tensor_ops.allreduce(data, signal, core_num=width, span=span)
+
+
 def test_tensor_allreduce_rejects_explicit_none_signal():
     span = ir.Span.unknown()
     src = _make_distributed_tensor_var("src", [16], DataType.FP32, span)

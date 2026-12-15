@@ -340,6 +340,8 @@ class AllReduceSignalSynthesizer : public IRMutator {
 
  private:
   void CheckAllReduceCall(const CallPtr& call) const {
+    CHECK_SPAN(call->args_.size() != 3, call->span_)
+        << "HOST pld.tensor.allreduce requires a static core_num. Use CHIP orchestration for runtime widths";
     CHECK_SPAN(call->args_.size() == 1 || call->args_.size() == 2, call->span_)
         << "pld.tensor.allreduce expects target[, signal], got " << call->args_.size()
         << " positional arguments";

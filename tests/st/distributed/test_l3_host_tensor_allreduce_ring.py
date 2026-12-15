@@ -9,6 +9,7 @@
 
 """L3 distributed ST: host-orchestrator ``pld.tensor.allreduce(mode="ring")`` builtin dispatch."""
 
+import json
 import sys
 
 import pypto.language as pl
@@ -17,6 +18,7 @@ import pytest
 import torch
 from pypto.ir import DistributedConfig
 from pypto.runtime import RunConfig
+from pypto.runtime.runner import _dfx_file
 
 SIZE = 256
 STAGE_CHUNK = 8192
@@ -57,7 +59,7 @@ def _make_rank_inputs(n_ranks: int, size: int = SIZE, round_offset: float = 0.0)
     return torch.stack(rows)
 
 
-def _build_host_ring_allreduce_program(n_ranks: int, size: int = SIZE):
+def _build_host_ring_allreduce_program(n_ranks: int, size: int = SIZE, cores: int = 1, lanes: int = 1):
     total_rounds = 2 * (n_ranks - 1) + 1
     stage_rows, stage_cols = _stage_shape(size)
 
@@ -109,15 +111,15 @@ def _build_host_ring_allreduce_program(n_ranks: int, size: int = SIZE):
         outputs: pl.Out[pl.Tensor[[n_ranks, 1, size], pl.FP32]],
     ) -> pl.Tensor[[n_ranks, 1, size], pl.FP32]:
         data_buf = pld.alloc_window_buffer(size * pl.FP32.get_byte())
-        signal_buf = pld.alloc_window_buffer(total_rounds * n_ranks * pl.INT32.get_byte())
+        signal_buf = pld.alloc_window_buffer(total_rounds * n_ranks * lanes * pl.INT32.get_byte())
 
         for r in pl.range(pld.world_size()):
             data = pld.window(data_buf, [1, size], dtype=pl.FP32)
             publish_orch(inputs[r], data, device=r)
 
         data = pld.window(data_buf, [1, size], dtype=pl.FP32)
-        signal = pld.window(signal_buf, [total_rounds, n_ranks], dtype=pl.INT32)
-        data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring")
+        signal = pld.window(signal_buf, [total_rounds, n_ranks * lanes], dtype=pl.INT32)
+        data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, mode="ring", core_num=cores)
 
         for r in pl.range(pld.world_size()):
             consume_orch(data, outputs[r], device=r)
@@ -241,9 +243,12 @@ class TestL3HostTensorAllReduceRing:
             f"host ring allreduce P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
         )
 
-    @pytest.mark.parametrize("size", [1, 17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allreduce_ring_ragged(self, test_config, device_ids, n_ranks, size):
+    @pytest.mark.parametrize(
+        ("n_ranks", "size", "cores", "lanes"),
+        [(p, n, 1, 1) for p in (2, 4) for n in (1, 17, 4097, 65537)]
+        + [(2, 17, 4, 4), (2, 4127, 4, 6), (4, 4097, 3, 3), (4, 65537, 4, 6)],
+    )
+    def test_host_tensor_allreduce_ring_ragged(self, test_config, device_ids, n_ranks, size, cores, lanes):
         """Non-divisible (ragged) HOST ring allreduce — the #2242 leftover.
 
         Sizes {1, 17, 4097, 65537} are all non-divisible by both P=2 and P=4
@@ -258,7 +263,7 @@ class TestL3HostTensorAllReduceRing:
         inputs = _make_rank_inputs(n_ranks, size)
         outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
 
-        host_orch = _build_host_ring_allreduce_program(n_ranks, size)
+        host_orch = _build_host_ring_allreduce_program(n_ranks, size, cores, lanes)
         compiled = host_orch.compile(
             inputs,
             outputs,
@@ -275,7 +280,23 @@ class TestL3HostTensorAllReduceRing:
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+        # A single block could produce the same sum. Check the actual dispatch
+        # on the simulator without imposing a timing threshold on the test.
+        trace = test_config.platform.endswith("sim") and cores > 1
+        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform, enable_chip_swimlane=trace))
+        if trace:
+            for rank in range(n_ranks):
+                # Each rank dispatches publish, Ring, consume in that order.
+                dispatch = compiled.output_dir / "dfx_outputs" / f"rank{rank}" / "d1"
+                # Simpler can store the task graph and timing records under separate executions.
+                deps = _dfx_file(dispatch, "deps.json")
+                records_path = _dfx_file(dispatch, "chip_swimlane_records.json")
+                assert deps is not None, f"Expected one deps.json under {dispatch}"
+                assert records_path is not None, f"Expected one chip_swimlane_records.json under {dispatch}"
+                (task,) = json.loads(deps.read_text())["tasks"]
+                assert task["block_num"] == cores
+                records = json.loads(records_path.read_text())
+                assert len({row[0] for row in records["aicore_tasks"]}) == cores
 
         expected = _expected_allreduce(inputs)
         assert torch.allclose(outputs, expected), (

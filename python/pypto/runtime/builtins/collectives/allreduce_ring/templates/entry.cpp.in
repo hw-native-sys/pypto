@@ -26,12 +26,25 @@ void submit_allreduce_ring_kernel(const ChipTaskArgs &orch_args) {
   const Tensor &data = orch_args.tensor(0).ref();
   const Tensor &signal = orch_args.tensor(1).ref();
 
+  // The HOST loop may bind a dynamic domain or a symbolic signal shape.
+  const auto nranks = orch_args.scalar<int64_t>(0);
+  const auto core_num = orch_args.scalar<int16_t>(3);
+  if (nranks < 2 || nranks > 16 || signal.ndims != 2 || signal.shapes[0] != 2 * nranks - 1 ||
+      signal.shapes[1] % nranks != 0 || signal.shapes[1] / nranks < core_num) {
+    rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS,
+                    "ring allreduce: expected signal [2*P-1, P*S] with P=%lld and S >= %d",
+                    static_cast<long long>(nranks), core_num);
+    return;
+  }
+
   CoreTaskArgs params;
   params.add_inout(data);
   params.add_inout(signal);
-  params.add_scalar(orch_args.scalar(0));  // nranks
+  // Keep HOST scalar positions stable. The AIV kernel reads rankNum from the data context.
   params.add_scalar(orch_args.scalar(1));  // Data/target context
   params.add_scalar(orch_args.scalar(2));  // Signal context
+  params.launch_spec.{{launch_core_count_method}}(core_num);
+  params.launch_spec.set_require_sync_start(true);
   rt_submit_aiv_task(0, params);
 }
 
@@ -43,7 +56,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
     const ChipTaskArgs &orch_args) {
   (void)orch_args;
   return OrchestrationConfig{
-      .expected_arg_count = 5,
+      .expected_arg_count = 6,
   };
 }
 

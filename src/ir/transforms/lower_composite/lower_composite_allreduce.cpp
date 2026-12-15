@@ -83,6 +83,8 @@ ExprPtr LowerTensorRingAllReduceRule(const CallPtr& call, const std::vector<Expr
 
 ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>& args, LoweringBuilder& b) {
   const Span& span = call->span_;
+  CHECK_SPAN(args.size() != 3, span)
+      << "InCore pld.tensor.allreduce requires core_num=1. Use CHIP orchestration for runtime widths";
   // Host-orchestrator calls may omit the signal and get one synthesized before
   // host collective lowering. InCore/composite lowering keeps the old explicit
   // signal contract so users get a direct error instead of an internal assert.
@@ -104,8 +106,8 @@ ExprPtr LowerTensorAllReduceRule(const CallPtr& call, const std::vector<ExprPtr>
 
   auto core_num = GetRequiredKwarg<int>(call->kwargs_, "core_num", "pld.tensor.allreduce");
   CHECK_SPAN(core_num == 1, span)
-      << "pld.tensor.allreduce core_num > 1 is supported only in a HOST orchestrator; an InCore "
-         "allreduce is single-block, and placing it in a multi-block pl.spmd launch is rejected";
+      << "InCore pld.tensor.allreduce requires core_num=1. Use HOST or CHIP orchestration "
+         "for multi-block mesh or FP32 Sum ring AllReduce";
 
   // Mode dispatch: "ring" delegates to the chunked reduce-scatter + allgather
   // ring schedule; "mesh" (default) uses the direct-exchange lowering below.

@@ -6,7 +6,7 @@
 它把写在 **CHIP orchestration 函数体**里的 `pld.tensor.*` 集合通信改写成对编译器
 合成的 AIV kernel 的调用，使该集合通信成为调用方自身 pipeline 里的一个普通 task。
 
-目前支持 `pld.tensor.all_to_all_v`，且要求 `core_num` 为编译期常量。
+目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
 在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
@@ -39,7 +39,69 @@ TensorMap 依赖边。放在它们之后改写，会让该 collective task 失�
 它同样运行在 [`MaterializeDistTensorCtx`](53-materialize_dist_tensor_ctx.md)
 之前 —— 后者会补上 kernel 需要的 `CommCtx` 实参（见下文 *ABI*）。
 
-## 行为
+## Mesh AllReduce
+
+在 CHIP 编排中，数据和信号分别使用独立、完整且连续的 `DistributedTensor` 窗口。
+两个参数的方向均为 `InOut`。生成的 AIV 任务返回数据窗口，后续任务可直接使用归约结果。
+
+```python
+data = pld.tensor.allreduce(data, signal, op=pld.ReduceOp.Sum, core_num=4)
+```
+
+该 Pass 与 HOST 共用 mesh 内核模板，按数据类型（FP16 或 FP32）和归约运算
+（`Sum`、`Max`、`Min` 或 `Prod`）特化。每个调用点独立指定启动宽度。
+`core_num` 表示每个 rank 实际启动的 AIV block 数。多核启动设置 `sync_start=True`，让所有 block 都能进入屏障。
+
+共用 AIV 内核的 `args[0..3]` 依次为 `data`、`signal`、数据上下文和信号上下文。
+内核从数据上下文读取 `rankNum`，最多支持 16 个 rank。HOST 入口保留原有标量
+参数的位置，提交 AIV 任务时省略 rank 数。
+
+对于 `P` 个 rank，INT32 信号的形状为 `[P, S]`，其中 `S` 为不小于 `core_num` 的常量。
+单 block 也可用 `[P]`。每个 block 使用独立的信号槽并清理自己的信用计数。
+该 Pass 在 HOST 绑定窗口之前检查信号槽数。调用方须为每个 rank 至少分配一行信号，
+并确保数据和信号来自不同的底层分配。若两者位于不同通信域，两个域的成员和 rank 顺序必须相同。
+所有 rank 的张量形状、归约运算和启动宽度必须一致。
+CHIP 要求显式传入信号。详见
+[AllReduce 实现](../distributed_ops.md#pldtensorallreduce)
+和 `tests/st/distributed/collectives/test_l2_tensor_allreduce.py`。
+
+## Ring AllReduce
+
+CHIP ring 的启动规则和窗口要求与 mesh 相同，仅支持 FP32 `Sum`。
+须显式传入静态形状为 `[2*(P-1)+1, P*S]` 的 INT32 信号。该 Pass 从行数推导出
+rank 数 `P`（2 至 16），它必须与运行时通信域大小一致。前 `2*(P-1)` 行用于
+reduce-scatter 和 allgather，最后一行用于返回屏障。
+
+`S >= core_num` 为每个 block 预留一组连续的 `P` 列。block `b` 使用每行的
+`[b*P, (b+1)*P)` 列，在每个 rank 分块内负责编号为 `b, b+core_num, ...`
+的 256 元素 tile。这样各轮中同一 tile 始终由同一个 block 处理。
+没有 tile 的 block 也参与屏障。HOST 复用相同布局，启动核数为编译期常量。
+
+本 Pass 对 mesh 和 ring 的检查都在编译期进行。共用的 AIV 内核在第一次屏障前从数据上下文
+读取实际通信域的 `rankNum`。若信号上下文的 rank 数不同、mesh 信号行数不足 `P`、
+ring 信号行数不等于 `2*P-1` 或列数不是 `P` 的正整数倍，内核上报
+`SIMPLER_ERROR_INVALID_ARGS`，调度器终止本次执行。
+
+## AllReduce 启动宽度 {#allreduce-launch-width}
+
+CHIP 的两种模式均接受 Python `int`（默认 `1`）或运行时的 `pl.Scalar[pl.INT16]`。
+显式转换为 INT16 时，调用方须保证数值不溢出。
+所有 rank 必须使用相同宽度。IR 将常量宽度保留在 `core_num` 关键字参数中，
+运行时宽度则作为 `target` 和 `signal` 后的第三个操作数。降级时宽度进入启动规格，
+AIV 内核的 ABI 保持不变。
+
+静态单核调用省略启动属性。其他调用与 indexed AllToAllV 一样，仅设置
+`core_num` 和 `sync_start=True`。[LegalizeSpmdLaunches](45-legalize_spmd_launches.md)
+在无法证明运行时核数为正时生成条件判断。若核数表达式（例如 `w - w`）已折叠为
+非正常量，LowerL2TensorCollectives 会报错。若仅在运行时得到非正值，各 rank 跳过任务，
+保留原数据。所有 rank 须使用相同核数，否则部分 rank 可能一直等待屏障。
+
+信号槽数 `S` 是编译期正整数，应按计划使用的最大核数预留。一维 mesh 信号只有一个槽位。
+静态核数超出 `S` 或已配置的 AIV 核数时，编译器会拒绝该调用。
+动态启动沿用 SPMD 同步启动的准入检查。若准入的 block 数超出 `S`，
+只有前 `S` 个 block 参与通信，并以 `S` 为步长覆盖所有 tile。
+
+## AllToAllV
 
 对于一个 CHIP orchestration 函数体：
 
@@ -79,7 +141,7 @@ data = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv)
 能把返回的 `DistributedTensor` 解析回它写入的那个参数。返回 `target` 也与 public
 op 的 window-as-result 语义一致，使调用点保持为一次普通 rebind。
 
-## Kernel 源码：一份实现，两条通路
+### AllToAllV 共享内核源码
 
 合成函数并不像
 [external kernel](../language/04-external-kernels.md) 那样直接给出 `.cpp` 路径，
@@ -98,7 +160,7 @@ kernel 走同一条路径，区别只在于文本来自模板而非 ptoas。
 `dtype_cpp` 是两条通路**唯一**的替换项，且取值相同，因此两边渲染出的 kernel
 **逐字节相同**。ST 通过 diff 两条通路的渲染产物端到端断言这一点。
 
-## ABI
+### ABI
 
 两条通路以**相同**的实参布局到达 kernel：
 
@@ -122,7 +184,7 @@ target、signal、send counts。本地 input 和 receive counts 在合成签名�
 Indexed all-to-all-v 在 `args[5]` 增加本地 index tensor，将三个 context 移至
 `args[6..8]`。target 使用 URMA，signal 和 send counts 使用 MTE。
 
-## 启动宽度
+### 启动宽度
 
 `core_num` 是请求的 block 上限 `L`。在本通路上它必须是编译期常量，因此 pass 自己折叠出准入的
 block 数 `B = CalAllToAllVBlocks(P, L)`：当 `L < P` 时取 `L`，否则取不超过 `L` 的最大 `P` 的倍数。
@@ -137,11 +199,11 @@ block 数 `B = CalAllToAllVBlocks(P, L)`：当 `L < P` 时取 `L`，否则取不
 通路在其生成的 entry 中计算同一个 `B`；两处实现都对照 RFC #2521 的算例表固定。`NR` 必须等于运行期
 通信域大小，因为 kernel 从 `CommContext` 读取 rank 数。
 
-## 约束与诊断
+### 约束与诊断
 
 | 条件 | 诊断 |
 | ---- | ---- |
-| `core_num` 不是编译期常量 | 拒绝 —— 本通路暂不支持运行期 `core_num` |
+| `core_num` 不是编译期常量 | CHIP AllToAllV 要求编译期宽度 |
 | `core_num` 不在 `[1, INT32_MAX]` 内 | 拒绝 —— 与 HOST 通路 entry 在运行期强制的上界相同 |
 | `signal` 步长 `S < B` | 拒绝 —— `B` 是折叠后的 block 数（见 *启动宽度*），不是原始 `core_num` |
 | `dtype != FP32 && dtype != INT8` | 拒绝 —— 支持 FP32 与 INT8（与 HOST 通路的 allowlist 一致） |
@@ -163,9 +225,8 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 ## 当前限制
 
-- **运行期 `core_num`**。仅接受编译期 `core_num`。运行期值需要在生成的 orchestration 中计算 `B`，并做
-  运行期 `S >= B` 检查，而 orchestration 目前没有抛出该致命错误的途径。HOST 通路因其 entry 运行在
-  host 上而接受运行期值。
+- **AllToAllV 启动宽度**。CHIP AllToAllV 仍要求编译期 `core_num`，
+  以便计算实际 block 数并检查信号容量。HOST AllToAllV 可在 host 入口计算启动宽度。
 - **除连续性外，操作数校验是静态的，且别名只覆盖了一部分**。`pld.tensor.all_to_all_v` 的类型
   推导只拒绝仅凭操作数类型即可证明的违规：非 ND 布局、与紧凑步长不符的 stride
   向量、比 shape 更窄的 `valid_shape`，以及 `input` 与 `target` 是**同一个表达式**。
@@ -205,7 +266,7 @@ pass 之前就已运行，在这里重复报告会指向错误的 pass。
 
 - `tests/ut/ir/transforms/test_lower_l2_tensor_collectives.py` —— 改写后的形态、
   合成签名与方向、模板 attrs、variant 共享、InCore 透传、启动规格附加与 block 数折叠、
-  容量检查、运行期 `core_num` 拒绝、INT8 variant。
+  容量检查、AllReduce 支持运行期 `core_num` 而 AllToAllV 拒绝该形式、INT8 variant。
 - `tests/ut/codegen/distributed/test_builtin_collective_kernel_source.py` ——
   HOST 与 CHIP 通路对 FP32 / INT8 渲染逐字节相同的 kernel。
 - `tests/ut/ir/transforms/test_lower_composite_ops.py` —— composite 通路把

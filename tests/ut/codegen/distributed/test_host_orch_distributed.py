@@ -1357,7 +1357,7 @@ def test_backend_materializes_builtin_next_level_files(tmp_path):
     entry_cpp = files[f"{base}/orchestration/builtin_tensor_allreduce__sum__fp32.cpp"]
     assert "builtin_tensor_allreduce__sum__fp32" in entry_cpp
     assert "submit_allreduce_kernel<ReduceOp::kSum>" in entry_cpp
-    assert "orch_args.scalar(3)" in entry_cpp
+    assert "orch_args.scalar<int16_t>(3)" in entry_cpp
     assert "params.launch_spec.set_block_num(core_num)" in entry_cpp
     assert "params.launch_spec.set_require_sync_start(true)" in entry_cpp
     assert ".expected_arg_count = 6" in entry_cpp
@@ -1502,7 +1502,11 @@ def test_host_allreduce_ring_builtin_codegen_uses_ring_next_level_callable_key()
     assert spec.variant == "builtin.tensor.allreduce_ring__sum__fp32"
     assert spec.entry_symbol == "builtin_tensor_allreduce_ring__sum__fp32"
     assert spec.template_dir == ":pypto.runtime.builtins.collectives.allreduce_ring"
-    assert spec.template_vars == {"op_cpp": "ReduceOp::kSum", "dtype_cpp": "float"}
+    assert spec.template_vars == {
+        "op_cpp": "ReduceOp::kSum",
+        "dtype_cpp": "float",
+        "launch_core_count_method": "set_block_num",
+    }
 
 
 def test_backend_materializes_ring_allreduce_builtin_next_level_files(tmp_path):
@@ -1531,6 +1535,7 @@ def test_backend_materializes_ring_allreduce_builtin_next_level_files(tmp_path):
 
     base = "next_levels/builtin.tensor.allreduce_ring__sum__fp32"
     assert f"{base}/kernel_config.py" in files
+    assert '"block_dim"' not in files[f"{base}/kernel_config.py"]
     assert f"{base}/orchestration/builtin_tensor_allreduce_ring__sum__fp32.cpp" in files
     assert f"{base}/kernels/aiv/builtin_tensor_allreduce_ring__sum__fp32_kernel.cpp" in files
 

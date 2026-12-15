@@ -17,23 +17,19 @@
  * :class:`DistributedTensorType` across every rank of its comm group, using a
  * window-bound INT32 ``signal`` matrix for the cross-rank barrier. Sibling of
  * ``pld.system.notify`` / ``pld.system.wait`` / ``pld.tile.remote_load``.
- * Explicit-signal InCore mesh allreduce uses a ready barrier followed by
- * UB-sized reduce/barrier/store chunks in
- * ``src/ir/transforms/lower_composite_ops_pass.cpp``; host-level allreduce is
- * lowered later by ``LowerHostTensorCollectives``.
- * The ``signal`` buffer is self-clearing: each lowering restores the barrier
- * cells to zero before the call returns (the InCore credit-barrier protocol;
- * the host builtins carry the matching epilogue), so one signal is reusable
- * across back-to-back calls and, on the InCore rail, inside for/while loops.
+ * LowerCompositeOps expands InCore calls into cross-rank primitives.
+ * LowerL2TensorCollectives submits one AIV task in a CHIP pipeline.
+ * LowerHostTensorCollectives dispatches a builtin per rank from HOST.
+ * The kernels retire their own signal credits, allowing ordered reuse in loops.
  *
  * IR signature:
  *
- *     pld.tensor.allreduce(target, *, op: int)          -> DistributedTensorType
- *     pld.tensor.allreduce(target, signal, *, op: int)  -> DistributedTensorType
+ *     pld.tensor.allreduce(target[, signal], *, op: int, mode: str, core_num: int)
  *
- * The ``op`` integer is the underlying value of :enum:`ReduceOp` (see
- * ``include/pypto/ir/comm.h``). Sum, maximum, minimum, and product are
- * supported by both mesh and ring lowering.
+ * A dynamic CHIP core_num is an INT16 third operand. Python integers use the core_num kwarg.
+ * Mesh and InCore ring support FP16 and FP32 Sum, Max, Min and Prod.
+ * HOST and CHIP ring support FP32 Sum only. Both reserve one group of
+ * P signal columns per block in each of 2*(P-1)+1 rows for P ranks.
  *
  * Result type: same as ``target`` (the call is in-place — semantically the
  * returned :class:`DistributedTensor` *is* ``target``, post-reduce). User code
@@ -68,6 +64,7 @@
 #include "pypto/ir/expr.h"
 #include "pypto/ir/kind_traits.h"
 #include "pypto/ir/op_registry.h"
+#include "pypto/ir/scalar_expr.h"
 #include "pypto/ir/type.h"
 
 namespace pypto {
@@ -77,9 +74,8 @@ namespace {
 
 TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
                                   const std::vector<std::pair<std::string, std::any>>& kwargs) {
-  CHECK(args.size() == 1 || args.size() == 2)
-      << "pld.tensor.allreduce requires 1 or 2 positional arguments (target[, signal]), but got "
-      << args.size();
+  CHECK(!args.empty() && args.size() <= 3)
+      << "pld.tensor.allreduce expects target[, signal[, runtime core_num]], got " << args.size();
   for (size_t i = 0; i < args.size(); ++i) {
     CHECK(args[i]) << "pld.tensor.allreduce positional argument #" << i << " must not be null";
   }
@@ -91,7 +87,7 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
   CHECK(target_type->dtype_ == DataType::FP16 || target_type->dtype_ == DataType::FP32)
       << "pld.tensor.allreduce target dtype must be FP16 or FP32, got " << target_type->dtype_.ToString();
 
-  if (args.size() == 2) {
+  if (args.size() >= 2) {
     auto signal_type = As<DistributedTensorType>(args[1]->GetType());
     CHECK(signal_type) << "pld.tensor.allreduce signal must be a DistributedTensor (window-bound), "
                           "got "
@@ -107,8 +103,24 @@ TypePtr DeduceTensorAllReduceType(const std::vector<ExprPtr>& args,
   CHECK(op_value >= static_cast<int>(ReduceOp::kSum) && op_value <= static_cast<int>(ReduceOp::kProd))
       << "pld.tensor.allreduce op must be ReduceOp.Sum, Max, Min, or Prod (got int " << op_value << ")";
 
-  auto core_num = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.allreduce");
-  CHECK(core_num > 0) << "pld.tensor.allreduce core_num must be positive, got " << core_num;
+  if (args.size() == 3) {
+    // A scalar used by CHIP orchestration must participate in SSA rewriting.
+    // Do not allow two competing sources of the same launch width.
+    for (const auto& kwarg : kwargs) {
+      CHECK(kwarg.first != "core_num") << "pld.tensor.allreduce received core_num twice";
+    }
+    const auto width = As<ScalarType>(args[2]->GetType());
+    // The launch ABI consumes int16_t. Make any narrowing an explicit
+    // caller decision before the empty-launch predicate is evaluated.
+    CHECK(width && width->dtype_ == DataType::INT16)
+        << "pld.tensor.allreduce runtime core_num must be Scalar[INT16]";
+    if (auto count = As<ConstInt>(args[2])) {
+      CHECK(count->value_ > 0) << "pld.tensor.allreduce core_num must be positive, got " << count->value_;
+    }
+  } else {
+    const auto width = GetRequiredKwarg<int>(kwargs, "core_num", "pld.tensor.allreduce");
+    CHECK(width > 0) << "pld.tensor.allreduce core_num must be positive, got " << width;
+  }
 
   // Result type: same DistributedTensorType as the input target (in-place
   // reduce — the same view holds the reduced value on every rank). Preserve
@@ -127,15 +139,13 @@ REGISTER_OP("pld.tensor.allreduce")
     .set_description(
         "In-place all-reduce of a window-bound DistributedTensor across every rank of its comm "
         "group. After the call, every rank's slice of `target` holds the reduced value. "
-        "`signal`, when present, is a window-bound INT32 matrix used as the cross-rank barrier "
-        "(one slot per rank). Host one-argument calls synthesize a private signal before lowering. "
-        "`op` selects the reduction operator. Explicit-signal InCore calls are lowered to a ready "
-        "barrier plus UB-sized remote_load + accumulate + guarded store chunks by LowerCompositeOps; "
-        "host-level calls are lowered later by LowerHostTensorCollectives.")
+        "HOST and CHIP mesh or ring launch `core_num` AIV blocks per rank. "
+        "Only HOST mesh may omit the INT32 signal. InCore requires `core_num=1`. "
+        "HOST and CHIP ring support FP32 Sum only.")
     .set_op_category("DistributedOp")
     .add_argument("target", "Window-bound DistributedTensor (InOut)")
-    .add_argument("signal",
-                  "Optional window-bound INT32 DistributedTensor used as cross-rank barrier (InOut)")
+    .add_argument("signal", "Window-bound INT32 barrier (InOut), optional for HOST mesh only")
+    .add_argument("runtime_core_num", "Optional INT16 scalar launch width for CHIP orchestration")
     .set_attr<int>("op")
     .set_attr<std::string>("mode")
     .set_attr<int>("core_num")

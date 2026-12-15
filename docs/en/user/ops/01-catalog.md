@@ -239,7 +239,7 @@ tutorial at [distributed/00-model.md](../distributed/00-model.md).
 
 | Operation | API | Modes | ReduceOp | Atomic | Supported dtypes | Notes |
 | --------- | --- | ----- | -------- | ------ | ---------------- | ----- |
-| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` (InCore + HOST), `ring` (InCore + HOST) | `Sum`, `Max`, `Min`, `Prod` (mesh); `Sum` only (HOST ring) | — | FP16, FP32 (mesh; hard compile-time check); HOST ring: FP32 only (4-byte) | Mesh: O(N) remote traffic per step. Ring: O(N/P) remote traffic per step, 2(P-1) steps. |
+| AllReduce | [`pld.tensor.allreduce`][pypto.language.distributed.op.tensor_ops.allreduce] | `mesh` and `ring` (InCore, CHIP, HOST) | `Sum`, `Max`, `Min`, `Prod` (HOST and CHIP ring only support `Sum`) | — | FP16, FP32 (HOST and CHIP ring only support FP32) | Both HOST modes take a static `core_num`. Both CHIP modes accept a runtime INT16 width and require an explicit signal. |
 | AllGather | [`pld.tensor.allgather`][pypto.language.distributed.op.tensor_ops.allgather] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Push-based. Input and target must be different buffers. |
 | ReduceScatter | [`pld.tensor.reduce_scatter`][pypto.language.distributed.op.tensor_ops.reduce_scatter] | — | `Sum`, `Max`, `Min`, `Prod` (InCore); `Sum` only (HOST builtin) | — | FP32 only (HOST builtin); any GM dtype (InCore) | Every rank stages all NR chunks before the call. |
 | Broadcast | [`pld.tensor.broadcast`][pypto.language.distributed.op.tensor_ops.broadcast] | — | — | — | FP32 only (HOST builtin); any GM dtype (InCore) | Root stages data before the call. |

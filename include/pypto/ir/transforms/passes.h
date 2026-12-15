@@ -292,7 +292,8 @@ Pass MaterializeCommDomainScopes();
 Pass MaterializeAsyncSessions();
 
 /**
- * @brief Lower host-level ``pld.tensor.allreduce`` calls to internal builtin chip dispatches.
+ * @brief Lower HOST collectives to per-rank dispatches. Mesh and ring AllReduce
+ * accept a static core_num. Ring uses one group of P signal columns per block.
  */
 Pass LowerHostTensorCollectives();
 
@@ -306,6 +307,12 @@ Pass LowerHostTensorCollectives();
  * the same hand-written builtin template source. The kernel joins the caller's
  * own task DAG, so ``compute -> collective -> consume`` is ordered by ordinary
  * TensorMap dependencies and the host dispatches one pipeline per rank.
+ *
+ * Mesh and ring ``pld.tensor.allreduce`` require an explicit INT32 signal and
+ * take a positive constant or runtime ``Scalar[INT16]`` width per rank. The
+ * kernel checks the signal layout against the bound communication domain.
+ * Ring supports FP32 Sum with one group of P signal columns per block in
+ * each of ``2*(P-1)+1`` rows for P ranks.
  *
  * ``pld.tensor.all_to_all_v`` is supported with a compile-time ``core_num``: the
  * pass folds the admitted block count ``B = CalAllToAllVBlocks(P, L)`` and launches
