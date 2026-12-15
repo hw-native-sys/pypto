@@ -565,7 +565,7 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
         << "LowerL2TensorCollectives: kernel signature must cover every call argument except the "
            "trailing core_num scalar";
     const ExprPtr width = core_num_const
-                              ? ExprPtr(std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_))
+                              ? std::make_shared<ConstInt>(launched_blocks, core_num_dtype, call->span_)
                               : EmitRuntimeLaunchWidth(call, indexed, core_num_expr, nranks);
     return EmitKernelCall(call, original, spec, width);
   }
@@ -726,13 +726,9 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
     return args[*param];
   }
 
-  /// Emit the orchestration arithmetic for a runtime launch width and return
-  /// the expression to attach as ``core_num``. Branch-free because the
-  /// expression codegen has no ternary and ``min``/``max`` cannot express it:
-  ///
-  ///     B = L - (L % P) * (L >= P)
-  ///
-  /// The indexed variant uses the requested width directly.
+  /// Round max(L, P) down to a whole group of P. Below P this gives P,
+  /// so taking the minimum with L preserves small and non-positive limits.
+  /// These integer operations can also be evaluated for a recorded Graph.
   [[nodiscard]] ExprPtr EmitRuntimeLaunchWidth(const CallPtr& call, bool indexed, ExprPtr width,
                                                int64_t nranks) {
     const auto& span = call->span_;
@@ -744,10 +740,8 @@ class LowerL2TensorCollectivesMutator : public IRMutator {
       width = BindPrefix("a2av_width_", MakeCast(width, DataType::INDEX, span), span);
     }
     auto p = std::make_shared<ConstInt>(nranks, DataType::INDEX, span);
-    auto rem = BindPrefix("a2av_remainder_", MakeFloorMod(width, p, span), span);
-    auto at_least_p =
-        BindPrefix("a2av_atleast_", MakeCast(MakeGe(width, p, span), DataType::INDEX, span), span);
-    return BindPrefix("a2av_blocks_", MakeSub(width, MakeMul(rem, at_least_p, span), span), span);
+    auto groups = BindPrefix("a2av_groups_", MakeFloorDiv(MakeMax(width, p, span), p, span), span);
+    return BindPrefix("a2av_blocks_", MakeMin(width, MakeMul(groups, p, span), span), span);
   }
 
   /// Bind ``value`` to a fresh local and record the binding in the prefix.

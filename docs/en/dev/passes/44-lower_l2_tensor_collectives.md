@@ -9,9 +9,9 @@ ordinary task inside the caller's own pipeline.
 
 It handles mesh and ring AllReduce, AllToAllV, indexed AllToAllV and CCU BF16 AllGather.
 
-It handles `pld.tensor.all_to_all_v` with either a compile-time or a runtime
-`core_num`, indexed all-to-all-v, and the CCU BF16 allgather path described
-below. Use a literal limit in a recorded Graph so the compiler can fold the launch width.
+For `pld.tensor.all_to_all_v`, `core_num` can be a compile-time or runtime limit.
+In a recorded Graph, a runtime limit must be available at the Graph boundary. The caller
+computes the admitted block count and includes it in the Graph configuration.
 
 The HOST rail ([`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md))
 solves the same problem one level up, and differently: it fans the collective
@@ -224,7 +224,7 @@ The caller must provide a signal view with exactly one row per rank in the targe
 
 ```text
 P = signal.shape[0]
-B = L - (L % P) * (L >= P)
+B = min(L, (max(L, P) // P) * P)
 ```
 
 Literal limits fold at compile time. For a runtime limit, CHIP orchestration evaluates the formula

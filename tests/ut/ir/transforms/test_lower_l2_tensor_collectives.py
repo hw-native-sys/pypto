@@ -1119,9 +1119,8 @@ def test_runtime_width_and_param_returns():
             recv: pl.InOut[pld.DistributedTensor[[NR, 1], pl.INT32]],
             n: pl.Scalar[pl.INDEX],
         ) -> pld.DistributedTensor[[TOTAL, SIZE], pl.FP32]:
-            remainder = n % pl.const(2, pl.INDEX)
-            at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
-            blocks = n - remainder * at_least_nr
+            groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
+            blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
             _result = self.__builtin_all_to_all_v__fp32(
                 stage, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
             )
@@ -1166,9 +1165,8 @@ class Expected:
              signal: pl.InOut[pld.DistributedTensor[[2, 4], pl.INT32]],
              counts: pld.DistributedTensor[[2, 1], pl.INT32],
              recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]], n: pl.Scalar[pl.INDEX]):
-        remainder = n % pl.const(2, pl.INDEX)
-        at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
-        blocks = n - remainder * at_least_nr
+        groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
+        blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
         result = self.__builtin_all_to_all_v__fp32(stage, data, signal, counts, recv,
                                                   attrs={"core_num": blocks, "sync_start": True})
         return view, data
@@ -1246,9 +1244,8 @@ def test_literal_then_runtime_width():
                 recv,
                 attrs={"core_num": pl.const(2, pl.INDEX), "sync_start": True},
             )
-            remainder = n % pl.const(2, pl.INDEX)
-            at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
-            blocks = n - remainder * at_least_nr
+            groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
+            blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
             _second = self.__builtin_all_to_all_v__fp32(
                 stage, data2, signal2, counts, recv2, attrs={"core_num": blocks, "sync_start": True}
             )
@@ -1336,9 +1333,8 @@ def test_flattened_operands_and_width():
             staged = pair[0]
             available = pl.system.available_aiv_count()
             width = n + available
-            remainder = width % pl.const(2, pl.INDEX)
-            at_least_nr = pl.cast(width >= pl.const(2, pl.INDEX), pl.INDEX)
-            blocks = width - remainder * at_least_nr
+            groups = pl.max(width, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
+            blocks = pl.min(width, groups * pl.const(2, pl.INDEX))
             self.__builtin_all_to_all_v__fp32(
                 staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
             )
@@ -1490,9 +1486,8 @@ def test_manual_scope_predicated_submit_before_exchange():
                 staged, tid = pl.spmd_submit(
                     self.copy_stage, stage, scratch, core_num=1, predicate=(flag[0, 0] > 0)
                 )
-                remainder = n % pl.const(2, pl.INDEX)
-                at_least_nr = pl.cast(n >= pl.const(2, pl.INDEX), pl.INDEX)
-                blocks = n - remainder * at_least_nr
+                groups = pl.max(n, pl.const(2, pl.INDEX)) // pl.const(2, pl.INDEX)
+                blocks = pl.min(n, groups * pl.const(2, pl.INDEX))
                 self.__builtin_all_to_all_v__fp32(
                     staged, data, signal, counts, recv, attrs={"core_num": blocks, "sync_start": True}
                 )

@@ -1287,8 +1287,8 @@ def all_to_all_v(
             the same positive value of ``L``. Accepts a compile-time :class:`int` or a runtime
             :class:`pld.Scalar`/:class:`ir.Expr` (``Scalar[INDEX]``) — a
             dynamic value is type-checked but not evaluated at compile time.
-            Use a literal limit for this collective inside a recorded Graph so its
-            launch width can be folded before recording.
+            In a recorded Graph, a runtime limit must be available at the Graph boundary.
+            The derived block count is part of the Graph configuration.
             Called from an InCore function, the composite rail expands the
             exchange into point-to-point primitives and requires
             ``core_num=1`` (compile-time only).  On the HOST and managed CHIP

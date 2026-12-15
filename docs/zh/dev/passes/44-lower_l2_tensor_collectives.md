@@ -8,7 +8,7 @@
 
 目前支持 mesh 和 ring AllReduce、AllToAllV、索引式 AllToAllV 和 CCU BF16 AllGather。
 
-普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制的 Graph 使用字面量上限，编译器可在降级时折叠启动宽度。
+普通 `pld.tensor.all_to_all_v` 支持字面量和运行期 `core_num`。录制 Graph 时，运行期上限须在 Graph 边界可用。调用方计算实际启动块数，并将其纳入 Graph 配置。
 
 HOST 通路（[`LowerHostTensorCollectives`](52-lower_host_tensor_collectives.md)）
 在上一层解决同一问题，做法不同：它把集合通信按设备扇出成**每个设备一次**
@@ -197,7 +197,7 @@ Indexed all-to-all-v 在 `args[2]` 插入本地 index tensor，将三个 context
 
 ```text
 P = signal.shape[0]
-B = L - (L % P) * (L >= P)
+B = min(L, (max(L, P) // P) * P)
 ```
 
 字面量上限在编译期折叠。对于运行期上限，CHIP 编排在提交 kernel 前计算启动宽度。

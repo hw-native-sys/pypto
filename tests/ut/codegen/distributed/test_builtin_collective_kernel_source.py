@@ -526,38 +526,47 @@ def test_host_build_graph_dynamic_limit_uses_original_scalar_slot(tmp_path):
     assert ".add_scalar(limit" in host
 
 
-def test_standalone_host_build_graph_folds_literal_exchange(tmp_path):
-    @pl.program
-    class Program:
-        @pl.function(type=pl.FunctionType.Graph)
-        def exchange(
-            self,
-            stage: pl.Tensor[[8, 64], pl.FP32],
-            counts: pld.DistributedTensor[[2, 1], pl.INT32],
-            data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
-            signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ):
-            pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num=3)
+@pytest.mark.parametrize("width", ["3", "limit"], ids=["literal", "dynamic"])
+def test_standalone_host_build_graph_exchange_width(tmp_path, width):
+    program = pl.parse_program(f"""
+@pl.program
+class Program:
+    @pl.function(type=pl.FunctionType.Graph)
+    def exchange(
+        self,
+        stage: pl.Tensor[[8, 64], pl.FP32],
+        counts: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+        recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        limit: pl.Scalar[pl.INDEX],
+    ):
+        pld.tensor.all_to_all_v(stage, data, signal, counts, recv, core_num={width})
 
-        @pl.function(type=pl.FunctionType.Orchestration)
-        def main(
-            self,
-            stage: pl.Tensor[[8, 64], pl.FP32],
-            counts: pld.DistributedTensor[[2, 1], pl.INT32],
-            data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
-            signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
-            recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
-        ):
-            self.exchange(stage, counts, data, signal, recv)
-
+    @pl.function(type=pl.FunctionType.Orchestration)
+    def main(
+        self,
+        stage: pl.Tensor[[8, 64], pl.FP32],
+        counts: pld.DistributedTensor[[2, 1], pl.INT32],
+        data: pl.InOut[pld.DistributedTensor[[8, 64], pl.FP32]],
+        signal: pl.InOut[pld.DistributedTensor[[2, 2], pl.INT32]],
+        recv: pl.InOut[pld.DistributedTensor[[2, 1], pl.INT32]],
+        limit: pl.Scalar[pl.INDEX],
+    ):
+        self.exchange(stage, counts, data, signal, recv, limit)
+""")
     with passes.PassContext(
         [passes.VerificationInstrument(passes.VerificationMode.BEFORE_AND_AFTER)],
         runtime=passes.RuntimeKind.HOST_BUILD_GRAPH,
     ):
-        ir.compile(Program, output_dir=str(tmp_path), skip_ptoas=True)
+        ir.compile(program, output_dir=str(tmp_path), skip_ptoas=True)
     source = (tmp_path / "orchestration" / "main.cpp").read_text()
-    assert ".launch_spec.set_block_num(2);" in source
+    if width == "limit":
+        key = re.search(r"\b\w+_config\.(scalar_\d+) = to_u64\(a2av_blocks_\d+\);", source)
+        assert key, source
+        assert f".set_block_num(from_u64<int64_t>(_pypto_graph_config.{key.group(1)}));" in source
+    else:
+        assert ".launch_spec.set_block_num(2);" in source
     assert "_nranks" not in source
 
 

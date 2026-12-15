@@ -708,8 +708,9 @@ def all_to_all_v(
     ``Scalar[INDEX]`` ``Expr`` — a dynamic value is type-checked here but not
     evaluated at compile time; its validity — including positivity — is the
     caller's responsibility, and only compile-time values are diagnosed here.
-    On the CHIP rail a non-positive dynamic value is not launched; the HOST
-    entry validates it at runtime. The InCore composite rail requires a
+    A recorded Graph keys its launch on the width derived from the boundary inputs.
+    Ordinary CHIP orchestration skips a non-positive dynamic width; the HOST entry
+    validates it at runtime. The InCore composite rail requires a
     compile-time ``core_num == 1`` and is rejected otherwise by
     ``LowerCompositeOps``.
     """
