@@ -54,9 +54,8 @@ class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAlia
   bool has_branch = false;
   bool squeeze = false;
   bool block_broadcast = false;
-  // A squeeze-store stream selects physical lowering for its whole scope,
-  // even when its initializer follows the first loop.
-  ForStmtPtr needs_micro;
+  // A register-only range may belong to a squeeze stream later in the scope.
+  ForStmtPtr needs_squeeze;
 
  private:
   bool in_hardware_loop_ = false;
@@ -99,7 +98,7 @@ class VFOperands : public var_collectors::VarDefUseCollector, public RegTileAlia
           << "VF range initializer, yield and result must match the signed carry dtype";
       signed_state = true;
     }
-    if (!required && !signed_state && !needs_micro) needs_micro = loop;
+    if (!required && !signed_state && !needs_squeeze) needs_squeeze = loop;
     const bool previous = in_hardware_loop_;
     in_hardware_loop_ |= required;
     var_collectors::VarDefUseCollector::VisitStmt_(loop);
@@ -243,8 +242,8 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       << "VF execution requires the PyPTO Tile memory planner";
   VFOperands operands;
   operands.VisitStmt(scope->body_);
-  if (operands.needs_micro) {
-    CHECK_SPAN(operands.squeeze, operands.needs_micro->span_)
+  if (operands.needs_squeeze) {
+    CHECK_SPAN(operands.squeeze, operands.needs_squeeze->span_)
         << "VF pl.range requires a signed scalar carry or a squeeze-store stream; use pl.hardware_loop "
            "for register-only loops";
   }
@@ -278,7 +277,7 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
 
   PTOCodegen helper(cg_.backend_);
   helper.emit_source_loc_ = cg_.emit_source_loc_;
-  helper.reg_emitter_->EnterHelperScope(operands.squeeze || operands.block_broadcast);
+  helper.reg_emitter_->EnterHelperScope(operands.block_broadcast);
   helper.fs_->core.current_function = cg_.fs_->core.current_function;
   helper.fs_->core.truncating_floor_div_mod = PrepareScalarFloorDivMod(scope->body_);
   helper.fs_->core.constants_indent = "    ";
@@ -460,6 +459,16 @@ void VFEmitter::EmitHelperCall(const ir::RegScopeStmtPtr& scope) {
       helper.Emit(adjusted + " = pto.addptr " + address + ", " + offset + " : <" + target +
                   ", ub>, index -> <" + target + ", ub>");
       address = adjusted;
+    }
+    // Unaligned VMI loads inside an append loop can break PTOAS stream
+    // fusion. Only the planned local allocation has a known UB address.
+    // A FIFO displacement cannot prove the alignment of a runtime slot.
+    constexpr int64_t kBlockBytes = 32;
+    if (capture.received.empty() && capture.offset % kBlockBytes == 0) {
+      const auto aligned = helper.NewNamedTemp("aligned_capture");
+      helper.Emit(aligned + " = pto.assume_divisible " + address + ", " + std::to_string(kBlockBytes) +
+                  " : !pto.ptr<" + target + ", ub>");
+      address = aligned;
     }
     addresses.push_back(address);
   }

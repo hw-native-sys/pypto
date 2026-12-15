@@ -299,10 +299,12 @@ prefix.
 `step` must consume the current loop-carried UReg value and returns its
 successor; the loop carries that value through `init_values` and `pl.yield_`.
 Outside the loop, consume the result bound by `pl.yield_` (`final_ureg` above).
-Call `flush` exactly once after the loop. The
-backend lowers the chain to one alignment initialization, loop-carried
-`!pto.align` passed through `vstur "POST_UPDATE"`, and one final `vstar`.
-`flush` returns an alias of the destination Tile; it does not zero unwritten
+Call `flush` exactly once after the loop. PyPTO applies the view origin and
+initial offset once. Each `step` emits `pto.vmi.compress_store` at offset zero
+and passes the returned UB pointer to the next step. The loop carries that
+pointer. The final pointer has no further uses, allowing PTOAS 0.82 to emit one
+alignment initialization, a `vstur "POST_UPDATE"` per append and a final
+`vstar`. The `flush` result aliases the destination Tile and preserves unwritten
 capacity. The caller guarantees total output capacity and reads only the
 written prefix.
 
@@ -322,22 +324,13 @@ This keeps one init/step/flush contract for zero and nonzero runtime counts,
 without a separate user-side conditional. Proven empty loops can be removed
 while forwarding their initial state.
 
-PTOAS 0.77 treats the stored form of VSQZ as pure, although it pushes a
-SQZN count consumed by VSTUR. Until that effect is modeled in PTOAS, the verifier
-rejects loop-invariant value/mask pairs: load or derive at least one input inside
-the current loop. The input may come from a loop carry updated by such a value
-through `pl.yield_`. Reusing equivalent value/mask producers for multiple steps in
-one RegScope is also rejected to prevent commoning away a required SQZN producer.
-This includes repeated writes of one value with equivalent full or prefix masks,
-even when those masks were constructed separately.
-These are conservative backend restrictions, not a change to append semantics.
-
-With PTOAS 0.77 on A5, avoid using two loads from the same unchanged address
-with the same mask in one RegScope. PTOAS can merge their stored VSQZ producers,
-leaving a VSTUR without its SQZN count. Also avoid reopening a stream in the
-same RegScope. PTOAS can schedule the second AR reset before the first VSTAR
-flush. See [PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779) for
-the affected cases and follow-up validation.
+PyPTO retains the conservative checks introduced for
+[PTOAS #1779](https://github.com/hw-native-sys/PTOAS/issues/1779). Each
+stored VSQZ supplies a count to VSTUR. To preserve those producers, derive
+at least one of the value and mask inside the loop, possibly through an
+updated loop carry. Avoid repeating equivalent value/mask pairs at multiple
+append sites in one RegScope, even with separately constructed full or prefix
+masks.
 
 The destination must be a static one-dimensional Vec Tile or a two-dimensional
 Vec Tile that can be flattened in row-major order without copying. UINT16/UINT32
@@ -358,32 +351,28 @@ cannot escape through a function return or container. Do not read, write or rebi
 the destination or its aliases while the chain is active. Every for loop
 enclosing a stream opening must be sequential. Carry state with `init_values` and
 `pl.yield_`, with at most four nested loop levels. Use lane masks for filtering
-while a chain is active. The active chain requires straight-line or sequential
-for-loop control flow.
+while a chain is active. Put all steps of one stream in the opening block or
+in one directly nested sequential loop. PTOAS 0.82 can reset the byte count
+between blocks, so an append after that loop requires a new stream.
 
 The current AR-based lowering supports one **active** append chain at a time.
-The IR supports sequential chains after flushing, subject to the PTOAS 0.77
-scheduling limitation above. Ascend C documents separate limits of four load
+After flushing, read the byte count before starting the next stream if you
+need it. Ascend C documents separate limits of four load
 and four store unalign registers. Squeeze-store also uses shared AR state.
 Supporting multiple live squeeze chains requires independent
 cursor/count management and backend validation; increasing a resource limit alone
 does not provide that support. See the [register limits](https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/ascendcopapi/docs/en/api/SIMD-API/basic_api/reg_vector_compute/register_data_types/UnalignRegForLoad-UnalignRegForStore.md)
 and [squeeze-store AR semantics](https://www.hiascend.com/doc_center/source/zh/CANNCommunityEdition/910beta2/API/ascendcopapi/atlasascendc_api_07_0324.html).
 
-Squeeze-store uses physical micro instructions for its alignment state. A
-register scope containing a stream uses physical register codegen throughout.
-Supported operations include contiguous loads/stores, scalar broadcast, index
-generation, reinterpretation, comparisons, selection, squeeze, and mask
-generation, logic and prefix counts. The same scope also supports `add`,
-`adds`, `bitwise_xor`, `duplicate_highest` and `gather`, including while a
-stream is active. Each vector occupies 256 bytes and its mask has 64, 128
-or 256 lanes. The stream itself still appends only UINT16 or UINT32 values.
-For indexed reads, the scalar base and view origin shift the UB pointer once.
-Flush the stream before gathering from its destination or an alias.
+Operations in a squeeze-store scope use the same VMI lowering as other
+register scopes. For example, `add` or `index_gen` can feed a step directly
+without a temporary Tile or a store/load pair. The full 256-byte UINT16 or
+UINT32 requirement applies to each append payload. Other operations retain
+their usual lane and dtype rules. Flush the stream before gathering from its
+destination or an alias.
 
-In this path, `duplicate_highest` emits `pto.vdup` with `position = "HIGHEST"`.
-Scopes without streams use VMI, where `vbrc` repeats the last lane index and
-`vselr` reads that lane. An optional mask selects which results to keep.
+`duplicate_highest` uses `vbrc` to repeat the last lane index and `vselr` to
+read that lane. An optional mask selects which results to keep.
 
 ## Vector and mask generators
 

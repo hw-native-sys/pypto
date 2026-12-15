@@ -958,6 +958,7 @@ class PTOCodegen : public CodegenBase {
   // Override visitor methods for code generation - Statements
   void VisitStmt_(const ir::AssignStmtPtr& op) override;
   void VisitStmt_(const ir::RegScopeStmtPtr& op) override;
+  void VisitStmt_(const ir::SeqStmtsPtr& op) override;
   void VisitStmt_(const ir::ForStmtPtr& op) override;
   void VisitStmt_(const ir::IfStmtPtr& op) override;
   void VisitStmt_(const ir::WhileStmtPtr& op) override;
