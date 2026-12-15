@@ -484,9 +484,15 @@ def _const_at_dtype(value: int | float, dtype: DataType, span: _ir.Span) -> _ir.
     The node kind follows ``dtype``, not the Python type of ``value``: codegen
     dispatches on ConstInt vs ConstFloat, so an int paired with a float dtype
     must become a ConstFloat or MLIR receives ``arith.constant 5 : f32``.
+
+    Raises:
+        ValueError: If ``value`` is a non-integral float and ``dtype`` is not
+            floating-point.
     """
     if dtype.is_float():
         return _ir.ConstFloat(float(value), dtype, span)
+    if isinstance(value, float) and not value.is_integer():
+        raise ValueError(f"Cannot represent non-integral floating-point constant {value} as {dtype}")
     return _ir.ConstInt(int(value), dtype, span)
 
 
@@ -628,10 +634,12 @@ def _normalize_const_to_dtype(
 ) -> _ir.Expr:
     """Re-stamp an untyped scalar constant whose dtype is fixed by the operator.
 
-    For operands that do *not* follow a tile/tensor element dtype -- a mode flag
-    or float coefficient. Shares the placeholder rule via ``_placeholder_value``
-    (only the parser's ``INDEX`` constants and raw Python literals are re-typed),
-    and a float literal paired with an integer ``dtype`` keeps ``float_dtype``.
+    Handles constant-only scalar slots such as a ``full`` fill value, a mode
+    flag, or a float coefficient. Shares the placeholder rule via
+    ``_placeholder_value`` (only the parser's ``INDEX`` constants and raw Python
+    literals are re-typed; an already-typed constant is returned unchanged so a
+    parser-folded value keeps its dtype), and a float literal paired with an
+    integer ``dtype`` keeps ``float_dtype``.
 
     Raises:
         ValueError: If ``scalar`` is a non-constant ``index`` value (see

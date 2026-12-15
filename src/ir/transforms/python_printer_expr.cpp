@@ -854,14 +854,20 @@ void IRPythonPrinter::PrintCall(const CallPtr& op) {
     const auto cf = As<ConstFloat>(val_expr);
     const auto ci = As<ConstInt>(val_expr);
     const DataType fill_dtype = cf ? cf->dtype() : (ci ? ci->dtype() : DataType::FP32);
+    // A bare keyword literal is reparsed into a ConstInt/ConstFloat whose dtype
+    // and node kind are chosen from the destination dtype. That is lossless
+    // only when the fill already has both the destination dtype and the matching
+    // node kind; otherwise it must stay typed or print/parse changes the IR.
+    const bool fill_kind_matches_dtype =
+        (cf && declared_dtype.IsFloat()) ||
+        (ci && (declared_dtype.IsInt() || declared_dtype == DataType::INDEX));
     // tile.full preserves the fill's own dtype, which may differ from the tile
-    // dtype, so it always needs the typed form: a bare keyword literal is
-    // retyped by full. tensor.full retypes a bare literal to the destination
-    // dtype, which is lossless only when the constant already carries it; an
-    // explicitly typed fill with a different dtype must stay typed or the
-    // print/parse round trip changes the IR.
+    // dtype, so it always needs the typed form. tensor.full only needs it when
+    // the bare form would not round-trip.
     const bool typed_fill =
-        (cf || ci) && (IsOp(op, "tile.full") || (has_dtype && fill_dtype != declared_dtype));
+        (cf || ci) &&
+        (IsOp(op, "tile.full") ||
+         (has_dtype && (fill_dtype != declared_dtype || !fill_kind_matches_dtype)));
     if (typed_fill) stream_ << prefix_ << ".const(";
     if (cf) {
       stream_ << FormatFloatValue(cf->value_, prefix_);
