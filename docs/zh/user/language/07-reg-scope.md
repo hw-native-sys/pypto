@@ -375,9 +375,10 @@ with pl.reg_scope():
 `predicate` 必需。整数和浮点输入均接受 `"eq"`、`"ne"`、`"lt"`、`"le"`、`"gt"` 和 `"ge"`。
 整数比较遵循向量 dtype 的有符号性。浮点输入还接受有序谓词 `"oeq"`、`"one"`、`"olt"`、
 `"ole"`、`"ogt"` 和 `"oge"`。
-seed 与比较输入、输出具有相同 lane 数。掩码逻辑没有额外的
-predication mask 或 `pmode`。`select` 使用两个值操作数，mask 表示选择条件，
-不是非激活 lane 处理策略。
+seed 与比较输入、输出具有相同 lane 数。
+
+`mask_not` 和 `mask_or` 接受可选的 `control_mask`，未选中的 lane 返回 false。
+掩码逻辑操作不接受 `pmode`。`select` 根据掩码逐 lane 从两个值操作数中选择结果。
 
 `gather_lanes` 在寄存器内重排元素。源向量与索引的 lane 数取决于元素存储位宽。
 

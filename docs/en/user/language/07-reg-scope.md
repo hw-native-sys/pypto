@@ -441,9 +441,11 @@ Integer infix operators use `eq`, `ne`, `lt`, `le`, `gt`, and `ge`.
 `"lt"`, `"le"`, `"gt"` and `"ge"`. Integer comparisons follow the vector dtype
 signedness. Floating-point inputs also accept `"oeq"`, `"one"`, `"olt"`,
 `"ole"`, `"ogt"` and `"oge"`. A comparison's
-seed has the same lane count as its input and result. Mask logic has no additional
-predication mask or `pmode`; `select` uses both value operands and its mask is the
-selection condition, not an inactive-lane policy.
+seed has the same lane count as its input and result.
+
+`mask_not` and `mask_or` accept an optional `control_mask` and return false
+outside it. Mask logic operations do not accept `pmode`. For each lane,
+`select` uses its mask to choose between its two value operands.
 
 `gather_lanes` permutes lanes within a register. Its supported source/index lane counts depend on element storage width:
 
