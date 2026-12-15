@@ -23,14 +23,10 @@ generated ``.pto`` contains zero Mat->Mat ``pto.tmov``.
 """
 
 import re
-from pathlib import Path
 
+import pypto.language as pl
 import pytest
-
-torch = pytest.importorskip("torch")
-
-import pypto.language as pl  # noqa: E402
-from pypto.runtime import RunConfig  # noqa: E402
+from harness import st
 
 # K reduced in chunks of KC; the leading dim is the batch dimension.
 T, K, N, KC = 32, 4096, 128, 512
@@ -61,46 +57,36 @@ def batch_matmul_pipeline_repro(
     return out
 
 
-def test_no_mat_to_mat_tmov(tmp_path: Path):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(
+    st.case(
+        batch_matmul_pipeline_repro,
+        inputs={
+            "x": st.zeros((1, T, K), pl.INT8),
+            "w": st.zeros((1, N, K), pl.INT8),
+            "out": st.zeros((1, T, N), pl.INT32),
+        },
+        name="batch_matmul_pipeline_repro",
+    ),
+)
+def test_no_mat_to_mat_tmov(case_run: st.CaseRun) -> None:
     """The 3D-batch pipelined matmul must not lower a Mat ``tile.slice`` to a
     ``loc=mat -> loc=mat`` ``pto.tmov``."""
-    batch_matmul_pipeline_repro._cache.clear()
-    dump_dir = tmp_path / "batch_matmul_pipeline_repro"
-
-    x = torch.zeros((1, T, K), dtype=torch.int8)
-    w = torch.zeros((1, N, K), dtype=torch.int8)
-    out = torch.zeros((1, T, N), dtype=torch.int32)
-
-    cfg = RunConfig(
-        platform="a2a3",
-        codegen_only=True,
-        dump_passes=True,
-        save_kernels=True,
-        save_kernels_dir=str(dump_dir),
-    )
-    # End-to-end compilation may still fail on an unrelated downstream codegen
-    # bug (transposed-weight DN->NZ TLOAD — tracked separately); the Mat->Mat
-    # ``pto.tmov`` check below is on the generated .pto, which codegen emits
-    # before that.
-    compile_error: Exception | None = None
-    try:
-        batch_matmul_pipeline_repro.compile(x, w, out, config=cfg)
-    except Exception as e:  # noqa: BLE001 - see comment above
-        compile_error = e
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
     # The generated .pto lands in different subdirs depending on whether ptoas
     # is available: ``ptoas/<name>.pto`` (the ptoas input) when it runs, or the
     # raw MLIR ``kernels/<core>/<name>.pto`` under ``--codegen-only`` / no ptoas.
     # Both carry the same pre-ptoas ``pto.tmov`` ops, so scan every emitted .pto.
-    ptos = sorted(dump_dir.rglob("*.pto"))
-    assert ptos, (
-        f"codegen did not emit any .pto under {dump_dir}; "
-        f"compile raised before .pto materialized: {compile_error!r}"
-    )
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
+    assert ptos, f"codegen did not emit any .pto under {case_run.work_dir}"
     mat_to_mat = [m for p in ptos for m in _MAT_TO_MAT_TMOV.findall(p.read_text())]
     assert not mat_to_mat, (
         f"{len(mat_to_mat)} unsupported loc=mat -> loc=mat pto.tmov in {[str(p) for p in ptos]}; "
-        f"the Mat tile.slice was not canonicalized into tile.extract"
+        "the Mat tile.slice was not canonicalized into tile.extract"
     )
 
 

@@ -9,35 +9,24 @@
 
 """Check native masked and omitted-mask interleave on A5.
 
-Build with --build OUTPUT under task-submit --no-device, then execute with
---worker OUTPUT DEVICE under task-submit --device auto. Both outputs are stored
-without the governing mask so ignored masks cannot hide behind masked stores.
-Default lengths cover physical registers and larger vectors. Pass --lanes 8 to
-run the short-vector hardware regression for PTOAS #1659 separately.
+Both outputs are stored without the governing mask so ignored masks cannot hide
+behind masked stores. Default lengths cover physical registers and larger vectors.
 """
 
-import argparse
-import importlib
-import json
-import os
-import runpy
-import subprocess
 import sys
-import traceback
-from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig
-from pypto.backend import BackendType
-from pypto.backend._ptoas_locate import find_ptoas_binary
-from pypto.ir.compiled_program import CompiledProgram
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
-from pypto.runtime._artifact_sources import read_kernel_config
-from pypto.runtime.runtime_pin import check_runtime_pin
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="Interleave qualification requires A5")
 ROOT = Path(__file__).resolve().parents[4]
@@ -46,13 +35,19 @@ VECTOR_LENGTHS = (8, 64, 128, 256)
 MODES = ("masked", "omitted")
 OFFSETS = (256, 640, 1024, 1408)
 
+_STORAGE_TO_CARRIER: dict[str, torch.dtype] = {
+    "uint8": torch.uint8,
+    "uint16": torch.int16,
+    "uint32": torch.int32,
+}
 
-def _storage(dtype):
+
+def _storage(dtype: str) -> tuple[Any, np.dtype]:
     bits = 8 if dtype.endswith("8") else 16 if dtype.endswith("16") else 32
     return getattr(pl, f"UINT{bits}"), np.dtype(f"uint{bits}")
 
 
-def _program(dtype_name, lanes, omitted):
+def _interleave_body(dtype_name: str, lanes: int, omitted: bool):
     storage, _ = _storage(dtype_name)
     dtype = getattr(pl, dtype_name)
 
@@ -89,6 +84,13 @@ def _program(dtype_name, lanes, omitted):
         pl.store(pl.reshape(c, [1, 2048]), [0, 0], out)
         return out
 
+    return body
+
+
+def _program(dtype_name: str, lanes: int, omitted: bool):
+    storage, _ = _storage(dtype_name)
+    body = _interleave_body(dtype_name, lanes, omitted)
+
     @pl.jit
     def dispatch(
         src: pl.Tensor[[1, 1024], storage],
@@ -100,16 +102,7 @@ def _program(dtype_name, lanes, omitted):
     return dispatch
 
 
-def _environment():
-    assert os.environ.get("PYPTO_SKIP_RUNTIME_PIN_CHECK", "0") == "0"
-    for key in ("LD_LIBRARY_PATH", "LD_PRELOAD"):
-        assert not any(s in os.environ.get(key, "").lower() for s in ("simulator", "camodel", "msopprof"))
-    pin = check_runtime_pin(checkout_root=ROOT)
-    assert pin.matches and pin.pinned == pin.installed, pin
-    return pin
-
-
-def _inputs(dtype, repeat):
+def _inputs(dtype: str, repeat: int) -> np.ndarray:
     _, storage = _storage(dtype)
     # Independent deterministic streams distinguish the two sources and result
     # halves. All nonzero payloads expose inactive lanes left unmasked.
@@ -123,183 +116,129 @@ def _inputs(dtype, repeat):
     return data
 
 
-def _golden(data, lanes, active):
+def _golden(data: np.ndarray, lanes: int, active: int) -> np.ndarray:
     lhs, rhs = data[:lanes], data[512 : 512 + lanes]
     interleaved = np.stack((lhs, rhs), axis=1).reshape(-1)
     joined = np.concatenate((lhs, rhs))
     outputs = (interleaved[:lanes], interleaved[lanes:], joined[::2], joined[1::2])
     expected = np.full(2048, 0x5A, dtype=data.dtype)
-    for offset, values in zip(OFFSETS, outputs):
+    for offset, values in zip(OFFSETS, outputs, strict=True):
         expected[offset : offset + lanes] = 0
         expected[offset : offset + active] = values[:active]
     return expected
 
 
-def _build(output, dtypes, lengths, modes):
-    pin = _environment()
-    compiler = find_ptoas_binary()
-    assert compiler is not None
-    version = subprocess.check_output([compiler, "--version"], text=True).strip()
-    output.mkdir(parents=True, exist_ok=False)
-    manifest = {"runtime_commit": pin.installed, "ptoas": version, "cases": [], "compile_failures": []}
-    recorder = runpy.run_path(str(ROOT / "examples/a5/07_vf_emitc_vpto.py"))["_record_compilation"]
-    for dtype in dtypes:
-        _, storage = _storage(dtype)
-        # Short-vector hardware qualification is opt-in through --lanes.
-        selected_lengths = (
-            lengths
-            if lengths is not None
-            else [lanes for lanes in VECTOR_LENGTHS if lanes >= 256 // storage.itemsize]
-        )
-        for lanes in selected_lengths:
-            for mode in modes:
-                name = f"{dtype.lower()}_{lanes}_{mode}"
-                directory = output / name
-                entry = {"name": name, "dtype": dtype, "lanes": lanes, "mode": mode}
-                try:
-                    compiled = _program(dtype, lanes, mode == "omitted").compile(
-                        config=RunConfig(
-                            backend_type=BackendType.Ascend950,
-                            execution_mode=ExecutionMode.ONBOARD,
-                            cache_config=CacheConfig(enabled=False),
-                            save_kernels_dir=str(directory),
-                        )
-                    )
-                    config = read_kernel_config(directory / "kernel_config.py")
-                    helpers = [Path(p) for kernel in config.KERNELS for p in kernel["vpto_sources"]]
-                    assert len(helpers) == 1
-                    for helper in helpers:
-                        source = helper.read_text()
-                        assert source.count("pto.vmi.vintlv ") == 1
-                        assert source.count("pto.vmi.vdintlv ") == 1
-                        assert "pto.vmi.vsel " not in source
-                        assert "interleave_zero" not in source
-                        # Only the two input and four output bit transports remain.
-                        assert source.count("pto.vmi.vinterpret_cast ") == 6
-                    with recorder(directory):
-                        # Persist binaries for compilation-free device execution.
-                        compiled = CompiledProgram.from_dir(directory)
-                        compiled.load()
-                    entry.update(directory=str(directory.resolve()), runtime=compiled.runtime_name)
-                    manifest["cases"].append(entry)
-                    for repeat in range(2):
-                        np.save(directory / f"input-{repeat}.npy", _inputs(dtype, repeat))
-                    print(f"BUILT {name}", flush=True)
-                except Exception as error:
-                    manifest["compile_failures"].append(
-                        {**entry, "error": str(error), "traceback": traceback.format_exc()}
-                    )
-                    print(f"COMPILE FAIL {name}: {error}", flush=True)
-                (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    assert not manifest["compile_failures"], "Compilation failures are recorded in manifest.json"
+def _np_to_carrier(arr: np.ndarray, np_storage: np.dtype) -> torch.Tensor:
+    carrier = _STORAGE_TO_CARRIER[np_storage.name]
+    raw = np.ascontiguousarray(arr).view(np.uint8)
+    return torch.from_numpy(raw.copy()).view(carrier).reshape(arr.shape)
 
 
-def _run(output, device):
-    pin = _environment()
-    manifest = json.loads((output / "manifest.json").read_text())
-    assert manifest["runtime_commit"] == pin.installed
-    assert manifest["cases"], "No compiled cases to execute"
-    config = RunConfig(
-        backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
+def _carrier_to_np(tensor: torch.Tensor, np_storage: np.dtype) -> np.ndarray:
+    return tensor.detach().contiguous().view(torch.uint8).numpy().view(np_storage).reshape(tensor.shape)
+
+
+def _check_emitted_vpto(work_dir: Path) -> None:
+    helpers = sorted((work_dir / "vpto").rglob("*.pto"))
+    assert len(helpers) == 1
+    assert "vpto_sources" in (work_dir / "kernel_config.py").read_text()
+    source = helpers[0].read_text()
+    assert source.count("pto.vmi.vintlv ") == 1
+    assert source.count("pto.vmi.vdintlv ") == 1
+    assert "pto.vmi.vsel " not in source
+    assert "interleave_zero" not in source
+    # Only the two input and four output bit transports remain.
+    assert source.count("pto.vmi.vinterpret_cast ") == 6
+
+
+def _make_interleave_case(dtype_name: str, lanes: int, mode: str) -> st.Case:
+    ir_storage, np_storage = _storage(dtype_name)
+    omitted = mode == "omitted"
+    body = _interleave_body(dtype_name, lanes, omitted)
+    counts = (lanes,) if omitted else (0, 1, lanes // 2, lanes - 1, lanes)
+    subcases = tuple((repeat, active) for repeat in range(2) for active in counts)
+    num_subcases = len(subcases)
+    case_label = f"{dtype_name.lower()}_{lanes}_{mode}"
+
+    @pl.jit
+    def sweep(
+        src: pl.Tensor[[num_subcases, 1024], ir_storage],
+        actives: pl.Tensor[[num_subcases], pl.INT32],
+        out: pl.InOut[pl.Tensor[[num_subcases, 2048], ir_storage]],
+    ) -> pl.Tensor[[num_subcases, 2048], ir_storage]:
+        for step in pl.range(num_subcases):
+            active_val = pl.tensor.read(actives, [step])
+            s_row = pl.slice(src, [1, 1024], [step, 0])
+            o_row = pl.slice(out, [1, 2048], [step, 0])
+            o_row = body(s_row, o_row, active_val)
+            out = pl.assemble(out, o_row, [step, 0])
+        return out
+
+    def make_src() -> torch.Tensor:
+        by_repeat = {repeat: _inputs(dtype_name, repeat) for repeat in range(2)}
+        stacked = np.stack([by_repeat[repeat] for repeat, _ in subcases], axis=0)
+        return _np_to_carrier(stacked, np_storage)
+
+    def make_actives() -> torch.Tensor:
+        return torch.tensor([active for _, active in subcases], dtype=torch.int32)
+
+    def make_out() -> torch.Tensor:
+        stacked = np.full((num_subcases, 2048), 0x5A, dtype=np_storage)
+        return _np_to_carrier(stacked, np_storage)
+
+    def golden(_tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+        by_repeat = {repeat: _inputs(dtype_name, repeat) for repeat in range(2)}
+        stacked = np.stack([_golden(by_repeat[repeat], lanes, active) for repeat, active in subcases], axis=0)
+        return _np_to_carrier(stacked, np_storage)
+
+    def compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        act_np = _carrier_to_np(actual["out"], np_storage)
+        exp_np = _carrier_to_np(expected["out"], np_storage)
+        guard = np.ones(2048, dtype=bool)
+        for start in OFFSETS:
+            guard[start : start + lanes] = False
+        for step, (repeat, active) in enumerate(subcases):
+            observed = act_np[step]
+            ref = exp_np[step]
+            for label, start in zip(("low", "high", "even", "odd"), OFFSETS, strict=True):
+                np.testing.assert_array_equal(
+                    observed[start : start + lanes],
+                    ref[start : start + lanes],
+                    err_msg=f"{case_label}, repeat={repeat}, active={active}, output={label}",
+                )
+            assert np.array_equal(observed[guard], ref[guard]), f"{case_label} guard mismatch"
+
+    return st.case(
+        sweep,
+        inputs={
+            "src": st.tensor((num_subcases, 1024), ir_storage, init=make_src),
+            "actives": st.tensor((num_subcases,), pl.INT32, init=make_actives),
+            "out": st.tensor((num_subcases, 2048), ir_storage, init=make_out),
+        },
+        name=f"reg_interleave_{case_label}",
+        golden=golden,
+        compare=compare,
     )
-    checks = []
-    compiler = importlib.import_module("pypto.runtime.kernel_compiler").KernelCompiler
-
-    def reject_compile(*args, **kwargs):
-        raise AssertionError("Device execution must reuse prepared binaries; rebuild outside allocation")
-
-    with (
-        pytest.MonkeyPatch.context() as compiler_guard,
-        ExitStack() as workers,
-        (output / "checks.jsonl").open("w") as evidence,
-    ):
-        compiler_guard.setattr(compiler, "compile_incore", reject_compile)
-        worker = None
-        for index, entry in enumerate(manifest["cases"]):
-            # ChipWorker retains registrations until close; handle.unregister()
-            # alone does not release the runtime's 64 callable slots.
-            if index % 24 == 0:
-                workers.close()
-                worker = workers.enter_context(ChipWorker(config=config, runtime=entry["runtime"]))
-            assert worker is not None
-            directory = Path(entry["directory"])
-            handle = worker.register(CompiledProgram.from_dir(directory))
-            lanes = entry["lanes"]
-            counts = (lanes,) if entry["mode"] == "omitted" else (0, 1, lanes // 2, lanes - 1, lanes)
-            for repeat in range(2):
-                data = np.load(directory / f"input-{repeat}.npy")
-                src = torch.from_numpy(data.reshape(1, 1024).copy())
-                for active in counts:
-                    expected = _golden(data, lanes, active)
-                    actual = torch.from_numpy(np.full((1, 2048), 0x5A, dtype=data.dtype))
-                    handle(src, actual, active)
-                    # Compare bits, including BF16 NaNs and signed zero. Report
-                    # each output independently, plus the untouched guard regions.
-                    observed = actual.numpy().reshape(-1)
-                    for label, start, size in zip(("low", "high", "even", "odd"), OFFSETS, (lanes,) * 4):
-                        bad = np.flatnonzero(observed[start : start + size] != expected[start : start + size])
-                        checks.append(
-                            {
-                                "case": entry["name"],
-                                "repeat": repeat,
-                                "active": active,
-                                "output": label,
-                                "mismatches": bad.tolist(),
-                                "actual": observed[start + bad[:8]].tolist(),
-                                "expected": expected[start + bad[:8]].tolist(),
-                            }
-                        )
-                        evidence.write(json.dumps(checks[-1]) + "\n")
-                    guard = np.ones(2048, dtype=bool)
-                    for start in OFFSETS:
-                        guard[start : start + lanes] = False
-                    assert np.array_equal(observed[guard], expected[guard]), entry["name"]
-            evidence.flush()
-            print(f"EXECUTED {entry['name']}", flush=True)
-    failures = [c for c in checks if c["mismatches"]]
-    (output / "result.json").write_text(
-        json.dumps(
-            {
-                "device": device,
-                "hardware_executed": True,
-                "incore_compilation_during_run": False,
-                "ptoas": manifest["ptoas"],
-                "runtime_commit": pin.installed,
-                "compile_failures": manifest["compile_failures"],
-                "checks": checks,
-                "failures": len(failures),
-            },
-            indent=2,
-        )
-        + "\n"
-    )
-    assert not failures, f"{len(failures)}/{len(checks)} output checks failed; see result.json"
-    assert not manifest["compile_failures"], "Hardware checks cover only the successfully compiled cases"
 
 
-def test_reg_interleave_onboard(vpto_onboard_session):
-    if vpto_onboard_session is None:
-        pytest.skip("Build first, then opt in under task-submit with PYPTO_RUN_VPTO_ONBOARD=1")
-    _run(vpto_onboard_session, int(os.environ["PYPTO_VPTO_DEVICE_ID"]))
+def _all_interleave_cases() -> list[st.Case]:
+    cases: list[st.Case] = []
+    for dtype_name in DTYPES:
+        _, np_storage = _storage(dtype_name)
+        min_lanes = 256 // np_storage.itemsize
+        for lanes in VECTOR_LENGTHS:
+            if lanes >= min_lanes:
+                for mode in MODES:
+                    cases.append(_make_interleave_case(dtype_name, lanes, mode))
+    return cases
+
+
+@st.cases(*_all_interleave_cases())
+def test_reg_interleave_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
+    if case_run.work_dir is not None:
+        _check_emitted_vpto(case_run.work_dir)
 
 
 if __name__ == "__main__":
-    if "--build" in sys.argv or "--worker" in sys.argv:
-        parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("--build", type=Path)
-        parser.add_argument("--worker", nargs=2, metavar=("OUTPUT", "DEVICE"))
-        parser.add_argument("--dtypes", nargs="+", choices=DTYPES, default=DTYPES)
-        parser.add_argument(
-            "--lanes",
-            nargs="+",
-            type=int,
-            help="Explicit lengths, including small-VL reproductions; defaults to physical width and above",
-        )
-        parser.add_argument("--modes", nargs="+", choices=MODES, default=MODES)
-        args = parser.parse_args()
-        if args.build:
-            _build(args.build.resolve(), args.dtypes, args.lanes, args.modes)
-        else:
-            _run(Path(args.worker[0]).resolve(), int(args.worker[1]))
-    else:
-        pytest.main([__file__, "-v", *sys.argv[1:]])
+    pytest.main([__file__, "-v"])

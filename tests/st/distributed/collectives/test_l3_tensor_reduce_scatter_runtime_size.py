@@ -28,8 +28,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 # FP32 VEC chunk emitted by the composite lowering (16 KiB tile).
 CHUNK = 4096
@@ -148,46 +147,41 @@ def _build_runtime_size_program(n_ranks: int):
     return host_orch
 
 
-class TestL3TensorReduceScatterRuntimeSize:
-    """Runtime-extent chunked reduce_scatter with signal reuse.
+def _expected_two_calls(inputs: torch.Tensor) -> torch.Tensor:
+    single = _expected_reduce_scatter(inputs)
+    return torch.stack([single, single], dim=1)
 
-    One compiled artifact is exercised at three different extents. The program is
-    compiled with no tensors at all -- the shape contract comes from the
-    signature and a dynamic dim needs no value -- then run at each extent. If
-    SIZE were baked to a constant at compile time, the second and third runs
-    would fail.
-    """
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_reduce_scatter_runtime_size(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"reduce-scatter P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+_RUNTIME_SIZE_PROGRAMS = {nr: _build_runtime_size_program(nr) for nr in (2, 4)}
 
-        program = _build_runtime_size_program(n_ranks)
-        compiled = program.compile(
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _RUNTIME_SIZE_PROGRAMS[n_ranks],
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, n_ranks, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 2, size), pl.FP32),
+                },
+                name=f"l3_tensor_rs_rt_size_p{n_ranks}_n{size}",
+                golden=lambda t: _expected_two_calls(t["inputs"]),
+                rtol=0,
+                atol=0,
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-
-        for size in RUNTIME_SIZES:
-            inputs = _make_rank_inputs(n_ranks, size)
-            outputs = torch.zeros((n_ranks, 2, size), dtype=torch.float32)
-
-            compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-            expected = _expected_reduce_scatter(inputs)
-            for call in range(2):
-                got = outputs[:, call, :]
-                assert torch.equal(got, expected), (
-                    f"runtime-SIZE reduce-scatter SIZE={size} P={n_ranks} "
-                    f"call {call + 1} mismatch: max diff = "
-                    f"{(got - expected).abs().max().item()}"
-                )
+        for n_ranks in (2, 4)
+        for size in RUNTIME_SIZES
+    ]
+)
+def test_reduce_scatter_runtime_size(case_run):
+    """Runtime-extent chunked reduce_scatter with signal reuse and bit-exact checks."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

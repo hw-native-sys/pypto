@@ -28,8 +28,7 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import RunConfig
 
 
@@ -73,7 +72,10 @@ class L3AddProgram:
 class TestL3RingSizingPrewarm:
     """prepare(config=ring-sized) prewarms; dispatches reuse that sizing."""
 
-    def test_prewarmed_sizing_matches_dispatch(self, test_config, device_ids):
+    @pytest.mark.compile(num_sub_workers=0, aicpu_thread_num=4)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(L3AddProgram, name="l3_ring_sizing_prewarm_add"))
+    def test_prewarmed_sizing_matches_dispatch(self, case_run, test_config):
         """``f = a + b`` over two dispatches under an explicit, prewarmed ring sizing.
 
         Verifies that:
@@ -83,19 +85,7 @@ class TestL3RingSizingPrewarm:
            prewarmed for — computes correctly across repeated reuse of the
            handle (first dispatch hits the prewarmed arena onboard).
         """
-        if not device_ids:
-            pytest.skip("L3 ring-sizing prewarm test needs at least one device")
-
-        compiled = ir.compile(
-            L3AddProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=0,
-                aicpu_thread_num=4,
-            ),
-        )
-
+        compiled = case_run.compiled
         # A non-default, valid ring sizing (power-of-2 window/heap; dep_pool in
         # range). The same rc is passed to prepare() (prewarm) and to every
         # dispatch, so the prewarmed arena's sizing key matches the run's.

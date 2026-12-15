@@ -9,9 +9,12 @@
 
 """Check scalar reads of reused GM across ordered tasks on a single A5 HBG device."""
 
+from pathlib import Path
+
 import pypto.language as pl
 import pytest
 import torch
+from harness import st
 from pypto import passes
 
 
@@ -45,25 +48,49 @@ def observe_reused_gm(
         out, _ = pl.submit(snapshot, payload, out, 1, deps=[done])
 
 
+def _observe_reused_gm_golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    return {
+        "payload": tensors["new_values"].clone(),
+        "out": torch.tensor([[-17, -17], [0, 16]], dtype=torch.int32),
+    }
+
+
+def _read_emitted_pto(work_dir: Path, filename: str) -> str:
+    ptoas_path = work_dir / "ptoas" / filename
+    if ptoas_path.is_file():
+        return ptoas_path.read_text()
+    matches = sorted(work_dir.rglob(filename))
+    assert matches, f"Expected emitted {filename} under {work_dir}"
+    return matches[0].read_text()
+
+
 @pytest.mark.platforms("a5", reason="A5 HBG consumers own scalar D-cache invalidation")
-def test_scalar_read_after_mte_publication(test_config):
-    new_values = torch.arange(32, dtype=torch.int32).reshape(1, 32)
-    payload = torch.full_like(new_values, -17)
-    out = torch.full((2, 2), -1, dtype=torch.int32)
-    with passes.PassContext([], runtime=passes.RuntimeKind.HOST_BUILD_GRAPH):
-        compiled = observe_reused_gm.compile(new_values, payload, out, config=test_config)
+@pytest.mark.compile(runtime=passes.RuntimeKind.HOST_BUILD_GRAPH)
+@st.cases(
+    st.case(
+        observe_reused_gm,
+        inputs={
+            "new_values": st.arange(32, dtype=pl.INT32, shape=(1, 32)),
+            "payload": st.full((1, 32), -17, pl.INT32),
+            "out": st.full((2, 2), -1, pl.INT32),
+        },
+        name="observe_reused_gm",
+        golden=_observe_reused_gm_golden,
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_scalar_read_after_mte_publication(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+
     # Scheduling can put the two snapshots on different cores. Also check the
     # entry acquire, so a cold D-cache cannot hide its removal from codegen.
-    pto_dir = compiled.output_dir / "ptoas"
-    consumer = (pto_dir / "snapshot.pto").read_text()
+    consumer = _read_emitted_pto(case_run.work_dir, "snapshot.pto")
     before_load = consumer[: consumer.index("pto.load ")]
     assert before_load.count("pto.cmo.cacheinvalid all") == 1
     assert "pto.fence.barrier_all" not in before_load
-    assert "pto.cmo.cacheinvalid" not in (pto_dir / "publish.pto").read_text()
-    if test_config.codegen_only:
-        return
-    compiled(new_values, payload, out, config=test_config)
-    assert out.tolist() == [[-17, -17], [0, 16]]
+    assert "pto.cmo.cacheinvalid" not in _read_emitted_pto(case_run.work_dir, "publish.pto")
 
 
 if __name__ == "__main__":

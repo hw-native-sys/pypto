@@ -25,8 +25,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 ROOT_RANK = 0
 STAGE_CHUNK = 4096
@@ -160,84 +159,52 @@ def _dynamic_broadcast_host(
     return outputs
 
 
-class TestL3TensorBroadcastIntrinsic:
-    """L3 distributed runtime: N-rank broadcast via ``pld.tensor.broadcast``.
-
-    Validates that the lowered composite produces an on-board result
-    bit-identical to the hand-written ``test_l3_broadcast.py`` reference.
-    """
-
-    @pytest.mark.parametrize("size", [17, 4097, 65537])
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_broadcast_intrinsic(self, test_config, device_ids, n_ranks, size):
-        """Compile and run mesh broadcast for P=2 or P=4; skip when devices are scarce.
-
-        SIZE values cover the InCore staging-tile-cap fix: 17 (unaligned,
-        exercises the floor-to-32-byte-aligned-width path — round DOWN, not
-        up, since the stage tile can never exceed the transfer it slides
-        through) and 4097 (one element past the 4096-element/16 KiB
-        chunk-budget boundary for FP32). SIZE=1 is not covered here: below one
-        32-byte alignment unit (8 FP32 elements) there is no stage width that
-        both satisfies pto.alloc_tile's alignment rule and still fits within
-        the transfer, a pre-existing gap this fix does not close. 65537 (the
-        original bug repro size — a [1, 65537] FP32 stage would reserve 256
-        KiB and overflow UB before this fix) requires running WITHOUT
-        --forked: with --forked, this case hangs (blocked in
-        futex_wait_queue, not an error) — this is a pre-existing `--forked`
-        + sim fork()-thread-lock deadlock, unrelated to this fix. Without
-        --forked, all three sizes pass cleanly for every composite in this
-        file.
-        """
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"broadcast P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_broadcast_program(n_ranks, size)
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros((n_ranks, 1, size), dtype=torch.float32)
-        compiled = program.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@st.cases(
+    *[
+        pytest.param(
+            st.case(
+                _build_broadcast_program(n_ranks, size),
+                inputs={
+                    "inputs": st.tensor(
+                        (n_ranks, 1, size),
+                        pl.FP32,
+                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
+                    ),
+                    "outputs": st.zeros((n_ranks, 1, size), pl.FP32),
+                },
+                name=f"l3_tensor_broadcast_intrinsic_p{n_ranks}_n{size}",
+                golden=lambda t: _expected_broadcast(t["inputs"]),
             ),
+            marks=pytest.mark.multi_card(n_ranks),
         )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
+        for size in (17, 4097, 65537)
+        for n_ranks in (2, 4)
+    ]
+)
+def test_broadcast_intrinsic(case_run):
+    """Compile and run mesh broadcast via ``pld.tensor.broadcast`` for P=2 or P=4."""
+    case_run.assert_passed()
 
-        expected = _expected_broadcast(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"broadcast intrinsic P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
 
-    def test_broadcast_dynamic_target_shape_runtime(self, test_config, device_ids):
-        """Compile and execute a target whose trailing extent is runtime-bound."""
-        n_ranks = 2
-        size = 17
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"dynamic broadcast P=2 needs 2 devices, got {device_ids}")
-
-        inputs = _make_rank_inputs(n_ranks, size)
-        outputs = torch.zeros_like(inputs)
-        compiled = _dynamic_broadcast_host.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
+@pytest.mark.multi_card(2)
+@st.cases(
+    st.case(
+        _dynamic_broadcast_host,
+        inputs={
+            "inputs": st.tensor(
+                (DYNAMIC_NRANKS, 1, 17),
+                pl.FP32,
+                init=lambda: _make_rank_inputs(DYNAMIC_NRANKS, 17),
             ),
-        )
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_broadcast(inputs)
-        assert torch.allclose(outputs, expected), (
-            f"dynamic broadcast mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+            "outputs": st.zeros((DYNAMIC_NRANKS, 1, 17), pl.FP32),
+        },
+        name="l3_tensor_broadcast_intrinsic_dyn_p2_n17",
+        golden=lambda t: _expected_broadcast(t["inputs"]),
+    ),
+)
+def test_broadcast_dynamic_target_shape_runtime(case_run):
+    """Compile and execute a target whose trailing extent is runtime-bound."""
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":

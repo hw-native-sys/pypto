@@ -58,13 +58,14 @@ Downstream kernels read from the staged outputs, not the window.
 """
 
 import sys
+from collections.abc import Callable
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 # Real DeepSeek-V4 FLASH MoE shapes (pypto-lib/models/deepseek_v4_flash_mtp) — must
 # mirror the runtime example's constants. ``N_RANKS`` is supplied per-test via
@@ -628,68 +629,61 @@ def _compute_golden_routed(x_norms: torch.Tensor, weights: torch.Tensor) -> torc
     return expected
 
 
-class TestL3EpDispatchCombine:
-    """L3 distributed runtime: N-rank EP dispatch + local_expert + combine."""
+def _make_x_norms(n_ranks: int) -> torch.Tensor:
+    r = torch.arange(n_ranks, dtype=torch.float32).view(n_ranks, 1, 1)
+    t = torch.arange(T, dtype=torch.float32).view(1, T, 1)
+    d = torch.arange(D, dtype=torch.float32).view(1, 1, D)
+    return (r * 100.0 + t * 10.0 + d).to(torch.bfloat16)
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_ep_dispatch_combine(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"ep_dispatch_combine needs {n_ranks} devices, got {device_ids}")
 
-        program = _build_ep_dispatch_combine_program(n_ranks)
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
+def _make_weights(n_ranks: int) -> torch.Tensor:
+    return torch.tensor(
+        [
+            [[(r + 1) * 0.01 + t * 0.1 + k * 0.001 for k in range(TOPK)] for t in range(T)]
+            for r in range(n_ranks)
+        ],
+        dtype=torch.float32,
+    )
 
-        x_norms = torch.tensor(
-            [[[r * 100 + t * 10 + d for d in range(D)] for t in range(T)] for r in range(n_ranks)],
-            dtype=torch.bfloat16,
-        )
-        weights = torch.tensor(
-            [
-                [[(r + 1) * 0.01 + t * 0.1 + k * 0.001 for k in range(TOPK)] for t in range(T)]
-                for r in range(n_ranks)
-            ],
-            dtype=torch.float32,
-        )
-        indices = _generate_routing_indices(seed=20260510, n_ranks=n_ranks)
-        weights_padded = _pack_weights_padded(weights)
-        idx_padded = _pack_idx_padded(n_ranks)
 
-        recv_x_outs = torch.zeros((n_ranks, L * R, D), dtype=torch.bfloat16)
-        recv_w_outs = torch.zeros((n_ranks, L, R), dtype=torch.float32)
-        recv_idx_outs = torch.zeros((n_ranks, L, R), dtype=torch.int32)
-        recv_count_outs = torch.zeros((n_ranks, L, 1), dtype=torch.int32)
-        recv_ys = torch.zeros((n_ranks, L * R, D), dtype=torch.bfloat16)
-        routed_ys = torch.zeros((n_ranks, T, D), dtype=torch.float32)
-
-        compiled(
-            indices,
-            x_norms,
-            weights_padded,
-            idx_padded,
-            recv_x_outs,
-            recv_w_outs,
-            recv_idx_outs,
-            recv_count_outs,
-            recv_ys,
-            routed_ys,
-        )
-
-        # ---------- dispatch-stage goldens ----------
+def _make_ep_golden(n_ranks: int) -> Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]]:
+    def _golden(tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+        weights = tensors["w_padded"][:, :, 0].reshape(n_ranks, T, TOPK)
         expected_recv_x, expected_recv_w, expected_recv_idx, expected_count = _compute_golden_recv(
-            x_norms, indices, weights
+            tensors["x_norms"],
+            tensors["indices"],
+            weights,
         )
-        recv_count_outs_2d = recv_count_outs.squeeze(-1)
+        expected_recv_y = (
+            (expected_recv_x.to(torch.float32) * expected_recv_w.unsqueeze(-1))
+            .to(torch.bfloat16)
+            .reshape(n_ranks, L * R, D)
+        )
+        expected_routed = _compute_golden_routed(tensors["x_norms"], weights)
+        return {
+            "recv_x_outs": expected_recv_x.reshape(n_ranks, L * R, D),
+            "recv_w_outs": expected_recv_w,
+            "recv_idx_outs": expected_recv_idx,
+            "recv_count_outs": expected_count.unsqueeze(-1),
+            "recv_ys": expected_recv_y,
+            "routed_ys": expected_routed,
+        }
+
+    return _golden
+
+
+def _make_ep_comparator(
+    n_ranks: int,
+) -> Callable[[dict[str, torch.Tensor], dict[str, torch.Tensor]], None]:
+    def _compare(actual: dict[str, torch.Tensor], expected: dict[str, torch.Tensor]) -> None:
+        # ---------- dispatch-stage goldens ----------
+        recv_count_outs_2d = actual["recv_count_outs"].squeeze(-1)
+        expected_count = expected["recv_count_outs"].squeeze(-1)
         assert torch.equal(recv_count_outs_2d, expected_count), (
             f"recv_count mismatch: got={recv_count_outs_2d.tolist()} expected={expected_count.tolist()}"
         )
-        recv_x_outs_4d = recv_x_outs.reshape(n_ranks, L, R, D)
+        recv_x_outs_4d = actual["recv_x_outs"].reshape(n_ranks, L, R, D)
+        expected_recv_x = expected["recv_x_outs"].reshape(n_ranks, L, R, D)
         for r in range(n_ranks):
             for e in range(L):
                 n = int(expected_count[r, e].item())
@@ -700,13 +694,13 @@ class TestL3EpDispatchCombine:
                 assert torch.equal(got_x, exp_x), (
                     f"recv_x mismatch at rank {r} expert {e}: max diff = {(got_x - exp_x).abs().max().item()}"
                 )
-                got_w = recv_w_outs[r, e, :n]
-                exp_w = expected_recv_w[r, e, :n]
+                got_w = actual["recv_w_outs"][r, e, :n]
+                exp_w = expected["recv_w_outs"][r, e, :n]
                 assert torch.allclose(got_w, exp_w, atol=1e-6), (
                     f"recv_w mismatch at rank {r} expert {e}: max diff = {(got_w - exp_w).abs().max().item()}"
                 )
-                got_idx = recv_idx_outs[r, e, :n]
-                exp_idx = expected_recv_idx[r, e, :n]
+                got_idx = actual["recv_idx_outs"][r, e, :n]
+                exp_idx = expected["recv_idx_outs"][r, e, :n]
                 assert torch.equal(got_idx, exp_idx), (
                     f"recv_idx mismatch at rank {r} expert {e}: "
                     f"got={got_idx.tolist()} expected={exp_idx.tolist()}"
@@ -719,12 +713,60 @@ class TestL3EpDispatchCombine:
         # error within ~2 BF16 ULPs (FP32 accumulation is exact). 2**-7 is one
         # BF16 ULP relative; rtol = 2**-6 admits 2-ULP slack. Mirrors the
         # runtime example's `_verify_routed_y` tolerance.
-        expected_routed = _compute_golden_routed(x_norms, weights)
+        routed_ys = actual["routed_ys"]
+        expected_routed = expected["routed_ys"]
         max_diff = (routed_ys - expected_routed).abs().max().item()
         ulp_2 = 2.0**-6
         assert torch.allclose(routed_ys, expected_routed, atol=ulp_2, rtol=ulp_2), (
             f"ep_dispatch_combine routed_y mismatch: max diff = {max_diff}"
         )
+
+    return _compare
+
+
+def _make_ep_param(n_ranks: int) -> Any:
+    return pytest.param(
+        st.case(
+            lambda: _build_ep_dispatch_combine_program(n_ranks),
+            name=f"l3_ep_dispatch_combine_p{n_ranks}",
+            inputs={
+                "indices": st.tensor(
+                    (n_ranks, T, TOPK),
+                    pl.INT32,
+                    init=lambda: _generate_routing_indices(seed=20260510, n_ranks=n_ranks),
+                ),
+                "x_norms": st.tensor((n_ranks, T, D), pl.BF16, init=lambda: _make_x_norms(n_ranks)),
+                "w_padded": st.tensor(
+                    (n_ranks, N_ROUTES, W_PAD),
+                    pl.FP32,
+                    init=lambda: _pack_weights_padded(_make_weights(n_ranks)),
+                ),
+                "idx_padded": st.tensor(
+                    (n_ranks, N_ROUTES, IDX_PAD),
+                    pl.INT32,
+                    init=lambda: _pack_idx_padded(n_ranks),
+                ),
+                "recv_x_outs": st.zeros((n_ranks, L * R, D), pl.BF16),
+                "recv_w_outs": st.zeros((n_ranks, L, R), pl.FP32),
+                "recv_idx_outs": st.zeros((n_ranks, L, R), pl.INT32),
+                "recv_count_outs": st.zeros((n_ranks, L, 1), pl.INT32),
+                "recv_ys": st.zeros((n_ranks, L * R, D), pl.BF16),
+                "routed_ys": st.zeros((n_ranks, T, D), pl.FP32),
+            },
+            golden=_make_ep_golden(n_ranks),
+            compare=_make_ep_comparator(n_ranks),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+class TestL3EpDispatchCombine:
+    """L3 distributed runtime: N-rank EP dispatch + local_expert + combine."""
+
+    @st.cases(_make_ep_param(2), _make_ep_param(4))
+    def test_ep_dispatch_combine(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

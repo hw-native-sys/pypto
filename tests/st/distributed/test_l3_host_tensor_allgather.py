@@ -35,13 +35,13 @@ ST coverage: P=2 and P=4 (skips when fewer devices are available).
 
 import re
 import sys
+from typing import Any
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 
 SIZE = 64
 NR = pl.dynamic("world_size")
@@ -220,45 +220,65 @@ def _build_host_allgather_signal_reuse_program():
     return host_orch
 
 
-class TestL3HostTensorAllGather:
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allgather(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+_HOST_ALLGATHER = _build_host_allgather_program()
+_HOST_ALLGATHER_REUSE = _build_host_allgather_signal_reuse_program()
 
-        inputs = _make_rank_inputs(n_ranks)
-        outputs = torch.zeros((n_ranks, 1, n_ranks, SIZE), dtype=torch.float32)
 
-        host_orch = _build_host_allgather_program()
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
+def _make_allgather_param(n_ranks: int) -> Any:
+    return pytest.param(
+        st.case(
+            _HOST_ALLGATHER,
+            name=f"l3_host_allgather_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor((n_ranks, 1, SIZE), pl.FP32, init=lambda: _make_rank_inputs(n_ranks)),
+                "outputs": st.zeros((n_ranks, 1, n_ranks, SIZE), pl.FP32),
+            },
+            golden=lambda t: _expected_allgather(t["inputs"], n_ranks),
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+def _make_allgather_reuse_param(n_ranks: int) -> Any:
+    rounds = 2
+    return pytest.param(
+        st.case(
+            _HOST_ALLGATHER_REUSE,
+            name=f"l3_host_allgather_signal_reuse_p{n_ranks}",
+            inputs={
+                "inputs": st.tensor(
+                    (rounds, n_ranks, 1, SIZE),
+                    pl.FP32,
+                    init=lambda: torch.stack(
+                        [_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)]
+                    ),
                 ),
+                "outputs": st.zeros((rounds, n_ranks, 1, n_ranks, SIZE), pl.FP32),
+            },
+            golden=lambda t: torch.stack(
+                [_expected_allgather(t["inputs"][rd], n_ranks) for rd in range(t["inputs"].shape[0])]
             ),
-        )
+        ),
+        marks=pytest.mark.multi_card(n_ranks),
+        id=str(n_ranks),
+    )
+
+
+class TestL3HostTensorAllGather:
+    @st.cases(_make_allgather_param(2), _make_allgather_param(4))
+    def test_host_tensor_allgather(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
         # pld.tensor.allgather on HOST lowers to builtin.tensor.allgather
         # per chip (concurrent cross-chip TPUT + barrier).
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allgather__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allgather__fp32"
         assert variant_dir.is_dir()
         assert (variant_dir / "kernel_config.py").is_file()
 
-        # The builtin collective must join the per-rank comm ordering chain. It submits via
-        # its own orch.submit_next_level in EmitBuiltinWindowCollectiveDispatch rather than
-        # the custom-kernel path, so without the ordering token it would sit outside the
-        # chain -- and a rank mixing a builtin collective with a custom comm kernel (exactly
-        # this program: publish_orch -> allgather -> consume_orch) could then have a waiting
-        # dispatch routed ahead of its producer and deadlock.
-        orch_src = (compiled.output_dir / "orchestration" / "host_orch.py").read_text()
-        # One separate allocation per rank, not rows of a single tensor. The runtime keys a
-        # host tensor's dependencies on its storage base, so every view of one storage fuses
-        # into a single node -- rows of one tensor would collapse the per-rank chains into one
-        # global order, which a program whose ranks must be in flight together cannot satisfy.
+        # The builtin collective must join the per-rank comm ordering chain.
+        orch_src = (case_run.work_dir / "orchestration" / "host_orch.py").read_text()
         assert re.search(r'_ord"\] = \[torch\.zeros\(.*for _ in range\(', orch_src), (
             "comm ordering token is not a per-rank list of separate allocations"
         )
@@ -269,63 +289,28 @@ class TestL3HostTensorAllGather:
         ]
         assert any("builtin.tensor.allgather" in line for line in submits), submits
         for submit in submits:
-            ta_var = re.search(r"(_ta_\d+)", submit).group(1)
+            match = re.search(r"(_ta_\d+)", submit)
+            assert match is not None, submit
+            ta_var = match.group(1)
             token_lines = [
                 line.strip()
                 for line in orch_src.splitlines()
                 if line.strip().startswith(f"{ta_var}.add_tensor(") and '_ord"][' in line
             ]
             assert token_lines, f"dispatch without an ordering token: {submit.strip()}"
-            # The token goes through the same make_tensor_arg(worker, tensor) form as every
-            # other host tensor arg. Asserting the form, not just the presence, is what
-            # separates "no token" from "token emitted as an uncallable line".
             for token in token_lines:
                 assert "make_tensor_arg(orch._worker, " in token, (
                     f"ordering token is not a well-formed make_tensor_arg call: {token}"
                 )
 
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        expected = _expected_allgather(inputs, n_ranks)
-        assert torch.allclose(outputs, expected), (
-            f"host allgather P={n_ranks} mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
-
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_host_tensor_allgather_signal_reuse(self, test_config, device_ids, n_ranks):
+    @st.cases(_make_allgather_reuse_param(2), _make_allgather_reuse_param(4))
+    def test_host_tensor_allgather_signal_reuse(self, case_run):
         """Reuse ONE signal buffer across 2 back-to-back allgather calls."""
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"host allgather P={n_ranks} needs {n_ranks} devices, got {device_ids}")
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
-        rounds = 2
-        # Each round carries a distinct offset so a stale earlier-round result
-        # (a missed epilogue reset) cannot match the round's golden.
-        inputs = torch.stack([_make_rank_inputs(n_ranks, round_offset=rd * 10000.0) for rd in range(rounds)])
-        outputs = torch.zeros((rounds, n_ranks, 1, n_ranks, SIZE), dtype=torch.float32)
-
-        host_orch = _build_host_allgather_signal_reuse_program()
-        compiled = host_orch.compile(
-            inputs,
-            outputs,
-            config=RunConfig(
-                platform=test_config.platform,
-                distributed_config=DistributedConfig(
-                    device_ids=device_ids[:n_ranks],
-                    num_sub_workers=0,
-                ),
-            ),
-        )
-        variant_dir = compiled.output_dir / "next_levels" / "builtin.tensor.allgather__fp32"
+        variant_dir = case_run.work_dir / "next_levels" / "builtin.tensor.allgather__fp32"
         assert variant_dir.is_dir()
-
-        compiled(inputs, outputs, config=RunConfig(platform=test_config.platform))
-
-        for rd in range(rounds):
-            expected = _expected_allgather(inputs[rd], n_ranks)
-            assert torch.allclose(outputs[rd], expected), (
-                f"host allgather signal-reuse round {rd} P={n_ranks} mismatch: "
-                f"max diff = {(outputs[rd] - expected).abs().max().item()}"
-            )
 
 
 if __name__ == "__main__":

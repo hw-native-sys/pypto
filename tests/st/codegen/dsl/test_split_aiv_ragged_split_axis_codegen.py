@@ -32,11 +32,9 @@ import re
 
 import pypto.language as pl
 import pytest
+from harness import st
 from pypto.language.parser.diagnostics import ParserSyntaxError
-
-torch = pytest.importorskip("torch")
-
-from pypto.runtime import RunConfig  # noqa: E402
+from pypto.runtime import RunConfig
 
 ROWS, COLS, K = 16, 256, 256
 HALF = ROWS // 2
@@ -164,35 +162,23 @@ def _pto_aiv(pto_text: str) -> str:
     return pto_text.split(f"func.func @{match.group(1)}(")[1].split("func.func")[0]
 
 
-@pytest.fixture(scope="module")
-def ragged_rows_pto(tmp_path_factory: pytest.TempPathFactory) -> str:
-    """Codegen-only .pto for `ragged_rows`, emitted once per worker and shared.
+_RAGGED_ROWS_CASE = st.case(
+    ragged_rows,
+    inputs={
+        "a": st.randn((VALID_M, K), pl.BF16, seed=0),
+        "w": st.randn((COLS, K), pl.BF16, seed=1),
+        "out": st.empty((ROWS, COLS), pl.FP32),
+    },
+    name="ragged_rows",
+)
 
-    The dump directory comes from ``tmp_path_factory`` so concurrent pytest-xdist
-    workers never share (or delete) one another's output.
 
-    PTO codegen writes the .pto before the downstream kernel-compilation step
-    (simpler_setup), which is absent in a codegen-only CI env, so a post-codegen
-    failure is captured rather than raised.
-    """
-    dump_dir = tmp_path_factory.mktemp("split_aiv_ragged_split_axis")
-    cfg = RunConfig(platform="a2a3", codegen_only=True, save_kernels=True, save_kernels_dir=str(dump_dir))
-    error: Exception | None = None
-    try:
-        ragged_rows.compile(*_ragged_rows_args(), config=cfg)
-    except Exception as e:  # noqa: BLE001 - see docstring
-        error = e
-    ptos = sorted(dump_dir.rglob("*.pto"))
-    assert ptos, f"codegen emitted no .pto under {dump_dir}; compile raised: {error!r}"
+def _emitted_pto(case_run: st.CaseRun) -> str:
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    ptos = sorted(case_run.work_dir.rglob("*.pto"))
+    assert ptos, f"codegen emitted no .pto under {case_run.work_dir}"
     return ptos[0].read_text()
-
-
-def _ragged_rows_args():
-    return [
-        torch.randn(VALID_M, K, dtype=torch.bfloat16),
-        torch.randn(COLS, K, dtype=torch.bfloat16),
-        torch.empty(ROWS, COLS, dtype=torch.float32),
-    ]
 
 
 def test_ragged_rows_localize_to_a_per_lane_extent():
@@ -209,27 +195,35 @@ def test_ragged_rows_localize_to_a_per_lane_extent():
     assert "valid_shape=[3," not in aiv, f"ceil(V/2) must not survive:\n{aiv}"
 
 
-def test_ragged_rows_transport_keeps_the_full_column_box(ragged_rows_pto: str):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_RAGGED_ROWS_CASE)
+def test_ragged_rows_transport_keeps_the_full_column_box(case_run: st.CaseRun) -> None:
     """The row extent rides on TPOP; the column extent stays the physical box.
 
     A narrowed column would collapse the FIFO's GM row gap (gmGap = gStride3 -
     gShape4) and mis-stride the pop, so a full column is what makes the per-lane
     row extent carriable at all — and it needs no pto.treshape to restore.
     """
-    aiv = _pto_aiv(ragged_rows_pto)
+    aiv = _pto_aiv(_emitted_pto(case_run))
 
     pop = next(line for line in aiv.splitlines() if "pto.tpop_from_aic" in line)
     assert re.search(r"pto\.tpop_from_aic\(%\w+, %c256_index\) \{split = 1\}", pop), pop
     assert "pto.treshape" not in aiv, f"a full column extent needs no restore:\n{aiv}"
 
 
-def test_empty_lane_skips_the_store_but_still_pops_and_frees(ragged_rows_pto: str):
+@pytest.mark.platforms("a2a3", "a2a3sim")
+@pytest.mark.stages("compile")
+@pytest.mark.compile(codegen_only=True)
+@st.cases(_RAGGED_ROWS_CASE)
+def test_empty_lane_skips_the_store_but_still_pops_and_frees(case_run: st.CaseRun) -> None:
     """A zero-row TSTORE is outside pto-isa's contract, so the store is guarded.
 
     The tpop and the tfree must stay UNCONDITIONAL: both lanes hold a slot and
     must release it, or the FIFO credit protocol desynchronizes.
     """
-    aiv = _pto_aiv(ragged_rows_pto)
+    aiv = _pto_aiv(_emitted_pto(case_run))
     lines = [line.strip() for line in aiv.splitlines()]
 
     guard = next(i for i, line in enumerate(lines) if line.startswith("scf.if"))

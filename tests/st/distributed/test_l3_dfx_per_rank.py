@@ -39,10 +39,7 @@ import sys
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
-from pypto.runtime import RunConfig
+from harness import st
 from pypto.runtime.runner import _dfx_file
 
 ROWS = 16
@@ -89,43 +86,47 @@ def _build_per_rank_program():
     return PerRankAddOne
 
 
+_CASE_P2 = st.case(
+    _build_per_rank_program,
+    name="l3_dfx_per_rank_p2",
+    inputs={
+        "x": st.randn((2, ROWS, COLS), pl.FP32, seed=2),
+        "y": st.zeros((2, ROWS, COLS), pl.FP32),
+    },
+    golden=lambda t: t["x"] + 1.0,
+)
+_CASE_P4 = st.case(
+    _build_per_rank_program,
+    name="l3_dfx_per_rank_p4",
+    inputs={
+        "x": st.randn((4, ROWS, COLS), pl.FP32, seed=4),
+        "y": st.zeros((4, ROWS, COLS), pl.FP32),
+    },
+    golden=lambda t: t["x"] + 1.0,
+)
+_RANKS_BY_CASE = {
+    "l3_dfx_per_rank_p2": 2,
+    "l3_dfx_per_rank_p4": 4,
+}
+
+
 class TestL3DfxPerRank:
     """L3 distributed runtime: DFX artifacts are isolated per dispatch."""
 
-    @pytest.mark.parametrize("n_ranks", [2, 4])
-    def test_dfx_artifacts_isolated_per_rank(self, test_config, device_ids, n_ranks):
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"per-rank DFX P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_per_rank_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.randn((n_ranks, ROWS, COLS), dtype=torch.float32)
-        outputs = torch.zeros((n_ranks, ROWS, COLS), dtype=torch.float32)
-
-        run_config = RunConfig(
-            platform=test_config.platform,
-            enable_dep_gen=True,
-            enable_scope_stats=True,
-        )
-        compiled(inputs, outputs, config=run_config)
-
-        # Compute is still correct with DFX enabled.
-        assert torch.allclose(outputs, inputs + 1.0), (
-            f"per-rank DFX P={n_ranks} mismatch: max diff = {(outputs - inputs).abs().max().item()}"
-        )
+    @pytest.mark.dfx(dep_gen=True, scope_stats=True)
+    @st.cases(
+        pytest.param(_CASE_P2, marks=pytest.mark.multi_card(2), id="2"),
+        pytest.param(_CASE_P4, marks=pytest.mark.multi_card(4), id="4"),
+    )
+    def test_dfx_artifacts_isolated_per_rank(self, case_run):
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
 
         # Each rank's single dispatch owns a distinct ``rank{r}/d0`` subdir with
         # non-empty diagnostic artifacts.
-        dfx_base = compiled.output_dir / "dfx_outputs"
+        dfx_base = case_run.work_dir / "dfx_outputs"
         assert dfx_base.is_dir(), f"missing DFX base dir: {dfx_base}"
+        n_ranks = _RANKS_BY_CASE[case_run.case.name]
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
             assert disp_dir.is_dir(), f"missing per-dispatch DFX dir: {disp_dir}"
@@ -138,38 +139,33 @@ class TestL3DfxPerRank:
                 f"empty/missing scope_stats.jsonl for rank {r}: {scope_stats}"
             )
 
-    def test_swimlane_per_rank(self, test_config, device_ids):
+    @pytest.mark.multi_card(2)
+    @pytest.mark.dfx(swimlane=True)
+    @st.cases(
+        st.case(
+            _build_per_rank_program,
+            name="l3_dfx_swimlane_p2",
+            inputs={
+                "x": st.randn((2, ROWS, COLS), pl.FP32, seed=2),
+                "y": st.zeros((2, ROWS, COLS), pl.FP32),
+            },
+            golden=lambda t: t["x"] + 1.0,
+        ),
+    )
+    def test_swimlane_per_rank(self, case_run):
         """Swimlane on L3 co-enables dep_gen and produces per-dispatch records.
 
         On a real device the records are additionally converted to
         ``rank{r}/d0/merged_swimlane_*.json``; on the simulator conversion is
         skipped (no task metadata), so only the raw records are asserted.
         """
+        case_run.assert_passed()
+        assert case_run.work_dir is not None
+
         n_ranks = 2
-        if len(device_ids) < n_ranks:
-            pytest.skip(f"swimlane P={n_ranks} needs {n_ranks} devices, got {device_ids}")
-
-        program = _build_per_rank_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:n_ranks],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.randn((n_ranks, ROWS, COLS), dtype=torch.float32)
-        outputs = torch.zeros((n_ranks, ROWS, COLS), dtype=torch.float32)
-
-        # User asks for swimlane only; dep_gen is co-enabled by the driver.
-        run_config = RunConfig(platform=test_config.platform, enable_chip_swimlane=True)
-        compiled(inputs, outputs, config=run_config)
-
-        assert torch.allclose(outputs, inputs + 1.0)
-
-        is_sim = test_config.platform.endswith("sim")
-        dfx_base = compiled.output_dir / "dfx_outputs"
+        platform = case_run.case.platform or (case_run.config.platform if case_run.config is not None else "")
+        is_sim = platform.endswith("sim")
+        dfx_base = case_run.work_dir / "dfx_outputs"
         for r in range(n_ranks):
             disp_dir = dfx_base / f"rank{r}" / "d0"
             records = _dfx_file(disp_dir, "chip_swimlane_records.json")

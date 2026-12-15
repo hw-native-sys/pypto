@@ -24,11 +24,11 @@ synchronization. What is guarded here is placement and lane assignment.
 """
 
 import re
-from dataclasses import replace
+from pathlib import Path
 
 import pypto.language as pl
 import pytest
-import torch
+from harness import st
 
 ROWS = 1
 COLS = 256
@@ -65,24 +65,31 @@ def all_barrier_double(
     return out
 
 
-def _saved_pto(tmp_path) -> str:
-    pto_sources = [path.read_text() for path in tmp_path.rglob("*.pto")]
+def _saved_pto(work_dir: Path) -> str:
+    pto_sources = [path.read_text() for path in sorted(work_dir.rglob("*.pto"))]
     assert pto_sources, "compilation did not save the PTO kernel"
     return "\n".join(pto_sources)
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
-def test_mte_barriers_order_load_compute_store_on_device(test_config, tmp_path):
+@st.cases(
+    st.case(
+        mte_barrier_double,
+        inputs={
+            "x": st.randn((ROWS, COLS), pl.FP32, seed=0),
+            "out": st.zeros((ROWS, COLS), pl.FP32),
+        },
+        name="mte_barrier_double",
+        golden=lambda t: t["x"] + t["x"],
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_mte_barriers_order_load_compute_store_on_device(case_run: st.CaseRun) -> None:
     """Each authored barrier reaches the backend with the right pipe, in order."""
-    config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
-    x = torch.randn(ROWS, COLS, dtype=torch.float32)
-    out = torch.zeros_like(x)
-
-    compiled = mte_barrier_double.compile(x, out, config=config)
-    compiled(x, out, config=config)
-
-    assert torch.equal(out, x + x)
-    pto = _saved_pto(tmp_path)
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    pto = _saved_pto(case_run.work_dir)
     # Authored order: drain the load, then the vector work, then the store.
     barriers = (
         "pto.barrier <PIPE_MTE2>",
@@ -97,17 +104,24 @@ def test_mte_barriers_order_load_compute_store_on_device(test_config, tmp_path):
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
-def test_all_barrier_orders_load_compute_store_on_device(test_config, tmp_path):
+@st.cases(
+    st.case(
+        all_barrier_double,
+        inputs={
+            "x": st.randn((ROWS, COLS), pl.FP32, seed=0),
+            "out": st.zeros((ROWS, COLS), pl.FP32),
+        },
+        name="all_barrier_double",
+        golden=lambda t: t["x"] + t["x"],
+        rtol=0,
+        atol=0,
+    ),
+)
+def test_all_barrier_orders_load_compute_store_on_device(case_run: st.CaseRun) -> None:
     """The ALL form covers the same chain with one barrier per handoff."""
-    config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
-    x = torch.randn(ROWS, COLS, dtype=torch.float32)
-    out = torch.zeros_like(x)
-
-    compiled = all_barrier_double.compile(x, out, config=config)
-    compiled(x, out, config=config)
-
-    assert torch.equal(out, x + x)
-    assert _saved_pto(tmp_path).count("pto.barrier <PIPE_ALL>") == 2
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
+    assert _saved_pto(case_run.work_dir).count("pto.barrier <PIPE_ALL>") == 2
 
 
 M_TILE = 64
@@ -134,10 +148,10 @@ def cube_pinned_fix_barrier(
     return out
 
 
-def _barriers_per_kernel(tmp_path, pipe: str) -> dict[str, int]:
+def _barriers_per_kernel(work_dir: Path, pipe: str) -> dict[str, int]:
     """Count `pto.barrier <pipe>` in each generated func, keyed by function name."""
     counts: dict[str, int] = {}
-    for path in tmp_path.rglob("*.pto"):
+    for path in sorted(work_dir.rglob("*.pto")):
         for chunk in re.split(r"(?=func\.func @)", path.read_text()):
             name = re.match(r"func\.func @(\w+)", chunk)
             if name:
@@ -147,20 +161,26 @@ def _barriers_per_kernel(tmp_path, pipe: str) -> dict[str, int]:
 
 
 @pytest.mark.platforms("a2a3", "a2a3sim", "a5", "a5sim")
-def test_cube_pinned_barrier_stays_off_the_vector_kernel(test_config, tmp_path):
+@st.cases(
+    st.case(
+        cube_pinned_fix_barrier,
+        inputs={
+            "x": st.randn((M_TILE, K_TILE), pl.FP16, seed=0),
+            "w": st.randn((N_TILE, K_TILE), pl.FP16, seed=1),
+            "out": st.zeros((M_TILE, N_TILE), pl.FP32),
+        },
+        name="cube_pinned_fix_barrier",
+        golden=lambda t: (t["x"].float() @ t["w"].float().T) * 2,
+        rtol=2e-2,
+        atol=2e-2,
+    ),
+)
+def test_cube_pinned_barrier_stays_off_the_vector_kernel(case_run: st.CaseRun) -> None:
     """core_type keeps a cube-side barrier out of the AIV half of a mixed kernel."""
-    config = replace(test_config, save_kernels=True, save_kernels_dir=str(tmp_path))
-    x = torch.randn(M_TILE, K_TILE, dtype=torch.float16)
-    w = torch.randn(N_TILE, K_TILE, dtype=torch.float16)
-    out = torch.zeros(M_TILE, N_TILE, dtype=torch.float32)
+    case_run.assert_passed()
+    assert case_run.work_dir is not None
 
-    compiled = cube_pinned_fix_barrier.compile(x, w, out, config=config)
-    compiled(x, w, out, config=config)
-
-    expected = (x.to(torch.float32) @ w.to(torch.float32).T) * 2
-    torch.testing.assert_close(out, expected, rtol=2e-2, atol=2e-2)
-
-    counts = _barriers_per_kernel(tmp_path, "PIPE_FIX")
+    counts = _barriers_per_kernel(case_run.work_dir, "PIPE_FIX")
     aic = {name: n for name, n in counts.items() if name.endswith("_aic")}
     aiv = {name: n for name, n in counts.items() if name.endswith("_aiv")}
     assert aic and aiv, f"expected a mixed kernel pair, got {sorted(counts)}"

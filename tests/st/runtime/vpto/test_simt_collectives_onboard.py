@@ -7,10 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Warp collectives through public JIT, native compilation and opt-in A5 execution."""
+"""Warp collectives through public JIT, native compilation and A5 execution."""
 
-import json
-import os
 import runpy
 import sys
 from pathlib import Path
@@ -18,13 +16,28 @@ from pathlib import Path
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig, runtime
+from pypto import CacheConfig
 from pypto.backend import BackendType
-from pypto.ir import CompiledProgram
 from pypto.runtime import ExecutionMode, RunConfig
+
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
 
 pytestmark = pytest.mark.platforms("a5", reason="SIMT collectives require A5")
 ROOT = Path(__file__).resolve().parents[4]
+
+ACTIVE_COUNTS = (0, 1, 15, 16, 17, 31, 32)
+NUM_ACTIVES = len(ACTIVE_COUNTS)
+COMPACTION_VALIDS = (0, 1, 17, 31, 32, 33, 47, 63, 64)
+NUM_COMPACTION_PATTERNS = 7
+NUM_COMPACTION_CASES = NUM_COMPACTION_PATTERNS * len(COMPACTION_VALIDS)
+COUNTS_STRIDE = 8  # 32-byte aligned GM view stride for [2] INT32 slice
+
+_COMPACTION_MODULE = runpy.run_path(str(ROOT / "examples/a5/02_simt_compaction.py"))
+_COMPACT_WARPS = _COMPACTION_MODULE["compact_warps"]
 
 
 @pl.jit.aiv
@@ -70,6 +83,22 @@ def collective_entry(
     return collective_kernel(integers, floats, active)
 
 
+@pl.jit
+def _collective_sweep_entry(
+    actives: pl.Tensor[[NUM_ACTIVES], pl.INT32],
+    integers: pl.InOut[pl.Tensor[[NUM_ACTIVES * 11, 64], pl.INT32]],
+    floats: pl.InOut[pl.Tensor[[NUM_ACTIVES * 7, 64], pl.FP32]],
+):
+    for step in pl.range(NUM_ACTIVES):
+        active = pl.tensor.read(actives, [step])
+        i_slot = pl.slice(integers, [11, 64], [step * 11, 0])
+        f_slot = pl.slice(floats, [7, 64], [step * 7, 0])
+        i_slot, f_slot = collective_kernel(i_slot, f_slot, active)
+        integers = pl.assemble(integers, i_slot, [step * 11, 0])
+        floats = pl.assemble(floats, f_slot, [step * 7, 0])
+    return integers, floats
+
+
 @pl.jit.aiv
 def while_collective_kernel(dst: pl.InOut[pl.Tensor[[64], pl.INT32]], active: pl.Scalar[pl.INT32]):
     with pl.simt_scope(dims=(64, 1, 1)):
@@ -90,6 +119,41 @@ def while_collective_entry(dst: pl.InOut[pl.Tensor[[64], pl.INT32]], active: pl.
     return while_collective_kernel(dst, active)
 
 
+@pl.jit
+def _while_collective_sweep_entry(
+    actives: pl.Tensor[[NUM_ACTIVES], pl.INT32],
+    dst: pl.InOut[pl.Tensor[[NUM_ACTIVES * 64], pl.INT32]],
+):
+    for step in pl.range(NUM_ACTIVES):
+        active = pl.tensor.read(actives, [step])
+        slot = pl.slice(dst, [64], [step * 64])
+        slot = while_collective_kernel(slot, active)
+        dst = pl.assemble(dst, slot, [step * 64])
+    return dst
+
+
+@pl.jit
+def _compaction_sweep_entry(
+    flags: pl.Tensor[[NUM_COMPACTION_CASES * 64], pl.INT32],
+    valids: pl.Tensor[[NUM_COMPACTION_CASES], pl.INT32],
+    indices: pl.InOut[pl.Tensor[[NUM_COMPACTION_CASES * 2, 32], pl.INT32]],
+    counts: pl.InOut[pl.Tensor[[NUM_COMPACTION_CASES * COUNTS_STRIDE], pl.INT32]],
+    ranks: pl.InOut[pl.Tensor[[NUM_COMPACTION_CASES * 64], pl.INT32]],
+    USE_BALLOT: pl.constexpr = True,
+):
+    for step in pl.range(NUM_COMPACTION_CASES):
+        valid = pl.tensor.read(valids, [step])
+        fl_s = pl.slice(flags, [64], [step * 64])
+        idx_s = pl.slice(indices, [2, 32], [step * 2, 0])
+        cnt_s = pl.slice(counts, [2], [step * COUNTS_STRIDE])
+        rnk_s = pl.slice(ranks, [64], [step * 64])
+        idx_s, cnt_s, rnk_s = _COMPACT_WARPS(fl_s, idx_s, cnt_s, rnk_s, valid, USE_BALLOT)
+        indices = pl.assemble(indices, idx_s, [step * 2, 0])
+        counts = pl.assemble(counts, cnt_s, [step * COUNTS_STRIDE])
+        ranks = pl.assemble(ranks, rnk_s, [step * 64])
+    return indices, counts, ranks
+
+
 def compile_collectives(directory: Path, *, entry=collective_entry):
     return entry.compile(
         config=RunConfig(
@@ -102,7 +166,7 @@ def compile_collectives(directory: Path, *, entry=collective_entry):
     )
 
 
-def check_results(integers, floats, active):
+def check_results(integers: torch.Tensor, floats: torch.Tensor, active: int) -> None:
     # Ignore only shuffle destinations whose source was inactive or outside the
     # subgroup. Every unwritten lane must retain its original sentinel.
     expected_i = torch.full_like(integers, -777)
@@ -148,8 +212,7 @@ def check_results(integers, floats, active):
 
 
 def compile_compaction(directory: Path, use_ballot: bool):
-    example = runpy.run_path(str(ROOT / "examples/a5/02_simt_compaction.py"))
-    return example["compact"].compile(
+    return _COMPACTION_MODULE["compact"].compile(
         USE_BALLOT=use_ballot,
         config=RunConfig(
             backend_type=BackendType.Ascend950,
@@ -161,7 +224,7 @@ def compile_compaction(directory: Path, use_ballot: bool):
     )
 
 
-def compaction_inputs():
+def compaction_inputs() -> tuple[torch.Tensor, ...]:
     lanes = torch.arange(64)
     generator = torch.Generator().manual_seed(3404)
     return (
@@ -177,7 +240,13 @@ def compaction_inputs():
     )
 
 
-def check_compaction(flags, indices, counts, ranks, valid):
+def check_compaction(
+    flags: torch.Tensor,
+    indices: torch.Tensor,
+    counts: torch.Tensor,
+    ranks: torch.Tensor,
+    valid: int,
+) -> None:
     selected = (flags != 0) & (torch.arange(64) < valid)
     expected_indices = torch.full_like(indices, -777)
     expected_counts = selected.reshape(2, 32).sum(dim=1).to(torch.int32)
@@ -195,118 +264,111 @@ def check_compaction(flags, indices, counts, ranks, valid):
     torch.testing.assert_close(ranks, expected_ranks, rtol=0, atol=0)
 
 
-def compaction_acceptance(output: Path, device: int | None):
-    checks = 0
-    timings = {}
-    artifact_file = output / "artifacts.json"
-    # Prepare before acquiring a device; replay preserves the exact compiled
-    # programs and avoids holding a shared card through native compilation.
-    artifacts = json.loads(artifact_file.read_text()) if device is not None else {}
-    for use_ballot in (True, False):
-        method = "ballot" if use_ballot else "scan"
-        compiled = (
-            CompiledProgram.from_dir(artifacts[method])
-            if device is not None
-            else compile_compaction(output / method, use_ballot)
-        )
-        compiled.load()
-        if device is None:
-            artifacts[method] = str(compiled.output_dir.resolve())
-            continue
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            handle = worker.register(compiled)
-            for flags in compaction_inputs():
-                original = flags.clone()
-                for valid in (0, 1, 17, 31, 32, 33, 47, 63, 64):
-                    indices = torch.full((2, 32), -777, dtype=torch.int32)
-                    counts = torch.full((2,), -777, dtype=torch.int32)
-                    ranks = torch.full((64,), -777, dtype=torch.int32)
-                    handle(flags, indices, counts, ranks, valid)
-                    check_compaction(flags, indices, counts, ranks, valid)
-                    torch.testing.assert_close(flags, original, rtol=0, atol=0)
-                    checks += 1
-        rounds = int(os.environ.get("PYPTO_SIMT_COMPACTION_BENCH_ROUNDS", "0"))
-        if rounds:
-            # Reuse the same sparse input for both methods. Device wall includes
-            # orchestration/launch, and must not be described as kernel latency.
-            flags = compaction_inputs()[-1]
-            stats = runtime.benchmark(
-                compiled, (flags, indices, counts, ranks, 64), rounds=rounds, warmup=3, config=config
-            )
-            timings[method] = {"device_wall_us": stats.samples, "median_us": stats.device_us_median}
-    if device is None:
-        artifact_file.write_text(json.dumps(artifacts))
-    (output / "result.json").write_text(json.dumps({"checks": checks, "timings": timings}))
+def _collective_compare(actual: dict[str, torch.Tensor], _expected: dict[str, torch.Tensor]) -> None:
+    for step, active in enumerate(ACTIVE_COUNTS):
+        i_slot = actual["integers"][step * 11 : (step + 1) * 11]
+        f_slot = actual["floats"][step * 7 : (step + 1) * 7]
+        check_results(i_slot, f_slot, active)
 
 
-def acceptance(output: Path, device: int | None):
-    compiled = compile_collectives(output)
-    compiled.load()
-    loop = compile_collectives(output / "while", entry=while_collective_entry)
-    loop.load()
-    checks = 0
-    while_checks = 0
-    if device is not None:
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            handle = worker.register(compiled)
-            loop_handle = worker.register(loop)
-            for active in (0, 1, 15, 16, 17, 31, 32):
-                integers = torch.full((11, 64), -777, dtype=torch.int32)
-                floats = torch.full((7, 64), -777, dtype=torch.float32)
-                handle(integers, floats, active)
-                check_results(integers, floats, active)
-                checks += 1
-                dst = torch.full((64,), -777, dtype=torch.int32)
-                loop_handle(dst, active)
-                expected = torch.full_like(dst, -777)
-                for warp in range(2):
-                    expected[warp * 32 : warp * 32 + active] = torch.arange(active) - (active - 1)
-                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
-                while_checks += 1
-    (output / "result.json").write_text(json.dumps({"checks": checks, "while_checks": while_checks}))
+def _while_collective_golden(_tensors: dict[str, torch.Tensor]) -> torch.Tensor:
+    slots = []
+    for active in ACTIVE_COUNTS:
+        expected = torch.full((64,), -777, dtype=torch.int32)
+        for warp in range(2):
+            expected[warp * 32 : warp * 32 + active] = torch.arange(active, dtype=torch.int32) - (active - 1)
+        slots.append(expected)
+    return torch.cat(slots, dim=0)
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_collectives(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    command = [sys.executable, Path(__file__).resolve(), "--worker", tmp_path]
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    support["run"](tmp_path, "collectives", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600")))
-    result = json.loads((tmp_path / "result.json").read_text())
-    assert result["checks"] == (7 if onboard else 0)
-    assert result["while_checks"] == (7 if onboard else 0)
+def _collective_case() -> st.Case:
+    return st.case(
+        _collective_sweep_entry,
+        inputs={
+            "actives": st.tensor(
+                (NUM_ACTIVES,),
+                pl.INT32,
+                init=lambda: torch.tensor(ACTIVE_COUNTS, dtype=torch.int32),
+            ),
+            "integers": st.full((NUM_ACTIVES * 11, 64), -777, pl.INT32),
+            "floats": st.full((NUM_ACTIVES * 7, 64), -777.0, pl.FP32),
+        },
+        name="simt_collectives_warp",
+        golden=lambda _tensors: None,
+        compare=_collective_compare,
+    )
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_compaction(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    command = [sys.executable, Path(__file__).resolve(), "--compaction-worker", tmp_path]
-    timeout = int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600"))
-    support["run"](tmp_path, "compaction-build", command, timeout=timeout)
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-        support["run"](tmp_path, "compaction-onboard", command, timeout=timeout)
-    result = json.loads((tmp_path / "result.json").read_text())
-    assert result["checks"] == (126 if onboard else 0)
+def _while_collective_case() -> st.Case:
+    return st.case(
+        _while_collective_sweep_entry,
+        inputs={
+            "actives": st.tensor(
+                (NUM_ACTIVES,),
+                pl.INT32,
+                init=lambda: torch.tensor(ACTIVE_COUNTS, dtype=torch.int32),
+            ),
+            "dst": st.full((NUM_ACTIVES * 64,), -777, pl.INT32),
+        },
+        name="simt_collectives_while",
+        golden=_while_collective_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+def _make_compaction_flags() -> torch.Tensor:
+    patterns = compaction_inputs()
+    return torch.cat([flags for flags in patterns for _ in COMPACTION_VALIDS], dim=0)
+
+
+def _make_compaction_valids() -> torch.Tensor:
+    return torch.tensor(
+        [v for _ in range(NUM_COMPACTION_PATTERNS) for v in COMPACTION_VALIDS],
+        dtype=torch.int32,
+    )
+
+
+def _compaction_compare(actual: dict[str, torch.Tensor], _expected: dict[str, torch.Tensor]) -> None:
+    patterns = compaction_inputs()
+    step = 0
+    for flags in patterns:
+        for valid in COMPACTION_VALIDS:
+            idx_s = actual["indices"][step * 2 : (step + 1) * 2]
+            cnt_block = actual["counts"][step * COUNTS_STRIDE : (step + 1) * COUNTS_STRIDE]
+            rnk_s = actual["ranks"][step * 64 : (step + 1) * 64]
+            check_compaction(flags, idx_s, cnt_block[:2], rnk_s, valid)
+            assert bool((cnt_block[2:] == -777).all())
+            step += 1
+
+
+def _compaction_case(use_ballot: bool) -> st.Case:
+    method = "ballot" if use_ballot else "scan"
+    return st.case(
+        _compaction_sweep_entry,
+        inputs={
+            "flags": st.tensor((NUM_COMPACTION_CASES * 64,), pl.INT32, init=_make_compaction_flags),
+            "valids": st.tensor((NUM_COMPACTION_CASES,), pl.INT32, init=_make_compaction_valids),
+            "indices": st.full((NUM_COMPACTION_CASES * 2, 32), -777, pl.INT32),
+            "counts": st.full((NUM_COMPACTION_CASES * COUNTS_STRIDE,), -777, pl.INT32),
+            "ranks": st.full((NUM_COMPACTION_CASES * 64,), -777, pl.INT32),
+            "USE_BALLOT": use_ballot,
+        },
+        name=f"simt_compaction_{method}",
+        golden=lambda _tensors: None,
+        compare=_compaction_compare,
+    )
+
+
+@st.cases(_collective_case(), _while_collective_case())
+def test_simt_collectives(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
+
+
+@st.cases(_compaction_case(True), _compaction_case(False))
+def test_simt_compaction(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--compaction-worker":
-        compaction_acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    elif len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
-        acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

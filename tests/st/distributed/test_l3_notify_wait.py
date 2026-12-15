@@ -32,8 +32,7 @@ The persistent test dispatches the same prepared program three times. Since the
 notifications accumulate, a retained window that is not reset would produce
 ``[4, 2]`` on the second dispatch instead of ``[2, 1]``.
 
-Runs on 2 devices via ``DistributedConfig(device_ids=device_ids[:2], ...)``.
-Pytest skips only when fewer than 2 devices are available.
+Runs on 2 devices via ``@pytest.mark.multi_card(2)``.
 """
 
 import sys
@@ -42,8 +41,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 
 def _build_signal_handshake_program():
@@ -114,23 +112,17 @@ def _build_signal_handshake_program():
     return SignalHandshake
 
 
+_SIGNAL_HANDSHAKE_CASE = st.case(
+    _build_signal_handshake_program,
+    inputs={"outputs": st.zeros((2, 1, 1), pl.INT32)},
+    golden=lambda _t: torch.tensor([[[2]], [[1]]], dtype=torch.int32),
+    name="l3_notify_wait_signal_handshake",
+)
+
+
+@pytest.mark.multi_card(2)
 class TestL3NotifyWait:
     """L3 distributed runtime: cross-rank notify/wait handshake."""
-
-    @staticmethod
-    def _compile(test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"notify/wait handshake needs 2 devices, got {device_ids}")
-
-        program = _build_signal_handshake_program()
-        return ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
 
     @staticmethod
     def _assert_signal_exchange(outputs):
@@ -140,15 +132,15 @@ class TestL3NotifyWait:
         got = outputs.flatten().tolist()
         assert torch.equal(outputs, expected), f"notify/wait handshake mismatch: got {got}"
 
-    def test_signal_exchange(self, test_config, device_ids):
-        compiled = self._compile(test_config, device_ids)
-        outputs = torch.zeros((2, 1, 1), dtype=torch.int32)
-        compiled(outputs)
-        self._assert_signal_exchange(outputs)
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_signal_exchange(self, case_run):
+        case_run.assert_passed()
 
-    def test_persistent_signal_exchange_resets_retained_window(self, test_config, device_ids):
+    @pytest.mark.stages("compile")
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_persistent_signal_exchange_resets_retained_window(self, case_run):
         """Repeated persistent dispatches reuse a CommDomain with fresh window contents."""
-        compiled = self._compile(test_config, device_ids)
+        compiled = case_run.compiled
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
 
         with compiled.prepare(persistent=True) as worker:

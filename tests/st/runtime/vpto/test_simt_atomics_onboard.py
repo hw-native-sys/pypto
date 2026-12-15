@@ -9,21 +9,25 @@
 
 """Atomic old values, contention and UB barrier visibility on the public JIT path."""
 
-import json
-import os
-import runpy
 import sys
 from pathlib import Path
 
 import pypto.language as pl
 import pytest
 import torch
-from pypto import CacheConfig, runtime
+from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
 
+_ST_DIR = Path(__file__).resolve().parents[2]
+if str(_ST_DIR) not in sys.path:
+    sys.path.insert(0, str(_ST_DIR))
+
+from harness import st  # noqa: E402
+
 pytestmark = pytest.mark.platforms("a5", reason="SIMT atomics require A5")
 ROOT = Path(__file__).resolve().parents[4]
+TRIALS = 3
 
 
 @pl.jit.aiv
@@ -108,6 +112,40 @@ def atomic_entry(
     return atomic_kernel(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
 
 
+@pl.jit
+def _atomic_sweep_entry(
+    integers: pl.InOut[pl.Tensor[[TRIALS * 6, 32], pl.INT32]],
+    floats: pl.InOut[pl.Tensor[[TRIALS * 6, 32], pl.FP32]],
+    old_i: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.INT32]],
+    old_f: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.FP32]],
+    old_ub: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.INT32]],
+    old_ubf: pl.InOut[pl.Tensor[[TRIALS * 5, 32], pl.FP32]],
+    ub_out: pl.Out[pl.Tensor[[TRIALS * 6, 32], pl.INT32]],
+    ubf_out: pl.Out[pl.Tensor[[TRIALS * 6, 32], pl.FP32]],
+):
+    for t in pl.range(TRIALS):
+        int_s = pl.slice(integers, [6, 32], [t * 6, 0])
+        flt_s = pl.slice(floats, [6, 32], [t * 6, 0])
+        oi_s = pl.slice(old_i, [5, 32], [t * 5, 0])
+        of_s = pl.slice(old_f, [5, 32], [t * 5, 0])
+        oub_s = pl.slice(old_ub, [5, 32], [t * 5, 0])
+        oubf_s = pl.slice(old_ubf, [5, 32], [t * 5, 0])
+        uo_s = pl.slice(ub_out, [6, 32], [t * 6, 0])
+        ufo_s = pl.slice(ubf_out, [6, 32], [t * 6, 0])
+        int_s, flt_s, oi_s, of_s, oub_s, oubf_s, uo_s, ufo_s = atomic_kernel(
+            int_s, flt_s, oi_s, of_s, oub_s, oubf_s, uo_s, ufo_s
+        )
+        integers = pl.assemble(integers, int_s, [t * 6, 0])
+        floats = pl.assemble(floats, flt_s, [t * 6, 0])
+        old_i = pl.assemble(old_i, oi_s, [t * 5, 0])
+        old_f = pl.assemble(old_f, of_s, [t * 5, 0])
+        old_ub = pl.assemble(old_ub, oub_s, [t * 5, 0])
+        old_ubf = pl.assemble(old_ubf, oubf_s, [t * 5, 0])
+        ub_out = pl.assemble(ub_out, uo_s, [t * 6, 0])
+        ubf_out = pl.assemble(ubf_out, ufo_s, [t * 6, 0])
+    return integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out
+
+
 @pl.jit.aiv
 def barrier_kernel(
     src: pl.Tensor[[1, 128], pl.INT32],
@@ -143,6 +181,25 @@ def barrier_entry(
     return barrier_kernel(src, dst, published, copied)
 
 
+@pl.jit
+def _barrier_sweep_entry(
+    src: pl.Tensor[[TRIALS, 128], pl.INT32],
+    dst: pl.InOut[pl.Tensor[[TRIALS, 128], pl.INT32]],
+    published: pl.InOut[pl.Tensor[[TRIALS, 128], pl.INT32]],
+    copied: pl.Out[pl.Tensor[[TRIALS, 128], pl.INT32]],
+):
+    for t in pl.range(TRIALS):
+        src_s = pl.slice(src, [1, 128], [t, 0])
+        dst_s = pl.slice(dst, [1, 128], [t, 0])
+        pub_s = pl.slice(published, [1, 128], [t, 0])
+        cop_s = pl.slice(copied, [1, 128], [t, 0])
+        dst_s, pub_s, cop_s = barrier_kernel(src_s, dst_s, pub_s, cop_s)
+        dst = pl.assemble(dst, dst_s, [t, 0])
+        published = pl.assemble(published, pub_s, [t, 0])
+        copied = pl.assemble(copied, cop_s, [t, 0])
+    return dst, published, copied
+
+
 def compile_case(directory: Path, *, entry=atomic_entry):
     return entry.compile(
         config=RunConfig(
@@ -155,7 +212,7 @@ def compile_case(directory: Path, *, entry=atomic_entry):
     )
 
 
-def check_atomics(state, old):
+def check_atomics(state: torch.Tensor, old: torch.Tensor) -> None:
     assert state[0, 0].item() == 528
     assert state[1, 0].item() == 1
     assert state[2, 0].item() == 32
@@ -177,60 +234,76 @@ def check_atomics(state, old):
     assert bool((state[:, 1:] == -777).all())
 
 
-def acceptance(output: Path, device: int | None):
-    compiled = compile_case(output)
-    compiled.load()
-    barrier = compile_case(output / "barrier", entry=barrier_entry)
-    barrier.load()
-    checks = 0
-    if device is not None:
-        config = RunConfig(
-            backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
-        )
-        with runtime.ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
-            atomic = worker.register(compiled)
-            sync = worker.register(barrier)
-            for _ in range(3):
-                integers = torch.full((6, 32), -777, dtype=torch.int32)
-                integers[:, 0] = torch.tensor([0, 100, -100, -1, 0, 0])
-                floats = integers.float()
-                old_i = torch.full((5, 32), -777, dtype=torch.int32)
-                old_f = old_i.float()
-                old_ub = old_i.clone()
-                ub_out = torch.empty_like(integers)
-                old_ubf, ubf_out = old_f.clone(), floats.clone()
-                atomic(integers, floats, old_i, old_f, old_ub, old_ubf, ub_out, ubf_out)
-                for state, old in [(integers, old_i), (floats, old_f), (ub_out, old_ub), (ubf_out, old_ubf)]:
-                    check_atomics(state, old)
-                    checks += 1
-                src = torch.full((1, 128), -777, dtype=torch.int32)
-                dst, copied = src.clone(), src.clone()
-                published = src.clone()
-                sync(src, dst, published, copied)
-                torch.testing.assert_close(
-                    dst.flatten(), 2 * ((torch.arange(128, dtype=torch.int32) + 32) % 128)
-                )
-                torch.testing.assert_close(copied.flatten(), torch.arange(128, dtype=torch.int32))
-                checks += 1
-    (output / "result.json").write_text(json.dumps({"checks": checks}))
+def _make_initial_state(dtype: torch.dtype) -> torch.Tensor:
+    state = torch.full((TRIALS, 6, 32), -777, dtype=dtype)
+    seed = torch.tensor([0, 100, -100, -1, 0, 0], dtype=dtype)
+    state[:, :, 0] = seed
+    return state.reshape(TRIALS * 6, 32)
 
 
-@pytest.mark.parametrize("onboard", [False, True], ids=["build", "persistent"])
-def test_simt_atomics(tmp_path, onboard):
-    gate = "PYPTO_RUN_VPTO_ONBOARD" if onboard else "PYPTO_RUN_VPTO_VF_VALIDATION"
-    if os.environ.get(gate) != "1":
-        pytest.skip(f"Opt in with {gate}=1")
-    command = [sys.executable, Path(__file__).resolve(), "--worker", tmp_path]
-    if onboard:
-        command.append(os.environ["PYPTO_VPTO_DEVICE_ID"])
-    support = runpy.run_path(str(ROOT / "tests/ut/backend/vpto_vf_validation/test_validation.py"))
-    support["run"](tmp_path, "atomics", command, timeout=int(os.environ.get("PYPTO_VPTO_TIMEOUT", "600")))
-    result = json.loads((tmp_path / "result.json").read_text())
-    assert result["checks"] == (15 if onboard else 0)
+def _compare_atomics(actual: dict[str, torch.Tensor], _expected: dict[str, torch.Tensor]) -> None:
+    for t in range(TRIALS):
+        s_rows = slice(t * 6, (t + 1) * 6)
+        o_rows = slice(t * 5, (t + 1) * 5)
+        for state, old in (
+            (actual["integers"][s_rows], actual["old_i"][o_rows]),
+            (actual["floats"][s_rows], actual["old_f"][o_rows]),
+            (actual["ub_out"][s_rows], actual["old_ub"][o_rows]),
+            (actual["ubf_out"][s_rows], actual["old_ubf"][o_rows]),
+        ):
+            check_atomics(state, old)
+
+
+def _atomic_case() -> st.Case:
+    return st.case(
+        _atomic_sweep_entry,
+        inputs={
+            "integers": st.tensor((TRIALS * 6, 32), pl.INT32, init=lambda: _make_initial_state(torch.int32)),
+            "floats": st.tensor((TRIALS * 6, 32), pl.FP32, init=lambda: _make_initial_state(torch.float32)),
+            "old_i": st.full((TRIALS * 5, 32), -777, pl.INT32),
+            "old_f": st.full((TRIALS * 5, 32), -777.0, pl.FP32),
+            "old_ub": st.full((TRIALS * 5, 32), -777, pl.INT32),
+            "old_ubf": st.full((TRIALS * 5, 32), -777.0, pl.FP32),
+            "ub_out": st.empty((TRIALS * 6, 32), pl.INT32),
+            "ubf_out": st.empty((TRIALS * 6, 32), pl.FP32),
+        },
+        name="simt_atomics_contention",
+        golden=lambda _tensors: None,
+        compare=_compare_atomics,
+    )
+
+
+def _barrier_golden(_tensors: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    lanes = torch.arange(128, dtype=torch.int32)
+    neighbor_sum = (2 * ((lanes + 32) % 128)).unsqueeze(0).repeat(TRIALS, 1)
+    direct = lanes.unsqueeze(0).repeat(TRIALS, 1)
+    return {
+        "dst": neighbor_sum,
+        "published": direct,
+        "copied": direct,
+    }
+
+
+def _barrier_case() -> st.Case:
+    return st.case(
+        _barrier_sweep_entry,
+        inputs={
+            "src": st.full((TRIALS, 128), -777, pl.INT32),
+            "dst": st.full((TRIALS, 128), -777, pl.INT32),
+            "published": st.full((TRIALS, 128), -777, pl.INT32),
+            "copied": st.full((TRIALS, 128), -777, pl.INT32),
+        },
+        name="simt_atomics_barrier",
+        golden=_barrier_golden,
+        rtol=0.0,
+        atol=0.0,
+    )
+
+
+@st.cases(_atomic_case(), _barrier_case())
+def test_simt_atomics_onboard(case_run: st.CaseRun) -> None:
+    case_run.assert_passed()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--worker":
-        acceptance(Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)
-    else:
-        raise SystemExit(pytest.main([__file__, "-v", *sys.argv[1:]]))
+    pytest.main([__file__, "-v"])

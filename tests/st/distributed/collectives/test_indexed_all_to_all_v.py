@@ -9,14 +9,22 @@
 
 """A5 URMA indexed exchange: full rows, segmented doorbells, and window reuse."""
 
+import functools
 import os
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import RunConfig
+
+_NR = 2
+_WIDTHS = ((64, "aligned"), (17, "ragged"))
+_DTYPES = ("fp32", "int8")
+_CORES = (1, 2, 3, 5)
+_FULL_CAPACITIES = (1, 25, 769)
+_MODE_CAPACITY = 13
 
 
 def build_indexed_program(nr: int, capacity: int, width: int, cores: int, payload_dtype: str = "fp32"):
@@ -129,8 +137,8 @@ def build_indexed_program(nr: int, capacity: int, width: int, cores: int, payloa
             sx = pld.window(xb, [nmax, width], dtype=dtype)
             si = pld.window(ib, [nr, capacity], dtype=pl.INT32)
             sc = pld.window(cb, [nr, 1], dtype=pl.INT32)
-            st = pld.window(tb, [total, width], dtype=dtype)
-            stage_orch(inputs[r], indices[r], send[r], sx, si, sc, st, device=r)
+            st_win = pld.window(tb, [total, width], dtype=dtype)
+            stage_orch(inputs[r], indices[r], send[r], sx, si, sc, st_win, device=r)
         for r in pl.range(nr):
             pc = pld.window(cb, [nr, 1], dtype=pl.INT32)
             pt = pld.window(tb, [total, width], dtype=dtype)
@@ -164,30 +172,26 @@ def make_inputs(nr: int, capacity: int, width: int, mode: str, payload_dtype: st
     return inputs, indices, counts, golden
 
 
-@pytest.mark.parametrize("width", [64, 17], ids=["aligned", "ragged"])
-@pytest.mark.parametrize("payload_dtype", ["fp32", "int8"])
-@pytest.mark.parametrize("cores", [1, 2, 3, 5], ids=lambda c: f"c{c}")
-@pytest.mark.parametrize(
-    "capacity,mode", [(1, "full"), (13, "mixed"), (25, "full"), (769, "full"), (13, "self"), (13, "zero")]
-)
-def test_indexed_exchange(test_config, device_ids, cores, capacity, mode, payload_dtype, width):
-    if test_config.platform != "a5":
-        pytest.skip("indexed_all_to_all_v supports A5 URMA only")
-    if len(device_ids) < 2:
-        pytest.skip("requires two A5 devices")
-    nr = 2
-    inputs, indices, counts, golden = make_inputs(nr, capacity, width, mode, payload_dtype)
+def _make_indexed_case(capacity: int, cores: int, payload_dtype: str, width: int, width_tag: str) -> st.Case:
+    return st.case(
+        functools.partial(build_indexed_program, _NR, capacity, width, cores, payload_dtype),
+        name=f"indexed_cap{capacity}_c{cores}_{payload_dtype}_{width_tag}",
+    )
+
+
+def _run_persistent_indexed_exchange(compiled, mode: str) -> None:
+    param_infos, _, _ = compiled._get_metadata()
+    capacity = int(param_infos[1].shape[2])
+    width = int(param_infos[0].shape[2])
+    payload_dtype = "int8" if str(param_infos[0].dtype) == "int8" else "fp32"
+
+    inputs, indices, counts, golden = make_inputs(_NR, capacity, width, mode, payload_dtype)
     output = torch.empty_like(golden)
-    recv = torch.empty((nr, nr, 1), dtype=torch.int32)
+    recv = torch.empty((_NR, _NR, 1), dtype=torch.int32)
     args = [inputs, indices, counts, output, recv]
     for tensor in args:
         tensor.share_memory_()
-    compiled = build_indexed_program(nr, capacity, width, cores, payload_dtype).compile(
-        *args,
-        config=RunConfig(
-            platform="a5", distributed_config=DistributedConfig(device_ids=device_ids[:nr], num_sub_workers=0)
-        ),
-    )
+
     # Reuse live signals/queue state without clearing persistent windows.
     with compiled.prepare(persistent=True, reset_persistent_windows=False) as worker:
         registered = worker.register(compiled)
@@ -201,6 +205,39 @@ def test_indexed_exchange(test_config, device_ids, cores, capacity, mode, payloa
                 iteration,
                 (output != expected).any(dim=-1).nonzero().tolist(),
             )
+
+
+_FULL_CASES = [
+    _make_indexed_case(capacity, cores, payload_dtype, width, width_tag)
+    for capacity in _FULL_CAPACITIES
+    for cores in _CORES
+    for payload_dtype in _DTYPES
+    for width, width_tag in _WIDTHS
+]
+
+_MODE_CASES = [
+    _make_indexed_case(_MODE_CAPACITY, cores, payload_dtype, width, width_tag)
+    for cores in _CORES
+    for payload_dtype in _DTYPES
+    for width, width_tag in _WIDTHS
+]
+
+
+@pytest.mark.platforms("a5", reason="indexed_all_to_all_v supports A5 URMA only")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@st.cases(*_FULL_CASES)
+def test_indexed_exchange(case_run):
+    _run_persistent_indexed_exchange(case_run.compiled, mode="full")
+
+
+@pytest.mark.platforms("a5", reason="indexed_all_to_all_v supports A5 URMA only")
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
+@pytest.mark.parametrize("mode", ["mixed", "self", "zero"])
+@st.cases(*_MODE_CASES)
+def test_indexed_exchange_modes(case_run, mode):
+    _run_persistent_indexed_exchange(case_run.compiled, mode=mode)
 
 
 if __name__ == "__main__":

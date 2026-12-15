@@ -38,9 +38,7 @@ import sys
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
-import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 N_RANKS = 2
 ROWS = 16
@@ -96,29 +94,20 @@ def _build_rank_slice_program():
 class TestL3RankSliceDispatch:
     """L3 distributed runtime: per-rank child dispatch with no distributed-window arg."""
 
-    def test_rank_slice_no_dummy(self, test_config, device_ids):
-        if len(device_ids) < N_RANKS:
-            pytest.skip(f"rank-slice dispatch needs {N_RANKS} devices, got {device_ids}")
-
-        program = _build_rank_slice_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:N_RANKS],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = torch.randn((N_RANKS, ROWS, COLS), dtype=torch.float32)
-        outputs = torch.zeros((N_RANKS, ROWS, COLS), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        expected = inputs + 1.0
-        assert torch.allclose(outputs, expected, rtol=1e-5, atol=1e-5), (
-            f"rank-slice dispatch mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(N_RANKS)
+    @st.cases(
+        st.case(
+            _build_rank_slice_program,
+            name="l3_rank_slice_no_dummy",
+            inputs={
+                "x": st.randn((N_RANKS, ROWS, COLS), pl.FP32, seed=0),
+                "y": st.zeros((N_RANKS, ROWS, COLS), pl.FP32),
+            },
+            golden=lambda t: t["x"] + 1.0,
+        ),
+    )
+    def test_rank_slice_no_dummy(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

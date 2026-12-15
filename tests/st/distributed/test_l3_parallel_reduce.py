@@ -28,8 +28,7 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 
 @pl.program
@@ -110,31 +109,22 @@ class L3ParallelReduceProgram:
 class TestL3ParallelReduce:
     """L3 distributed runtime: two independent chip tasks + SubWorker reduce."""
 
-    def test_execute(self, test_config, device_ids):
-        """End-to-end: compile + execute, verify f = (a+b) + (a-b) = 2a."""
-        compiled = ir.compile(
+    @pytest.mark.compile(num_sub_workers=1, aicpu_thread_num=4)
+    @st.cases(
+        st.case(
             L3ParallelReduceProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=1,
-                aicpu_thread_num=4,
-            ),
-        )
-
-        a = torch.full((128, 128), 2.0, dtype=torch.float32)
-        b = torch.full((128, 128), 3.0, dtype=torch.float32)
-
-        # Return-style: framework auto-allocates the Out tensor (f)
-        # sum_ab and diff_ab are local intermediates created via pl.create_tensor
-        f = compiled(a, b)
-
-        # f = (a + b) + (a - b) = 2a = 4.0
-        expected = torch.full((128, 128), 4.0, dtype=torch.float32)
-        assert torch.allclose(f, expected, rtol=1e-5, atol=1e-5), (
-            f"L3 parallel reduce test failed: expected f = 2a = 4.0, "
-            f"got max diff = {(f - expected).abs().max().item()}"
-        )
+            name="l3_parallel_reduce",
+            inputs={
+                "a": st.full((128, 128), 2.0, pl.FP32),
+                "b": st.full((128, 128), 3.0, pl.FP32),
+                "f": st.zeros((128, 128), pl.FP32),
+            },
+            golden=lambda t: 2.0 * t["a"],
+        ),
+    )
+    def test_execute(self, case_run):
+        """End-to-end: compile + execute, verify f = (a+b) + (a-b) = 2a."""
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

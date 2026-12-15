@@ -44,8 +44,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 N = 16  # rows
 W = 64  # window width (cols): 64*4=256 (FP32) and 64*2=128 (FP16) → 32-byte-aligned rows
@@ -219,88 +218,65 @@ def _ramp_inputs() -> torch.Tensor:
 class TestL3WindowSourceSlice:
     """In-core window-as-source slice read (dsv4 dispatch_ep idiom)."""
 
-    def test_window_row_slice_read(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"window slice st needs 2 devices, got {device_ids}")
-
-        program = _build_window_source_slice_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = _ramp_inputs()
-        outputs = torch.zeros((2, HALF, W), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # Each rank reads the bottom HALF rows of its own input.
-        expected = inputs[:, HALF:N, :].clone()
-        assert torch.allclose(outputs, expected), (
-            f"window row slice mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_window_source_slice_program,
+            name="l3_window_source_slice",
+            inputs={
+                "inputs": st.tensor((2, N, W), pl.FP32, init=_ramp_inputs),
+                "outputs": st.zeros((2, HALF, W), pl.FP32),
+            },
+            golden=lambda t: t["inputs"][:, HALF:N, :].clone(),
+        ),
+    )
+    def test_window_row_slice_read(self, case_run):
+        case_run.assert_passed()
 
 
 class TestL3WindowTargetSlice:
     """In-core window-as-target slice-assign staging (dsv4 combine_ep idiom)."""
 
-    def test_local_stage_into_window_slice(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"window slice st needs 2 devices, got {device_ids}")
-
-        program = _build_window_target_slice_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        inputs = _ramp_inputs()
-        outputs = torch.zeros((2, N, W), dtype=torch.float32)
-
-        compiled(inputs, outputs)
-
-        # Window staging is an identity copy: out[r] == inp[r].
-        assert torch.allclose(outputs, inputs), (
-            f"window stage mismatch: max diff = {(outputs - inputs).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_window_target_slice_program,
+            name="l3_window_target_slice",
+            inputs={
+                "inputs": st.tensor((2, N, W), pl.FP32, init=_ramp_inputs),
+                "outputs": st.zeros((2, N, W), pl.FP32),
+            },
+            golden=lambda t: t["inputs"].clone(),
+        ),
+    )
+    def test_local_stage_into_window_slice(self, case_run):
+        case_run.assert_passed()
 
 
 class TestL3WindowComputeReduce:
     """In-core compute on a window operand (dsv4 combine_ep reduce)."""
 
-    def test_cast_add_on_window(self, test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"window compute st needs 2 devices, got {device_ids}")
-
-        program = _build_window_compute_reduce_program()
-        compiled = ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
-
-        sh = _ramp_inputs()
-        routed = (_ramp_inputs() * 0.5).to(torch.float16)
-        outputs = torch.zeros((2, N, W), dtype=torch.float32)
-
-        compiled(sh, routed, outputs)
-
-        # out[r] == sh[r] + cast(routed[r], fp32); FP16 staging needs a tolerance.
-        expected = sh + routed.to(torch.float32)
-        assert torch.allclose(outputs, expected, rtol=1e-2, atol=1e-2), (
-            f"window compute reduce mismatch: max diff = {(outputs - expected).abs().max().item()}"
-        )
+    @pytest.mark.multi_card(2)
+    @st.cases(
+        st.case(
+            _build_window_compute_reduce_program,
+            name="l3_window_compute_reduce",
+            inputs={
+                "sh_in": st.tensor((2, N, W), pl.FP32, init=_ramp_inputs),
+                "routed_in": st.tensor(
+                    (2, N, W),
+                    pl.FP16,
+                    init=lambda: (_ramp_inputs() * 0.5).to(torch.float16),
+                ),
+                "outputs": st.zeros((2, N, W), pl.FP32),
+            },
+            golden=lambda t: t["sh_in"] + t["routed_in"].to(torch.float32),
+            rtol=1e-2,
+            atol=1e-2,
+        ),
+    )
+    def test_cast_add_on_window(self, case_run):
+        case_run.assert_passed()
 
 
 if __name__ == "__main__":

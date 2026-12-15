@@ -31,8 +31,7 @@ import sys
 import pypto.language as pl
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 
 @pl.program
@@ -75,7 +74,10 @@ class L3AddProgram:
 class TestL3DeviceTensorReuse:
     """Prepare once, retain one weight, and submit through two bounded frames."""
 
-    def test_resident_weight_reused_across_dispatches(self, test_config, device_ids):
+    @pytest.mark.compile(num_sub_workers=0, aicpu_thread_num=4)
+    @pytest.mark.stages("compile")
+    @st.cases(st.case(L3AddProgram, name="l3_device_tensor_add"))
+    def test_resident_weight_reused_across_dispatches(self, case_run):
         """``f = a + b`` over three bounded submissions; ``b`` is uploaded once.
 
         Verifies that:
@@ -87,19 +89,7 @@ class TestL3DeviceTensorReuse:
            without re-upload.
         5. The handle reuses its Worker — setup is not repeated per call.
         """
-        if not device_ids:
-            pytest.skip("L3 DeviceTensor test needs at least one device")
-
-        compiled = ir.compile(
-            L3AddProgram,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:1],
-                num_sub_workers=0,
-                aicpu_thread_num=4,
-            ),
-        )
-
+        compiled = case_run.compiled
         # Shared-memory host buffers MUST be allocated before prepare() so the
         # forked chip worker inherits their mappings: host_b is the resident
         # weight's upload source. Every overlapping dispatch owns a distinct
