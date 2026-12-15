@@ -40,7 +40,7 @@ class BackendCompileDriver(Protocol):
         dump_ptoas_passes: bool = False,
         runtime: _passes.RuntimeKind | None = None,
         kernel_entry_scalar_count: int = 0,
-        allow_reg_spill: bool = True,
+        allow_reg_spill: bool = False,
     ) -> dict[str, str]:
         """Generate backend artifacts and return their contents by relative path."""
 
@@ -62,7 +62,7 @@ class AscendPtoCompileDriver:
         dump_ptoas_passes: bool = False,
         runtime: _passes.RuntimeKind | None = None,
         kernel_entry_scalar_count: int = 0,
-        allow_reg_spill: bool = True,
+        allow_reg_spill: bool = False,
     ) -> dict[str, str]:
         from . import pto_backend  # noqa: PLC0415
 

@@ -1327,7 +1327,7 @@ def test_positional_compile_options_platform_is_deprecated():
 @pytest.mark.parametrize("allowed", [None, False, True], ids=["default", "deny", "allow"])
 def test_reg_spill_compile_option_propagation(allowed):
     options = {} if allowed is None else {"allow_reg_spill": allowed}
-    expected = allowed is not False
+    expected = allowed is True
     assert RunConfig(**options).compile_kwargs()["allow_reg_spill"] is expected
     assert CompileOptions(**options).as_compile_kwargs()["allow_reg_spill"] is expected
 

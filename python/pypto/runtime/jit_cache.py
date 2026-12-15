@@ -215,7 +215,7 @@ def compile_option_identity(
     emit_source_loc: bool,
     enable_software_pipeline: bool,
     platform: str | None = None,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy = _passes.AutoSyncStrategy.EVENT,
 ) -> tuple[Any, ...]:
     """Name the resolved options that change a compiled artifact.

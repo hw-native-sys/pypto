@@ -511,9 +511,7 @@ def test_review_parameter_view_keeps_caller_backing(tmp_path):
     compile_review_pto(source, tmp_path, level="level3")
 
 
-@pytest.mark.ptoas_compile
-@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
-def test_tensor_frontend_default_pipeline(tmp_path, planner):
+def frontend_tensor_kernel():
     # Tensor parameters are the public GM ABI; Tile parameters above exercise
     # the lower-level caller-owned UB ABI. Both must reach valid codegen.
     @pl.function(type=pl.FunctionType.AIV)
@@ -533,9 +531,15 @@ def test_tensor_frontend_default_pipeline(tmp_path, planner):
             out = pl.reg.store(tile_dst, value=y)
         _stored = pl.tile.store(out, [0, 0], dst)
 
+    return ir.Program([register_tensor_kernel], "RegisterTensor", SPAN)
+
+
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize("planner", [passes.MemoryPlanner.PYPTO, passes.MemoryPlanner.PTOAS])
+def test_tensor_frontend_default_pipeline(tmp_path, planner):
     with passes.PassContext([], memory_planner=planner):
         ir.compile(
-            ir.Program([register_tensor_kernel], "RegisterTensor", SPAN),
+            frontend_tensor_kernel(),
             output_dir=str(tmp_path),
             backend_type=backend.BackendType.Ascend950,
             skip_ptoas=True,
@@ -2196,6 +2200,25 @@ def empty_squeeze():
     compile_review_pto(source, tmp_path)
 
 
+@pytest.mark.ptoas_compile
+@pytest.mark.parametrize(
+    "options,policy", [({}, "deny"), ({"allow_reg_spill": True}, "allow")], ids=["default", "opt-in"]
+)
+def test_ir_compile_reg_spill_policy(tmp_path, options, policy):
+    if find_ptoas_binary() is None:
+        pytest.skip("PTOAS is unavailable")
+
+    ir.compile(
+        frontend_tensor_kernel(),
+        output_dir=str(tmp_path),
+        backend_type=backend.BackendType.Ascend950,
+        dump_passes=False,
+        **options,
+    )
+    (helper,) = (tmp_path / "vpto").rglob("*.pto")
+    assert helper.read_text().startswith(f"// pypto.reg_spill: {policy}\n")
+
+
 @pytest.mark.parametrize("allowed", [False, True])
 def test_reg_spill_policy_only_stamps_vf_helpers(tmp_path, monkeypatch, allowed):
     def helper(kind):
@@ -2277,7 +2300,7 @@ def test_reg_spill_policy_on_generated_reg_scope_helper(tmp_path, monkeypatch, a
     result = pto_backend._emit_unit(unit, str(tmp_path), skip_ptoas=True)
     assert result.error is None
     source = result.files[f"vpto/register_kernel/{helper.symbol}.pto"]
-    policy = "deny" if allowed is False else "allow"
+    policy = "allow" if allowed is True else "deny"
     assert source == f"// pypto.reg_spill: {policy}\n" + helper.source
     manifest = json.loads(result.files["vpto/register_kernel/manifest.json"])
     assert manifest["helpers"][0]["source_sha256"] == hashlib.sha256(source.encode()).hexdigest()

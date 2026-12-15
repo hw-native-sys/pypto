@@ -141,7 +141,7 @@ the complete sequence.
 | ------- | ----- |
 | Device target | RegScope targets A5 AIV. For explicit JIT compilation use `RunConfig(backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD)`. |
 | Automatic `Vec` barriers | `pl.reg_scope(auto_sync=True)` is the default. The setting applies per scope. |
-| Register spill | `allow_reg_spill=True` is the default. When physical registers are insufficient, the compiler can spill values to reserved `Vec` storage and reload them into registers for later use. Set `allow_reg_spill=False` in `RunConfig`, `CompileOptions`, or `ir.compile` to make a spill in an A5 RegScope device helper a compilation error. The flag applies only to those helpers. |
+| Register spill | With the default `allow_reg_spill=False`, compilation fails if an A5 RegScope VF helper needs to spill registers. Set `allow_reg_spill=True` in `RunConfig`, `CompileOptions`, or `ir.compile` to let the compiler save values in reserved `Vec` storage and reload them when needed. This option applies only to those helpers. |
 | Artifacts | `RunConfig(save_kernels_dir=...)` saves compiled kernel artifacts. |
 
 [Compilation options and artifacts](../execution/00-compile.md)

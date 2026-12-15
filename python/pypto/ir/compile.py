@@ -400,7 +400,7 @@ def compile(  # noqa: PLR0913
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> "CompiledProgram | DistributedCompiledProgram":
     """Compile a Program through passes and codegen.
@@ -435,8 +435,8 @@ def compile(  # noqa: PLR0913
             ``<output_dir>/ptoas_passes/<codegen-unit>/``. Default: False.
             Has no effect when ``skip_ptoas=True``.
         backend_type: Backend type for passes and codegen (default: Ascend910)
-        allow_reg_spill: Allow A5 RegScope VF helpers to spill registers to VF stack.
-            Defaults to True. The guard applies only to A5 RegScope VF helpers.
+        allow_reg_spill: Allow A5 RegScope VF helpers to spill registers to the VF stack.
+            Defaults to False, so compilation fails if a helper requires a spill.
         skip_ptoas: Skip the ptoas compilation step and emit raw MLIR (.pto) files
             instead of compiled C++ kernel wrappers.
         emit_source_loc: When True, each generated ``.pto`` operation carries an
@@ -672,7 +672,7 @@ def _compile_to_files(  # noqa: PLR0913
     emit_source_loc: bool | None = None,
     dump_ptoas_passes: bool = False,
     runtime: _passes.RuntimeKind | None = None,
-    allow_reg_spill: bool = True,
+    allow_reg_spill: bool = False,
     sync_strategy: _passes.AutoSyncStrategy | None = None,
 ) -> _CompilationResult:
     """Run shared contract analysis, passes and codegen without execution wrappers."""
