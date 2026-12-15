@@ -117,6 +117,7 @@ def test_retire_completed_without_waiting_for_successor(eager_env, observation, 
     _invoke(env, prepared)
     _invoke(env, prepared)
     first, successor = env.state._submissions
+    # A stream-wide wait for the completed call would also block on its unfinished successor.
     env.runs[0].complete = True
     env.stream_id, env.rts_stream = 8, 67890
     _invoke(env, prepared)
@@ -139,6 +140,7 @@ def test_failed_poll_retries_checked_wait(eager_env, observation, prepared, monk
     def fail():
         raise RuntimeError("completion query failed")
 
+    # A failed query gives no cleanup proof; close must still try a checked wait.
     monkeypatch.setattr(ticket.submission, "_retire_framework", fail)
     with pytest.raises(RuntimeError, match="completion query failed"):
         env.state.close()
@@ -151,6 +153,7 @@ def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observati
     _invoke(env, prepared)
     env.run_queue()
     ticket = env.state._submissions[0]
+    # Cleanup can fail independently, but must not replace the original execution error.
     ticket.submission.error = ValueError("execution failed")
     ticket.submission.safe = True
     env.buffers[0].close_error = RuntimeError("release failed")
@@ -167,6 +170,7 @@ def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observati
 def test_changed_stream_mapping_refuses_enqueue(eager_env, observation, prepared):
     env = eager_env
     _invoke(env, prepared)
+    # Reuse the logical ID with a different RTS handle while the original binding is live.
     env.rts_stream += 1
     with pytest.raises(RuntimeError, match="original stream changed"):
         _invoke(env, prepared)
@@ -183,6 +187,8 @@ def test_capture_defers_warmup_owner_release(eager_env, observation, prepared):
     env.capture = 42
     with pytest.raises(RuntimeError, match="still pending"):
         _invoke(env, prepared)
+    # Capture needs the native lane free, but finalizing Python owners can synchronize
+    # the recording stream. Retain them until cleanup outside capture.
     env.runs[0].complete = True
     _invoke(env, prepared)
     assert warmup._owners and not warmup.retired
@@ -230,6 +236,7 @@ def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation
     worker._framework_observation_error = error
 
     def observe():
+        # Simpler can replay an earlier error even after proving every binding safe.
         observation.clear()
         raise error
 
@@ -246,6 +253,7 @@ def test_backpressure_keeps_unpublished_owners_bounded(eager_env, observation, p
     _invoke(env, prepared)
     oldest, second = env.state._submissions
     assert not env.runs and oldest._owners and second._owners
+    # Only the third admission exceeds the bound and must synchronize the oldest callback.
     _invoke(env, prepared)
     assert oldest.retired and second._owners and len(env.state._submissions) == 2
     assert env.synchronized_streams == [7]

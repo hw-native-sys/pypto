@@ -225,6 +225,8 @@ class _BorrowedWorkerSession:
         self._context = self._native.borrow_context(config.device_id)
         self._device_id = config.device_id
         self._generation = state.generation
+        # Only A2/A3 registers native storage owners for early retirement.
+        # DFX needs per-call finalization, and older adapters cannot retain the original stream.
         self.defer_observation = (
             config.platform == "a2a3"
             and not config.any_dfx_enabled()
