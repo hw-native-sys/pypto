@@ -130,6 +130,22 @@ def test_retire_completed_without_waiting_for_successor(eager_env, observation, 
     env.state.close()
 
 
+def test_failed_poll_retries_checked_wait(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    env.run_queue()
+    ticket = env.state._submissions[0]
+
+    def fail():
+        raise RuntimeError("completion query failed")
+
+    monkeypatch.setattr(ticket.submission, "_retire_framework", fail)
+    with pytest.raises(RuntimeError, match="completion query failed"):
+        env.state.close()
+    assert ticket.retired and not observation
+    assert env.events.index("wait") < env.events.index("observe") < env.events.index("close")
+
+
 def test_retirement_keeps_original_error_when_cleanup_fails(eager_env, observation, prepared):
     env = eager_env
     _invoke(env, prepared)
@@ -197,9 +213,30 @@ def test_empty_drain_reports_deferred_stream_error(eager_env, observation, prepa
         patch.setattr(env.workers[0], "_observe_framework_submissions", fail)
         with pytest.raises(RuntimeError, match="late stream error"):
             env.state.drain()
+        with pytest.raises(RuntimeError, match="late stream error"):
+            env.state.close()
+        assert "close" not in env.events
     assert observation and env.state.state is KernelState.FAILED
     env.state.close()
     assert not observation
+
+
+def test_close_reports_sticky_error_after_binding_cleanup(eager_env, observation, prepared, monkeypatch):
+    env = eager_env
+    _invoke(env, prepared)
+    worker = env.workers[0]
+    error = RuntimeError("previous observation failed")
+    worker._framework_observation_roots = observation
+    worker._framework_observation_error = error
+
+    def observe():
+        observation.clear()
+        raise error
+
+    monkeypatch.setattr(worker, "_observe_framework_submissions", observe)
+    with pytest.raises(RuntimeError, match="previous observation failed"):
+        env.state.close()
+    assert env.state.state is KernelState.CLOSED and not observation
 
 
 def test_backpressure_keeps_unpublished_owners_bounded(eager_env, observation, prepared, monkeypatch):

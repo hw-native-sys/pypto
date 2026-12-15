@@ -357,6 +357,7 @@ def kernel_env(monkeypatch, tmp_path):
             pass
 
         defer_observation = False
+        has_pending_streams = False
 
         def close(self):
             calls.closes.append(self)

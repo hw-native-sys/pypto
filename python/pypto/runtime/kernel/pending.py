@@ -149,6 +149,20 @@ class PendingTicket:
             return False
         return self.retired
 
+    def _poll_before_wait(self) -> bool:
+        # Surface a published callback failure before Torch reports a generic
+        # queue error. A failed query alone is not a cleanup proof.
+        try:
+            return self.done()
+        except BaseException as error:
+            if not self.retired:
+                try:
+                    self._retire()
+                except BaseException as cleanup_error:
+                    if cleanup_error is not error:
+                        raise error from cleanup_error
+            raise
+
     def wait(self) -> None:
         if self.retired:
             return
@@ -166,9 +180,7 @@ class PendingTicket:
             if not self.retired:
                 raise RuntimeError("Kernel capture cleanup is incomplete; owners retained")
             return
-        # Surface a published callback failure before Torch reports a generic
-        # queue error. Transferred bindings are observed by the session drain.
-        if self.framework_owned and self.done():
+        if self.framework_owned and self._poll_before_wait():
             return
         if self.submission is not None and (self.framework_owned or not self.submission.done):
             assert self._synchronize is not None

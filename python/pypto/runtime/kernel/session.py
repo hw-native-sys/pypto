@@ -249,6 +249,10 @@ class _BorrowedWorkerSession:
         submission._claim_framework_observation(owner, identity, resolve)
         return True
 
+    @property
+    def has_pending_streams(self) -> bool:
+        return bool(self._streams)
+
     def observe_streams(self) -> None:
         if not self._streams:
             return
@@ -257,7 +261,16 @@ class _BorrowedWorkerSession:
             self._native.bind_context(self._context)
             self.worker._observe_framework_submissions()
 
-        self._owner.call(observe)
+        try:
+            self._owner.call(observe)
+        except BaseException as error:
+            # Simpler replays the first observation error even after a retry
+            # proves all bindings safe. Only that receipt permits teardown.
+            if error is getattr(self.worker, "_framework_observation_error", None) and not (
+                self.worker._framework_observation_roots
+            ):
+                self._streams.clear()
+            raise
         self._streams.clear()
 
     def _register_storage(self, lease: Any, base: int, size: int) -> Any:

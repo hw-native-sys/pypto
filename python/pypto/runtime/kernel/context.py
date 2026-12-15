@@ -326,10 +326,15 @@ class _ProcessKernelState:
                     error = exc
         self._submissions = pending
         self._warmup_submissions = [ticket for ticket in pending if getattr(ticket, "capture", None) is None]
+        if self._worker is not None and not self._warmup_submissions:
+            try:
+                self._worker.observe_streams()
+            except BaseException as observation_error:
+                if error is not None:
+                    raise error from observation_error
+                raise
         if error is not None:
             raise error
-        if self._worker is not None:
-            self._worker.observe_streams()
 
     def drain(self) -> None:
         """Wait eager work and reclaim destroyed graphs, retaining live graph owners."""
@@ -373,7 +378,7 @@ class _ProcessKernelState:
                 try:
                     self._wait_submissions()
                 except BaseException as exc:
-                    if self._submissions:
+                    if self._submissions or (self._worker is not None and self._worker.has_pending_streams):
                         raise
                     retirement_error = exc
                 if self._worker is not None:
