@@ -201,8 +201,19 @@ from both the Graph signature and every call site (rewriting both argument lists
 and `arg_directions` in sync). Keeping a dead parent alongside a per-layer slice
 would place both in the same alias partition with a call-varying relative offset
 in `pypto_graph_boundary_layout`, splitting the runtime Graph definition cache
-key across loop iterations and defeating replay. Three exceptions preserve a
-dead tensor parameter:
+key across loop iterations and defeating replay.
+
+An outlined Graph can return a writable parent solely to fill its writeback
+slot. If every caller leaves that slot unprojected and the body only needs
+the hoisted view, the view takes the parent's parameter and return slots.
+The caller still constructs the view from the parent. Its argument direction,
+the other result indices and the trailing Submit task ID stay unchanged.
+Projecting the parent at any call site or using the whole tuple keeps the
+original parent on the boundary. A dimension appearing only in the discarded
+parent's return type does not keep the parent live. A dimension used by the
+remaining Graph body still needs a provider.
+
+Three exceptions preserve a dead tensor parameter:
 
 - **Sole dynamic-dimension symbol provider:** if the parameter's tensor type
   binds a dynamic-dimension symbol still referenced by the rewritten Graph body

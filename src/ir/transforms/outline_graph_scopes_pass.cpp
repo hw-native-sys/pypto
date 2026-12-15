@@ -86,9 +86,8 @@ namespace pass {
  * completion capture) — the same shape a
  * hand-written `@pl.jit.graph` function reaches this point in. The scope form is
  * therefore sugar: no downstream pass, verifier or codegen path needs to know
- * which surface the user wrote. Parameter *order* is the one thing that differs
- * (the outliner appends in capture order, the decorator form uses the declared
- * signature); nothing downstream reads a boundary parameter by position.
+ * which surface the user wrote. Within each direction, the outliner preserves
+ * capture order, which may differ from an explicit signature.
  *
  * Requirements:
  * - Input IR must be in SSA form (run ConvertToSSA first)

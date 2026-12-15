@@ -499,9 +499,8 @@ class TestGraphIsNotSilentlyDroppedAtCompile:
     def test_scope_form_matches_the_decorator_form(self, test_config):
         """Both surfaces lower to the same *shape*, which is the pass's contract.
 
-        Not the same text: the outliner orders a region's boundary parameters by
-        capture order while the decorator form uses the signature the user wrote,
-        so the two argument lists are permutations of each other. What must agree
+        Within a direction group, capture order can differ from the explicit
+        signature in the decorator form. What must agree
         is what the runtime sees — one Graph function, the same boundary arity,
         and the derived per-layer offset computed at the caller (Step A) rather
         than inside the region, where replay would freeze it.
