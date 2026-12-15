@@ -32,8 +32,7 @@ The transient test dispatches three times with fresh counters. For retained
 windows the wait threshold may already be satisfied, so check the cumulative
 signal only after both ranks have completed the Run.
 
-Runs on 2 devices via ``DistributedConfig(device_ids=device_ids[:2], ...)``.
-Pytest skips only when fewer than 2 devices are available.
+Runs on 2 devices via ``@pytest.mark.multi_card(2)``.
 """
 
 import sys
@@ -42,8 +41,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto import ir
-from pypto.ir import DistributedConfig
+from harness import st
 
 
 def _build_signal_handshake_program():
@@ -114,23 +112,19 @@ def _build_signal_handshake_program():
     return SignalHandshake
 
 
+_SIGNAL_HANDSHAKE_CASE = st.case(
+    _build_signal_handshake_program,
+    inputs={"outputs": st.zeros((2, 1, 1), pl.INT32)},
+    golden=lambda _t: torch.tensor([[[2]], [[1]]], dtype=torch.int32),
+    rtol=0,
+    atol=0,
+    name="l3_notify_wait_signal_handshake",
+)
+
+
+@pytest.mark.multi_card(2)
 class TestL3NotifyWait:
     """L3 distributed runtime: cross-rank notify/wait handshake."""
-
-    @staticmethod
-    def _compile(test_config, device_ids):
-        if len(device_ids) < 2:
-            pytest.skip(f"notify/wait handshake needs 2 devices, got {device_ids}")
-
-        program = _build_signal_handshake_program()
-        return ir.compile(
-            program,
-            platform=test_config.platform,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids[:2],
-                num_sub_workers=0,
-            ),
-        )
 
     @staticmethod
     def _assert_signal_exchange(outputs):
@@ -140,15 +134,15 @@ class TestL3NotifyWait:
         got = outputs.flatten().tolist()
         assert torch.equal(outputs, expected), f"notify/wait handshake mismatch: got {got}"
 
-    def test_signal_exchange(self, test_config, device_ids):
-        compiled = self._compile(test_config, device_ids)
-        outputs = torch.zeros((2, 1, 1), dtype=torch.int32)
-        compiled(outputs)
-        self._assert_signal_exchange(outputs)
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_signal_exchange(self, case_run):
+        case_run.assert_passed()
 
-    def test_transient_signal_exchange_gets_fresh_window_contents(self, test_config, device_ids):
+    @pytest.mark.stages("compile")
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_transient_signal_exchange_gets_fresh_window_contents(self, case_run):
         """Simpler releases each transient domain, so counters start at zero on each Run."""
-        compiled = self._compile(test_config, device_ids)
+        compiled = case_run.compiled
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
 
         with compiled.prepare(persistent=False) as worker:
@@ -160,11 +154,13 @@ class TestL3NotifyWait:
                 assert not worker._w.live_domains
             assert worker._w._next_alloc_id - allocation_count_before == 3
 
-    def test_persistent_signal_accumulates_across_runs(self, test_config, device_ids):
+    @pytest.mark.stages("compile")
+    @st.cases(_SIGNAL_HANDSHAKE_CASE)
+    def test_persistent_signal_accumulates_across_runs(self, case_run):
         """Read counters after both ranks complete, including the second notify."""
         import ctypes  # noqa: PLC0415
 
-        compiled = self._compile(test_config, device_ids)
+        compiled = case_run.compiled
         outputs = torch.zeros((2, 1, 1), dtype=torch.int32).share_memory_()
         with compiled.prepare(persistent=True) as worker:
             native = worker._w

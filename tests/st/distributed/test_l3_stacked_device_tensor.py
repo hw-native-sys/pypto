@@ -34,14 +34,13 @@ Two placements are covered:
 """
 
 import sys
-from dataclasses import replace
 from inspect import signature
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import pytest
 import torch
-from pypto.ir import DistributedConfig
+from harness import st
 from pypto.runtime import DeviceTensor, DistributedWorker, StackedDeviceTensor
 
 N_RANKS = 2
@@ -90,10 +89,12 @@ def stacked_permuted(
     chip_add(a[1], b[1], f[1], worker=0)
 
 
+_STACKED_IDENTITY_CASE = st.case(stacked_identity, name="l3_stacked_identity")
+_STACKED_PERMUTED_CASE = st.case(stacked_permuted, name="l3_stacked_permuted")
+
+
 def _run_stacked(
-    test_config,
-    device_ids,
-    program,
+    compiled,
     worker_ids,
     *,
     inherited_source=False,
@@ -116,12 +117,6 @@ def _run_stacked(
     # it must be shared memory allocated BEFORE prepare() (see copy_stacked_from).
     host_readback = torch.zeros((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
 
-    compiled = program.compile(
-        host_a,
-        host_b,
-        host_f,
-        config=replace(test_config, distributed_config=DistributedConfig(device_ids=device_ids[:N_RANKS])),
-    )
     worker = (
         DistributedWorker(compiled, inherited_host_tensors=[host_b])
         if inherited_source
@@ -181,39 +176,36 @@ def _run_stacked(
             rt.free_stacked_tensor(weight)
 
 
+@pytest.mark.multi_card(2)
+@pytest.mark.stages("compile")
 class TestL3StackedDeviceTensor:
     """L3 distributed runtime: per-card resident stacked weight, reused across dispatches."""
 
-    def test_identity(self, test_config, device_ids):
+    @st.cases(_STACKED_IDENTITY_CASE)
+    def test_identity(self, case_run):
         """Default ``worker_ids=range(B)`` with a ``worker=r`` orchestrator."""
-        if len(device_ids) < N_RANKS:
-            pytest.skip(f"stacked-device-tensor identity needs {N_RANKS} devices, got {device_ids}")
-        _run_stacked(test_config, device_ids, stacked_identity, worker_ids=None)
+        _run_stacked(case_run.compiled, worker_ids=None)
 
-    def test_identity_inherited_source(self, test_config, device_ids, monkeypatch):
+    @st.cases(_STACKED_IDENTITY_CASE)
+    def test_identity_inherited_source(self, case_run, monkeypatch):
         """Upload from registered ordinary CPU storage, then release its parent reference."""
-        if len(device_ids) < N_RANKS:
-            pytest.skip(f"stacked-device-tensor identity needs {N_RANKS} devices, got {device_ids}")
         _run_stacked(
-            test_config,
-            device_ids,
-            stacked_identity,
+            case_run.compiled,
             worker_ids=None,
             inherited_source=True,
             monkeypatch=monkeypatch,
         )
 
-    def test_permuted(self, test_config, device_ids):
+    @st.cases(_STACKED_PERMUTED_CASE)
+    def test_permuted(self, case_run):
         """Non-identity ``worker_ids=[1, 0]`` matching a permuted ``worker=`` dispatch."""
-        if len(device_ids) < N_RANKS:
-            pytest.skip(f"stacked-device-tensor permuted needs {N_RANKS} devices, got {device_ids}")
-        _run_stacked(test_config, device_ids, stacked_permuted, worker_ids=[1, 0], l2_transport="mailbox")
+        _run_stacked(case_run.compiled, worker_ids=[1, 0], l2_transport="mailbox")
 
-    def test_mpi_buffer_handles(self, test_config, device_ids):
+    @pytest.mark.platforms("a2a3", "a2a3sim", reason="Direct MPI L3 buffer handles target A2/A3")
+    @st.cases(_STACKED_IDENTITY_CASE)
+    def test_mpi_buffer_handles(self, case_run):
         """Round trip two MPI ranks' owned buffers through resident CHIP tasks."""
-        platform = test_config.platform
-        if platform not in ("a2a3", "a2a3sim") or len(device_ids) < N_RANKS:
-            pytest.skip("requires two A3 devices or simulator ranks")
+        compiled = case_run.compiled
         import _task_interface  # noqa: PLC0415 - optional Simpler native binding
         from pypto.runtime.task_interface import device_tensor_to_chip_tensor  # noqa: PLC0415
         from simpler.worker import Worker  # noqa: PLC0415 - required only on the selected platforms
@@ -228,13 +220,6 @@ class TestL3StackedDeviceTensor:
         a = torch.ones((N_RANKS, DIM, DIM), dtype=torch.float32).share_memory_()
         b = 2 * torch.ones_like(a)
         actual = torch.empty_like(a).share_memory_()
-        dc = DistributedConfig(device_ids=device_ids[:N_RANKS])
-        compiled = stacked_identity.compile(
-            a,
-            b,
-            actual,
-            config=replace(test_config, distributed_config=dc),
-        )
         with compiled.prepare() as worker:
             left = worker.alloc_stacked_tensor(a)
             right = worker.alloc_stacked_tensor(b)
