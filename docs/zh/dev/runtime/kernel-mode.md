@@ -206,6 +206,16 @@ Tensor view 保留字节 offset 和 stride；原生 NZ 使用经过校验的物�
 INOUT 和显式 NONE transfer，Scalar 通过带类型的 ctypes 值传给公开
 `TaskArgs.add_scalar`，不隐式执行 H2D。
 
+对于固定的 A5 `host_build_graph` 调用，Torch 内部适配器可用
+`pypto.torch.launch.bind_eager(artifact, frame, config)` 绑定校验过的调用帧、
+输入租约、类型化标量和 TaskArgs。两次调用之间只允许更新张量内容。每次 `submit()`
+都会检查原设备、流、视图和 SHMEM 所有者，申请新的原生提交并返回原始输出别名。
+上次提交仍在途时拒绝复用。图捕获和诊断场景继续使用常规提交路径。
+
+丢弃绑定前调用 `close()`。它会停止接收新提交，若该绑定仍有在途任务，则排空 Worker。
+关闭失败后须重试，确认释放成功后才能复用存储。Worker 退出时也会在任务完成后释放剩余绑定。
+跨卡调用方须在进入集合通信内核前确认各卡输入均有效，绑定接口只负责本地提交。
+
 Python pending ticket 在准备和 `RunOpApiV2` 入队前持有 BorrowedArguments、Torch stream、
 配置、Worker 和 callable。调用线程通过 `stream(false)` 获取原生 stream，不排空 host 队列，
 随后调用 `Worker.prepare_submission(..., caller_stream=..., keepalive=...)`。

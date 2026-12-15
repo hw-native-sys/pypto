@@ -262,6 +262,20 @@ to close the source and evict its cached imports. Failed release retains the lea
 arguments use INPUT/OUTPUT_EXISTING/INOUT and explicit NONE transfers. Typed
 ctypes scalars use public `TaskArgs.add_scalar`; no implicit H2D occurs.
 
+Internal Torch adapters with a fixed A5 `host_build_graph` call can opt into
+`pypto.torch.launch.bind_eager(artifact, frame, config)`. The binding retains the
+validated frame, its input leases, typed scalars and TaskArgs. Update only tensor
+contents between calls. Each `submit()` checks the original device, stream, views
+and SHMEM owners, obtains a new native submission and returns the original output
+aliases. A second submission is rejected while the previous ticket remains live.
+Capture and diagnostic runs use the regular launch path.
+
+Call `close()` before discarding the binding. It stops admission and drains pending
+worker work if its submission is outstanding. Retry a failed close before reusing
+storage. Worker shutdown also releases remaining bindings after ticket retirement.
+The adapter does not coordinate ranks. Distributed callers must agree on valid
+inputs across ranks before entering a collective kernel.
+
 A Python pending ticket owns BorrowedArguments, the Torch stream, configuration,
 Worker and callable before preparation or `RunOpApiV2` enqueue. The caller obtains
 the raw stream through `stream(false)` without draining the host queue, then calls

@@ -38,6 +38,7 @@ def prepared(eager_env, tmp_path):
 
 def _prepare(env, tmp_path, **options):
     env.init(**options)
+    platform = options.get("platform", "a2a3")
     params = (
         ParamInfo("x", ParamDirection.In, (16, 16), DataType.FP32),
         ParamInfo("step", ParamDirection.In, None, DataType.INT32),
@@ -47,16 +48,16 @@ def _prepare(env, tmp_path, **options):
         params,
         params,
         1,
-        "a2a3",
-        BackendType.Ascend910,
+        platform,
+        BackendType.Ascend950 if platform == "a5" else BackendType.Ascend910,
         (2,),
         ExecutionCapabilities((ArtifactExecutionMode.KERNEL,)),
     )
-    artifact = CompiledArtifact(tmp_path, "a2a3", meta)
+    artifact = CompiledArtifact(tmp_path, platform, meta)
     # These are state/interop tests. Real JIT compilation has separate coverage.
     config = env.state.require_config()
     artifact._chip_callable, artifact._runtime_name = object(), config.runtime
-    signature = interop.CallSignature(params, return_aliases=(2,), platform="a2a3")
+    signature = interop.CallSignature(params, return_aliases=(2,), platform=platform)
     return artifact, config, signature
 
 
@@ -259,6 +260,224 @@ def test_backpressure_keeps_unpublished_owners_bounded(eager_env, observation, p
     assert env.synchronized_streams == [7]
     env.state.close()
     assert not observation and all(b.closed for b in env.buffers)
+
+
+def _a5_frame(env, tmp_path, **options):
+    artifact, config, signature = _prepare(
+        env, tmp_path, platform="a5", runtime="host_build_graph", **options
+    )
+    return artifact, signature.describe_call((env.tensor(), -2, env.tensor())), config
+
+
+def test_bound_eager_reuses_inputs_and_retires_each_submission(eager_env, tmp_path):
+    env = eager_env
+    artifact, frame, config = _a5_frame(env, tmp_path)
+    binding = launch.bind_eager(artifact, frame, config)
+    out = frame.return_tensors[0]
+    assert binding.submit() is out
+    with pytest.raises(RuntimeError, match="in flight"):
+        binding.submit()
+    assert env.events.count("prepare") == 1
+    assert "synchronize" not in env.events
+    env.run_queue()
+    env.runs[0].complete = True
+    frame.tensors[0].tensor.fill_(3)
+    assert binding.submit() is out
+    assert env.runs[0].retired and not any(buffer.closed for buffer in env.buffers)
+    binding.close()
+    calls = [item for item in env.events if isinstance(item, tuple) and item[0] == "submit"]
+    assert len(calls) == 2 and calls[0][2] is calls[1][2]
+    assert [s.value for s in calls[0][2].scalars] == [-2]
+    assert len(env.runs) == 2 and all(run.retired for run in env.runs)
+    assert env.events.count("prepare") == 2
+    assert len(env.buffers) == 2 and all(buffer.closed for buffer in env.buffers)
+    binding.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        binding.submit()
+
+
+@pytest.mark.parametrize("change", ["storage", "shape", "stride", "dtype", "format", "gradient"])
+def test_bound_eager_refuses_stale_view_before_enqueue(eager_env, tmp_path, change):
+    env = eager_env
+    artifact, frame, config = _a5_frame(env, tmp_path)
+    binding = launch.bind_eager(artifact, frame, config)
+    x = frame.tensors[0].tensor
+    if change == "storage":
+        x.set_(env.tensor())
+    elif change == "shape":
+        x.resize_(8, 32)
+    elif change == "stride":
+        x.transpose_(0, 1)
+    elif change == "dtype":
+        x.data = x.view(torch.int32)
+    elif change == "format":
+        env.framework.get_npu_format = lambda tensor: 0
+    else:
+        x.requires_grad_(True)
+    with pytest.raises(ValueError, match="changed for 'x'"):
+        binding.submit()
+    assert not env.queue and "prepare" not in env.events
+    binding.close()
+
+
+@pytest.mark.parametrize("change", ["device", "stream_id", "rts_stream", "capture", "context"])
+def test_bound_eager_checks_every_submission(eager_env, tmp_path, change):
+    env = eager_env
+    binding = launch.bind_eager(*_a5_frame(env, tmp_path))
+    original = getattr(env, change)
+    setattr(env, change, original + 1)
+    with pytest.raises(RuntimeError, match="device|stream|capture|context"):
+        binding.submit()
+    assert not env.queue and "prepare" not in env.events
+    setattr(env, change, original)
+    binding.submit()
+    binding.close()
+    assert env.runs[0].retired
+
+
+def test_bound_eager_refuses_capture_at_bind(eager_env, tmp_path):
+    frame = _a5_frame(eager_env, tmp_path)
+    eager_env.capture = 1
+    with pytest.raises(RuntimeError, match="capture"):
+        launch.bind_eager(*frame)
+    assert not eager_env.buffers and not eager_env.queue
+
+
+def test_bound_eager_refuses_diagnostics(eager_env, tmp_path):
+    frame = _a5_frame(eager_env, tmp_path, enable_scope_stats=True, output_dir=tmp_path)
+    with pytest.raises(ValueError, match="diagnostics disabled"):
+        launch.bind_eager(*frame)
+    assert not eager_env.buffers and not eager_env.queue
+
+
+def test_bound_eager_refuses_other_platform(eager_env, prepared):
+    artifact, config, signature = prepared
+    frame = signature.describe_call((eager_env.tensor(), -2, eager_env.tensor()))
+    with pytest.raises(ValueError, match="A5"):
+        launch.bind_eager(artifact, frame, config)
+    assert not eager_env.buffers
+
+
+def test_bound_eager_shutdown_releases_shared_sources_once(eager_env, tmp_path):
+    env = eager_env
+    frame = _a5_frame(env, tmp_path)
+    first = launch.bind_eager(*frame)
+    second = launch.bind_eager(*frame)
+    assert len(env.buffers) == 2
+    first.close()
+    assert not any(buffer.closed for buffer in env.buffers)
+    second.submit()
+    env.state.close()
+    assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
+    second.close()
+    with pytest.raises(RuntimeError):
+        second.submit()
+
+
+def test_bound_eager_failed_release_blocks_reuse_and_can_retry(eager_env, tmp_path):
+    env = eager_env
+    binding = launch.bind_eager(*_a5_frame(env, tmp_path))
+    binding.submit()
+    env.buffers[-1].close_error = RuntimeError("release failed")
+    with pytest.raises(RuntimeError, match="release failed"):
+        binding.close()
+    assert env.runs[0].retired
+    with pytest.raises(RuntimeError, match="closed"):
+        binding.submit()
+    env.buffers[-1].close_error = None
+    binding.close()
+    assert all(buffer.closed for buffer in env.buffers)
+
+
+@pytest.mark.parametrize("change", ["handle", "pointer", "owner", "context", "bounds"])
+def test_bound_eager_validates_shmem_owners(eager_env, tmp_path, change):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    offset = align_up(COMM_CONTEXT_SIZE)
+    base = env.tensor((offset + 1024,), torch.uint8)
+    window = ShmemWindow(
+        tensor=base,
+        handle=object(),
+        window_bytes=base.nbytes,
+        local_base=base.data_ptr(),
+        peer_bases=[base.data_ptr()],
+        offsets={COMM_CTX_SLOT: 0, "data": offset},
+        device_ctx_tensor=base[:COMM_CONTEXT_SIZE],
+        device_ctx_ptr=base.data_ptr(),
+    )
+    x = window.as_torch_tensor("data", (16, 16), torch.float32)
+    assert artifact.metadata is not None
+    frame = interop.describe_kernel_call(
+        artifact.metadata.parameters, (2,), (x, -2, env.tensor()), platform="a5", device_index=0
+    )
+    binding = launch.bind_eager(artifact, frame, config)
+    if change == "handle":
+        window.handle = object()
+    elif change == "pointer":
+        window.device_ctx_ptr += 1
+    elif change == "owner":
+        x.__dict__["_pypto_shmem_window"] = replace(window)
+    elif change == "context":
+        window.device_ctx_tensor = base[:COMM_CONTEXT_SIZE]
+    else:
+        window.window_bytes -= 1
+    with pytest.raises(ValueError, match="SHMEM"):
+        binding.submit()
+    assert not env.queue and "prepare" not in env.events
+    binding.close()
+
+
+def test_bound_eager_releases_frame_after_close(eager_env, tmp_path):
+    artifact, frame, config = _a5_frame(eager_env, tmp_path)
+    owner = weakref.ref(frame.tensors[0].tensor)
+    binding = launch.bind_eager(artifact, frame, config)
+    del frame
+    gc.collect()
+    assert owner() is not None
+    binding.close()
+    gc.collect()
+    assert owner() is None
+
+
+def test_bound_eager_native_enqueue_failure_preserves_cleanup(eager_env, tmp_path):
+    env = eager_env
+    binding = launch.bind_eager(*_a5_frame(env, tmp_path))
+    env.enqueue_error = RuntimeError("test enqueue failed")
+    with pytest.raises(RuntimeError, match="test enqueue failed"):
+        binding.submit()
+    assert not env.runs and not env.queue
+    binding.close()
+    assert all(buffer.closed for buffer in env.buffers)
+
+
+def test_bound_eager_failed_wait_retains_inputs_for_retry(eager_env, tmp_path):
+    env = eager_env
+    binding = launch.bind_eager(*_a5_frame(env, tmp_path))
+    binding.submit()
+    env.run_queue()
+    env.runs[0].wait_error = RuntimeError("test retirement failed")
+    with pytest.raises(RuntimeError, match="test retirement failed"):
+        binding.close()
+    assert not any(buffer.closed for buffer in env.buffers)
+    env.runs[0].wait_error = None
+    binding.close()
+    assert env.runs[0].retired and all(buffer.closed for buffer in env.buffers)
+
+
+def test_bound_eager_rechecks_native_nz_shape(eager_env, tmp_path, monkeypatch):
+    env = eager_env
+    artifact, _, config = _a5_frame(env, tmp_path)
+    info = ParamInfo("weight", ParamDirection.In, (16, 32), DataType.BF16, layout="NZ")
+    tensor = env.tensor((16, 32), dtype=torch.bfloat16)
+    monkeypatch.setattr(env.framework, "get_npu_format", lambda tensor: 29)
+    monkeypatch.setattr(interop, "_native_storage_shape", lambda tensor: (1, 2, 1, 16, 16))
+    frame = interop.CallSignature([info], platform="a5").describe_call((tensor,))
+    binding = launch.bind_eager(artifact, frame, config)
+    monkeypatch.setattr(interop, "_native_storage_shape", lambda tensor: (1, 1, 2, 16, 16))
+    with pytest.raises(ValueError, match="Native NZ storage shape"):
+        binding.submit()
+    assert not env.queue and "prepare" not in env.events
+    binding.close()
 
 
 def test_eager_dfx_destinations(eager_env, tmp_path, observation):

@@ -22,6 +22,7 @@ from pypto._artifact_contract import ArtifactExecutionMode
 from pypto.ir.compiled_artifact import CompiledArtifact
 from pypto.runtime._execution_mode import claim_kernel_mode
 
+from .arguments import BorrowedArguments
 from .callable import KernelRegistration, artifact_identity
 from .capture import CaptureInUseError
 from .session import KernelConfig, _BorrowedWorkerSession
@@ -65,6 +66,7 @@ class _ProcessKernelState:
         # growing list of recorded nodes or changing their retirement order.
         self._warmup_submissions: list[Any] = []
         self._submission_lock = threading.Lock()
+        self._bound_inputs: set[BorrowedArguments] = set()
 
     def _check_pid(self) -> None:
         if self.pid != os.getpid():
@@ -260,6 +262,26 @@ class _ProcessKernelState:
             if self.state is not KernelState.CLOSING:
                 self.state = KernelState.FAILED
 
+    def bind_eager_inputs(self, registration: KernelRegistration, frame: Any) -> BorrowedArguments:
+        """Acquire persistent sources under the same lock as admission and shutdown."""
+        self._check_pid()
+        with self._submission_lock:
+            self.require_registration(registration)
+            self._worker.check_context()
+            self._worker.check_eager_admission()
+            inputs = BorrowedArguments(frame, self._worker.sources, self._worker.device_location)
+            self._bound_inputs.add(inputs)
+            return inputs
+
+    def release_eager_inputs(self, inputs: BorrowedArguments) -> None:
+        """Release a drained binding once, including after explicit Worker shutdown."""
+        self._check_pid()
+        with self._submission_lock:
+            if inputs in self._bound_inputs:
+                self._worker.check_context()
+                inputs.release()
+                self._bound_inputs.remove(inputs)
+
     def check_eager_admission(self, config: KernelConfig) -> None:
         with self._submission_lock:
             self.bound_worker(config).check_eager_admission()
@@ -382,6 +404,11 @@ class _ProcessKernelState:
                         raise
                     retirement_error = exc
                 if self._worker is not None:
+                    # Outstanding tickets have retired. Revoke persistent inputs
+                    # before finalizing the session, even if their owner forgot close().
+                    for inputs in tuple(self._bound_inputs):
+                        inputs.release()
+                        self._bound_inputs.remove(inputs)
                     self._worker.close()
                 self._submissions.clear()
         except BaseException as exc:

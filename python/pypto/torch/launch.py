@@ -10,10 +10,16 @@
 """Submit eager kernels at the Torch host-queue boundary using public Worker APIs."""
 
 import importlib
+import threading
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from pypto.runtime.kernel.arguments import BorrowedArguments
+    from pypto.runtime.kernel.pending import PendingTicket
     from pypto.runtime.kernel.session import KernelConfig
+
+    from .interop import CallFrame
 
 
 def _load_native() -> Any:
@@ -89,6 +95,15 @@ def check_frame(frame: Any, config: Any) -> int:
     return _check_capture(frame.stream.stream_id, frame.device_index, config)
 
 
+def _submission_adapter() -> Any:
+    native = _load_native()
+    if not all(callable(getattr(native, name, None)) for name in ("enqueue", "caller_stream")):
+        raise NotImplementedError(
+            "Torch eager adapter requires native enqueue/caller_stream; rebuild the optional adapter"
+        )
+    return native
+
+
 def invoke(artifact: Any, frame: Any, config: Any) -> Any:
     """Register a shared artifact, retain a ticket, then enqueue without waiting."""
     from pypto.runtime.kernel.arguments import BorrowedArguments  # noqa: PLC0415
@@ -99,11 +114,7 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
 
     capturing = check_frame(frame, config)
     state = get_process_kernel_state()
-    native = _load_native()
-    if not all(callable(getattr(native, name, None)) for name in ("enqueue", "caller_stream")):
-        raise NotImplementedError(
-            "Torch eager adapter requires native enqueue/caller_stream; rebuild the optional adapter"
-        )
+    native = _submission_adapter()
     registration = (
         state.require_callable(artifact, config) if capturing else state.ensure_callable(artifact, config)
     )
@@ -168,4 +179,118 @@ def invoke(artifact: Any, frame: Any, config: Any) -> Any:
     return frame.alias_result()
 
 
-__all__ = ["_load_native"]
+class BoundEager:
+    """Serial A5 HBG calls with a fixed frame and a fresh native ticket for each submission."""
+
+    def __init__(self, artifact: Any, frame: "CallFrame", config: "KernelConfig") -> None:
+        from pypto.runtime.kernel.context import get_process_kernel_state  # noqa: PLC0415
+        from pypto.runtime.kernel.session import make_call_config  # noqa: PLC0415
+
+        from .interop import bind_view_check  # noqa: PLC0415
+
+        if config.platform != "a5" or config.runtime != "host_build_graph" or config.any_dfx_enabled():
+            raise ValueError("Bound eager calls require A5 host_build_graph with diagnostics disabled")
+        if check_frame(frame, config):
+            raise RuntimeError("Cannot bind eager inputs during graph capture")
+        self._native = _submission_adapter()
+        self._config = config
+        self._frame: CallFrame | None = frame
+        self._stream = self._current_stream(frame)
+        self._verify: Callable[[], None] | None = bind_view_check(frame)
+        self._state = get_process_kernel_state()
+        self._registration = self._state.ensure_callable(artifact, config)
+        session = self._state.bound_worker(config)
+        self._cfg = make_call_config(config, session._api.CallConfig)
+        self._tensors = [arg.tensor for arg in frame.tensors]
+        self._ticket: PendingTicket | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+        self._inputs: BorrowedArguments | None = self._state.bind_eager_inputs(self._registration, frame)
+
+    def _current_stream(self, frame: "CallFrame") -> int:
+        from .interop import _load_torch_npu  # noqa: PLC0415
+
+        npu = _load_torch_npu().npu
+        device = frame.device_index
+        logical = frame.stream.stream_id
+        if npu.current_device() != device or npu.current_stream(device).stream_id != logical:
+            raise RuntimeError("Bound eager call requires the original NPU device and stream")
+        stream = self._native.caller_stream(logical, device)
+        if type(stream) is not int or stream <= 0:
+            raise ValueError("Bound eager call requires a nonzero RTS stream handle")
+        return stream
+
+    def _prepare(self, session: Any) -> "PendingTicket":
+        from pypto.runtime.kernel.pending import PendingTicket  # noqa: PLC0415
+
+        # Admission polls earlier tickets under the submission lock before calling us.
+        if self._ticket is not None and not self._ticket.retired:
+            raise RuntimeError("Previous bound eager call is still in flight")
+        frame = self._frame
+        inputs = self._inputs
+        assert frame is not None and inputs is not None and self._verify is not None
+        self._verify()
+
+        def enqueue(ticket: PendingTicket) -> None:
+            session.check_context()
+            ticket.submission = session.worker.prepare_submission(
+                self._registration.handle,
+                inputs.task_args,
+                self._cfg,
+                caller_stream=self._stream,
+                keepalive=(inputs, frame),
+            )
+            inputs.validate_storage(frame)
+            self._native.enqueue(
+                self._tensors,
+                frame.stream.stream_id,
+                frame.device_index,
+                session._context,
+                ticket.submission.native_handle,
+            )
+
+        self._ticket = PendingTicket(
+            self._registration,
+            enqueue=enqueue,
+            synchronize=frame.stream.synchronize,
+            # The binding owns the sources across ticket retirements.
+            release=lambda: None,
+            owners=(session, inputs, self._cfg, frame),
+        )
+        return self._ticket
+
+    def submit(self) -> Any:
+        """Enqueue once outside capture and return the original output aliases."""
+        self._state.require_registration(self._registration)
+        with self._lock:
+            if self._closed or self._frame is None:
+                raise RuntimeError("Bound eager call is closed")
+            if self._current_stream(self._frame) != self._stream:
+                raise RuntimeError("Bound eager RTS stream changed")
+            if _check_capture(self._frame.stream.stream_id, self._frame.device_index, self._config):
+                raise RuntimeError("Cannot submit bound eager inputs during graph capture")
+            self._state.submit(self._registration, self._prepare, capturing=False)
+            return self._frame.alias_result()
+
+    def close(self) -> None:
+        """Stop reuse and release the persistent inputs after safe retirement. Cleanup is retryable."""
+        self._state._check_pid()
+        with self._lock:
+            if self._inputs is None:
+                return
+            self._closed = True
+            if self._ticket is not None and not self._ticket.retired:
+                self._state.drain()
+            self._state.release_eager_inputs(self._inputs)
+            # An adapter may keep a closed handle around. Drop its tensors and
+            # external mapping owners only after release has succeeded.
+            self._inputs = self._frame = self._verify = self._ticket = None
+            self._tensors.clear()
+
+
+def bind_eager(artifact: Any, frame: "CallFrame", config: "KernelConfig") -> BoundEager:
+    """Bind a checked fixed frame for serial eager submission until close()."""
+    return BoundEager(artifact, frame, config)
+
+
+__all__ = ["_load_native", "bind_eager"]

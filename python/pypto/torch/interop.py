@@ -17,7 +17,7 @@ protection belong to the launch adapter, not to these Python frames.
 import ctypes
 import importlib
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
@@ -255,6 +255,81 @@ def _describe_tensor(
         nbytes,
     )
     return TensorArgument(metadata, tensor, storage)
+
+
+def _bind_window_check(window: Any) -> Callable[[], None]:
+    from pypto.runtime.shmem_gloo import COMM_CTX_SLOT  # noqa: PLC0415
+
+    base, handle = window.tensor, window.handle
+    address, size = window.local_base, window.window_bytes
+    offset = window.offsets[COMM_CTX_SLOT]
+    context, pointer = window.device_ctx_tensor, window.device_ctx_ptr
+
+    def verify() -> None:
+        if (
+            window.tensor is not base
+            or window.handle is not handle
+            or window.local_base != address
+            or window.window_bytes != size
+            or window.offsets.get(COMM_CTX_SLOT) != offset
+            or window.device_ctx_tensor is not context
+            or window.device_ctx_ptr != pointer
+            or context is None
+            or context.data_ptr() != pointer
+            or base.data_ptr() != address
+        ):
+            raise ValueError("Bound eager SHMEM allocation or communication context changed")
+
+    return verify
+
+
+def bind_view_check(frame: CallFrame) -> Callable[[], None]:
+    """Retain the mappings that supplied lowered context pointers and check every fixed view."""
+    from pypto.runtime.shmem_gloo import require_shmem_window  # noqa: PLC0415
+
+    npu = _load_torch_npu()
+    windows = tuple(getattr(arg.tensor, "_pypto_shmem_window", None) for arg in frame.tensors)
+    if {id(w) for w in windows if w is not None} != {id(w) for w in frame.owners}:
+        raise ValueError("Bound eager frame requires its original SHMEM owners")
+    checks = tuple(_bind_window_check(window) for window in frame.owners)
+
+    def verify() -> None:
+        for check in checks:
+            check()
+        for arg, window in zip(frame.tensors, windows, strict=True):
+            tensor, meta = arg.tensor, arg.metadata
+            if getattr(tensor, "_pypto_shmem_window", None) is not window:
+                raise ValueError(f"SHMEM mapping changed for {meta.name!r}")
+            if window is not None:
+                require_shmem_window(tensor, meta.name, meta.device_index)
+            elif npu.get_npu_format(tensor) != meta.format:
+                raise ValueError(f"Storage format changed for {meta.name!r}")
+            if (
+                tensor.device.type != "npu"
+                or tensor.device.index != meta.device_index
+                or not _matches_torch_dtype(meta.dtype, tensor.dtype)
+                or tensor.layout != torch.strided
+                or not tensor.is_contiguous()
+                or tensor.is_conj()
+                or tensor.is_neg()
+                or (tensor.requires_grad and torch.is_grad_enabled())
+                or tuple(tensor.shape) != meta.shape
+                or tuple(tensor.stride()) != meta.strides
+                or tensor.storage_offset() != meta.storage_offset
+                or tensor.data_ptr() != meta.data_ptr
+                or tensor.untyped_storage() is not arg.storage
+                or arg.storage.data_ptr() != meta.storage_ptr
+                or arg.storage.nbytes() != meta.storage_nbytes
+            ):
+                raise ValueError(f"Bound eager view changed for {meta.name!r}")
+            if meta.format == 29:
+                physical = _native_storage_shape(tensor)
+                expected = block_nz_shape(meta.shape, tensor.dtype)
+                if len(physical) < 4 or [math.prod(physical[:-4]), *physical[-4:]] != expected:
+                    raise ValueError(f"Native NZ storage shape changed for {meta.name!r}")
+
+    verify()
+    return verify
 
 
 def _validate_aliases(tensors: Sequence[TensorArgument]) -> None:
