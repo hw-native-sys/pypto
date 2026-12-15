@@ -22,9 +22,11 @@ Typical usage::
     ...                                            # unrelated compute overlaps
     pl.prefetch.wait(evt, session)                 # x is now resident in L2
 
-The runtime prepares and publishes the SDMA workspace before the first A2/A3
-prefetch dispatch. One-shot execution and explicitly reused Workers use the same workspace
-contract. A5 onboard provides SDMA through communication domains only.
+The runtime owns and injects the SDMA scratch workspace. One-shot execution
+enables SDMA automatically from generated artifact metadata; an explicitly
+reused worker must be created with ``ChipWorker(enable_sdma=True)``. The current
+runtime-provisioned path is covered on onboard a2a3. A runtime without an SDMA
+provider fails during worker initialization; there is no fallback or no-op path.
 """
 
 from typing import Any

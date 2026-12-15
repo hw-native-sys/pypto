@@ -195,6 +195,10 @@ def execute_batch_manifest(
     per artifact) — the fix for the per-artifact cold-start cost.  Artifacts
     that share the batch's ``(platform, runtime)`` reuse the worker; a differing
     one falls back to a fresh one-shot worker inside ``_execute_golden_case``.
+    Before opening the shared worker, the batch reconstructs every artifact so
+    it can provision SDMA when any usable artifact on the shared worker's
+    binding requires it.  Ordinary artifacts can run on that SDMA-enabled
+    worker, while an all-ordinary batch keeps SDMA disabled.
 
     Each artifact runs under its own ``try`` so one failure doesn't abort the
     rest, and emits a per-artifact marker the harness parses::
@@ -273,7 +277,9 @@ def execute_batch_manifest(
             _run_and_mark(entry)
         return all_ok
 
-    # Keep setup failures in manifest order while finding the first usable binding.
+    # Reconstruct the whole batch before opening the shared worker so its SDMA
+    # capability does not depend on manifest order. Keep setup failures in the
+    # prepared list and emit their INFRA markers in manifest order below.
     prepared: list[tuple[dict[str, Any], tuple[Any, str, bool] | None, str | None]] = []
     for entry in entries:
         try:
@@ -308,6 +314,11 @@ def execute_batch_manifest(
     assert first_rebound is not None
     _, first_runtime, _ = first_rebound
     shared_platform = str(first_entry["platform"])
+    shared_enable_sdma = any(
+        rebound[2]
+        for entry, rebound, _ in prepared
+        if rebound is not None and str(entry["platform"]) == shared_platform and rebound[1] == first_runtime
+    )
 
     backend_type, execution_mode = _parse_platform(shared_platform)
     with ChipWorker(
@@ -317,6 +328,7 @@ def execute_batch_manifest(
             device_id=device_id,
         ),
         runtime=first_runtime,
+        enable_sdma=shared_enable_sdma,
     ):
         for entry, rebound, setup_traceback in prepared[first_usable_idx:]:
             work_dir = Path(entry["work_dir"])

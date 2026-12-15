@@ -719,7 +719,7 @@ class DistributedCompiledProgram:
 
         return collect_output_values(coerced, output_indices, return_style=return_style)
 
-    def prepare(
+    def prepare(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         config: "RunConfig | None" = None,
         *,
@@ -727,6 +727,7 @@ class DistributedCompiledProgram:
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: "Sequence[torch.Tensor | ReadOnlyHostTensor] | None" = None,
@@ -776,6 +777,9 @@ class DistributedCompiledProgram:
             window_sources: Runtime init keys mapped to binary files or contiguous CPU tensors,
                 in domain rank order.
                 Sources are copied only when a Host domain is created; the caller owns their lifetime.
+            enable_sdma: Reserve SDMA resources at startup for A2/A3 Host domains
+                created later with ``workspace_engines=("sdma",)``. Any prepared
+                program that requires SDMA also enables it automatically.
             reset_persistent_windows: Whether to restore retained CommDomain
                 windows to zero before every reuse. ``None`` (the default)
                 enables reset in persistent mode. Set to ``False`` only when
@@ -821,6 +825,7 @@ class DistributedCompiledProgram:
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
             window_sources=window_sources,
+            enable_sdma=enable_sdma,
             callbacks=callbacks,
             sub_worker_overrides=sub_worker_overrides,
             inherited_host_tensors=inherited_host_tensors,

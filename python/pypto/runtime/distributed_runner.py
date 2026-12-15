@@ -749,18 +749,14 @@ def _construct_worker(
         Worker,
     )
 
-    from .worker import _validate_sdma_workspace  # noqa: PLC0415
-
-    _validate_sdma_workspace(platform, enable_sdma)
     worker_config: dict[str, Any] = {
         "level": 3,
         "device_ids": dc.device_ids,
         "num_sub_workers": num_sub,
         "platform": platform,
         "runtime": runtime_name,
+        "enable_sdma": enable_sdma,
     }
-    if enable_sdma and platform == "a2a3":
-        worker_config["program_workspaces"] = ("sdma",)
     if startup_timeout_s is not None:
         worker_config["startup_timeout_s"] = startup_timeout_s
     if use_direct_mpi is None:
@@ -2069,6 +2065,11 @@ class DistributedWorker(Worker):
     table contents across dispatches. The caller owns
     the files and must keep them open until initialization completes.
 
+    Set ``enable_sdma=True`` to reserve SDMA resources before creating an
+    external A2/A3 Host domain with ``workspace_engines=("sdma",)`` for
+    peer access. The default ``False`` still enables SDMA when any prepared
+    program requires it.
+
     ``inherited_host_tensors`` keeps such a host range alive for the worker's
     lifetime *and* is a caller guarantee about it: listing a tensor asserts that
     its backing is visible across processes — a ``MAP_SHARED`` mapping, whether
@@ -2128,7 +2129,7 @@ class DistributedWorker(Worker):
 
     __test__ = False
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - callbacks and its alias represent one option
         self,
         compiled: DistributedCompiledProgram | Sequence[DistributedCompiledProgram],
         config: RunConfig | None = None,
@@ -2136,6 +2137,7 @@ class DistributedWorker(Worker):
         persistent: bool = False,
         reset_persistent_windows: bool | None = None,
         window_sources: Mapping[str, Sequence[BinaryIO | torch.Tensor]] | None = None,
+        enable_sdma: bool = False,
         callbacks: dict[str, Callable[..., Any]] | None = None,
         sub_worker_overrides: dict[str, Callable[..., Any]] | None = None,
         inherited_host_tensors: Sequence[torch.Tensor | ReadOnlyHostTensor] | None = None,
@@ -2234,7 +2236,6 @@ class DistributedWorker(Worker):
             # must exist before ``init()`` forks so the children inherit them.
             runtime_name: str | None = None
             num_sub = 0
-            enable_sdma = False
             # (program, chip_callables, sub_worker_fns) deferred to phase 2 so all
             # registrations happen on one already-constructed worker.
             loaded: list[tuple[DistributedCompiledProgram, dict[str, Any], dict[str, Any]]] = []

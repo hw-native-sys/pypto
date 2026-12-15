@@ -1849,7 +1849,7 @@ class TestOneShotRegression:
             _execute_distributed(compiled, [DeviceTensor(0x1000, (8, 8), torch.float32)])
         patched_setup["assemble"].assert_not_called()
 
-    def test_one_shot_preserves_chip_prefetch_requirement(self, patched_setup):
+    def test_one_shot_enables_sdma_when_a_chip_requires_it(self, patched_setup):
         from pypto.runtime.distributed_runner import _execute_distributed  # noqa: PLC0415
 
         patched_setup["assemble"].return_value = ({"chip_orch": object()}, "rt_name", True)
@@ -1891,7 +1891,7 @@ class TestWorkerConstruction:
         assert worker.options.get("l2_transport") == (None if use_mpi else "mailbox")
         assert getattr(worker, "_pypto_uses_direct_mpi", False) is use_mpi
 
-    def test_prefetch_declares_program_workspace(self, monkeypatch):
+    def test_forwards_enable_sdma_to_simpler_worker(self, monkeypatch):
         worker_cls = MagicMock(name="simpler.Worker")
         monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
         dc = DistributedConfig(device_ids=[0, 1])
@@ -1904,16 +1904,8 @@ class TestWorkerConstruction:
             num_sub_workers=3,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            program_workspaces=("sdma",),
+            enable_sdma=True,
         )
-
-    def test_prefetch_requires_a_worker_workspace_on_a5(self, monkeypatch):
-        worker_cls = MagicMock(name="simpler.Worker")
-        monkeypatch.setitem(sys.modules, "simpler.worker", SimpleNamespace(Worker=worker_cls))
-        dc = DistributedConfig(device_ids=[0, 1])
-        with pytest.raises(RuntimeError, match="Worker SDMA workspace"):
-            _construct_worker(dc, "a5", "tensormap_and_ringbuffer", 0, enable_sdma=True)
-        worker_cls.assert_not_called()
 
     def test_forwards_startup_timeout_to_simpler_worker(self, monkeypatch):
         worker_cls = MagicMock(name="simpler.Worker")
@@ -1965,6 +1957,18 @@ class TestWorkerConstruction:
 
         assert patched_setup["construct"].call_args.kwargs["startup_timeout_s"] == 1800.0
         rt.close()
+
+    def test_prepare_enables_sdma_before_transport_selection(self, patched_setup):
+        from pypto.ir import DistributedCompiledProgram  # noqa: PLC0415
+
+        compiled = _fake_compiled([], [])
+        compiled.platform = "a2a3"
+        patched_setup["assemble"].return_value = ({"chip": object()}, "tensormap_and_ringbuffer", False)
+
+        with DistributedCompiledProgram.prepare(compiled, enable_sdma=True):
+            options = patched_setup["construct"].call_args.kwargs
+            assert options["enable_sdma"] is True
+            assert options["use_direct_mpi"] is False
 
     @pytest.mark.parametrize("one_shot", [False, True], ids=["prepare", "one-shot"])
     def test_mpi_startup_error_preserves_cause_and_suggests_mailbox(self, patched_setup, one_shot):
@@ -2291,7 +2295,7 @@ class TestMultiProgram:
         assert m["construct"].call_args.args[3] == 2
         rt.close()
 
-    def test_preserves_prefetch_requirement_across_programs(self, patched_setup):
+    def test_enables_sdma_when_any_program_requires_it(self, patched_setup):
         m = patched_setup
         m["assemble"].side_effect = [
             ({"chip_a": object()}, "rt_name", False),
@@ -5169,7 +5173,7 @@ def test_persistent_domain_identity_includes_source_and_workspace():
     assert len({device, host, urma}) == 3
 
 
-def test_a3_host_peer_window_needs_only_domain_sdma(patched_setup, monkeypatch, tmp_path):
+def test_a3_host_peer_window_with_explicit_sdma(patched_setup, monkeypatch, tmp_path):
     from pypto.runtime import DomainBufferSpec  # noqa: PLC0415
 
     # remote_load requires mapped peers but does not request a prefetch workspace.
@@ -5195,10 +5199,8 @@ def test_a3_host_peer_window_needs_only_domain_sdma(patched_setup, monkeypatch, 
     native.freed = False
     native.release.side_effect = lambda: setattr(native, "freed", True)
 
-    with DistributedWorker(compiled) as worker:
-        options = patched_setup["construct"].call_args.kwargs
-        assert options["enable_sdma"] is False
-        assert options["use_direct_mpi"] is False
+    with DistributedWorker(compiled, enable_sdma=True) as worker:
+        assert patched_setup["construct"].call_args.kwargs["enable_sdma"] is True
         with worker.create_comm_domain(
             members=[0, 1],
             buffers=[DomainBufferSpec("table", (4,), DataType.FP32)],

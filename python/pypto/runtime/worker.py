@@ -145,12 +145,6 @@ def _close_simpler_worker_best_effort(impl: Any) -> None:
 _device_init_lock = threading.Lock()
 
 
-def _validate_sdma_workspace(platform: str, required: bool) -> None:
-    """A5 onboard exposes SDMA through a domain, outside the prefetch ABI."""
-    if required and platform == "a5":
-        raise RuntimeError("A5 onboard does not provide the Worker SDMA workspace required by prefetch")
-
-
 class ChipWorker(Worker):
     """L2 single-chip execution handle, bound to one ``(platform, device_id, runtime)``.
 
@@ -162,8 +156,10 @@ class ChipWorker(Worker):
     Inside a ``with`` block, ``CompiledProgram.__call__`` finds this worker via
     a ``ContextVar`` and reuses its initialized device context instead of
     creating a fresh worker per call.
-    Reuse requires a matching level, platform, device and runtime. Simpler
-    prepares SDMA on the first prefetch request and retains it until close.
+    Reuse only happens when all four binding fields match and the worker has
+    every capability required by the artifact — otherwise the caller either
+    falls through to the one-shot path (binding mismatch) or raises (capability
+    mismatch on the same device).
 
     .. note::
        Distinct from ``simpler.worker.ChipWorker`` (the C++ L2 backend handle
@@ -182,6 +178,8 @@ class ChipWorker(Worker):
             program is compiled against; otherwise reuse silently falls
             through to the one-shot path. Defaults to
             ``"tensormap_and_ringbuffer"``.
+        enable_sdma: Whether the underlying runtime worker provisions the SDMA
+            workspace required by prefetch artifacts. Defaults to ``False``.
         auto_init: If ``True``, call :meth:`init` from ``__init__``. Default
             is ``True``.
     """
@@ -192,6 +190,7 @@ class ChipWorker(Worker):
         *,
         level: int = 2,
         runtime: str = _DEFAULT_RUNTIME,
+        enable_sdma: bool = False,
         auto_init: bool | None = None,
     ) -> None:
         if level != 2:
@@ -205,6 +204,7 @@ class ChipWorker(Worker):
         self._config = config or RunConfig()
         self._level = level
         self._runtime = runtime
+        self._enable_sdma = bool(enable_sdma)
         self._token: contextvars.Token[tuple[ChipWorker, ...]] | None = None
         # Simpler's owner-side memory API now returns Buffer objects, while
         # PyPTO intentionally keeps its public raw-pointer surface stable.
@@ -254,6 +254,7 @@ class ChipWorker(Worker):
             device_id=self._config.device_id,
             platform=self._config.platform,
             runtime=self._runtime,
+            enable_sdma=self._enable_sdma,
         )
         from .tensor_arg import bind_tensor_arg_owner  # noqa: PLC0415
 
@@ -541,16 +542,21 @@ class ChipWorker(Worker):
         platform: str,
         device_id: int,
         runtime: str,
+        require_sdma: bool = False,
     ) -> ChipWorker | None:
         """Return the topmost active ChipWorker matching the binding, or ``None``.
 
         Used by :func:`pypto.runtime.device_runner._execute_on_device` to
         decide whether to reuse a user-published ChipWorker or fall through
-        to constructing a fresh one-shot worker.
+        to constructing a fresh one-shot worker. A matching worker without a
+        required SDMA capability raises instead of opening a second worker on
+        the same device.
         """
         target = (level, platform, device_id, runtime)
         for w in reversed(_ACTIVE_WORKERS.get()):
             if w._binding == target:
+                if require_sdma and not w._enable_sdma:
+                    raise RuntimeError("active ChipWorker was created without enable_sdma=True")
                 return w
         return None
 
@@ -578,9 +584,8 @@ class ChipWorker(Worker):
                 f"Construct ChipWorker(..., runtime={compiled.runtime_name!r})."
             )
         requires_sdma = bool(compiled.runtime_config.get("enable_sdma", False))
-        _validate_sdma_workspace(compiled.platform, requires_sdma)
-        if requires_sdma and compiled.platform == "a2a3":
-            self._impl.prepare_sdma()
+        if requires_sdma and not self._enable_sdma:
+            raise RuntimeError("ChipWorker was created without enable_sdma=True")
 
     def run(
         self,
@@ -604,7 +609,7 @@ class ChipWorker(Worker):
             ValueError: ``compiled.platform`` != ``self.platform`` or
                 ``compiled.runtime_name`` != ``self.runtime``.
             RuntimeError: ChipWorker not initialized, or the compiled program
-                requires a Worker SDMA workspace unavailable on this platform.
+                requires SDMA but this worker was created without it.
         """
         outputs = self._dispatch(compiled, args, config, op="run")
         return outputs
@@ -670,7 +675,7 @@ class ChipWorker(Worker):
         Raises:
             ValueError: Binding mismatch (see :meth:`run`).
             RuntimeError: ChipWorker not initialized, or the compiled program
-                requires a Worker SDMA workspace unavailable on this platform.
+                requires SDMA but this worker was created without it.
         """
         self._require_initialized("register")
         self._check_binding(compiled)
