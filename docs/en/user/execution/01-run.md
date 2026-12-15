@@ -169,6 +169,14 @@ in-core code preserves their declared element types.
 | `enable_chip_swimlane` / `enable_dep_gen` / `enable_pmu` / `enable_dump_args` / `enable_scope_stats` | DFX capture ([Performance](../performance/00-swimlane.md)) |
 | `ring_task_window` / `ring_heap` / `ring_dep_pool` | Runtime ring sizing ([Memory](../performance/05-memory.md)) |
 | `aicpu_thread_num` | AICPU thread count override |
+| `calendar_pgo_mode` | A5 Host Build Graph (HBG) Calendar caching and profile-guided optimization (PGO) for this dispatch |
+
+Use `RunConfig(calendar_pgo_mode="graph_only")` when Graph phases repeat but
+the surrounding tasks change. The default (`"default"` or `0`) caches and trains
+all phases. `"graph_only"` (`1`) restricts caching and training to Graph phases.
+`"disabled"` (`2`) skips caching, sampling and training while retaining Graph
+configuration checks. This setting leaves compilation and other runtimes
+unchanged. For eager kernels, set the same option once in `pypto.torch.init()`.
 
 **Some `RunConfig` fields belong to the harness, not to dispatch.** `rtol` / `atol`,
 `golden_data_dir`, `save_kernels` and `codegen_only` are read by the system-test harness,

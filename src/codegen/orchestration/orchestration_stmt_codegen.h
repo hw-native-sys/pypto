@@ -14,6 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <optional>
 #include <set>
@@ -57,11 +58,14 @@ std::string GraphFunctionSymbol(const std::string& func_name);
 class KernelRegistrations {
  public:
   int GetOrCreate(const std::string& name, ir::CoreType core_type, std::vector<std::string> signature);
+  bool UsesRemoteSignal(const ir::FunctionPtr& kernel);
 
   std::vector<KernelRegistration> entries;
 
  private:
   std::map<std::tuple<std::string, ir::CoreType, std::vector<std::string>>, int> ids_;
+  // An entry and its Graphs may dispatch the same immutable kernel many times.
+  std::unordered_map<const ir::Function*, bool> remote_signals_;
 };
 
 // Private statement visitor shared by entry and Graph emission. Implementations
@@ -295,9 +299,6 @@ class OrchestrationStmtCodegen : public CodegenBase {
   [[nodiscard]] std::pair<ir::ExprPtr, bool> EffectiveLaunchSpec(const ir::CallPtr& call,
                                                                  const ir::FunctionPtr& launch_func) const;
 
-  void EmitLaunchSpec(const std::string& task_var, const ir::ExprPtr& core_num_expr, bool sync_start,
-                      bool may_defer = false);
-
   void EmitEarlyResolveHint(const std::string& task_var, const ir::CallPtr& call);
 
   // Selective device timing (pl.submit(..., timing_slot=N)). The runtime folds
@@ -346,6 +347,7 @@ class OrchestrationStmtCodegen : public CodegenBase {
     ir::ExprPtr launch_core_num;
     bool launch_sync_start{false};
     bool launch_may_defer{false};
+    bool launch_phase_anchor{false};
     std::string submit_expr;
     bool capture_outputs{false};
     /// Direct kernel calls emit ``set_dependencies`` *before* the launch spec;
@@ -365,13 +367,15 @@ class OrchestrationStmtCodegen : public CodegenBase {
 
   std::string CurrentTaskVarName() const;
 
+  void EmitLaunchSpec(const TaskDispatchPlan& plan);
+
   void AppendExternalPreflight(TaskDispatchPlan& plan, const ir::FunctionPtr& kernel_func);
 
   TaskDispatchPlan BuildTaskDispatchPlan(const std::string& comment, const ir::CallPtr& call,
                                          std::vector<ParamEntry>&& params, const ir::ExprPtr& launch_core_num,
                                          bool launch_sync_start, const std::string& submit_expr,
-                                         bool capture_outputs, std::vector<std::string>&& pre_lines = {},
-                                         bool launch_may_defer = false);
+                                         bool capture_outputs, std::vector<std::string>&& pre_lines,
+                                         std::initializer_list<ir::FunctionPtr> kernels);
 
   /// A submit expression plus the lines that must precede it (emitted by
   /// ``TaskDispatchPlan::Emit`` between the ``add_*`` params and the launch spec).

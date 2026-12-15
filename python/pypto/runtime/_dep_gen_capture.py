@@ -140,7 +140,10 @@ def main(argv: list[str]) -> int:
 
     backend_type, execution_mode = _parse_platform(platform)
     config = RunConfig(
-        backend_type=backend_type, execution_mode=execution_mode, **spec.get("ring_overrides", {})
+        backend_type=backend_type,
+        execution_mode=execution_mode,
+        calendar_pgo_mode=spec.get("calendar_pgo_mode", 0),
+        **spec.get("ring_overrides", {}),
     )
 
     dfx_dir.mkdir(parents=True, exist_ok=True)

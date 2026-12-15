@@ -181,7 +181,7 @@ def test_build_args_spec_rejects_unknown_type(tmp_path):
         _build_args_spec(["not an arg"], tmp_path)  # type: ignore[list-item]  # pyright: ignore[reportArgumentType]
 
 
-def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device_runner):
+def test_dep_capture_reconstructs_dispatch_config(tmp_path, monkeypatch, stub_device_runner):
     stub_device_runner._compile_and_assemble.return_value = (object(), "fake_runtime", {})
 
     spec_path = tmp_path / "capture.json"
@@ -194,6 +194,7 @@ def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device
                 "platform": "a2a3",
                 "device_id": 0,
                 "dfx_dir": str(tmp_path / "dfx"),
+                "calendar_pgo_mode": 1,
                 "ring_overrides": {
                     "ring_task_window": [16, 32, 64, 128],
                     "ring_heap": 512 * 1024 * 1024,
@@ -206,6 +207,7 @@ def test_dep_capture_reconstructs_ring_config(tmp_path, monkeypatch, stub_device
 
     assert _dep_gen_capture.main([str(spec_path)]) == 0
     config = stub_device_runner._execute_on_device.call_args.kwargs["config"]
+    assert config.calendar_pgo_mode == 1
     assert config.ring_task_window == [16, 32, 64, 128]
     assert config.ring_heap == 512 * 1024 * 1024
     assert config.ring_dep_pool == [64, 0, 0, 256]

@@ -147,6 +147,20 @@ _DUMP_ARGS_CLI_HELP = (
 )
 
 
+def _normalize_calendar_pgo_mode(value: object) -> int:
+    """Match Simpler's CallConfig without importing the optional runtime at construction."""
+    modes = {"default": 0, "graph_only": 1, "disabled": 2}
+    if isinstance(value, str):
+        if value in modes:
+            return modes[value]
+    elif isinstance(value, int) and not isinstance(value, bool):
+        if value in modes.values():
+            return int(value)
+    else:
+        raise TypeError(f"calendar_pgo_mode must be a mode name or integer, got {value!r}")
+    raise ValueError(f"calendar_pgo_mode must be default/0, graph_only/1 or disabled/2, got {value!r}")
+
+
 def _normalize_dump_args_level(value: int | bool | str, *, source: str = "enable_dump_args") -> int:
     """Return the Simpler dump level for a Python configuration value."""
     if isinstance(value, bool):
@@ -352,6 +366,10 @@ class RunConfig:
             into ``kernel_config.py``'s ``RUNTIME_CONFIG`` at compile
             time (which itself may be unset, in which case the simpler
             runtime default applies).
+        calendar_pgo_mode: Per-dispatch A5 HBG Calendar caching and PGO.
+            ``"default"`` (0) covers all phases, ``"graph_only"`` (1) covers
+            Graph phases only, and ``"disabled"`` (2) skips caching, sampling
+            and training. Other runtimes ignore the mode.
         ring_task_window: Optional per-invocation override of the runtime
             ring's task-slot window (number of in-flight tasks). Forwarded to
             ``CallConfig.runtime_env.ring_task_window``. A scalar (broadcast to
@@ -429,6 +447,7 @@ class RunConfig:
     disabled_diagnostics: DiagnosticCheckSet | None = None
     golden_data_dir: str | None = None
     aicpu_thread_num: int | None = None
+    calendar_pgo_mode: int | str = 0
     # Each accepts a scalar (broadcast to all scope-depth rings) or a list/tuple
     # of exactly ``_RING_DEPTH`` ints sizing rings 0..3 independently; a 0 entry
     # leaves that ring at its env/compile-time default. A tuple is normalized to
@@ -483,6 +502,7 @@ class RunConfig:
             disabled_diagnostics: DiagnosticCheckSet | None = ...,
             golden_data_dir: str | None = ...,
             aicpu_thread_num: int | None = ...,
+            calendar_pgo_mode: int | str = ...,
             ring_task_window: int | list[int] | tuple[int, ...] | None = ...,
             ring_heap: int | list[int] | tuple[int, ...] | None = ...,
             ring_dep_pool: int | list[int] | tuple[int, ...] | None = ...,
@@ -525,6 +545,7 @@ class RunConfig:
         )
 
         self.enable_dump_args = _normalize_dump_args_level(self.enable_dump_args)
+        self.calendar_pgo_mode = _normalize_calendar_pgo_mode(self.calendar_pgo_mode)
 
         # Any DFX flag requires kernel artefacts to be retained so the
         # ``<work_dir>/dfx_outputs/`` directory survives the run.
@@ -665,6 +686,7 @@ class RunConfig:
             platform=self.platform,
             device_id=self.device_id,
             aicpu_thread_num=self.aicpu_thread_num,
+            calendar_pgo_mode=self.calendar_pgo_mode,
             ring_task_window=self.ring_task_window,
             ring_heap=self.ring_heap,
             ring_dep_pool=self.ring_dep_pool,
@@ -933,6 +955,7 @@ class RunOptions:
     ring_heap: int | list[int] | tuple[int, ...] | None = None
     ring_dep_pool: int | list[int] | tuple[int, ...] | None = None
     dfx: DfxOptions = DfxOptions()
+    calendar_pgo_mode: int | str = 0
 
 
 @dataclass(frozen=True)
@@ -1307,14 +1330,14 @@ def _coerced_to_orch_args(  # pyright: ignore[reportUnusedFunction]
     return orch_args
 
 
-def _apply_ring_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
-    """Overlay per-task ring sizing onto a ``CallConfig``.
+def _apply_dispatch_overrides(call_config: Any, run_config: "RunConfig | RunOptions") -> None:
+    """Apply Calendar PGO and per-task ring sizing to a ``CallConfig``.
 
     Each ``runtime_env`` field is left at its ``0`` default when the matching
     override is ``None``, so the runtime applies its own compile-time default.
     Shared by the L2 (:func:`_build_call_config`) and L3
     (:func:`pypto.runtime.distributed_runner._make_call_config`) dispatch paths
-    so both transcribe ring sizing identically.
+    so both use the same scheduling options.
 
     Args:
         call_config: A simpler ``CallConfig`` (mutated in place).
@@ -1322,6 +1345,7 @@ def _apply_ring_overrides(call_config: Any, run_config: "RunConfig | RunOptions"
             from. The three ``ring_*`` fields are spelled the same on both.
     """
     options = run_config.run_options() if isinstance(run_config, RunConfig) else run_config
+    call_config.calendar_pgo_mode = options.calendar_pgo_mode
     if options.ring_task_window is not None:
         call_config.runtime_env.ring_task_window = options.ring_task_window
     if options.ring_heap is not None:
@@ -1372,9 +1396,7 @@ def _build_call_config(  # pyright: ignore[reportUnusedFunction]
     cfg.enable_dep_gen = dfx.enable_dep_gen
     cfg.enable_scope_stats = dfx.enable_scope_stats
 
-    # Per-task ring sizing: leave the runtime_env field at its 0 default when
-    # unset so the runtime applies its own compile-time default.
-    _apply_ring_overrides(cfg, options)
+    _apply_dispatch_overrides(cfg, options)
 
     if dfx_dir is not None:
         cfg.output_prefix = str(dfx_dir)
@@ -1847,8 +1869,8 @@ def _execute_compiled(  # noqa: PLR0913
             Accepted here so callers that reuse one config dictionary for
             compile and execute can pass it through safely. It has no effect
             after the program has already been compiled.
-        config: Optional per-dispatch :class:`RunConfig`. Its ring-sizing
-            fields are forwarded to ``CallConfig.runtime_env``. The existing
+        config: Optional per-dispatch :class:`RunConfig`. Its Calendar PGO mode
+            and ring sizing are forwarded to ``CallConfig``. The existing
             explicit ``platform``, ``device_id``, ``dfx``, and
             ``aicpu_thread_num`` arguments keep their current behavior and
             precedence.
@@ -1935,6 +1957,7 @@ def _execute_compiled(  # noqa: PLR0913
                 "dfx_dir": str(dfx_dir),
                 "level": level,
                 "aicpu_thread_num": effective_aicpu_thread_num,
+                "calendar_pgo_mode": config.calendar_pgo_mode if config is not None else 0,
                 "ring_overrides": {
                     "ring_task_window": config.ring_task_window if config is not None else None,
                     "ring_heap": config.ring_heap if config is not None else None,

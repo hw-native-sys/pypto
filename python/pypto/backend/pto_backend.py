@@ -2808,6 +2808,11 @@ def _materialize_builtin_next_levels(
             "orchestration_context_accessor": (
                 "current_orch_context" if _passes.is_host_build_graph(runtime) else "current_runtime"
             ),
+            # HOST collectives submit directly from templates, bypassing the
+            # CHIP code generator that marks peer barriers on HBG launches.
+            "phase_anchor": (
+                "params.launch_spec.set_phase_anchor(true);" if _passes.is_host_build_graph(runtime) else ""
+            ),
         }
         variables.update(spec.template_vars)
         for template in sorted(templates_dir.iterdir(), key=lambda item: item.name):
