@@ -66,7 +66,7 @@ Runtime FIFO slot pointers carry no such assumption.
 
 | Boundary | Information supplied by PyPTO | Work performed by PTOAS |
 | -------- | ----------------------------- | ----------------------- |
-| Caller | Tile operands and `pto.tileop.effects` on a SIMD adapter | Insert MTE2 → V and V → MTE3 events around transfers and the call |
+| Caller | Tile operands and `pto.tileop.effects` on a SIMD adapter | Order transfers and the call with pipeline events or barriers |
 | VF body | Planned and FIFO pointer bases, constant offsets, VMI memory operations and per-scope policy | In automatic mode, insert barriers for overlapping WR, RW and WW accesses |
 
 The caller adapter keeps Tiles visible during dependency analysis. Only its
@@ -76,9 +76,11 @@ scalar captures have `none`. Effects cover the whole captured Tile. Masked
 stores use `readwrite` because they preserve inactive lanes, without implying
 that the hardware reads those lanes.
 
-PyPTO adds no fixed `pipe_barrier(PIPE_ALL)` around the call. The normal kernel
-tail synchronization remains enabled. The boundary contract relies on A5 VF
-completion semantics and is restricted to AIV helpers.
+PyPTO leaves caller synchronization to PTOAS. On A5, PTOAS v0.82 can treat
+the adapter's nested helper call as opaque and emit `pipe_barrier(PIPE_ALL)`
+immediately before and after the adapter. This can limit pipeline overlap.
+The normal kernel tail synchronization remains enabled. The boundary
+contract relies on A5 VF completion semantics and is restricted to AIV helpers.
 
 In the default `pl.reg_scope(auto_sync=True)` mode, PTOAS owns VF dependency
 analysis and barrier placement, including ordering proved by SSA data dependencies.
