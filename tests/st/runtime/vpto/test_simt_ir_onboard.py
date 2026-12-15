@@ -24,7 +24,7 @@ from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit._artifact_manifest import BuildKind
-from pypto.runtime import ExecutionMode, RunConfig
+from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from pypto.runtime._artifact_sources import validate_generated_sources
 from pypto.runtime.runtime_pin import check_runtime_pin
 
@@ -513,28 +513,86 @@ def test_simt_row_update_onboard(case_run: st.CaseRun) -> None:
 
 
 @st.cases(*[_make_strided_case(dims) for dims in STRIDED_DIMS])
-def test_simt_strided_onboard(case_run: st.CaseRun) -> None:
+def test_simt_strided_onboard(case_run: st.CaseRun, tmp_path: Path) -> None:
     case_run.assert_passed()
     if case_run.work_dir is not None:
-        helpers = list((case_run.work_dir / "vpto").rglob("*.pto"))
+        vpto_dir = (
+            (case_run.work_dir / "vpto").resolve()
+            if (case_run.work_dir / "vpto").exists()
+            else case_run.work_dir.resolve()
+        )
+        helpers = list(vpto_dir.rglob("*.pto"))
         assert len(helpers) == 1
         target = re.findall(r"pto\.simt_launch @([\w]+)<<<", helpers[0].read_text())
         assert len(target) == 1
+        if not (case_run.config is not None and case_run.config.codegen_only):
+            cache_dir = (case_run.work_dir / "cache").resolve()
+            binaries = sorted(cache_dir.glob("incore_*.bin"))
+            assert len(binaries) == 1, f"Expected compiled A5 kernel ELF under {cache_dir}, got {binaries}"
+            (tmp_path / "kernel.elf").write_bytes(binaries[0].read_bytes())
+            validation = runpy.run_path(str(FIXTURE / "simt_validation.py"))
+            validation["check_simt_launch_size"](tmp_path, target[0])
+
+
+def _numerics(worker: ChipWorker, compiled: CompiledProgram, case: str) -> int:
+    handle = worker.register(compiled)
+    checks = 0
+    for repeat in range(3):
+        for n in LENGTHS:
+            if case == "gm":
+                src = torch.arange(192, dtype=torch.float32).reshape(1, 192) * 0.25 + repeat
+                dst = torch.full_like(src, -777 - repeat)
+                snapshot = torch.full_like(src, -999)
+                expected = dst.clone()
+                expected[:, 32 : 32 + n] = src[:, 32 : 32 + n]
+                saved = snapshot.clone()
+                saved[:, 32:160] = expected[:, 32:160]
+                handle(src, dst, snapshot, n)
+            else:
+                src = torch.arange(128, dtype=torch.float32).reshape(4, 32) * 0.25 + repeat
+                indices = ((torch.arange(128, dtype=torch.int32) * 37 + repeat) % 128).reshape(4, 32)
+                old = torch.full_like(src, -777 - repeat)
+                dst, snapshot = torch.zeros_like(src), torch.zeros_like(src)
+                expected = old.clone()
+                expected.view(-1)[:n] = src.view(-1)[indices.view(-1)[:n].long()] + 1
+                saved = old.clone()
+                handle(src, indices, old, dst, snapshot, n)
+                torch.testing.assert_close(old, saved, rtol=0, atol=0)
+            torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+            torch.testing.assert_close(snapshot, saved, rtol=0, atol=0)
+            checks += 1
+    return checks
 
 
 @pytest.mark.parametrize("case", ["gm", "ub"])
-def test_simt_ir_persistent_cache_relocation(
-    case: str, tmp_path: Path, request: pytest.FixtureRequest
-) -> None:
-    if request.config.getoption("--codegen-only", default=False):
+def test_simt_ir_persistent_cache_relocation(case: str, tmp_path: Path, test_config: RunConfig) -> None:
+    if test_config.codegen_only:
         pytest.skip("--codegen-only skips binary launch-size and relocation check")
-    if (
-        os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1"
-        and os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1"
-    ):
+    run_onboard = os.environ.get("PYPTO_RUN_VPTO_ONBOARD") == "1"
+    run_validation = os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") == "1"
+    if not run_onboard and not run_validation:
         pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
-    stages = [stage for stage, _ in _variants(tmp_path, case)]
+    variants = _variants(tmp_path, case)
+    if not run_onboard:
+        stages = [stage for stage, _ in variants]
+        assert stages == ["cold", "warm", "relocated"]
+        return
+
+    stage, compiled = next(variants)
+    stages = [stage]
+    config = RunConfig(
+        backend_type=BackendType.Ascend950,
+        execution_mode=ExecutionMode.ONBOARD,
+        device_id=test_config.device_id,
+    )
+    checks = 0
+    with ChipWorker(config=config, runtime=compiled.runtime_name) as worker:
+        checks += _numerics(worker, compiled, case)
+        for stage, compiled in variants:
+            stages.append(stage)
+            checks += _numerics(worker, compiled, case)
     assert stages == ["cold", "warm", "relocated"]
+    assert checks == 63
 
 
 if __name__ == "__main__":

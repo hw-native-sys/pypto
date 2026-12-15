@@ -65,8 +65,19 @@ def all_barrier_double(
     return out
 
 
+def _pto_paths(work_dir: Path) -> list[Path]:
+    roots = [(work_dir / sub).resolve() for sub in ("kernels", "ptoas") if (work_dir / sub).exists()]
+    if not roots:
+        roots = [work_dir.resolve()]
+    seen: dict[Path, None] = {}
+    for root in roots:
+        for path in sorted(root.rglob("*.pto")):
+            seen.setdefault(path.resolve(), None)
+    return sorted(seen)
+
+
 def _saved_pto(work_dir: Path) -> str:
-    pto_sources = [path.read_text() for path in sorted(work_dir.rglob("*.pto"))]
+    pto_sources = [path.read_text() for path in _pto_paths(work_dir)]
     assert pto_sources, "compilation did not save the PTO kernel"
     return "\n".join(pto_sources)
 
@@ -151,7 +162,7 @@ def cube_pinned_fix_barrier(
 def _barriers_per_kernel(work_dir: Path, pipe: str) -> dict[str, int]:
     """Count `pto.barrier <pipe>` in each generated func, keyed by function name."""
     counts: dict[str, int] = {}
-    for path in sorted(work_dir.rglob("*.pto")):
+    for path in _pto_paths(work_dir):
         for chunk in re.split(r"(?=func\.func @)", path.read_text()):
             name = re.match(r"func\.func @(\w+)", chunk)
             if name:

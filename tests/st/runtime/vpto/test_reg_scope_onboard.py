@@ -13,6 +13,7 @@ Unlike the independent link control, this test never replaces generated source
 or inserts vpto_sources. The JIT must generate and package every helper itself.
 """
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -23,7 +24,7 @@ import torch
 from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.runtime import ExecutionMode, RunConfig
-from test_vpto_vf_onboard import LENGTHS, _build_variants
+from test_vpto_vf_onboard import LENGTHS, _acceptance, _build_variants
 
 _ST_DIR = Path(__file__).resolve().parents[2]
 if str(_ST_DIR) not in sys.path:
@@ -172,16 +173,19 @@ def test_reg_scope_onboard(case_run: st.CaseRun) -> None:
         _check_reg_scope_codegen(case_run.work_dir)
 
 
-def test_reg_scope_persistent_cache_relocation(tmp_path: Path, request: pytest.FixtureRequest) -> None:
-    if request.config.getoption("--codegen-only", default=False):
+def test_reg_scope_persistent_cache_relocation(tmp_path: Path, test_config: RunConfig) -> None:
+    if test_config.codegen_only:
         pytest.skip("--codegen-only skips binary cache invalidation and relocation check")
-    if (
-        os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1"
-        and os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1"
-    ):
+    run_onboard = os.environ.get("PYPTO_RUN_VPTO_ONBOARD") == "1"
+    run_validation = os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") == "1"
+    if not run_onboard and not run_validation:
         pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
-    stages = [stage for stage, _ in _build_variants(tmp_path, _prepare)]
-    assert stages == ["cold", "warm", "changed", "relocated"]
+    if run_onboard:
+        _acceptance(tmp_path, test_config.device_id, _prepare)
+        assert json.loads((tmp_path / "result.json").read_text())["numerical_checks"] == 108
+    else:
+        stages = [stage for stage, _ in _build_variants(tmp_path, _prepare)]
+        assert stages == ["cold", "warm", "changed", "relocated"]
 
 
 if __name__ == "__main__":

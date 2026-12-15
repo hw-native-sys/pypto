@@ -58,7 +58,13 @@ def test_flags_order_load_compute_store_on_device(case_run: st.CaseRun) -> None:
     case_run.assert_passed()
     assert case_run.work_dir is not None
 
-    pto_sources = [path.read_text() for path in sorted(case_run.work_dir.rglob("*.pto"))]
+    roots = [
+        (case_run.work_dir / sub).resolve()
+        for sub in ("kernels", "ptoas")
+        if (case_run.work_dir / sub).exists()
+    ] or [case_run.work_dir.resolve()]
+    pto_paths = sorted({path.resolve() for root in roots for path in root.rglob("*.pto")})
+    pto_sources = [path.read_text() for path in pto_paths]
     assert pto_sources, "compilation did not save the PTO kernel"
     pto = "\n".join(pto_sources)
     handoffs = (

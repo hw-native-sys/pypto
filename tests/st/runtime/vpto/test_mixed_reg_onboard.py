@@ -29,7 +29,7 @@ from pypto import CacheConfig
 from pypto.backend import BackendType
 from pypto.ir.compiled_program import CompiledProgram
 from pypto.jit._artifact_manifest import BuildKind
-from pypto.runtime import ExecutionMode, RunConfig
+from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from pypto.runtime._artifact_sources import validate_generated_sources
 from pypto.runtime.runtime_pin import check_runtime_pin
 
@@ -317,23 +317,67 @@ def test_fifo_vf_ring_wrap_onboard(case_run: st.CaseRun) -> None:
         _check_mixed_reg_codegen(case_run.work_dir, dual=case_run.case.name.endswith("_dual"), fifo=True)
 
 
+def _execute_mixed_reg_variants(output: Path, device: int, dual: bool, fifo: bool) -> None:
+    config = RunConfig(
+        backend_type=BackendType.Ascend950, execution_mode=ExecutionMode.ONBOARD, device_id=device
+    )
+    variants = _build_variants(output, dual, fifo)
+    first = next(variants)
+    index = torch.arange(1024, dtype=torch.float32).reshape(32, 32)
+    stages: list[str] = []
+    checks = 0
+
+    def check(worker: ChipWorker, stage: str, compiled: CompiledProgram) -> None:
+        nonlocal checks
+        stages.append(stage)
+        handle = worker.register(compiled)
+        for repeat in range(8):
+            a = ((index.remainder(7) - 3 + repeat % 3) * 0.125).to(torch.bfloat16)
+            b = ((index.remainder(11) - 5 - repeat % 2) * 0.0625).to(torch.bfloat16)
+            if fifo:
+                a = torch.cat([a + step for step in range(7)])
+                expected = a.float() @ b.float()
+                chunks = expected.reshape(7, 2 if dual else 1, -1)
+                chunks[:, :, :17] += -3 if stage in ("changed", "relocated") else 3
+                chunks[:, :, 64:128] = chunks[:, :, :64] * 2
+            else:
+                expected = (a.float() @ b.float()).to(torch.bfloat16)
+                chunks = expected.reshape(2 if dual else 1, -1)
+                chunks[:, :64] = 0 if stage in ("changed", "relocated") else chunks[:, :64] * 2
+                if dual:
+                    chunks[:, 64:128] = chunks[:, 64:128] * chunks[:, 64:128]
+            actual = torch.full_like(expected, -123)
+            handle(a, b, actual)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            checks += 1
+
+    with ChipWorker(config=config, runtime=first[1].runtime_name) as worker:
+        check(worker, *first)
+        for stage, compiled in variants:
+            check(worker, stage, compiled)
+    assert stages == ["cold", "warm", "changed", "relocated"]
+    assert checks == 32
+
+
 @pytest.mark.parametrize(
     "dual,fifo",
-    [(False, False), (True, True)],
-    ids=["mixed-single", "fifo-dual"],
+    [(False, False), (True, False), (False, True), (True, True)],
+    ids=["mixed-single", "mixed-dual", "fifo-single", "fifo-dual"],
 )
 def test_mixed_reg_persistent_cache_relocation(
-    dual: bool, fifo: bool, tmp_path: Path, request: pytest.FixtureRequest
+    dual: bool, fifo: bool, tmp_path: Path, test_config: RunConfig
 ) -> None:
-    if request.config.getoption("--codegen-only", default=False):
+    if test_config.codegen_only:
         pytest.skip("--codegen-only skips binary cache invalidation and relocation check")
-    if (
-        os.environ.get("PYPTO_RUN_VPTO_ONBOARD") != "1"
-        and os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") != "1"
-    ):
+    run_onboard = os.environ.get("PYPTO_RUN_VPTO_ONBOARD") == "1"
+    run_validation = os.environ.get("PYPTO_RUN_VPTO_VF_VALIDATION") == "1"
+    if not run_onboard and not run_validation:
         pytest.skip("Opt in with PYPTO_RUN_VPTO_ONBOARD=1 or PYPTO_RUN_VPTO_VF_VALIDATION=1")
-    stages = [stage for stage, _ in _build_variants(tmp_path, dual, fifo)]
-    assert stages == ["cold", "warm", "changed", "relocated"]
+    if run_onboard:
+        _execute_mixed_reg_variants(tmp_path, test_config.device_id, dual, fifo)
+    else:
+        stages = [stage for stage, _ in _build_variants(tmp_path, dual, fifo)]
+        assert stages == ["cold", "warm", "changed", "relocated"]
 
 
 if __name__ == "__main__":

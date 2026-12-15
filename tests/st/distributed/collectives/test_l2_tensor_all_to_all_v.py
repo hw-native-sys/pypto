@@ -305,8 +305,8 @@ def _make_uniform_case(nr: int, core_num: int):
         st.case(
             functools.partial(_build_l2_all_to_all_v_program, nr, mr, core_num),
             inputs={
-                "inputs": st.empty((nr, total, SIZE), pl.FP32),
-                "send_counts": st.empty((nr, nr, 1), pl.INT32),
+                "inputs": st.tensor((nr, total, SIZE), pl.FP32),
+                "send_counts": st.tensor((nr, nr, 1), pl.INT32),
                 ("inputs", "send_counts"): functools.partial(_golden_inputs, nr, mr),
                 "outputs": st.zeros((nr, total, SIZE), pl.FP32),
                 "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),
@@ -419,8 +419,8 @@ def _make_skew_case(nr: int, core_num: int, skew_name: str):
         st.case(
             functools.partial(_build_l2_all_to_all_v_program, nr, mr, core_num),
             inputs={
-                "inputs": st.empty((nr, total, SIZE), pl.FP32),
-                "send_counts": st.empty((nr, nr, 1), pl.INT32),
+                "inputs": st.tensor((nr, total, SIZE), pl.FP32),
+                "send_counts": st.tensor((nr, nr, 1), pl.INT32),
                 ("inputs", "send_counts"): functools.partial(_make_skew_inputs, nr, mr, core_num, skew_name),
                 "outputs": st.zeros((nr, total, SIZE), pl.FP32),
                 "recv_outputs": st.zeros((nr, nr, 1), pl.INT32),

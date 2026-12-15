@@ -153,35 +153,40 @@ def _expected_two_calls(inputs: torch.Tensor) -> torch.Tensor:
 
 
 _RUNTIME_SIZE_PROGRAMS = {nr: _build_runtime_size_program(nr) for nr in (2, 4)}
+_CASE_RANKS = {f"l3_tensor_rs_rt_size_p{nr}": nr for nr in (2, 4)}
 
 
+@pytest.mark.stages("compile")
 @st.cases(
     *[
         pytest.param(
             st.case(
                 _RUNTIME_SIZE_PROGRAMS[n_ranks],
-                inputs={
-                    "inputs": st.tensor(
-                        (n_ranks, n_ranks, size),
-                        pl.FP32,
-                        init=lambda r=n_ranks, s=size: _make_rank_inputs(r, s),
-                    ),
-                    "outputs": st.zeros((n_ranks, 2, size), pl.FP32),
-                },
-                name=f"l3_tensor_rs_rt_size_p{n_ranks}_n{size}",
-                golden=lambda t: _expected_two_calls(t["inputs"]),
-                rtol=0,
-                atol=0,
+                name=f"l3_tensor_rs_rt_size_p{n_ranks}",
             ),
             marks=pytest.mark.multi_card(n_ranks),
+            id=f"p{n_ranks}",
         )
         for n_ranks in (2, 4)
-        for size in RUNTIME_SIZES
     ]
 )
-def test_reduce_scatter_runtime_size(case_run):
-    """Runtime-extent chunked reduce_scatter with signal reuse and bit-exact checks."""
+def test_reduce_scatter_runtime_size(case_run, test_config):
+    """Runtime-extent chunked reduce_scatter reusing one compiled artifact across RUNTIME_SIZES."""
     case_run.assert_passed()
+    if test_config.codegen_only:
+        return
+
+    n_ranks = _CASE_RANKS[case_run.case.name]
+    compiled = case_run.compiled
+    for size in RUNTIME_SIZES:
+        inputs = _make_rank_inputs(n_ranks, size)
+        outputs = torch.zeros((n_ranks, 2, size), dtype=torch.float32)
+        compiled(inputs, outputs, config=test_config)
+        expected = _expected_two_calls(inputs)
+        assert torch.equal(outputs, expected), (
+            f"runtime-size reduce_scatter P={n_ranks} size={size}: max diff = "
+            f"{(outputs - expected).abs().max().item()}"
+        )
 
 
 if __name__ == "__main__":

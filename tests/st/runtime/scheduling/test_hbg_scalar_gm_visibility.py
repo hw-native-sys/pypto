@@ -59,7 +59,10 @@ def _read_emitted_pto(work_dir: Path, filename: str) -> str:
     ptoas_path = work_dir / "ptoas" / filename
     if ptoas_path.is_file():
         return ptoas_path.read_text()
-    matches = sorted(work_dir.rglob(filename))
+    roots = [(work_dir / sub).resolve() for sub in ("kernels", "ptoas") if (work_dir / sub).exists()] or [
+        work_dir.resolve()
+    ]
+    matches = sorted({path.resolve() for root in roots for path in root.rglob(filename)})
     assert matches, f"Expected emitted {filename} under {work_dir}"
     return matches[0].read_text()
 

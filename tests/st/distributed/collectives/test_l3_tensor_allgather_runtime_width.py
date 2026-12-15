@@ -130,35 +130,40 @@ def _build_runtime_width_program(n_ranks: int):
 
 
 _RUNTIME_WIDTH_PROGRAMS = {nr: _build_runtime_width_program(nr) for nr in (2, 4)}
+_CASE_RANKS = {f"l3_tensor_allgather_rt_width_p{nr}": nr for nr in (2, 4)}
 
 
+@pytest.mark.stages("compile")
 @st.cases(
     *[
         pytest.param(
             st.case(
                 _RUNTIME_WIDTH_PROGRAMS[n_ranks],
-                inputs={
-                    "inputs": st.tensor(
-                        (n_ranks, 1, w * D),
-                        pl.BF16,
-                        init=lambda r=n_ranks, width=w: _make_rank_inputs(r, width).bfloat16(),
-                    ),
-                    "outputs": st.zeros((n_ranks, n_ranks, w * D), pl.BF16),
-                },
-                name=f"l3_tensor_allgather_rt_width_p{n_ranks}_w{w}",
-                golden=lambda t: _expected_allgather(t["inputs"]),
-                rtol=0,
-                atol=0,
+                name=f"l3_tensor_allgather_rt_width_p{n_ranks}",
             ),
             marks=pytest.mark.multi_card(n_ranks),
+            id=f"p{n_ranks}",
         )
         for n_ranks in (2, 4)
-        for w in (1, 2, 5)
     ]
 )
-def test_allgather_runtime_width(case_run):
-    """Runtime-extent composite allgather across w in (1, 2, 5) with bit-exact comparison."""
+def test_allgather_runtime_width(case_run, test_config):
+    """Runtime-extent composite allgather reusing one compiled artifact across w in (1, 2, 5)."""
     case_run.assert_passed()
+    if test_config.codegen_only:
+        return
+
+    n_ranks = _CASE_RANKS[case_run.case.name]
+    compiled = case_run.compiled
+    for w in (1, 2, 5):
+        inputs = _make_rank_inputs(n_ranks, w).bfloat16()
+        outputs = torch.zeros((n_ranks, n_ranks, w * D), dtype=torch.bfloat16)
+        compiled(inputs, outputs, config=test_config)
+        expected = _expected_allgather(inputs)
+        assert torch.equal(outputs, expected), (
+            f"runtime-width allgather P={n_ranks} w={w}: max diff = "
+            f"{(outputs.float() - expected.float()).abs().max().item()}"
+        )
 
 
 if __name__ == "__main__":
