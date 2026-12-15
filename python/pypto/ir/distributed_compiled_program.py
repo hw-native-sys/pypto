@@ -36,7 +36,7 @@ from pypto._target import (
 )
 from pypto.backend import BackendType
 from pypto.pypto_core.ir import ParamDirection, Program, Role, level_to_linqu_level
-from pypto.runtime.device_tensor import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor
+from pypto.runtime.device_tensor import DeviceTensor, StackedDeviceTensor
 
 from ._artifact_metadata import (
     _DISTRIBUTED_META_FILENAME,
@@ -684,7 +684,7 @@ class DistributedCompiledProgram:
         has_return = len(return_types) > 0
         return_style = has_return and len(args) == n_inputs
 
-        if any(isinstance(arg, (DeviceTensor, MpiDeviceTensor, StackedDeviceTensor)) for arg in args):
+        if any(isinstance(arg, (DeviceTensor, StackedDeviceTensor)) for arg in args):
             raise TypeError(
                 "One-shot DistributedCompiledProgram calls cannot accept DeviceTensor or "
                 "StackedDeviceTensor: their Buffer/provenance must belong to the same prepared "

@@ -80,11 +80,13 @@ with compiled.prepare() as rt:
 ### 值得了解的 `prepare()` 参数
 
 当 Simpler 绑定支持 MPI 且已安装可选的 `mpi4py` 包时，独立的 A3 tensor-map L3 默认使用 Direct MPI。
-较早的 Simpler 版本、编译时未启用 MPI 的绑定以及未安装 `mpi4py` 的环境均使用 mailbox。使用 Direct MPI 时，
-`rt.alloc_tensor()` 返回 `MpiDeviceTensor`，可传给 `rt.copy_to(device, host)`、
+较早的 Simpler 版本、编译时未启用 MPI 的绑定以及未安装 `mpi4py` 的环境均使用 mailbox。
+两条路径的 `rt.alloc_tensor()` 都返回 `DeviceTensor`。Direct MPI 张量持有 Buffer 句柄和逻辑
+`worker_id`，可传给 `rt.copy_to(device, host)`、
 `rt.copy_from(host, device)` 和 `rt.free_tensor(device)`。拷贝的 Host 端
 使用连续的 CPU 张量。使用继承的 Host 张量、外部窗口来源或依赖、SubWorker
-或 SDMA 时走 mailbox，`rt.alloc_tensor()` 返回 `DeviceTensor`。
+或 SDMA 时走 mailbox，返回带设备指针的张量。
+原先用 `MpiDeviceTensor` 判断类型的调用方可改用 `tensor.is_mpi`。只有指针型张量提供 `tensor.data_ptr`。
 需要设备指针或可导出分配时，使用 `compiled.prepare(l2_transport="mailbox")`。
 如果 Direct MPI 启动失败，PyPTO 会报告底层错误，并提示可显式选择 mailbox 进行本机执行。
 mailbox 使用设备指针拷贝时，Host 端可以传入连续的 CPU 张量或 Host 指针，并显式指定字节数。

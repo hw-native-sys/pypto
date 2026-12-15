@@ -38,7 +38,7 @@ from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _ParamInfo
 from pypto.pypto_core import DataType
 from pypto.pypto_core.ir import ParamDirection
-from pypto.runtime import DeviceTensor, MpiDeviceTensor, StackedDeviceTensor, tensor_arg
+from pypto.runtime import DeviceTensor, StackedDeviceTensor, tensor_arg
 from pypto.runtime._prebuilt import _BINARY_SCHEMA
 from pypto.runtime.bench import (
     _L3_SWIMLANE_GRAPH_BEGIN,
@@ -5528,7 +5528,11 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     monkeypatch.setattr("pypto.runtime.distributed_runner.release_simpler_buffer", release)
 
     tensor = worker.alloc_tensor((4,), torch.float32, worker_id=1)
-    assert isinstance(tensor, MpiDeviceTensor)
+    assert type(tensor) is DeviceTensor and tensor.is_mpi
+    assert tensor.worker_id == 1 and tensor.buffer is handle
+    with pytest.raises(AttributeError, match="data_ptr"):
+        _ = tensor.data_ptr
+    handles = {tensor}
     allocate.assert_called_once_with(worker._w, 16, worker_id=7)
     with pytest.raises(ValueError, match="owning logical rank 1, got worker_id=0"):
         worker.free_tensor(tensor, worker_id=0)
@@ -5539,6 +5543,7 @@ def test_mpi_tensor_free_reuses_original_handle_after_refusal(monkeypatch):
     worker.free_tensor(tensor)
     worker.free_tensor(tensor)
     assert release.call_count == 2
+    assert tensor in handles and tensor.buffer is handle and tensor.worker_id == 1
     assert all(
         entry.args == (worker._w, handle) and entry.kwargs == {"worker_id": 7}
         for entry in release.call_args_list
@@ -5576,7 +5581,7 @@ def test_mpi_copy_keeps_temporary_host_tensor_alive(patched_setup, monkeypatch, 
     copy = MagicMock(side_effect=copy_with_live_host)
     with DistributedWorker(_fake_compiled([_param("a", [2, 4])], [])) as rt:
         device = rt.alloc_tensor((4,), torch.float32)
-        assert isinstance(device, MpiDeviceTensor)
+        assert type(device) is DeviceTensor and device.is_mpi
         with pytest.raises(TypeError, match=r"require a host torch\.Tensor, got int"):
             if upload:
                 rt.copy_to(device, 0)
@@ -5626,7 +5631,7 @@ def test_mpi_copy_reports_invalid_range(
     host = torch.zeros(4, dtype=torch.float32)
     with DistributedWorker(_fake_compiled([], [])) as rt:
         device = rt.alloc_tensor((6,), torch.float32)
-        assert isinstance(device, MpiDeviceTensor)
+        assert type(device) is DeviceTensor and device.is_mpi
         with pytest.raises(ValueError, match=expected):
             if upload:
                 rt.copy_to(device, host, nbytes, dst_offset=device_offset, src_offset=host_offset)

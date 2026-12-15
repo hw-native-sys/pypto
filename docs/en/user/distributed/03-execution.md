@@ -99,12 +99,15 @@ directly via `DistributedWorker(compiled)`, importable from
 ### `prepare()` Parameters Worth Knowing
 
 Standalone A3 tensor-map L3 uses Direct MPI by default when the installed
-Simpler runtime supports it and the optional `mpi4py` package is installed. Earlier versions, bindings built without MPI development libraries, and environments without `mpi4py` use mailbox. With Direct MPI,
-`rt.alloc_tensor()` returns an `MpiDeviceTensor`. Use it with
+Simpler runtime supports it and the optional `mpi4py` package is installed. Earlier versions, bindings built without MPI development libraries, and environments without `mpi4py` use mailbox.
+`rt.alloc_tensor()` returns a `DeviceTensor` on either transport. Direct MPI
+tensors carry a Buffer handle and logical `worker_id`. Use them with
 `rt.copy_to(device, host)`, `rt.copy_from(host, device)`, and
 `rt.free_tensor(device)`. The host endpoint for these copies is a contiguous CPU tensor.
 Workloads using inherited host tensors, external window sources or requirements,
-SubWorkers, or SDMA use mailbox, where `rt.alloc_tensor()` returns a `DeviceTensor`.
+SubWorkers, or SDMA use mailbox and return pointer-backed tensors.
+Code that previously checked `MpiDeviceTensor` can check `tensor.is_mpi`
+instead. Read `tensor.data_ptr` only for a pointer-backed tensor.
 Select `compiled.prepare(l2_transport="mailbox")` when an application needs
 device pointers or exportable allocations. If Direct MPI fails to start, PyPTO
 reports the underlying error and suggests the same mailbox option for local
