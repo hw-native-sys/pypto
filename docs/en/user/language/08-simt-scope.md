@@ -98,13 +98,12 @@ if __name__ == "__main__":
         print("PASS: copied prefix and preserved tail")
 ```
 
-The first command generates sources with `copy.compile()`. The queue passes
-its allocated card through `--device`, and the script sets `RunConfig.device_id`
-before executing the numerical checks.
+The first command compiles the example and generates source files. The second
+runs it on an A5 device and checks the result. Replace `0` with your device ID.
 
 ```bash
 python simt_copy.py
-task-submit --device auto --run 'python simt_copy.py --device "$TASK_DEVICE"'
+python simt_copy.py --device 0
 ```
 
 For a larger copy using pitched views, see the [strided GM copy example](../../../../examples/a5/04_simt_strided_copy.py).
@@ -422,24 +421,6 @@ inside the block and you can omit this barrier. The compiler schedules
 pipeline synchronization from the scope's memory accesses. Section 6
 explains the guarantees of block barriers, memory fences and atomics.
 
-### 3.9 Applying the model to your operator
-
-For noncontiguous GM subviews, indices are relative to the view. The view
-supplies the physical strides and origin. When a sliced Tensor crosses an AIV
-function boundary, the physical strides must be static and consistent for
-that parameter at every call site. For variable row pitches, pass the parent
-and index relative to it. Materialize borrowed Vec slice or reshape views with
-`pl.tile.extract` into independently allocated storage before capture. The resulting
-Tile has its own physical layout. [Memory and data movement](03-memory.md) · [View constraints](../../dev/codegen/05-simt-lowering.md)
-
-| Pattern | Example |
-| ------- | ------- |
-| Thread-strided copy | Three-dimensional coordinates, GM row pitches, and preserved guard regions. [Strided copy](../../../../examples/a5/04_simt_strided_copy.py) |
-| Tile producer → SIMT update → Tile consumer | Update the valid prefix of each row and read the original Tile through its earlier alias. [Mixed row update](../../../../examples/a5/03_simt_row_update.py) |
-| Warp compaction | Compute stable output positions with ballot or a shuffle-based scan. Reconverge after guarded loads and feed zero for tail lanes before the scan. [Warp compaction](../../../../examples/a5/02_simt_compaction.py) |
-| Atomic histogram | Threads contend for bins. Atomic add returns the previous count, which gives each contributing thread its position within the bin. [Atomic histogram](../../../../examples/a5/05_simt_atomic_histogram.py) |
-| Scalar conversion | Round values explicitly and reinterpret bit patterns. [Scalar conversion](../../../../examples/a5/06_simt_scalar_conversion.py) |
-
 ## 4. Main interfaces and types
 
 ### A5 thread-block limits
@@ -596,8 +577,8 @@ with pl.simt_scope(dims=(64, 1, 1)):
 
 - `atomic_add` returns the old value. If exactly two threads hit an empty
   bucket, the final count is 2 and their tickets are 0 and 1. Either thread
-  can get 0. For positions in input order within a warp, see the warp
-  compaction example in Section 3.
+  can get 0. For positions in input order within a warp, see the
+  [warp compaction example](../../../../examples/a5/02_simt_compaction.py).
 - `atomic_or` combines the contributed bits in a mask. The update takes
   effect even when its return value is unused. Each thread owns its
   `tickets[tid]` slot, so an ordinary store suffices.

@@ -92,12 +92,12 @@ if __name__ == "__main__":
         print("PASS: copied prefix and preserved tail")
 ```
 
-第一条命令用 `copy.compile()` 生成源文件。队列通过 `--device` 传入分配的卡号，
-脚本据此设置 `RunConfig.device_id` 并执行数值检查。
+第一条命令只编译并生成源文件。第二条命令在 A5 设备上运行并校验结果。
+示例使用设备 0，请根据实际设备编号调整 `--device`。
 
 ```bash
 python simt_copy.py
-task-submit --device auto --run 'python simt_copy.py --device "$TASK_DEVICE"'
+python simt_copy.py --device 0
 ```
 
 需要处理带步长的视图时，可参考[带步长的 GM 拷贝](../../../../examples/a5/04_simt_strided_copy.py)。
@@ -380,21 +380,6 @@ warp 1   列 32        1 次原子加 ─┘
 编译器会根据作用域的读写关系安排后续流水同步。第 6 节进一步说明块屏障、
 内存栅栏和原子操作各自提供的保证。
 
-### 3.9 迁移到自己的算子
-
-GM 子视图的索引相对视图原点，地址计算使用视图的物理步长。Tensor 切片跨越 AIV
-函数边界时，物理步长须静态确定，且同一参数在各调用点的步长须一致。步长变化时，
-传入父 Tensor 并使用相对父 Tensor 的索引。对借用的 Vec slice 或 reshape
-视图，在捕获前用 `pl.tile.extract` 物化到独立存储。 [内存与数据搬运](03-memory.md) · [视图约束](../../dev/codegen/05-simt-lowering.md)
-
-| 模式 | 示例 |
-| ---- | ---- |
-| 线程跨步拷贝 | 三维坐标、GM 行步长及保护区保留。[带步长拷贝](../../../../examples/a5/04_simt_strided_copy.py) |
-| Tile 生产 → SIMT 更新 → Tile 消费 | 更新每行的有效前缀，并从先前的别名读取原 Tile。[混合行更新](../../../../examples/a5/03_simt_row_update.py) |
-| Warp 压缩 | 用 ballot 或 shuffle 扫描计算保序位置。带条件的 load 结束后汇合，让尾部 lane 以零值参加扫描。[Warp 压缩](../../../../examples/a5/02_simt_compaction.py) |
-| 原子直方图 | 多个线程竞争更新同一个桶。原子加返回旧计数，可用作桶内序号。[原子直方图](../../../../examples/a5/05_simt_atomic_histogram.py) |
-| 标量转换 | 显式指定舍入方式并重解释位模式。[标量转换](../../../../examples/a5/06_simt_scalar_conversion.py) |
-
 ## 4. 主要接口与类型
 
 ### A5 线程块规格
@@ -528,7 +513,7 @@ with pl.simt_scope(dims=(64, 1, 1)):
 
 - `atomic_add` 返回更新前的值。若只有两个线程命中同一个空桶，最终计数为 2，
   它们获得的桶内序号分别为 0 和 1，任一线程都可能得到 0。需要按输入顺序编号时，
-  可参考第 3 节的 warp 压缩示例。
+  可参考[Warp 压缩示例](../../../../examples/a5/02_simt_compaction.py)。
 - `atomic_or` 把各线程贡献的位合并到掩码，即使忽略返回值，更新仍会执行。
   `tickets[tid]` 由该线程独占，普通 store 即可。
 - 计数和掩码位于不同地址，两次原子操作各自生效。看到计数为 2 时，第二个线程
